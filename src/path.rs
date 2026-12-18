@@ -80,3 +80,10 @@ impl RepoPath {
         self.0.split('/').collect()
     }
 }
+
+/// Conservative portable comparison used before physical publication. The
+/// filesystem's no-clobber operation remains the final authority.
+pub(crate) fn portable_spelling(value: &str) -> String {
+    use unicode_normalization::UnicodeNormalization;
+    value.nfd().flat_map(char::to_lowercase).nfd().collect()
+}

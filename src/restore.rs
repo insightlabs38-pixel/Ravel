@@ -138,7 +138,7 @@ fn ensure_supported(mode: Mode) -> io::Result<()> {
 }
 
 #[cfg(unix)]
-fn apply_mode(file: &std::fs::File, mode: Mode) -> io::Result<()> {
+pub(crate) fn apply_mode(file: &std::fs::File, mode: Mode) -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
     if mode == Mode::Executable {
         let mut perm = file.metadata()?.permissions();
@@ -150,6 +150,6 @@ fn apply_mode(file: &std::fs::File, mode: Mode) -> io::Result<()> {
 }
 
 #[cfg(not(unix))]
-fn apply_mode(_: &std::fs::File, _: Mode) -> io::Result<()> {
+pub(crate) fn apply_mode(_: &std::fs::File, _: Mode) -> io::Result<()> {
     Ok(())
 }

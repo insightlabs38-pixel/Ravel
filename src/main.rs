@@ -114,6 +114,13 @@ enum Command {
         #[arg(long)]
         all_parents: bool,
     },
+    /// Write verified immutable revision files into a new directory.
+    Materialize {
+        #[arg(default_value = "@")]
+        revision: ravel::selector::Revision,
+        #[arg(long)]
+        into: PathBuf,
+    },
     /// Import/export complete local Git repositories without executing Git.
     Git {
         #[command(subcommand)]
@@ -292,6 +299,7 @@ fn main() -> ExitCode {
         Command::Merge(args) => merge(&cli, args),
         Command::Op { command } => operation(&cli, command),
         Command::Git { command } => git_exchange(&cli, command),
+        Command::Materialize { revision, into } => materialize(&cli, revision, into),
         Command::Reflog { branch, limit } => reflog(&cli, branch.as_ref(), *limit),
         Command::Tag(args) => tag(&cli, args),
         Command::Show { revision, stat } => show(&cli, revision, *stat),
@@ -320,6 +328,7 @@ fn main() -> ExitCode {
         Command::Merge(_) => "MERGE",
         Command::Op { .. } => "OPERATION",
         Command::Git { .. } => "GIT_EXCHANGE",
+        Command::Materialize { .. } => "MATERIALIZE",
         Command::Reflog { .. } => "REFLOG",
         Command::Show { .. } => "SHOW",
         Command::Tag(_) => "TAG",
@@ -670,6 +679,24 @@ tree {}",
             }
         }
         Ok(())
+    }
+}
+
+fn materialize(
+    cli: &Cli,
+    revision: &ravel::selector::Revision,
+    into: &std::path::Path,
+) -> io::Result<()> {
+    let report = repository_at(cli)?.materialize(revision, into)?;
+    let mut out = io::stdout().lock();
+    if cli.json {
+        writeln!(out, "{}", json!({"schema":1,"materialized":report}))
+    } else {
+        writeln!(
+            out,
+            "Materialized {} files and {} directories from {}.",
+            report.files, report.directories, report.commit
+        )
     }
 }
 

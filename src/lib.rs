@@ -7,6 +7,7 @@ pub mod history;
 pub mod index;
 pub mod io;
 pub mod journal;
+pub mod materialize;
 pub mod merge;
 #[cfg(unix)]
 pub mod merge_state;

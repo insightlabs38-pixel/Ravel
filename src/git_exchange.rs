@@ -375,7 +375,9 @@ impl ImportReader<'_> {
                 for entry in tree.entries {
                     let mode = from_git_mode(entry.mode.kind())?;
                     let filename = utf8(entry.filename)?;
-                    if filename.contains('/') || !folded.insert(filename.to_lowercase()) {
+                    if filename.contains('/')
+                        || !folded.insert(crate::path::portable_spelling(filename))
+                    {
                         return Err(invalid(
                             "Git tree has a non-component or a case-colliding name",
                         ));
@@ -978,7 +980,7 @@ impl ExportWriter<'_> {
                 let mut folded = BTreeSet::new();
                 for item in items {
                     let name = utf8(&item.name)?;
-                    if name.contains('/') || !folded.insert(name.to_lowercase()) {
+                    if name.contains('/') || !folded.insert(crate::path::portable_spelling(name)) {
                         return Err(invalid(
                             "native tree has a non-component or case-aliased name",
                         ));

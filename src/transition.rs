@@ -35,7 +35,7 @@ pub fn between(old: &Files, new: &Files) -> io::Result<Vec<(RepoPath, Transition
             .chain(std::iter::once(full.len()))
         {
             let spelling = &full[..end];
-            let key = spelling.to_lowercase();
+            let key = crate::path::portable_spelling(spelling);
             match folded.entry(key) {
                 std::collections::btree_map::Entry::Occupied(entry) if *entry.get() != spelling => {
                     return invalid("case-aliased worktree paths require explicit handling");
