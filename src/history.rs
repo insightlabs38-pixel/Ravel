@@ -119,6 +119,18 @@ impl Repository {
         txn.execute_batch("DELETE FROM staged; DELETE FROM staged_removals;")
             .map_err(sql_error)?;
         index::bump(&txn)?;
+        crate::operations::record(
+            &txn,
+            uuid::Uuid::new_v4(),
+            crate::operations::Event {
+                kind: crate::operations::OperationKind::Commit,
+                subject: branch.as_str(),
+                from_branch: None,
+                before: previous,
+                after: id,
+                related: None,
+            },
+        )?;
         txn.commit().map_err(sql_error)?;
         Ok(id)
     }

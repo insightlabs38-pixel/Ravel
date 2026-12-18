@@ -10,6 +10,7 @@ pub mod merge;
 #[cfg(unix)]
 pub mod merge_state;
 pub mod object;
+pub mod operations;
 pub mod path;
 pub mod pool;
 pub mod refs;

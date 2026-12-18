@@ -117,6 +117,18 @@ impl Repository {
         }
         crate::journal::ensure_idle(&txn)?;
         install_branch(&txn, branch, proposed)?;
+        crate::operations::record(
+            &txn,
+            uuid::Uuid::new_v4(),
+            crate::operations::Event {
+                kind: crate::operations::OperationKind::Branch,
+                subject: branch.as_str(),
+                from_branch: None,
+                before: expected,
+                after: proposed,
+                related: None,
+            },
+        )?;
         txn.commit().map_err(sql_error)?;
         Ok(RefUpdate::Applied)
     }

@@ -15,7 +15,7 @@ use std::path::PathBuf;
 pub(crate) fn active_branch(c: &Connection) -> io::Result<BranchName> {
     match schema(c)? {
         1..=3 => "main".parse().map_err(io::Error::other),
-        4..=9 => {
+        4..=10 => {
             let name: String = c
                 .query_row(
                     "SELECT active_branch FROM workspace WHERE singleton=1",
@@ -44,10 +44,15 @@ pub struct SwitchPlan {
     pub new_tip: ObjectId,
     pub(crate) index_generation: i64,
     pub(crate) advance: bool,
+    pub(crate) reversal: Option<(uuid::Uuid, crate::operations::OperationKind)>,
     pub changes: Vec<(RepoPath, Transition)>,
 }
 
 impl SwitchPlan {
+    pub fn reversal_kind(&self) -> Option<crate::operations::OperationKind> {
+        self.reversal.map(|(_, kind)| kind)
+    }
+
     pub fn advances_branch(&self) -> bool {
         self.advance
     }
@@ -108,6 +113,7 @@ impl Repository {
             new_tip,
             index_generation,
             advance: false,
+            reversal: None,
             changes,
         })
     }
@@ -183,6 +189,18 @@ impl Repository {
             rusqlite::params![origin.as_str(), dest.as_str(), &new.0[..]],
         )
         .map_err(sql_error)?;
+        crate::operations::record(
+            &tx,
+            uuid::Uuid::new_v4(),
+            crate::operations::Event {
+                kind: crate::operations::OperationKind::Switch,
+                subject: dest.as_str(),
+                from_branch: Some(origin.as_str()),
+                before: old,
+                after: new,
+                related: None,
+            },
+        )?;
         tx.commit().map_err(sql_error)?;
         Ok(true)
     }

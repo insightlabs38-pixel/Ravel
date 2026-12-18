@@ -3,6 +3,7 @@ use crate::{
     format::Mode,
     index,
     object::ObjectId,
+    operations::{Event, OperationKind, record},
     refs::{BranchName, read_branch},
     repository::{Repository, database, sql_error},
     transition::Transition,
@@ -38,7 +39,7 @@ impl Repository {
         new_tip: ObjectId,
     ) -> io::Result<Uuid> {
         let _worktree = self.lock_worktree(true)?;
-        self.record_advance_locked(origin, old_tip, new_tip, None)
+        self.record_advance_locked(origin, old_tip, new_tip, None, None)
     }
 
     #[cfg(unix)]
@@ -48,6 +49,7 @@ impl Repository {
         old_tip: Option<ObjectId>,
         new_tip: ObjectId,
         merge: Option<Uuid>,
+        reversal: Option<(Uuid, OperationKind)>,
     ) -> io::Result<Uuid> {
         let mut db = database(&self.info().root.join(".ravel"), false)?;
         let tx = db.transaction().map_err(sql_error)?;
@@ -89,6 +91,7 @@ impl Repository {
             index_generation,
             changes,
             advance: true,
+            reversal,
         };
         self.persist_plan(plan, merge)
     }
@@ -116,6 +119,9 @@ impl Repository {
         let operation = merge.unwrap_or_else(Uuid::new_v4);
         if plan.advance {
             migrate_executor(&tx)?;
+            if plan.reversal.is_some() {
+                crate::operations::ensure_schema(&tx)?;
+            }
             if plan.changes.is_empty() {
                 crate::refs::install_branch(&tx, &plan.origin, plan.new_tip)?;
                 record_completion(&tx, &plan, operation, false)?;
@@ -124,14 +130,20 @@ impl Repository {
             }
         }
         let with_advance = schema(&tx)? >= 8;
-        let (sql, advance) = if with_advance {
+        let with_reversal = schema(&tx)? >= 10;
+        let (sql, advance) = if with_reversal {
+            (
+                "INSERT INTO switch_intent(singleton,operation,origin,destination,old_tip,new_tip,index_generation,path_count,advance,related,reversal) VALUES(1,?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+                Some(plan.advance),
+            )
+        } else if with_advance {
             ("INSERT INTO switch_intent(singleton,operation,origin,destination,old_tip,new_tip,index_generation,path_count,advance)
                 VALUES(1,?1,?2,?3,?4,?5,?6,?7,?8)", Some(plan.advance))
         } else {
             ("INSERT INTO switch_intent(singleton,operation,origin,destination,old_tip,new_tip,index_generation,path_count)
                 VALUES(1,?1,?2,?3,?4,?5,?6,?7)", None)
         };
-        let args: [&dyn rusqlite::ToSql; 8] = [
+        let args: [&dyn rusqlite::ToSql; 10] = [
             &operation.to_string(),
             &plan.origin.as_str(),
             &plan.destination.as_str(),
@@ -140,9 +152,20 @@ impl Repository {
             &plan.index_generation(),
             &plan.changes.len(),
             &advance,
+            &plan.reversal.map(|(id, _)| id.to_string()),
+            &plan.reversal.map(|(_, kind)| kind as u8),
         ];
-        tx.execute(sql, &args[..if with_advance { 8 } else { 7 }])
-            .map_err(sql_error)?;
+        tx.execute(
+            sql,
+            &args[..if with_reversal {
+                10
+            } else if with_advance {
+                8
+            } else {
+                7
+            }],
+        )
+        .map_err(sql_error)?;
         let mut insert = tx
             .prepare("INSERT INTO switch_paths VALUES(?1,?2,?3,?4,?5,?6,?7)")
             .map_err(sql_error)?;
@@ -176,14 +199,17 @@ impl Repository {
             return Ok(None);
         }
         let select = match schema(&tx)? {
-            8.. => {
-                "SELECT operation,origin,destination,old_tip,new_tip,index_generation,path_count,applying,advance FROM switch_intent WHERE singleton=1"
+            10.. => {
+                "SELECT operation,origin,destination,old_tip,new_tip,index_generation,path_count,applying,advance,related,reversal FROM switch_intent WHERE singleton=1"
+            }
+            8..=9 => {
+                "SELECT operation,origin,destination,old_tip,new_tip,index_generation,path_count,applying,advance,NULL,NULL FROM switch_intent WHERE singleton=1"
             }
             6..=7 => {
-                "SELECT operation,origin,destination,old_tip,new_tip,index_generation,path_count,applying,0 FROM switch_intent WHERE singleton=1"
+                "SELECT operation,origin,destination,old_tip,new_tip,index_generation,path_count,applying,0,NULL,NULL FROM switch_intent WHERE singleton=1"
             }
             _ => {
-                "SELECT operation,origin,destination,old_tip,new_tip,index_generation,path_count,0,0 FROM switch_intent WHERE singleton=1"
+                "SELECT operation,origin,destination,old_tip,new_tip,index_generation,path_count,0,0,NULL,NULL FROM switch_intent WHERE singleton=1"
             }
         };
         let header = tx
@@ -198,6 +224,8 @@ impl Repository {
                     r.get::<_, usize>(6)?,
                     r.get::<_, u8>(7)?,
                     r.get::<_, u8>(8)?,
+                    r.get::<_, Option<String>>(9)?,
+                    r.get::<_, Option<u8>>(10)?,
                 ))
             })
             .optional()
@@ -212,6 +240,8 @@ impl Repository {
             path_count,
             phase,
             advance,
+            related,
+            reversal,
         )) = header
         else {
             return Ok(None);
@@ -267,6 +297,18 @@ impl Repository {
                     0 => false,
                     1 => true,
                     _ => return invalid("invalid ref advancement mode"),
+                },
+                reversal: match (related, reversal, advance) {
+                    (None, None, _) => None,
+                    (Some(id), Some(kind @ (6 | 7)), 1) => Some((
+                        Uuid::parse_str(&id).map_err(io::Error::other)?,
+                        if kind == 6 {
+                            OperationKind::Undo
+                        } else {
+                            OperationKind::Redo
+                        },
+                    )),
+                    _ => return invalid("invalid reversal receipt in switch journal"),
                 },
                 changes,
             },
@@ -358,6 +400,37 @@ pub(crate) fn migrate_executor(tx: &rusqlite::Transaction<'_>) -> io::Result<()>
     Ok(())
 }
 
+pub(crate) fn ensure_merge_schema(tx: &rusqlite::Transaction<'_>) -> io::Result<()> {
+    ensure_journal_schema(tx)?;
+    migrate_executor(tx)?;
+    if schema(tx)? < 9 {
+        tx.execute_batch(
+            "CREATE TABLE merge_draft(
+                    singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+                    operation TEXT NOT NULL UNIQUE, branch TEXT NOT NULL,
+                    base BLOB NOT NULL CHECK(length(base)=32),
+                    ours BLOB NOT NULL CHECK(length(ours)=32),
+                    theirs BLOB NOT NULL CHECK(length(theirs)=32),
+                    generation INTEGER NOT NULL CHECK(generation>=0),
+                    path_count INTEGER NOT NULL CHECK(path_count BETWEEN 1 AND 1000000)
+                 ) STRICT;
+                 CREATE TABLE merge_choices(
+                    operation TEXT NOT NULL REFERENCES merge_draft(operation) ON DELETE CASCADE,
+                    path TEXT NOT NULL,
+                    kind INTEGER NOT NULL CHECK(kind BETWEEN 1 AND 4),
+                    base BLOB CHECK(base IS NULL OR length(base)=33),
+                    ours BLOB CHECK(ours IS NULL OR length(ours)=33),
+                    theirs BLOB CHECK(theirs IS NULL OR length(theirs)=33),
+                    choice INTEGER CHECK(choice IS NULL OR choice BETWEEN 1 AND 3),
+                    PRIMARY KEY(operation,path)
+                 ) WITHOUT ROWID, STRICT;
+                 PRAGMA user_version=9;",
+        )
+        .map_err(sql_error)?;
+    }
+    Ok(())
+}
+
 fn record_completion(
     tx: &rusqlite::Transaction<'_>,
     plan: &SwitchPlan,
@@ -369,6 +442,23 @@ fn record_completion(
         params![plan.origin.as_str(),plan.destination.as_str(),&plan.new_tip.0[..],operation.to_string(),
             plan.old_tip.map(|id| id.0.to_vec()),cleanup,plan.advance],
     ).map_err(sql_error)?;
+    let (related, kind) = match plan.reversal {
+        Some((related, kind)) => (Some(related), kind),
+        None if plan.advance => (None, OperationKind::Merge),
+        None => (None, OperationKind::Switch),
+    };
+    record(
+        tx,
+        operation,
+        Event {
+            kind,
+            subject: plan.destination.as_str(),
+            from_branch: (!plan.advance).then_some(plan.origin.as_str()),
+            before: plan.old_tip,
+            after: plan.new_tip,
+            related,
+        },
+    )?;
     Ok(())
 }
 

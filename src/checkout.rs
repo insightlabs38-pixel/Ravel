@@ -731,4 +731,51 @@ mod tests {
         assert!(reopened.pending_switch().unwrap().is_none());
         assert!(!root.join(format!(".ravel/switch-{operation}")).exists());
     }
+    #[test]
+    fn undo_receipt_is_atomic_with_its_ref_and_recovers_once() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let (repo, switch) = fixture(root);
+        assert!(repo.cancel_prepared_switch(switch).unwrap());
+        let old = repo.operations(1).unwrap().remove(0);
+        assert_eq!(old.kind, crate::operations::OperationKind::Commit);
+        let reversal = repo
+            .prepare_reversal(
+                old.id,
+                false,
+                Identity {
+                    name: b"A".to_vec(),
+                    email: b"a@example.test".to_vec(),
+                    seconds: 2,
+                    offset_minutes: 0,
+                },
+            )
+            .unwrap();
+        cut(root, reversal.operation, "before-commit", 0);
+        let reopened = Repository::open(root).unwrap();
+        assert!(reopened.operation(reversal.operation).unwrap().is_none());
+        assert_eq!(
+            reopened.read_branch(&"topic".parse().unwrap()).unwrap(),
+            Some(old.after)
+        );
+        reopened.apply_pending_switch(reversal.operation).unwrap();
+        reopened.apply_pending_switch(reversal.operation).unwrap();
+        let row = reopened.operation(reversal.operation).unwrap().unwrap();
+        assert_eq!(row.kind, crate::operations::OperationKind::Undo);
+        assert_eq!(row.related, Some(old.id));
+        assert_eq!(row.after, reversal.commit);
+        assert_eq!(
+            reopened
+                .operations(20)
+                .unwrap()
+                .iter()
+                .filter(|op| op.id == row.id)
+                .count(),
+            1
+        );
+        assert_eq!(
+            fs::read(root.join("keep")).unwrap(),
+            b"unrelated local edits"
+        );
+    }
 }

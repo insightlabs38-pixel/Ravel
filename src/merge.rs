@@ -329,7 +329,7 @@ impl Repository {
             }
         };
         let operation = if let Some(draft) = draft {
-            self.record_advance_locked(&plan.branch, plan.ours, result, Some(draft))?
+            self.record_advance_locked(&plan.branch, plan.ours, result, Some(draft), None)?
         } else {
             self.record_advance_intent(&plan.branch, plan.ours, result)?
         };

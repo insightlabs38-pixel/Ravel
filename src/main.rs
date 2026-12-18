@@ -104,6 +104,17 @@ enum Command {
         #[arg(long)]
         all_parents: bool,
     },
+    /// Inspect or reverse a recorded repository operation.
+    Op {
+        #[command(subcommand)]
+        command: OpCommand,
+    },
+    /// Show audited changes to one branch tip.
+    Reflog {
+        branch: Option<ravel::refs::BranchName>,
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
     /// Merge a commit or recover a pending merge.
     Merge(MergeArgs),
     /// Print all maximal common ancestors of two revisions.
@@ -111,6 +122,37 @@ enum Command {
         left: ravel::selector::Revision,
         right: ravel::selector::Revision,
     },
+}
+
+#[derive(Subcommand)]
+enum OpCommand {
+    /// List recent successful operations.
+    Log {
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
+    /// Inspect a recorded operation.
+    Show { id: uuid::Uuid },
+    /// Create a compensating commit for an eligible active-tip operation.
+    Undo {
+        id: uuid::Uuid,
+        #[arg(long)]
+        author_name: Option<String>,
+        #[arg(long)]
+        author_email: Option<String>,
+    },
+    /// Restore the prior content by compensating for the specified undo.
+    Redo {
+        id: uuid::Uuid,
+        #[arg(long)]
+        author_name: Option<String>,
+        #[arg(long)]
+        author_email: Option<String>,
+    },
+    /// Finish an interrupted reversal.
+    Resume,
+    /// Cancel a reversal only before file application begins.
+    Abort,
 }
 
 #[derive(Args)]
@@ -215,6 +257,8 @@ fn main() -> ExitCode {
         ),
         Command::MergeBase { left, right } => merge_base(&cli, left, right),
         Command::Merge(args) => merge(&cli, args),
+        Command::Op { command } => operation(&cli, command),
+        Command::Reflog { branch, limit } => reflog(&cli, branch.as_ref(), *limit),
         Command::Tag(args) => tag(&cli, args),
         Command::Show { revision, stat } => show(&cli, revision, *stat),
         Command::Diff {
@@ -238,6 +282,8 @@ fn main() -> ExitCode {
         Command::Log { .. } => "LOG",
         Command::MergeBase { .. } => "MERGE_BASE",
         Command::Merge(_) => "MERGE",
+        Command::Op { .. } => "OPERATION",
+        Command::Reflog { .. } => "REFLOG",
         Command::Show { .. } => "SHOW",
         Command::Tag(_) => "TAG",
         Command::Diff { .. } => "DIFF",
@@ -541,6 +587,145 @@ tree {}",
     }
 }
 
+fn operation(cli: &Cli, command: &OpCommand) -> io::Result<()> {
+    let repo = repository_at(cli)?;
+    match command {
+        OpCommand::Log { limit } => print_operations(cli, &repo.operations(*limit)?),
+        OpCommand::Show { id } => {
+            let found = repo.operation(*id)?.ok_or_else(|| {
+                io::Error::new(io::ErrorKind::NotFound, "operation does not exist")
+            })?;
+            if cli.json {
+                writeln!(
+                    io::stdout().lock(),
+                    "{}",
+                    json!({"schema":1,"operation":operation_json(&found)})
+                )
+            } else {
+                print_operations(cli, &[found])
+            }
+        }
+        _ => reverse_operation(cli, &repo, command),
+    }
+}
+
+fn reflog(cli: &Cli, branch: Option<&ravel::refs::BranchName>, limit: usize) -> io::Result<()> {
+    let repo = repository_at(cli)?;
+    let current;
+    let selected = match branch {
+        Some(branch) => branch,
+        None => {
+            current = repo.current_branch()?;
+            &current
+        }
+    };
+    print_operations(cli, &repo.reflog(selected, limit)?)
+}
+
+fn operation_json(value: &ravel::operations::Operation) -> serde_json::Value {
+    json!({"id":value.id,"kind":value.kind,"subject":value.subject,"from_branch":value.from_branch,
+        "before":value.before.map(|id|id.to_string()),"after":value.after.to_string(),
+        "related":value.related,"recorded_seconds":value.recorded_seconds})
+}
+
+fn print_operations(cli: &Cli, values: &[ravel::operations::Operation]) -> io::Result<()> {
+    let mut out = io::stdout().lock();
+    if cli.json {
+        let values: Vec<_> = values.iter().map(operation_json).collect();
+        return writeln!(out, "{}", json!({"schema":1,"operations":values}));
+    }
+    for event in values {
+        write!(out, "{} {:?} {}", event.id, event.kind, event.subject)?;
+        if let Some(before) = event.before {
+            write!(out, " {before} ->")?;
+        }
+        writeln!(out, " {}", event.after)?;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn reverse_operation(cli: &Cli, repo: &Repository, command: &OpCommand) -> io::Result<()> {
+    if matches!(command, OpCommand::Abort) {
+        let pending = repo
+            .pending_switch()?
+            .filter(|op| op.plan.reversal_kind().is_some())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no pending reversal"))?;
+        if !repo.cancel_prepared_switch(pending.operation)? {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "applying reversal cannot be aborted; use op resume",
+            ));
+        }
+        let mut out = io::stdout().lock();
+        return if cli.json {
+            writeln!(
+                out,
+                "{}",
+                json!({"schema":1,"operation":pending.operation,"action":"cancelled"})
+            )
+        } else {
+            writeln!(out, "cancelled operation {}", pending.operation)
+        };
+    }
+    let (id, commit) = match command {
+        OpCommand::Undo {
+            id,
+            author_name,
+            author_email,
+        }
+        | OpCommand::Redo {
+            id,
+            author_name,
+            author_email,
+        } => {
+            let reply = repo.prepare_reversal(
+                *id,
+                matches!(command, OpCommand::Redo { .. }),
+                identity(author_name.as_deref(), author_email.as_deref())?,
+            )?;
+            (reply.operation, reply.commit)
+        }
+        OpCommand::Resume => {
+            let pending = repo
+                .pending_switch()?
+                .filter(|op| op.plan.reversal_kind().is_some())
+                .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no pending reversal"))?;
+            (pending.operation, pending.plan.new_tip)
+        }
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "expected a reversal command",
+            ));
+        }
+    };
+    repo.apply_pending_switch(id).map_err(|err| {
+        io::Error::new(
+            err.kind(),
+            format!("operation {id}: {err}; retry with op resume"),
+        )
+    })?;
+    let mut out = io::stdout().lock();
+    if cli.json {
+        writeln!(
+            out,
+            "{}",
+            json!({"schema":1,"operation":id,"commit":commit.to_string()})
+        )
+    } else {
+        writeln!(out, "operation {id}: committed {commit}")
+    }
+}
+
+#[cfg(not(unix))]
+fn reverse_operation(_: &Cli, _: &Repository, _: &OpCommand) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "operation reversal is not supported on this platform",
+    ))
+}
+
 fn merge(cli: &Cli, args: &MergeArgs) -> io::Result<()> {
     let repo = repository_at(cli)?;
     if args.preview {
@@ -596,7 +781,9 @@ fn merge_conflict_json(c: &ravel::merge::Conflict) -> serde_json::Value {
 fn merge_unix(cli: &Cli, args: &MergeArgs, repo: &Repository) -> io::Result<()> {
     use ravel::{merge::StartedMerge, merge_state::Choice};
     let draft = repo.pending_merge()?;
-    let intent = repo.pending_switch()?.filter(|p| p.plan.advances_branch());
+    let intent = repo
+        .pending_switch()?
+        .filter(|p| p.plan.advances_branch() && p.plan.reversal_kind().is_none());
     if args.message.is_some() && args.target.is_none() && !args.proceed {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -1118,6 +1305,12 @@ fn switch(cli: &Cli, args: &SwitchArgs) -> io::Result<()> {
         let Some(pending) = pending else {
             return Err(io::Error::new(io::ErrorKind::NotFound, "no pending switch"));
         };
+        if pending.plan.reversal_kind().is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "this is an operation reversal; use op resume",
+            ));
+        }
         if pending.plan.advances_branch() {
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,

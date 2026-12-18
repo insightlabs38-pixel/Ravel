@@ -79,6 +79,18 @@ impl Repository {
         {
             return Err(duplicate());
         }
+        crate::operations::record(
+            &txn,
+            uuid::Uuid::new_v4(),
+            crate::operations::Event {
+                kind: crate::operations::OperationKind::Tag,
+                subject: name.as_str(),
+                from_branch: None,
+                before: None,
+                after: id,
+                related: None,
+            },
+        )?;
         txn.commit().map_err(sql_error)?;
         Ok(TagRef {
             name: name.clone(),

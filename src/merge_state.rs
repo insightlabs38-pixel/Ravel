@@ -64,33 +64,7 @@ impl Repository {
                 "commit or unstage changes before merging",
             ));
         }
-        crate::journal::ensure_journal_schema(&tx)?;
-        crate::journal::migrate_executor(&tx)?;
-        if schema(&tx)? < 9 {
-            tx.execute_batch(
-                "CREATE TABLE merge_draft(
-                    singleton INTEGER PRIMARY KEY CHECK(singleton=1),
-                    operation TEXT NOT NULL UNIQUE, branch TEXT NOT NULL,
-                    base BLOB NOT NULL CHECK(length(base)=32),
-                    ours BLOB NOT NULL CHECK(length(ours)=32),
-                    theirs BLOB NOT NULL CHECK(length(theirs)=32),
-                    generation INTEGER NOT NULL CHECK(generation>=0),
-                    path_count INTEGER NOT NULL CHECK(path_count BETWEEN 1 AND 1000000)
-                 ) STRICT;
-                 CREATE TABLE merge_choices(
-                    operation TEXT NOT NULL REFERENCES merge_draft(operation) ON DELETE CASCADE,
-                    path TEXT NOT NULL,
-                    kind INTEGER NOT NULL CHECK(kind BETWEEN 1 AND 4),
-                    base BLOB CHECK(base IS NULL OR length(base)=33),
-                    ours BLOB CHECK(ours IS NULL OR length(ours)=33),
-                    theirs BLOB CHECK(theirs IS NULL OR length(theirs)=33),
-                    choice INTEGER CHECK(choice IS NULL OR choice BETWEEN 1 AND 3),
-                    PRIMARY KEY(operation,path)
-                 ) WITHOUT ROWID, STRICT;
-                 PRAGMA user_version=9;",
-            )
-            .map_err(sql_error)?;
-        }
+        crate::journal::ensure_merge_schema(&tx)?;
         let operation = Uuid::new_v4();
         let ours = plan
             .ours
