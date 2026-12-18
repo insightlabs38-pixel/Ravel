@@ -7,3 +7,5 @@ The `clean_standalone_workflow_with_exchange_and_exact_snapshot` fixture exercis
 Git exchange scope: see [Git exchange](GIT_EXCHANGE.md). Native switch/merge application and undo/redo are currently qualified only on Unix. Windows supports metadata-only switching, merge preview and the portable native subset; it does not rewrite diverged workspace files. Materialization uses a new directory, rejects unsupported modes and colliding names, and never changes the source workspace. A failed materialization is marked incomplete rather than silently accepted.
 
 The gate is not a release or a claim that every planned VCS feature exists. Long-tail patch application, rebase/cherry-pick, automatic conflict markers, nonportable path checkout, destructive reclamation, and remote bridging are outside this checkpoint.
+
+Verified from fresh source checkout at `f9f0950221c513beafbc561ce137d016437fec560d8cb0d9ee3600b509eeb9e5`: 73 Linux x86-64 tests passed, strict Clippy and rustfmt passed, clean checkout preserved. The updated hosted four-platform run is independent from this local gate.

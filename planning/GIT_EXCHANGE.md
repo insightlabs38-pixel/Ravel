@@ -7,3 +7,14 @@ The Rust Gitoxide adapter operates on objects and refs locally and does not run 
 Import publishes refs and mappings in one SQLite transaction. If decoding fails after the destination is initialized it keeps an otherwise empty repository with no imported refs; it does not silently overwrite it on retry. Export keeps an explicit incomplete marker on an interrupted destination and never overwrites a previously existing destination. Re-run with a new destination after inspecting a failure.
 
 The independent packed fixture tests exact Git refs on both sides, a real two-parent merge, annotated and lightweight tags, differing timezone offsets, executable mode, binary bytes and `git fsck --full --strict`. The separate fixture removes Git from PATH and still round-trips through the Rust adapter.
+
+## Local performance receipts
+
+Rust 1.85.1 optimized binary on the Linux x86-64 development runner, Git 2.56.1, three independent fresh destinations per corpus. All exports matched selected ref IDs and passed strict Git verification. These are small-corpus receipts, not platform-wide expectations.
+
+| Corpus | Selected commits / mapped objects | Import median / max RSS | Export median / max RSS |
+|---|---:|---:|---:|
+| Seeded 16-file history | 96 / 303 | 0.086 s / 11.7 MiB | 0.181 s / 10.8 MiB |
+| [µEmacs](https://github.com/torvalds/uemacs) master `325a8e97973729da7d288e6deb49b36afa0b252a`, two local branches | 245 / 1,620 | 0.250 s / 16.8 MiB | 0.349 s / 10.3 MiB |
+
+The real input pack was approximately 1,000 KiB; its 58 nonlocal refs were counted but not imported. Measured RSS is OS per-child high-water accounting and includes startup. Reproduce with `python3 tests/bench/git_roundtrip.py --ravel target/release/ravel`, adding `--git-source PATH` for a local real corpus.
