@@ -67,37 +67,42 @@ impl Repository {
 }
 
 fn locate_file(repo: &Repository, tip: ObjectId, path: &RepoPath) -> io::Result<(Mode, ObjectId)> {
-    let MetadataObject::Commit(commit) = repo.pool().get_metadata(tip, Kind::Commit)? else {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "expected a Commit",
-        ));
-    };
-    let mut tree = commit.root;
-    let mut parts = path.as_str().split('/').peekable();
-    let not_found = || {
+    let commit = crate::history::load_commit(repo, tip)?;
+    tree_entry(repo, commit.root, path)?.ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::NotFound,
             "path is not tracked by the source branch",
         )
-    };
+    })
+}
+
+pub(crate) fn tree_entry(
+    repo: &Repository,
+    mut tree: ObjectId,
+    path: &RepoPath,
+) -> io::Result<Option<(Mode, ObjectId)>> {
+    let mut parts = path.as_str().split('/').peekable();
     for depth in 1..=256 {
-        let part = parts.next().ok_or_else(not_found)?;
+        let Some(part) = parts.next() else {
+            return Ok(None);
+        };
         let MetadataObject::Tree(entries) = repo.pool().get_metadata(tree, Kind::Tree)? else {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "expected a Tree",
             ));
         };
-        let offset = entries
-            .binary_search_by(|entry| entry.name.as_slice().cmp(part.as_bytes()))
-            .map_err(|_| not_found())?;
+        let Ok(offset) =
+            entries.binary_search_by(|entry| entry.name.as_slice().cmp(part.as_bytes()))
+        else {
+            return Ok(None);
+        };
         let entry = &entries[offset];
         if parts.peek().is_none() {
-            return Ok((entry.mode, entry.child));
+            return Ok(Some((entry.mode, entry.child)));
         }
         if entry.mode != Mode::Directory {
-            return Err(not_found());
+            return Ok(None);
         }
         if depth == 256 {
             break;
@@ -106,7 +111,7 @@ fn locate_file(repo: &Repository, tip: ObjectId, path: &RepoPath) -> io::Result<
     }
     Err(io::Error::new(
         io::ErrorKind::InvalidInput,
-        "restore path exceeds depth 256",
+        "tree path exceeds depth 256",
     ))
 }
 

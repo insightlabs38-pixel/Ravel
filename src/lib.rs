@@ -1,6 +1,7 @@
 pub mod context;
 pub mod diff;
 pub mod format;
+pub mod graph;
 pub mod history;
 pub mod index;
 pub mod io;

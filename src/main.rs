@@ -93,10 +93,21 @@ enum Command {
         #[arg(long)]
         from: Option<ravel::refs::BranchName>,
     },
-    /// Show the first-parent history of the active branch.
+    /// Show first-parent history, or walk all parents of a selected revision.
     Log {
         #[arg(long, default_value_t = 20)]
         limit: usize,
+        #[arg(long)]
+        from: Option<ravel::selector::Revision>,
+        #[arg(long)]
+        path: Option<ravel::path::RepoPath>,
+        #[arg(long)]
+        all_parents: bool,
+    },
+    /// Print all maximal common ancestors of two revisions.
+    MergeBase {
+        left: ravel::selector::Revision,
+        right: ravel::selector::Revision,
     },
 }
 
@@ -152,7 +163,21 @@ fn main() -> ExitCode {
             author_name.as_deref(),
             author_email.as_deref(),
         ),
-        Command::Log { limit } => log(&cli, *limit),
+        Command::Log {
+            limit,
+            from,
+            path,
+            all_parents,
+        } => log(
+            &cli,
+            ravel::graph::HistoryQuery {
+                start: from.as_ref(),
+                path: path.as_ref(),
+                all_parents: *all_parents,
+                limit: *limit,
+            },
+        ),
+        Command::MergeBase { left, right } => merge_base(&cli, left, right),
         Command::Tag(args) => tag(&cli, args),
         Command::Show { revision, stat } => show(&cli, revision, *stat),
         Command::Diff {
@@ -174,6 +199,7 @@ fn main() -> ExitCode {
         Command::Unstage { .. } => "INDEX_UNSTAGE",
         Command::Commit { .. } => "COMMIT",
         Command::Log { .. } => "LOG",
+        Command::MergeBase { .. } => "MERGE_BASE",
         Command::Show { .. } => "SHOW",
         Command::Tag(_) => "TAG",
         Command::Diff { .. } => "DIFF",
@@ -477,10 +503,27 @@ tree {}",
     }
 }
 
-fn log(cli: &Cli, limit: usize) -> io::Result<()> {
+fn merge_base(
+    cli: &Cli,
+    left: &ravel::selector::Revision,
+    right: &ravel::selector::Revision,
+) -> io::Result<()> {
+    let bases = repository_at(cli)?.merge_bases(left, right)?;
+    let mut out = io::stdout().lock();
+    if cli.json {
+        let bases: Vec<_> = bases.iter().map(ToString::to_string).collect();
+        writeln!(out, "{}", json!({"schema":1,"bases":bases}))
+    } else {
+        for id in bases {
+            writeln!(out, "{id}")?;
+        }
+        Ok(())
+    }
+}
+
+fn log(cli: &Cli, query: ravel::graph::HistoryQuery<'_>) -> io::Result<()> {
     let repo = repository_at(cli)?;
-    let branch = repo.current_branch()?;
-    let history = repo.first_parent_log(&branch, limit)?;
+    let history = repo.history(query)?;
     let mut out = io::stdout().lock();
     if cli.json {
         let records: Vec<_> = history.iter().map(|(id, c)| {

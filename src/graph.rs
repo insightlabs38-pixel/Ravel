@@ -1,0 +1,217 @@
+//! Bounded commit-DAG queries. Parent order is semantic; timestamps never
+//! determine ancestry or which common ancestor is best.
+use crate::{
+    format::Commit,
+    history::load_commit,
+    object::ObjectId,
+    path::RepoPath,
+    refs::read_branch,
+    repository::{Repository, database, sql_error},
+    selector::{Revision, resolve},
+    workspace::active_branch,
+};
+use std::{
+    collections::{HashMap, HashSet},
+    io,
+};
+
+const WALK_NODES: usize = 100_000;
+const WALK_EDGES: usize = 1_000_000;
+
+#[derive(Clone, Copy)]
+pub struct HistoryQuery<'a> {
+    pub start: Option<&'a Revision>,
+    pub path: Option<&'a RepoPath>,
+    pub all_parents: bool,
+    pub limit: usize,
+}
+
+impl Repository {
+    pub fn history(&self, query: HistoryQuery<'_>) -> io::Result<Vec<(ObjectId, Commit)>> {
+        let mut db = database(&self.info().root.join(".ravel"), false)?;
+        let tx = db.transaction().map_err(sql_error)?;
+        let start = match query.start {
+            Some(revision) => Some(resolve(self, &tx, revision)?),
+            None => read_branch(&tx, &active_branch(&tx)?)?,
+        };
+        tx.commit().map_err(sql_error)?;
+        self.walk_history(start, query.path, query.all_parents, query.limit)
+    }
+
+    pub(crate) fn walk_history(
+        &self,
+        start: Option<ObjectId>,
+        path: Option<&RepoPath>,
+        all_parents: bool,
+        limit: usize,
+    ) -> io::Result<Vec<(ObjectId, Commit)>> {
+        if limit > 10_000 {
+            return Err(limit_exceeded("log limit cannot exceed 10000"));
+        }
+        let mut pending: Vec<_> = start.into_iter().collect();
+        let mut seen: HashSet<_> = pending.iter().copied().collect();
+        let mut roots = HashMap::new();
+        let mut paths = HashMap::new();
+        let mut history = Vec::new();
+        let mut edges = 0;
+        let mut output = 0;
+        while history.len() < limit {
+            let Some(id) = pending.pop() else {
+                break;
+            };
+            let commit = load_commit(self, id)?;
+            let parents = if all_parents {
+                &commit.parents[..]
+            } else {
+                commit.parents.get(..1).unwrap_or(&[])
+            };
+            edges += parents.len();
+            if edges > WALK_EDGES {
+                return Err(limit_exceeded("history exceeds parent edge budget"));
+            }
+            let include = if let Some(path) = path {
+                let here = lookup(self, &mut paths, commit.root, path)?;
+                if parents.is_empty() {
+                    here.is_some()
+                } else {
+                    let mut differs = false;
+                    for parent in parents {
+                        let root = if let Some(root) = roots.get(parent) {
+                            *root
+                        } else {
+                            if roots.len() >= WALK_NODES {
+                                return Err(limit_exceeded("path history exceeds tree budget"));
+                            }
+                            let root = load_commit(self, *parent)?.root;
+                            roots.insert(*parent, root);
+                            root
+                        };
+                        if here != lookup(self, &mut paths, root, path)? {
+                            differs = true;
+                            break;
+                        }
+                    }
+                    differs
+                }
+            } else {
+                true
+            };
+            if include {
+                output += commit.message.len()
+                    + commit.author.name.len()
+                    + commit.author.email.len()
+                    + commit.committer.name.len()
+                    + commit.committer.email.len()
+                    + commit.parents.len() * 32
+                    + 64;
+                if output > 64 << 20 {
+                    return Err(limit_exceeded(
+                        "log exceeds output limit; choose a smaller --limit",
+                    ));
+                }
+            }
+            for &parent in parents.iter().rev() {
+                if !seen.contains(&parent) {
+                    if seen.len() >= WALK_NODES {
+                        return Err(limit_exceeded("history exceeds commit budget"));
+                    }
+                    seen.insert(parent);
+                    pending.push(parent);
+                }
+            }
+            if include {
+                history.push((id, commit));
+            }
+        }
+        Ok(history)
+    }
+
+    /// Return every maximal shared ancestor. Multiple bases are not silently
+    /// collapsed to an arbitrary one.
+    pub fn merge_bases(&self, left: &Revision, right: &Revision) -> io::Result<Vec<ObjectId>> {
+        let mut db = database(&self.info().root.join(".ravel"), false)?;
+        let tx = db.transaction().map_err(sql_error)?;
+        let left = resolve(self, &tx, left)?;
+        let right = resolve(self, &tx, right)?;
+        tx.commit().map_err(sql_error)?;
+        self.commit_merge_bases(left, right)
+    }
+
+    pub(crate) fn commit_merge_bases(
+        &self,
+        left: ObjectId,
+        right: ObjectId,
+    ) -> io::Result<Vec<ObjectId>> {
+        let mut graph = HashMap::new();
+        let mut edges = 0;
+        let first = reachable(self, left, &mut graph, &mut edges)?;
+        let second = reachable(self, right, &mut graph, &mut edges)?;
+        let mut shared: HashSet<_> = first.intersection(&second).copied().collect();
+        // The shared set is ancestor-closed. Marking direct parents of all
+        // its members suffices to remove every non-maximal common ancestor.
+        let covered: HashSet<_> = shared
+            .iter()
+            .flat_map(|id| graph[id].iter().copied())
+            .collect();
+        shared.retain(|id| !covered.contains(id));
+        let mut result: Vec<_> = shared.into_iter().collect();
+        result.sort_unstable();
+        Ok(result)
+    }
+}
+
+type Entry = Option<(crate::format::Mode, ObjectId)>;
+
+fn lookup(
+    repo: &Repository,
+    paths: &mut HashMap<ObjectId, Entry>,
+    root: ObjectId,
+    path: &RepoPath,
+) -> io::Result<Entry> {
+    if let Some(&value) = paths.get(&root) {
+        return Ok(value);
+    }
+    if paths.len() >= WALK_NODES {
+        return Err(limit_exceeded("path history exceeds tree budget"));
+    }
+    let found = crate::restore::tree_entry(repo, root, path)?;
+    paths.insert(root, found);
+    Ok(found)
+}
+
+fn reachable(
+    repo: &Repository,
+    start: ObjectId,
+    graph: &mut HashMap<ObjectId, Vec<ObjectId>>,
+    edges: &mut usize,
+) -> io::Result<HashSet<ObjectId>> {
+    let mut pending = vec![start];
+    let mut reached = HashSet::from([start]);
+    while let Some(id) = pending.pop() {
+        let capacity = graph.len() < WALK_NODES;
+        if let std::collections::hash_map::Entry::Vacant(entry) = graph.entry(id) {
+            if !capacity {
+                return Err(limit_exceeded("ancestry exceeds commit budget"));
+            }
+            let parents = load_commit(repo, id)?.parents;
+            *edges += parents.len();
+            if *edges > WALK_EDGES {
+                return Err(limit_exceeded("ancestry exceeds edge budget"));
+            }
+            entry.insert(parents);
+        }
+        for &parent in &graph[&id] {
+            if reached.insert(parent) {
+                if reached.len() > WALK_NODES {
+                    return Err(limit_exceeded("ancestry exceeds commit budget"));
+                }
+                pending.push(parent);
+            }
+        }
+    }
+    Ok(reached)
+}
+
+fn limit_exceeded(message: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, message)
+}
