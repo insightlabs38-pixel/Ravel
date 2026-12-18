@@ -27,17 +27,51 @@ enum Command {
     Root,
     /// Initialize a native repository in an existing directory.
     Init,
+    /// Stage explicit repository-root-relative regular files.
+    Add {
+        #[arg(required = true)]
+        paths: Vec<ravel::path::RepoPath>,
+    },
+    /// Commit explicitly staged files to the initial branch.
+    Commit {
+        #[arg(short, long)]
+        message: String,
+        #[arg(long)]
+        author_name: Option<String>,
+        #[arg(long)]
+        author_email: Option<String>,
+    },
+    /// Show the first-parent history of the initial branch.
+    Log {
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
 }
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
-    let result = match cli.command {
+    let result = match &cli.command {
         Command::Root => print_roots(&cli),
         Command::Init => init(&cli),
+        Command::Add { paths } => add(&cli, paths.clone()),
+        Command::Commit {
+            message,
+            author_name,
+            author_email,
+        } => commit(
+            &cli,
+            message,
+            author_name.as_deref(),
+            author_email.as_deref(),
+        ),
+        Command::Log { limit } => log(&cli, *limit),
     };
     let code = match cli.command {
         Command::Root => "ROOT_DISCOVERY",
         Command::Init => "REPOSITORY_INIT",
+        Command::Add { .. } => "INDEX_ADD",
+        Command::Commit { .. } => "COMMIT",
+        Command::Log { .. } => "LOG",
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -53,7 +87,11 @@ fn main() -> ExitCode {
             } else {
                 let _ = writeln!(stderr, "ravel: {e}");
             }
-            ExitCode::from(1)
+            ExitCode::from(match e.kind() {
+                io::ErrorKind::InvalidInput => 2,
+                io::ErrorKind::WouldBlock => 3,
+                _ => 1,
+            })
         }
     }
 }
@@ -126,5 +164,97 @@ fn init(cli: &Cli) -> io::Result<()> {
             repo.info().id,
             repo.info().default_branch
         )
+    }
+}
+
+fn repository_at(cli: &Cli) -> io::Result<Repository> {
+    let at = match &cli.at {
+        Some(at) => at.clone(),
+        None => std::env::current_dir()?,
+    };
+    let root = Roots::discover(&at)?
+        .repository
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no enclosing Ravel repository"))?;
+    Repository::open(&root)
+}
+
+fn add(cli: &Cli, paths: Vec<ravel::path::RepoPath>) -> io::Result<()> {
+    let repository = repository_at(cli)?;
+    let entries = repository.stage_files(paths)?;
+    let mut out = io::stdout().lock();
+    if cli.json {
+        let records: Vec<_> = entries
+            .iter()
+            .map(ravel::index::StagedReceipt::from)
+            .collect();
+        serde_json::to_writer(&mut out, &json!({"schema":1,"staged":records}))?;
+        writeln!(out)
+    } else {
+        for entry in entries {
+            writeln!(out, "staged {}", entry.path.as_str())?;
+        }
+        Ok(())
+    }
+}
+
+fn commit(cli: &Cli, message: &str, name: Option<&str>, email: Option<&str>) -> io::Result<()> {
+    fn author(cli: Option<&str>, key: &str) -> io::Result<Vec<u8>> {
+        cli.map(str::to_owned)
+            .or_else(|| std::env::var(key).ok())
+            .filter(|v| !v.is_empty())
+            .map(String::into_bytes)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("set {key} or pass the corresponding author option"),
+                )
+            })
+    }
+    let repo = repository_at(cli)?;
+    let branch = repo
+        .info()
+        .default_branch
+        .parse()
+        .map_err(io::Error::other)?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(io::Error::other)?;
+    let who = ravel::format::Identity {
+        name: author(name, "RAVEL_AUTHOR_NAME")?,
+        email: author(email, "RAVEL_AUTHOR_EMAIL")?,
+        seconds: i64::try_from(now.as_secs()).map_err(io::Error::other)?,
+        offset_minutes: 0,
+    };
+    let id = repo.commit_staged(&branch, who, message.as_bytes().to_vec())?;
+    let mut out = io::stdout().lock();
+    if cli.json {
+        writeln!(out, "{}", json!({"schema":1,"commit":id.to_string()}))
+    } else {
+        writeln!(out, "committed {id}")
+    }
+}
+
+fn log(cli: &Cli, limit: usize) -> io::Result<()> {
+    let repo = repository_at(cli)?;
+    let branch = repo
+        .info()
+        .default_branch
+        .parse()
+        .map_err(io::Error::other)?;
+    let history = repo.first_parent_log(&branch, limit)?;
+    let mut out = io::stdout().lock();
+    if cli.json {
+        let records: Vec<_> = history.iter().map(|(id, c)| {
+            json!({"id":id.to_string(),"parents": c.parents.iter().map(ToString::to_string).collect::<Vec<_>>(),
+                   "message_bytes":c.message,"seconds":c.author.seconds})
+        }).collect();
+        writeln!(out, "{}", json!({"schema":1,"commits":records}))
+    } else {
+        for (id, entry) in history {
+            let text = String::from_utf8_lossy(&entry.message);
+            let first = text.lines().next().unwrap_or_default();
+            writeln!(out, "{id}  {}", first.escape_debug())?;
+        }
+        Ok(())
     }
 }

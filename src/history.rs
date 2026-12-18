@@ -1,0 +1,181 @@
+use crate::{
+    format::{Commit, Identity, Kind, MetadataObject, Mode, TreeEntry},
+    index,
+    object::ObjectId,
+    refs::{BranchName, install_branch, read_branch},
+    repository::{Repository, database, sql_error},
+};
+use rusqlite::TransactionBehavior;
+use std::{collections::BTreeMap, io};
+
+#[derive(Default)]
+struct TreeEdit(BTreeMap<Vec<u8>, Edit>);
+
+enum Edit {
+    File(Mode, ObjectId),
+    Directory(TreeEdit),
+}
+
+impl TreeEdit {
+    fn place(&mut self, path: &str, mode: Mode, id: ObjectId) -> io::Result<()> {
+        let parts: Vec<_> = path.split('/').collect();
+        if parts.len() > 256 {
+            return invalid("staged path exceeds 256 components");
+        }
+        let (name, parents) = parts
+            .split_last()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing tree name"))?;
+        let mut at = self;
+        for part in parents {
+            match at
+                .0
+                .entry(part.as_bytes().to_owned())
+                .or_insert_with(|| Edit::Directory(TreeEdit::default()))
+            {
+                Edit::Directory(child) => at = child,
+                Edit::File(_, _) => return invalid("staged paths conflict as file and directory"),
+            }
+        }
+        if at
+            .0
+            .insert(name.as_bytes().to_owned(), Edit::File(mode, id))
+            .is_some()
+        {
+            return invalid("staged paths conflict as file and directory");
+        }
+        Ok(())
+    }
+}
+
+impl Repository {
+    /// Create one commit from the staged snapshot, never from later working bytes.
+    /// The tip and index generation are checked together before either can change.
+    pub fn commit_staged(
+        &self,
+        branch: &BranchName,
+        author: Identity,
+        message: Vec<u8>,
+    ) -> io::Result<ObjectId> {
+        if author.name.is_empty() || author.email.is_empty() || message.is_empty() {
+            return invalid("author name, author email and commit message are required");
+        }
+        let mut db = database(&self.info().root.join(".ravel"), false)?;
+        let snapshot = db.transaction().map_err(sql_error)?;
+        let previous = read_branch(&snapshot, branch)?;
+        let (generation, entries) = index::snapshot(&snapshot)?;
+        snapshot.commit().map_err(sql_error)?;
+        if entries.is_empty() {
+            return invalid("nothing is staged");
+        }
+        let mut edit = TreeEdit::default();
+        for item in entries {
+            edit.place(item.path.as_str(), item.mode, item.id)?;
+        }
+        let base = previous
+            .map(|id| load_commit(self, id))
+            .transpose()?
+            .map(|c| c.root);
+        let root = merge_tree(self, base, edit)?;
+        if Some(root) == base {
+            return invalid("the staged tree matches the current commit");
+        }
+        let id = self.pool().put_metadata(&MetadataObject::Commit(Commit {
+            root,
+            parents: previous.into_iter().collect(),
+            committer: author.clone(),
+            author,
+            message,
+        }))?;
+        self.verify_commit_closure(id)?;
+        let txn = db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sql_error)?;
+        if read_branch(&txn, branch)? != previous || index::generation(&txn)? != generation {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "branch or staged index changed; inspect before retrying",
+            ));
+        }
+        install_branch(&txn, branch, id)?;
+        txn.execute("DELETE FROM staged", []).map_err(sql_error)?;
+        index::bump(&txn)?;
+        txn.commit().map_err(sql_error)?;
+        Ok(id)
+    }
+
+    pub fn first_parent_log(
+        &self,
+        branch: &BranchName,
+        limit: usize,
+    ) -> io::Result<Vec<(ObjectId, Commit)>> {
+        if limit > 10_000 {
+            return invalid("log limit cannot exceed 10000");
+        }
+        let mut current = self.read_branch(branch)?;
+        let mut result = Vec::new();
+        while let Some(id) = current {
+            if result.len() == limit {
+                break;
+            }
+            let commit = load_commit(self, id)?;
+            current = commit.parents.first().copied();
+            result.push((id, commit));
+        }
+        Ok(result)
+    }
+}
+
+fn load_commit(repo: &Repository, id: ObjectId) -> io::Result<Commit> {
+    match repo.pool().get_metadata(id, Kind::Commit)? {
+        MetadataObject::Commit(commit) => Ok(commit),
+        _ => invalid("expected a Commit object"),
+    }
+}
+
+fn merge_tree(
+    repo: &Repository,
+    existing: Option<ObjectId>,
+    edit: TreeEdit,
+) -> io::Result<ObjectId> {
+    let mut result = BTreeMap::new();
+    if let Some(id) = existing {
+        match repo.pool().get_metadata(id, Kind::Tree)? {
+            MetadataObject::Tree(tree) => {
+                for entry in tree {
+                    result.insert(entry.name, (entry.mode, entry.child));
+                }
+            }
+            _ => return invalid("expected a Tree object"),
+        }
+    }
+    for (name, change) in edit.0 {
+        let old = result.get(&name).copied();
+        let next = match change {
+            Edit::File(mode, id) => {
+                if matches!(old, Some((Mode::Directory, _))) {
+                    return invalid("staged file would replace an existing directory");
+                }
+                (mode, id)
+            }
+            Edit::Directory(inner) => {
+                let old_dir = match old {
+                    Some((Mode::Directory, id)) => Some(id),
+                    Some(_) => return invalid("staged directory would replace an existing file"),
+                    None => None,
+                };
+                (Mode::Directory, merge_tree(repo, old_dir, inner)?)
+            }
+        };
+        result.insert(name, next);
+    }
+    repo.pool().put_metadata(&MetadataObject::Tree(
+        result
+            .into_iter()
+            .map(|(name, (mode, child))| TreeEntry { name, mode, child })
+            .collect(),
+    ))
+}
+
+fn invalid<T>(why: &'static str) -> io::Result<T> {
+    Err(io::Error::new(io::ErrorKind::InvalidInput, why))
+}

@@ -1,5 +1,7 @@
 pub mod context;
 pub mod format;
+pub mod history;
+pub mod index;
 pub mod io;
 pub mod object;
 pub mod path;

@@ -1,0 +1,208 @@
+use crate::{
+    format::Mode,
+    object::ObjectId,
+    path::RepoPath,
+    repository::{Repository, database, sql_error},
+};
+use cap_std::{ambient_authority, fs::Dir};
+use rusqlite::{Connection, Transaction, TransactionBehavior, params};
+use serde::Serialize;
+use std::{
+    collections::BTreeSet,
+    fs::{self, Metadata},
+    io,
+    path::{Path, PathBuf},
+};
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StagedEntry {
+    pub path: RepoPath,
+    pub mode: Mode,
+    pub id: ObjectId,
+}
+
+#[derive(Serialize)]
+pub struct StagedReceipt {
+    pub path: String,
+    pub object: String,
+}
+
+impl From<&StagedEntry> for StagedReceipt {
+    fn from(item: &StagedEntry) -> Self {
+        Self {
+            path: item.path.as_str().to_owned(),
+            object: item.id.to_string(),
+        }
+    }
+}
+
+impl Repository {
+    /// Capture only these paths. Failed captures do not update the index.
+    /// Unreachable blobs from an abandoned batch are retained, not deleted speculatively.
+    pub fn stage_files(&self, paths: Vec<RepoPath>) -> io::Result<Vec<StagedEntry>> {
+        let mut entries = Vec::new();
+        let root = Dir::open_ambient_dir(&self.info().root, ambient_authority())?;
+        for path in paths.into_iter().collect::<BTreeSet<_>>() {
+            checked_location(&self.info().root, &path)?;
+            let file = root.open(path.to_native())?.into_std();
+            let before = file.metadata()?;
+            if !before.is_file() {
+                return invalid("only ordinary files can be staged in this version");
+            }
+            let handle = same_file::Handle::from_file(file.try_clone()?)?;
+            let id = self.pool().put_blob(&file, before.len())?;
+            let after = file.metadata()?;
+            let final_path = checked_location(&self.info().root, &path)?;
+            if same_file::Handle::from_path(&final_path)? != handle
+                || before.len() != after.len()
+                || before.modified()? != after.modified()?
+                || mode(&before) != mode(&after)
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("{} changed while it was staged", path.as_str()),
+                ));
+            }
+            entries.push(StagedEntry {
+                path,
+                mode: mode(&before),
+                id,
+            });
+        }
+        if entries.is_empty() {
+            return invalid("at least one explicit file is required");
+        }
+        let mut c = database(&self.info().root.join(".ravel"), false)?;
+        let txn = c
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sql_error)?;
+        migrate(&txn)?;
+        let mut changed = 0;
+        for item in &entries {
+            changed += txn
+                .execute(
+                    "INSERT INTO staged(path,mode,object_id) VALUES(?1,?2,?3)
+                 ON CONFLICT(path) DO UPDATE SET mode=excluded.mode,object_id=excluded.object_id
+                 WHERE staged.mode<>excluded.mode OR staged.object_id<>excluded.object_id",
+                    params![item.path.as_str(), item.mode as u8, &item.id.0[..]],
+                )
+                .map_err(sql_error)?;
+        }
+        if changed != 0 {
+            bump(&txn)?;
+        }
+        txn.commit().map_err(sql_error)?;
+        Ok(entries)
+    }
+
+    pub fn staged_entries(&self) -> io::Result<Vec<StagedEntry>> {
+        let c = database(&self.info().root.join(".ravel"), false)?;
+        snapshot(&c).map(|(_, rows)| rows)
+    }
+}
+
+pub(crate) fn migrate(txn: &Transaction<'_>) -> io::Result<()> {
+    match version(txn)? {
+        1 => txn.execute_batch(
+            "CREATE TABLE staged (
+                path TEXT PRIMARY KEY, mode INTEGER NOT NULL CHECK(mode IN (1,2)),
+                object_id BLOB NOT NULL CHECK(length(object_id)=32)
+            ) WITHOUT ROWID, STRICT;
+            CREATE TABLE index_clock(singleton INTEGER PRIMARY KEY CHECK(singleton=1), generation INTEGER NOT NULL) STRICT;
+            INSERT INTO index_clock VALUES(1,0);
+            PRAGMA user_version = 2;",
+        ).map_err(sql_error),
+        2 => Ok(()),
+        _ => invalid("unknown index schema"),
+    }
+}
+
+fn version(c: &Connection) -> io::Result<u32> {
+    c.query_row("PRAGMA user_version", [], |r| r.get(0))
+        .map_err(sql_error)
+}
+
+pub(crate) fn generation(c: &Connection) -> io::Result<i64> {
+    c.query_row(
+        "SELECT generation FROM index_clock WHERE singleton=1",
+        [],
+        |r| r.get(0),
+    )
+    .map_err(sql_error)
+}
+
+pub(crate) fn bump(txn: &Transaction<'_>) -> io::Result<()> {
+    txn.execute(
+        "UPDATE index_clock SET generation=generation+1 WHERE singleton=1",
+        [],
+    )
+    .map_err(sql_error)?;
+    Ok(())
+}
+
+pub(crate) fn snapshot(c: &Connection) -> io::Result<(i64, Vec<StagedEntry>)> {
+    match version(c)? {
+        1 => return Ok((0, Vec::new())),
+        2 => (),
+        _ => return invalid("unknown index schema"),
+    }
+    let clock = generation(c)?;
+    let mut statement = c
+        .prepare("SELECT path,mode,object_id FROM staged ORDER BY path")
+        .map_err(sql_error)?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, u8>(1)?,
+                row.get::<_, Vec<u8>>(2)?,
+            ))
+        })
+        .map_err(sql_error)?;
+    let mut entries = Vec::new();
+    for row in rows {
+        let (path, stored_mode, raw) = row.map_err(sql_error)?;
+        entries.push(StagedEntry {
+            path: path.parse().map_err(io::Error::other)?,
+            mode: Mode::try_from(stored_mode).map_err(io::Error::other)?,
+            id: ObjectId(raw.try_into().map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidData, "invalid index object ID")
+            })?),
+        });
+    }
+    Ok((clock, entries))
+}
+
+fn checked_location(root: &Path, path: &RepoPath) -> io::Result<PathBuf> {
+    let mut cur = root.to_owned();
+    for part in path.as_str().split('/') {
+        cur.push(part);
+        if fs::symlink_metadata(&cur)?.file_type().is_symlink() {
+            return invalid("staging a symlink or traversing one is not supported");
+        }
+    }
+    let resolved = fs::canonicalize(cur)?;
+    if !resolved.starts_with(root) {
+        return invalid("working path is outside the repository");
+    }
+    Ok(resolved)
+}
+
+#[cfg(unix)]
+fn mode(meta: &Metadata) -> Mode {
+    use std::os::unix::fs::PermissionsExt;
+    if meta.permissions().mode() & 0o111 != 0 {
+        Mode::Executable
+    } else {
+        Mode::File
+    }
+}
+
+#[cfg(not(unix))]
+fn mode(_: &Metadata) -> Mode {
+    Mode::File
+}
+
+fn invalid<T>(why: &'static str) -> io::Result<T> {
+    Err(io::Error::new(io::ErrorKind::InvalidData, why))
+}

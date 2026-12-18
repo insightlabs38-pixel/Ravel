@@ -87,12 +87,7 @@ impl Repository {
         if current == Some(proposed) {
             return Ok(RefUpdate::Unchanged);
         }
-        txn.execute(
-            "INSERT INTO refs(namespace,name,object_id) VALUES('branch',?1,?2)
-             ON CONFLICT(namespace,name) DO UPDATE SET object_id = excluded.object_id",
-            params![branch.as_str(), &proposed.0[..]],
-        )
-        .map_err(sql_error)?;
+        install_branch(&txn, branch, proposed)?;
         txn.commit().map_err(sql_error)?;
         Ok(RefUpdate::Applied)
     }
@@ -159,7 +154,21 @@ impl Repository {
     }
 }
 
-fn read_branch(
+pub(crate) fn install_branch(
+    txn: &rusqlite::Transaction<'_>,
+    branch: &BranchName,
+    proposed: ObjectId,
+) -> io::Result<()> {
+    txn.execute(
+        "INSERT INTO refs(namespace,name,object_id) VALUES('branch',?1,?2)
+             ON CONFLICT(namespace,name) DO UPDATE SET object_id = excluded.object_id",
+        params![branch.as_str(), &proposed.0[..]],
+    )
+    .map_err(sql_error)?;
+    Ok(())
+}
+
+pub(crate) fn read_branch(
     connection: &rusqlite::Connection,
     branch: &BranchName,
 ) -> io::Result<Option<ObjectId>> {
