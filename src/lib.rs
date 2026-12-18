@@ -15,6 +15,8 @@ pub mod object;
 pub mod operations;
 pub mod path;
 pub mod pool;
+pub mod project;
+pub mod project_manifest;
 pub mod refs;
 pub mod repository;
 pub mod restore;

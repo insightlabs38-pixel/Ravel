@@ -1,0 +1,217 @@
+use clap::Subcommand;
+use ravel::{
+    context::Roots,
+    object::ObjectId,
+    project::{ComponentSpec, ComponentStatus, Project},
+    project_manifest::Manifest,
+    repository::Repository,
+};
+use serde_json::json;
+use std::{
+    fs::File,
+    io::{self, Write},
+    path::{Path, PathBuf},
+};
+
+#[derive(Subcommand)]
+pub(super) enum ProjectCommand {
+    /// Initialize a Project without converting any repository.
+    Init { name: String },
+    /// Show identity, manifest version, and component bindings.
+    Show,
+    /// Diagnose missing and mismatched local component bindings.
+    Status,
+    /// Emit the portable Project manifest.
+    Manifest,
+    /// Apply an explicitly edited strict TOML manifest at an expected version.
+    Apply {
+        input: PathBuf,
+        #[arg(long)]
+        expect: ObjectId,
+    },
+    /// Manage Project-local membership and machine bindings.
+    Component {
+        #[command(subcommand)]
+        command: ComponentCommand,
+    },
+}
+
+#[derive(Subcommand)]
+pub(super) enum ComponentCommand {
+    List,
+    Add {
+        name: String,
+        #[arg(long)]
+        repo: PathBuf,
+        #[arg(long)]
+        mount: String,
+        #[arg(long, default_value = "source")]
+        role: String,
+        #[arg(long)]
+        requires: Vec<String>,
+    },
+    Remove {
+        name: String,
+    },
+    Bind {
+        name: String,
+        #[arg(long)]
+        repo: PathBuf,
+    },
+}
+
+pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> {
+    let at = cli
+        .at
+        .clone()
+        .map(Ok)
+        .unwrap_or_else(std::env::current_dir)?;
+    let mut out = io::stdout().lock();
+    if let ProjectCommand::Init { name } = command {
+        let project = Project::initialize(&at, name)?;
+        if cli.json {
+            return writeln!(
+                out,
+                "{}",
+                json!({"schema":1,"project":project.info(),"name":name})
+            );
+        }
+        return writeln!(out, "Initialized Project {name} ({})", project.info().id);
+    }
+    let project = project_at(&at)?;
+    match command {
+        ProjectCommand::Init { .. } => Err(invalid("expected an existing Project")),
+        ProjectCommand::Show => {
+            let active = project.manifest()?;
+            if cli.json {
+                writeln!(
+                    out,
+                    "{}",
+                    json!({"schema":1,"project":project.info(),
+                "manifest_id":active.id.to_string(),"manifest":active.manifest,"components":project.components()?})
+                )
+            } else {
+                writeln!(
+                    out,
+                    "Project {} ({})",
+                    active.manifest.name,
+                    project.info().id
+                )?;
+                writeln!(out, "Manifest {}", active.id)?;
+                components(&mut out, &project.components()?)
+            }
+        }
+        ProjectCommand::Status
+        | ProjectCommand::Component {
+            command: ComponentCommand::List,
+        } => {
+            let result = project.components()?;
+            if cli.json {
+                writeln!(out, "{}", json!({"schema":1,"components":result}))
+            } else {
+                components(&mut out, &result)
+            }
+        }
+        ProjectCommand::Manifest => {
+            let current = project.manifest()?;
+            if cli.json {
+                writeln!(
+                    out,
+                    "{}",
+                    json!({"schema":1,"manifest_id":current.id.to_string(),"manifest":current.manifest})
+                )
+            } else {
+                write!(out, "{}", current.manifest.canonical_toml()?)
+            }
+        }
+        ProjectCommand::Apply { input, expect } => {
+            let raw = ravel::io::read_bounded(File::open(input)?, 1 << 20)?;
+            let text = std::str::from_utf8(&raw).map_err(io::Error::other)?;
+            let desired = Manifest::parse(text)?;
+            let next = project.apply_manifest(*expect, desired)?;
+            if cli.json {
+                writeln!(
+                    out,
+                    "{}",
+                    json!({"schema":1,"manifest_id":next.id.to_string()})
+                )
+            } else {
+                writeln!(out, "Manifest {}", next.id)
+            }
+        }
+        ProjectCommand::Component { command } => {
+            let (component, action) = match command {
+                ComponentCommand::Add {
+                    name,
+                    repo,
+                    mount,
+                    role,
+                    requires,
+                } => (
+                    Some(project.add_component(
+                        &repository_at(repo)?,
+                        ComponentSpec {
+                            name: name.clone(),
+                            mount: mount.clone(),
+                            role: role.clone(),
+                            requires: requires.clone(),
+                        },
+                    )?),
+                    "added",
+                ),
+                ComponentCommand::Remove { name } => {
+                    (Some(project.remove_component(name)?), "removed")
+                }
+                ComponentCommand::Bind { name, repo } => {
+                    project.bind_component(name, &repository_at(repo)?)?;
+                    (None, "bound")
+                }
+                ComponentCommand::List => {
+                    return Err(invalid("component list is handled separately"));
+                }
+            };
+            if cli.json {
+                writeln!(
+                    out,
+                    "{}",
+                    json!({"schema":1,"action":action,"component":component})
+                )
+            } else if let Some(c) = component {
+                writeln!(out, "{action} component {} ({})", c.name, c.id)
+            } else {
+                writeln!(out, "{action} component")
+            }
+        }
+    }
+}
+
+pub(super) fn project_at(at: &Path) -> io::Result<Project> {
+    let root = Roots::discover_project(at)?
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no enclosing Ravel Project"))?;
+    Project::open(&root)
+}
+
+fn repository_at(at: &Path) -> io::Result<Repository> {
+    let root = Roots::discover_repository(at)?.ok_or_else(|| {
+        io::Error::new(io::ErrorKind::NotFound, "no repository at component path")
+    })?;
+    Repository::open(&root)
+}
+
+fn components(out: &mut impl Write, rows: &[ComponentStatus]) -> io::Result<()> {
+    for row in rows {
+        writeln!(
+            out,
+            "{} @ {} ({:?})",
+            row.component.name, row.component.mount, row.state
+        )?;
+        if let Some(reason) = &row.detail {
+            writeln!(out, "  {}", reason.escape_debug())?;
+        }
+    }
+    Ok(())
+}
+
+fn invalid(message: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, message)
+}

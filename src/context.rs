@@ -37,6 +37,31 @@ impl Roots {
         }
         Ok(roots)
     }
+    /// Resolve only the requested domain. Broken Project metadata must not
+    /// make a standalone repository unusable (or vice versa).
+    pub fn discover_repository(start: &Path) -> io::Result<Option<PathBuf>> {
+        discover_one(start, ".ravel")
+    }
+
+    pub fn discover_project(start: &Path) -> io::Result<Option<PathBuf>> {
+        discover_one(start, ".ravel-project")
+    }
+}
+
+fn discover_one(start: &Path, name: &str) -> io::Result<Option<PathBuf>> {
+    let anchor = fs::canonicalize(start)?;
+    if !anchor.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "start path is not a directory",
+        ));
+    }
+    for parent in anchor.ancestors() {
+        if marker(parent, name)? {
+            return Ok(Some(parent.to_owned()));
+        }
+    }
+    Ok(None)
 }
 
 fn marker(dir: &Path, name: &str) -> io::Result<bool> {

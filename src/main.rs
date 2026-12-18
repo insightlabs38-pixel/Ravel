@@ -1,3 +1,5 @@
+mod cli_project;
+
 use clap::{Args, Parser, Subcommand};
 use ravel::{context::Roots, repository::Repository};
 use serde::Serialize;
@@ -120,6 +122,11 @@ enum Command {
         revision: ravel::selector::Revision,
         #[arg(long)]
         into: PathBuf,
+    },
+    /// Coordinate independent native repositories in a Project.
+    Project {
+        #[command(subcommand)]
+        command: cli_project::ProjectCommand,
     },
     /// Import/export complete local Git repositories without executing Git.
     Git {
@@ -299,6 +306,7 @@ fn main() -> ExitCode {
         Command::Merge(args) => merge(&cli, args),
         Command::Op { command } => operation(&cli, command),
         Command::Git { command } => git_exchange(&cli, command),
+        Command::Project { command } => cli_project::run(&cli, command),
         Command::Materialize { revision, into } => materialize(&cli, revision, into),
         Command::Reflog { branch, limit } => reflog(&cli, branch.as_ref(), *limit),
         Command::Tag(args) => tag(&cli, args),
@@ -328,6 +336,7 @@ fn main() -> ExitCode {
         Command::Merge(_) => "MERGE",
         Command::Op { .. } => "OPERATION",
         Command::Git { .. } => "GIT_EXCHANGE",
+        Command::Project { .. } => "PROJECT",
         Command::Materialize { .. } => "MATERIALIZE",
         Command::Reflog { .. } => "REFLOG",
         Command::Show { .. } => "SHOW",
@@ -486,8 +495,7 @@ fn repository_at(cli: &Cli) -> io::Result<Repository> {
         Some(at) => at.clone(),
         None => std::env::current_dir()?,
     };
-    let root = Roots::discover(&at)?
-        .repository
+    let root = Roots::discover_repository(&at)?
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no enclosing Ravel repository"))?;
     Repository::open(&root)
 }
