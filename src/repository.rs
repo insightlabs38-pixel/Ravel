@@ -154,7 +154,7 @@ impl Repository {
     }
 }
 
-fn database(metadata: &Path, create: bool) -> io::Result<Connection> {
+pub(crate) fn database(metadata: &Path, create: bool) -> io::Result<Connection> {
     let path = metadata.join(DB);
     for name in [DB, "state.sqlite-wal", "state.sqlite-shm"] {
         match fs::symlink_metadata(metadata.join(name)) {
@@ -253,6 +253,6 @@ fn invalid<T>(why: &'static str) -> io::Result<T> {
     Err(io::Error::new(io::ErrorKind::InvalidData, why))
 }
 
-fn sql_error(e: rusqlite::Error) -> io::Error {
+pub(crate) fn sql_error(e: rusqlite::Error) -> io::Error {
     io::Error::other(e)
 }

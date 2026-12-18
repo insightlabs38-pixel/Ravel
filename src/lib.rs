@@ -4,5 +4,6 @@ pub mod io;
 pub mod object;
 pub mod path;
 pub mod pool;
+pub mod refs;
 pub mod repository;
 pub mod selector;

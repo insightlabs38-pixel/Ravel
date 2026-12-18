@@ -4,7 +4,7 @@ use std::{collections::HashSet, fmt};
 
 const LIMIT: usize = 64 << 20;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 #[repr(u8)]
 pub enum Kind {
     Blob = 1,
