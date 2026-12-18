@@ -6,6 +6,8 @@ pub mod format;
 pub mod git_exchange;
 pub mod graph;
 pub mod history;
+#[cfg(unix)]
+pub mod host_run;
 pub mod index;
 pub mod io;
 pub mod journal;
@@ -25,6 +27,7 @@ pub mod project_workspace;
 pub mod refs;
 pub mod repository;
 pub mod restore;
+pub mod run_store;
 pub mod selector;
 pub mod snapshot_identity;
 pub mod snapshots;

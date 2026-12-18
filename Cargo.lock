@@ -1769,6 +1769,7 @@ dependencies = [
  "fs2",
  "gix",
  "rusqlite",
+ "rustix",
  "same-file",
  "serde",
  "serde_json",

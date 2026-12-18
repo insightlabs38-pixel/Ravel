@@ -61,3 +61,109 @@ fn validation_does_not_consume_live_uncommitted_pipeline_or_execute_it() {
     assert_eq!(value["order"], serde_json::json!(["source", "verify"]));
     assert_eq!(value["executed"], false);
 }
+
+#[cfg(unix)]
+#[test]
+fn trusted_host_records_pinned_attempts_and_blocks_failed_dependencies() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let repo = Repository::initialize(root).unwrap();
+    let data = format!(
+        "{HEADER}[[tasks]]\nname='input'\nargv=['cat','data']\n\n[[tasks]]\nname='fails'\nargv=['false']\nneeds=['input']\n\n[[tasks]]\nname='blocked'\nargv=['echo','must never run']\nneeds=['fails']\n"
+    );
+    fs::write(root.join("pipeline.toml"), data).unwrap();
+    fs::write(root.join("data"), b"pinned bytes").unwrap();
+    repo.stage_files(vec![
+        "pipeline.toml".parse().unwrap(),
+        "data".parse().unwrap(),
+    ])
+    .unwrap();
+    let id = repo
+        .commit_staged(
+            &"main".parse().unwrap(),
+            Identity {
+                name: b"A".to_vec(),
+                email: b"a@example.test".to_vec(),
+                seconds: 1,
+                offset_minutes: 0,
+            },
+            b"run".to_vec(),
+        )
+        .unwrap();
+    fs::write(root.join("data"), b"dirty later bytes").unwrap();
+    let cli = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_ravel"))
+            .arg("--at")
+            .arg(root)
+            .arg("--json")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    assert!(!cli(&["pipeline", "run", "pipeline.toml"]).status.success());
+    assert!(!root.join(".ravel/runtime").exists());
+    let executed = cli(&["pipeline", "run", "pipeline.toml", "--trusted-host"]);
+    assert!(!executed.status.success());
+    let receipt: serde_json::Value = serde_json::from_slice(&executed.stdout).unwrap();
+    let run = receipt["run"]["id"].as_str().unwrap();
+    assert_eq!(receipt["run"]["history"], id.to_string());
+    assert_eq!(receipt["run"]["state"], "failed");
+    assert_eq!(receipt["run"]["attempts"][0]["state"], "succeeded");
+    assert_eq!(receipt["run"]["attempts"][1]["exit_code"], 1);
+    assert_eq!(receipt["run"]["attempts"][2]["state"], "blocked");
+    assert_eq!(
+        fs::read(root.join(".ravel/runtime").join(run).join("0.stdout")).unwrap(),
+        b"pinned bytes"
+    );
+    assert_eq!(fs::read(root.join("data")).unwrap(), b"dirty later bytes");
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&cli(&["pipeline", "status", run]).stdout)
+            .unwrap(),
+        receipt
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn trusted_host_deadline_creates_a_terminal_receipt() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let repo = Repository::initialize(root).unwrap();
+    fs::write(
+        root.join("pipeline.toml"),
+        format!("{HEADER}[[tasks]]\nname='deadline'\nargv=['sleep','10']\ntimeout_seconds=1\n"),
+    )
+    .unwrap();
+    repo.stage_files(vec!["pipeline.toml".parse().unwrap()])
+        .unwrap();
+    let id = repo
+        .commit_staged(
+            &"main".parse().unwrap(),
+            Identity {
+                name: b"A".to_vec(),
+                email: b"a@example.test".to_vec(),
+                seconds: 1,
+                offset_minutes: 0,
+            },
+            b"deadline".to_vec(),
+        )
+        .unwrap();
+    let plan = repo
+        .pipeline_plan(&Revision::Commit(id), &"pipeline.toml".parse().unwrap())
+        .unwrap();
+    let store = ravel::run_store::RunStore::open(&root.join(".ravel"), true).unwrap();
+    let result = store
+        .run_trusted_host(&plan, |into| {
+            repo.materialize(&Revision::Commit(id), into).map(|_| ())
+        })
+        .unwrap();
+    assert_eq!(result.state, "failed");
+    assert_eq!(
+        result.attempts[0].reason.as_deref(),
+        Some("task deadline exceeded")
+    );
+    assert_eq!(
+        store.recover_interrupted(result.id).unwrap().state,
+        "failed"
+    );
+}

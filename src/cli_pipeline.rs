@@ -1,67 +1,197 @@
-use clap::Subcommand;
-use ravel::{path::RepoPath, selector::Revision, snapshots::SnapshotSelector};
+use clap::{Args, Subcommand};
+use ravel::{
+    path::RepoPath,
+    pipeline::PipelinePlan,
+    project::Project,
+    repository::Repository,
+    run_store::{RunReceipt, RunStore},
+    selector::Revision,
+    snapshots::SnapshotSelector,
+};
 use serde_json::json;
 use std::{
     io::{self, Write},
-    path::Path,
+    path::PathBuf,
 };
+use uuid::Uuid;
+
 #[derive(Subcommand)]
 pub(super) enum PipelineCommand {
     /// Parse and validate a pinned pipeline without executing it.
-    Validate {
-        path: RepoPath,
-        #[arg(long, conflicts_with = "snapshot")]
-        from: Option<Revision>,
-        #[arg(long, requires = "component")]
-        snapshot: Option<SnapshotSelector>,
-        #[arg(long, requires = "snapshot")]
-        component: Option<String>,
+    Validate(SourceArgs),
+    /// Run exact pinned source. Host mode is not a sandbox.
+    Run {
+        #[command(flatten)]
+        source: SourceArgs,
+        #[arg(long)]
+        trusted_host: bool,
+    },
+    /// Inspect a durable Run and its attempts.
+    Status {
+        id: Uuid,
+        #[arg(long)]
+        project: bool,
+    },
+    /// Mark a stopped runner interrupted; does not replay commands.
+    Recover {
+        id: Uuid,
+        #[arg(long)]
+        project: bool,
     },
 }
-pub(super) fn run(cli: &crate::Cli, c: &PipelineCommand) -> io::Result<()> {
-    let PipelineCommand::Validate {
-        path,
-        from,
-        snapshot,
-        component,
-    } = c;
-    let plan = if let Some(snapshot) = snapshot {
-        let current;
-        let at = match &cli.at {
-            Some(at) => at.as_path(),
-            None => {
-                current = std::env::current_dir()?;
-                Path::new(&current)
+#[derive(Args)]
+pub(super) struct SourceArgs {
+    path: RepoPath,
+    #[arg(long, conflicts_with = "snapshot")]
+    from: Option<Revision>,
+    #[arg(long, requires = "component")]
+    snapshot: Option<SnapshotSelector>,
+    #[arg(long, requires = "snapshot")]
+    component: Option<String>,
+}
+enum Source {
+    Native(Repository),
+    Project(Project),
+}
+impl Source {
+    fn context(cli: &crate::Cli, project: bool) -> io::Result<Self> {
+        if project {
+            let at = cli
+                .at
+                .clone()
+                .map(Ok)
+                .unwrap_or_else(std::env::current_dir)?;
+            Ok(Self::Project(crate::cli_project::project_at(&at)?))
+        } else {
+            Ok(Self::Native(crate::repository_at(cli)?))
+        }
+    }
+    fn plan(&self, args: &SourceArgs) -> io::Result<PipelinePlan> {
+        match self {
+            Self::Native(repo) => {
+                repo.pipeline_plan(args.from.as_ref().unwrap_or(&Revision::Current), &args.path)
             }
-        };
-        crate::cli_project::project_at(at)?.pipeline_plan(
-            snapshot,
-            component.as_deref().ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "Project pipeline needs a component",
+            Self::Project(project) => project.pipeline_plan(
+                args.snapshot
+                    .as_ref()
+                    .ok_or_else(|| bad("Project pipeline needs a Snapshot"))?,
+                args.component
+                    .as_deref()
+                    .ok_or_else(|| bad("Project pipeline needs a component"))?,
+                &args.path,
+            ),
+        }
+    }
+    fn metadata(&self) -> PathBuf {
+        match self {
+            Self::Native(repo) => repo.info().root.join(".ravel"),
+            Self::Project(project) => project.info().root.join(".ravel-project"),
+        }
+    }
+    #[cfg(unix)]
+    fn run(&self, plan: &PipelinePlan) -> io::Result<RunReceipt> {
+        let store = RunStore::open(&self.metadata(), true)?;
+        store.run_trusted_host(plan, |path| match self {
+            Self::Native(repo) => repo
+                .materialize(&Revision::Commit(plan.history), path)
+                .map(|_| ()),
+            Self::Project(project) => project
+                .materialize_snapshot(&SnapshotSelector::Id(plan.history), path)
+                .map(|_| ()),
+        })
+    }
+}
+pub(super) fn run(cli: &crate::Cli, c: &PipelineCommand) -> io::Result<()> {
+    match c {
+        PipelineCommand::Validate(args) => {
+            let plan = Source::context(cli, args.snapshot.is_some())?.plan(args)?;
+            let mut out = io::stdout().lock();
+            if cli.json {
+                writeln!(
+                    out,
+                    "{}",
+                    json!({"schema":1,"pipeline":plan.pipeline.to_string(),"config":plan.config.to_string(),
+                "history":plan.history.to_string(),"content":plan.content.to_string(),"order":plan.order,"executed":false})
                 )
-            })?,
-            path,
-        )?
-    } else {
-        crate::repository_at(cli)?
-            .pipeline_plan(from.as_ref().unwrap_or(&Revision::Current), path)?
-    };
+            } else {
+                writeln!(
+                    out,
+                    "Validated pipeline {}: {}. No commands were run.",
+                    plan.pipeline,
+                    plan.order.join(" -> ")
+                )
+            }
+        }
+        PipelineCommand::Run {
+            source,
+            trusted_host,
+        } => {
+            if !trusted_host {
+                return Err(bad(
+                    "host execution is not sandboxed; pass --trusted-host only for trusted source",
+                ));
+            }
+            #[cfg(unix)]
+            {
+                let context = Source::context(cli, source.snapshot.is_some())?;
+                let receipt = context.run(&context.plan(source)?)?;
+                print(cli, &receipt)?;
+                if receipt.state != "succeeded" {
+                    return Err(io::Error::other(format!(
+                        "Run {} finished {}",
+                        receipt.id, receipt.state
+                    )));
+                }
+                Ok(())
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = source;
+                Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "trusted-host execution is not qualified on this platform",
+                ))
+            }
+        }
+        PipelineCommand::Status { id, project } => {
+            let context = Source::context(cli, *project)?;
+            print(
+                cli,
+                &RunStore::open(&context.metadata(), false)?.receipt(*id)?,
+            )
+        }
+        PipelineCommand::Recover { id, project } => {
+            #[cfg(unix)]
+            {
+                let context = Source::context(cli, *project)?;
+                print(
+                    cli,
+                    &RunStore::open(&context.metadata(), false)?.recover_interrupted(*id)?,
+                )
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = (id, project);
+                Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "trusted-host recovery is not qualified on this platform",
+                ))
+            }
+        }
+    }
+}
+fn print(cli: &crate::Cli, receipt: &RunReceipt) -> io::Result<()> {
     let mut out = io::stdout().lock();
     if cli.json {
-        writeln!(
-            out,
-            "{}",
-            json!({"schema":1,"pipeline":plan.pipeline.to_string(),"config":plan.config.to_string(),
-        "history":plan.history.to_string(),"content":plan.content.to_string(),"order":plan.order,"executed":false})
-        )
+        writeln!(out, "{}", json!({"schema":1,"run":receipt}))
     } else {
-        writeln!(
-            out,
-            "Validated pipeline {}: {}. No commands were run.",
-            plan.pipeline,
-            plan.order.join(" -> ")
-        )
+        writeln!(out, "Run {}: {}", receipt.id, receipt.state)?;
+        for a in &receipt.attempts {
+            writeln!(out, "  {}: {}", a.task, a.state)?;
+        }
+        Ok(())
     }
+}
+fn bad(s: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, s)
 }
