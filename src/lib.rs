@@ -1,4 +1,5 @@
 pub mod artifacts;
+pub mod bundle;
 pub mod change_sets;
 pub mod changes;
 pub mod context;

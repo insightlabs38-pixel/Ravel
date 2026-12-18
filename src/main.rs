@@ -1,3 +1,4 @@
+mod cli_bundle;
 mod cli_change;
 mod cli_change_set;
 mod cli_deployment;
@@ -150,6 +151,11 @@ enum Command {
     Project {
         #[command(subcommand)]
         command: cli_project::ProjectCommand,
+    },
+    /// Exchange a native commit and its complete closure.
+    Bundle {
+        #[command(subcommand)]
+        command: cli_bundle::BundleCommand,
     },
     /// Import/export complete local Git repositories without executing Git.
     Git {
@@ -329,6 +335,7 @@ fn main() -> ExitCode {
         Command::Merge(args) => merge(&cli, args),
         Command::Op { command } => operation(&cli, command),
         Command::Git { command } => git_exchange(&cli, command),
+        Command::Bundle { command } => cli_bundle::run(&cli, command),
         Command::Project { command } => cli_project::run(&cli, command),
         Command::Pipeline { command } => cli_pipeline::run(&cli, command),
         Command::Deploy { project, command } => cli_deployment::run(&cli, *project, command),
@@ -362,6 +369,7 @@ fn main() -> ExitCode {
         Command::Merge(_) => "MERGE",
         Command::Op { .. } => "OPERATION",
         Command::Git { .. } => "GIT_EXCHANGE",
+        Command::Bundle { .. } => "BUNDLE",
         Command::Project { .. } => "PROJECT",
         Command::Pipeline { .. } => "PIPELINE",
         Command::Deploy { .. } => "DEPLOY",
