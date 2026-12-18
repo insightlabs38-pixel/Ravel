@@ -2,6 +2,7 @@ mod cli_change;
 mod cli_change_set;
 mod cli_project;
 mod cli_snapshot;
+mod cli_workspace;
 
 use clap::{Args, Parser, Subcommand};
 use ravel::{context::Roots, repository::Repository};

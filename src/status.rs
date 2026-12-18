@@ -49,9 +49,17 @@ pub struct PathStatus {
 impl Repository {
     pub fn status(&self, branch: &BranchName, untracked: bool) -> io::Result<Vec<PathStatus>> {
         self.status_at(Some(branch), untracked)
+            .map(|(_, paths)| paths)
     }
 
     pub fn workspace_status(&self, untracked: bool) -> io::Result<Vec<PathStatus>> {
+        self.observe_workspace(untracked).map(|(_, paths)| paths)
+    }
+
+    pub(crate) fn observe_workspace(
+        &self,
+        untracked: bool,
+    ) -> io::Result<(Option<ObjectId>, Vec<PathStatus>)> {
         self.status_at(None, untracked)
     }
 
@@ -59,7 +67,7 @@ impl Repository {
         &self,
         branch: Option<&BranchName>,
         untracked: bool,
-    ) -> io::Result<Vec<PathStatus>> {
+    ) -> io::Result<(Option<ObjectId>, Vec<PathStatus>)> {
         let _worktree = self.lock_worktree(false)?;
         let mut db = database(&self.info().root.join(".ravel"), false)?;
         let tx = db.transaction().map_err(sql_error)?;
@@ -129,16 +137,19 @@ impl Repository {
             let mut visited = 0;
             scan_untracked(&working_root, "", 0, &mut visited, &mut entries)?;
         }
-        Ok(entries
-            .into_iter()
-            .filter_map(|(path, (staged, working))| {
-                (staged.is_some() || working.is_some()).then(|| PathStatus {
-                    path: path.as_str().to_owned(),
-                    staged,
-                    working,
+        Ok((
+            tip,
+            entries
+                .into_iter()
+                .filter_map(|(path, (staged, working))| {
+                    (staged.is_some() || working.is_some()).then(|| PathStatus {
+                        path: path.as_str().to_owned(),
+                        staged,
+                        working,
+                    })
                 })
-            })
-            .collect())
+                .collect(),
+        ))
     }
 
     pub(crate) fn tree_files(

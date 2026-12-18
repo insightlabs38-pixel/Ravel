@@ -1,3 +1,4 @@
+# Qualification point: composed multi-repository Project workspaces.
 # Requalify explicit lock release in the concurrent subprocess fixture.
 # Requalify non-main imported HEAD on fresh runners.
 # Qualification point: standalone source snapshots and local Git exchange.

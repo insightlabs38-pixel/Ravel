@@ -339,7 +339,7 @@ pub(crate) fn abort_link(c: &Connection, operation: Uuid) -> io::Result<()> {
     Ok(())
 }
 
-fn create_schema(c: &Connection) -> io::Result<()> {
+pub(crate) fn create_schema(c: &Connection) -> io::Result<()> {
     if version(c)? < 3 {
         c.execute_batch(
             "CREATE TABLE change_sets(

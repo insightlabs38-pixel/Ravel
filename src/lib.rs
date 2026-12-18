@@ -20,6 +20,7 @@ pub mod pool;
 pub mod project;
 pub mod project_manifest;
 mod project_pin;
+pub mod project_workspace;
 pub mod refs;
 pub mod repository;
 pub mod restore;

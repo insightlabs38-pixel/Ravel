@@ -1,0 +1,189 @@
+use clap::Subcommand;
+use ravel::{
+    object::ObjectId, project::Project, project_workspace::WorkspaceView,
+    snapshots::SnapshotSelector,
+};
+use serde_json::json;
+use std::{
+    io::{self, Write},
+    path::PathBuf,
+};
+#[derive(Subcommand)]
+pub(super) enum WorkspaceCommand {
+    Create {
+        name: String,
+        #[arg(long, default_value = "main")]
+        from: SnapshotSelector,
+    },
+    Open {
+        name: String,
+    },
+    Status {
+        name: Option<String>,
+    },
+    List,
+    Repin {
+        name: String,
+        #[arg(long)]
+        expect: ObjectId,
+        #[arg(long)]
+        from: SnapshotSelector,
+    },
+    Close {
+        name: String,
+    },
+    /// Write exact pinned component trees into a fresh directory.
+    Materialize {
+        name: Option<String>,
+        #[arg(long)]
+        into: PathBuf,
+    },
+}
+pub(super) fn run(
+    cli: &crate::Cli,
+    p: &Project,
+    c: &WorkspaceCommand,
+    out: &mut impl Write,
+) -> io::Result<()> {
+    match c {
+        WorkspaceCommand::Create { name, from } => one(cli, out, &p.create_workspace(name, from)?),
+        WorkspaceCommand::Open { name } => one(cli, out, &p.select_workspace(name)?),
+        WorkspaceCommand::Repin { name, expect, from } => {
+            one(cli, out, &p.repin_workspace(name, *expect, from)?)
+        }
+        WorkspaceCommand::Close { name } => {
+            p.close_workspace(name)?;
+            if cli.json {
+                writeln!(out, "{}", json!({"schema":1,"closed":name}))
+            } else {
+                writeln!(
+                    out,
+                    "Closed Project workspace {name}; component files were not changed."
+                )
+            }
+        }
+        WorkspaceCommand::List => {
+            let rows = p.workspaces()?;
+            if cli.json {
+                writeln!(
+                    out,
+                    "{}",
+                    json!({"schema":1,"workspaces":rows.iter().map(row).collect::<Vec<_>>()})
+                )
+            } else {
+                for v in rows {
+                    one(cli, out, &v)?;
+                }
+                Ok(())
+            }
+        }
+        WorkspaceCommand::Status { name } => {
+            let v = p.workspace(name.as_deref())?;
+            let s = p.resolve_snapshot(&SnapshotSelector::Id(v.snapshot))?;
+            let status = p.workspace_status(&s)?;
+            if cli.json {
+                writeln!(
+                    out,
+                    "{}",
+                    json!({"schema":1,"workspace":row(&v),"components":status})
+                )
+            } else {
+                one(cli, out, &v)?;
+                for r in status {
+                    writeln!(
+                        out,
+                        "{}: {} tracked changes; pinned {}{}",
+                        r.name,
+                        r.paths.len(),
+                        r.pinned,
+                        r.issue
+                            .map(|e| format!(" ({})", e.escape_debug()))
+                            .unwrap_or_default()
+                    )?;
+                }
+                Ok(())
+            }
+        }
+        WorkspaceCommand::Materialize { name, into } => {
+            let v = p.workspace(name.as_deref())?;
+            let m = p.materialize_snapshot(&SnapshotSelector::Id(v.snapshot), into)?;
+            if cli.json {
+                writeln!(out, "{}", json!({"schema":1,"materialized":m}))
+            } else {
+                writeln!(
+                    out,
+                    "Materialized {} component trees and {} files from {}.",
+                    m.components, m.files, m.snapshot
+                )
+            }
+        }
+    }
+}
+fn row(v: &WorkspaceView) -> serde_json::Value {
+    json!({"id":v.id,"name":v.name,"snapshot":v.snapshot.to_string(),"active":v.active})
+}
+fn one(cli: &crate::Cli, out: &mut impl Write, v: &WorkspaceView) -> io::Result<()> {
+    if cli.json {
+        writeln!(out, "{}", json!({"schema":1,"workspace":row(v)}))
+    } else {
+        writeln!(
+            out,
+            "{}{} {} ({})",
+            if v.active { "* " } else { "" },
+            v.name,
+            v.snapshot,
+            v.id
+        )
+    }
+}
+pub(super) fn smartlog(
+    cli: &crate::Cli,
+    p: &Project,
+    out: &mut impl Write,
+    source: &SnapshotSelector,
+    limit: usize,
+) -> io::Result<()> {
+    let snap = p.resolve_snapshot(source)?;
+    let manifests = p.snapshot_manifest(snap.manifest)?;
+    let components = p.workspace_status(&snap)?;
+    let snapshots:Vec<_>=p.snapshots(limit)?.into_iter().map(|s|json!({"id":s.id.to_string(),
+        "parents":s.parents.iter().map(ToString::to_string).collect::<Vec<_>>(),"content":s.content.to_string()})).collect();
+    let changes: Vec<_> = p
+        .change_sets(limit)?
+        .into_iter()
+        .map(|s| {
+            json!({"id":s.id,"name":s.name,"phase":s.phase,
+        "base":s.base.to_string(),"published":s.published.map(|p|p.to_string())})
+        })
+        .collect();
+    if cli.json {
+        writeln!(
+            out,
+            "{}",
+            json!({"schema":1,"project":manifests.manifest.name,
+        "selected":snap.id.to_string(),"components":components,"snapshots":snapshots,"change_sets":changes})
+        )
+    } else {
+        writeln!(out, "{} @ {}", manifests.manifest.name, snap.id)?;
+        for c in components {
+            writeln!(
+                out,
+                "  {} pinned {} ({} tracked changes)",
+                c.name,
+                c.pinned,
+                c.paths.len()
+            )?;
+        }
+        for s in snapshots {
+            writeln!(out, "  Snapshot {}", s["id"].as_str().unwrap_or_default())?;
+        }
+        for s in changes {
+            writeln!(
+                out,
+                "  Change Set {}",
+                s["name"].as_str().unwrap_or_default()
+            )?;
+        }
+        Ok(())
+    }
+}

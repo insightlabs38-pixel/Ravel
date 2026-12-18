@@ -29,6 +29,18 @@ pub(super) enum ProjectCommand {
         #[arg(long)]
         expect: ObjectId,
     },
+    /// Select independently managed component working copies.
+    Workspace {
+        #[command(subcommand)]
+        command: crate::cli_workspace::WorkspaceCommand,
+    },
+    /// Show selected component pins, Snapshot history and coordinated Change Sets.
+    Smartlog {
+        #[arg(default_value = "main")]
+        source: ravel::snapshots::SnapshotSelector,
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
     /// Coordinate immutable Change revisions across components.
     ChangeSet {
         #[command(subcommand)]
@@ -148,6 +160,12 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
             } else {
                 writeln!(out, "Manifest {}", next.id)
             }
+        }
+        ProjectCommand::Workspace { command } => {
+            crate::cli_workspace::run(cli, &project, command, &mut out)
+        }
+        ProjectCommand::Smartlog { source, limit } => {
+            crate::cli_workspace::smartlog(cli, &project, &mut out, source, *limit)
         }
         ProjectCommand::ChangeSet { command } => {
             crate::cli_change_set::run(cli, &project, command, &mut out)

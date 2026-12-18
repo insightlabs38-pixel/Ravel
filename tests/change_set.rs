@@ -138,5 +138,70 @@ fn coordinated_publication_preserves_selected_revisions_and_untouched_component(
         assert_eq!(repo.read_branch(&main).unwrap(), Some(branch));
     }
     cli(&root, &["project", "change-set", "abort", "batch"], false);
+    let original = first.snapshot.id.to_string();
+    cli(
+        &root,
+        &[
+            "project",
+            "workspace",
+            "create",
+            "historical",
+            "--from",
+            &original,
+        ],
+        true,
+    );
+    cli(&root, &["project", "workspace", "create", "latest"], true);
+    cli(&root, &["project", "workspace", "open", "historical"], true);
+    let status = cli(&root, &["project", "workspace", "status"], true);
+    assert_eq!(status["workspace"]["snapshot"], original);
+    assert_eq!(status["components"].as_array().unwrap().len(), 3);
+    assert_eq!(status["components"][0]["paths"][0]["path"], "f");
+    let output = tmp.path().join("output");
+    cli(
+        &root,
+        &[
+            "project",
+            "workspace",
+            "materialize",
+            "--into",
+            output.to_str().unwrap(),
+        ],
+        true,
+    );
+    assert_eq!(fs::read(output.join("app/f")).unwrap(), b"original");
+    assert_eq!(
+        fs::read(app.info().root.join("f")).unwrap(),
+        b"app later revision"
+    );
+    let published_output = tmp.path().join("published");
+    cli(
+        &root,
+        &[
+            "project",
+            "workspace",
+            "materialize",
+            "latest",
+            "--into",
+            published_output.to_str().unwrap(),
+        ],
+        true,
+    );
+    assert_eq!(fs::read(published_output.join("app/f")).unwrap(), b"app v1");
+    assert_eq!(fs::read(published_output.join("lib/f")).unwrap(), b"lib v1");
+    assert_eq!(
+        fs::read(published_output.join("ops/f")).unwrap(),
+        b"original"
+    );
+    assert_eq!(
+        cli(&root, &["project", "smartlog"], true)["change_sets"][0]["phase"],
+        "published"
+    );
+    cli(
+        &root,
+        &["project", "workspace", "close", "historical"],
+        true,
+    );
+    assert!(output.join("app/f").exists());
     assert_eq!(project.snapshots(10).unwrap().len(), 2);
 }
