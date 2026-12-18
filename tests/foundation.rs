@@ -51,3 +51,52 @@ fn object_prefix_does_not_reinterpret_other_selector_types() {
         assert!(invalid.parse::<ObjectPrefix>().is_err(), "{invalid}");
     }
 }
+
+#[test]
+fn portable_paths_preserve_components_and_reject_aliases() {
+    use ravel::path::RepoPath;
+    let path = "données/hello.txt".parse::<RepoPath>().unwrap();
+    assert_eq!(path.as_str(), "données/hello.txt");
+    assert_eq!(
+        path.to_native(),
+        std::path::Path::new("données").join("hello.txt")
+    );
+    for bad in [
+        "",
+        ".",
+        "a/../b",
+        "/absolute",
+        "a//b",
+        "a/",
+        "C:/temp",
+        "a\\b",
+        ".RAVEL/config",
+        "src/.git/index",
+        "COM3.txt",
+        "a./b",
+        "one/two ",
+        "line\nfeed",
+    ] {
+        assert!(bad.parse::<RepoPath>().is_err(), "{bad:?}");
+    }
+}
+
+#[test]
+fn bounded_reads_and_exclusive_publication_fail_without_partial_success() {
+    use ravel::io::{publish_new, read_bounded};
+    use std::io::ErrorKind;
+    assert_eq!(read_bounded(&b"abc"[..], 3).unwrap(), b"abc");
+    assert_eq!(
+        read_bounded(&b"abcd"[..], 3).unwrap_err().kind(),
+        ErrorKind::InvalidData
+    );
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("object");
+    publish_new(&path, b"first").unwrap();
+    assert_eq!(
+        publish_new(&path, b"different").unwrap_err().kind(),
+        ErrorKind::AlreadyExists
+    );
+    assert_eq!(fs::read(&path).unwrap(), b"first");
+    assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 1);
+}
