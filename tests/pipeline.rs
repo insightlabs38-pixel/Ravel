@@ -1,0 +1,63 @@
+use ravel::{format::Identity, pipeline::Pipeline, repository::Repository, selector::Revision};
+use std::{fs, process::Command};
+const HEADER: &str = "schema = 1\nname = 'verify'\n";
+const A: &str = "[[tasks]]\nname='source'\nargv=['echo','source']\n";
+const B: &str = "[[tasks]]\nname='verify'\nargv=['echo','verify']\nneeds=['source']\n";
+#[test]
+fn pipeline_identity_is_typed_and_dag_validation_fails_closed() {
+    let a = Pipeline::parse(&format!("{HEADER}{A}{B}")).unwrap();
+    let b = Pipeline::parse(&format!("{HEADER}# comment\n{B}{A}")).unwrap();
+    assert_eq!(a.identity().unwrap(), b.identity().unwrap());
+    assert_eq!(a.order().unwrap(), ["source", "verify"]);
+    assert!(Pipeline::parse(&format!("{HEADER}{A}needs=['verify']\n{B}")).is_err());
+    assert!(Pipeline::parse(&format!("{HEADER}{B}")).is_err());
+    assert!(Pipeline::parse(&format!("{HEADER}{A}directory='../outside'\n")).is_err());
+    assert!(Pipeline::parse(&format!("{HEADER}{A}trusted=true\n")).is_err());
+    assert_ne!(
+        Pipeline::parse(&format!("{HEADER}{A}{B}timeout_seconds=1\n"))
+            .unwrap()
+            .identity()
+            .unwrap(),
+        a.identity().unwrap()
+    );
+}
+#[test]
+fn validation_does_not_consume_live_uncommitted_pipeline_or_execute_it() {
+    let t = tempfile::tempdir().unwrap();
+    let repo = Repository::initialize(t.path()).unwrap();
+    let file = t.path().join("pipeline.toml");
+    fs::write(&file, format!("{HEADER}{A}{B}")).unwrap();
+    repo.stage_files(vec!["pipeline.toml".parse().unwrap()])
+        .unwrap();
+    let id = repo
+        .commit_staged(
+            &"main".parse().unwrap(),
+            Identity {
+                name: b"A".to_vec(),
+                email: b"a@example.test".to_vec(),
+                seconds: 1,
+                offset_minutes: 0,
+            },
+            b"pipeline".to_vec(),
+        )
+        .unwrap();
+    fs::write(file, "not the pinned pipeline").unwrap();
+    let plan = repo
+        .pipeline_plan(&Revision::Current, &"pipeline.toml".parse().unwrap())
+        .unwrap();
+    assert_eq!(plan.history, id);
+    let result = Command::new(env!("CARGO_BIN_EXE_ravel"))
+        .arg("--at")
+        .arg(t.path())
+        .args(["--json", "pipeline", "validate", "pipeline.toml"])
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let value: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(value["order"], serde_json::json!(["source", "verify"]));
+    assert_eq!(value["executed"], false);
+}

@@ -16,6 +16,7 @@ pub mod merge_state;
 pub mod object;
 pub mod operations;
 pub mod path;
+pub mod pipeline;
 pub mod pool;
 pub mod project;
 pub mod project_manifest;

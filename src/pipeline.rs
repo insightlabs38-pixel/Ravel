@@ -1,0 +1,290 @@
+//! Strict declarative pipeline definitions, separate from execution authority.
+use crate::{object::ObjectId, path::RepoPath, project_manifest::valid_name};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io,
+};
+const MAX_TEXT: usize = 256 << 10;
+const MAX_TASKS: usize = 256;
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Pipeline {
+    pub schema: u16,
+    pub name: String,
+    pub tasks: Vec<Task>,
+}
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Task {
+    pub name: String,
+    pub argv: Vec<String>,
+    #[serde(default)]
+    pub needs: Vec<String>,
+    pub directory: Option<String>,
+    #[serde(default = "timeout")]
+    pub timeout_seconds: u32,
+    #[serde(default)]
+    pub environment: BTreeMap<String, String>,
+    #[serde(default)]
+    pub outputs: Vec<String>,
+}
+fn timeout() -> u32 {
+    300
+}
+impl Pipeline {
+    pub fn parse(input: &str) -> io::Result<Self> {
+        if input.len() > MAX_TEXT {
+            return Err(invalid("Pipeline definition exceeds its size limit"));
+        }
+        let mut pipeline: Self = toml::from_str(input)
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
+        pipeline.normalize()?;
+        Ok(pipeline)
+    }
+    pub fn canonical(&self) -> io::Result<String> {
+        let mut model = self.clone();
+        model.normalize()?;
+        let text = toml::to_string_pretty(&model).map_err(io::Error::other)?;
+        if text.len() > MAX_TEXT {
+            return Err(invalid("normalized pipeline exceeds size limit"));
+        }
+        Ok(text)
+    }
+    pub fn identity(&self) -> io::Result<ObjectId> {
+        let mut model = self.clone();
+        model.normalize()?;
+        let mut h = blake3::Hasher::new();
+        h.update(b"RAVEL\0PIPELINE\0");
+        h.update(&model.schema.to_le_bytes());
+        field(&mut h, &model.name);
+        count(&mut h, model.tasks.len());
+        for task in model.tasks {
+            field(&mut h, &task.name);
+            strings(&mut h, &task.argv);
+            strings(&mut h, &task.needs);
+            h.update(&[u8::from(task.directory.is_some())]);
+            if let Some(dir) = task.directory {
+                field(&mut h, &dir);
+            }
+            h.update(&task.timeout_seconds.to_le_bytes());
+            count(&mut h, task.environment.len());
+            for (key, value) in task.environment {
+                field(&mut h, &key);
+                field(&mut h, &value);
+            }
+            strings(&mut h, &task.outputs);
+        }
+        Ok(ObjectId(*h.finalize().as_bytes()))
+    }
+    pub fn order(&self) -> io::Result<Vec<String>> {
+        let mut model = self.clone();
+        model.normalize()?;
+        topo(&model.tasks)
+    }
+    fn normalize(&mut self) -> io::Result<()> {
+        if self.schema != 1 {
+            return Err(invalid("unsupported Pipeline schema"));
+        }
+        if !valid_name(&self.name) || self.tasks.is_empty() || self.tasks.len() > MAX_TASKS {
+            return Err(invalid("invalid pipeline name or task count"));
+        }
+        let mut names = BTreeSet::new();
+        for task in &mut self.tasks {
+            if !valid_name(&task.name) || !names.insert(task.name.to_ascii_lowercase()) {
+                return Err(invalid("invalid or duplicate task name"));
+            }
+            if task.argv.is_empty()
+                || task.argv[0].trim().is_empty()
+                || task.argv.len() > 128
+                || task
+                    .argv
+                    .iter()
+                    .any(|word| word.len() > 16384 || word.contains('\0'))
+            {
+                return Err(invalid("task requires bounded direct argv"));
+            }
+            if !(1..=3600).contains(&task.timeout_seconds) {
+                return Err(invalid("task timeout must be 1–3600 seconds"));
+            }
+            for path in task.directory.iter().chain(&task.outputs) {
+                path.parse::<RepoPath>()
+                    .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
+            }
+            if task.outputs.len() > 128
+                || task.needs.len() > MAX_TASKS
+                || task.environment.len() > 128
+            {
+                return Err(invalid(
+                    "task exceeds dependency, output or environment limits",
+                ));
+            }
+            for (key, value) in &task.environment {
+                if key.is_empty()
+                    || key.len() > 128
+                    || key.as_bytes()[0].is_ascii_digit()
+                    || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                    || value.len() > 16384
+                    || value.contains('\0')
+                {
+                    return Err(invalid("invalid declared task environment"));
+                }
+            }
+            task.needs.sort_unstable();
+            task.outputs.sort_unstable();
+            if task.needs.windows(2).any(|pair| pair[0] == pair[1])
+                || task.outputs.windows(2).any(|pair| pair[0] == pair[1])
+            {
+                return Err(invalid("duplicate task dependency or output"));
+            }
+        }
+        self.tasks.sort_by(|a, b| a.name.cmp(&b.name));
+        topo(&self.tasks)?;
+        Ok(())
+    }
+}
+fn topo(tasks: &[Task]) -> io::Result<Vec<String>> {
+    let mut counts: BTreeMap<&str, usize> = tasks
+        .iter()
+        .map(|t| (t.name.as_str(), t.needs.len()))
+        .collect();
+    let mut edges: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for t in tasks {
+        for dep in &t.needs {
+            if !counts.contains_key(dep.as_str()) {
+                return Err(invalid("unknown pipeline dependency"));
+            }
+            edges.entry(dep).or_default().push(&t.name);
+        }
+    }
+    let mut ready: BTreeSet<_> = counts
+        .iter()
+        .filter(|(_, n)| **n == 0)
+        .map(|(&id, _)| id)
+        .collect();
+    let mut order = Vec::new();
+    while let Some(id) = ready.pop_first() {
+        order.push(id.to_owned());
+        if let Some(next) = edges.get(id) {
+            for name in next {
+                let left = counts
+                    .get_mut(name)
+                    .ok_or_else(|| invalid("inconsistent task graph"))?;
+                *left -= 1;
+                if *left == 0 {
+                    ready.insert(name);
+                }
+            }
+        }
+    }
+    if order.len() != tasks.len() {
+        return Err(invalid("pipeline dependency cycle"));
+    }
+    Ok(order)
+}
+fn count(h: &mut blake3::Hasher, n: usize) {
+    h.update(&(n as u32).to_le_bytes());
+}
+fn field(h: &mut blake3::Hasher, s: &str) {
+    count(h, s.len());
+    h.update(s.as_bytes());
+}
+fn strings(h: &mut blake3::Hasher, values: &[String]) {
+    count(h, values.len());
+    for word in values {
+        field(h, word);
+    }
+}
+fn invalid(text: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, text)
+}
+
+#[derive(Debug)]
+pub struct PipelinePlan {
+    pub definition: Pipeline,
+    pub pipeline: ObjectId,
+    pub config: ObjectId,
+    pub history: ObjectId,
+    pub content: ObjectId,
+    pub order: Vec<String>,
+}
+impl crate::repository::Repository {
+    pub fn pipeline_plan(
+        &self,
+        revision: &crate::selector::Revision,
+        path: &RepoPath,
+    ) -> io::Result<PipelinePlan> {
+        let selected = self.inspect_revision(revision)?;
+        let mut h = blake3::Hasher::new();
+        h.update(b"RAVEL\0REPO-SOURCE-CONTENT\0\x01");
+        h.update(&selected.commit.root.0);
+        from_tree(
+            self,
+            selected.commit.root,
+            path,
+            selected.id,
+            ObjectId(*h.finalize().as_bytes()),
+        )
+    }
+}
+impl crate::project::Project {
+    pub fn pipeline_plan(
+        &self,
+        source: &crate::snapshots::SnapshotSelector,
+        component: &str,
+        path: &RepoPath,
+    ) -> io::Result<PipelinePlan> {
+        let snapshot = self.resolve_snapshot(source)?;
+        let manifest = self.snapshot_manifest(snapshot.manifest)?.manifest;
+        let component = manifest
+            .components
+            .iter()
+            .find(|c| c.name == component)
+            .ok_or_else(|| invalid("pipeline component is not in this Snapshot"))?;
+        let pin = snapshot
+            .pins
+            .iter()
+            .find(|p| p.component == component.id)
+            .ok_or_else(|| invalid("pipeline component lacks a Snapshot pin"))?;
+        let bindings = crate::project::bindings(&self.connection()?)?;
+        let repo =
+            crate::snapshots::bound_repository(&bindings, component.id, component.repository)?;
+        if crate::history::load_commit(&repo, pin.commit)?.root != pin.tree {
+            return Err(invalid("pipeline component tree differs from its pin"));
+        }
+        from_tree(&repo, pin.tree, path, snapshot.id, snapshot.content)
+    }
+}
+fn from_tree(
+    repo: &crate::repository::Repository,
+    root: ObjectId,
+    path: &RepoPath,
+    history: ObjectId,
+    content: ObjectId,
+) -> io::Result<PipelinePlan> {
+    use crate::format::Mode;
+    let (mode, config) = crate::restore::tree_entry(repo, root, path)?.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            "pipeline is not in the selected immutable tree",
+        )
+    })?;
+    if mode != Mode::File && mode != Mode::Executable {
+        return Err(invalid("pipeline must be an ordinary tracked file"));
+    }
+    let bytes = repo
+        .content(config)?
+        .ok_or_else(|| invalid("pipeline definition exceeds its size limit"))?;
+    let definition = Pipeline::parse(std::str::from_utf8(&bytes).map_err(io::Error::other)?)?;
+    let pipeline = definition.identity()?;
+    let order = definition.order()?;
+    Ok(PipelinePlan {
+        definition,
+        pipeline,
+        config,
+        history,
+        content,
+        order,
+    })
+}

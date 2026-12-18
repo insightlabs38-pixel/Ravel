@@ -1,5 +1,6 @@
 mod cli_change;
 mod cli_change_set;
+mod cli_pipeline;
 mod cli_project;
 mod cli_snapshot;
 mod cli_workspace;
@@ -131,6 +132,11 @@ enum Command {
     Change {
         #[command(subcommand)]
         command: cli_change::ChangeCommand,
+    },
+    /// Inspect executable DAG definitions without granting execution trust.
+    Pipeline {
+        #[command(subcommand)]
+        command: cli_pipeline::PipelineCommand,
     },
     /// Coordinate independent native repositories in a Project.
     Project {
@@ -316,6 +322,7 @@ fn main() -> ExitCode {
         Command::Op { command } => operation(&cli, command),
         Command::Git { command } => git_exchange(&cli, command),
         Command::Project { command } => cli_project::run(&cli, command),
+        Command::Pipeline { command } => cli_pipeline::run(&cli, command),
         Command::Change { command } => cli_change::run(&cli, command),
         Command::Materialize { revision, into } => materialize(&cli, revision, into),
         Command::Reflog { branch, limit } => reflog(&cli, branch.as_ref(), *limit),
@@ -347,6 +354,7 @@ fn main() -> ExitCode {
         Command::Op { .. } => "OPERATION",
         Command::Git { .. } => "GIT_EXCHANGE",
         Command::Project { .. } => "PROJECT",
+        Command::Pipeline { .. } => "PIPELINE",
         Command::Change { .. } => "CHANGE",
         Command::Materialize { .. } => "MATERIALIZE",
         Command::Reflog { .. } => "REFLOG",
