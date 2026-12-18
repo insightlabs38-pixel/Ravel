@@ -1,0 +1,90 @@
+//! Append-only repository retention receipts for prepared Project Snapshots.
+//! No Project operation needs to move a repository branch.
+use crate::{
+    history::load_commit,
+    repository::{Repository, database, sql_error},
+    snapshot_identity::Pin,
+    workspace::schema,
+};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use std::io;
+use uuid::Uuid;
+
+impl Repository {
+    pub(crate) fn retain_project_pin(
+        &self,
+        project: Uuid,
+        operation: Uuid,
+        pin: &Pin,
+    ) -> io::Result<()> {
+        if self.info().id != pin.repository || load_commit(self, pin.commit)?.root != pin.tree {
+            return Err(invalid(
+                "Project pin does not match repository or immutable tree",
+            ));
+        }
+        self.verify_commit_closure(pin.commit)?;
+        let mut c = database(&self.info().root.join(".ravel"), false)?;
+        let tx = c
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sql_error)?;
+        crate::operations::ensure_schema(&tx)?;
+        if schema(&tx)? < 11 {
+            tx.execute_batch(
+                "CREATE TABLE project_pins(
+                   project TEXT NOT NULL, operation TEXT NOT NULL, component TEXT NOT NULL,
+                   commit_id BLOB NOT NULL CHECK(length(commit_id)=32), tree_id BLOB NOT NULL CHECK(length(tree_id)=32),
+                   PRIMARY KEY(project,operation,component)
+                 ) WITHOUT ROWID, STRICT;
+                 PRAGMA user_version=11;"
+            ).map_err(sql_error)?;
+        }
+        tx.execute(
+            "INSERT INTO project_pins VALUES(?1,?2,?3,?4,?5) ON CONFLICT DO NOTHING",
+            params![
+                project.to_string(),
+                operation.to_string(),
+                pin.component.to_string(),
+                &pin.commit.0[..],
+                &pin.tree.0[..]
+            ],
+        )
+        .map_err(sql_error)?;
+        if !matches_pin(&tx, project, operation, pin)? {
+            return Err(invalid("a different immutable Project pin already exists"));
+        }
+        tx.commit().map_err(sql_error)
+    }
+
+    pub(crate) fn has_project_pin(
+        &self,
+        project: Uuid,
+        operation: Uuid,
+        pin: &Pin,
+    ) -> io::Result<bool> {
+        if self.info().id != pin.repository {
+            return Ok(false);
+        }
+        let c = database(&self.info().root.join(".ravel"), false)?;
+        matches_pin(&c, project, operation, pin)
+    }
+}
+
+fn matches_pin(c: &Connection, project: Uuid, operation: Uuid, pin: &Pin) -> io::Result<bool> {
+    if schema(c)? < 11 {
+        return Ok(false);
+    }
+    let found:Option<(Vec<u8>,Vec<u8>)>=c.query_row(
+        "SELECT commit_id,tree_id FROM project_pins WHERE project=?1 AND operation=?2 AND component=?3",
+        params![project.to_string(),operation.to_string(),pin.component.to_string()],
+        |r|Ok((r.get(0)?,r.get(1)?)),
+    ).optional().map_err(sql_error)?;
+    match found {
+        Some((commit, tree)) => {
+            Ok(commit.as_slice() == pin.commit.0 && tree.as_slice() == pin.tree.0)
+        }
+        None => Ok(false),
+    }
+}
+fn invalid(value: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, value)
+}

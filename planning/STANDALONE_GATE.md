@@ -11,3 +11,5 @@ The gate is not a release or a claim that every planned VCS feature exists. Long
 Verified from fresh source checkout at `f9f0950221c513beafbc561ce137d016437fec560d8cb0d9ee3600b509eeb9e5`: 73 Linux x86-64 tests passed, strict Clippy and rustfmt passed, clean checkout preserved. The updated hosted four-platform run is independent from this local gate.
 
 Hosted matrix 50411296633: Ubuntu x86-64, macOS and Windows passed; Ubuntu ARM64 failed the raw lock fixture on immediate reacquisition. The test now invokes explicit unlock, matching production, before dropping its descriptor. Process-exit recovery cut tests remain unchanged. The follow-up portability run is separate.
+
+Rerun 50411782133 verified the lock-fixture correction at `bf0cb90d25c4d05911db7a70f657594cfbc9d2ec18ea14a6d73da6d38afe4f25`: all four hosted jobs passed (Ubuntu x86-64, Ubuntu ARM64, macOS, Windows).

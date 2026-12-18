@@ -1,4 +1,5 @@
 mod cli_project;
+mod cli_snapshot;
 
 use clap::{Args, Parser, Subcommand};
 use ravel::{context::Roots, repository::Repository};

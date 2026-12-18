@@ -39,6 +39,7 @@ pub struct Verification {
     pub pending_worktree: Option<Uuid>,
     pub pending_merge: Option<Uuid>,
     pub retained_roots: usize,
+    pub project_pins: usize,
     pub objects: VerifiedObjects,
 }
 
@@ -219,6 +220,25 @@ impl Repository {
                 }
             }
         }
+        let mut project_pins = 0;
+        if version >= 11 {
+            let mut q = tx
+                .prepare("SELECT commit_id,tree_id FROM project_pins")
+                .map_err(sql_error)?;
+            let mut rows = q.query([]).map_err(sql_error)?;
+            while let Some(row) = rows.next().map_err(sql_error)? {
+                project_pins += 1;
+                if project_pins > OBJECT_BUDGET {
+                    return Err(invalid("too many active Project pin records"));
+                }
+                let commit = decode_id(row.get(0).map_err(sql_error)?)?;
+                let tree = decode_id(row.get(1).map_err(sql_error)?)?;
+                if crate::history::load_commit(self, commit)?.root != tree {
+                    return Err(invalid("a retained Project pin has an inconsistent tree"));
+                }
+                root(&mut roots, Kind::Commit, commit)?;
+            }
+        }
         tx.commit().map_err(sql_error)?;
         let retained_roots = roots.len() - before_retention;
         let mut roots: Vec<_> = roots.into_iter().collect();
@@ -233,6 +253,7 @@ impl Repository {
             pending_worktree: pending.map(|p| p.operation),
             pending_merge,
             retained_roots,
+            project_pins,
             objects,
         })
     }

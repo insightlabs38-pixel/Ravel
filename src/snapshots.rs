@@ -1,0 +1,786 @@
+//! Snapshot publication uses Project-local intents and append-only component
+//! retention receipts. It never asserts distributed database atomicity.
+use crate::{
+    object::ObjectId,
+    project::{ManifestVersion, Project, bindings, load_current},
+    project_manifest::Manifest,
+    refs::BranchName,
+    repository::{Repository, sql_error},
+    selector::Revision,
+    snapshot_identity::{Pin, Snapshot},
+};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use std::{collections::BTreeMap, io, path::PathBuf};
+use uuid::Uuid;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SnapshotPhase {
+    Prepared,
+    Published,
+    Aborted,
+}
+
+#[derive(Debug)]
+pub struct SnapshotIntent {
+    pub operation: Uuid,
+    pub reference: BranchName,
+    pub expected: Option<ObjectId>,
+    pub phase: SnapshotPhase,
+    pub snapshot: Snapshot,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum SnapshotSelector {
+    Ref(BranchName),
+    Id(ObjectId),
+}
+
+impl std::str::FromStr for SnapshotSelector {
+    type Err = io::Error;
+    fn from_str(value: &str) -> io::Result<Self> {
+        if let Some(name) = value.strip_prefix("ref:") {
+            return name.parse().map(Self::Ref).map_err(io::Error::other);
+        }
+        if let Ok(id) = value.parse::<ObjectId>() {
+            return Ok(Self::Id(id));
+        }
+        value.parse().map(Self::Ref).map_err(io::Error::other)
+    }
+}
+
+impl Project {
+    pub fn snapshot_ref(&self, name: &BranchName) -> io::Result<Option<ObjectId>> {
+        read_ref(&self.connection()?, name)
+    }
+
+    pub fn resolve_snapshot(&self, value: &SnapshotSelector) -> io::Result<Snapshot> {
+        let mut c = self.connection()?;
+        let tx = c.transaction().map_err(sql_error)?;
+        resolve_snapshot(&tx, value)
+    }
+
+    pub fn snapshot_pair(
+        &self,
+        left: &SnapshotSelector,
+        right: &SnapshotSelector,
+    ) -> io::Result<(Snapshot, Snapshot)> {
+        let mut c = self.connection()?;
+        let tx = c.transaction().map_err(sql_error)?;
+        Ok((resolve_snapshot(&tx, left)?, resolve_snapshot(&tx, right)?))
+    }
+
+    pub fn snapshot(&self, id: ObjectId) -> io::Result<Option<Snapshot>> {
+        let mut c = self.connection()?;
+        let tx = c.transaction().map_err(sql_error)?;
+        read_snapshot(&tx, id)
+    }
+
+    pub fn snapshots(&self, limit: usize) -> io::Result<Vec<Snapshot>> {
+        if limit > 1000 {
+            return Err(invalid("Snapshot listing limit cannot exceed 1000"));
+        }
+        let mut db = self.connection()?;
+        let tx = db.transaction().map_err(sql_error)?;
+        if version(&tx)? < 2 {
+            return Ok(Vec::new());
+        }
+        let ids = {
+            let mut q = tx
+                .prepare("SELECT id FROM snapshots ORDER BY sequence DESC LIMIT ?1")
+                .map_err(sql_error)?;
+            q.query_map([limit], |r| r.get::<_, Vec<u8>>(0))
+                .map_err(sql_error)?
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(sql_error)?
+        };
+        ids.into_iter()
+            .map(|bytes| {
+                read_snapshot(&tx, oid(bytes)?)?
+                    .ok_or_else(|| invalid("Snapshot disappeared within its read transaction"))
+            })
+            .collect()
+    }
+
+    pub fn prepare_snapshot(
+        &self,
+        reference: &BranchName,
+        expected: Option<ObjectId>,
+        overrides: &BTreeMap<String, Revision>,
+    ) -> io::Result<SnapshotIntent> {
+        let mut db = self.connection()?;
+        let tx = db.transaction().map_err(sql_error)?;
+        let manifest = load_current(&tx)?;
+        if read_ref(&tx, reference)? != expected {
+            return Err(stale("Project ref changed before Snapshot preparation"));
+        }
+        let local = bindings(&tx)?;
+        let parent = expected
+            .map(|id| read_snapshot(&tx, id))
+            .transpose()?
+            .flatten();
+        if expected.is_some() && parent.is_none() {
+            return Err(invalid("Project ref points at a missing Snapshot"));
+        }
+        tx.commit().map_err(sql_error)?;
+        let prior: BTreeMap<_, _> = parent
+            .as_ref()
+            .map(|p| p.pins.iter().map(|pin| (pin.component, *pin)).collect())
+            .unwrap_or_default();
+        if overrides
+            .keys()
+            .any(|n| !manifest.manifest.components.iter().any(|c| &c.name == n))
+        {
+            return Err(invalid("Snapshot selector names an unknown component"));
+        }
+        let mut pins = Vec::new();
+        let mut changing_refs = Vec::new();
+        for component in &manifest.manifest.components {
+            let repo = bound_repository(&local, component.id, component.repository)?;
+            let revision = match overrides.get(&component.name) {
+                Some(revision) => revision.clone(),
+                None => prior
+                    .get(&component.id)
+                    .filter(|p| p.repository == component.repository)
+                    .map(|old| Revision::Commit(old.commit))
+                    .unwrap_or(Revision::Current),
+            };
+            let selected = repo.inspect_revision(&revision)?;
+            pins.push(Pin {
+                component: component.id,
+                repository: component.repository,
+                commit: selected.id,
+                tree: selected.commit.root,
+            });
+            if matches!(revision, Revision::Current | Revision::Branch(_)) {
+                changing_refs.push((repo, revision, selected.id));
+            }
+        }
+        for (repo, revision, id) in changing_refs {
+            if repo.inspect_revision(&revision)?.id != id {
+                return Err(stale(
+                    "a selected component ref changed; prepare a fresh Snapshot explicitly",
+                ));
+            }
+        }
+        let snapshot = Snapshot::assemble(&manifest, expected.into_iter().collect(), pins)?;
+        let op = Uuid::new_v4();
+        let tx = db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sql_error)?;
+        if load_current(&tx)?.id != manifest.id || read_ref(&tx, reference)? != expected {
+            return Err(stale("Project manifest or ref changed during preparation"));
+        }
+        let bound_now = bindings(&tx)?;
+        if snapshot
+            .pins
+            .iter()
+            .any(|pin| bound_now.get(&pin.component) != local.get(&pin.component))
+        {
+            return Err(stale(
+                "component binding changed before Snapshot preparation",
+            ));
+        }
+        create_schema(&tx)?;
+        tx.execute(
+            "INSERT INTO snapshot_intents(operation,reference,expected,manifest,id,content,phase,pin_count)
+             VALUES(?1,?2,?3,?4,?5,?6,1,?7)",
+            params![op.to_string(),reference.as_str(),expected.map(|id|id.0.to_vec()),
+                &manifest.id.0[..],&snapshot.id.0[..],&snapshot.content.0[..],snapshot.pins.len()],
+        ).map_err(sql_error)?;
+        {
+            let mut put = tx
+                .prepare("INSERT INTO snapshot_intent_pins VALUES(?1,?2,?3,?4,?5)")
+                .map_err(sql_error)?;
+            for pin in &snapshot.pins {
+                put.execute(params![
+                    op.to_string(),
+                    pin.component.to_string(),
+                    pin.repository.to_string(),
+                    &pin.commit.0[..],
+                    &pin.tree.0[..]
+                ])
+                .map_err(sql_error)?;
+            }
+        }
+        tx.commit().map_err(sql_error)?;
+        Ok(SnapshotIntent {
+            operation: op,
+            reference: reference.clone(),
+            expected,
+            phase: SnapshotPhase::Prepared,
+            snapshot,
+        })
+    }
+
+    pub fn snapshot_intent(&self, operation: Uuid) -> io::Result<Option<SnapshotIntent>> {
+        let mut c = self.connection()?;
+        let tx = c.transaction().map_err(sql_error)?;
+        read_intent(&tx, operation)
+    }
+
+    pub fn snapshot_intents(&self, limit: usize) -> io::Result<Vec<SnapshotIntent>> {
+        if limit > 1000 {
+            return Err(invalid("Snapshot intent listing limit cannot exceed 1000"));
+        }
+        let mut c = self.connection()?;
+        let tx = c.transaction().map_err(sql_error)?;
+        if version(&tx)? < 2 {
+            return Ok(Vec::new());
+        }
+        let ids = {
+            let mut q=tx.prepare("SELECT operation FROM snapshot_intents WHERE phase=1 ORDER BY sequence DESC LIMIT ?1").map_err(sql_error)?;
+            q.query_map([limit], |r| r.get::<_, String>(0))
+                .map_err(sql_error)?
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(sql_error)?
+        };
+        ids.into_iter()
+            .map(|id| {
+                read_intent(&tx, uuid(&id)?)?.ok_or_else(|| {
+                    invalid("Snapshot intent disappeared within its read transaction")
+                })
+            })
+            .collect()
+    }
+
+    pub fn resume_snapshot(&self, operation: Uuid) -> io::Result<Snapshot> {
+        self.resume_snapshot_with(operation, |_, _| {})
+    }
+
+    fn resume_snapshot_with(
+        &self,
+        operation: Uuid,
+        mut cut: impl FnMut(&str, usize),
+    ) -> io::Result<Snapshot> {
+        let mut db = self.connection()?;
+        let snapshot = db.transaction().map_err(sql_error)?;
+        let intent = read_intent(&snapshot, operation)?
+            .ok_or_else(|| missing("Snapshot intent not found"))?;
+        if intent.phase == SnapshotPhase::Aborted {
+            return Err(stale("Snapshot intent was aborted"));
+        }
+        if intent.phase == SnapshotPhase::Published {
+            return read_snapshot(&snapshot, intent.snapshot.id)?
+                .ok_or_else(|| invalid("published Snapshot is missing"));
+        }
+        if load_current(&snapshot)?.id != intent.snapshot.manifest
+            || read_ref(&snapshot, &intent.reference)? != intent.expected
+        {
+            return Err(stale(
+                "Snapshot base ref or manifest changed; no replacement was substituted",
+            ));
+        }
+        let locations = bindings(&snapshot)?;
+        snapshot.commit().map_err(sql_error)?;
+        cut("before-pins", 0);
+        let mut held = Vec::new();
+        for (i, pin) in intent.snapshot.pins.iter().enumerate() {
+            let repo = bound_repository(&locations, pin.component, pin.repository)?;
+            repo.retain_project_pin(self.info().id, operation, pin)?;
+            if !repo.has_project_pin(self.info().id, operation, pin)? {
+                return Err(invalid("component pin did not persist"));
+            }
+            held.push(repo);
+            cut("after-pin", i);
+        }
+        // Pin records are append-only. Recheck them before the Project state
+        // transition; no longer holding Repo connections does not unpin them.
+        for (repo, pin) in held.iter().zip(&intent.snapshot.pins) {
+            if !repo.has_project_pin(self.info().id, operation, pin)? {
+                return Err(invalid("component pin disappeared"));
+            }
+        }
+        let tx = db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sql_error)?;
+        let durable =
+            read_intent(&tx, operation)?.ok_or_else(|| missing("Snapshot intent not found"))?;
+        match durable.phase {
+            SnapshotPhase::Aborted => return Err(stale("Snapshot intent was aborted")),
+            SnapshotPhase::Published => {
+                return read_snapshot(&tx, durable.snapshot.id)?
+                    .ok_or_else(|| invalid("published Snapshot missing"));
+            }
+            SnapshotPhase::Prepared => (),
+        }
+        if durable.snapshot != intent.snapshot
+            || durable.reference != intent.reference
+            || durable.expected != intent.expected
+            || load_current(&tx)?.id != intent.snapshot.manifest
+            || read_ref(&tx, &intent.reference)? != intent.expected
+        {
+            return Err(stale(
+                "Snapshot expected state changed during pin preparation",
+            ));
+        }
+        let current_locations = bindings(&tx)?;
+        if intent
+            .snapshot
+            .pins
+            .iter()
+            .any(|pin| current_locations.get(&pin.component) != locations.get(&pin.component))
+        {
+            return Err(stale(
+                "Project component binding changed; retry the exact Snapshot pins",
+            ));
+        }
+        publish(&tx, &intent)?;
+        cut("before-publication", 0);
+        tx.commit().map_err(sql_error)?;
+        cut("after-publication", 0);
+        Ok(intent.snapshot)
+    }
+
+    pub fn abort_snapshot(&self, operation: Uuid) -> io::Result<bool> {
+        let db = self.connection()?;
+        if version(&db)? < 2 {
+            return Ok(false);
+        }
+        Ok(db
+            .execute(
+                "UPDATE snapshot_intents SET phase=3 WHERE operation=?1 AND phase=1",
+                [operation.to_string()],
+            )
+            .map_err(sql_error)?
+            == 1)
+    }
+
+    pub fn snapshot_manifest(&self, id: ObjectId) -> io::Result<ManifestVersion> {
+        load_manifest(&self.connection()?, id)
+    }
+}
+
+fn create_schema(c: &Connection) -> io::Result<()> {
+    if version(c)? < 2 {
+        c.execute_batch(
+            "CREATE TABLE snapshots(
+                sequence INTEGER PRIMARY KEY, id BLOB NOT NULL UNIQUE CHECK(length(id)=32),
+                manifest BLOB NOT NULL REFERENCES manifests(id), parent BLOB REFERENCES snapshots(id),
+                content BLOB NOT NULL CHECK(length(content)=32), pin_count INTEGER NOT NULL CHECK(pin_count BETWEEN 0 AND 1024),
+                operation TEXT NOT NULL UNIQUE
+             ) STRICT;
+             CREATE TABLE snapshot_pins(
+                snapshot BLOB NOT NULL REFERENCES snapshots(id), component TEXT NOT NULL, repository TEXT NOT NULL,
+                commit_id BLOB NOT NULL CHECK(length(commit_id)=32), tree_id BLOB NOT NULL CHECK(length(tree_id)=32),
+                PRIMARY KEY(snapshot,component)
+             ) WITHOUT ROWID, STRICT;
+             CREATE TABLE snapshot_refs(
+                name TEXT PRIMARY KEY, id BLOB NOT NULL REFERENCES snapshots(id)
+             ) WITHOUT ROWID, STRICT;
+             CREATE TABLE snapshot_intents(
+                sequence INTEGER PRIMARY KEY, operation TEXT NOT NULL UNIQUE, reference TEXT NOT NULL,
+                expected BLOB REFERENCES snapshots(id), manifest BLOB NOT NULL REFERENCES manifests(id),
+                id BLOB NOT NULL CHECK(length(id)=32), content BLOB NOT NULL CHECK(length(content)=32),
+                phase INTEGER NOT NULL CHECK(phase IN (1,2,3)), pin_count INTEGER NOT NULL CHECK(pin_count BETWEEN 0 AND 1024)
+             ) STRICT;
+             CREATE TABLE snapshot_intent_pins(
+                operation TEXT NOT NULL REFERENCES snapshot_intents(operation), component TEXT NOT NULL, repository TEXT NOT NULL,
+                commit_id BLOB NOT NULL CHECK(length(commit_id)=32), tree_id BLOB NOT NULL CHECK(length(tree_id)=32),
+                PRIMARY KEY(operation,component)
+             ) WITHOUT ROWID, STRICT;
+             PRAGMA user_version=2;"
+        ).map_err(sql_error)?;
+    }
+    Ok(())
+}
+
+fn resolve_snapshot(c: &Connection, value: &SnapshotSelector) -> io::Result<Snapshot> {
+    let id = match value {
+        SnapshotSelector::Id(id) => *id,
+        SnapshotSelector::Ref(name) => read_ref(c, name)?
+            .ok_or_else(|| missing("Project Snapshot ref has no published version"))?,
+    };
+    read_snapshot(c, id)?.ok_or_else(|| missing("Project Snapshot does not exist"))
+}
+
+fn read_ref(c: &Connection, name: &BranchName) -> io::Result<Option<ObjectId>> {
+    if version(c)? < 2 {
+        return Ok(None);
+    }
+    c.query_row(
+        "SELECT id FROM snapshot_refs WHERE name=?1",
+        [name.as_str()],
+        |r| r.get::<_, Vec<u8>>(0),
+    )
+    .optional()
+    .map_err(sql_error)?
+    .map(oid)
+    .transpose()
+}
+
+fn read_snapshot(c: &Connection, id: ObjectId) -> io::Result<Option<Snapshot>> {
+    if version(c)? < 2 {
+        return Ok(None);
+    }
+    let row = c
+        .query_row(
+            "SELECT manifest,parent,content,pin_count FROM snapshots WHERE id=?1",
+            [&id.0[..]],
+            |r| {
+                Ok((
+                    r.get::<_, Vec<u8>>(0)?,
+                    r.get::<_, Option<Vec<u8>>>(1)?,
+                    r.get::<_, Vec<u8>>(2)?,
+                    r.get::<_, usize>(3)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(sql_error)?;
+    let Some((manifest, parent, content, count)) = row else {
+        return Ok(None);
+    };
+    let pins = read_pins(
+        c,
+        "SELECT component,repository,commit_id,tree_id FROM snapshot_pins WHERE snapshot=?1 ORDER BY component",
+        &&id.0[..],
+        count,
+    )?;
+    let value = Snapshot::assemble(
+        &load_manifest(c, oid(manifest)?)?,
+        parent.map(oid).transpose()?.into_iter().collect(),
+        pins,
+    )?;
+    if value.id != id || value.content != oid(content)? {
+        return Err(invalid("stored Snapshot identity does not match"));
+    }
+    Ok(Some(value))
+}
+
+fn read_intent(c: &Connection, operation: Uuid) -> io::Result<Option<SnapshotIntent>> {
+    if version(c)? < 2 {
+        return Ok(None);
+    }
+    let row=c.query_row(
+        "SELECT reference,expected,manifest,id,content,phase,pin_count FROM snapshot_intents WHERE operation=?1",
+        [operation.to_string()],|r|Ok((r.get::<_,String>(0)?,r.get::<_,Option<Vec<u8>>>(1)?,r.get::<_,Vec<u8>>(2)?,
+            r.get::<_,Vec<u8>>(3)?,r.get::<_,Vec<u8>>(4)?,r.get::<_,u8>(5)?,r.get::<_,usize>(6)?)),
+    ).optional().map_err(sql_error)?;
+    let Some((reference, expected, manifest, id, content, phase, count)) = row else {
+        return Ok(None);
+    };
+    let expected = expected.map(oid).transpose()?;
+    let pins = read_pins(
+        c,
+        "SELECT component,repository,commit_id,tree_id FROM snapshot_intent_pins WHERE operation=?1 ORDER BY component",
+        &operation.to_string(),
+        count,
+    )?;
+    let snapshot = Snapshot::assemble(
+        &load_manifest(c, oid(manifest)?)?,
+        expected.into_iter().collect(),
+        pins,
+    )?;
+    if snapshot.id != oid(id)? || snapshot.content != oid(content)? {
+        return Err(invalid("Snapshot intent identity does not match"));
+    }
+    let phase = match phase {
+        1 => SnapshotPhase::Prepared,
+        2 => SnapshotPhase::Published,
+        3 => SnapshotPhase::Aborted,
+        _ => return Err(invalid("invalid Snapshot operation phase")),
+    };
+    Ok(Some(SnapshotIntent {
+        operation,
+        reference: reference.parse().map_err(io::Error::other)?,
+        expected,
+        phase,
+        snapshot,
+    }))
+}
+
+fn read_pins(
+    c: &Connection,
+    sql: &str,
+    key: &dyn rusqlite::ToSql,
+    count: usize,
+) -> io::Result<Vec<Pin>> {
+    if count > 1024 {
+        return Err(invalid("Snapshot exceeds pin limit"));
+    }
+    let mut q = c.prepare(sql).map_err(sql_error)?;
+    let mut rows = q.query([key]).map_err(sql_error)?;
+    let mut pins = Vec::new();
+    while let Some(row) = rows.next().map_err(sql_error)? {
+        if pins.len() >= count {
+            return Err(invalid("Snapshot contains more pins than declared"));
+        }
+        pins.push(Pin {
+            component: uuid(&row.get::<_, String>(0).map_err(sql_error)?)?,
+            repository: uuid(&row.get::<_, String>(1).map_err(sql_error)?)?,
+            commit: oid(row.get(2).map_err(sql_error)?)?,
+            tree: oid(row.get(3).map_err(sql_error)?)?,
+        });
+    }
+    if pins.len() != count {
+        return Err(invalid("Snapshot is missing declared pins"));
+    }
+    Ok(pins)
+}
+
+fn publish(c: &Connection, intent: &SnapshotIntent) -> io::Result<()> {
+    let snapshot = &intent.snapshot;
+    let created=c.execute(
+        "INSERT INTO snapshots(id,manifest,parent,content,pin_count,operation) VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(id) DO NOTHING",
+        params![&snapshot.id.0[..],&snapshot.manifest.0[..],intent.expected.map(|id|id.0.to_vec()),
+            &snapshot.content.0[..],snapshot.pins.len(),intent.operation.to_string()],
+    ).map_err(sql_error)?;
+    if created == 1 {
+        c.execute(
+            "INSERT INTO snapshot_pins(snapshot,component,repository,commit_id,tree_id)
+             SELECT ?1,component,repository,commit_id,tree_id FROM snapshot_intent_pins WHERE operation=?2",
+            params![&snapshot.id.0[..],intent.operation.to_string()],
+        ).map_err(sql_error)?;
+    }
+    if read_snapshot(c, snapshot.id)?.as_ref() != Some(snapshot) {
+        return Err(invalid("published Snapshot pins do not match"));
+    }
+    c.execute("INSERT INTO snapshot_refs(name,id) VALUES(?1,?2) ON CONFLICT(name) DO UPDATE SET id=excluded.id",
+        params![intent.reference.as_str(),&snapshot.id.0[..]]).map_err(sql_error)?;
+    if c.execute(
+        "UPDATE snapshot_intents SET phase=2 WHERE operation=?1 AND phase=1",
+        [intent.operation.to_string()],
+    )
+    .map_err(sql_error)?
+        != 1
+    {
+        return Err(stale("Snapshot intent changed before publication"));
+    }
+    Ok(())
+}
+
+fn load_manifest(c: &Connection, id: ObjectId) -> io::Result<ManifestVersion> {
+    let text: String = c
+        .query_row(
+            "SELECT contents FROM manifests WHERE id=?1",
+            [&id.0[..]],
+            |r| r.get(0),
+        )
+        .map_err(sql_error)?;
+    let manifest = Manifest::parse(&text)?;
+    if manifest.identity()? != id {
+        return Err(invalid("Snapshot manifest is corrupt"));
+    }
+    Ok(ManifestVersion { id, manifest })
+}
+
+fn bound_repository(
+    locations: &BTreeMap<Uuid, (Uuid, PathBuf)>,
+    component: Uuid,
+    expected: Uuid,
+) -> io::Result<Repository> {
+    let Some((bound, path)) = locations.get(&component) else {
+        return Err(missing("Snapshot component has no machine-local binding"));
+    };
+    if *bound != expected {
+        return Err(invalid(
+            "Snapshot component binding identifies a different repository",
+        ));
+    }
+    let repo = Repository::open(path)?;
+    if repo.info().id != expected {
+        return Err(invalid(
+            "a different repository occupies the Snapshot component binding",
+        ));
+    }
+    Ok(repo)
+}
+
+fn oid(bytes: Vec<u8>) -> io::Result<ObjectId> {
+    bytes
+        .try_into()
+        .map(ObjectId)
+        .map_err(|_| invalid("invalid Snapshot object identity"))
+}
+fn uuid(value: &str) -> io::Result<Uuid> {
+    Uuid::parse_str(value).map_err(io::Error::other)
+}
+fn version(c: &Connection) -> io::Result<u32> {
+    c.query_row("PRAGMA user_version", [], |r| r.get(0))
+        .map_err(sql_error)
+}
+fn invalid(message: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message)
+}
+fn stale(message: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::WouldBlock, message)
+}
+fn missing(message: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::NotFound, message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{format::Identity, project::ComponentSpec};
+    use std::{fs, path::Path, process::Command};
+
+    fn repository(root: &Path, name: &str) -> Repository {
+        let path = root.join(name);
+        fs::create_dir(&path).unwrap();
+        Repository::initialize(&path).unwrap()
+    }
+
+    fn commit(repo: &Repository, content: &[u8]) -> ObjectId {
+        fs::write(repo.info().root.join("file"), content).unwrap();
+        repo.stage_files(vec!["file".parse().unwrap()]).unwrap();
+        repo.commit_staged(
+            &"main".parse().unwrap(),
+            Identity {
+                name: b"A".to_vec(),
+                email: b"a@example.test".to_vec(),
+                seconds: 1,
+                offset_minutes: 0,
+            },
+            content.to_vec(),
+        )
+        .unwrap()
+    }
+
+    fn fixture(root: &Path) -> (Project, Repository, Repository, SnapshotIntent) {
+        let app = repository(root, "app");
+        let lib = repository(root, "lib");
+        commit(&app, b"app one");
+        commit(&lib, b"lib one");
+        let path = root.join("project");
+        fs::create_dir(&path).unwrap();
+        let project = Project::initialize(&path, "project").unwrap();
+        project
+            .add_component(
+                &lib,
+                ComponentSpec {
+                    name: "lib".into(),
+                    mount: "lib".into(),
+                    role: "library".into(),
+                    requires: vec![],
+                },
+            )
+            .unwrap();
+        project
+            .add_component(
+                &app,
+                ComponentSpec {
+                    name: "app".into(),
+                    mount: "app".into(),
+                    role: "application".into(),
+                    requires: vec!["lib".into()],
+                },
+            )
+            .unwrap();
+        let intent = project
+            .prepare_snapshot(&"main".parse().unwrap(), None, &BTreeMap::new())
+            .unwrap();
+        (project, app, lib, intent)
+    }
+
+    #[test]
+    fn snapshot_cut_child() {
+        let Some(path) = std::env::var_os("RAVEL_TEST_SNAPSHOT_ROOT") else {
+            return;
+        };
+        let op = std::env::var("RAVEL_TEST_SNAPSHOT_OPERATION")
+            .unwrap()
+            .parse()
+            .unwrap();
+        let tag = std::env::var("RAVEL_TEST_SNAPSHOT_CUT").unwrap();
+        let pos: usize = std::env::var("RAVEL_TEST_SNAPSHOT_POS")
+            .unwrap()
+            .parse()
+            .unwrap();
+        Project::open(Path::new(&path))
+            .unwrap()
+            .resume_snapshot_with(op, |boundary, index| {
+                if boundary == tag && index == pos {
+                    std::process::exit(72);
+                }
+            })
+            .unwrap();
+        panic!("requested Snapshot cut did not occur");
+    }
+
+    #[test]
+    fn snapshot_process_exits_recover_exact_prepared_commits_without_advancing_repos() {
+        for (tag, pos) in [
+            ("before-pins", 0),
+            ("after-pin", 0),
+            ("after-pin", 1),
+            ("before-publication", 0),
+            ("after-publication", 0),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let (project, app, lib, intent) = fixture(temp.path());
+            let out = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "snapshots::tests::snapshot_cut_child"])
+                .env("RAVEL_TEST_SNAPSHOT_ROOT", &project.info().root)
+                .env(
+                    "RAVEL_TEST_SNAPSHOT_OPERATION",
+                    intent.operation.to_string(),
+                )
+                .env("RAVEL_TEST_SNAPSHOT_CUT", tag)
+                .env("RAVEL_TEST_SNAPSHOT_POS", pos.to_string())
+                .output()
+                .unwrap();
+            assert_eq!(
+                out.status.code(),
+                Some(72),
+                "{tag}: {} {}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let project = Project::open(&project.info().root).unwrap();
+            let expected = if tag == "after-publication" {
+                Some(intent.snapshot.id)
+            } else {
+                None
+            };
+            assert_eq!(
+                project.snapshot_ref(&"main".parse().unwrap()).unwrap(),
+                expected
+            );
+            assert_eq!(
+                project.snapshot(intent.snapshot.id).unwrap().is_some(),
+                expected.is_some()
+            );
+            let next = commit(&lib, b"lib advanced after preparation");
+            let resumed = project.resume_snapshot(intent.operation).unwrap();
+            assert_eq!(resumed, intent.snapshot);
+            assert_eq!(project.resume_snapshot(intent.operation).unwrap(), resumed);
+            let library_pin = resumed
+                .pins
+                .iter()
+                .find(|pin| pin.repository == lib.info().id)
+                .unwrap();
+            assert_ne!(library_pin.commit, next);
+            assert_eq!(
+                lib.read_branch(&"main".parse().unwrap()).unwrap(),
+                Some(next)
+            );
+            assert_eq!(app.verify(true).unwrap().project_pins, 1);
+            assert_eq!(lib.verify(true).unwrap().project_pins, 1);
+        }
+    }
+
+    #[test]
+    fn competing_snapshot_publications_reject_a_stale_base_and_bindings_are_exact() {
+        let temp = tempfile::tempdir().unwrap();
+        let (p, app, lib, first) = fixture(temp.path());
+        let second = p
+            .prepare_snapshot(&"main".parse().unwrap(), None, &BTreeMap::new())
+            .unwrap();
+        let newpath = temp.path().join("moved");
+        fs::rename(&lib.info().root, &newpath).unwrap();
+        assert!(p.resume_snapshot(first.operation).is_err());
+        fs::create_dir(&lib.info().root).unwrap();
+        let other = Repository::initialize(&lib.info().root).unwrap();
+        assert!(p.resume_snapshot(first.operation).is_err());
+        assert_eq!(p.snapshot_ref(&"main".parse().unwrap()).unwrap(), None);
+        assert!(p.bind_component("lib", &other).is_err());
+        p.bind_component("lib", &Repository::open(&newpath).unwrap())
+            .unwrap();
+        assert_eq!(p.resume_snapshot(first.operation).unwrap(), first.snapshot);
+        assert!(p.resume_snapshot(second.operation).is_err());
+        assert!(p.abort_snapshot(second.operation).unwrap());
+        assert!(p.resume_snapshot(second.operation).is_err());
+        assert_eq!(app.verify(true).unwrap().project_pins, 1);
+    }
+}

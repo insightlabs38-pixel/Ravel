@@ -1,0 +1,275 @@
+use clap::{Args, Subcommand};
+use ravel::{
+    object::ObjectId,
+    project::Project,
+    refs::BranchName,
+    selector::Revision,
+    snapshot_identity::Snapshot,
+    snapshots::{SnapshotIntent, SnapshotPhase, SnapshotSelector},
+};
+use serde_json::{Value, json};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io::{self, Write},
+};
+use uuid::Uuid;
+
+#[derive(Subcommand)]
+pub(super) enum SnapshotCommand {
+    /// Prepare and publish a Snapshot. Existing component pins stay frozen by default.
+    Create(CreateArgs),
+    /// Record an immutable proposal without publishing a ref.
+    Prepare(CreateArgs),
+    /// Inspect one or all pending proposals.
+    Pending { operation: Option<Uuid> },
+    /// Finish a proposal using its exact recorded component commits.
+    Resume { operation: Uuid },
+    /// Abort an unpublished proposal without deleting retention roots.
+    Abort { operation: Uuid },
+    /// Show a published Snapshot by ref or exact ID.
+    Show {
+        #[arg(default_value = "main")]
+        selector: SnapshotSelector,
+    },
+    /// List recently published Snapshots.
+    List {
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
+    /// Compare exact histories, pins and effective content identities.
+    Compare {
+        left: SnapshotSelector,
+        right: SnapshotSelector,
+    },
+}
+
+#[derive(Args)]
+pub(super) struct CreateArgs {
+    #[arg(long = "ref", default_value = "main")]
+    reference: BranchName,
+    /// Optionally assert the expected prior Snapshot.
+    #[arg(long)]
+    expect: Option<ObjectId>,
+    /// Explicit component revision, e.g. --pin library=branch:main.
+    #[arg(long)]
+    pin: Vec<String>,
+}
+
+pub(super) fn run(
+    cli: &crate::Cli,
+    project: &Project,
+    command: &SnapshotCommand,
+    out: &mut impl Write,
+) -> io::Result<()> {
+    match command {
+        SnapshotCommand::Prepare(args) | SnapshotCommand::Create(args) => {
+            let base = args.expect.or(project.snapshot_ref(&args.reference)?);
+            let pins = parse_overrides(&args.pin)?;
+            let intent = project.prepare_snapshot(&args.reference, base, &pins)?;
+            if matches!(command, SnapshotCommand::Prepare(_)) {
+                return output_intent(cli, out, &intent);
+            }
+            let result = resume(project, intent.operation)?;
+            show_published(cli, out, &result, Some(intent.operation))
+        }
+        SnapshotCommand::Resume { operation } => {
+            show_published(cli, out, &resume(project, *operation)?, Some(*operation))
+        }
+        SnapshotCommand::Abort { operation } => {
+            if !project.abort_snapshot(*operation)? {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "no matching unpublished Snapshot intent",
+                ));
+            }
+            if cli.json {
+                writeln!(
+                    out,
+                    "{}",
+                    json!({"schema":1,"operation":operation,"phase":"aborted"})
+                )
+            } else {
+                writeln!(
+                    out,
+                    "Aborted Snapshot operation {operation}. Existing component retention roots were kept."
+                )
+            }
+        }
+        SnapshotCommand::Show { selector } => {
+            show_published(cli, out, &project.resolve_snapshot(selector)?, None)
+        }
+        SnapshotCommand::Pending {
+            operation: Some(id),
+        } => {
+            let found = project.snapshot_intent(*id)?.ok_or_else(|| {
+                io::Error::new(io::ErrorKind::NotFound, "Snapshot operation does not exist")
+            })?;
+            output_intent(cli, out, &found)
+        }
+        SnapshotCommand::Pending { operation: None } => {
+            let values = project.snapshot_intents(100)?;
+            if cli.json {
+                writeln!(
+                    out,
+                    "{}",
+                    json!({"schema":1,"operations":values.iter().map(intent_json).collect::<Vec<_>>()})
+                )
+            } else {
+                for intent in values {
+                    output_intent(cli, out, &intent)?;
+                }
+                Ok(())
+            }
+        }
+        SnapshotCommand::List { limit } => {
+            let values = project.snapshots(*limit)?;
+            if cli.json {
+                writeln!(
+                    out,
+                    "{}",
+                    json!({"schema":1,"snapshots":values.iter().map(snapshot_json).collect::<Vec<_>>()})
+                )
+            } else {
+                for value in values {
+                    writeln!(out, "{} ({} components)", value.id, value.pins.len())?;
+                }
+                Ok(())
+            }
+        }
+        SnapshotCommand::Compare { left, right } => {
+            let (left, right) = project.snapshot_pair(left, right)?;
+            let before: BTreeMap<_, _> =
+                left.pins.iter().map(|pin| (pin.component, *pin)).collect();
+            let after: BTreeMap<_, _> =
+                right.pins.iter().map(|pin| (pin.component, *pin)).collect();
+            let ids: BTreeSet<_> = before.keys().chain(after.keys()).copied().collect();
+            let diff: Vec<_> = ids
+                .into_iter()
+                .filter(|id| before.get(id) != after.get(id))
+                .collect();
+            if cli.json {
+                let diff: Vec<_> = diff
+                    .into_iter()
+                    .map(|id| {
+                        json!({"component":id,
+                    "before":before.get(&id).map(|p|p.commit.to_string()),
+                    "after":after.get(&id).map(|p|p.commit.to_string())})
+                    })
+                    .collect();
+                writeln!(
+                    out,
+                    "{}",
+                    json!({"schema":1,"left":left.id.to_string(),"right":right.id.to_string(),
+                    "history_equal":left.id==right.id,"content_equal":left.content==right.content,
+                    "manifest_equal":left.manifest==right.manifest,"changes":diff})
+                )
+            } else {
+                writeln!(
+                    out,
+                    "{} -> {}: {} changed pins; effective content {}.",
+                    left.id,
+                    right.id,
+                    diff.len(),
+                    if left.content == right.content {
+                        "matches"
+                    } else {
+                        "differs"
+                    }
+                )
+            }
+        }
+    }
+}
+
+fn parse_overrides(values: &[String]) -> io::Result<BTreeMap<String, Revision>> {
+    let mut pins = BTreeMap::new();
+    for text in values {
+        let (component, selector) = text
+            .split_once('=')
+            .ok_or_else(|| invalid("pin requires COMPONENT=REVISION"))?;
+        if component.is_empty()
+            || pins
+                .insert(component.to_owned(), selector.parse()?)
+                .is_some()
+        {
+            return Err(invalid("missing or duplicate component pin"));
+        }
+    }
+    Ok(pins)
+}
+
+fn resume(project: &Project, operation: Uuid) -> io::Result<Snapshot> {
+    project.resume_snapshot(operation).map_err(|err| {
+        io::Error::new(
+            err.kind(),
+            format!(
+                "Snapshot {operation}: {err}; inspect with project snapshot pending {operation}"
+            ),
+        )
+    })
+}
+
+fn show_published(
+    cli: &crate::Cli,
+    out: &mut impl Write,
+    snapshot: &Snapshot,
+    operation: Option<Uuid>,
+) -> io::Result<()> {
+    if cli.json {
+        writeln!(
+            out,
+            "{}",
+            json!({"schema":1,"snapshot":snapshot_json(snapshot),"operation":operation})
+        )
+    } else {
+        writeln!(
+            out,
+            "Snapshot {}\nEffective content {}\nManifest {}",
+            snapshot.id, snapshot.content, snapshot.manifest
+        )?;
+        for pin in &snapshot.pins {
+            writeln!(out, "  {} {} {}", pin.component, pin.repository, pin.commit)?;
+        }
+        Ok(())
+    }
+}
+
+fn output_intent(
+    cli: &crate::Cli,
+    out: &mut impl Write,
+    intent: &SnapshotIntent,
+) -> io::Result<()> {
+    if cli.json {
+        writeln!(out, "{}", json!({"schema":1,"intent":intent_json(intent)}))
+    } else {
+        writeln!(
+            out,
+            "{} {:?} {} -> {}",
+            intent.operation,
+            intent.phase,
+            intent.reference.as_str(),
+            intent.snapshot.id
+        )
+    }
+}
+fn intent_json(intent: &SnapshotIntent) -> Value {
+    json!({"operation":intent.operation,"reference":intent.reference.as_str(),
+       "phase":match intent.phase {SnapshotPhase::Prepared=>"prepared",SnapshotPhase::Published=>"published",SnapshotPhase::Aborted=>"aborted"},
+       "expected":intent.expected.map(|id|id.to_string()),"snapshot":snapshot_json(&intent.snapshot)})
+}
+fn snapshot_json(value: &Snapshot) -> Value {
+    let pins: Vec<_> = value
+        .pins
+        .iter()
+        .map(|pin| {
+            json!({"component":pin.component,"repository":pin.repository,
+        "commit":pin.commit.to_string(),"tree":pin.tree.to_string()})
+        })
+        .collect();
+    json!({"id":value.id.to_string(),"content":value.content.to_string(),"project":value.project,
+        "manifest":value.manifest.to_string(),"parents":value.parents.iter().map(ToString::to_string).collect::<Vec<_>>(),
+        "pins":pins})
+}
+fn invalid(message: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, message)
+}
