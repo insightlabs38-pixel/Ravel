@@ -38,6 +38,23 @@ impl Repository {
         active_branch(&database(&self.info().root.join(".ravel"), false)?)
     }
 
+    /// Describe the committed paths that differ. Neither index nor
+    /// filesystem is changed; this is not yet a worktree cleanliness check.
+    pub fn plan_switch(
+        &self,
+        dest: &BranchName,
+    ) -> io::Result<Vec<(crate::path::RepoPath, crate::transition::Transition)>> {
+        let mut db = database(&self.info().root.join(".ravel"), false)?;
+        let snapshot = db.transaction().map_err(sql_error)?;
+        let from = active_branch(&snapshot)?;
+        let old = read_branch(&snapshot, &from)?;
+        let new = read_branch(&snapshot, dest)?.ok_or_else(|| {
+            io::Error::new(io::ErrorKind::NotFound, "target branch has no commit")
+        })?;
+        snapshot.commit().map_err(sql_error)?;
+        crate::transition::between(&self.tree_files(old)?, &self.tree_files(Some(new))?)
+    }
+
     /// Until divergent checkout is journaled, only identical-tree switching
     /// is allowed. No workspace file is rewritten, even if it has local edits.
     pub fn switch_identical(&self, dest: &BranchName) -> io::Result<bool> {

@@ -73,4 +73,12 @@ fn identical_tree_switch_preserves_dirty_bytes_and_commits_follow_the_workspace(
         ErrorKind::WouldBlock
     );
     assert_eq!(reopened.current_branch().unwrap(), topic);
+    let plan = reopened.plan_switch(&main).unwrap();
+    assert_eq!(plan.len(), 1);
+    assert_eq!(plan[0].0.as_str(), "file");
+    assert!(matches!(
+        plan[0].1,
+        ravel::transition::Transition::Replace { .. }
+    ));
+    assert_eq!(fs::read(&file).unwrap(), b"dirty");
 }

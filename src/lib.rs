@@ -11,4 +11,5 @@ pub mod repository;
 pub mod restore;
 pub mod selector;
 pub mod status;
+pub mod transition;
 pub mod workspace;
