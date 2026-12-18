@@ -95,12 +95,12 @@ pub(super) struct SourceArgs {
     #[arg(long, requires = "snapshot")]
     component: Option<String>,
 }
-enum Source {
+pub(super) enum Source {
     Native(Repository),
     Project(Project),
 }
 impl Source {
-    fn context(cli: &crate::Cli, project: bool) -> io::Result<Self> {
+    pub(super) fn context(cli: &crate::Cli, project: bool) -> io::Result<Self> {
         if project {
             let at = cli
                 .at
@@ -128,7 +128,7 @@ impl Source {
             ),
         }
     }
-    fn metadata(&self) -> PathBuf {
+    pub(super) fn metadata(&self) -> PathBuf {
         match self {
             Self::Native(repo) => repo.info().root.join(".ravel"),
             Self::Project(project) => project.info().root.join(".ravel-project"),

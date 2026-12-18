@@ -1,0 +1,94 @@
+#![cfg(unix)]
+use ravel::{
+    format::Identity, preview::StaticSite, repository::Repository, run_store::RunStore,
+    selector::Revision,
+};
+use std::{
+    fs,
+    io::{Read, Write},
+    net::{SocketAddr, TcpStream},
+    thread,
+    time::{Duration, Instant},
+};
+
+fn get(address: SocketAddr) -> String {
+    let mut stream = TcpStream::connect(address).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    stream
+        .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .unwrap();
+    let mut bytes = String::new();
+    stream.read_to_string(&mut bytes).unwrap();
+    bytes
+}
+#[test]
+fn supervisor_keeps_stable_address_across_promotion_and_rollback() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let repo = Repository::initialize(root).unwrap();
+    fs::write(root.join("pipeline.toml"),"schema=1\nname='site'\n[[tasks]]\nname='web'\nargv=['cp','page','index.html']\noutputs=['index.html']\n").unwrap();
+    let who = Identity {
+        name: b"A".to_vec(),
+        email: b"a@example.test".to_vec(),
+        seconds: 1,
+        offset_minutes: 0,
+    };
+    let store = RunStore::open(&root.join(".ravel"), true).unwrap();
+    let main = "main".parse().unwrap();
+    let build = |body: &[u8]| {
+        fs::write(root.join("page"), body).unwrap();
+        repo.stage_files(vec![
+            "page".parse().unwrap(),
+            "pipeline.toml".parse().unwrap(),
+        ])
+        .unwrap();
+        let commit = repo
+            .commit_staged(&main, who.clone(), body.to_vec())
+            .unwrap();
+        let plan = repo
+            .pipeline_plan(&Revision::Commit(commit), &"pipeline.toml".parse().unwrap())
+            .unwrap();
+        let result = store
+            .run_trusted_host(&plan, |into| {
+                repo.materialize(&Revision::Commit(commit), into)
+                    .map(|_| ())
+            })
+            .unwrap();
+        assert_eq!(result.state, "succeeded");
+        result.id
+    };
+    let one = build(b"<h1>first</h1>");
+    let two = build(b"<h1>second</h1>");
+    let given = StaticSite::listen(([127, 0, 0, 1], 0).into()).unwrap();
+    let address = given.local_addr().unwrap();
+    store.create_deployment("demo", address.port()).unwrap();
+    let g1 = store.promote("demo", None, one, "web").unwrap();
+    let mutator = RunStore::open(&root.join(".ravel"), false).unwrap();
+    let job = thread::spawn(move || mutator.supervise("demo", given, Some(3)).unwrap());
+    assert!(get(address).ends_with("<h1>first</h1>"));
+    assert!(store.promote("demo", None, two, "web").is_err());
+    let g2 = store.promote("demo", Some(g1.id), two, "web").unwrap();
+    let wait = |id| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while store.deployment("demo").unwrap().serving != Some(id) {
+            assert!(Instant::now() < deadline, "generation was not observed");
+            thread::sleep(Duration::from_millis(20));
+        }
+    };
+    wait(g2.id);
+    assert!(get(address).ends_with("<h1>second</h1>"));
+    let back = store.rollback("demo", g2.id, g1.id).unwrap();
+    assert_ne!(back.id, g1.id);
+    assert_eq!(back.artifact, g1.artifact);
+    wait(back.id);
+    assert!(get(address).ends_with("<h1>first</h1>"));
+    job.join().unwrap();
+    let fresh = RunStore::open(&root.join(".ravel"), false).unwrap();
+    assert_eq!(fresh.deployment("demo").unwrap().desired, Some(back.id));
+    let new_listener = fresh.bind_deployment("demo").unwrap();
+    let restart = thread::spawn(move || fresh.supervise("demo", new_listener, Some(1)).unwrap());
+    assert!(get(address).ends_with("<h1>first</h1>"));
+    restart.join().unwrap();
+}

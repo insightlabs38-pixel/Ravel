@@ -1,0 +1,106 @@
+use clap::Subcommand;
+use ravel::run_store::RunStore;
+use serde_json::json;
+use std::io::{self, Write};
+use uuid::Uuid;
+
+#[derive(Subcommand)]
+pub(super) enum DeployCommand {
+    /// Record a named loopback static deployment.
+    Init {
+        name: String,
+        #[arg(long)]
+        port: u16,
+    },
+    /// Verify and select a successful task's artifact.
+    Promote {
+        name: String,
+        #[arg(long)]
+        run: Uuid,
+        #[arg(long)]
+        task: String,
+        #[arg(long)]
+        expect: Option<Uuid>,
+    },
+    /// Select a prior verified generation without deleting history.
+    Rollback {
+        name: String,
+        #[arg(long)]
+        to: Uuid,
+        #[arg(long)]
+        expect: Uuid,
+    },
+    /// Inspect desired and last observed healthy generations.
+    Status { name: String },
+    /// Run the loopback supervisor in the foreground.
+    Serve {
+        name: String,
+        #[arg(long)]
+        requests: Option<usize>,
+    },
+}
+
+pub(super) fn run(cli: &crate::Cli, project: bool, cmd: &DeployCommand) -> io::Result<()> {
+    let source = crate::cli_pipeline::Source::context(cli, project)?;
+    let store = RunStore::open(
+        &source.metadata(),
+        matches!(cmd, DeployCommand::Init { .. }),
+    )?;
+    let value = match cmd {
+        DeployCommand::Init { name, port } => {
+            json!({"schema":1,"deployment":store.create_deployment(name,*port)?})
+        }
+        DeployCommand::Promote {
+            name,
+            run,
+            task,
+            expect,
+        } => {
+            let prior = expect.or(store.deployment(name)?.desired);
+            json!({"schema":1,"generation":store.promote(name,prior,*run,task)?})
+        }
+        DeployCommand::Rollback { name, to, expect } => {
+            json!({"schema":1,"generation":store.rollback(name,*expect,*to)?})
+        }
+        DeployCommand::Status { name } => json!({"schema":1,"deployment":store.deployment(name)?}),
+        DeployCommand::Serve { name, requests } => {
+            let listener = store.bind_deployment(name)?;
+            let url = format!("http://{}", listener.local_addr()?);
+            {
+                let mut out = io::stdout().lock();
+                if cli.json {
+                    writeln!(out, "{}", json!({"schema":1,"url":url,"deployment":name}))?;
+                } else {
+                    writeln!(out, "Supervising {name} at {url}")?;
+                }
+                out.flush()?;
+            }
+            return store.supervise(name, listener, *requests);
+        }
+    };
+    let mut out = io::stdout().lock();
+    if cli.json {
+        writeln!(out, "{value}")
+    } else if let Some(generation) = value.get("generation") {
+        writeln!(
+            out,
+            "Desired generation {} (artifact {})",
+            generation["id"].as_str().unwrap_or_default(),
+            generation["artifact"].as_str().unwrap_or_default()
+        )
+    } else {
+        let deployment = &value["deployment"];
+        writeln!(
+            out,
+            "Deployment {} at loopback port {}\nDesired: {}\nLast observed: {}",
+            deployment["name"].as_str().unwrap_or_default(),
+            deployment["port"],
+            deployment["desired"].as_str().unwrap_or("none"),
+            deployment["serving"].as_str().unwrap_or("none")
+        )?;
+        if let Some(error) = deployment["error"].as_str() {
+            writeln!(out, "Last reload error: {}", error.escape_debug())?;
+        }
+        Ok(())
+    }
+}

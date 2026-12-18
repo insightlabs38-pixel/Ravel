@@ -39,6 +39,10 @@ impl StaticSite {
         })
     }
 
+    pub(crate) fn has_index(&self) -> bool {
+        self.files.contains_key("index.html")
+    }
+
     pub fn listen(addr: SocketAddr) -> io::Result<TcpListener> {
         if !addr.ip().is_loopback() {
             return Err(io::Error::new(
@@ -76,7 +80,7 @@ impl StaticSite {
         Ok(())
     }
 
-    fn respond(&self, stream: &mut TcpStream) -> io::Result<()> {
+    pub(crate) fn respond(&self, stream: &mut TcpStream) -> io::Result<()> {
         stream.set_read_timeout(Some(Duration::from_secs(2)))?;
         stream.set_write_timeout(Some(Duration::from_secs(2)))?;
         let mut raw = Vec::new();
