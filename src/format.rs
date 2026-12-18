@@ -1,0 +1,317 @@
+//! Explicit little-endian payload codecs for the initial immutable VCS objects.
+use crate::object::{ObjectId, object_hasher};
+use std::{collections::HashSet, fmt};
+
+const LIMIT: usize = 64 << 20;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub enum Kind {
+    Blob = 1,
+    Tree = 2,
+    Commit = 3,
+    Tag = 4,
+}
+
+impl TryFrom<u8> for Kind {
+    type Error = FormatError;
+    fn try_from(tag: u8) -> Result<Self> {
+        match tag {
+            1 => Ok(Self::Blob),
+            2 => Ok(Self::Tree),
+            3 => Ok(Self::Commit),
+            4 => Ok(Self::Tag),
+            _ => Err(FormatError("unknown object type")),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub enum Mode {
+    File = 1,
+    Executable = 2,
+    Directory = 3,
+    Symlink = 4,
+}
+
+impl TryFrom<u8> for Mode {
+    type Error = FormatError;
+    fn try_from(tag: u8) -> Result<Self> {
+        match tag {
+            1 => Ok(Self::File),
+            2 => Ok(Self::Executable),
+            3 => Ok(Self::Directory),
+            4 => Ok(Self::Symlink),
+            _ => Err(FormatError("unknown tree entry mode")),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FormatError(pub &'static str);
+
+impl fmt::Display for FormatError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for FormatError {}
+
+type Result<T> = std::result::Result<T, FormatError>;
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TreeEntry {
+    pub name: Vec<u8>,
+    pub mode: Mode,
+    pub child: ObjectId,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Identity {
+    pub name: Vec<u8>,
+    pub email: Vec<u8>,
+    pub seconds: i64,
+    pub offset_minutes: i16,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Commit {
+    pub root: ObjectId,
+    pub parents: Vec<ObjectId>,
+    pub author: Identity,
+    pub committer: Identity,
+    pub message: Vec<u8>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Tag {
+    pub target_kind: Kind,
+    pub target: ObjectId,
+    pub name: Vec<u8>,
+    pub tagger: Identity,
+    pub message: Vec<u8>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum MetadataObject {
+    Tree(Vec<TreeEntry>),
+    Commit(Commit),
+    Tag(Tag),
+}
+
+impl MetadataObject {
+    pub fn kind(&self) -> Kind {
+        match self {
+            Self::Tree(_) => Kind::Tree,
+            Self::Commit(_) => Kind::Commit,
+            Self::Tag(_) => Kind::Tag,
+        }
+    }
+
+    pub fn canonical(&self) -> Result<Vec<u8>> {
+        let mut out = Encoder(Vec::new());
+        match self {
+            Self::Tree(tree) => {
+                out.count(tree.len())?;
+                let mut previous: Option<&[u8]> = None;
+                for entry in tree {
+                    check_name(&entry.name, previous)?;
+                    out.bytes(&entry.name)?;
+                    out.push(&[entry.mode as u8])?;
+                    out.id(entry.child)?;
+                    previous = Some(&entry.name);
+                }
+            }
+            Self::Commit(commit) => {
+                out.id(commit.root)?;
+                out.count(commit.parents.len())?;
+                let mut seen = HashSet::new();
+                for parent in &commit.parents {
+                    if !seen.insert(*parent) {
+                        return Err(FormatError("duplicate commit parent"));
+                    }
+                    out.id(*parent)?;
+                }
+                out.identity(&commit.author)?;
+                out.identity(&commit.committer)?;
+                out.bytes(&commit.message)?;
+            }
+            Self::Tag(tag) => {
+                out.push(&[tag.target_kind as u8])?;
+                out.id(tag.target)?;
+                out.bytes(&tag.name)?;
+                out.identity(&tag.tagger)?;
+                out.bytes(&tag.message)?;
+            }
+        }
+        Ok(out.0)
+    }
+
+    pub fn id(&self) -> Result<ObjectId> {
+        Ok(payload_id(self.kind(), &self.canonical()?))
+    }
+
+    pub fn decode(kind: Kind, bytes: &[u8]) -> Result<Self> {
+        if bytes.len() > LIMIT {
+            return Err(FormatError("metadata payload exceeds the v1 limit"));
+        }
+        let mut input = Decoder(bytes);
+        let object = match kind {
+            Kind::Blob => return Err(FormatError("blob bytes do not use the metadata decoder")),
+            Kind::Tree => {
+                let count = input.count(42)?;
+                let mut tree = Vec::<TreeEntry>::with_capacity(count.min(4096));
+                for _ in 0..count {
+                    let name = input.bytes()?;
+                    check_name(name, tree.last().map(|x| x.name.as_slice()))?;
+                    let mode = Mode::try_from(input.byte()?)?;
+                    tree.push(TreeEntry {
+                        name: name.to_owned(),
+                        mode,
+                        child: input.id()?,
+                    });
+                }
+                Self::Tree(tree)
+            }
+            Kind::Commit => {
+                let root = input.id()?;
+                let count = input.count(32)?;
+                let mut parents = Vec::with_capacity(count.min(1024));
+                let mut seen = HashSet::new();
+                for _ in 0..count {
+                    let id = input.id()?;
+                    if !seen.insert(id) {
+                        return Err(FormatError("duplicate commit parent"));
+                    }
+                    parents.push(id);
+                }
+                Self::Commit(Commit {
+                    root,
+                    parents,
+                    author: input.identity()?,
+                    committer: input.identity()?,
+                    message: input.bytes()?.to_owned(),
+                })
+            }
+            Kind::Tag => Self::Tag(Tag {
+                target_kind: Kind::try_from(input.byte()?)?,
+                target: input.id()?,
+                name: input.bytes()?.to_owned(),
+                tagger: input.identity()?,
+                message: input.bytes()?.to_owned(),
+            }),
+        };
+        if !input.0.is_empty() {
+            return Err(FormatError("trailing metadata bytes"));
+        }
+        Ok(object)
+    }
+}
+
+pub fn payload_id(kind: Kind, payload: &[u8]) -> ObjectId {
+    let mut h = object_hasher(kind as u8, payload.len() as u64);
+    h.update(payload);
+    ObjectId(*h.finalize().as_bytes())
+}
+
+fn check_name(name: &[u8], previous: Option<&[u8]>) -> Result<()> {
+    if name.is_empty()
+        || name.len() > 255
+        || name == b"."
+        || name == b".."
+        || name.contains(&0)
+        || name.contains(&b'/')
+        || previous.is_some_and(|prior| prior >= name)
+    {
+        return Err(FormatError("invalid or noncanonical tree entry name"));
+    }
+    Ok(())
+}
+
+struct Encoder(Vec<u8>);
+
+impl Encoder {
+    fn push(&mut self, data: &[u8]) -> Result<()> {
+        if data.len() > LIMIT - self.0.len() {
+            return Err(FormatError("metadata payload exceeds the v1 limit"));
+        }
+        self.0.extend(data);
+        Ok(())
+    }
+
+    fn count(&mut self, count: usize) -> Result<()> {
+        self.push(
+            &u32::try_from(count)
+                .map_err(|_| FormatError("too many entries"))?
+                .to_le_bytes(),
+        )
+    }
+
+    fn bytes(&mut self, data: &[u8]) -> Result<()> {
+        self.push(&(data.len() as u64).to_le_bytes())?;
+        self.push(data)
+    }
+
+    fn id(&mut self, id: ObjectId) -> Result<()> {
+        self.push(&id.0)
+    }
+
+    fn identity(&mut self, who: &Identity) -> Result<()> {
+        self.bytes(&who.name)?;
+        self.bytes(&who.email)?;
+        self.push(&who.seconds.to_le_bytes())?;
+        self.push(&who.offset_minutes.to_le_bytes())
+    }
+}
+
+struct Decoder<'a>(&'a [u8]);
+
+impl<'a> Decoder<'a> {
+    fn take(&mut self, len: usize) -> Result<&'a [u8]> {
+        let Some((front, rest)) = self.0.split_at_checked(len) else {
+            return Err(FormatError("truncated metadata field"));
+        };
+        self.0 = rest;
+        Ok(front)
+    }
+
+    fn fixed<const N: usize>(&mut self) -> Result<[u8; N]> {
+        self.take(N)?
+            .try_into()
+            .map_err(|_| FormatError("invalid fixed field length"))
+    }
+
+    fn count(&mut self, row_min: usize) -> Result<usize> {
+        let n = u32::from_le_bytes(self.fixed()?) as usize;
+        if n > self.0.len() / row_min {
+            return Err(FormatError("entry count exceeds the payload"));
+        }
+        Ok(n)
+    }
+
+    fn byte(&mut self) -> Result<u8> {
+        let [byte] = self.fixed()?;
+        Ok(byte)
+    }
+
+    fn bytes(&mut self) -> Result<&'a [u8]> {
+        let len = usize::try_from(u64::from_le_bytes(self.fixed()?))
+            .map_err(|_| FormatError("metadata byte length is too large"))?;
+        self.take(len)
+    }
+
+    fn id(&mut self) -> Result<ObjectId> {
+        Ok(ObjectId(self.fixed()?))
+    }
+
+    fn identity(&mut self) -> Result<Identity> {
+        Ok(Identity {
+            name: self.bytes()?.to_owned(),
+            email: self.bytes()?.to_owned(),
+            seconds: i64::from_le_bytes(self.fixed()?),
+            offset_minutes: i16::from_le_bytes(self.fixed()?),
+        })
+    }
+}

@@ -48,13 +48,17 @@ impl FromStr for ObjectId {
     }
 }
 
-pub(crate) fn blob_hasher(len: u64) -> blake3::Hasher {
+pub(crate) fn object_hasher(kind: u8, len: u64) -> blake3::Hasher {
     let mut h = blake3::Hasher::new();
     h.update(b"RAVEL-OBJECT\0");
     h.update(&LOGICAL_VERSION.to_le_bytes());
-    h.update(&[BLOB_KIND]);
+    h.update(&[kind]);
     h.update(&len.to_le_bytes());
     h
+}
+
+pub(crate) fn blob_hasher(len: u64) -> blake3::Hasher {
+    object_hasher(BLOB_KIND, len)
 }
 
 pub fn blob_id(payload: &[u8]) -> ObjectId {
