@@ -167,3 +167,72 @@ fn trusted_host_deadline_creates_a_terminal_receipt() {
         "failed"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn running_attempts_can_be_cancelled_by_an_independent_cli() {
+    use std::{
+        thread,
+        time::{Duration, Instant},
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let repo = Repository::initialize(root).unwrap();
+    fs::write(
+        root.join("pipeline.toml"),
+        format!("{HEADER}[[tasks]]\nname='slow'\nargv=['sleep','12']\n"),
+    )
+    .unwrap();
+    repo.stage_files(vec!["pipeline.toml".parse().unwrap()])
+        .unwrap();
+    let id = repo
+        .commit_staged(
+            &"main".parse().unwrap(),
+            Identity {
+                name: b"A".to_vec(),
+                email: b"a@example.test".to_vec(),
+                seconds: 1,
+                offset_minutes: 0,
+            },
+            b"cancel".to_vec(),
+        )
+        .unwrap();
+    let plan = repo
+        .pipeline_plan(&Revision::Commit(id), &"pipeline.toml".parse().unwrap())
+        .unwrap();
+    let store = ravel::run_store::RunStore::open(&root.join(".ravel"), true).unwrap();
+    thread::scope(|scope| {
+        let job = scope.spawn(|| {
+            store
+                .run_trusted_host(&plan, |into| {
+                    repo.materialize(&Revision::Commit(id), into).map(|_| ())
+                })
+                .unwrap()
+        });
+        let started = Instant::now();
+        let active = loop {
+            if let Some(run) = store.recent(1).unwrap().into_iter().next() {
+                if run.attempts[0].state == "running" {
+                    break run.id;
+                }
+            }
+            assert!(started.elapsed() < Duration::from_secs(5));
+            thread::sleep(Duration::from_millis(15));
+        };
+        let out = Command::new(env!("CARGO_BIN_EXE_ravel"))
+            .arg("--at")
+            .arg(root)
+            .args(["--json", "pipeline", "cancel", &active.to_string()])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let result = job.join().unwrap();
+        assert_eq!(result.state, "cancelled");
+        assert_eq!(result.attempts[0].state, "cancelled");
+        assert!(!store.request_cancel(active).unwrap());
+    });
+}

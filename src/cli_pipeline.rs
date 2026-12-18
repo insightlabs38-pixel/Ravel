@@ -32,6 +32,28 @@ pub(super) enum PipelineCommand {
         #[arg(long)]
         project: bool,
     },
+    /// List recent Run receipts.
+    List {
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+        #[arg(long)]
+        project: bool,
+    },
+    /// Request cooperative cancellation from an active runner.
+    Cancel {
+        id: Uuid,
+        #[arg(long)]
+        project: bool,
+    },
+    /// Read a capped task output stream.
+    Logs {
+        id: Uuid,
+        task: String,
+        #[arg(long)]
+        stderr: bool,
+        #[arg(long)]
+        project: bool,
+    },
     /// Mark a stopped runner interrupted; does not replay commands.
     Recover {
         id: Uuid,
@@ -159,6 +181,54 @@ pub(super) fn run(cli: &crate::Cli, c: &PipelineCommand) -> io::Result<()> {
                 cli,
                 &RunStore::open(&context.metadata(), false)?.receipt(*id)?,
             )
+        }
+        PipelineCommand::List { limit, project } => {
+            let context = Source::context(cli, *project)?;
+            let rows = RunStore::open(&context.metadata(), false)?.recent(*limit)?;
+            if cli.json {
+                writeln!(io::stdout().lock(), "{}", json!({"schema":1,"runs":rows}))
+            } else {
+                for row in rows {
+                    print(cli, &row)?;
+                }
+                Ok(())
+            }
+        }
+        PipelineCommand::Cancel { id, project } => {
+            let context = Source::context(cli, *project)?;
+            if !RunStore::open(&context.metadata(), false)?.request_cancel(*id)? {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "Run is not active",
+                ));
+            }
+            if cli.json {
+                writeln!(
+                    io::stdout().lock(),
+                    "{}",
+                    json!({"schema":1,"id":id,"cancel_requested":true})
+                )
+            } else {
+                writeln!(io::stdout().lock(), "Cancellation requested for {id}.")
+            }
+        }
+        PipelineCommand::Logs {
+            id,
+            task,
+            stderr,
+            project,
+        } => {
+            let context = Source::context(cli, *project)?;
+            let bytes = RunStore::open(&context.metadata(), false)?.log(*id, task, *stderr)?;
+            if cli.json {
+                writeln!(
+                    io::stdout().lock(),
+                    "{}",
+                    json!({"schema":1,"text":String::from_utf8_lossy(&bytes)})
+                )
+            } else {
+                io::stdout().lock().write_all(&bytes)
+            }
         }
         PipelineCommand::Recover { id, project } => {
             #[cfg(unix)]

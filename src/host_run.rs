@@ -53,6 +53,10 @@ impl RunStore {
         let mut passed = BTreeSet::new();
         let mut failed_any = false;
         for (i, task_name) in plan.order.iter().enumerate() {
+            if self.cancellation_requested(id)? {
+                finish(self, id, "cancelled", Some("cancelled by request"))?;
+                return self.receipt(id);
+            }
             let task = def
                 .tasks
                 .iter()
@@ -72,11 +76,18 @@ impl RunStore {
                 continue;
             }
             attempt(&c, id, task_name, "queued", "running", None, None)?;
-            let result = execute(task, &base, &captured, &run, i);
+            let result = execute(task, &base, &captured, &run, i, || {
+                self.cancellation_requested(id)
+            });
             match result {
                 Ok((true, code, None)) => {
                     passed.insert(task_name.clone());
                     attempt(&c, id, task_name, "running", "succeeded", code, None)?;
+                }
+                Ok((_, code, Some(why))) if why == "cancelled by request" => {
+                    attempt(&c, id, task_name, "running", "cancelled", code, Some(&why))?;
+                    finish(self, id, "cancelled", Some(&why))?;
+                    return self.receipt(id);
                 }
                 Ok((_, code, why)) => {
                     failed_any = true;
@@ -147,10 +158,10 @@ fn finish(store: &RunStore, id: Uuid, state: &str, reason: Option<&str>) -> io::
     let tx = c
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(crate::repository::sql_error)?;
-    let task_state = if state == "interrupted" {
-        "interrupted"
-    } else {
-        "blocked"
+    let task_state = match state {
+        "interrupted" => "interrupted",
+        "cancelled" => "cancelled",
+        _ => "blocked",
     };
     tx.execute(
         "UPDATE attempts SET state=?1,reason=?2 WHERE run=?3 AND state IN ('queued','running')",
@@ -176,6 +187,7 @@ fn execute(
     source: &Path,
     run: &Path,
     index: usize,
+    cancelled: impl Fn() -> io::Result<bool>,
 ) -> io::Result<(bool, Option<i32>, Option<String>)> {
     let directory = match &task.directory {
         Some(path) => {
@@ -215,15 +227,23 @@ fn execute(
     let mut captured_out = 0;
     let mut captured_err = 0;
     let start = Instant::now();
-    let (status, timed_out) = loop {
+    let mut next_check = Instant::now();
+    let (status, termination) = loop {
         drain(&mut stdout, &mut out, &mut captured_out)?;
         drain(&mut stderr, &mut err, &mut captured_err)?;
         if let Some(status) = child.try_wait()? {
-            break (status, false);
+            break (status, None);
         }
         if start.elapsed() >= Duration::from_secs(u64::from(task.timeout_seconds)) {
             stop(child);
-            break (child.wait()?, true);
+            break (child.wait()?, Some("task deadline exceeded"));
+        }
+        if Instant::now() >= next_check {
+            if cancelled()? {
+                stop(child);
+                break (child.wait()?, Some("cancelled by request"));
+            }
+            next_check = Instant::now() + Duration::from_millis(50);
         }
         thread::sleep(Duration::from_millis(10));
     };
@@ -232,8 +252,8 @@ fn execute(
     drain(&mut stderr, &mut err, &mut captured_err)?;
     out.sync_all()?;
     err.sync_all()?;
-    if timed_out {
-        return Ok((false, status.code(), Some("task deadline exceeded".into())));
+    if let Some(reason) = termination {
+        return Ok((false, status.code(), Some(reason.into())));
     }
     if !status.success() {
         return Ok((false, status.code(), Some("command failed".into())));

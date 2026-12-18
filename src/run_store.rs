@@ -67,12 +67,17 @@ impl RunStore {
                      PRAGMA user_version=1;"
                 ).map_err(sql_error)?;
             }
-            if version(&tx)? != 1 {
+            if version(&tx)? == 1 {
+                tx.execute_batch("ALTER TABLE runs ADD COLUMN cancel_requested INTEGER NOT NULL DEFAULT 0 CHECK(cancel_requested IN (0,1));
+                    ALTER TABLE runs ADD COLUMN created_seconds INTEGER NOT NULL DEFAULT 0;
+                    PRAGMA user_version=2;").map_err(sql_error)?;
+            }
+            if version(&tx)? != 2 {
                 return Err(invalid("unknown runtime schema"));
             }
             tx.commit().map_err(sql_error)?;
         }
-        if version(&database(&store.root, false)?)? != 1 {
+        if !matches!(version(&database(&store.root, false)?)?, 1..=2) {
             return Err(invalid("unknown runtime schema"));
         }
         Ok(store)
@@ -87,7 +92,7 @@ impl RunStore {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql_error)?;
         tx.execute(
-            "INSERT INTO runs VALUES(?1,?2,?3,?4,?5,?6,'planned')",
+            "INSERT INTO runs(id,history,content,pipeline,config,definition,state,created_seconds) VALUES(?1,?2,?3,?4,?5,?6,'planned',unixepoch())",
             params![
                 id.to_string(),
                 &plan.history.0[..],
@@ -152,6 +157,73 @@ impl RunStore {
             attempts,
         })
     }
+    pub fn recent(&self, limit: usize) -> io::Result<Vec<RunReceipt>> {
+        if limit > 100 {
+            return Err(invalid("Run listing limit cannot exceed 100"));
+        }
+        let c = self.connection()?;
+        let sql = if version(&c)? >= 2 {
+            "SELECT id FROM runs ORDER BY created_seconds DESC,id LIMIT ?1"
+        } else {
+            "SELECT id FROM runs ORDER BY id LIMIT ?1"
+        };
+        let mut q = c.prepare(sql).map_err(sql_error)?;
+        let ids = q
+            .query_map([limit], |r| r.get::<_, String>(0))
+            .map_err(sql_error)?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(sql_error)?;
+        ids.iter()
+            .map(|id| self.receipt(id.parse().map_err(io::Error::other)?))
+            .collect()
+    }
+
+    pub fn request_cancel(&self, id: Uuid) -> io::Result<bool> {
+        let c = self.connection()?;
+        if version(&c)? < 2 {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "older run store has no cancellation support",
+            ));
+        }
+        Ok(c.execute(
+            "UPDATE runs SET cancel_requested=1 WHERE id=?1 AND state='running'",
+            [id.to_string()],
+        )
+        .map_err(sql_error)?
+            == 1)
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn cancellation_requested(&self, id: Uuid) -> io::Result<bool> {
+        let c = self.connection()?;
+        c.query_row(
+            "SELECT cancel_requested FROM runs WHERE id=?1",
+            [id.to_string()],
+            |r| r.get(0),
+        )
+        .map_err(sql_error)
+    }
+
+    pub fn log(&self, id: Uuid, name: &str, stderr: bool) -> io::Result<Vec<u8>> {
+        let c = self.connection()?;
+        let ordinal: u32 = c
+            .query_row(
+                "SELECT ordinal FROM attempts WHERE run=?1 AND task=?2 AND attempt=1",
+                params![id.to_string(), name],
+                |r| r.get(0),
+            )
+            .map_err(sql_error)?;
+        let file = self.root.join(id.to_string()).join(format!(
+            "{ordinal}.{}",
+            if stderr { "stderr" } else { "stdout" }
+        ));
+        if !fs::symlink_metadata(&file)?.is_file() {
+            return Err(invalid("Run log is not an ordinary file"));
+        }
+        crate::io::read_bounded(fs::File::open(file)?, (1 << 20) + 128)
+    }
+
     pub fn definition(&self, id: Uuid) -> io::Result<Pipeline> {
         let c = self.connection()?;
         let (bytes, expected): (String, Vec<u8>) = c
