@@ -16,6 +16,7 @@ impl Repository {
     /// Restore a missing ordinary tracked file. Never overwrite a working entry.
     /// The file is completely verified before the destination can become visible.
     pub fn restore_missing(&self, from: &BranchName, path: &RepoPath) -> io::Result<ObjectId> {
+        let _worktree = self.lock_worktree(true)?;
         let db = crate::repository::database(&self.info().root.join(".ravel"), false)?;
         crate::journal::ensure_idle(&db)?;
         let tip = self.read_branch(from)?.ok_or_else(|| {

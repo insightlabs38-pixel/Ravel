@@ -48,8 +48,30 @@ pub struct PathStatus {
 
 impl Repository {
     pub fn status(&self, branch: &BranchName, untracked: bool) -> io::Result<Vec<PathStatus>> {
+        self.status_at(Some(branch), untracked)
+    }
+
+    pub fn workspace_status(&self, untracked: bool) -> io::Result<Vec<PathStatus>> {
+        self.status_at(None, untracked)
+    }
+
+    fn status_at(
+        &self,
+        branch: Option<&BranchName>,
+        untracked: bool,
+    ) -> io::Result<Vec<PathStatus>> {
+        let _worktree = self.lock_worktree(false)?;
         let mut db = database(&self.info().root.join(".ravel"), false)?;
         let tx = db.transaction().map_err(sql_error)?;
+        crate::journal::ensure_idle(&tx)?;
+        let active;
+        let branch = match branch {
+            Some(value) => value,
+            None => {
+                active = crate::workspace::active_branch(&tx)?;
+                &active
+            }
+        };
         let tip = read_branch(&tx, branch)?;
         let (_, staged) = index::snapshot(&tx)?;
         let removed: std::collections::BTreeSet<_> = index::removals(&tx)?.into_iter().collect();

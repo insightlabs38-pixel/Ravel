@@ -42,7 +42,11 @@ impl Repository {
     /// Capture only these paths. Failed captures do not update the index.
     /// Unreachable blobs from an abandoned batch are retained, not deleted speculatively.
     pub fn stage_files(&self, paths: Vec<RepoPath>) -> io::Result<Vec<StagedEntry>> {
-        let active = self.current_branch()?;
+        let _worktree = self.lock_worktree(false)?;
+        let db = database(&self.info().root.join(".ravel"), false)?;
+        crate::journal::ensure_idle(&db)?;
+        let active = crate::workspace::active_branch(&db)?;
+        drop(db);
         let mut entries = Vec::new();
         let root = Dir::open_ambient_dir(&self.info().root, ambient_authority())?;
         for path in paths.into_iter().collect::<BTreeSet<_>>() {

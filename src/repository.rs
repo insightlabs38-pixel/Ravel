@@ -23,6 +23,14 @@ pub struct RepositoryInfo {
     pub root: PathBuf,
 }
 
+pub(crate) struct WorktreeLock(File);
+
+impl Drop for WorktreeLock {
+    fn drop(&mut self) {
+        let _ = FileExt::unlock(&self.0);
+    }
+}
+
 pub struct Repository {
     info: RepositoryInfo,
     pool: LoosePool,
@@ -60,6 +68,7 @@ impl Repository {
             .truncate(false)
             .open(metadata.join(LOCK))?;
         FileExt::try_lock_exclusive(&lock)?;
+        let _lock = WorktreeLock(lock);
         if fs::symlink_metadata(metadata.join("READY")).is_ok() {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
@@ -147,6 +156,22 @@ impl Repository {
 
     pub fn info(&self) -> &RepositoryInfo {
         &self.info
+    }
+
+    /// Serialize cooperating worktree readers and writers on the stable
+    /// repository lock inode. Drop the handle to release the OS lock.
+    pub(crate) fn lock_worktree(&self, exclusive: bool) -> io::Result<WorktreeLock> {
+        let path = self.info.root.join(".ravel").join(LOCK);
+        if !fs::symlink_metadata(&path)?.is_file() {
+            return invalid("repository lock is not an ordinary file");
+        }
+        let file = OpenOptions::new().read(true).write(exclusive).open(path)?;
+        if exclusive {
+            FileExt::try_lock_exclusive(&file)?;
+        } else {
+            FileExt::try_lock_shared(&file)?;
+        }
+        Ok(WorktreeLock(file))
     }
 
     pub fn pool(&self) -> &LoosePool {

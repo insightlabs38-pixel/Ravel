@@ -150,3 +150,64 @@ fn divergent_preflight_refuses_dirty_changes_without_mutating_files_or_active_br
     assert!(reopened.pending_switch().unwrap().is_none());
     assert_eq!(fs::read(file).unwrap(), b"topic");
 }
+
+#[test]
+fn cooperating_worktree_lock_blocks_conflicting_processes_and_releases_on_close() {
+    use fs2::FileExt;
+    let dir = tempfile::tempdir().unwrap();
+    let repo = Repository::initialize(dir.path()).unwrap();
+    let main = "main".parse().unwrap();
+    let staged = dir.path().join("restore-me");
+    fs::write(&staged, b"original").unwrap();
+    repo.stage_files(vec!["restore-me".parse().unwrap()])
+        .unwrap();
+    repo.commit_staged(
+        &main,
+        Identity {
+            name: b"A".to_vec(),
+            email: b"a@example.test".to_vec(),
+            seconds: 0,
+            offset_minutes: 0,
+        },
+        b"snapshot".to_vec(),
+    )
+    .unwrap();
+    fs::remove_file(&staged).unwrap();
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(dir.path().join(".ravel/init.lock"))
+        .unwrap();
+    let status = || {
+        Command::new(env!("CARGO_BIN_EXE_ravel"))
+            .arg("--at")
+            .arg(dir.path())
+            .arg("status")
+            .output()
+            .unwrap()
+    };
+    FileExt::try_lock_shared(&lock).unwrap();
+    assert!(status().status.success(), "shared readers should coexist");
+    assert!(
+        repo.restore_missing(&main, &"restore-me".parse().unwrap())
+            .is_err()
+    );
+    assert!(!staged.exists());
+    FileExt::unlock(&lock).unwrap();
+    FileExt::try_lock_exclusive(&lock).unwrap();
+    assert!(!status().status.success());
+    let path = dir.path().join("file");
+    fs::write(&path, b"unchanged").unwrap();
+    assert!(repo.stage_files(vec!["file".parse().unwrap()]).is_err());
+    drop(lock);
+    repo.restore_missing(&main, &"restore-me".parse().unwrap())
+        .unwrap();
+    assert_eq!(fs::read(staged).unwrap(), b"original");
+    let result = status();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert_eq!(fs::read(path).unwrap(), b"unchanged");
+}

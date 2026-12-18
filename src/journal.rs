@@ -22,6 +22,7 @@ pub struct PendingSwitch {
 impl Repository {
     /// Record checked immutable tips and worktree preconditions before any writes.
     pub fn record_switch_intent(&self, destination: &BranchName) -> io::Result<Uuid> {
+        let _worktree = self.lock_worktree(true)?;
         let plan = self.prepare_switch(destination)?;
         if plan.changes.is_empty() {
             return invalid("no file changes; use the metadata-only switch");
@@ -176,6 +177,7 @@ impl Repository {
     /// No filesystem phase exists in this checkpoint, so a matching prepared
     /// intent can be discarded without touching the workspace.
     pub fn cancel_prepared_switch(&self, operation: Uuid) -> io::Result<bool> {
+        let _worktree = self.lock_worktree(true)?;
         let db = database(&self.info().root.join(".ravel"), false)?;
         if schema(&db)? < 5 {
             return Ok(false);

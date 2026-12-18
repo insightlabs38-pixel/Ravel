@@ -296,8 +296,7 @@ fn log(cli: &Cli, limit: usize) -> io::Result<()> {
 
 fn status(cli: &Cli, tracked_only: bool) -> io::Result<()> {
     let repo = repository_at(cli)?;
-    let branch = repo.current_branch()?;
-    let status = repo.status(&branch, !tracked_only)?;
+    let status = repo.workspace_status(!tracked_only)?;
     let mut out = io::stdout().lock();
     if cli.json {
         writeln!(out, "{}", json!({"schema":1,"paths":status}))
