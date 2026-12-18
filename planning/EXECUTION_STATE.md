@@ -16,3 +16,5 @@
 - Status now compares the staged and working states separately against one branch/index snapshot, includes untracked discovery with an opt-out, and refuses unsafe path assumptions. 31 local tests. Hosted Linux for the init/add/commit/log checkpoint passed (run 50405179928). Next: index-only removals and explicit staged reset, then journaled workspace restore/switch; do not treat this as full G1.
 
 - Index-only rm --cached and unstage verified: a staged deletion can be reversed, or committed while preserving the working file and pruning the empty tree. 32 local tests, formatting and strict Clippy. Next: named branches and additive/clean-file restore with a recoverable, testable transaction; no destructive switch without preflight.
+
+- Branch creation/listing and missing-file restore now work. Restore uses the exact named tip, verifies before publication, and never overwrites an existing worktree entry. 34 local tests including corruption refusal. Next: metadata-only identical-tree switch, then the separate durable workspace mutation plan for divergent trees; cross-platform cases remain unverified.

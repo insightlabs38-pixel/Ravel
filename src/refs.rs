@@ -63,6 +63,34 @@ impl Repository {
         read_branch(&connection, branch)
     }
 
+    pub fn branches(&self) -> io::Result<Vec<(BranchName, ObjectId)>> {
+        let c = database(&self.info().root.join(".ravel"), false)?;
+        let mut query = c
+            .prepare("SELECT name,object_id FROM refs WHERE namespace='branch' ORDER BY name")
+            .map_err(sql_error)?;
+        let rows = query
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
+            })
+            .map_err(sql_error)?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (name, raw) = row.map_err(sql_error)?;
+            let name = name.parse().map_err(io::Error::other)?;
+            let id = raw.try_into().map(ObjectId).map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid stored branch object ID",
+                )
+            })?;
+            out.push((name, id));
+            if out.len() > 100_000 {
+                return invalid("branch listing exceeds the current output limit");
+            }
+        }
+        Ok(out)
+    }
+
     pub fn compare_and_set_branch(
         &self,
         branch: &BranchName,

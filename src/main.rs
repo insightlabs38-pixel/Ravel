@@ -58,6 +58,18 @@ enum Command {
         #[arg(long)]
         tracked_only: bool,
     },
+    /// List branches, or create a branch from an existing committed tip.
+    Branch {
+        name: Option<ravel::refs::BranchName>,
+        #[arg(long)]
+        from: Option<ravel::refs::BranchName>,
+    },
+    /// Recreate a missing tracked file without overwriting any working entry.
+    Restore {
+        path: ravel::path::RepoPath,
+        #[arg(long)]
+        from: Option<ravel::refs::BranchName>,
+    },
     /// Show the first-parent history of the initial branch.
     Log {
         #[arg(long, default_value_t = 20)]
@@ -84,6 +96,8 @@ fn main() -> ExitCode {
             author_email.as_deref(),
         ),
         Command::Log { limit } => log(&cli, *limit),
+        Command::Branch { name, from } => branch(&cli, name.as_ref(), from.as_ref()),
+        Command::Restore { path, from } => restore(&cli, path, from.as_ref()),
         Command::Status { tracked_only } => status(&cli, *tracked_only),
     };
     let code = match cli.command {
@@ -94,6 +108,8 @@ fn main() -> ExitCode {
         Command::Unstage { .. } => "INDEX_UNSTAGE",
         Command::Commit { .. } => "COMMIT",
         Command::Log { .. } => "LOG",
+        Command::Branch { .. } => "BRANCH",
+        Command::Restore { .. } => "RESTORE",
         Command::Status { .. } => "STATUS",
     };
     match result {
@@ -351,5 +367,97 @@ fn unstage(cli: &Cli, paths: Vec<ravel::path::RepoPath>) -> io::Result<()> {
         writeln!(out, "{}", json!({"schema":1,"unstaged":changed}))
     } else {
         writeln!(out, "unstaged {changed} path(s)")
+    }
+}
+
+fn branch(
+    cli: &Cli,
+    name: Option<&ravel::refs::BranchName>,
+    from: Option<&ravel::refs::BranchName>,
+) -> io::Result<()> {
+    use ravel::refs::RefUpdate;
+    let repo = repository_at(cli)?;
+    let default = repo
+        .info()
+        .default_branch
+        .parse()
+        .map_err(io::Error::other)?;
+    let mut out = io::stdout().lock();
+    if let Some(name) = name {
+        let source = from.unwrap_or(&default);
+        let id = repo.read_branch(source)?.ok_or_else(|| {
+            io::Error::new(io::ErrorKind::NotFound, "source branch has no commits")
+        })?;
+        if repo.compare_and_set_branch(name, None, id)? != RefUpdate::Applied {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "branch already exists",
+            ));
+        }
+        if cli.json {
+            writeln!(
+                out,
+                "{}",
+                json!({"schema":1,"name":name.as_str(),"tip":id.to_string()})
+            )
+        } else {
+            writeln!(out, "created {} at {id}", name.as_str())
+        }
+    } else {
+        if from.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "--from requires a new branch name",
+            ));
+        }
+        let rows = repo.branches()?;
+        if cli.json {
+            let rows: Vec<_> = rows
+                .iter()
+                .map(|(name, id)| json!({"name":name.as_str(),"tip":id.to_string()}))
+                .collect();
+            writeln!(
+                out,
+                "{}",
+                json!({"schema":1,"current":repo.info().default_branch,"branches":rows})
+            )
+        } else {
+            if !rows.iter().any(|(name, _)| name == &default) {
+                writeln!(out, "* {} (unborn)", default.as_str())?;
+            }
+            for (name, id) in rows {
+                writeln!(
+                    out,
+                    "{} {} {id}",
+                    if name == default { '*' } else { ' ' },
+                    name.as_str()
+                )?;
+            }
+            Ok(())
+        }
+    }
+}
+
+fn restore(
+    cli: &Cli,
+    path: &ravel::path::RepoPath,
+    from: Option<&ravel::refs::BranchName>,
+) -> io::Result<()> {
+    let repo = repository_at(cli)?;
+    let default = repo
+        .info()
+        .default_branch
+        .parse()
+        .map_err(io::Error::other)?;
+    let id = repo.restore_missing(from.unwrap_or(&default), path)?;
+    let mut out = io::stdout().lock();
+    if cli.json {
+        writeln!(
+            out,
+            "{}",
+            json!({"schema":1,"path":path.as_str(),"object":id.to_string()})
+        )
+    } else {
+        writeln!(out, "restored {}", path.as_str())
     }
 }
