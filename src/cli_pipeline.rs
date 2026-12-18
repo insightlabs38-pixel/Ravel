@@ -68,6 +68,16 @@ pub(super) enum PipelineCommand {
         #[arg(long)]
         project: bool,
     },
+    /// Serve a verified static artifact on a loopback listener.
+    Preview {
+        id: ravel::object::ObjectId,
+        #[arg(long, default_value_t = 0)]
+        port: u16,
+        #[arg(long)]
+        project: bool,
+        #[arg(long)]
+        requests: Option<usize>,
+    },
     /// Mark a stopped runner interrupted; does not replay commands.
     Recover {
         id: Uuid,
@@ -274,6 +284,36 @@ pub(super) fn run(cli: &crate::Cli, c: &PipelineCommand) -> io::Result<()> {
             } else {
                 writeln!(io::stdout().lock(), "Materialized artifact {id}.")
             }
+        }
+        PipelineCommand::Preview {
+            id,
+            port,
+            project,
+            requests,
+        } => {
+            let context = Source::context(cli, *project)?;
+            let site = ravel::preview::StaticSite::load(
+                &RunStore::open(&context.metadata(), false)?,
+                *id,
+            )?;
+            let listener = ravel::preview::StaticSite::listen(std::net::SocketAddr::from((
+                [127, 0, 0, 1],
+                *port,
+            )))?;
+            {
+                let mut out = io::stdout().lock();
+                if cli.json {
+                    writeln!(
+                        out,
+                        "{}",
+                        json!({"schema":1,"url":format!("http://{}",listener.local_addr()?),"artifact":id.to_string()})
+                    )?;
+                } else {
+                    writeln!(out, "Preview at http://{}", listener.local_addr()?)?;
+                }
+                out.flush()?;
+            }
+            site.serve(listener, *requests)
         }
         PipelineCommand::Recover { id, project } => {
             #[cfg(unix)]

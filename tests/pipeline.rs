@@ -281,6 +281,32 @@ fn identical_artifacts_reuse_content_but_keep_each_run_provenance() {
     assert_eq!(first_artifact.1.entries[0].path, "index.html");
     let out = root.join("export");
     let parsed = first_artifact.1.id.parse().unwrap();
+    {
+        use ravel::preview::StaticSite;
+        use std::io::{Read, Write};
+        let server = StaticSite::load(&store, parsed).unwrap();
+        let listener = StaticSite::listen(([127, 0, 0, 1], 0).into()).unwrap();
+        let address = listener.local_addr().unwrap();
+        let worker = std::thread::spawn(move || server.serve(listener, Some(3)).unwrap());
+        let request = |line: &str| {
+            let mut stream = std::net::TcpStream::connect(address).unwrap();
+            stream
+                .write_all(format!("{line}\r\nHost: localhost\r\n\r\n").as_bytes())
+                .unwrap();
+            let mut response = String::new();
+            stream.read_to_string(&mut response).unwrap();
+            response
+        };
+        let get = request("GET / HTTP/1.1");
+        assert!(get.starts_with("HTTP/1.1 200"));
+        assert!(get.ends_with("<h1>verified</h1>"));
+        let head = request("HEAD /index.html HTTP/1.1");
+        assert!(head.starts_with("HTTP/1.1 200"));
+        assert!(head.ends_with("\r\n\r\n"));
+        assert!(request("GET /absent HTTP/1.1").starts_with("HTTP/1.1 404"));
+        worker.join().unwrap();
+    }
+
     store.materialize_artifact(parsed, &out).unwrap();
     assert_eq!(
         fs::read(out.join("index.html")).unwrap(),
