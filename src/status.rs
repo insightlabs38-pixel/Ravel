@@ -171,7 +171,7 @@ fn join(prefix: &str, name: &str) -> String {
     }
 }
 
-fn compare_file(
+pub(crate) fn compare_file(
     root: &Dir,
     path: &RepoPath,
     expected: (Mode, ObjectId),

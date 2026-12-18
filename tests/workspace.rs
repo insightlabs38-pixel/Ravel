@@ -82,3 +82,51 @@ fn identical_tree_switch_preserves_dirty_bytes_and_commits_follow_the_workspace(
     ));
     assert_eq!(fs::read(&file).unwrap(), b"dirty");
 }
+
+#[test]
+fn divergent_preflight_refuses_dirty_changes_without_mutating_files_or_active_branch() {
+    use ravel::{
+        format::{Kind, MetadataObject},
+        transition::Transition,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let repo = Repository::initialize(dir.path()).unwrap();
+    let main = "main".parse().unwrap();
+    let topic = "topic".parse().unwrap();
+    let who = Identity {
+        name: b"A".to_vec(),
+        email: b"a@example.test".to_vec(),
+        seconds: 0,
+        offset_minutes: 0,
+    };
+    let file = dir.path().join("file");
+    fs::write(&file, b"base").unwrap();
+    repo.stage_files(vec!["file".parse().unwrap()]).unwrap();
+    let base = repo
+        .commit_staged(&main, who.clone(), b"base".to_vec())
+        .unwrap();
+    repo.compare_and_set_branch(&topic, None, base).unwrap();
+    repo.switch_identical(&topic).unwrap();
+    fs::write(&file, b"topic").unwrap();
+    repo.stage_files(vec!["file".parse().unwrap()]).unwrap();
+    let updated = repo.commit_staged(&topic, who, b"topic".to_vec()).unwrap();
+    fs::write(&file, b"unrelated dirty change").unwrap();
+    assert_eq!(
+        repo.prepare_switch(&main).unwrap_err().kind(),
+        ErrorKind::WouldBlock
+    );
+    assert_eq!(fs::read(&file).unwrap(), b"unrelated dirty change");
+    fs::write(&file, b"topic").unwrap();
+    let plan = repo.prepare_switch(&main).unwrap();
+    assert_eq!(plan.old_tip, Some(updated));
+    assert_eq!(plan.new_tip, base);
+    assert!(matches!(plan.changes[0].1, Transition::Replace { .. }));
+    let MetadataObject::Commit(committed) =
+        repo.pool().get_metadata(updated, Kind::Commit).unwrap()
+    else {
+        panic!("missing commit")
+    };
+    assert!(!committed.message.is_empty());
+    assert_eq!(repo.current_branch().unwrap(), topic);
+    assert_eq!(fs::read(file).unwrap(), b"topic");
+}

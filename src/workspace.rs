@@ -6,8 +6,11 @@ use crate::{
     refs::{BranchName, read_branch},
     repository::{Repository, database, sql_error},
 };
+use crate::{path::RepoPath, transition::Transition};
+use cap_std::{ambient_authority, fs::Dir};
 use rusqlite::{Connection, TransactionBehavior};
 use std::io;
+use std::path::PathBuf;
 
 pub(crate) fn active_branch(c: &Connection) -> io::Result<BranchName> {
     match schema(c)? {
@@ -33,6 +36,22 @@ fn schema(c: &Connection) -> io::Result<u32> {
         .map_err(sql_error)
 }
 
+#[derive(Debug)]
+pub struct SwitchPlan {
+    pub origin: BranchName,
+    pub destination: BranchName,
+    pub old_tip: Option<ObjectId>,
+    pub new_tip: ObjectId,
+    pub(crate) index_generation: i64,
+    pub changes: Vec<(RepoPath, Transition)>,
+}
+
+impl SwitchPlan {
+    pub fn index_generation(&self) -> i64 {
+        self.index_generation
+    }
+}
+
 impl Repository {
     pub fn current_branch(&self) -> io::Result<BranchName> {
         active_branch(&database(&self.info().root.join(".ravel"), false)?)
@@ -53,6 +72,51 @@ impl Repository {
         })?;
         snapshot.commit().map_err(sql_error)?;
         crate::transition::between(&self.tree_files(old)?, &self.tree_files(Some(new))?)
+    }
+
+    /// Check initial filesystem preconditions without creating, replacing, or
+    /// deleting a path. A future journal still needs to recheck at application.
+    pub fn prepare_switch(&self, dest: &BranchName) -> io::Result<SwitchPlan> {
+        let mut db = database(&self.info().root.join(".ravel"), false)?;
+        let read = db.transaction().map_err(sql_error)?;
+        let origin = active_branch(&read)?;
+        let old_tip = read_branch(&read, &origin)?;
+        let new_tip = read_branch(&read, dest)?.ok_or_else(|| {
+            io::Error::new(io::ErrorKind::NotFound, "target branch has no commit")
+        })?;
+        let (index_generation, additions) = index::snapshot(&read)?;
+        if !additions.is_empty() || !index::removals(&read)?.is_empty() {
+            return Err(conflict(
+                "unstage or commit pending changes before preparing a switch",
+            ));
+        }
+        read.commit().map_err(sql_error)?;
+        let changes = crate::transition::between(
+            &self.tree_files(old_tip)?,
+            &self.tree_files(Some(new_tip))?,
+        )?;
+        let root = Dir::open_ambient_dir(&self.info().root, ambient_authority())?;
+        for (path, step) in &changes {
+            match step {
+                Transition::Add { new } => {
+                    verify_absent(&root, path)?;
+                    self.pool().verify_blob(new.1)?;
+                }
+                Transition::Remove { old } => verify_working(&root, path, *old)?,
+                Transition::Replace { old, new } => {
+                    verify_working(&root, path, *old)?;
+                    self.pool().verify_blob(new.1)?;
+                }
+            }
+        }
+        Ok(SwitchPlan {
+            origin,
+            destination: dest.clone(),
+            old_tip,
+            new_tip,
+            index_generation,
+            changes,
+        })
     }
 
     /// Until divergent checkout is journaled, only identical-tree switching
@@ -129,4 +193,45 @@ fn tree_id(repo: &Repository, id: ObjectId) -> io::Result<ObjectId> {
 }
 fn conflict(why: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::WouldBlock, why)
+}
+
+fn verify_working(
+    root: &Dir,
+    path: &RepoPath,
+    expected: (crate::format::Mode, ObjectId),
+) -> io::Result<()> {
+    if crate::status::compare_file(root, path, expected)?.is_some() {
+        Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            format!(
+                "{} has local changes or an incompatible working entry",
+                path.as_str()
+            ),
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+fn verify_absent(root: &Dir, path: &RepoPath) -> io::Result<()> {
+    let mut prefix = PathBuf::new();
+    let mut parts = path.as_str().split('/').peekable();
+    while let Some(part) = parts.next() {
+        prefix.push(part);
+        match root.symlink_metadata(&prefix) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(err) => return Err(err),
+            Ok(meta) if parts.peek().is_some() && meta.is_dir() => (),
+            Ok(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    format!(
+                        "{} would collide with an existing working entry",
+                        path.as_str()
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(())
 }
