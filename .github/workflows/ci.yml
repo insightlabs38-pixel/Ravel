@@ -7,6 +7,9 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+env:
+  # Match the repository object format when checkout initializes a fresh clone.
+  GIT_DEFAULT_HASH: sha256
 concurrency:
   group: ravel-ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' }}
@@ -16,6 +19,9 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
       - run: rustup toolchain install 1.85.1 --profile minimal --component rustfmt --component clippy
       - uses: actions/cache@v4
         with:
@@ -36,5 +42,8 @@ jobs:
     runs-on: ${{ matrix.platform }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
       - run: rustup toolchain install 1.85.1 --profile minimal
       - run: cargo +1.85.1 test --locked --workspace

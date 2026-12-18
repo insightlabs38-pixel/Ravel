@@ -112,3 +112,51 @@ fn process_exit_cannot_publish_a_partial_blob() {
     assert_eq!(pool.put_blob(&payload[..], SIZE as u64).unwrap(), id);
     pool.verify_blob(id).unwrap();
 }
+
+#[test]
+fn raw_and_zstd_metadata_round_trip_without_changing_identity() {
+    use ravel::format::{Identity, Kind, MetadataObject, Tag};
+    let tmp = tempfile::tempdir().unwrap();
+    let pool = LoosePool::open(tmp.path()).unwrap();
+    for size in [5, 65536] {
+        let object = MetadataObject::Tag(Tag {
+            target_kind: Kind::Blob,
+            target: blob_id(b"target"),
+            name: b"tag".to_vec(),
+            tagger: Identity {
+                name: b"T".to_vec(),
+                email: b"x@x".to_vec(),
+                seconds: 0,
+                offset_minutes: 0,
+            },
+            message: vec![b'a'; size],
+        });
+        let id = pool.put_metadata(&object).unwrap();
+        assert_eq!(id, object.id().unwrap());
+        assert_eq!(pool.get_metadata(id, Kind::Tag).unwrap(), object);
+        assert_eq!(pool.put_metadata(&object).unwrap(), id);
+        assert!(pool.get_metadata(id, Kind::Tree).is_err());
+        let id = id.to_string();
+        let path = tmp.path().join("objects").join(&id[..2]).join(&id[2..]);
+        let mut data = fs::read(&path).unwrap();
+        assert_eq!(data[7], u8::from(size > 5));
+        if size > 5 {
+            data.push(0);
+            let len = (data.len() - 24) as u64;
+            data[16..24].copy_from_slice(&len.to_le_bytes());
+            fs::write(path, data).unwrap();
+            assert!(pool.get_metadata(id.parse().unwrap(), Kind::Tag).is_err());
+        }
+    }
+}
+
+#[test]
+fn streamed_blob_copy_preserves_exact_content() {
+    let tmp = tempfile::tempdir().unwrap();
+    let pool = LoosePool::open(tmp.path()).unwrap();
+    let payload = vec![0x66; 257 * 1024 + 3];
+    let id = pool.put_blob(&payload[..], payload.len() as u64).unwrap();
+    let mut recovered = Vec::new();
+    pool.copy_blob(id, &mut recovered).unwrap();
+    assert_eq!(payload, recovered);
+}

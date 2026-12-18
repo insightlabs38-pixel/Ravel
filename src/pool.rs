@@ -1,4 +1,7 @@
-use crate::object::{BLOB_KIND, ObjectId, blob_hasher};
+use crate::{
+    format::{Kind, MetadataObject, payload_id},
+    object::{BLOB_KIND, ObjectId, blob_hasher},
+};
 use std::{
     fs::{self, File},
     io::{self, Read, Seek, Write},
@@ -9,6 +12,9 @@ use tempfile::NamedTempFile;
 const HEADER: usize = 24;
 const PHYSICAL_VERSION: u16 = 1;
 const MAX_BLOB: u64 = 1 << 40;
+const MAX_METADATA: u64 = 64 << 20;
+const RAW: u8 = 0;
+const ZSTD: u8 = 1;
 
 /// An independently located, trusted local loose-object directory.
 /// No mutation of a published object and no destructive collection are provided.
@@ -29,32 +35,82 @@ impl LoosePool {
     pub fn put_blob(&self, mut source: impl Read, len: u64) -> io::Result<ObjectId> {
         limit(len)?;
         let mut staging = NamedTempFile::new_in(&self.objects)?;
-        staging.write_all(&header(len))?;
+        staging.write_all(&header(BLOB_KIND, RAW, len, len))?;
         let id = transfer(&mut source, staging.as_file_mut(), len)?;
         staging.as_file_mut().sync_all()?;
         staging.as_file_mut().rewind()?;
-        verify(staging.as_file_mut(), id)?;
+        verify_blob_bytes(staging.as_file_mut(), id, &mut io::sink())?;
+        self.publish(staging, id, Kind::Blob)?;
+        Ok(id)
+    }
+
+    /// Save a canonically encoded object, choosing Zstd only when it is smaller.
+    pub fn put_metadata(&self, object: &MetadataObject) -> io::Result<ObjectId> {
+        let payload = object.canonical().map_err(format_error)?;
+        let kind = object.kind();
+        let id = payload_id(kind, &payload);
+        let compressed = if payload.len() >= 256 {
+            Some(zstd::bulk::compress(&payload, 3)?)
+        } else {
+            None
+        };
+        let (codec, stored) = match compressed.as_deref() {
+            Some(encoded) if encoded.len() < payload.len() => (ZSTD, encoded),
+            _ => (RAW, payload.as_slice()),
+        };
+        let mut staging = NamedTempFile::new_in(&self.objects)?;
+        staging.write_all(&header(
+            kind as u8,
+            codec,
+            payload.len() as u64,
+            stored.len() as u64,
+        ))?;
+        staging.write_all(stored)?;
+        staging.as_file_mut().sync_all()?;
+        staging.as_file_mut().rewind()?;
+        read_metadata(staging.as_file_mut(), id, kind)?;
+        self.publish(staging, id, kind)?;
+        Ok(id)
+    }
+
+    pub fn get_metadata(&self, id: ObjectId, kind: Kind) -> io::Result<MetadataObject> {
+        read_metadata(&mut self.open_object(id)?, id, kind)
+    }
+
+    pub fn verify_blob(&self, id: ObjectId) -> io::Result<()> {
+        self.copy_blob(id, io::sink())
+    }
+
+    /// Bytes written to dst are provisional until this returns successfully.
+    /// A workspace caller should use a staging file, not a visible destination.
+    pub fn copy_blob(&self, id: ObjectId, mut dst: impl Write) -> io::Result<()> {
+        verify_blob_bytes(&mut self.open_object(id)?, id, &mut dst)
+    }
+
+    fn publish(&self, staging: NamedTempFile, id: ObjectId, kind: Kind) -> io::Result<()> {
         let (shard, path) = self.location(id);
         ensure_directory(&shard)?;
         sync_dir(&self.objects)?;
         match staging.persist_noclobber(&path) {
             Ok(_) => (),
             Err(e) if e.error.kind() == io::ErrorKind::AlreadyExists => {
-                self.verify_blob(id)?;
+                if kind == Kind::Blob {
+                    self.verify_blob(id)?;
+                } else {
+                    self.get_metadata(id, kind)?;
+                }
             }
             Err(e) => return Err(e.error),
         }
-        sync_dir(&shard)?;
-        Ok(id)
+        sync_dir(&shard)
     }
 
-    /// Verify a published raw blob without buffering its content.
-    pub fn verify_blob(&self, id: ObjectId) -> io::Result<()> {
+    fn open_object(&self, id: ObjectId) -> io::Result<File> {
         let (shard, path) = self.location(id);
         if !fs::symlink_metadata(shard)?.is_dir() || !fs::symlink_metadata(&path)?.is_file() {
             return invalid("object location is not an ordinary directory and file");
         }
-        verify(&mut File::open(path)?, id)
+        File::open(path)
     }
 
     fn location(&self, id: ObjectId) -> (PathBuf, PathBuf) {
@@ -79,13 +135,14 @@ fn ensure_directory(path: &Path) -> io::Result<()> {
     }
 }
 
-fn header(size: u64) -> [u8; HEADER] {
+fn header(kind: u8, codec: u8, decoded: u64, stored: u64) -> [u8; HEADER] {
     let mut bytes = [0; HEADER];
     bytes[..4].copy_from_slice(b"RVOB");
     bytes[4..6].copy_from_slice(&PHYSICAL_VERSION.to_le_bytes());
-    bytes[6] = BLOB_KIND;
-    bytes[8..16].copy_from_slice(&size.to_le_bytes());
-    bytes[16..24].copy_from_slice(&size.to_le_bytes());
+    bytes[6] = kind;
+    bytes[7] = codec;
+    bytes[8..16].copy_from_slice(&decoded.to_le_bytes());
+    bytes[16..24].copy_from_slice(&stored.to_le_bytes());
     bytes
 }
 
@@ -96,22 +153,66 @@ fn limit(size: u64) -> io::Result<()> {
     Ok(())
 }
 
-fn verify(file: &mut File, expected: ObjectId) -> io::Result<()> {
+fn envelope(file: &mut File, kind: Kind, limit: u64) -> io::Result<(u8, u64, u64)> {
     let mut raw = [0; HEADER];
     file.read_exact(&mut raw)?;
-    let mut len = [0; 8];
-    len.copy_from_slice(&raw[8..16]);
-    let len = u64::from_le_bytes(len);
-    if raw != header(len) {
-        return invalid("unsupported or inconsistent raw blob envelope");
+    let mut decoded = [0; 8];
+    let mut stored = [0; 8];
+    decoded.copy_from_slice(&raw[8..16]);
+    stored.copy_from_slice(&raw[16..24]);
+    let (decoded, stored) = (u64::from_le_bytes(decoded), u64::from_le_bytes(stored));
+    let codec = raw[7];
+    if raw != header(kind as u8, codec, decoded, stored) || decoded > limit || stored > limit {
+        return invalid("unsupported or oversized loose object envelope");
     }
-    if limit(len).is_err() || file.metadata()?.len() != len + HEADER as u64 {
-        return invalid("blob envelope length does not match its file");
+    match codec {
+        RAW if stored == decoded => (),
+        ZSTD if kind != Kind::Blob && stored < decoded => (),
+        _ => return invalid("unsupported or inconsistent loose object codec"),
     }
-    if transfer(file, &mut io::sink(), len)? != expected {
+    if file.metadata()?.len() != stored + HEADER as u64 {
+        return invalid("object envelope length does not match its file");
+    }
+    Ok((codec, decoded, stored))
+}
+
+fn verify_blob_bytes(file: &mut File, expected: ObjectId, dst: &mut impl Write) -> io::Result<()> {
+    let (_, decoded, _) = envelope(file, Kind::Blob, MAX_BLOB)?;
+    if transfer(file, dst, decoded)? != expected {
         return invalid("blob bytes do not match their object identity");
     }
     Ok(())
+}
+
+fn read_metadata(file: &mut File, id: ObjectId, kind: Kind) -> io::Result<MetadataObject> {
+    if kind == Kind::Blob {
+        return invalid("use the streaming Blob reader for blob content");
+    }
+    let (codec, decoded, stored) = envelope(file, kind, MAX_METADATA)?;
+    let data = crate::io::read_bounded(file, stored)?;
+    if data.len() as u64 != stored {
+        return invalid("truncated stored object");
+    }
+    let payload = if codec == ZSTD {
+        let frame = zstd::zstd_safe::find_frame_compressed_size(&data)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid Zstd frame"))?;
+        if frame != data.len() {
+            return invalid("trailing Zstd data");
+        }
+        let mut decoder = zstd::bulk::Decompressor::new()?;
+        decoder.set_parameter(zstd::zstd_safe::DParameter::WindowLogMax(26))?;
+        decoder.decompress(&data, decoded as usize)?
+    } else {
+        data
+    };
+    if payload.len() as u64 != decoded || payload_id(kind, &payload) != id {
+        return invalid("metadata bytes do not match their object identity");
+    }
+    MetadataObject::decode(kind, &payload).map_err(format_error)
+}
+
+fn format_error(error: crate::format::FormatError) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, error)
 }
 
 fn transfer(source: &mut impl Read, dst: &mut impl Write, size: u64) -> io::Result<ObjectId> {
