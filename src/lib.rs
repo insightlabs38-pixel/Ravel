@@ -20,6 +20,7 @@ pub mod selector;
 pub mod status;
 pub mod tags;
 pub mod transition;
+pub mod verify;
 pub mod workspace;
 
 #[cfg(unix)]

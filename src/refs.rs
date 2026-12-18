@@ -1,12 +1,12 @@
 //! Mutable branch tips are SQLite state. Validate immutable closure before
 //! taking a write transaction, then compare the expected tip inside that transaction.
 use crate::{
-    format::{Kind, MetadataObject, Mode},
+    format::Kind,
     object::ObjectId,
     repository::{Repository, database, sql_error},
 };
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
-use std::{collections::HashSet, fmt, io, str::FromStr};
+use std::{fmt, io, str::FromStr};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct BranchName(String);
@@ -135,63 +135,7 @@ impl Repository {
 
     /// Verify every reachable typed object before making a new root authoritative.
     pub fn verify_commit_closure(&self, commit: ObjectId) -> io::Result<()> {
-        const MAX_OBJECTS: usize = 1_000_000;
-        const MAX_TREE_DEPTH: u16 = 256;
-        // Tree depth affects admission even when the same DAG subtree is
-        // reached at different depths; remember the deepest check per tree.
-        let mut trees = std::collections::HashMap::<ObjectId, u16>::new();
-        let mut seen = HashSet::new();
-        let mut pending = vec![(Kind::Commit, commit, 0)];
-        let mut checked = 0;
-        while let Some((kind, id, depth)) = pending.pop() {
-            if kind == Kind::Tree {
-                if depth > MAX_TREE_DEPTH {
-                    return invalid("tree closure exceeds depth 256");
-                }
-                if trees.get(&id).is_some_and(|old| *old >= depth) {
-                    continue;
-                }
-                trees.insert(id, depth);
-            } else if !seen.insert((kind, id)) {
-                continue;
-            }
-            checked += 1;
-            if checked > MAX_OBJECTS {
-                return invalid("closure verification exceeds the object work limit");
-            }
-            if kind == Kind::Blob {
-                self.pool().verify_blob(id)?;
-                continue;
-            }
-            match self.pool().get_metadata(id, kind)? {
-                MetadataObject::Commit(commit) => {
-                    if commit.parents.len() + pending.len() >= MAX_OBJECTS {
-                        return invalid("closure verification pending queue exceeds its limit");
-                    }
-                    for parent in commit.parents {
-                        pending.push((Kind::Commit, parent, 0));
-                    }
-                    pending.push((Kind::Tree, commit.root, 1));
-                }
-                MetadataObject::Tree(tree) => {
-                    if tree.len() + pending.len() > MAX_OBJECTS {
-                        return invalid("closure verification pending queue exceeds its limit");
-                    }
-                    for item in tree {
-                        let child = if item.mode == Mode::Directory {
-                            Kind::Tree
-                        } else {
-                            Kind::Blob
-                        };
-                        pending.push((child, item.child, depth + 1));
-                    }
-                }
-                MetadataObject::Tag(_) => {
-                    return invalid("branch closure contains an unexpected tag");
-                }
-            }
-        }
-        Ok(())
+        crate::verify::walk(self, vec![(Kind::Commit, commit)], true).map(|_| ())
     }
 }
 

@@ -97,6 +97,10 @@ impl LoosePool {
         read_metadata(&mut file, id, kind)
     }
 
+    pub(crate) fn blob_envelope(&self, id: ObjectId) -> io::Result<()> {
+        envelope(&mut self.open_object(id)?, Kind::Blob, MAX_BLOB).map(|_| ())
+    }
+
     pub fn verify_blob(&self, id: ObjectId) -> io::Result<()> {
         self.copy_blob(id, io::sink())
     }

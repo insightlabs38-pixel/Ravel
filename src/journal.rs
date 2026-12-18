@@ -195,124 +195,7 @@ impl Repository {
     pub fn pending_switch(&self) -> io::Result<Option<PendingSwitch>> {
         let mut db = database(&self.info().root.join(".ravel"), false)?;
         let tx = db.transaction().map_err(sql_error)?;
-        if schema(&tx)? < 5 {
-            return Ok(None);
-        }
-        let select = match schema(&tx)? {
-            10.. => {
-                "SELECT operation,origin,destination,old_tip,new_tip,index_generation,path_count,applying,advance,related,reversal FROM switch_intent WHERE singleton=1"
-            }
-            8..=9 => {
-                "SELECT operation,origin,destination,old_tip,new_tip,index_generation,path_count,applying,advance,NULL,NULL FROM switch_intent WHERE singleton=1"
-            }
-            6..=7 => {
-                "SELECT operation,origin,destination,old_tip,new_tip,index_generation,path_count,applying,0,NULL,NULL FROM switch_intent WHERE singleton=1"
-            }
-            _ => {
-                "SELECT operation,origin,destination,old_tip,new_tip,index_generation,path_count,0,0,NULL,NULL FROM switch_intent WHERE singleton=1"
-            }
-        };
-        let header = tx
-            .query_row(select, [], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, Option<Vec<u8>>>(3)?,
-                    r.get::<_, Vec<u8>>(4)?,
-                    r.get::<_, i64>(5)?,
-                    r.get::<_, usize>(6)?,
-                    r.get::<_, u8>(7)?,
-                    r.get::<_, u8>(8)?,
-                    r.get::<_, Option<String>>(9)?,
-                    r.get::<_, Option<u8>>(10)?,
-                ))
-            })
-            .optional()
-            .map_err(sql_error)?;
-        let Some((
-            operation,
-            origin,
-            destination,
-            old_tip,
-            new_tip,
-            index_generation,
-            path_count,
-            phase,
-            advance,
-            related,
-            reversal,
-        )) = header
-        else {
-            return Ok(None);
-        };
-        let mut query = tx.prepare("SELECT position,path,old_mode,old_id,new_mode,new_id FROM switch_paths WHERE operation=?1 ORDER BY position").map_err(sql_error)?;
-        let rows = query
-            .query_map([&operation], |r| {
-                Ok((
-                    r.get::<_, usize>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, Option<u8>>(2)?,
-                    r.get::<_, Option<Vec<u8>>>(3)?,
-                    r.get::<_, Option<u8>>(4)?,
-                    r.get::<_, Option<Vec<u8>>>(5)?,
-                ))
-            })
-            .map_err(sql_error)?;
-        let mut changes = Vec::<(crate::path::RepoPath, Transition)>::new();
-        for row in rows {
-            let (pos, path, om, oi, nm, ni) = row.map_err(sql_error)?;
-            let path: crate::path::RepoPath = path.parse().map_err(io::Error::other)?;
-            if pos >= path_count
-                || pos != changes.len()
-                || changes.last().is_some_and(|row| row.0 >= path)
-            {
-                return invalid("noncanonical switch journal row sequence");
-            }
-            let action = match (node(om, oi)?, node(nm, ni)?) {
-                (None, Some(new)) => Transition::Add { new },
-                (Some(old), None) => Transition::Remove { old },
-                (Some(old), Some(new)) if old != new => Transition::Replace { old, new },
-                _ => return invalid("invalid switch journal transition"),
-            };
-            changes.push((path, action));
-        }
-        if path_count == 0 || changes.len() != path_count {
-            return invalid("switch journal path count does not match");
-        }
-        Ok(Some(PendingSwitch {
-            operation: Uuid::parse_str(&operation).map_err(io::Error::other)?,
-            applying: match phase {
-                0 => false,
-                1 => true,
-                _ => return invalid("invalid journal phase"),
-            },
-            plan: SwitchPlan {
-                origin: origin.parse().map_err(io::Error::other)?,
-                destination: destination.parse().map_err(io::Error::other)?,
-                old_tip: old_tip.map(id).transpose()?,
-                new_tip: id(new_tip)?,
-                index_generation,
-                advance: match advance {
-                    0 => false,
-                    1 => true,
-                    _ => return invalid("invalid ref advancement mode"),
-                },
-                reversal: match (related, reversal, advance) {
-                    (None, None, _) => None,
-                    (Some(id), Some(kind @ (6 | 7)), 1) => Some((
-                        Uuid::parse_str(&id).map_err(io::Error::other)?,
-                        if kind == 6 {
-                            OperationKind::Undo
-                        } else {
-                            OperationKind::Redo
-                        },
-                    )),
-                    _ => return invalid("invalid reversal receipt in switch journal"),
-                },
-                changes,
-            },
-        }))
+        read_pending_switch(&tx)
     }
 
     /// Discard an intent only if filesystem application has not begun.
@@ -342,6 +225,127 @@ impl Repository {
             .map_err(sql_error)?
             == 1)
     }
+}
+
+pub(crate) fn read_pending_switch(tx: &Connection) -> io::Result<Option<PendingSwitch>> {
+    if schema(tx)? < 5 {
+        return Ok(None);
+    }
+    let select = match schema(tx)? {
+        10.. => {
+            "SELECT operation,origin,destination,old_tip,new_tip,index_generation,path_count,applying,advance,related,reversal FROM switch_intent WHERE singleton=1"
+        }
+        8..=9 => {
+            "SELECT operation,origin,destination,old_tip,new_tip,index_generation,path_count,applying,advance,NULL,NULL FROM switch_intent WHERE singleton=1"
+        }
+        6..=7 => {
+            "SELECT operation,origin,destination,old_tip,new_tip,index_generation,path_count,applying,0,NULL,NULL FROM switch_intent WHERE singleton=1"
+        }
+        _ => {
+            "SELECT operation,origin,destination,old_tip,new_tip,index_generation,path_count,0,0,NULL,NULL FROM switch_intent WHERE singleton=1"
+        }
+    };
+    let header = tx
+        .query_row(select, [], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, Option<Vec<u8>>>(3)?,
+                r.get::<_, Vec<u8>>(4)?,
+                r.get::<_, i64>(5)?,
+                r.get::<_, usize>(6)?,
+                r.get::<_, u8>(7)?,
+                r.get::<_, u8>(8)?,
+                r.get::<_, Option<String>>(9)?,
+                r.get::<_, Option<u8>>(10)?,
+            ))
+        })
+        .optional()
+        .map_err(sql_error)?;
+    let Some((
+        operation,
+        origin,
+        destination,
+        old_tip,
+        new_tip,
+        index_generation,
+        path_count,
+        phase,
+        advance,
+        related,
+        reversal,
+    )) = header
+    else {
+        return Ok(None);
+    };
+    let mut query = tx.prepare("SELECT position,path,old_mode,old_id,new_mode,new_id FROM switch_paths WHERE operation=?1 ORDER BY position").map_err(sql_error)?;
+    let rows = query
+        .query_map([&operation], |r| {
+            Ok((
+                r.get::<_, usize>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<u8>>(2)?,
+                r.get::<_, Option<Vec<u8>>>(3)?,
+                r.get::<_, Option<u8>>(4)?,
+                r.get::<_, Option<Vec<u8>>>(5)?,
+            ))
+        })
+        .map_err(sql_error)?;
+    let mut changes = Vec::<(crate::path::RepoPath, Transition)>::new();
+    for row in rows {
+        let (pos, path, om, oi, nm, ni) = row.map_err(sql_error)?;
+        let path: crate::path::RepoPath = path.parse().map_err(io::Error::other)?;
+        if pos >= path_count
+            || pos != changes.len()
+            || changes.last().is_some_and(|row| row.0 >= path)
+        {
+            return invalid("noncanonical switch journal row sequence");
+        }
+        let action = match (node(om, oi)?, node(nm, ni)?) {
+            (None, Some(new)) => Transition::Add { new },
+            (Some(old), None) => Transition::Remove { old },
+            (Some(old), Some(new)) if old != new => Transition::Replace { old, new },
+            _ => return invalid("invalid switch journal transition"),
+        };
+        changes.push((path, action));
+    }
+    if path_count == 0 || changes.len() != path_count {
+        return invalid("switch journal path count does not match");
+    }
+    Ok(Some(PendingSwitch {
+        operation: Uuid::parse_str(&operation).map_err(io::Error::other)?,
+        applying: match phase {
+            0 => false,
+            1 => true,
+            _ => return invalid("invalid journal phase"),
+        },
+        plan: SwitchPlan {
+            origin: origin.parse().map_err(io::Error::other)?,
+            destination: destination.parse().map_err(io::Error::other)?,
+            old_tip: old_tip.map(id).transpose()?,
+            new_tip: id(new_tip)?,
+            index_generation,
+            advance: match advance {
+                0 => false,
+                1 => true,
+                _ => return invalid("invalid ref advancement mode"),
+            },
+            reversal: match (related, reversal, advance) {
+                (None, None, _) => None,
+                (Some(id), Some(kind @ (6 | 7)), 1) => Some((
+                    Uuid::parse_str(&id).map_err(io::Error::other)?,
+                    if kind == 6 {
+                        OperationKind::Undo
+                    } else {
+                        OperationKind::Redo
+                    },
+                )),
+                _ => return invalid("invalid reversal receipt in switch journal"),
+            },
+            changes,
+        },
+    }))
 }
 
 pub(crate) fn ensure_journal_schema(tx: &rusqlite::Transaction<'_>) -> io::Result<()> {

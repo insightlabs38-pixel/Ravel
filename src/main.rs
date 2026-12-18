@@ -25,6 +25,16 @@ struct Cli {
 enum Command {
     /// Find the nearest repository and project roots independently.
     Root,
+    /// Verify reachable repository metadata and Blob envelopes or bytes.
+    Verify {
+        #[arg(long)]
+        deep: bool,
+    },
+    /// Diagnose repository state without repairing or modifying it.
+    Doctor {
+        #[arg(long)]
+        deep: bool,
+    },
     /// Initialize a native repository in an existing directory.
     Init,
     /// Stage explicit repository-root-relative regular files.
@@ -228,6 +238,7 @@ fn main() -> ExitCode {
     let result = match &cli.command {
         Command::Root => print_roots(&cli),
         Command::Init => init(&cli),
+        Command::Verify { deep } | Command::Doctor { deep } => verify(&cli, *deep),
         Command::Add { paths } => add(&cli, paths.clone()),
         Command::Rm { cached, paths } => rm(&cli, *cached, paths.clone()),
         Command::Unstage { paths } => unstage(&cli, paths.clone()),
@@ -275,6 +286,8 @@ fn main() -> ExitCode {
     let code = match cli.command {
         Command::Root => "ROOT_DISCOVERY",
         Command::Init => "REPOSITORY_INIT",
+        Command::Verify { .. } => "VERIFY",
+        Command::Doctor { .. } => "DOCTOR",
         Command::Add { .. } => "INDEX_ADD",
         Command::Rm { .. } => "INDEX_REMOVE",
         Command::Unstage { .. } => "INDEX_UNSTAGE",
@@ -384,6 +397,55 @@ fn init(cli: &Cli) -> io::Result<()> {
             repo.info().default_branch
         )
     }
+}
+
+fn verify(cli: &Cli, deep: bool) -> io::Result<()> {
+    let repo = repository_at(cli)?;
+    let report = repo.verify(deep)?;
+    let mut out = io::stdout().lock();
+    if cli.json {
+        #[derive(Serialize)]
+        struct Report {
+            schema: u8,
+            verification: ravel::verify::Verification,
+        }
+        serde_json::to_writer(
+            &mut out,
+            &Report {
+                schema: 1,
+                verification: report,
+            },
+        )
+        .map_err(io::Error::other)?;
+        return writeln!(out);
+    }
+    let mode = if deep {
+        "content"
+    } else {
+        "metadata and Blob envelopes"
+    };
+    writeln!(
+        out,
+        "Verified {mode}: {} commits, {} trees, {} blobs, {} tags on {}",
+        report.objects.commits,
+        report.objects.trees,
+        report.objects.blobs,
+        report.objects.tags,
+        report.active_branch
+    )?;
+    if let Some(operation) = report.pending_worktree {
+        writeln!(
+            out,
+            "Worktree operation {operation} is pending; verify did not finish it."
+        )?;
+    }
+    if let Some(operation) = report.pending_merge {
+        writeln!(
+            out,
+            "Merge {operation} has a conflict draft; verify did not modify it."
+        )?;
+    }
+    Ok(())
 }
 
 fn repository_at(cli: &Cli) -> io::Result<Repository> {
