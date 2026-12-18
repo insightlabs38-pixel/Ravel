@@ -31,6 +31,14 @@ impl LoosePool {
         Ok(Self { objects })
     }
 
+    pub(crate) fn open_existing(root: &Path) -> io::Result<Self> {
+        let objects = root.join("objects");
+        if !fs::symlink_metadata(&objects)?.is_dir() {
+            return invalid("pool objects path is not an ordinary directory");
+        }
+        Ok(Self { objects })
+    }
+
     /// Stream a raw Blob, verify the bytes written, and publish without replacing.
     pub fn put_blob(&self, mut source: impl Read, len: u64) -> io::Result<ObjectId> {
         limit(len)?;

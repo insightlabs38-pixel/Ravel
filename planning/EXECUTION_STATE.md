@@ -7,3 +7,6 @@
 - Implement on develop; main remains the initial recovery note until a verified milestone.
 
 - C02 raw Blob lane implemented: versioned canonical identity, streaming raw loose storage, verified exclusive publication, and an actual process-exit test. Canonical Tree, Commit, and Tag payload codecs also pass byte-level and negative tests. The verified loose pool now stores typed metadata using raw or smaller single-frame Zstd. Blob writes stream raw. Remaining: blob compression policy and broader cross-platform format/checkout qualification. Next C03 work can use the verified object API. No CLI repository writes, remote, or GC yet.
+
+- C03 started: ravel init creates a standalone repository, independent private pool identity, and WAL/FULL SQLite metadata. A ready marker is published after the database and pool are initialized. Reopen, retry after a missing ready record, stale pool binding, unsupported schema, concurrent initialization and missing object-directory refusal are tested. Ref compare-and-swap and staging are next; no commit workflow yet.
+- Latest local qualification: 21 tests, strict Clippy, rustfmt on Linux x86_64. Hosted CI is still pending verification after checkout changes.
