@@ -3,6 +3,7 @@ pub mod change_sets;
 pub mod changes;
 pub mod context;
 pub mod deployment;
+mod deployment_follow;
 pub mod diff;
 pub mod format;
 pub mod git_exchange;

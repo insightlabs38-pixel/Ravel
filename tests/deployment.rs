@@ -91,4 +91,142 @@ fn supervisor_keeps_stable_address_across_promotion_and_rollback() {
     let restart = thread::spawn(move || fresh.supervise("demo", new_listener, Some(1)).unwrap());
     assert!(get(address).ends_with("<h1>first</h1>"));
     restart.join().unwrap();
+    let pipeline = repo
+        .pipeline_plan(&Revision::Current, &"pipeline.toml".parse().unwrap())
+        .unwrap()
+        .pipeline;
+    store.follow_deployment("demo", pipeline, "web").unwrap();
+    assert_eq!(
+        store.refresh_deployment("demo").unwrap().desired,
+        Some(back.id)
+    );
+    let three = build(b"<h1>third</h1>");
+    let promoted = store.refresh_deployment("demo").unwrap().desired.unwrap();
+    assert_ne!(promoted, back.id);
+    assert_eq!(
+        store.deployment_follow("demo").unwrap().unwrap().last_run,
+        Some(three)
+    );
+    let same_plan = repo
+        .pipeline_plan(&Revision::Current, &"pipeline.toml".parse().unwrap())
+        .unwrap();
+    let repeated = store
+        .run_trusted_host(&same_plan, |into| {
+            repo.materialize(&Revision::Commit(same_plan.history), into)
+                .map(|_| ())
+        })
+        .unwrap();
+    assert_eq!(
+        store.refresh_deployment("demo").unwrap().desired,
+        Some(promoted)
+    );
+    assert_eq!(
+        store.deployment_follow("demo").unwrap().unwrap().last_run,
+        Some(repeated.id)
+    );
+    assert!(store.unfollow_deployment("demo").unwrap());
+}
+
+#[test]
+fn project_snapshot_produces_and_serves_a_multi_repository_artifact() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path();
+    let create = |name: &str, file: &str, body: &[u8]| {
+        let path = root.join(name);
+        fs::create_dir(&path).unwrap();
+        let repo = Repository::initialize(&path).unwrap();
+        fs::write(path.join(file), body).unwrap();
+        repo.stage_files(vec![file.parse().unwrap()]).unwrap();
+        repo.commit_staged(
+            &"main".parse().unwrap(),
+            Identity {
+                name: b"A".to_vec(),
+                email: b"a@example.test".to_vec(),
+                seconds: 1,
+                offset_minutes: 0,
+            },
+            b"inputs".to_vec(),
+        )
+        .unwrap();
+        repo
+    };
+    let app=create("app","pipeline.toml",b"schema=1\nname='site'\n[[tasks]]\nname='build'\nargv=['cp','content/page','index.html']\noutputs=['index.html']\n");
+    let data = create("content", "page", b"<h1>cross-repository</h1>");
+    let path = root.join("proj");
+    fs::create_dir(&path).unwrap();
+    let project = ravel::project::Project::initialize(&path, "site").unwrap();
+    for (name, repo) in [("app", &app), ("content", &data)] {
+        project
+            .add_component(
+                repo,
+                ravel::project::ComponentSpec {
+                    name: name.into(),
+                    mount: name.into(),
+                    role: "source".into(),
+                    requires: vec![],
+                },
+            )
+            .unwrap();
+    }
+    let branch = "main".parse().unwrap();
+    let draft = project
+        .prepare_snapshot(&branch, None, &std::collections::BTreeMap::new())
+        .unwrap();
+    let snapshot = project.resume_snapshot(draft.operation).unwrap();
+    fs::write(data.info().root.join("page"), b"unrelated working edit").unwrap();
+    let cli = |args: &[&str]| {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_ravel"))
+            .arg("--at")
+            .arg(&path)
+            .arg("--json")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap()
+    };
+    let run = cli(&[
+        "pipeline",
+        "run",
+        "pipeline.toml",
+        "--snapshot",
+        "main",
+        "--component",
+        "app",
+        "--trusted-host",
+    ]);
+    assert_eq!(run["run"]["history"], snapshot.id.to_string());
+    let id = run["run"]["id"].as_str().unwrap();
+    let listener = StaticSite::listen(([127, 0, 0, 1], 0).into()).unwrap();
+    let addr = listener.local_addr().unwrap();
+    cli(&[
+        "deploy",
+        "--project",
+        "init",
+        "site",
+        "--port",
+        &addr.port().to_string(),
+    ]);
+    cli(&[
+        "deploy",
+        "--project",
+        "promote",
+        "site",
+        "--run",
+        id,
+        "--task",
+        "build",
+    ]);
+    let store = RunStore::open(&path.join(".ravel-project"), false).unwrap();
+    let server = thread::spawn(move || store.supervise("site", listener, Some(1)).unwrap());
+    assert!(get(addr).ends_with("<h1>cross-repository</h1>"));
+    server.join().unwrap();
+    assert_eq!(
+        fs::read(data.info().root.join("page")).unwrap(),
+        b"unrelated working edit"
+    );
 }

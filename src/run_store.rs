@@ -103,6 +103,9 @@ impl RunStore {
             ],
         )
         .map_err(sql_error)?;
+        crate::deployment_follow::ensure_run_sequence(&tx)?;
+        tx.execute("INSERT INTO ordered_runs(run) VALUES(?1)", [id.to_string()])
+            .map_err(sql_error)?;
         for (i, name) in plan.order.iter().enumerate() {
             tx.execute(
                 "INSERT INTO attempts VALUES(?1,?2,?3,1,'queued',NULL,NULL)",

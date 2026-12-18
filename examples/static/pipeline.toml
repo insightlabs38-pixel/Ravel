@@ -1,0 +1,8 @@
+schema = 1
+name = "static-site"
+
+[[tasks]]
+name = "page"
+argv = ["cp", "source.html", "index.html"]
+outputs = ["index.html"]
+timeout_seconds = 10

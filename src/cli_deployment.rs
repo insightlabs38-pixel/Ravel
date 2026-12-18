@@ -30,6 +30,18 @@ pub(super) enum DeployCommand {
         #[arg(long)]
         expect: Uuid,
     },
+    /// Follow future successful executions of this exact pipeline/task.
+    Follow {
+        name: String,
+        #[arg(long)]
+        pipeline: ravel::object::ObjectId,
+        #[arg(long)]
+        task: String,
+    },
+    /// Stop automatic promotion without changing desired source.
+    Unfollow { name: String },
+    /// Reconcile matching local successful Runs once.
+    Refresh { name: String },
     /// Inspect desired and last observed healthy generations.
     Status { name: String },
     /// Run the loopback supervisor in the foreground.
@@ -62,7 +74,20 @@ pub(super) fn run(cli: &crate::Cli, project: bool, cmd: &DeployCommand) -> io::R
         DeployCommand::Rollback { name, to, expect } => {
             json!({"schema":1,"generation":store.rollback(name,*expect,*to)?})
         }
-        DeployCommand::Status { name } => json!({"schema":1,"deployment":store.deployment(name)?}),
+        DeployCommand::Follow {
+            name,
+            pipeline,
+            task,
+        } => json!({"schema":1,"follow":store.follow_deployment(name,*pipeline,task)?}),
+        DeployCommand::Unfollow { name } => {
+            json!({"schema":1,"unfollowed":store.unfollow_deployment(name)?})
+        }
+        DeployCommand::Refresh { name } => {
+            json!({"schema":1,"deployment":store.refresh_deployment(name)?,"follow":store.deployment_follow(name)?})
+        }
+        DeployCommand::Status { name } => {
+            json!({"schema":1,"deployment":store.deployment(name)?,"follow":store.deployment_follow(name)?})
+        }
         DeployCommand::Serve { name, requests } => {
             let listener = store.bind_deployment(name)?;
             let url = format!("http://{}", listener.local_addr()?);
@@ -88,6 +113,17 @@ pub(super) fn run(cli: &crate::Cli, project: bool, cmd: &DeployCommand) -> io::R
             generation["id"].as_str().unwrap_or_default(),
             generation["artifact"].as_str().unwrap_or_default()
         )
+    } else if let Some(follow) = value
+        .get("follow")
+        .filter(|_| value.get("deployment").is_none())
+    {
+        writeln!(
+            out,
+            "Following successful Runs for task {}.",
+            follow["task"].as_str().unwrap_or_default()
+        )
+    } else if let Some(unfollowed) = value.get("unfollowed") {
+        writeln!(out, "Follow rule removed: {unfollowed}")
     } else {
         let deployment = &value["deployment"];
         writeln!(

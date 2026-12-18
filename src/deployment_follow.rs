@@ -1,0 +1,216 @@
+//! Explicit local follow rules. Only matching future successful runs qualify.
+use crate::{
+    deployment::Deployment, object::ObjectId, preview::StaticSite, repository::sql_error,
+    run_store::RunStore,
+};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use serde::Serialize;
+use std::io;
+use uuid::Uuid;
+
+#[derive(Debug, Serialize)]
+pub struct Follow {
+    pub pipeline: String,
+    pub task: String,
+    pub after_run_sequence: i64,
+    pub last_run: Option<Uuid>,
+    pub problem: Option<String>,
+}
+impl RunStore {
+    pub fn follow_deployment(
+        &self,
+        name: &str,
+        pipeline: ObjectId,
+        task: &str,
+    ) -> io::Result<Follow> {
+        if !crate::project_manifest::valid_name(task) {
+            return Err(invalid("invalid task name"));
+        }
+        let name = self.deployment(name)?.name;
+        let mut c = self.connection()?;
+        let tx = c
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sql_error)?;
+        ensure_run_sequence(&tx)?;
+        tx.execute_batch("CREATE TABLE IF NOT EXISTS deployment_follows(
+            name TEXT PRIMARY KEY REFERENCES deployments(name),pipeline BLOB NOT NULL CHECK(length(pipeline)=32),task TEXT NOT NULL,
+            cursor INTEGER NOT NULL,last_run TEXT REFERENCES runs(id),problem TEXT
+        ) WITHOUT ROWID, STRICT;").map_err(sql_error)?;
+        let high: i64 = tx
+            .query_row(
+                "SELECT COALESCE(MAX(sequence),0) FROM ordered_runs",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(sql_error)?;
+        tx.execute("INSERT INTO deployment_follows VALUES(?1,?2,?3,?4,NULL,NULL)
+            ON CONFLICT(name) DO UPDATE SET pipeline=excluded.pipeline,task=excluded.task,cursor=excluded.cursor,last_run=NULL,problem=NULL",
+            params![name,&pipeline.0[..],task,high]).map_err(sql_error)?;
+        tx.commit().map_err(sql_error)?;
+        self.deployment_follow(&name)?
+            .ok_or_else(|| invalid("follow rule did not persist"))
+    }
+    pub fn deployment_follow(&self, name: &str) -> io::Result<Option<Follow>> {
+        let canonical = self.deployment(name)?.name;
+        let c = self.connection()?;
+        rule(&c, &canonical)
+    }
+    pub fn unfollow_deployment(&self, name: &str) -> io::Result<bool> {
+        let canonical = self.deployment(name)?.name;
+        let c = self.connection()?;
+        if rule(&c, &canonical)?.is_none() {
+            return Ok(false);
+        }
+        Ok(
+            c.execute("DELETE FROM deployment_follows WHERE name=?1", [canonical])
+                .map_err(sql_error)?
+                == 1,
+        )
+    }
+
+    pub fn refresh_deployment(&self, name: &str) -> io::Result<Deployment> {
+        let initial = self.deployment(name)?;
+        let Some(follow) = self.deployment_follow(&initial.name)? else {
+            return Ok(initial);
+        };
+        let pipeline: ObjectId = follow.pipeline.parse().map_err(io::Error::other)?;
+        let mut c = self.connection()?;
+        let candidate=c.query_row(
+            "SELECT ordered_runs.sequence,runs.id,artifact_provenance.artifact
+             FROM ordered_runs JOIN runs ON runs.id=ordered_runs.run
+             JOIN artifact_provenance ON artifact_provenance.run=runs.id
+             WHERE runs.pipeline=?1 AND runs.state='succeeded' AND artifact_provenance.task=?2 AND ordered_runs.sequence>?3
+             ORDER BY ordered_runs.sequence DESC LIMIT 1",
+            params![&pipeline.0[..],follow.task,follow.after_run_sequence],
+            |r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,Vec<u8>>(2)?)),
+        ).optional();
+        // A newly configured rule can exist before the first artifact pool capture.
+        let candidate = match candidate {
+            Ok(value) => value,
+            Err(err) => {
+                let exists:bool=c.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='artifact_provenance')",[],|r|r.get(0)).map_err(sql_error)?;
+                if exists {
+                    return Err(sql_error(err));
+                }
+                None
+            }
+        };
+        let Some((sequence, run, raw)) = candidate else {
+            return Ok(initial);
+        };
+        let artifact = ObjectId(
+            raw.try_into()
+                .map_err(|_| invalid("invalid follow artifact identity"))?,
+        );
+        let verified = StaticSite::load(self, artifact).and_then(|site| {
+            if site.has_index() {
+                Ok(())
+            } else {
+                Err(invalid("artifact lacks index.html"))
+            }
+        });
+        let tx = c
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sql_error)?;
+        let current = crate::deployment::read(&tx, &initial.name)?;
+        let advanced = tx
+            .execute(
+                "UPDATE deployment_follows SET cursor=?1,last_run=?2,problem=?3
+             WHERE name=?4 AND cursor=?5 AND pipeline=?6 AND task=?7",
+                params![
+                    sequence,
+                    run,
+                    verified.as_ref().err().map(ToString::to_string),
+                    initial.name,
+                    follow.after_run_sequence,
+                    &pipeline.0[..],
+                    follow.task
+                ],
+            )
+            .map_err(sql_error)?;
+        if advanced != 1 || initial.desired != current.desired {
+            return Ok(current);
+        }
+        if verified.is_ok() {
+            let same = match current.desired {
+                Some(id) => {
+                    crate::deployment::generation(&tx, &current.name, id)?.artifact
+                        == artifact.to_string()
+                }
+                None => false,
+            };
+            if !same {
+                let id = Uuid::new_v4();
+                tx.execute(
+                    "INSERT INTO static_generations VALUES(?1,?2,?3,?4,?5,?6)",
+                    params![
+                        id.to_string(),
+                        current.name,
+                        &artifact.0[..],
+                        current.desired.map(|v| v.to_string()),
+                        run,
+                        follow.task
+                    ],
+                )
+                .map_err(sql_error)?;
+                tx.execute(
+                    "UPDATE deployments SET desired=?1 WHERE name=?2",
+                    params![id.to_string(), current.name],
+                )
+                .map_err(sql_error)?;
+            }
+        }
+        tx.commit().map_err(sql_error)?;
+        self.deployment(&initial.name)
+    }
+}
+pub(crate) fn ensure_run_sequence(c: &Connection) -> io::Result<()> {
+    c.execute_batch("CREATE TABLE IF NOT EXISTS ordered_runs(sequence INTEGER PRIMARY KEY,run TEXT NOT NULL UNIQUE REFERENCES runs(id)) STRICT;").map_err(sql_error)
+}
+fn rule(c: &Connection, name: &str) -> io::Result<Option<Follow>> {
+    let exists: bool = c
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='deployment_follows')",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(sql_error)?;
+    if !exists {
+        return Ok(None);
+    }
+    c.query_row(
+        "SELECT pipeline,task,cursor,last_run,problem FROM deployment_follows WHERE name=?1",
+        [name],
+        |r| {
+            Ok((
+                r.get::<_, Vec<u8>>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, Option<String>>(3)?,
+                r.get::<_, Option<String>>(4)?,
+            ))
+        },
+    )
+    .optional()
+    .map_err(sql_error)?
+    .map(|(id, task, cursor, last, problem)| {
+        Ok(Follow {
+            pipeline: ObjectId(
+                id.try_into()
+                    .map_err(|_| invalid("invalid followed pipeline digest"))?,
+            )
+            .to_string(),
+            task,
+            after_run_sequence: cursor,
+            last_run: last
+                .map(|id| id.parse())
+                .transpose()
+                .map_err(io::Error::other)?,
+            problem,
+        })
+    })
+    .transpose()
+}
+fn invalid(s: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, s)
+}

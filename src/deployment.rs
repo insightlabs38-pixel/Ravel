@@ -162,7 +162,13 @@ impl RunStore {
         };
         let mut last = Instant::now() - Duration::from_secs(1);
         let mut count = 0;
+        let mut follow_checked = Instant::now() - Duration::from_secs(1);
         while requests.is_none_or(|limit| count < limit) {
+            if follow_checked.elapsed() >= Duration::from_millis(500) {
+                // A failed intent never interrupts already verified serving.
+                let _ = self.refresh_deployment(name);
+                follow_checked = Instant::now();
+            }
             if last.elapsed() >= Duration::from_millis(100) {
                 let state = read(&c, name)?;
                 if state.desired != observed {
@@ -245,7 +251,7 @@ fn ensure(c: &Connection) -> io::Result<()> {
          run TEXT NOT NULL REFERENCES runs(id), task TEXT NOT NULL) WITHOUT ROWID, STRICT;"
     ).map_err(sql_error)
 }
-fn read(c: &Connection, name: &str) -> io::Result<Deployment> {
+pub(crate) fn read(c: &Connection, name: &str) -> io::Result<Deployment> {
     let exists: bool = c
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='deployments')",
@@ -282,7 +288,7 @@ fn read(c: &Connection, name: &str) -> io::Result<Deployment> {
         error,
     })
 }
-fn generation(c: &Connection, name: &str, id: Uuid) -> io::Result<Generation> {
+pub(crate) fn generation(c: &Connection, name: &str, id: Uuid) -> io::Result<Generation> {
     let row=c.query_row("SELECT artifact,previous,run,task FROM static_generations WHERE deployment=?1 COLLATE NOCASE AND id=?2",
         params![name,id.to_string()],|r|Ok((r.get::<_,Vec<u8>>(0)?,r.get::<_,Option<String>>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?)))
         .optional().map_err(sql_error)?;
