@@ -1,5 +1,4 @@
-//! Durable switch intents. This checkpoint records and cancels prepared
-//! intents; it does not execute filesystem changes.
+//! Durable switch intent metadata. The worktree executor consumes this state.
 use crate::{
     format::Mode,
     index,
@@ -17,6 +16,7 @@ use uuid::Uuid;
 pub struct PendingSwitch {
     pub operation: Uuid,
     pub plan: SwitchPlan,
+    pub applying: bool,
 }
 
 impl Repository {
@@ -73,7 +73,7 @@ impl Repository {
         }
         let operation = Uuid::new_v4();
         tx.execute(
-            "INSERT INTO switch_intent VALUES(1,?1,?2,?3,?4,?5,?6,?7)",
+            "INSERT INTO switch_intent(singleton,operation,origin,destination,old_tip,new_tip,index_generation,path_count) VALUES(1,?1,?2,?3,?4,?5,?6,?7)",
             params![
                 operation.to_string(),
                 plan.origin.as_str(),
@@ -117,13 +117,36 @@ impl Repository {
         if schema(&tx)? < 5 {
             return Ok(None);
         }
-        let header = tx.query_row(
-            "SELECT operation,origin,destination,old_tip,new_tip,index_generation,path_count FROM switch_intent WHERE singleton=1",
-            [], |r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,
-                r.get::<_,Option<Vec<u8>>>(3)?,r.get::<_,Vec<u8>>(4)?,r.get::<_,i64>(5)?,r.get::<_,usize>(6)?)),
-        ).optional().map_err(sql_error)?;
-        let Some((operation, origin, destination, old_tip, new_tip, index_generation, path_count)) =
-            header
+        let select = if schema(&tx)? >= 6 {
+            "SELECT operation,origin,destination,old_tip,new_tip,index_generation,path_count,applying FROM switch_intent WHERE singleton=1"
+        } else {
+            "SELECT operation,origin,destination,old_tip,new_tip,index_generation,path_count,0 FROM switch_intent WHERE singleton=1"
+        };
+        let header = tx
+            .query_row(select, [], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, Option<Vec<u8>>>(3)?,
+                    r.get::<_, Vec<u8>>(4)?,
+                    r.get::<_, i64>(5)?,
+                    r.get::<_, usize>(6)?,
+                    r.get::<_, u8>(7)?,
+                ))
+            })
+            .optional()
+            .map_err(sql_error)?;
+        let Some((
+            operation,
+            origin,
+            destination,
+            old_tip,
+            new_tip,
+            index_generation,
+            path_count,
+            phase,
+        )) = header
         else {
             return Ok(None);
         };
@@ -163,6 +186,11 @@ impl Repository {
         }
         Ok(Some(PendingSwitch {
             operation: Uuid::parse_str(&operation).map_err(io::Error::other)?,
+            applying: match phase {
+                0 => false,
+                1 => true,
+                _ => return invalid("invalid journal phase"),
+            },
             plan: SwitchPlan {
                 origin: origin.parse().map_err(io::Error::other)?,
                 destination: destination.parse().map_err(io::Error::other)?,
@@ -174,22 +202,113 @@ impl Repository {
         }))
     }
 
-    /// No filesystem phase exists in this checkpoint, so a matching prepared
-    /// intent can be discarded without touching the workspace.
+    /// Discard an intent only if filesystem application has not begun.
     pub fn cancel_prepared_switch(&self, operation: Uuid) -> io::Result<bool> {
         let _worktree = self.lock_worktree(true)?;
         let db = database(&self.info().root.join(".ravel"), false)?;
         if schema(&db)? < 5 {
             return Ok(false);
         }
+        let sql = if schema(&db)? >= 6 {
+            "DELETE FROM switch_intent WHERE operation=?1 AND applying=0"
+        } else {
+            "DELETE FROM switch_intent WHERE operation=?1"
+        };
         Ok(db
-            .execute(
-                "DELETE FROM switch_intent WHERE operation=?1",
-                [operation.to_string()],
-            )
+            .execute(sql, [operation.to_string()])
             .map_err(sql_error)?
             == 1)
     }
+}
+
+#[cfg(unix)]
+pub(crate) fn begin_apply(repo: &Repository, pending: &PendingSwitch) -> io::Result<()> {
+    let mut db = database(&repo.info().root.join(".ravel"), false)?;
+    let tx = db
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(sql_error)?;
+    validate_tips(&tx, &pending.plan)?;
+    if schema(&tx)? == 5 {
+        tx.execute_batch(
+            "ALTER TABLE switch_intent ADD COLUMN applying INTEGER NOT NULL DEFAULT 0 CHECK(applying IN (0,1));
+             ALTER TABLE workspace_switches ADD COLUMN operation TEXT;
+             CREATE UNIQUE INDEX workspace_switch_operations ON workspace_switches(operation);
+             PRAGMA user_version=6;",
+        ).map_err(sql_error)?;
+    }
+    if tx
+        .execute(
+            "UPDATE switch_intent SET applying=1 WHERE operation=?1",
+            [pending.operation.to_string()],
+        )
+        .map_err(sql_error)?
+        != 1
+    {
+        return invalid("switch intent disappeared before application");
+    }
+    tx.commit().map_err(sql_error)
+}
+
+#[cfg(unix)]
+pub(crate) fn finish_apply(repo: &Repository, pending: &PendingSwitch) -> io::Result<()> {
+    let mut db = database(&repo.info().root.join(".ravel"), false)?;
+    let tx = db
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(sql_error)?;
+    validate_tips(&tx, &pending.plan)?;
+    let operation = pending.operation.to_string();
+    if tx
+        .execute(
+            "DELETE FROM switch_intent WHERE operation=?1 AND applying=1",
+            [&operation],
+        )
+        .map_err(sql_error)?
+        != 1
+    {
+        return invalid("applying switch intent disappeared before completion");
+    }
+    tx.execute(
+        "UPDATE workspace SET active_branch=?1 WHERE singleton=1",
+        [pending.plan.destination.as_str()],
+    )
+    .map_err(sql_error)?;
+    tx.execute(
+        "INSERT INTO workspace_switches(source,destination,tip,operation) VALUES(?1,?2,?3,?4)",
+        params![
+            pending.plan.origin.as_str(),
+            pending.plan.destination.as_str(),
+            &pending.plan.new_tip.0[..],
+            operation
+        ],
+    )
+    .map_err(sql_error)?;
+    tx.commit().map_err(sql_error)
+}
+
+#[cfg(unix)]
+pub(crate) fn switch_completed(repo: &Repository, operation: Uuid) -> io::Result<bool> {
+    let c = database(&repo.info().root.join(".ravel"), false)?;
+    if schema(&c)? < 6 {
+        return Ok(false);
+    }
+    c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM workspace_switches WHERE operation=?1)",
+        [operation.to_string()],
+        |row| row.get(0),
+    )
+    .map_err(sql_error)
+}
+
+#[cfg(unix)]
+fn validate_tips(tx: &Connection, plan: &SwitchPlan) -> io::Result<()> {
+    if active_branch(tx)? != plan.origin
+        || read_branch(tx, &plan.origin)? != plan.old_tip
+        || read_branch(tx, &plan.destination)? != Some(plan.new_tip)
+        || index::existing_generation(tx)? != plan.index_generation()
+    {
+        return invalid("switch branch or index no longer matches the journal");
+    }
+    Ok(())
 }
 
 pub(crate) fn ensure_idle(c: &Connection) -> io::Result<()> {

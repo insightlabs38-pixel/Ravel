@@ -109,7 +109,7 @@ fn locate_file(repo: &Repository, tip: ObjectId, path: &RepoPath) -> io::Result<
     ))
 }
 
-fn open_parent(mut current: Dir, path: &str) -> io::Result<Dir> {
+pub(crate) fn open_parent(mut current: Dir, path: &str) -> io::Result<Dir> {
     for part in path.split('/') {
         if !current.symlink_metadata(part)?.is_dir() {
             return Err(io::Error::new(

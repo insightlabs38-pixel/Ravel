@@ -91,3 +91,39 @@ fn supported(mode: Mode) -> io::Result<()> {
 fn invalid<T>(why: &'static str) -> io::Result<T> {
     Err(io::Error::new(io::ErrorKind::InvalidInput, why))
 }
+
+/// A conservative observation of one journal endpoint. "New" is only valid
+/// for a verified entry linked to the operation's staged file.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Endpoint {
+    Missing,
+    Old,
+    New,
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Forward {
+    BackUpOld,
+    InstallNew,
+    Verified,
+    Conflict,
+}
+
+/// Determine the only legal next step. A wrong type, unknown bytes, or
+/// unexpected backup is never permission to overwrite or delete an entry.
+pub fn roll_forward(step: &Transition, working: Endpoint, backup: Endpoint) -> Forward {
+    use Endpoint::{Missing, New, Old};
+    match (step, working, backup) {
+        (Transition::Add { .. }, Missing, Missing) => Forward::InstallNew,
+        (Transition::Add { .. }, New, Missing) => Forward::Verified,
+        (Transition::Remove { .. } | Transition::Replace { .. }, Old, Missing) => {
+            Forward::BackUpOld
+        }
+        (Transition::Remove { .. }, Missing, Old) | (Transition::Replace { .. }, New, Old) => {
+            Forward::Verified
+        }
+        (Transition::Replace { .. }, Missing, Old) => Forward::InstallNew,
+        _ => Forward::Conflict,
+    }
+}

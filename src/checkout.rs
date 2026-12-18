@@ -1,0 +1,443 @@
+//! Roll a frozen, verified file plan forward using private same-volume backups.
+use crate::{
+    format::Mode,
+    journal::{begin_apply, finish_apply, switch_completed},
+    object::ObjectId,
+    path::RepoPath,
+    repository::Repository,
+    restore::open_parent,
+    status::compare_file,
+    transition::{Endpoint, Forward, Transition, between, roll_forward},
+};
+use cap_std::{
+    ambient_authority,
+    fs::{Dir, DirBuilder, DirBuilderExt, MetadataExt, OpenOptions},
+};
+use std::{io, os::unix::fs::PermissionsExt};
+use uuid::Uuid;
+
+type FileState = (Mode, ObjectId);
+
+impl Repository {
+    /// Finish the exact planned operation. An unexpected working file stops
+    /// recovery without discarding the journal or the operation's backups.
+    pub fn apply_pending_switch(&self, operation: Uuid) -> io::Result<()> {
+        self.apply_switch_with(operation, |_, _| {})
+    }
+
+    fn apply_switch_with(
+        &self,
+        operation: Uuid,
+        mut cut: impl FnMut(&str, usize),
+    ) -> io::Result<()> {
+        let _lock = self.lock_worktree(true)?;
+        let Some(pending) = self.pending_switch()?.filter(|p| p.operation == operation) else {
+            return if switch_completed(self, operation)? {
+                Ok(())
+            } else {
+                Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "switch operation not found",
+                ))
+            };
+        };
+        let plan = &pending.plan;
+        if plan.changes
+            != between(
+                &self.tree_files(plan.old_tip)?,
+                &self.tree_files(Some(plan.new_tip))?,
+            )?
+        {
+            return Err(invalid("switch journal differs from its immutable trees"));
+        }
+        let root = Dir::open_ambient_dir(&self.info().root, ambient_authority())?;
+        let metadata = open_parent(root.try_clone()?, ".ravel")?;
+        let key = format!("switch-{operation}");
+        if !pending.applying {
+            let mut builder = DirBuilder::new();
+            builder.mode(0o700);
+            match metadata.create_dir_with(&key, &builder) {
+                Ok(()) => (),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (),
+                Err(e) => return Err(e),
+            }
+        }
+        sync_dir(&metadata)?;
+        let scratch = open_parent(metadata, &key)?;
+        let dev = scratch.dir_metadata()?.dev();
+
+        // Resolve every path before moving even one old entry. Initially
+        // unsupported cross-volume or missing-parent cases leave files intact.
+        for (i, (path, step)) in plan.changes.iter().enumerate() {
+            let (parent, leaf) = parent_of(&root, path)?;
+            if parent.dir_metadata()?.dev() != dev {
+                return Err(invalid("switch crosses filesystem boundaries"));
+            }
+            let item = Item::new(i, step);
+            if !pending.applying {
+                item.prepare(self, &scratch)?;
+            }
+            let decision = item.observe(&parent, leaf, &scratch, step)?;
+            if decision == Forward::Conflict || !pending.applying && decision != item.initial() {
+                return Err(path_conflict(path));
+            }
+        }
+        begin_apply(self, &pending)?;
+        cut("applying", 0);
+        for (i, (path, step)) in plan.changes.iter().enumerate() {
+            let item = Item::new(i, step);
+            let (parent, leaf) = parent_of(&root, path)?;
+            // A legal file step takes at most two mutations. Reobserve before
+            // and after each action, including when resuming a process cut.
+            for _ in 0..=2 {
+                match item.observe(&parent, leaf, &scratch, step)? {
+                    Forward::Verified => break,
+                    Forward::BackUpOld => {
+                        parent.rename(leaf, &scratch, &item.backup)?;
+                        sync_dir(&scratch)?;
+                        sync_dir(&parent)?;
+                        cut("backup", i);
+                    }
+                    Forward::InstallNew => {
+                        scratch.hard_link(&item.staged, &parent, leaf)?;
+                        sync_dir(&parent)?;
+                        cut("install", i);
+                    }
+                    Forward::Conflict => return Err(path_conflict(path)),
+                }
+            }
+        }
+        for (i, (path, step)) in plan.changes.iter().enumerate() {
+            let (parent, leaf) = parent_of(&root, path)?;
+            if Item::new(i, step).observe(&parent, leaf, &scratch, step)? != Forward::Verified {
+                return Err(path_conflict(path));
+            }
+        }
+        cut("before-commit", 0);
+        finish_apply(self, &pending)?;
+        cut("after-commit", 0);
+        Ok(())
+    }
+}
+
+struct Item {
+    old: Option<FileState>,
+    new: Option<FileState>,
+    backup: String,
+    staged: String,
+}
+
+impl Item {
+    fn new(i: usize, step: &Transition) -> Self {
+        let (old, new) = match step {
+            Transition::Add { new } => (None, Some(*new)),
+            Transition::Remove { old } => (Some(*old), None),
+            Transition::Replace { old, new } => (Some(*old), Some(*new)),
+        };
+        Self {
+            old,
+            new,
+            backup: format!("old-{i}"),
+            staged: format!("new-{i}"),
+        }
+    }
+
+    fn initial(&self) -> Forward {
+        if self.old.is_some() {
+            Forward::BackUpOld
+        } else {
+            Forward::InstallNew
+        }
+    }
+
+    fn prepare(&self, repo: &Repository, scratch: &Dir) -> io::Result<()> {
+        let Some((mode, id)) = self.new else {
+            return Ok(());
+        };
+        if present(scratch, &self.staged)? {
+            return if matches_file(scratch, &self.staged, (mode, id))? {
+                Ok(())
+            } else {
+                Err(invalid("unexpected file in switch staging directory"))
+            };
+        }
+        let temporary = format!("stage-{}", Uuid::new_v4());
+        let mut file = scratch
+            .open_with(&temporary, OpenOptions::new().write(true).create_new(true))?
+            .into_std();
+        let stage = (|| {
+            repo.pool().copy_blob(id, &mut file)?;
+            let perms = if mode == Mode::Executable {
+                0o700
+            } else {
+                0o600
+            };
+            file.set_permissions(std::fs::Permissions::from_mode(perms))?;
+            file.sync_all()?;
+            scratch.hard_link(&temporary, scratch, &self.staged)?;
+            sync_dir(scratch)
+        })();
+        drop(file);
+        let cleanup = scratch.remove_file(temporary);
+        stage.and(cleanup)
+    }
+
+    fn observe(
+        &self,
+        parent: &Dir,
+        leaf: &str,
+        scratch: &Dir,
+        step: &Transition,
+    ) -> io::Result<Forward> {
+        let backup = if !present(scratch, &self.backup)? {
+            Endpoint::Missing
+        } else if let Some(old) = self.old {
+            if matches_file(scratch, &self.backup, old)? {
+                Endpoint::Old
+            } else {
+                Endpoint::Unknown
+            }
+        } else {
+            Endpoint::Unknown
+        };
+        let staged_owned = if let Some(new) = self.new {
+            if !matches_file(scratch, &self.staged, new)? {
+                return Err(invalid("missing or changed switch staging file"));
+            }
+            true
+        } else {
+            false
+        };
+        let working = if !present(parent, leaf)? {
+            Endpoint::Missing
+        } else if staged_owned && same_file(parent, leaf, scratch, &self.staged)? {
+            Endpoint::New
+        } else if let Some(old) = self.old {
+            if matches_file(parent, leaf, old)? {
+                Endpoint::Old
+            } else {
+                Endpoint::Unknown
+            }
+        } else {
+            Endpoint::Unknown
+        };
+        Ok(roll_forward(step, working, backup))
+    }
+}
+
+fn same_file(left: &Dir, from: &str, right: &Dir, to: &str) -> io::Result<bool> {
+    let l = left.symlink_metadata(from)?;
+    let r = right.symlink_metadata(to)?;
+    Ok(l.is_file() && r.is_file() && l.dev() == r.dev() && l.ino() == r.ino())
+}
+
+fn present(dir: &Dir, name: &str) -> io::Result<bool> {
+    match dir.symlink_metadata(name) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+fn matches_file(dir: &Dir, leaf: &str, expected: FileState) -> io::Result<bool> {
+    let path: RepoPath = leaf.parse().map_err(io::Error::other)?;
+    Ok(compare_file(dir, &path, expected)?.is_none())
+}
+
+fn parent_of<'a>(root: &Dir, path: &'a RepoPath) -> io::Result<(Dir, &'a str)> {
+    let dir = root.try_clone()?;
+    match path.as_str().rsplit_once('/') {
+        Some((parent, leaf)) => Ok((open_parent(dir, parent)?, leaf)),
+        None => Ok((dir, path.as_str())),
+    }
+}
+
+fn sync_dir(dir: &Dir) -> io::Result<()> {
+    dir.open(".")?.into_std().sync_all()
+}
+
+fn invalid(message: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
+fn path_conflict(path: &RepoPath) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::WouldBlock,
+        format!(
+            "unexpected worktree or backup at {}; switch remains pending",
+            path.as_str()
+        ),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::format::Identity;
+    use std::{fs, path::Path, process::Command};
+
+    fn fixture(dir: &Path) -> (Repository, Uuid) {
+        let repo = Repository::initialize(dir).unwrap();
+        let main = "main".parse().unwrap();
+        let topic = "topic".parse().unwrap();
+        let who = Identity {
+            name: b"Ravel tests".to_vec(),
+            email: b"ravel@example.test".to_vec(),
+            seconds: 1,
+            offset_minutes: 0,
+        };
+        fs::write(dir.join("a-added"), b"add back").unwrap();
+        fs::write(dir.join("b-replace"), b"main").unwrap();
+        fs::set_permissions(dir.join("b-replace"), fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(dir.join("keep"), b"committed").unwrap();
+        repo.stage_files(
+            ["a-added", "b-replace", "keep"]
+                .into_iter()
+                .map(|p| p.parse().unwrap())
+                .collect(),
+        )
+        .unwrap();
+        let first = repo
+            .commit_staged(&main, who.clone(), b"main".to_vec())
+            .unwrap();
+        repo.compare_and_set_branch(&topic, None, first).unwrap();
+        repo.switch_identical(&topic).unwrap();
+        repo.stage_removals(&topic, vec!["a-added".parse().unwrap()])
+            .unwrap();
+        fs::remove_file(dir.join("a-added")).unwrap();
+        fs::write(dir.join("b-replace"), b"topic").unwrap();
+        fs::set_permissions(dir.join("b-replace"), fs::Permissions::from_mode(0o600)).unwrap();
+        fs::write(dir.join("c-remove"), b"remove").unwrap();
+        repo.stage_files(
+            ["b-replace", "c-remove"]
+                .into_iter()
+                .map(|p| p.parse().unwrap())
+                .collect(),
+        )
+        .unwrap();
+        repo.commit_staged(&topic, who, b"topic".to_vec()).unwrap();
+        fs::write(dir.join("keep"), b"unrelated local edits").unwrap();
+        let operation = repo.record_switch_intent(&main).unwrap();
+        (repo, operation)
+    }
+
+    #[test]
+    fn checkout_cut_child() {
+        let Some(root) = std::env::var_os("RAVEL_TEST_CHECKOUT_PATH") else {
+            return;
+        };
+        let operation = std::env::var("RAVEL_TEST_CHECKOUT_OPERATION")
+            .unwrap()
+            .parse()
+            .unwrap();
+        let tag = std::env::var("RAVEL_TEST_CHECKOUT_CUT").unwrap();
+        let pos = std::env::var("RAVEL_TEST_CHECKOUT_POS")
+            .unwrap()
+            .parse::<usize>()
+            .unwrap();
+        let repo = Repository::open(Path::new(&root)).unwrap();
+        repo.apply_switch_with(operation, |action, i| {
+            if action == tag && i == pos {
+                std::process::exit(71);
+            }
+        })
+        .unwrap();
+        panic!("requested process cut did not occur");
+    }
+
+    fn cut(root: &Path, operation: Uuid, tag: &str, pos: usize) {
+        let out = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "checkout::tests::checkout_cut_child"])
+            .env("RAVEL_TEST_CHECKOUT_PATH", root)
+            .env("RAVEL_TEST_CHECKOUT_OPERATION", operation.to_string())
+            .env("RAVEL_TEST_CHECKOUT_CUT", tag)
+            .env("RAVEL_TEST_CHECKOUT_POS", pos.to_string())
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(71),
+            "{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    fn resume_switch_after_cut_at_each_physical_boundary() {
+        for (tag, pos) in [
+            ("applying", 0),
+            ("install", 0),
+            ("backup", 1),
+            ("install", 1),
+            ("backup", 2),
+            ("before-commit", 0),
+            ("after-commit", 0),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path();
+            let (repo, operation) = fixture(root);
+            assert!(!repo.pending_switch().unwrap().unwrap().applying);
+            drop(repo);
+            cut(root, operation, tag, pos);
+            let reopened = Repository::open(root).unwrap();
+            if tag == "after-commit" {
+                assert_eq!(reopened.current_branch().unwrap().as_str(), "main");
+                assert!(reopened.pending_switch().unwrap().is_none());
+            } else {
+                assert_eq!(reopened.current_branch().unwrap().as_str(), "topic");
+                assert!(reopened.pending_switch().unwrap().unwrap().applying);
+                assert!(reopened.workspace_status(true).is_err());
+            }
+            assert!(!reopened.cancel_prepared_switch(operation).unwrap());
+            reopened.apply_pending_switch(operation).unwrap();
+            assert!(reopened.pending_switch().unwrap().is_none());
+            assert_eq!(reopened.current_branch().unwrap().as_str(), "main");
+            assert_eq!(fs::read(root.join("a-added")).unwrap(), b"add back");
+            assert_eq!(fs::read(root.join("b-replace")).unwrap(), b"main");
+            assert_ne!(
+                fs::metadata(root.join("b-replace"))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o100,
+                0
+            );
+            assert!(!root.join("c-remove").exists());
+            assert_eq!(
+                fs::read(root.join("keep")).unwrap(),
+                b"unrelated local edits"
+            );
+
+            let redo = reopened
+                .record_switch_intent(&"topic".parse().unwrap())
+                .unwrap();
+            reopened.apply_pending_switch(redo).unwrap();
+            assert_eq!(reopened.current_branch().unwrap().as_str(), "topic");
+            assert!(!root.join("a-added").exists());
+            assert_eq!(fs::read(root.join("b-replace")).unwrap(), b"topic");
+            assert_eq!(fs::read(root.join("c-remove")).unwrap(), b"remove");
+        }
+    }
+
+    #[test]
+    fn recovery_preserves_an_unexpected_file_and_the_original_backup() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let (repo, operation) = fixture(root);
+        cut(root, operation, "backup", 1);
+        let target = root.join("b-replace");
+        fs::write(&target, b"external local work").unwrap();
+        assert_eq!(
+            repo.apply_pending_switch(operation).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert_eq!(fs::read(target).unwrap(), b"external local work");
+        assert_eq!(
+            fs::read(root.join(format!(".ravel/switch-{operation}/old-1"))).unwrap(),
+            b"topic"
+        );
+        assert_eq!(repo.current_branch().unwrap().as_str(), "topic");
+        assert!(repo.pending_switch().unwrap().unwrap().applying);
+    }
+}

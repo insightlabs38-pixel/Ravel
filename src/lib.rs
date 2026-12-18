@@ -14,3 +14,6 @@ pub mod selector;
 pub mod status;
 pub mod transition;
 pub mod workspace;
+
+#[cfg(unix)]
+mod checkout;

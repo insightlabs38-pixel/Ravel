@@ -50,3 +50,51 @@ fn transition_refuses_directory_aliases_file_directory_changes_and_links() {
     assert!(between(&previous, &link).is_err());
     assert!(between(&link, &link).unwrap().is_empty());
 }
+
+#[test]
+fn recovery_refuses_every_unrecognized_combination_of_endpoints() {
+    use ravel::transition::{
+        Endpoint::{Missing, New, Old, Unknown},
+        Forward::{BackUpOld, Conflict, InstallNew, Verified},
+        roll_forward,
+    };
+    let old = (Mode::File, blob_id(b"old"));
+    let new = (Mode::Executable, blob_id(b"new"));
+    let rows = [
+        (
+            Transition::Add { new },
+            [
+                [InstallNew, Conflict, Conflict, Conflict],
+                [Conflict; 4],
+                [Verified, Conflict, Conflict, Conflict],
+                [Conflict; 4],
+            ],
+        ),
+        (
+            Transition::Remove { old },
+            [
+                [Conflict, Verified, Conflict, Conflict],
+                [BackUpOld, Conflict, Conflict, Conflict],
+                [Conflict; 4],
+                [Conflict; 4],
+            ],
+        ),
+        (
+            Transition::Replace { old, new },
+            [
+                [Conflict, InstallNew, Conflict, Conflict],
+                [BackUpOld, Conflict, Conflict, Conflict],
+                [Conflict, Verified, Conflict, Conflict],
+                [Conflict; 4],
+            ],
+        ),
+    ];
+    let endpoints = [Missing, Old, New, Unknown];
+    for (step, expected) in rows {
+        for (i, working) in endpoints.into_iter().enumerate() {
+            for (j, backup) in endpoints.into_iter().enumerate() {
+                assert_eq!(roll_forward(&step, working, backup), expected[i][j]);
+            }
+        }
+    }
+}
