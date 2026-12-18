@@ -1,7 +1,9 @@
 //! Roll a frozen, verified file plan forward using private same-volume backups.
 use crate::{
     format::Mode,
-    journal::{begin_apply, cleanup_tips, finish_apply, finish_cleanup, switch_completed},
+    journal::{
+        PendingSwitch, begin_apply, cleanup_tips, finish_apply, finish_cleanup, switch_completed,
+    },
     object::ObjectId,
     path::RepoPath,
     repository::Repository,
@@ -77,7 +79,7 @@ impl Repository {
                 return Err(path_conflict(path));
             }
             if !pending.applying {
-                item.prepare(self, &scratch)?;
+                item.prepare(self, &scratch, || cut("stage-durable", i))?;
             }
             let decision = item.observe(parent.as_ref(), leaf, &scratch, step)?;
             if decision == Forward::Conflict || !pending.applying && decision != item.initial() {
@@ -145,6 +147,30 @@ impl Repository {
         self.clean_switch_locked(operation, &mut |_, _| {})
     }
 
+    pub(crate) fn clean_prepared_switch_locked(&self, pending: &PendingSwitch) -> io::Result<()> {
+        if pending.applying {
+            return Err(invalid("cannot clean an applying switch"));
+        }
+        let root = Dir::open_ambient_dir(&self.info().root, ambient_authority())?;
+        let metadata = open_parent(root, ".ravel")?;
+        let key = format!("switch-{}", pending.operation);
+        let scratch = match open_directory(metadata.try_clone()?, &key) {
+            Ok(dir) => dir,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        for (i, (_, step)) in pending.plan.changes.iter().enumerate() {
+            let item = Item::new(i, step);
+            if let Some(new) = item.new {
+                item.clear_partial(&scratch)?;
+                if matches_file(&scratch, &item.staged, new)? {
+                    scratch.remove_file(&item.staged)?;
+                }
+            }
+        }
+        remove_empty_scratch(&metadata, &scratch, &key)
+    }
+
     fn clean_switch_locked(
         &self,
         operation: Uuid,
@@ -176,12 +202,7 @@ impl Repository {
             }
             cut("cleanup", i);
         }
-        if scratch.entries()?.next().transpose()?.is_some() {
-            return Err(invalid("unrecognized checkout backup files were retained"));
-        }
-        sync_dir(&scratch)?;
-        metadata.remove_dir(&key)?;
-        sync_dir(&metadata)?;
+        remove_empty_scratch(&metadata, &scratch, &key)?;
         cut("cleaned-directory", 0);
         finish_cleanup(self, operation)
     }
@@ -192,6 +213,7 @@ struct Item {
     new: Option<FileState>,
     backup: String,
     staged: String,
+    partial: String,
 }
 
 impl Item {
@@ -206,6 +228,7 @@ impl Item {
             new,
             backup: format!("old-{i}"),
             staged: format!("new-{i}"),
+            partial: format!("partial-{i}"),
         }
     }
 
@@ -217,36 +240,72 @@ impl Item {
         }
     }
 
-    fn prepare(&self, repo: &Repository, scratch: &Dir) -> io::Result<()> {
+    fn prepare(
+        &self,
+        repo: &Repository,
+        scratch: &Dir,
+        before_link: impl FnOnce(),
+    ) -> io::Result<()> {
         let Some((mode, id)) = self.new else {
             return Ok(());
         };
         if present(scratch, &self.staged)? {
-            return if matches_file(scratch, &self.staged, (mode, id))? {
-                Ok(())
-            } else {
-                Err(invalid("unexpected file in switch staging directory"))
-            };
+            if !matches_file(scratch, &self.staged, (mode, id))? {
+                return Err(invalid("unexpected file in switch staging directory"));
+            }
+            self.clear_partial(scratch)?;
+            return Ok(());
         }
-        let temporary = format!("stage-{}", Uuid::new_v4());
-        let mut file = scratch
-            .open_with(&temporary, OpenOptions::new().write(true).create_new(true))?
-            .into_std();
-        let stage = (|| {
-            repo.pool().copy_blob(id, &mut file)?;
-            let perms = if mode == Mode::Executable {
-                0o700
+        let mut reuse = false;
+        if present(scratch, &self.partial)? {
+            if matches_file(scratch, &self.partial, (mode, id))? {
+                scratch.open(&self.partial)?.into_std().sync_all()?;
+                reuse = true;
             } else {
-                0o600
-            };
-            file.set_permissions(std::fs::Permissions::from_mode(perms))?;
-            file.sync_all()?;
-            scratch.hard_link(&temporary, scratch, &self.staged)?;
-            sync_dir(scratch)
-        })();
-        drop(file);
-        let cleanup = scratch.remove_file(temporary);
-        stage.and(cleanup)
+                self.clear_partial(scratch)?;
+            }
+        }
+        if !reuse {
+            let mut file = scratch
+                .open_with(
+                    &self.partial,
+                    OpenOptions::new().write(true).create_new(true),
+                )?
+                .into_std();
+            let write = (|| {
+                repo.pool().copy_blob(id, &mut file)?;
+                let perms = if mode == Mode::Executable {
+                    0o700
+                } else {
+                    0o600
+                };
+                file.set_permissions(std::fs::Permissions::from_mode(perms))?;
+                file.sync_all()
+            })();
+            drop(file);
+            if let Err(err) = write {
+                let _ = scratch.remove_file(&self.partial);
+                return Err(err);
+            }
+        }
+        before_link();
+        scratch.hard_link(&self.partial, scratch, &self.staged)?;
+        sync_dir(scratch)?;
+        self.clear_partial(scratch)
+    }
+
+    fn clear_partial(&self, scratch: &Dir) -> io::Result<()> {
+        if !present(scratch, &self.partial)? {
+            return Ok(());
+        }
+        if !scratch.symlink_metadata(&self.partial)?.is_file()
+            || (present(scratch, &self.staged)?
+                && !same_file(scratch, &self.partial, scratch, &self.staged)?)
+        {
+            return Err(invalid("unrecognized partial checkout file was retained"));
+        }
+        scratch.remove_file(&self.partial)?;
+        sync_dir(scratch)
     }
 
     fn observe(
@@ -347,6 +406,15 @@ fn parent_of<'a>(
         }
     }
     Ok((Some(cursor), leaf))
+}
+
+fn remove_empty_scratch(metadata: &Dir, scratch: &Dir, key: &str) -> io::Result<()> {
+    if scratch.entries()?.next().transpose()?.is_some() {
+        return Err(invalid("unrecognized checkout files were retained"));
+    }
+    sync_dir(scratch)?;
+    metadata.remove_dir(key)?;
+    sync_dir(metadata)
 }
 
 fn sync_dir(dir: &Dir) -> io::Result<()> {
@@ -474,6 +542,7 @@ mod tests {
     #[test]
     fn resume_switch_after_cut_at_each_physical_boundary() {
         for (tag, pos) in [
+            ("stage-durable", 0),
             ("applying", 0),
             ("install", 0),
             ("backup", 1),
@@ -498,10 +567,15 @@ mod tests {
                 assert!(reopened.pending_switch().unwrap().is_none());
             } else {
                 assert_eq!(reopened.current_branch().unwrap().as_str(), "topic");
-                assert!(reopened.pending_switch().unwrap().unwrap().applying);
+                assert_eq!(
+                    reopened.pending_switch().unwrap().unwrap().applying,
+                    tag != "stage-durable"
+                );
                 assert!(reopened.workspace_status(true).is_err());
             }
-            assert!(!reopened.cancel_prepared_switch(operation).unwrap());
+            if tag != "stage-durable" {
+                assert!(!reopened.cancel_prepared_switch(operation).unwrap());
+            }
             reopened.apply_pending_switch(operation).unwrap();
             assert!(reopened.pending_switch().unwrap().is_none());
             reopened.cleanup_completed_switch(operation).unwrap();
@@ -585,5 +659,19 @@ mod tests {
         assert_eq!(fs::read(changed).unwrap(), b"do not discard this");
         assert_eq!(fs::read(root.join("b-replace")).unwrap(), b"main");
         assert_eq!(repo.current_branch().unwrap().as_str(), "main");
+    }
+    #[test]
+    fn cancellation_cleans_interrupted_prepared_staging_but_not_the_worktree() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let (repo, operation) = fixture(root);
+        cut(root, operation, "stage-durable", 0);
+        let scratch = root.join(format!(".ravel/switch-{operation}"));
+        assert!(scratch.join("partial-0").is_file());
+        assert!(repo.cancel_prepared_switch(operation).unwrap());
+        assert!(!scratch.exists());
+        assert_eq!(repo.current_branch().unwrap().as_str(), "topic");
+        assert_eq!(fs::read(root.join("b-replace")).unwrap(), b"topic");
+        assert!(!root.join("a-added").exists());
     }
 }

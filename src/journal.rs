@@ -205,6 +205,16 @@ impl Repository {
     /// Discard an intent only if filesystem application has not begun.
     pub fn cancel_prepared_switch(&self, operation: Uuid) -> io::Result<bool> {
         let _worktree = self.lock_worktree(true)?;
+        #[cfg(unix)]
+        {
+            let Some(pending) = self
+                .pending_switch()?
+                .filter(|p| p.operation == operation && !p.applying)
+            else {
+                return Ok(false);
+            };
+            self.clean_prepared_switch_locked(&pending)?;
+        }
         let db = database(&self.info().root.join(".ravel"), false)?;
         if schema(&db)? < 5 {
             return Ok(false);
@@ -359,7 +369,7 @@ pub(crate) fn ensure_idle(c: &Connection) -> io::Result<()> {
     {
         return Err(io::Error::new(
             io::ErrorKind::WouldBlock,
-            "workspace has a pending switch operation",
+            "workspace has a pending switch operation; use switch --pending",
         ));
     }
     Ok(())

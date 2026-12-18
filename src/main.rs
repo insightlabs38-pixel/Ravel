@@ -1,4 +1,4 @@
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
 use ravel::{context::Roots, repository::Repository};
 use serde::Serialize;
 use serde_json::json;
@@ -64,8 +64,8 @@ enum Command {
         #[arg(long)]
         from: Option<ravel::refs::BranchName>,
     },
-    /// Switch to an identical committed tree without rewriting any files.
-    Switch { branch: ravel::refs::BranchName },
+    /// Switch branches or recover an interrupted worktree transition.
+    Switch(SwitchArgs),
     /// Recreate a missing tracked file without overwriting any working entry.
     Restore {
         path: ravel::path::RepoPath,
@@ -77,6 +77,25 @@ enum Command {
         #[arg(long, default_value_t = 20)]
         limit: usize,
     },
+}
+
+#[derive(Args)]
+#[group(required = true, multiple = false)]
+struct SwitchArgs {
+    /// Destination branch.
+    branch: Option<ravel::refs::BranchName>,
+    /// Show the pending switch and whether file changes have begun.
+    #[arg(long)]
+    pending: bool,
+    /// Finish the pending switch without overwriting unexpected files.
+    #[arg(long)]
+    resume: bool,
+    /// Cancel a pending switch that has not begun to change files.
+    #[arg(long)]
+    abort_prepared: bool,
+    /// Retry private cleanup for a completed switch.
+    #[arg(long)]
+    cleanup: Option<uuid::Uuid>,
 }
 
 fn main() -> ExitCode {
@@ -99,7 +118,7 @@ fn main() -> ExitCode {
         ),
         Command::Log { limit } => log(&cli, *limit),
         Command::Branch { name, from } => branch(&cli, name.as_ref(), from.as_ref()),
-        Command::Switch { branch } => switch(&cli, branch),
+        Command::Switch(args) => switch(&cli, args),
         Command::Restore { path, from } => restore(&cli, path, from.as_ref()),
         Command::Status { tracked_only } => status(&cli, *tracked_only),
     };
@@ -112,7 +131,7 @@ fn main() -> ExitCode {
         Command::Commit { .. } => "COMMIT",
         Command::Log { .. } => "LOG",
         Command::Branch { .. } => "BRANCH",
-        Command::Switch { .. } => "SWITCH",
+        Command::Switch(_) => "SWITCH",
         Command::Restore { .. } => "RESTORE",
         Command::Status { .. } => "STATUS",
     };
@@ -441,15 +460,140 @@ fn restore(
     }
 }
 
-fn switch(cli: &Cli, branch: &ravel::refs::BranchName) -> io::Result<()> {
+fn switch(cli: &Cli, args: &SwitchArgs) -> io::Result<()> {
     let repo = repository_at(cli)?;
-    let changed = repo.switch_identical(branch)?;
+    let pending = repo.pending_switch()?;
+    if args.pending {
+        let value = pending.as_ref().map(|op| {
+            json!({
+                "operation":op.operation,
+                "phase":if op.applying { "applying" } else { "prepared" },
+                "source":op.plan.origin.as_str(),
+                "destination":op.plan.destination.as_str(),
+                "paths":op.plan.changes.len(),
+            })
+        });
+        let mut out = io::stdout().lock();
+        return if cli.json {
+            writeln!(out, "{}", json!({"schema":1,"pending":value}))
+        } else if let Some(op) = pending {
+            let phase = if op.applying { "applying" } else { "prepared" };
+            writeln!(
+                out,
+                "{} {phase}: {} -> {} ({} path(s))",
+                op.operation,
+                op.plan.origin.as_str(),
+                op.plan.destination.as_str(),
+                op.plan.changes.len()
+            )
+        } else {
+            writeln!(out, "no pending switch")
+        };
+    }
+    if let Some(operation) = args.cleanup {
+        return clean_switch(cli, &repo, operation);
+    }
+    if args.resume || args.abort_prepared {
+        let Some(pending) = pending else {
+            return Err(io::Error::new(io::ErrorKind::NotFound, "no pending switch"));
+        };
+        if args.abort_prepared {
+            if !repo.cancel_prepared_switch(pending.operation)? {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "cannot abort once file application begins; use switch --resume",
+                ));
+            }
+            return switch_action(cli, pending.operation, "cancelled");
+        }
+        apply_switch(&repo, pending.operation)?;
+        return switch_result(
+            cli,
+            &pending.plan.destination,
+            true,
+            Some(pending.operation),
+        );
+    }
+    if let Some(pending) = pending {
+        return Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            format!(
+                "switch {} is pending; use switch --pending or switch --resume",
+                pending.operation
+            ),
+        ));
+    }
+    let name = args
+        .branch
+        .as_ref()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing branch"))?;
+    match repo.switch_identical(name) {
+        Ok(changed) => switch_result(cli, name, changed, None),
+        #[cfg(unix)]
+        Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+            let operation = repo.record_switch_intent(name)?;
+            apply_switch(&repo, operation)?;
+            switch_result(cli, name, true, Some(operation))
+        }
+        Err(err) => Err(err),
+    }
+}
+
+#[cfg(unix)]
+fn apply_switch(repo: &Repository, operation: uuid::Uuid) -> io::Result<()> {
+    repo.apply_pending_switch(operation).map_err(|err| io::Error::new(
+        err.kind(),
+        format!("switch {operation}: {err}; inspect with switch --pending or retry with switch --resume"),
+    ))
+}
+
+#[cfg(not(unix))]
+fn apply_switch(_: &Repository, _: uuid::Uuid) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "divergent switches are not supported on this platform",
+    ))
+}
+
+#[cfg(unix)]
+fn clean_switch(cli: &Cli, repo: &Repository, operation: uuid::Uuid) -> io::Result<()> {
+    repo.cleanup_completed_switch(operation)?;
+    switch_action(cli, operation, "cleaned up")
+}
+
+#[cfg(not(unix))]
+fn clean_switch(_: &Cli, _: &Repository, _: uuid::Uuid) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "switch cleanup is not supported on this platform",
+    ))
+}
+
+fn switch_action(cli: &Cli, operation: uuid::Uuid, action: &str) -> io::Result<()> {
     let mut out = io::stdout().lock();
     if cli.json {
         writeln!(
             out,
             "{}",
-            json!({"schema":1,"branch":branch.as_str(),"changed":changed})
+            json!({"schema":1,"operation":operation,"action":action})
+        )
+    } else {
+        writeln!(out, "{action} switch {operation}")
+    }
+}
+
+fn switch_result(
+    cli: &Cli,
+    branch: &ravel::refs::BranchName,
+    changed: bool,
+    operation: Option<uuid::Uuid>,
+) -> io::Result<()> {
+    let mut out = io::stdout().lock();
+    if cli.json {
+        writeln!(
+            out,
+            "{}",
+            json!({"schema":1,"branch":branch.as_str(),"changed":changed,"operation":operation})
         )
     } else if changed {
         writeln!(out, "switched to {}", branch.as_str())

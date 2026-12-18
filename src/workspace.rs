@@ -139,9 +139,13 @@ impl Repository {
             ));
         }
         read.commit().map_err(sql_error)?;
-        if old.map(|id| tree_id(self, id)).transpose()? != Some(tree_id(self, new)?) {
+        let identical = match old {
+            Some(id) => tree_id(self, id)? == tree_id(self, new)?,
+            None => self.tree_files(Some(new))?.is_empty(),
+        };
+        if !identical {
             return Err(conflict(
-                "branch trees differ; divergent checkout is not implemented",
+                "branch trees differ; a journaled checkout is required",
             ));
         }
         let tx = db

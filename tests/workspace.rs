@@ -211,3 +211,94 @@ fn cooperating_worktree_lock_blocks_conflicting_processes_and_releases_on_close(
     );
     assert_eq!(fs::read(path).unwrap(), b"unchanged");
 }
+
+#[cfg(unix)]
+#[test]
+fn cli_switch_round_trip_and_resume_preserve_unrelated_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let run = |args: &[&str], success| {
+        let output = Command::new(env!("CARGO_BIN_EXE_ravel"))
+            .arg("--json")
+            .arg("--at")
+            .arg(root)
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(
+            output.status.success(),
+            success,
+            "{args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        output
+    };
+    let receipt = |args: &[&str]| -> serde_json::Value {
+        serde_json::from_slice(&run(args, true).stdout).unwrap()
+    };
+    let commit = |message| {
+        receipt(&[
+            "commit",
+            "--author-name",
+            "A",
+            "--author-email",
+            "a@example.test",
+            "-m",
+            message,
+        ])
+    };
+    receipt(&["init"]);
+    fs::write(root.join("file"), b"base").unwrap();
+    fs::write(root.join("keep"), b"checked in").unwrap();
+    receipt(&["add", "file", "keep"]);
+    commit("base");
+    receipt(&["branch", "topic"]);
+    assert!(receipt(&["switch", "topic"])["operation"].is_null());
+    fs::write(root.join("file"), b"topic").unwrap();
+    fs::create_dir(root.join("nested")).unwrap();
+    fs::write(root.join("nested/item"), b"added on topic").unwrap();
+    receipt(&["add", "file", "nested/item"]);
+    commit("topic");
+    fs::write(root.join("keep"), b"unstaged unrelated").unwrap();
+    fs::write(root.join("file"), b"unstaged conflicting").unwrap();
+    run(&["switch", "main"], false);
+    assert!(receipt(&["switch", "--pending"])["pending"].is_null());
+    assert_eq!(
+        fs::read(root.join("file")).unwrap(),
+        b"unstaged conflicting"
+    );
+    fs::write(root.join("file"), b"topic").unwrap();
+
+    let result = receipt(&["switch", "main"]);
+    assert_eq!(result["branch"], "main");
+    assert!(result["changed"].as_bool().unwrap());
+    receipt(&["switch", "--cleanup", result["operation"].as_str().unwrap()]);
+    assert_eq!(fs::read(root.join("file")).unwrap(), b"base");
+    assert!(!root.join("nested/item").exists());
+    fs::remove_dir(root.join("nested")).unwrap();
+    let repo = Repository::open(root).unwrap();
+    let topic = "topic".parse().unwrap();
+    let first = repo.record_switch_intent(&topic).unwrap();
+    assert_eq!(
+        receipt(&["switch", "--pending"])["pending"]["operation"],
+        first.to_string()
+    );
+    run(&["switch", "topic", "--resume"], false);
+    assert_eq!(
+        receipt(&["switch", "--abort-prepared"])["operation"],
+        first.to_string()
+    );
+    let second = repo.record_switch_intent(&topic).unwrap();
+    assert_ne!(second, first);
+    let resumed = receipt(&["switch", "--resume"]);
+    assert_eq!(resumed["operation"], second.to_string());
+    assert_eq!(resumed["branch"], "topic");
+    assert_eq!(fs::read(root.join("file")).unwrap(), b"topic");
+    assert_eq!(
+        fs::read(root.join("nested/item")).unwrap(),
+        b"added on topic"
+    );
+    assert_eq!(fs::read(root.join("keep")).unwrap(), b"unstaged unrelated");
+    assert_eq!(receipt(&["status"])["paths"].as_array().unwrap().len(), 1);
+    assert!(receipt(&["switch", "--pending"])["pending"].is_null());
+}
