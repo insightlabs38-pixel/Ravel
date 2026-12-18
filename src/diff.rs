@@ -72,7 +72,7 @@ impl Repository {
             ),
             Comparison::Staged | Comparison::Working => {
                 if matches!(comparison, Comparison::Working) {
-                    crate::journal::ensure_idle(&tx)?;
+                    crate::journal::ensure_file_idle(&tx)?;
                 }
                 let head = read_branch(&tx, &active_branch(&tx)?)?;
                 let (_, adds) = index::snapshot(&tx)?;

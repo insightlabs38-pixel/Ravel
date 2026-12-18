@@ -29,12 +29,14 @@ pub enum MergeKind {
     ThreeWay,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+#[repr(u8)]
 pub enum ConflictKind {
-    BothAdded,
-    DeleteModify,
-    FileType,
-    OverlappingContent,
+    BothAdded = 1,
+    DeleteModify = 2,
+    FileType = 3,
+    OverlappingContent = 4,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -66,6 +68,13 @@ pub struct PreparedMerge {
     pub operation: Option<uuid::Uuid>,
 }
 
+#[cfg(unix)]
+#[derive(Debug)]
+pub enum StartedMerge {
+    Ready(PreparedMerge),
+    Conflicted(crate::merge_state::MergeDraft),
+}
+
 impl Repository {
     pub fn plan_merge(&self, target: &Revision) -> io::Result<MergePlan> {
         let mut db = database(&self.info().root.join(".ravel"), false)?;
@@ -75,6 +84,15 @@ impl Repository {
         let theirs = resolve(self, &tx, target)?;
         tx.commit().map_err(sql_error)?;
 
+        self.plan_merge_pinned(branch, ours, theirs)
+    }
+
+    fn plan_merge_pinned(
+        &self,
+        branch: BranchName,
+        ours: Option<ObjectId>,
+        theirs: ObjectId,
+    ) -> io::Result<MergePlan> {
         let base = match ours {
             None => None,
             Some(left) => match self.commit_merge_bases(left, theirs)?.as_slice() {
@@ -186,7 +204,78 @@ impl Repository {
         target: &Revision,
         metadata: Option<(crate::format::Identity, Vec<u8>)>,
     ) -> io::Result<PreparedMerge> {
+        self.prepare_planned_merge(self.plan_merge(target)?, metadata, None)
+    }
+
+    #[cfg(unix)]
+    pub fn start_merge(
+        &self,
+        target: &Revision,
+        metadata: Option<(crate::format::Identity, Vec<u8>)>,
+    ) -> io::Result<StartedMerge> {
         let plan = self.plan_merge(target)?;
+        if plan.conflicts.is_empty() {
+            Ok(StartedMerge::Ready(
+                self.prepare_planned_merge(plan, metadata, None)?,
+            ))
+        } else {
+            Ok(StartedMerge::Conflicted(self.record_merge_draft(&plan)?))
+        }
+    }
+
+    #[cfg(unix)]
+    pub fn prepare_resolved_merge(
+        &self,
+        operation: uuid::Uuid,
+        metadata: (crate::format::Identity, Vec<u8>),
+    ) -> io::Result<PreparedMerge> {
+        use crate::merge_state::Choice;
+        let _lock = self.lock_worktree(true)?;
+        let draft = self
+            .pending_merge()?
+            .filter(|d| d.operation == operation)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no matching merge draft"))?;
+        if draft.conflicts.iter().any(|c| c.choice.is_none()) {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "merge still has unresolved paths",
+            ));
+        }
+        let mut plan = self.plan_merge_pinned(draft.branch, Some(draft.ours), draft.theirs)?;
+        if plan.base != Some(draft.base) || plan.conflicts.len() != draft.conflicts.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "merge draft differs from immutable input",
+            ));
+        }
+        for (conflict, saved) in plan.conflicts.drain(..).zip(draft.conflicts) {
+            if conflict != saved.conflict {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "merge draft contains different conflict data",
+                ));
+            }
+            let pick = match saved.choice {
+                Some(Choice::Ours) => conflict.ours,
+                Some(Choice::Theirs) => conflict.theirs,
+                Some(Choice::Base) => conflict.base,
+                None => return Err(invalid("missing resolution")),
+            };
+            if let Some(node) = pick {
+                plan.files.insert(conflict.path, node);
+            }
+        }
+        crate::transition::between(&self.tree_files(plan.ours)?, &plan.files)?;
+        self.prepare_planned_merge(plan, Some(metadata), Some(operation))
+    }
+
+    #[cfg(unix)]
+    fn prepare_planned_merge(
+        &self,
+        plan: MergePlan,
+        metadata: Option<(crate::format::Identity, Vec<u8>)>,
+        draft: Option<uuid::Uuid>,
+    ) -> io::Result<PreparedMerge> {
         if !plan.conflicts.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
@@ -239,7 +328,11 @@ impl Repository {
                     ))?
             }
         };
-        let operation = self.record_advance_intent(&plan.branch, plan.ours, result)?;
+        let operation = if let Some(draft) = draft {
+            self.record_advance_locked(&plan.branch, plan.ours, result, Some(draft))?
+        } else {
+            self.record_advance_intent(&plan.branch, plan.ours, result)?
+        };
         Ok(PreparedMerge {
             kind: plan.kind,
             resulting_commit: result,

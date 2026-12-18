@@ -27,7 +27,7 @@ impl Repository {
         if plan.changes.is_empty() {
             return invalid("no file changes; use the metadata-only switch");
         }
-        self.persist_plan(plan)
+        self.persist_plan(plan, None)
     }
 
     #[cfg(unix)]
@@ -38,9 +38,24 @@ impl Repository {
         new_tip: ObjectId,
     ) -> io::Result<Uuid> {
         let _worktree = self.lock_worktree(true)?;
+        self.record_advance_locked(origin, old_tip, new_tip, None)
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn record_advance_locked(
+        &self,
+        origin: &BranchName,
+        old_tip: Option<ObjectId>,
+        new_tip: ObjectId,
+        merge: Option<Uuid>,
+    ) -> io::Result<Uuid> {
         let mut db = database(&self.info().root.join(".ravel"), false)?;
         let tx = db.transaction().map_err(sql_error)?;
-        ensure_idle(&tx)?;
+        if merge.is_some() {
+            ensure_file_idle(&tx)?;
+        } else {
+            ensure_idle(&tx)?;
+        }
         if active_branch(&tx)? != *origin || read_branch(&tx, origin)? != old_tip {
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
@@ -75,10 +90,10 @@ impl Repository {
             changes,
             advance: true,
         };
-        self.persist_plan(plan)
+        self.persist_plan(plan, merge)
     }
 
-    fn persist_plan(&self, plan: SwitchPlan) -> io::Result<Uuid> {
+    fn persist_plan(&self, plan: SwitchPlan, merge: Option<Uuid>) -> io::Result<Uuid> {
         if plan.changes.len() > 1_000_000 {
             return invalid("switch journal exceeds its path budget");
         }
@@ -86,35 +101,19 @@ impl Repository {
         let tx = db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql_error)?;
+        if let Some(merge) = merge {
+            ensure_file_idle(&tx)?;
+            if schema(&tx)?<9 || tx.execute(
+                "DELETE FROM merge_draft WHERE operation=?1 AND branch=?2 AND ours=?3 AND generation=?4",
+                params![merge.to_string(),plan.origin.as_str(),plan.old_tip.map(|id|id.0.to_vec()),plan.index_generation()],
+            ).map_err(sql_error)?!=1 {
+                return Err(io::Error::new(io::ErrorKind::WouldBlock,"merge draft or index changed; recheck pending merge"));
+            }
+        }
         ensure_idle(&tx)?;
         validate_tips(&tx, &plan)?;
-        ensure_workspace(&tx)?;
-        if schema(&tx)? < 5 {
-            tx.execute_batch(
-                "CREATE TABLE switch_intent (
-                    singleton INTEGER PRIMARY KEY CHECK(singleton=1),
-                    operation TEXT NOT NULL UNIQUE, origin TEXT NOT NULL, destination TEXT NOT NULL,
-                    old_tip BLOB CHECK(old_tip IS NULL OR length(old_tip)=32),
-                    new_tip BLOB NOT NULL CHECK(length(new_tip)=32),
-                    index_generation INTEGER NOT NULL CHECK(index_generation>=0),
-                    path_count INTEGER NOT NULL CHECK(path_count BETWEEN 1 AND 1000000)
-                 ) STRICT;
-                 CREATE TABLE switch_paths (
-                    operation TEXT NOT NULL REFERENCES switch_intent(operation) ON DELETE CASCADE,
-                    position INTEGER NOT NULL CHECK(position>=0), path TEXT NOT NULL,
-                    old_mode INTEGER, old_id BLOB, new_mode INTEGER, new_id BLOB,
-                    CHECK((old_mode IS NULL AND old_id IS NULL) OR
-                          (old_mode IS NOT NULL AND old_mode IN (1,2) AND old_id IS NOT NULL AND length(old_id)=32)),
-                    CHECK((new_mode IS NULL AND new_id IS NULL) OR
-                          (new_mode IS NOT NULL AND new_mode IN (1,2) AND new_id IS NOT NULL AND length(new_id)=32)),
-                    CHECK(old_id IS NOT NULL OR new_id IS NOT NULL),
-                    PRIMARY KEY(operation,position), UNIQUE(operation,path)
-                 ) WITHOUT ROWID, STRICT;
-                 PRAGMA user_version=5;",
-            )
-            .map_err(sql_error)?;
-        }
-        let operation = Uuid::new_v4();
+        ensure_journal_schema(&tx)?;
+        let operation = merge.unwrap_or_else(Uuid::new_v4);
         if plan.advance {
             migrate_executor(&tx)?;
             if plan.changes.is_empty() {
@@ -177,7 +176,7 @@ impl Repository {
             return Ok(None);
         }
         let select = match schema(&tx)? {
-            8 => {
+            8.. => {
                 "SELECT operation,origin,destination,old_tip,new_tip,index_generation,path_count,applying,advance FROM switch_intent WHERE singleton=1"
             }
             6..=7 => {
@@ -303,7 +302,37 @@ impl Repository {
     }
 }
 
-fn migrate_executor(tx: &rusqlite::Transaction<'_>) -> io::Result<()> {
+pub(crate) fn ensure_journal_schema(tx: &rusqlite::Transaction<'_>) -> io::Result<()> {
+    ensure_workspace(tx)?;
+    if schema(tx)? < 5 {
+        tx.execute_batch(
+                "CREATE TABLE switch_intent (
+                    singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+                    operation TEXT NOT NULL UNIQUE, origin TEXT NOT NULL, destination TEXT NOT NULL,
+                    old_tip BLOB CHECK(old_tip IS NULL OR length(old_tip)=32),
+                    new_tip BLOB NOT NULL CHECK(length(new_tip)=32),
+                    index_generation INTEGER NOT NULL CHECK(index_generation>=0),
+                    path_count INTEGER NOT NULL CHECK(path_count BETWEEN 1 AND 1000000)
+                 ) STRICT;
+                 CREATE TABLE switch_paths (
+                    operation TEXT NOT NULL REFERENCES switch_intent(operation) ON DELETE CASCADE,
+                    position INTEGER NOT NULL CHECK(position>=0), path TEXT NOT NULL,
+                    old_mode INTEGER, old_id BLOB, new_mode INTEGER, new_id BLOB,
+                    CHECK((old_mode IS NULL AND old_id IS NULL) OR
+                          (old_mode IS NOT NULL AND old_mode IN (1,2) AND old_id IS NOT NULL AND length(old_id)=32)),
+                    CHECK((new_mode IS NULL AND new_id IS NULL) OR
+                          (new_mode IS NOT NULL AND new_mode IN (1,2) AND new_id IS NOT NULL AND length(new_id)=32)),
+                    CHECK(old_id IS NOT NULL OR new_id IS NOT NULL),
+                    PRIMARY KEY(operation,position), UNIQUE(operation,path)
+                 ) WITHOUT ROWID, STRICT;
+                 PRAGMA user_version=5;",
+            )
+            .map_err(sql_error)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn migrate_executor(tx: &rusqlite::Transaction<'_>) -> io::Result<()> {
     if schema(tx)? == 5 {
         tx.execute_batch(
             "ALTER TABLE switch_intent ADD COLUMN applying INTEGER NOT NULL DEFAULT 0 CHECK(applying IN (0,1));
@@ -456,6 +485,22 @@ fn validate_tips(tx: &Connection, plan: &SwitchPlan) -> io::Result<()> {
 }
 
 pub(crate) fn ensure_idle(c: &Connection) -> io::Result<()> {
+    ensure_file_idle(c)?;
+    if schema(c)? >= 9
+        && c.query_row("SELECT EXISTS(SELECT 1 FROM merge_draft)", [], |row| {
+            row.get::<_, bool>(0)
+        })
+        .map_err(sql_error)?
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "workspace has an unresolved merge; use merge --pending",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn ensure_file_idle(c: &Connection) -> io::Result<()> {
     if schema(c)? >= 5
         && c.query_row("SELECT EXISTS(SELECT 1 FROM switch_intent)", [], |r| {
             r.get::<_, bool>(0)

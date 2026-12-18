@@ -7,6 +7,8 @@ pub mod index;
 pub mod io;
 pub mod journal;
 pub mod merge;
+#[cfg(unix)]
+pub mod merge_state;
 pub mod object;
 pub mod path;
 pub mod pool;

@@ -63,7 +63,7 @@ impl Repository {
         let _worktree = self.lock_worktree(false)?;
         let mut db = database(&self.info().root.join(".ravel"), false)?;
         let tx = db.transaction().map_err(sql_error)?;
-        crate::journal::ensure_idle(&tx)?;
+        crate::journal::ensure_file_idle(&tx)?;
         let active;
         let branch = match branch {
             Some(value) => value,

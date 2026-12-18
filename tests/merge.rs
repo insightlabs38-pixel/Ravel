@@ -228,3 +228,113 @@ fn journaled_three_way_merge_creates_two_ordered_parents_and_verified_files() {
     assert!(repo.pending_switch().unwrap().is_none());
     repo.apply_pending_switch(fast.operation.unwrap()).unwrap();
 }
+
+#[cfg(unix)]
+#[test]
+fn cli_conflict_choices_survive_reopen_refuse_local_edits_and_continue_exactly() {
+    use std::process::Command;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let repo = Repository::initialize(root).unwrap();
+    let base = commit(&repo, vec![], &[("f", Mode::File, b"base\n")]);
+    let left = commit(&repo, vec![base], &[("f", Mode::File, b"our version\n")]);
+    let right = commit(
+        &repo,
+        vec![base],
+        &[
+            ("f", Mode::File, b"their version\n"),
+            ("new", Mode::File, b"new file"),
+        ],
+    );
+    let main = "main".parse().unwrap();
+    repo.compare_and_set_branch(&main, None, left).unwrap();
+    repo.compare_and_set_branch(&"topic".parse().unwrap(), None, right)
+        .unwrap();
+    std::fs::write(root.join("f"), b"our version\n").unwrap();
+    std::fs::write(root.join("keep"), b"untracked local data").unwrap();
+    let cli = |args: &[&str], success| {
+        let output = Command::new(env!("CARGO_BIN_EXE_ravel"))
+            .arg("--json")
+            .arg("--at")
+            .arg(root)
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(
+            output.status.success(),
+            success,
+            "{args:?}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice::<serde_json::Value>(if success {
+            &output.stdout
+        } else {
+            &output.stderr
+        })
+        .unwrap()
+    };
+    let preview = cli(&["merge", "topic", "--preview"], true);
+    assert_eq!(preview["conflicts"][0]["path"], "f");
+    assert!(repo.pending_merge().unwrap().is_none());
+    cli(&["merge", "topic"], false);
+    let first = cli(&["merge", "--pending"], true);
+    assert_eq!(first["phase"], "conflicted");
+    assert!(first["choices"][0]["choice"].is_null());
+    assert_eq!(repo.read_branch(&main).unwrap(), Some(left));
+    assert_eq!(std::fs::read(root.join("f")).unwrap(), b"our version\n");
+    assert!(!root.join("new").exists());
+    cli(&["merge", "--abort"], true);
+    assert!(repo.pending_merge().unwrap().is_none());
+
+    cli(&["merge", "topic"], false);
+    let pending = cli(&["merge", "--pending"], true);
+    assert_ne!(pending["operation"], first["operation"]);
+    cli(&["add", "f"], false);
+    cli(&["status"], true);
+    cli(&["merge", "--theirs", "not-a-conflict"], false);
+    cli(&["merge", "--theirs", "f"], true);
+    assert_eq!(
+        cli(&["merge", "--pending"], true)["choices"][0]["choice"],
+        "theirs"
+    );
+    let continue_args = [
+        "merge",
+        "--continue",
+        "-m",
+        "resolved",
+        "--author-name",
+        "A",
+        "--author-email",
+        "a@example.test",
+    ];
+    std::fs::write(root.join("f"), b"precious later local edit").unwrap();
+    cli(&continue_args, false);
+    assert_eq!(
+        std::fs::read(root.join("f")).unwrap(),
+        b"precious later local edit"
+    );
+    assert_eq!(
+        cli(&["merge", "--pending"], true)["choices"][0]["choice"],
+        "theirs"
+    );
+    assert_eq!(repo.read_branch(&main).unwrap(), Some(left));
+    assert!(!root.join("new").exists());
+    std::fs::write(root.join("f"), b"our version\n").unwrap();
+
+    let completed = cli(&continue_args, true);
+    assert_eq!(completed["operation"], pending["operation"]);
+    let tip = repo.read_branch(&main).unwrap().unwrap();
+    assert_eq!(completed["commit"], tip.to_string());
+    let result = repo
+        .inspect_revision(&ravel::selector::Revision::Commit(tip))
+        .unwrap()
+        .commit;
+    assert_eq!(result.parents, vec![left, right]);
+    assert_eq!(std::fs::read(root.join("f")).unwrap(), b"their version\n");
+    assert_eq!(std::fs::read(root.join("new")).unwrap(), b"new file");
+    assert_eq!(
+        std::fs::read(root.join("keep")).unwrap(),
+        b"untracked local data"
+    );
+    assert!(cli(&["merge", "--pending"], true)["phase"].is_null());
+}

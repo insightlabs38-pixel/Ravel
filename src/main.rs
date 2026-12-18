@@ -104,6 +104,8 @@ enum Command {
         #[arg(long)]
         all_parents: bool,
     },
+    /// Merge a commit or recover a pending merge.
+    Merge(MergeArgs),
     /// Print all maximal common ancestors of two revisions.
     MergeBase {
         left: ravel::selector::Revision,
@@ -119,6 +121,40 @@ struct TagArgs {
     target: Option<ravel::selector::Revision>,
     /// Create an annotated tag instead of a lightweight tag.
     #[arg(long, short, requires = "name")]
+    message: Option<String>,
+    #[arg(long, requires = "message")]
+    author_name: Option<String>,
+    #[arg(long, requires = "message")]
+    author_email: Option<String>,
+}
+
+#[derive(Args)]
+#[group(skip)]
+#[command(group(clap::ArgGroup::new("merge_action").args(["target","pending","proceed","abort","ours","theirs","base"]).required(true).multiple(false)))]
+struct MergeArgs {
+    target: Option<ravel::selector::Revision>,
+    /// Inspect what would merge without creating a draft or publishing files.
+    #[arg(long, requires = "target", conflicts_with = "message")]
+    preview: bool,
+    /// Inspect conflicts and recorded choices, or a prepared file transition.
+    #[arg(long)]
+    pending: bool,
+    /// Continue a resolved draft or finish a prepared file transition.
+    #[arg(long = "continue")]
+    proceed: bool,
+    /// Abort a conflict draft or a merge that has not begun file application.
+    #[arg(long)]
+    abort: bool,
+    /// Resolve a path to the active side, including its absence.
+    #[arg(long)]
+    ours: Option<ravel::path::RepoPath>,
+    /// Resolve a path to the selected revision's side.
+    #[arg(long)]
+    theirs: Option<ravel::path::RepoPath>,
+    /// Resolve a path to the common ancestor's version.
+    #[arg(long)]
+    base: Option<ravel::path::RepoPath>,
+    #[arg(short, long)]
     message: Option<String>,
     #[arg(long, requires = "message")]
     author_name: Option<String>,
@@ -178,6 +214,7 @@ fn main() -> ExitCode {
             },
         ),
         Command::MergeBase { left, right } => merge_base(&cli, left, right),
+        Command::Merge(args) => merge(&cli, args),
         Command::Tag(args) => tag(&cli, args),
         Command::Show { revision, stat } => show(&cli, revision, *stat),
         Command::Diff {
@@ -200,6 +237,7 @@ fn main() -> ExitCode {
         Command::Commit { .. } => "COMMIT",
         Command::Log { .. } => "LOG",
         Command::MergeBase { .. } => "MERGE_BASE",
+        Command::Merge(_) => "MERGE",
         Command::Show { .. } => "SHOW",
         Command::Tag(_) => "TAG",
         Command::Diff { .. } => "DIFF",
@@ -500,6 +538,259 @@ tree {}",
             }
         }
         Ok(())
+    }
+}
+
+fn merge(cli: &Cli, args: &MergeArgs) -> io::Result<()> {
+    let repo = repository_at(cli)?;
+    if args.preview {
+        let target = args.target.as_ref().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "preview needs a revision")
+        })?;
+        let plan = repo.plan_merge(target)?;
+        let conflicts: Vec<_> = plan.conflicts.iter().map(merge_conflict_json).collect();
+        let mut out = io::stdout().lock();
+        if cli.json {
+            return writeln!(
+                out,
+                "{}",
+                json!({"schema":1,"kind":plan.kind,"base":plan.base.map(|id|id.to_string()),
+                "ours":plan.ours.map(|id|id.to_string()),"theirs":plan.theirs.to_string(),
+                "synthesized_paths":plan.synthesized.len(),"conflicts":conflicts})
+            );
+        }
+        writeln!(
+            out,
+            "{:?}: {} synthesized path(s), {} conflict(s)",
+            plan.kind,
+            plan.synthesized.len(),
+            plan.conflicts.len()
+        )?;
+        for conflict in plan.conflicts {
+            writeln!(
+                out,
+                "  {:?} {}",
+                conflict.kind,
+                conflict.path.as_str().escape_debug()
+            )?;
+        }
+        return Ok(());
+    }
+    #[cfg(unix)]
+    return merge_unix(cli, args, &repo);
+    #[cfg(not(unix))]
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "only merge preview is supported on this platform",
+    ))
+}
+
+fn merge_conflict_json(c: &ravel::merge::Conflict) -> serde_json::Value {
+    let node = |entry: Option<(ravel::format::Mode, ravel::object::ObjectId)>| {
+        entry.map(|(mode, id)| json!({"mode":mode as u8,"id":id.to_string()}))
+    };
+    json!({"path":c.path.as_str(),"kind":c.kind,"base":node(c.base),"ours":node(c.ours),"theirs":node(c.theirs)})
+}
+
+#[cfg(unix)]
+fn merge_unix(cli: &Cli, args: &MergeArgs, repo: &Repository) -> io::Result<()> {
+    use ravel::{merge::StartedMerge, merge_state::Choice};
+    let draft = repo.pending_merge()?;
+    let intent = repo.pending_switch()?.filter(|p| p.plan.advances_branch());
+    if args.message.is_some() && args.target.is_none() && !args.proceed {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "--message is for a target or --continue",
+        ));
+    }
+    if args.pending {
+        let mut out = io::stdout().lock();
+        if let Some(draft) = draft {
+            if cli.json {
+                let choices:Vec<_>=draft.conflicts.iter().map(|row|
+                    json!({"conflict":merge_conflict_json(&row.conflict),"choice":row.choice})).collect();
+                return writeln!(
+                    out,
+                    "{}",
+                    json!({"schema":1,"phase":"conflicted","operation":draft.operation,"choices":choices})
+                );
+            }
+            writeln!(
+                out,
+                "merge {} has {} conflict(s)",
+                draft.operation,
+                draft.conflicts.len()
+            )?;
+            for row in draft.conflicts {
+                writeln!(
+                    out,
+                    "  {}  {:?}  {:?}",
+                    row.conflict.path.as_str().escape_debug(),
+                    row.conflict.kind,
+                    row.choice
+                )?;
+            }
+            return Ok(());
+        }
+        if let Some(intent) = intent {
+            let phase = if intent.applying {
+                "applying"
+            } else {
+                "prepared"
+            };
+            return if cli.json {
+                writeln!(
+                    out,
+                    "{}",
+                    json!({"schema":1,"phase":phase,"operation":intent.operation,"commit":intent.plan.new_tip.to_string()})
+                )
+            } else {
+                writeln!(out, "merge {} {phase}", intent.operation)
+            };
+        }
+        return if cli.json {
+            writeln!(out, "{}", json!({"schema":1,"phase":null}))
+        } else {
+            writeln!(out, "no pending merge")
+        };
+    }
+    let pick = args
+        .ours
+        .as_ref()
+        .map(|p| (p, Choice::Ours))
+        .or_else(|| args.theirs.as_ref().map(|p| (p, Choice::Theirs)))
+        .or_else(|| args.base.as_ref().map(|p| (p, Choice::Base)));
+    if let Some((path, choice)) = pick {
+        let draft = draft
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no merge conflict draft"))?;
+        repo.choose_merge_resolution(draft.operation, path, choice)?;
+        return merge_action(cli, draft.operation, "recorded resolution for");
+    }
+    if args.abort {
+        let abort = if let Some(draft) = draft {
+            repo.abort_merge_draft(draft.operation)?
+                .then_some(draft.operation)
+        } else if let Some(intent) = intent {
+            repo.cancel_prepared_switch(intent.operation)?
+                .then_some(intent.operation)
+        } else {
+            None
+        };
+        let operation = abort.ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "no abortable merge; an applying merge must be continued",
+            )
+        })?;
+        return merge_action(cli, operation, "cancelled");
+    }
+    if args.proceed {
+        if let Some(draft) = draft {
+            let metadata = merge_identity(args)?.ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "merge --continue needs --message and author identity",
+                )
+            })?;
+            let prepared = repo.prepare_resolved_merge(draft.operation, metadata)?;
+            return apply_merge(cli, repo, prepared);
+        }
+        if let Some(intent) = intent {
+            let tip = intent.plan.new_tip;
+            apply_merge_files(repo, intent.operation)?;
+            return merge_result(cli, "resumed", tip, Some(intent.operation));
+        }
+        return Err(io::Error::new(io::ErrorKind::NotFound, "no pending merge"));
+    }
+    if draft.is_some() || intent.is_some() {
+        return Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "merge already pending; use merge --pending",
+        ));
+    }
+    let target = args
+        .target
+        .as_ref()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing merge revision"))?;
+    match repo.start_merge(target, merge_identity(args)?)? {
+        StartedMerge::Ready(prepared) => apply_merge(cli, repo, prepared),
+        StartedMerge::Conflicted(draft) => Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            format!(
+                "merge {} stopped at {} conflict(s); use merge --pending before choosing resolutions",
+                draft.operation,
+                draft.conflicts.len()
+            ),
+        )),
+    }
+}
+
+#[cfg(unix)]
+fn merge_action(cli: &Cli, operation: uuid::Uuid, action: &str) -> io::Result<()> {
+    let mut out = io::stdout().lock();
+    if cli.json {
+        writeln!(
+            out,
+            "{}",
+            json!({"schema":1,"operation":operation,"action":action})
+        )
+    } else {
+        writeln!(out, "{action} merge {operation}")
+    }
+}
+
+#[cfg(unix)]
+fn merge_identity(args: &MergeArgs) -> io::Result<Option<(ravel::format::Identity, Vec<u8>)>> {
+    args.message
+        .as_ref()
+        .map(|m| {
+            Ok((
+                identity(args.author_name.as_deref(), args.author_email.as_deref())?,
+                m.as_bytes().to_vec(),
+            ))
+        })
+        .transpose()
+}
+
+#[cfg(unix)]
+fn apply_merge(
+    cli: &Cli,
+    repo: &Repository,
+    prepared: ravel::merge::PreparedMerge,
+) -> io::Result<()> {
+    let kind = match prepared.kind {
+        ravel::merge::MergeKind::UpToDate => "up to date",
+        ravel::merge::MergeKind::FastForward => "fast-forward",
+        ravel::merge::MergeKind::ThreeWay => "merged",
+    };
+    if let Some(operation) = prepared.operation {
+        apply_merge_files(repo, operation)?;
+    }
+    merge_result(cli, kind, prepared.resulting_commit, prepared.operation)
+}
+
+#[cfg(unix)]
+fn apply_merge_files(repo: &Repository, operation: uuid::Uuid) -> io::Result<()> {
+    repo.apply_pending_switch(operation).map_err(|err|io::Error::new(err.kind(),format!(
+        "merge {operation}: {err}; inspect with merge --pending or retry with merge --continue")))
+}
+
+#[cfg(unix)]
+fn merge_result(
+    cli: &Cli,
+    kind: &str,
+    commit: ravel::object::ObjectId,
+    operation: Option<uuid::Uuid>,
+) -> io::Result<()> {
+    let mut out = io::stdout().lock();
+    if cli.json {
+        writeln!(
+            out,
+            "{}",
+            json!({"schema":1,"result":kind,"commit":commit.to_string(),"operation":operation})
+        )
+    } else {
+        writeln!(out, "{kind}: {commit}")
     }
 }
 
@@ -827,6 +1118,12 @@ fn switch(cli: &Cli, args: &SwitchArgs) -> io::Result<()> {
         let Some(pending) = pending else {
             return Err(io::Error::new(io::ErrorKind::NotFound, "no pending switch"));
         };
+        if pending.plan.advances_branch() {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "this is a merge; use merge --continue or merge --abort",
+            ));
+        }
         if args.abort_prepared {
             if !repo.cancel_prepared_switch(pending.operation)? {
                 return Err(io::Error::new(
