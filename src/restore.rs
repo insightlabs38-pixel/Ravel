@@ -111,15 +111,14 @@ fn locate_file(repo: &Repository, tip: ObjectId, path: &RepoPath) -> io::Result<
 
 pub(crate) fn open_parent(mut current: Dir, path: &str) -> io::Result<Dir> {
     for part in path.split('/') {
-        if !current.symlink_metadata(part)?.is_dir() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "restore parent is not an ordinary directory",
-            ));
-        }
-        current = current.open_dir(Path::new(part))?;
+        current = open_directory(current, part)?;
     }
     Ok(current)
+}
+
+pub(crate) fn open_directory(current: Dir, component: &str) -> io::Result<Dir> {
+    let fd = current.into_std_file();
+    cap_primitives::fs::open_dir_nofollow(&fd, Path::new(component)).map(Dir::from_std_file)
 }
 
 fn ensure_supported(mode: Mode) -> io::Result<()> {

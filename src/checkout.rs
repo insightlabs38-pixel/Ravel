@@ -5,7 +5,7 @@ use crate::{
     object::ObjectId,
     path::RepoPath,
     repository::Repository,
-    restore::open_parent,
+    restore::{open_directory, open_parent},
     status::compare_file,
     transition::{Endpoint, Forward, Transition, between, roll_forward},
 };
@@ -67,17 +67,18 @@ impl Repository {
         let dev = scratch.dir_metadata()?.dev();
 
         // Resolve every path before moving even one old entry. Initially
-        // unsupported cross-volume or missing-parent cases leave files intact.
+        // unsupported cross-volume, aliased, or incompatible parents leave
+        // files intact.
         for (i, (path, step)) in plan.changes.iter().enumerate() {
-            let (parent, leaf) = parent_of(&root, path)?;
-            if parent.dir_metadata()?.dev() != dev {
-                return Err(invalid("switch crosses filesystem boundaries"));
-            }
+            let (parent, leaf) = parent_of(&root, path, dev, None)?;
             let item = Item::new(i, step);
+            if parent.is_none() && item.old.is_some() {
+                return Err(path_conflict(path));
+            }
             if !pending.applying {
                 item.prepare(self, &scratch)?;
             }
-            let decision = item.observe(&parent, leaf, &scratch, step)?;
+            let decision = item.observe(parent.as_ref(), leaf, &scratch, step)?;
             if decision == Forward::Conflict || !pending.applying && decision != item.initial() {
                 return Err(path_conflict(path));
             }
@@ -86,11 +87,17 @@ impl Repository {
         cut("applying", 0);
         for (i, (path, step)) in plan.changes.iter().enumerate() {
             let item = Item::new(i, step);
-            let (parent, leaf) = parent_of(&root, path)?;
+            let mut created = || cut("mkdir", i);
+            let creation = item
+                .old
+                .is_none()
+                .then_some(&mut created as &mut dyn FnMut());
+            let (parent, leaf) = parent_of(&root, path, dev, creation)?;
+            let parent = parent.ok_or_else(|| path_conflict(path))?;
             // A legal file step takes at most two mutations. Reobserve before
             // and after each action, including when resuming a process cut.
             for _ in 0..=2 {
-                match item.observe(&parent, leaf, &scratch, step)? {
+                match item.observe(Some(&parent), leaf, &scratch, step)? {
                     Forward::Verified => break,
                     Forward::BackUpOld => {
                         parent.rename(leaf, &scratch, &item.backup)?;
@@ -108,8 +115,10 @@ impl Repository {
             }
         }
         for (i, (path, step)) in plan.changes.iter().enumerate() {
-            let (parent, leaf) = parent_of(&root, path)?;
-            if Item::new(i, step).observe(&parent, leaf, &scratch, step)? != Forward::Verified {
+            let (parent, leaf) = parent_of(&root, path, dev, None)?;
+            if Item::new(i, step).observe(parent.as_ref(), leaf, &scratch, step)?
+                != Forward::Verified
+            {
                 return Err(path_conflict(path));
             }
         }
@@ -184,7 +193,7 @@ impl Item {
 
     fn observe(
         &self,
-        parent: &Dir,
+        parent: Option<&Dir>,
         leaf: &str,
         scratch: &Dir,
         step: &Transition,
@@ -208,18 +217,16 @@ impl Item {
         } else {
             false
         };
-        let working = if !present(parent, leaf)? {
-            Endpoint::Missing
-        } else if staged_owned && same_file(parent, leaf, scratch, &self.staged)? {
-            Endpoint::New
-        } else if let Some(old) = self.old {
-            if matches_file(parent, leaf, old)? {
-                Endpoint::Old
-            } else {
-                Endpoint::Unknown
+        let working = match parent {
+            None => Endpoint::Missing,
+            Some(parent) if !present(parent, leaf)? => Endpoint::Missing,
+            Some(parent) if staged_owned && same_file(parent, leaf, scratch, &self.staged)? => {
+                Endpoint::New
             }
-        } else {
-            Endpoint::Unknown
+            Some(parent) => match self.old {
+                Some(old) if matches_file(parent, leaf, old)? => Endpoint::Old,
+                _ => Endpoint::Unknown,
+            },
         };
         Ok(roll_forward(step, working, backup))
     }
@@ -244,12 +251,44 @@ fn matches_file(dir: &Dir, leaf: &str, expected: FileState) -> io::Result<bool> 
     Ok(compare_file(dir, &path, expected)?.is_none())
 }
 
-fn parent_of<'a>(root: &Dir, path: &'a RepoPath) -> io::Result<(Dir, &'a str)> {
-    let dir = root.try_clone()?;
-    match path.as_str().rsplit_once('/') {
-        Some((parent, leaf)) => Ok((open_parent(dir, parent)?, leaf)),
-        None => Ok((dir, path.as_str())),
+fn parent_of<'a>(
+    root: &Dir,
+    path: &'a RepoPath,
+    dev: u64,
+    mut created: Option<&mut dyn FnMut()>,
+) -> io::Result<(Option<Dir>, &'a str)> {
+    let (parent, leaf) = path
+        .as_str()
+        .rsplit_once('/')
+        .unwrap_or(("", path.as_str()));
+    let mut cursor = root.try_clone()?;
+    if cursor.dir_metadata()?.dev() != dev {
+        return Err(invalid("switch crosses filesystem boundaries"));
     }
+    for component in parent.split('/').filter(|component| !component.is_empty()) {
+        cursor = match open_directory(cursor.try_clone()?, component) {
+            Ok(dir) => dir,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                let Some(on_create) = created.as_deref_mut() else {
+                    return Ok((None, leaf));
+                };
+                match cursor.create_dir(component) {
+                    Ok(()) => {
+                        sync_dir(&cursor)?;
+                        on_create();
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (),
+                    Err(e) => return Err(e),
+                }
+                open_directory(cursor, component)?
+            }
+            Err(e) => return Err(e),
+        };
+        if cursor.dir_metadata()?.dev() != dev {
+            return Err(invalid("switch crosses filesystem boundaries"));
+        }
+    }
+    Ok((Some(cursor), leaf))
 }
 
 fn sync_dir(dir: &Dir) -> io::Result<()> {
@@ -290,8 +329,10 @@ mod tests {
         fs::write(dir.join("b-replace"), b"main").unwrap();
         fs::set_permissions(dir.join("b-replace"), fs::Permissions::from_mode(0o700)).unwrap();
         fs::write(dir.join("keep"), b"committed").unwrap();
+        fs::create_dir_all(dir.join("d-deep/level")).unwrap();
+        fs::write(dir.join("d-deep/level/file"), b"nested add").unwrap();
         repo.stage_files(
-            ["a-added", "b-replace", "keep"]
+            ["a-added", "b-replace", "d-deep/level/file", "keep"]
                 .into_iter()
                 .map(|p| p.parse().unwrap())
                 .collect(),
@@ -302,9 +343,18 @@ mod tests {
             .unwrap();
         repo.compare_and_set_branch(&topic, None, first).unwrap();
         repo.switch_identical(&topic).unwrap();
-        repo.stage_removals(&topic, vec!["a-added".parse().unwrap()])
-            .unwrap();
+        repo.stage_removals(
+            &topic,
+            ["a-added", "d-deep/level/file"]
+                .into_iter()
+                .map(|p| p.parse().unwrap())
+                .collect(),
+        )
+        .unwrap();
         fs::remove_file(dir.join("a-added")).unwrap();
+        fs::remove_file(dir.join("d-deep/level/file")).unwrap();
+        fs::remove_dir(dir.join("d-deep/level")).unwrap();
+        fs::remove_dir(dir.join("d-deep")).unwrap();
         fs::write(dir.join("b-replace"), b"topic").unwrap();
         fs::set_permissions(dir.join("b-replace"), fs::Permissions::from_mode(0o600)).unwrap();
         fs::write(dir.join("c-remove"), b"remove").unwrap();
@@ -371,6 +421,8 @@ mod tests {
             ("backup", 1),
             ("install", 1),
             ("backup", 2),
+            ("mkdir", 3),
+            ("install", 3),
             ("before-commit", 0),
             ("after-commit", 0),
         ] {
@@ -404,6 +456,10 @@ mod tests {
                 0
             );
             assert!(!root.join("c-remove").exists());
+            assert_eq!(
+                fs::read(root.join("d-deep/level/file")).unwrap(),
+                b"nested add"
+            );
             assert_eq!(
                 fs::read(root.join("keep")).unwrap(),
                 b"unrelated local edits"
@@ -439,5 +495,19 @@ mod tests {
         );
         assert_eq!(repo.current_branch().unwrap().as_str(), "topic");
         assert!(repo.pending_switch().unwrap().unwrap().applying);
+    }
+    #[test]
+    fn a_symlink_ancestor_is_refused_before_any_file_transition() {
+        let temp = tempfile::tempdir().unwrap();
+        let original = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let (repo, operation) = fixture(root);
+        std::os::unix::fs::symlink(original.path(), root.join("d-deep")).unwrap();
+        assert!(repo.apply_pending_switch(operation).is_err());
+        assert!(!repo.pending_switch().unwrap().unwrap().applying);
+        assert!(!root.join("a-added").exists());
+        assert_eq!(fs::read(root.join("b-replace")).unwrap(), b"topic");
+        assert_eq!(fs::read(root.join("c-remove")).unwrap(), b"remove");
+        assert!(fs::read_dir(original.path()).unwrap().next().is_none());
     }
 }
