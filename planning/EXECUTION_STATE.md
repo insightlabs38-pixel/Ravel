@@ -12,3 +12,5 @@
 - Latest local qualification: 24 tests, strict Clippy, rustfmt on Linux x86_64. Hosted Linux run 50404464140 passed the storage checkpoint after SHA-256 checkout repair; cross-platform qualification is pending.
 
 - C04 checkpoint: init → explicit add → commit → first-parent log runs across separate CLI processes. Commit captures staged bytes, not later working bytes or untracked files. Unchanged tree entries survive subsequent commits; ref and index are committed together with generation checks. Local checkpoints passed 29 focused/workspace tests, format, and strict Clippy; no claim of full standalone G1. Next: staged removal/status and recoverable checkout/switch; then integrated clean-checkout demo and platform matrix.
+
+- Status now compares the staged and working states separately against one branch/index snapshot, includes untracked discovery with an opt-out, and refuses unsafe path assumptions. 31 local tests. Hosted Linux for the init/add/commit/log checkpoint passed (run 50405179928). Next: index-only removals and explicit staged reset, then journaled workspace restore/switch; do not treat this as full G1.

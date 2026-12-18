@@ -41,6 +41,11 @@ enum Command {
         #[arg(long)]
         author_email: Option<String>,
     },
+    /// Compare the current commit, staged index, and working tree.
+    Status {
+        #[arg(long)]
+        tracked_only: bool,
+    },
     /// Show the first-parent history of the initial branch.
     Log {
         #[arg(long, default_value_t = 20)]
@@ -65,6 +70,7 @@ fn main() -> ExitCode {
             author_email.as_deref(),
         ),
         Command::Log { limit } => log(&cli, *limit),
+        Command::Status { tracked_only } => status(&cli, *tracked_only),
     };
     let code = match cli.command {
         Command::Root => "ROOT_DISCOVERY",
@@ -72,6 +78,7 @@ fn main() -> ExitCode {
         Command::Add { .. } => "INDEX_ADD",
         Command::Commit { .. } => "COMMIT",
         Command::Log { .. } => "LOG",
+        Command::Status { .. } => "STATUS",
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -254,6 +261,38 @@ fn log(cli: &Cli, limit: usize) -> io::Result<()> {
             let text = String::from_utf8_lossy(&entry.message);
             let first = text.lines().next().unwrap_or_default();
             writeln!(out, "{id}  {}", first.escape_debug())?;
+        }
+        Ok(())
+    }
+}
+
+fn status(cli: &Cli, tracked_only: bool) -> io::Result<()> {
+    let repo = repository_at(cli)?;
+    let branch = repo
+        .info()
+        .default_branch
+        .parse()
+        .map_err(io::Error::other)?;
+    let status = repo.status(&branch, !tracked_only)?;
+    let mut out = io::stdout().lock();
+    if cli.json {
+        writeln!(out, "{}", json!({"schema":1,"paths":status}))
+    } else if status.is_empty() {
+        let summary = if tracked_only {
+            "no tracked changes"
+        } else {
+            "working tree clean"
+        };
+        writeln!(out, "{summary}")
+    } else {
+        for row in status {
+            writeln!(
+                out,
+                "{:?}	{:?}	{}",
+                row.staged,
+                row.working,
+                row.path.escape_debug()
+            )?;
         }
         Ok(())
     }

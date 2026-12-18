@@ -1,0 +1,278 @@
+//! Status compares one committed/index snapshot with the files observed in the working tree.
+use crate::{
+    format::{Kind, MetadataObject, Mode},
+    index,
+    object::{ObjectId, blob_hasher},
+    path::RepoPath,
+    refs::{BranchName, read_branch},
+    repository::{Repository, database, sql_error},
+};
+use cap_std::{ambient_authority, fs::Dir};
+use serde::Serialize;
+use std::{
+    collections::BTreeMap,
+    io::{self, Read},
+    path::Path,
+};
+
+const MAX_PATHS: usize = 1_000_000;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Change {
+    Added,
+    Modified,
+    Deleted,
+    TypeChanged,
+    Untracked,
+}
+
+impl Change {
+    pub fn code(self) -> char {
+        match self {
+            Self::Added => 'A',
+            Self::Modified => 'M',
+            Self::Deleted => 'D',
+            Self::TypeChanged => 'T',
+            Self::Untracked => '?',
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct PathStatus {
+    pub path: String,
+    pub staged: Option<Change>,
+    pub working: Option<Change>,
+}
+
+impl Repository {
+    pub fn status(&self, branch: &BranchName, untracked: bool) -> io::Result<Vec<PathStatus>> {
+        let mut db = database(&self.info().root.join(".ravel"), false)?;
+        let tx = db.transaction().map_err(sql_error)?;
+        let tip = read_branch(&tx, branch)?;
+        let (_, staged) = index::snapshot(&tx)?;
+        tx.commit().map_err(sql_error)?;
+        let committed = self.tree_files(tip)?;
+        let mut staged_by_path = BTreeMap::new();
+        for record in staged {
+            staged_by_path.insert(record.path, (record.mode, record.id));
+        }
+        let working_root = Dir::open_ambient_dir(&self.info().root, ambient_authority())?;
+        let mut entries = BTreeMap::new();
+        for path in committed.keys().chain(staged_by_path.keys()) {
+            if entries.contains_key(path) {
+                continue;
+            }
+            let baseline = committed.get(path).copied();
+            let indexed = staged_by_path.get(path).copied();
+            let staged_change = match (baseline, indexed) {
+                (None, Some(_)) => Some(Change::Added),
+                (Some(old), Some(new)) if old != new => Some(Change::Modified),
+                _ => None,
+            };
+            let Some(expected) = indexed.or(baseline) else {
+                continue;
+            };
+            let current = compare_file(&working_root, path, expected)?;
+            entries.insert(path.clone(), (staged_change, current));
+        }
+        if untracked {
+            let mut visited = 0;
+            scan_untracked(&working_root, "", 0, &mut visited, &mut entries)?;
+        }
+        Ok(entries
+            .into_iter()
+            .filter_map(|(path, (staged, working))| {
+                (staged.is_some() || working.is_some()).then(|| PathStatus {
+                    path: path.as_str().to_owned(),
+                    staged,
+                    working,
+                })
+            })
+            .collect())
+    }
+
+    pub(crate) fn tree_files(
+        &self,
+        tip: Option<ObjectId>,
+    ) -> io::Result<BTreeMap<RepoPath, (Mode, ObjectId)>> {
+        let mut files = BTreeMap::new();
+        let Some(tip) = tip else {
+            return Ok(files);
+        };
+        let MetadataObject::Commit(commit) = self.pool().get_metadata(tip, Kind::Commit)? else {
+            return invalid("expected the branch tip to be a Commit");
+        };
+        let mut pending = vec![(String::new(), commit.root, 0_u16)];
+        let mut visited = 0;
+        while let Some((prefix, tree, depth)) = pending.pop() {
+            if depth >= 256 {
+                return invalid("tree path exceeds depth limit");
+            }
+            let MetadataObject::Tree(tree) = self.pool().get_metadata(tree, Kind::Tree)? else {
+                return invalid("expected Tree while enumerating commit");
+            };
+            for entry in tree {
+                visited += 1;
+                if visited > MAX_PATHS {
+                    return invalid("too many entries for an in-memory working status");
+                }
+                let name = std::str::from_utf8(&entry.name).map_err(|_| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "non-UTF-8 tree names cannot yet be mapped to workspace paths",
+                    )
+                })?;
+                let joined = join(&prefix, name);
+                let path: RepoPath = joined.parse().map_err(io::Error::other)?;
+                if entry.mode == Mode::Directory {
+                    pending.push((joined, entry.child, depth + 1));
+                } else {
+                    files.insert(path, (entry.mode, entry.child));
+                }
+            }
+        }
+        Ok(files)
+    }
+}
+
+fn join(prefix: &str, name: &str) -> String {
+    if prefix.is_empty() {
+        name.to_owned()
+    } else {
+        format!("{prefix}/{name}")
+    }
+}
+
+fn compare_file(
+    root: &Dir,
+    path: &RepoPath,
+    expected: (Mode, ObjectId),
+) -> io::Result<Option<Change>> {
+    let native = path.to_native();
+    let mut parent = std::path::PathBuf::new();
+    let mut parts = path.as_str().split('/').peekable();
+    while let Some(part) = parts.next() {
+        if parts.peek().is_none() {
+            break;
+        }
+        parent.push(part);
+        match root.symlink_metadata(&parent) {
+            Ok(meta) if !meta.is_dir() => return Ok(Some(Change::TypeChanged)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Some(Change::Deleted)),
+            Err(e) if e.kind() == io::ErrorKind::NotADirectory => {
+                return Ok(Some(Change::TypeChanged));
+            }
+            Err(e) => return Err(e),
+            Ok(_) => (),
+        }
+    }
+    let meta = match root.symlink_metadata(&native) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Some(Change::Deleted)),
+        Err(e) if e.kind() == io::ErrorKind::NotADirectory => return Ok(Some(Change::TypeChanged)),
+        Err(e) => return Err(e),
+    };
+    if !meta.is_file() || !matches!(expected.0, Mode::File | Mode::Executable) {
+        return Ok(Some(Change::TypeChanged));
+    }
+    let mut file = root.open(&native)?.into_std();
+    let before = file.metadata()?;
+    if !before.is_file() || before.len() != meta.len() {
+        return changed_during_scan();
+    }
+    let mut left = before.len();
+    let mut buffer = [0_u8; 64 * 1024];
+    let mut digest = blob_hasher(left);
+    while left > 0 {
+        let size = left.min(buffer.len() as u64) as usize;
+        file.read_exact(&mut buffer[..size])?;
+        digest.update(&buffer[..size]);
+        left -= size as u64;
+    }
+    let after = file.metadata()?;
+    if before.len() != after.len() || before.modified()? != after.modified()? {
+        return changed_during_scan();
+    }
+    #[cfg(unix)]
+    let mode = {
+        use std::os::unix::fs::PermissionsExt;
+        if after.permissions().mode() & 0o111 == 0 {
+            Mode::File
+        } else {
+            Mode::Executable
+        }
+    };
+    #[cfg(not(unix))]
+    let mode = Mode::File;
+    Ok(
+        (ObjectId(*digest.finalize().as_bytes()) != expected.1 || mode != expected.0)
+            .then_some(Change::Modified),
+    )
+}
+
+fn scan_untracked(
+    root: &Dir,
+    prefix: &str,
+    depth: u16,
+    visited: &mut usize,
+    entries: &mut BTreeMap<RepoPath, (Option<Change>, Option<Change>)>,
+) -> io::Result<()> {
+    if depth >= 256 {
+        return invalid("working path exceeds depth limit");
+    }
+    for child in root.entries()? {
+        *visited += 1;
+        if *visited > MAX_PATHS {
+            return invalid("too many working entries for status");
+        }
+        let child = child?;
+        let name = child.file_name();
+        let name = name.to_str().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "non-UTF-8 working path cannot yet be displayed",
+            )
+        })?;
+        if [".git", ".ravel", ".ravel-project"]
+            .iter()
+            .any(|x| name.eq_ignore_ascii_case(x))
+        {
+            continue;
+        }
+        let joined = join(prefix, name);
+        let path: RepoPath = joined.parse().map_err(io::Error::other)?;
+        if child.file_type()?.is_dir() {
+            if let Some((_, work)) = entries.get_mut(&path) {
+                *work = Some(Change::TypeChanged);
+            }
+            scan_untracked(
+                &root.open_dir(Path::new(name))?,
+                &joined,
+                depth + 1,
+                visited,
+                entries,
+            )?;
+        } else {
+            entries
+                .entry(path)
+                .or_insert((None, Some(Change::Untracked)));
+        }
+        if entries.len() > MAX_PATHS {
+            return invalid("too many working paths for status");
+        }
+    }
+    Ok(())
+}
+
+fn changed_during_scan<T>() -> io::Result<T> {
+    Err(io::Error::new(
+        io::ErrorKind::WouldBlock,
+        "working file changed during status; retry",
+    ))
+}
+
+fn invalid<T>(why: &'static str) -> io::Result<T> {
+    Err(io::Error::new(io::ErrorKind::InvalidData, why))
+}

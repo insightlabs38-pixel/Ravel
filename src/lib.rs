@@ -9,3 +9,4 @@ pub mod pool;
 pub mod refs;
 pub mod repository;
 pub mod selector;
+pub mod status;

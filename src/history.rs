@@ -113,11 +113,22 @@ impl Repository {
         }
         let mut current = self.read_branch(branch)?;
         let mut result = Vec::new();
+        let mut payload = 0usize;
         while let Some(id) = current {
             if result.len() == limit {
                 break;
             }
             let commit = load_commit(self, id)?;
+            payload += commit.message.len()
+                + commit.author.name.len()
+                + commit.author.email.len()
+                + commit.committer.name.len()
+                + commit.committer.email.len()
+                + commit.parents.len() * 32
+                + 64;
+            if payload > 64 << 20 {
+                return invalid("log exceeds its metadata output limit; choose a smaller --limit");
+            }
             current = commit.parents.first().copied();
             result.push((id, commit));
         }
