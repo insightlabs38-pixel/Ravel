@@ -27,17 +27,7 @@ impl Repository {
         let tx = c
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql_error)?;
-        crate::operations::ensure_schema(&tx)?;
-        if schema(&tx)? < 11 {
-            tx.execute_batch(
-                "CREATE TABLE project_pins(
-                   project TEXT NOT NULL, operation TEXT NOT NULL, component TEXT NOT NULL,
-                   commit_id BLOB NOT NULL CHECK(length(commit_id)=32), tree_id BLOB NOT NULL CHECK(length(tree_id)=32),
-                   PRIMARY KEY(project,operation,component)
-                 ) WITHOUT ROWID, STRICT;
-                 PRAGMA user_version=11;"
-            ).map_err(sql_error)?;
-        }
+        ensure_pin_schema(&tx)?;
         tx.execute(
             "INSERT INTO project_pins VALUES(?1,?2,?3,?4,?5) ON CONFLICT DO NOTHING",
             params![
@@ -67,6 +57,21 @@ impl Repository {
         let c = database(&self.info().root.join(".ravel"), false)?;
         matches_pin(&c, project, operation, pin)
     }
+}
+
+pub(crate) fn ensure_pin_schema(tx: &rusqlite::Transaction<'_>) -> io::Result<()> {
+    crate::operations::ensure_schema(tx)?;
+    if schema(tx)? < 11 {
+        tx.execute_batch(
+                "CREATE TABLE project_pins(
+                   project TEXT NOT NULL, operation TEXT NOT NULL, component TEXT NOT NULL,
+                   commit_id BLOB NOT NULL CHECK(length(commit_id)=32), tree_id BLOB NOT NULL CHECK(length(tree_id)=32),
+                   PRIMARY KEY(project,operation,component)
+                 ) WITHOUT ROWID, STRICT;
+                 PRAGMA user_version=11;"
+            ).map_err(sql_error)?;
+    }
+    Ok(())
 }
 
 fn matches_pin(c: &Connection, project: Uuid, operation: Uuid, pin: &Pin) -> io::Result<bool> {

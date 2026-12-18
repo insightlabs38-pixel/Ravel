@@ -47,35 +47,7 @@ impl Repository {
         crate::journal::ensure_idle(&db)?;
         let active = crate::workspace::active_branch(&db)?;
         drop(db);
-        let mut entries = Vec::new();
-        let root = Dir::open_ambient_dir(&self.info().root, ambient_authority())?;
-        for path in paths.into_iter().collect::<BTreeSet<_>>() {
-            checked_location(&self.info().root, &path)?;
-            let file = root.open(path.to_native())?.into_std();
-            let before = file.metadata()?;
-            if !before.is_file() {
-                return invalid("only ordinary files can be staged in this version");
-            }
-            let handle = same_file::Handle::from_file(file.try_clone()?)?;
-            let id = self.pool().put_blob(&file, before.len())?;
-            let after = file.metadata()?;
-            let final_path = checked_location(&self.info().root, &path)?;
-            if same_file::Handle::from_path(&final_path)? != handle
-                || before.len() != after.len()
-                || before.modified()? != after.modified()?
-                || mode(&before) != mode(&after)
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("{} changed while it was staged", path.as_str()),
-                ));
-            }
-            entries.push(StagedEntry {
-                path,
-                mode: mode(&before),
-                id,
-            });
-        }
+        let entries = self.capture_paths(paths)?;
         if entries.is_empty() {
             return invalid("at least one explicit file is required");
         }
@@ -114,6 +86,39 @@ impl Repository {
             bump(&txn)?;
         }
         txn.commit().map_err(sql_error)?;
+        Ok(entries)
+    }
+
+    pub(crate) fn capture_paths(&self, paths: Vec<RepoPath>) -> io::Result<Vec<StagedEntry>> {
+        let mut entries = Vec::new();
+        let root = Dir::open_ambient_dir(&self.info().root, ambient_authority())?;
+        for path in paths.into_iter().collect::<BTreeSet<_>>() {
+            checked_location(&self.info().root, &path)?;
+            let file = root.open(path.to_native())?.into_std();
+            let before = file.metadata()?;
+            if !before.is_file() {
+                return invalid("only ordinary files can be staged in this version");
+            }
+            let handle = same_file::Handle::from_file(file.try_clone()?)?;
+            let id = self.pool().put_blob(&file, before.len())?;
+            let after = file.metadata()?;
+            let final_path = checked_location(&self.info().root, &path)?;
+            if same_file::Handle::from_path(&final_path)? != handle
+                || before.len() != after.len()
+                || before.modified()? != after.modified()?
+                || mode(&before) != mode(&after)
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("{} changed while it was staged", path.as_str()),
+                ));
+            }
+            entries.push(StagedEntry {
+                path,
+                mode: mode(&before),
+                id,
+            });
+        }
         Ok(entries)
     }
 
@@ -227,7 +232,7 @@ pub(crate) fn migrate(txn: &Transaction<'_>) -> io::Result<()> {
             CREATE TABLE index_clock(singleton INTEGER PRIMARY KEY CHECK(singleton=1), generation INTEGER NOT NULL) STRICT;
             INSERT INTO index_clock VALUES(1,0);",
         ).map_err(sql_error)?,
-        2..=11 => (),
+        2..=12 => (),
         _ => return invalid("unknown index schema"),
     }
     if schema < 3 {
@@ -243,7 +248,7 @@ pub(crate) fn migrate(txn: &Transaction<'_>) -> io::Result<()> {
 pub(crate) fn existing_generation(c: &Connection) -> io::Result<i64> {
     match version(c)? {
         1 => Ok(0),
-        2..=11 => generation(c),
+        2..=12 => generation(c),
         _ => invalid("unknown index schema"),
     }
 }
@@ -251,7 +256,7 @@ pub(crate) fn existing_generation(c: &Connection) -> io::Result<i64> {
 pub(crate) fn removals(c: &Connection) -> io::Result<Vec<RepoPath>> {
     match version(c)? {
         1 | 2 => return Ok(Vec::new()),
-        3..=11 => (),
+        3..=12 => (),
         _ => return invalid("unknown index schema"),
     }
     let mut query = c
@@ -290,7 +295,7 @@ pub(crate) fn bump(txn: &Transaction<'_>) -> io::Result<()> {
 pub(crate) fn snapshot(c: &Connection) -> io::Result<(i64, Vec<StagedEntry>)> {
     match version(c)? {
         1 => return Ok((0, Vec::new())),
-        2..=11 => (),
+        2..=12 => (),
         _ => return invalid("unknown index schema"),
     }
     let clock = generation(c)?;

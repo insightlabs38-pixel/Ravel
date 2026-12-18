@@ -40,6 +40,7 @@ pub struct Verification {
     pub pending_merge: Option<Uuid>,
     pub retained_roots: usize,
     pub project_pins: usize,
+    pub change_revisions: usize,
     pub objects: VerifiedObjects,
 }
 
@@ -239,6 +240,26 @@ impl Repository {
                 root(&mut roots, Kind::Commit, commit)?;
             }
         }
+        let mut change_revisions = 0;
+        if version >= 12 {
+            let mut q = tx
+                .prepare("SELECT base,proposed FROM change_revisions")
+                .map_err(sql_error)?;
+            let mut rows = q.query([]).map_err(sql_error)?;
+            while let Some(row) = rows.next().map_err(sql_error)? {
+                change_revisions += 1;
+                if change_revisions > OBJECT_BUDGET {
+                    return Err(invalid("too many retained Change revisions"));
+                }
+                for column in [0, 1] {
+                    root(
+                        &mut roots,
+                        Kind::Commit,
+                        decode_id(row.get(column).map_err(sql_error)?)?,
+                    )?;
+                }
+            }
+        }
         tx.commit().map_err(sql_error)?;
         let retained_roots = roots.len() - before_retention;
         let mut roots: Vec<_> = roots.into_iter().collect();
@@ -254,6 +275,7 @@ impl Repository {
             pending_merge,
             retained_roots,
             project_pins,
+            change_revisions,
             objects,
         })
     }

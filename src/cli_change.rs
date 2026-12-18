@@ -1,0 +1,180 @@
+use clap::Subcommand;
+use ravel::{
+    changes::{Change, ChangeRevision, RevisionCapture},
+    object::ObjectId,
+    path::RepoPath,
+    selector::Revision,
+};
+use serde_json::{Value, json};
+use std::io::{self, Write};
+
+#[derive(Subcommand)]
+pub(super) enum ChangeCommand {
+    /// Create a named logical Change at an exact base commit.
+    Create {
+        name: String,
+        #[arg(long)]
+        description: String,
+        #[arg(long, default_value = "@")]
+        from: Revision,
+    },
+    /// Capture selected worktree paths directly, without touching the index.
+    Revise {
+        change: String,
+        #[arg(long)]
+        path: Vec<RepoPath>,
+        #[arg(long)]
+        remove: Vec<RepoPath>,
+        #[arg(long)]
+        expect: Option<ObjectId>,
+        #[arg(long, short)]
+        message: String,
+        #[arg(long)]
+        author_name: Option<String>,
+        #[arg(long)]
+        author_email: Option<String>,
+    },
+    /// Inspect the current immutable revision of one Change.
+    Show { change: String },
+    /// List retained revisions, newest first.
+    Log {
+        change: String,
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
+    /// List named Changes.
+    List {
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
+    /// Rename a Change without changing its identity or revisions.
+    Rename { change: String, name: String },
+    /// Compare two immutable revisions in one logical Change.
+    Compare { left: ObjectId, right: ObjectId },
+}
+
+pub(super) fn run(cli: &crate::Cli, command: &ChangeCommand) -> io::Result<()> {
+    let repo = crate::repository_at(cli)?;
+    let mut out = io::stdout().lock();
+    match command {
+        ChangeCommand::Create {
+            name,
+            description,
+            from,
+        } => show(cli, &mut out, &repo.create_change(name, description, from)?),
+        ChangeCommand::Show { change } => show(cli, &mut out, &repo.change(change)?),
+        ChangeCommand::Rename { change, name } => {
+            show(cli, &mut out, &repo.rename_change(change, name)?)
+        }
+        ChangeCommand::Revise {
+            change,
+            path,
+            remove,
+            expect,
+            message,
+            author_name,
+            author_email,
+        } => {
+            let expected = match expect {
+                Some(id) => *id,
+                None => repo.change(change)?.current.id,
+            };
+            let author = crate::identity(author_name.as_deref(), author_email.as_deref())?;
+            let revision = repo.revise_change(
+                change,
+                RevisionCapture {
+                    include: path.clone(),
+                    remove: remove.clone(),
+                    author,
+                    message: message.clone(),
+                    expected,
+                },
+            )?;
+            if cli.json {
+                writeln!(
+                    out,
+                    "{}",
+                    json!({"schema":1,"revision":revision_json(&revision)})
+                )
+            } else {
+                writeln!(
+                    out,
+                    "Change {} revision {} proposes {}",
+                    revision.change, revision.id, revision.proposed
+                )
+            }
+        }
+        ChangeCommand::List { limit } => {
+            let rows = repo.changes(*limit)?;
+            if cli.json {
+                writeln!(
+                    out,
+                    "{}",
+                    json!({"schema":1,"changes":rows.iter().map(change_json).collect::<Vec<_>>()})
+                )
+            } else {
+                for row in rows {
+                    writeln!(out, "{} {} at {}", row.id, row.name, row.current.id)?;
+                }
+                Ok(())
+            }
+        }
+        ChangeCommand::Log { change, limit } => {
+            let rows = repo.change_log(change, *limit)?;
+            if cli.json {
+                writeln!(
+                    out,
+                    "{}",
+                    json!({"schema":1,"revisions":rows.iter().map(revision_json).collect::<Vec<_>>()})
+                )
+            } else {
+                for row in rows {
+                    writeln!(out, "{} proposes {}", row.id, row.proposed)?;
+                }
+                Ok(())
+            }
+        }
+        ChangeCommand::Compare { left, right } => {
+            let left = repo.change_revision(*left)?;
+            let right = repo.change_revision(*right)?;
+            if left.change != right.change {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "compare expects revisions of the same Change",
+                ));
+            }
+            let paths = repo.diff_commit(Some(left.proposed), right.proposed, false)?;
+            if cli.json {
+                writeln!(
+                    out,
+                    "{}",
+                    json!({"schema":1,"left":left.id.to_string(),"right":right.id.to_string(),"paths":paths})
+                )
+            } else {
+                for path in paths {
+                    writeln!(out, "{:?} {}", path.kind, path.path.escape_debug())?;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+fn show(cli: &crate::Cli, out: &mut impl Write, change: &Change) -> io::Result<()> {
+    if cli.json {
+        writeln!(out, "{}", json!({"schema":1,"change":change_json(change)}))
+    } else {
+        writeln!(
+            out,
+            "{} ({})\nRevision {} proposes {}",
+            change.name, change.id, change.current.id, change.current.proposed
+        )
+    }
+}
+fn change_json(change: &Change) -> Value {
+    json!({"id":change.id,"name":change.name,"current":revision_json(&change.current)})
+}
+fn revision_json(revision: &ChangeRevision) -> Value {
+    json!({"id":revision.id.to_string(),"change":revision.change,
+        "previous":revision.previous.map(|id|id.to_string()),"base":revision.base.to_string(),
+        "proposed":revision.proposed.to_string(),"description":revision.description})
+}

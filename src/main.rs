@@ -1,3 +1,4 @@
+mod cli_change;
 mod cli_project;
 mod cli_snapshot;
 
@@ -123,6 +124,11 @@ enum Command {
         revision: ravel::selector::Revision,
         #[arg(long)]
         into: PathBuf,
+    },
+    /// Manage stable logical Changes independently of the staged index.
+    Change {
+        #[command(subcommand)]
+        command: cli_change::ChangeCommand,
     },
     /// Coordinate independent native repositories in a Project.
     Project {
@@ -308,6 +314,7 @@ fn main() -> ExitCode {
         Command::Op { command } => operation(&cli, command),
         Command::Git { command } => git_exchange(&cli, command),
         Command::Project { command } => cli_project::run(&cli, command),
+        Command::Change { command } => cli_change::run(&cli, command),
         Command::Materialize { revision, into } => materialize(&cli, revision, into),
         Command::Reflog { branch, limit } => reflog(&cli, branch.as_ref(), *limit),
         Command::Tag(args) => tag(&cli, args),
@@ -338,6 +345,7 @@ fn main() -> ExitCode {
         Command::Op { .. } => "OPERATION",
         Command::Git { .. } => "GIT_EXCHANGE",
         Command::Project { .. } => "PROJECT",
+        Command::Change { .. } => "CHANGE",
         Command::Materialize { .. } => "MATERIALIZE",
         Command::Reflog { .. } => "REFLOG",
         Command::Show { .. } => "SHOW",

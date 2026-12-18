@@ -74,23 +74,11 @@ impl Repository {
         if entries.is_empty() && removed.is_empty() {
             return invalid("nothing is staged");
         }
-        let mut edit = TreeEdit::default();
-        for item in entries {
-            edit.place(item.path.as_str(), Edit::File(item.mode, item.id))?;
-        }
-        for path in removed {
-            edit.place(path.as_str(), Edit::Delete)?;
-        }
         let base = previous
             .map(|id| load_commit(self, id))
             .transpose()?
             .map(|c| c.root);
-        let root = match merge_tree(self, base, edit)? {
-            Some(id) => id,
-            None => self
-                .pool()
-                .put_metadata(&MetadataObject::Tree(Vec::new()))?,
-        };
+        let root = self.edit_tree(base, entries, removed)?;
         if Some(root) == base {
             return invalid("the staged tree matches the current commit");
         }
@@ -133,6 +121,25 @@ impl Repository {
         )?;
         txn.commit().map_err(sql_error)?;
         Ok(id)
+    }
+
+    pub(crate) fn edit_tree(
+        &self,
+        base: Option<ObjectId>,
+        entries: Vec<index::StagedEntry>,
+        removed: Vec<crate::path::RepoPath>,
+    ) -> io::Result<ObjectId> {
+        let mut edit = TreeEdit::default();
+        for item in entries {
+            edit.place(item.path.as_str(), Edit::File(item.mode, item.id))?;
+        }
+        for path in removed {
+            edit.place(path.as_str(), Edit::Delete)?;
+        }
+        match merge_tree(self, base, edit)? {
+            Some(id) => Ok(id),
+            None => self.pool().put_metadata(&MetadataObject::Tree(Vec::new())),
+        }
     }
 
     #[cfg(unix)]
