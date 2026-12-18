@@ -1,0 +1,53 @@
+use serde::Serialize;
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+};
+
+#[derive(Debug, PartialEq, Eq, Serialize)]
+pub struct Roots {
+    pub repository: Option<PathBuf>,
+    pub project: Option<PathBuf>,
+}
+
+impl Roots {
+    /// Discover each domain independently. A project may contain several repositories.
+    pub fn discover(start: &Path) -> io::Result<Self> {
+        let anchor = fs::canonicalize(start)?;
+        if !anchor.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "start path is not a directory",
+            ));
+        }
+        let mut roots = Self {
+            repository: None,
+            project: None,
+        };
+        for dir in anchor.ancestors() {
+            if roots.repository.is_none() && marker(dir, ".ravel")? {
+                roots.repository = Some(dir.to_owned());
+            }
+            if roots.project.is_none() && marker(dir, ".ravel-project")? {
+                roots.project = Some(dir.to_owned());
+            }
+            if roots.repository.is_some() && roots.project.is_some() {
+                break;
+            }
+        }
+        Ok(roots)
+    }
+}
+
+fn marker(dir: &Path, name: &str) -> io::Result<bool> {
+    let path = dir.join(name);
+    match fs::symlink_metadata(&path) {
+        Ok(meta) if meta.is_dir() => Ok(true),
+        Ok(_) => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{} is not an ordinary metadata directory", path.display()),
+        )),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(io::Error::new(e.kind(), format!("{}: {e}", path.display()))),
+    }
+}
