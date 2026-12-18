@@ -1,3 +1,4 @@
+# Requalify non-main imported HEAD on fresh runners.
 # Qualification point: standalone source snapshots and local Git exchange.
 name: Portability smoke
 on:

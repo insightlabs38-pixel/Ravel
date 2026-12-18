@@ -98,7 +98,8 @@ fn packed_git_round_trip_preserves_exact_refs_ordered_merge_parents_and_metadata
     git(&from, &["add", "topic-file"]);
     git(&from, &["commit", "-m", "topic change"]);
     let right = git(&from, &["rev-parse", "HEAD"]);
-    git(&from, &["switch", "main"]);
+    git(&from, &["branch", "-m", "main", "trunk"]);
+    git(&from, &["switch", "trunk"]);
     git(&from, &["merge", "--no-ff", "--no-edit", "topic"]);
     let merged = git(&from, &["rev-parse", "HEAD"]);
     git(&from, &["tag", "-a", "v1", "-m", "release notes"]);
@@ -116,7 +117,7 @@ fn packed_git_round_trip_preserves_exact_refs_ordered_merge_parents_and_metadata
             into.to_str().unwrap(),
         ],
     );
-    assert_eq!(result["import"]["head"], "main");
+    assert_eq!(result["import"]["head"], "trunk");
     assert_eq!(result["import"]["branches"], 2);
     assert_eq!(result["import"]["tags"], 2);
     assert!(!into.join("topic-file").exists());
@@ -167,7 +168,7 @@ fn packed_git_round_trip_preserves_exact_refs_ordered_merge_parents_and_metadata
         &into,
         &["git", "export", "--into", exported.to_str().unwrap()],
     );
-    assert_eq!(export["export"]["head"], "main");
+    assert_eq!(export["export"]["head"], "trunk");
     assert_eq!(git(&exported, &["show-ref", "--heads", "--tags"]), refs);
     assert_eq!(git(&exported, &["rev-parse", "HEAD"]), merged);
     git(&exported, &["fsck", "--full", "--strict"]);

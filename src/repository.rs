@@ -209,8 +209,11 @@ fn load_info(c: &Connection, root: PathBuf, pool_id: Uuid) -> io::Result<Reposit
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .map_err(sql_error)?;
-    if parse_uuid(&bound)? != pool_id || default_branch != DEFAULT_BRANCH {
-        return invalid("repository metadata does not match its private pool or branch baseline");
+    if parse_uuid(&bound)? != pool_id || default_branch.parse::<crate::refs::BranchName>().is_err()
+    {
+        return invalid(
+            "repository metadata has a mismatched private pool or invalid default branch",
+        );
     }
     Ok(RepositoryInfo {
         id: parse_uuid(&id)?,

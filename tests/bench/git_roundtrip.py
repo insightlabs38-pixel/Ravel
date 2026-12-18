@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Time local Gitoxide import/export and independently compare the refs.
-Requires git and GNU time. Pass a local repository, or use the seeded fixture.
+Requires Git and Linux wait4. Pass a local repository, or use the seeded fixture.
 """
 import argparse
 import json
@@ -9,6 +9,7 @@ from pathlib import Path
 import random
 import subprocess
 import tempfile
+import time
 
 
 def run(args, directory=None, env=None):
@@ -51,11 +52,19 @@ def make_fixture(path, commits):
 
 
 def timed(binary, args, root, label):
-    receipt = root / f"{label}.time"
-    output = run(["/usr/bin/time", "-f", "%e %M", "-o", receipt,
-                  binary, "--json", *args])
-    elapsed, rss = receipt.read_text().split()
-    return {"seconds": float(elapsed), "peak_kib": int(rss), **json.loads(output)}
+    if not hasattr(os, "wait4"):
+        raise RuntimeError("benchmark requires Linux wait4 resource accounting")
+    receipt = root / f"{label}.json"
+    with receipt.open("w+") as output:
+        start = time.perf_counter()
+        child = subprocess.Popen([str(arg) for arg in (binary, "--json", *args)], stdout=output)
+        _, status, accounting = os.wait4(child.pid, 0)
+        child.returncode = os.waitstatus_to_exitcode(status)
+        elapsed = time.perf_counter() - start
+        output.seek(0)
+        if child.returncode:
+            raise subprocess.CalledProcessError(child.returncode, child.args)
+        return {"seconds": round(elapsed, 4), "peak_kib": accounting.ru_maxrss, **json.load(output)}
 
 
 def main():
@@ -74,7 +83,7 @@ def main():
         if not args.git_source:
             make_fixture(source, args.commits)
         refs = run(["git", "-C", source, "show-ref", "--heads", "--tags"])
-        count = int(run(["git", "-C", source, "rev-list", "--all", "--count"]))
+        count = int(run(["git", "-C", source, "rev-list", "--branches", "--tags", "--count"]))
         receipts = []
         for i in range(args.rounds):
             native = root / f"native-{i}"
