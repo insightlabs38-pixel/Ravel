@@ -2,6 +2,7 @@ use crate::{
     format::Mode,
     object::ObjectId,
     path::RepoPath,
+    refs::{BranchName, read_branch},
     repository::{Repository, database, sql_error},
 };
 use cap_std::{ambient_authority, fs::Dir};
@@ -88,6 +89,14 @@ impl Repository {
                 )
                 .map_err(sql_error)?;
         }
+        for item in &entries {
+            changed += txn
+                .execute(
+                    "DELETE FROM staged_removals WHERE path=?1",
+                    [item.path.as_str()],
+                )
+                .map_err(sql_error)?;
+        }
         if changed != 0 {
             bump(&txn)?;
         }
@@ -99,22 +108,136 @@ impl Repository {
         let c = database(&self.info().root.join(".ravel"), false)?;
         snapshot(&c).map(|(_, rows)| rows)
     }
+    /// Remove tracked entries from the next commit, never the working tree.
+    pub fn stage_removals(
+        &self,
+        branch: &BranchName,
+        paths: Vec<RepoPath>,
+    ) -> io::Result<Vec<RepoPath>> {
+        let paths: Vec<_> = paths
+            .into_iter()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        if paths.is_empty() {
+            return invalid("at least one tracked path is required");
+        }
+        let mut c = database(&self.info().root.join(".ravel"), false)?;
+        let read = c.transaction().map_err(sql_error)?;
+        let base = read_branch(&read, branch)?;
+        let epoch = existing_generation(&read)?;
+        read.commit().map_err(sql_error)?;
+        let files = self.tree_files(base)?;
+        for path in &paths {
+            if !files.contains_key(path) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("{} is not tracked by the current commit", path.as_str()),
+                ));
+            }
+        }
+        let txn = c
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sql_error)?;
+        if read_branch(&txn, branch)? != base || existing_generation(&txn)? != epoch {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "branch or staged index changed; inspect before retrying",
+            ));
+        }
+        migrate(&txn)?;
+        let mut changed = 0;
+        for path in &paths {
+            changed += txn
+                .execute("DELETE FROM staged WHERE path=?1", [path.as_str()])
+                .map_err(sql_error)?;
+            changed += txn
+                .execute(
+                    "INSERT OR IGNORE INTO staged_removals VALUES(?1)",
+                    [path.as_str()],
+                )
+                .map_err(sql_error)?;
+        }
+        if changed != 0 {
+            bump(&txn)?;
+        }
+        txn.commit().map_err(sql_error)?;
+        Ok(paths)
+    }
+
+    /// Remove selected paths from the index without touching their files.
+    pub fn unstage(&self, paths: Vec<RepoPath>) -> io::Result<usize> {
+        if paths.is_empty() {
+            return invalid("at least one explicit path is required");
+        }
+        let mut c = database(&self.info().root.join(".ravel"), false)?;
+        let txn = c
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sql_error)?;
+        migrate(&txn)?;
+        let mut changed = 0;
+        for path in paths {
+            changed += txn
+                .execute("DELETE FROM staged WHERE path=?1", [path.as_str()])
+                .map_err(sql_error)?;
+            changed += txn
+                .execute("DELETE FROM staged_removals WHERE path=?1", [path.as_str()])
+                .map_err(sql_error)?;
+        }
+        if changed != 0 {
+            bump(&txn)?;
+        }
+        txn.commit().map_err(sql_error)?;
+        Ok(changed)
+    }
 }
 
 pub(crate) fn migrate(txn: &Transaction<'_>) -> io::Result<()> {
-    match version(txn)? {
+    let schema = version(txn)?;
+    match schema {
         1 => txn.execute_batch(
             "CREATE TABLE staged (
                 path TEXT PRIMARY KEY, mode INTEGER NOT NULL CHECK(mode IN (1,2)),
                 object_id BLOB NOT NULL CHECK(length(object_id)=32)
             ) WITHOUT ROWID, STRICT;
             CREATE TABLE index_clock(singleton INTEGER PRIMARY KEY CHECK(singleton=1), generation INTEGER NOT NULL) STRICT;
-            INSERT INTO index_clock VALUES(1,0);
-            PRAGMA user_version = 2;",
-        ).map_err(sql_error),
-        2 => Ok(()),
+            INSERT INTO index_clock VALUES(1,0);",
+        ).map_err(sql_error)?,
+        2 | 3 => (),
+        _ => return invalid("unknown index schema"),
+    }
+    if schema < 3 {
+        txn.execute_batch(
+            "CREATE TABLE staged_removals(path TEXT PRIMARY KEY) WITHOUT ROWID, STRICT;
+             PRAGMA user_version=3;",
+        )
+        .map_err(sql_error)?;
+    }
+    Ok(())
+}
+
+fn existing_generation(c: &Connection) -> io::Result<i64> {
+    match version(c)? {
+        1 => Ok(0),
+        2 | 3 => generation(c),
         _ => invalid("unknown index schema"),
     }
+}
+
+pub(crate) fn removals(c: &Connection) -> io::Result<Vec<RepoPath>> {
+    match version(c)? {
+        1 | 2 => return Ok(Vec::new()),
+        3 => (),
+        _ => return invalid("unknown index schema"),
+    }
+    let mut query = c
+        .prepare("SELECT path FROM staged_removals ORDER BY path")
+        .map_err(sql_error)?;
+    let rows = query
+        .query_map([], |r| r.get::<_, String>(0))
+        .map_err(sql_error)?;
+    rows.map(|row| row.map_err(sql_error)?.parse().map_err(io::Error::other))
+        .collect()
 }
 
 fn version(c: &Connection) -> io::Result<u32> {
@@ -143,7 +266,7 @@ pub(crate) fn bump(txn: &Transaction<'_>) -> io::Result<()> {
 pub(crate) fn snapshot(c: &Connection) -> io::Result<(i64, Vec<StagedEntry>)> {
     match version(c)? {
         1 => return Ok((0, Vec::new())),
-        2 => (),
+        2 | 3 => (),
         _ => return invalid("unknown index schema"),
     }
     let clock = generation(c)?;

@@ -13,11 +13,12 @@ struct TreeEdit(BTreeMap<Vec<u8>, Edit>);
 
 enum Edit {
     File(Mode, ObjectId),
+    Delete,
     Directory(TreeEdit),
 }
 
 impl TreeEdit {
-    fn place(&mut self, path: &str, mode: Mode, id: ObjectId) -> io::Result<()> {
+    fn place(&mut self, path: &str, edit: Edit) -> io::Result<()> {
         let parts: Vec<_> = path.split('/').collect();
         if parts.len() > 256 {
             return invalid("staged path exceeds 256 components");
@@ -33,14 +34,12 @@ impl TreeEdit {
                 .or_insert_with(|| Edit::Directory(TreeEdit::default()))
             {
                 Edit::Directory(child) => at = child,
-                Edit::File(_, _) => return invalid("staged paths conflict as file and directory"),
+                Edit::File(_, _) | Edit::Delete => {
+                    return invalid("staged paths conflict as file and directory");
+                }
             }
         }
-        if at
-            .0
-            .insert(name.as_bytes().to_owned(), Edit::File(mode, id))
-            .is_some()
-        {
+        if at.0.insert(name.as_bytes().to_owned(), edit).is_some() {
             return invalid("staged paths conflict as file and directory");
         }
         Ok(())
@@ -63,19 +62,28 @@ impl Repository {
         let snapshot = db.transaction().map_err(sql_error)?;
         let previous = read_branch(&snapshot, branch)?;
         let (generation, entries) = index::snapshot(&snapshot)?;
+        let removed = index::removals(&snapshot)?;
         snapshot.commit().map_err(sql_error)?;
-        if entries.is_empty() {
+        if entries.is_empty() && removed.is_empty() {
             return invalid("nothing is staged");
         }
         let mut edit = TreeEdit::default();
         for item in entries {
-            edit.place(item.path.as_str(), item.mode, item.id)?;
+            edit.place(item.path.as_str(), Edit::File(item.mode, item.id))?;
+        }
+        for path in removed {
+            edit.place(path.as_str(), Edit::Delete)?;
         }
         let base = previous
             .map(|id| load_commit(self, id))
             .transpose()?
             .map(|c| c.root);
-        let root = merge_tree(self, base, edit)?;
+        let root = match merge_tree(self, base, edit)? {
+            Some(id) => id,
+            None => self
+                .pool()
+                .put_metadata(&MetadataObject::Tree(Vec::new()))?,
+        };
         if Some(root) == base {
             return invalid("the staged tree matches the current commit");
         }
@@ -97,7 +105,8 @@ impl Repository {
             ));
         }
         install_branch(&txn, branch, id)?;
-        txn.execute("DELETE FROM staged", []).map_err(sql_error)?;
+        txn.execute_batch("DELETE FROM staged; DELETE FROM staged_removals;")
+            .map_err(sql_error)?;
         index::bump(&txn)?;
         txn.commit().map_err(sql_error)?;
         Ok(id)
@@ -147,7 +156,7 @@ fn merge_tree(
     repo: &Repository,
     existing: Option<ObjectId>,
     edit: TreeEdit,
-) -> io::Result<ObjectId> {
+) -> io::Result<Option<ObjectId>> {
     let mut result = BTreeMap::new();
     if let Some(id) = existing {
         match repo.pool().get_metadata(id, Kind::Tree)? {
@@ -162,6 +171,13 @@ fn merge_tree(
     for (name, change) in edit.0 {
         let old = result.get(&name).copied();
         let next = match change {
+            Edit::Delete => {
+                if matches!(old, None | Some((Mode::Directory, _))) {
+                    return invalid("index removal no longer names a tracked file");
+                }
+                result.remove(&name);
+                continue;
+            }
             Edit::File(mode, id) => {
                 if matches!(old, Some((Mode::Directory, _))) {
                     return invalid("staged file would replace an existing directory");
@@ -174,17 +190,28 @@ fn merge_tree(
                     Some(_) => return invalid("staged directory would replace an existing file"),
                     None => None,
                 };
-                (Mode::Directory, merge_tree(repo, old_dir, inner)?)
+                match merge_tree(repo, old_dir, inner)? {
+                    Some(id) => (Mode::Directory, id),
+                    None => {
+                        result.remove(&name);
+                        continue;
+                    }
+                }
             }
         };
         result.insert(name, next);
     }
-    repo.pool().put_metadata(&MetadataObject::Tree(
-        result
-            .into_iter()
-            .map(|(name, (mode, child))| TreeEntry { name, mode, child })
-            .collect(),
-    ))
+    if result.is_empty() {
+        return Ok(None);
+    }
+    repo.pool()
+        .put_metadata(&MetadataObject::Tree(
+            result
+                .into_iter()
+                .map(|(name, (mode, child))| TreeEntry { name, mode, child })
+                .collect(),
+        ))
+        .map(Some)
 }
 
 fn invalid<T>(why: &'static str) -> io::Result<T> {

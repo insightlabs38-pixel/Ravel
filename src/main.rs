@@ -32,6 +32,18 @@ enum Command {
         #[arg(required = true)]
         paths: Vec<ravel::path::RepoPath>,
     },
+    /// Remove tracked paths from the next commit without deleting working files.
+    Rm {
+        #[arg(long)]
+        cached: bool,
+        #[arg(required = true)]
+        paths: Vec<ravel::path::RepoPath>,
+    },
+    /// Clear selected staged additions and removals without modifying files.
+    Unstage {
+        #[arg(required = true)]
+        paths: Vec<ravel::path::RepoPath>,
+    },
     /// Commit explicitly staged files to the initial branch.
     Commit {
         #[arg(short, long)]
@@ -59,6 +71,8 @@ fn main() -> ExitCode {
         Command::Root => print_roots(&cli),
         Command::Init => init(&cli),
         Command::Add { paths } => add(&cli, paths.clone()),
+        Command::Rm { cached, paths } => rm(&cli, *cached, paths.clone()),
+        Command::Unstage { paths } => unstage(&cli, paths.clone()),
         Command::Commit {
             message,
             author_name,
@@ -76,6 +90,8 @@ fn main() -> ExitCode {
         Command::Root => "ROOT_DISCOVERY",
         Command::Init => "REPOSITORY_INIT",
         Command::Add { .. } => "INDEX_ADD",
+        Command::Rm { .. } => "INDEX_REMOVE",
+        Command::Unstage { .. } => "INDEX_UNSTAGE",
         Command::Commit { .. } => "COMMIT",
         Command::Log { .. } => "LOG",
         Command::Status { .. } => "STATUS",
@@ -295,5 +311,45 @@ fn status(cli: &Cli, tracked_only: bool) -> io::Result<()> {
             )?;
         }
         Ok(())
+    }
+}
+
+fn rm(cli: &Cli, cached: bool, paths: Vec<ravel::path::RepoPath>) -> io::Result<()> {
+    if !cached {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "use rm --cached; worktree deletion is not implemented",
+        ));
+    }
+    let repo = repository_at(cli)?;
+    let branch = repo
+        .info()
+        .default_branch
+        .parse()
+        .map_err(io::Error::other)?;
+    let paths = repo.stage_removals(&branch, paths)?;
+    let mut out = io::stdout().lock();
+    if cli.json {
+        writeln!(
+            out,
+            "{}",
+            json!({"schema":1,"removed":paths.iter().map(ravel::path::RepoPath::as_str).collect::<Vec<_>>()})
+        )
+    } else {
+        for path in paths {
+            writeln!(out, "staged removal {}", path.as_str())?;
+        }
+        Ok(())
+    }
+}
+
+fn unstage(cli: &Cli, paths: Vec<ravel::path::RepoPath>) -> io::Result<()> {
+    let repo = repository_at(cli)?;
+    let changed = repo.unstage(paths)?;
+    let mut out = io::stdout().lock();
+    if cli.json {
+        writeln!(out, "{}", json!({"schema":1,"unstaged":changed}))
+    } else {
+        writeln!(out, "unstaged {changed} path(s)")
     }
 }

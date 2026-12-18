@@ -150,3 +150,48 @@ fn cli_init_add_commit_log_survive_new_processes_without_capturing_unstaged_file
     assert_eq!(tree[0].name, b"chosen");
     assert_eq!(tree[0].child, blob_id(b"staged"));
 }
+
+#[test]
+fn cached_removal_is_reversible_then_prunes_an_empty_subtree_on_commit() {
+    use ravel::{
+        format::{Identity, Kind, MetadataObject},
+        status::Change,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let repo = Repository::initialize(dir.path()).unwrap();
+    let main = "main".parse().unwrap();
+    let who = Identity {
+        name: b"A".to_vec(),
+        email: b"a@example.test".to_vec(),
+        seconds: 0,
+        offset_minutes: 0,
+    };
+    let nested = dir.path().join("nested");
+    fs::create_dir(&nested).unwrap();
+    let file = nested.join("a");
+    fs::write(&file, b"kept").unwrap();
+    let path = "nested/a".parse::<ravel::path::RepoPath>().unwrap();
+    repo.stage_files(vec![path.clone()]).unwrap();
+    repo.commit_staged(&main, who.clone(), b"first".to_vec())
+        .unwrap();
+    repo.stage_removals(&main, vec![path.clone()]).unwrap();
+    let state = repo.status(&main, true).unwrap();
+    assert_eq!(state[0].staged, Some(Change::Deleted));
+    assert_eq!(state[0].working, Some(Change::Untracked));
+    assert_eq!(repo.unstage(vec![path.clone()]).unwrap(), 1);
+    assert!(repo.status(&main, true).unwrap().is_empty());
+    let r = Command::new(env!("CARGO_BIN_EXE_ravel"))
+        .args(["--at"])
+        .arg(dir.path())
+        .args(["rm", "--cached", "nested/a"])
+        .output()
+        .unwrap();
+    assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+    repo.commit_staged(&main, who, b"removed".to_vec()).unwrap();
+    let log = repo.first_parent_log(&main, 1).unwrap();
+    assert_eq!(
+        repo.pool().get_metadata(log[0].1.root, Kind::Tree).unwrap(),
+        MetadataObject::Tree(vec![])
+    );
+    assert_eq!(fs::read(file).unwrap(), b"kept");
+}

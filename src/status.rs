@@ -52,6 +52,7 @@ impl Repository {
         let tx = db.transaction().map_err(sql_error)?;
         let tip = read_branch(&tx, branch)?;
         let (_, staged) = index::snapshot(&tx)?;
+        let removed: std::collections::BTreeSet<_> = index::removals(&tx)?.into_iter().collect();
         tx.commit().map_err(sql_error)?;
         let committed = self.tree_files(tip)?;
         let mut staged_by_path = BTreeMap::new();
@@ -60,11 +61,36 @@ impl Repository {
         }
         let working_root = Dir::open_ambient_dir(&self.info().root, ambient_authority())?;
         let mut entries = BTreeMap::new();
-        for path in committed.keys().chain(staged_by_path.keys()) {
+        for path in committed
+            .keys()
+            .chain(staged_by_path.keys())
+            .chain(removed.iter())
+        {
             if entries.contains_key(path) {
                 continue;
             }
             let baseline = committed.get(path).copied();
+            if removed.contains(path) {
+                match working_root.symlink_metadata(path.to_native()) {
+                    Ok(_) => {
+                        entries.insert(
+                            path.clone(),
+                            (
+                                Some(Change::Deleted),
+                                untracked.then_some(Change::Untracked),
+                            ),
+                        );
+                    }
+                    Err(e)
+                        if e.kind() == io::ErrorKind::NotFound
+                            || e.kind() == io::ErrorKind::NotADirectory =>
+                    {
+                        entries.insert(path.clone(), (Some(Change::Deleted), None));
+                    }
+                    Err(e) => return Err(e),
+                }
+                continue;
+            }
             let indexed = staged_by_path.get(path).copied();
             let staged_change = match (baseline, indexed) {
                 (None, Some(_)) => Some(Change::Added),
