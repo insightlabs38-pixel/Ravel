@@ -40,3 +40,40 @@ impl ObjectPrefix {
         self.0.len() == 64
     }
 }
+
+use crate::{object::ObjectId, refs::BranchName};
+
+/// Initial shared revision syntax. Explicit branch: disambiguates a branch
+/// whose name is also a full hexadecimal object ID.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Revision {
+    Branch(BranchName),
+    Commit(ObjectId),
+}
+
+impl FromStr for Revision {
+    type Err = std::io::Error;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        let invalid = |message| std::io::Error::new(std::io::ErrorKind::InvalidInput, message);
+        if let Some(id) = value.strip_prefix("commit:") {
+            return id
+                .parse()
+                .map(Self::Commit)
+                .map_err(|_| invalid("commit: requires a full object ID"));
+        }
+        if let Some(name) = value.strip_prefix("branch:") {
+            return name
+                .parse()
+                .map(Self::Branch)
+                .map_err(|_| invalid("invalid branch name"));
+        }
+        if let Ok(id) = value.parse::<ObjectId>() {
+            return Ok(Self::Commit(id));
+        }
+        value
+            .parse()
+            .map(Self::Branch)
+            .map_err(|_| invalid("expected a branch or full commit ID"))
+    }
+}

@@ -5,6 +5,7 @@ use crate::{
     refs::BranchName,
     repository::Repository,
 };
+use cap_fs_ext::DirExt;
 use cap_std::{
     ambient_authority,
     fs::{Dir, OpenOptions},
@@ -117,8 +118,7 @@ pub(crate) fn open_parent(mut current: Dir, path: &str) -> io::Result<Dir> {
 }
 
 pub(crate) fn open_directory(current: Dir, component: &str) -> io::Result<Dir> {
-    let fd = current.into_std_file();
-    cap_primitives::fs::open_dir_nofollow(&fd, Path::new(component)).map(Dir::from_std_file)
+    current.open_dir_nofollow(Path::new(component))
 }
 
 fn ensure_supported(mode: Mode) -> io::Result<()> {

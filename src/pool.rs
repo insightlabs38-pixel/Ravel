@@ -44,7 +44,7 @@ impl LoosePool {
         limit(len)?;
         let mut staging = NamedTempFile::new_in(&self.objects)?;
         staging.write_all(&header(BLOB_KIND, RAW, len, len))?;
-        let id = transfer(&mut source, staging.as_file_mut(), len)?;
+        let id = copy_hashed(&mut source, staging.as_file_mut(), len)?;
         staging.as_file_mut().sync_all()?;
         staging.as_file_mut().rewind()?;
         verify_blob_bytes(staging.as_file_mut(), id, &mut io::sink())?;
@@ -186,7 +186,7 @@ fn envelope(file: &mut File, kind: Kind, limit: u64) -> io::Result<(u8, u64, u64
 
 fn verify_blob_bytes(file: &mut File, expected: ObjectId, dst: &mut impl Write) -> io::Result<()> {
     let (_, decoded, _) = envelope(file, Kind::Blob, MAX_BLOB)?;
-    if transfer(file, dst, decoded)? != expected {
+    if copy_hashed(file, dst, decoded)? != expected {
         return invalid("blob bytes do not match their object identity");
     }
     Ok(())
@@ -223,7 +223,11 @@ fn format_error(error: crate::format::FormatError) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, error)
 }
 
-fn transfer(source: &mut impl Read, dst: &mut impl Write, size: u64) -> io::Result<ObjectId> {
+pub(crate) fn copy_hashed(
+    source: &mut impl Read,
+    dst: &mut impl Write,
+    size: u64,
+) -> io::Result<ObjectId> {
     let mut hash = blob_hasher(size);
     let mut buffer = [0; 64 * 1024];
     let mut left = size;

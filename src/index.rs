@@ -336,7 +336,7 @@ fn checked_location(root: &Path, path: &RepoPath) -> io::Result<PathBuf> {
 }
 
 #[cfg(unix)]
-fn mode(meta: &Metadata) -> Mode {
+pub(crate) fn mode(meta: &Metadata) -> Mode {
     use std::os::unix::fs::PermissionsExt;
     if meta.permissions().mode() & 0o111 != 0 {
         Mode::Executable
@@ -346,7 +346,7 @@ fn mode(meta: &Metadata) -> Mode {
 }
 
 #[cfg(not(unix))]
-fn mode(_: &Metadata) -> Mode {
+pub(crate) fn mode(_: &Metadata) -> Mode {
     Mode::File
 }
 

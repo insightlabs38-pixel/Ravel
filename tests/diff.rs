@@ -1,0 +1,156 @@
+use serde_json::Value;
+use std::{fs, path::Path, process::Command};
+
+fn call(root: &Path, args: &[&str], success: bool) -> std::process::Output {
+    let output = Command::new(env!("CARGO_BIN_EXE_ravel"))
+        .arg("--json")
+        .arg("--at")
+        .arg(root)
+        .args(args)
+        .output()
+        .unwrap();
+    assert_eq!(
+        output.status.success(),
+        success,
+        "{args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    output
+}
+
+fn json(root: &Path, args: &[&str]) -> Value {
+    serde_json::from_slice(&call(root, args, true).stdout).unwrap()
+}
+
+fn commit(root: &Path, message: &str) -> String {
+    json(
+        root,
+        &[
+            "commit",
+            "--author-name",
+            "A",
+            "--author-email",
+            "a@example.test",
+            "-m",
+            message,
+        ],
+    )["commit"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+#[test]
+fn cli_diff_separates_worktree_index_and_exact_revisions() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    json(root, &["init"]);
+    fs::write(root.join("file"), b"keep\nbase\n").unwrap();
+    fs::write(root.join("rename-from"), b"unique\n").unwrap();
+    fs::write(root.join("binary"), b"\0a").unwrap();
+    json(root, &["add", "file", "rename-from", "binary"]);
+    let first = commit(root, "first");
+    json(root, &["branch", "baseline"]);
+    fs::write(root.join("file"), b"keep\nstaged\n").unwrap();
+    fs::rename(root.join("rename-from"), root.join("rename-to")).unwrap();
+    fs::write(root.join("binary"), b"\0b").unwrap();
+    json(root, &["rm", "--cached", "rename-from"]);
+    json(root, &["add", "file", "rename-to", "binary"]);
+    fs::write(root.join("file"), b"keep\nworking\n").unwrap();
+    fs::write(root.join("untracked"), b"untracked").unwrap();
+
+    let working = json(root, &["diff"]);
+    assert_eq!(working["paths"].as_array().unwrap().len(), 1);
+    let f = &working["paths"][0];
+    assert_eq!(f["path"], "file");
+    assert_eq!(f["text"]["edits"][0]["text"], "staged\n");
+    assert_eq!(f["text"]["edits"][1]["text"], "working\n");
+    assert_eq!(f["text"]["edits"][0]["line"], 2);
+    assert_eq!(f["text"]["edits"][1]["line"], 2);
+
+    let staged = json(root, &["diff", "--staged"]);
+    assert_eq!(staged["paths"].as_array().unwrap().len(), 3);
+    assert_eq!(staged["paths"][0]["text"]["kind"], "binary");
+    assert!(staged["paths"][0]["text"]["inserted"].is_null());
+    assert_eq!(staged["paths"][1]["text"]["edits"][0]["text"], "base\n");
+    assert_eq!(staged["paths"][1]["text"]["edits"][1]["text"], "staged\n");
+    assert_eq!(staged["paths"][2]["kind"], "rename");
+    assert_eq!(staged["paths"][2]["prior_path"], "rename-from");
+    assert_eq!(staged["paths"][2]["path"], "rename-to");
+    let second = commit(root, "second");
+    assert_eq!(
+        json(
+            root,
+            &[
+                "diff",
+                "--from",
+                "baseline",
+                "--to",
+                &format!("commit:{second}")
+            ]
+        ),
+        staged
+    );
+    assert_eq!(
+        json(root, &["diff", "--from", &first, "--to", "branch:main"]),
+        staged
+    );
+    let stat = json(root, &["diff", "--stat", "--from", &first, "--to", &second]);
+    assert_eq!(stat["paths"][1]["text"]["inserted"], 1);
+    assert_eq!(stat["paths"][1]["text"]["deleted"], 1);
+    assert!(
+        stat["paths"][1]["text"]["edits"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    call(root, &["diff", "--from", "main"], false);
+    call(
+        root,
+        &["diff", "--staged", "--from", "main", "--to", "baseline"],
+        false,
+    );
+    assert_eq!(fs::read(root.join("file")).unwrap(), b"keep\nworking\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn worktree_diff_refuses_to_follow_a_tracked_path_replaced_with_a_symlink() {
+    let temp = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    json(root, &["init"]);
+    fs::write(root.join("file"), b"tracked\n").unwrap();
+    json(root, &["add", "file"]);
+    commit(root, "first");
+    fs::remove_file(root.join("file")).unwrap();
+    fs::write(outside.path().join("file"), b"keep private\n").unwrap();
+    std::os::unix::fs::symlink(outside.path().join("file"), root.join("file")).unwrap();
+    let value = json(root, &["diff"]);
+    assert_eq!(value["paths"][0]["kind"], "incompatible");
+    assert!(value["paths"][0]["text"].is_null());
+    assert!(!value.to_string().contains("keep private"));
+}
+
+#[test]
+fn identical_content_does_not_turn_ambiguous_moves_into_renames() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    json(root, &["init"]);
+    for path in ["a", "b"] {
+        fs::write(root.join(path), b"same\n").unwrap();
+    }
+    json(root, &["add", "a", "b"]);
+    commit(root, "first");
+    json(root, &["rm", "--cached", "a", "b"]);
+    fs::write(root.join("c"), b"same\n").unwrap();
+    json(root, &["add", "c"]);
+    let value = json(root, &["diff", "--staged"]);
+    let kinds: Vec<_> = value["paths"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["kind"].as_str().unwrap())
+        .collect();
+    assert_eq!(kinds, ["delete", "delete", "add"]);
+}

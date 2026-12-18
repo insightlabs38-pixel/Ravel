@@ -1,4 +1,5 @@
 pub mod context;
+pub mod diff;
 pub mod format;
 pub mod history;
 pub mod index;
@@ -17,3 +18,5 @@ pub mod workspace;
 
 #[cfg(unix)]
 mod checkout;
+
+pub mod text_diff;

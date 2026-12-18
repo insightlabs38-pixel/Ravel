@@ -58,6 +58,18 @@ enum Command {
         #[arg(long)]
         tracked_only: bool,
     },
+    /// Compare working, staged, or committed files.
+    Diff {
+        #[arg(long, conflicts_with_all = ["from", "to"])]
+        staged: bool,
+        #[arg(long, requires = "to")]
+        from: Option<ravel::selector::Revision>,
+        #[arg(long, requires = "from")]
+        to: Option<ravel::selector::Revision>,
+        /// Print per-file statistics without individual changed lines.
+        #[arg(long)]
+        stat: bool,
+    },
     /// List branches, or create a branch from an existing committed tip.
     Branch {
         name: Option<ravel::refs::BranchName>,
@@ -117,6 +129,12 @@ fn main() -> ExitCode {
             author_email.as_deref(),
         ),
         Command::Log { limit } => log(&cli, *limit),
+        Command::Diff {
+            staged,
+            from,
+            to,
+            stat,
+        } => diff(&cli, *staged, from.as_ref().zip(to.as_ref()), *stat),
         Command::Branch { name, from } => branch(&cli, name.as_ref(), from.as_ref()),
         Command::Switch(args) => switch(&cli, args),
         Command::Restore { path, from } => restore(&cli, path, from.as_ref()),
@@ -130,6 +148,7 @@ fn main() -> ExitCode {
         Command::Unstage { .. } => "INDEX_UNSTAGE",
         Command::Commit { .. } => "COMMIT",
         Command::Log { .. } => "LOG",
+        Command::Diff { .. } => "DIFF",
         Command::Branch { .. } => "BRANCH",
         Command::Switch(_) => "SWITCH",
         Command::Restore { .. } => "RESTORE",
@@ -311,6 +330,108 @@ fn log(cli: &Cli, limit: usize) -> io::Result<()> {
         }
         Ok(())
     }
+}
+
+fn diff(
+    cli: &Cli,
+    staged: bool,
+    bounds: Option<(&ravel::selector::Revision, &ravel::selector::Revision)>,
+    stat: bool,
+) -> io::Result<()> {
+    use ravel::{
+        diff::{Comparison, DiffKind, DiffRow},
+        text_diff::{EditKind, TextKind},
+    };
+    let repo = repository_at(cli)?;
+    let comparison = match bounds {
+        Some((from, to)) => Comparison::Revisions(from, to),
+        None if staged => Comparison::Staged,
+        None => Comparison::Working,
+    };
+    let rows = repo.diff(comparison, !stat)?;
+    let mut out = io::stdout().lock();
+    if cli.json {
+        #[derive(Serialize)]
+        struct Output<'a> {
+            schema: u8,
+            paths: &'a [DiffRow],
+        }
+        serde_json::to_writer(
+            &mut out,
+            &Output {
+                schema: 1,
+                paths: &rows,
+            },
+        )
+        .map_err(io::Error::other)?;
+        return writeln!(out);
+    }
+    for row in rows {
+        let label = match row.kind {
+            DiffKind::Add => "A",
+            DiffKind::Delete => "D",
+            DiffKind::Modify => "M",
+            DiffKind::Rename => "R",
+            DiffKind::Incompatible => "T",
+        };
+        if let Some(prior) = row.prior_path {
+            writeln!(
+                out,
+                "{label} {} -> {}",
+                prior.escape_debug(),
+                row.path.escape_debug()
+            )?;
+        } else if let Some(text) = row.text.as_ref() {
+            match text.kind {
+                TextKind::Text => writeln!(
+                    out,
+                    "{label} {}  +{} -{}{}",
+                    row.path.escape_debug(),
+                    text.inserted.unwrap_or(0),
+                    text.deleted.unwrap_or(0),
+                    if text.edits_omitted {
+                        " (lines omitted)"
+                    } else {
+                        ""
+                    }
+                )?,
+                TextKind::Binary => writeln!(out, "{label} {}  (binary)", row.path.escape_debug())?,
+                TextKind::Omitted => writeln!(
+                    out,
+                    "{label} {}  (text comparison exceeds budget)",
+                    row.path.escape_debug()
+                )?,
+            }
+            for edit in &text.edits {
+                let sign = match edit.kind {
+                    EditKind::Add => '+',
+                    EditKind::Remove => '-',
+                };
+                let bytes = edit.text.strip_suffix('\n').unwrap_or(&edit.text);
+                let eol = if bytes.len() == edit.text.len() {
+                    " [no final newline]"
+                } else {
+                    ""
+                };
+                writeln!(out, "{sign}{} {}{eol}", edit.line, bytes.escape_debug())?;
+            }
+        } else {
+            writeln!(
+                out,
+                "{label} {}  (incompatible worktree entry)",
+                row.path.escape_debug()
+            )?;
+        }
+        if row.old_mode.is_some() && row.new_mode.is_some() && row.old_mode != row.new_mode {
+            writeln!(
+                out,
+                "  mode {} -> {}",
+                row.old_mode.unwrap_or(0),
+                row.new_mode.unwrap_or(0)
+            )?;
+        }
+    }
+    Ok(())
 }
 
 fn status(cli: &Cli, tracked_only: bool) -> io::Result<()> {
