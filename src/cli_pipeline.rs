@@ -54,6 +54,20 @@ pub(super) enum PipelineCommand {
         #[arg(long)]
         project: bool,
     },
+    /// List artifact content identities and task provenance.
+    Artifacts {
+        id: Uuid,
+        #[arg(long)]
+        project: bool,
+    },
+    /// Write a verified artifact to a new directory.
+    ExportArtifact {
+        id: ravel::object::ObjectId,
+        #[arg(long)]
+        into: PathBuf,
+        #[arg(long)]
+        project: bool,
+    },
     /// Mark a stopped runner interrupted; does not replay commands.
     Recover {
         id: Uuid,
@@ -228,6 +242,37 @@ pub(super) fn run(cli: &crate::Cli, c: &PipelineCommand) -> io::Result<()> {
                 )
             } else {
                 io::stdout().lock().write_all(&bytes)
+            }
+        }
+        PipelineCommand::Artifacts { id, project } => {
+            let context = Source::context(cli, *project)?;
+            let rows = RunStore::open(&context.metadata(), false)?.run_artifacts(*id)?;
+            let mut out = io::stdout().lock();
+            if cli.json {
+                writeln!(
+                    out,
+                    "{}",
+                    json!({"schema":1,"artifacts":rows.iter().map(|(task,value)|json!({"task":task,"artifact":value})).collect::<Vec<_>>()})
+                )
+            } else {
+                for (task, value) in rows {
+                    writeln!(out, "{task}: {}", value.id)?;
+                }
+                Ok(())
+            }
+        }
+        PipelineCommand::ExportArtifact { id, into, project } => {
+            let context = Source::context(cli, *project)?;
+            let artifact =
+                RunStore::open(&context.metadata(), false)?.materialize_artifact(*id, into)?;
+            if cli.json {
+                writeln!(
+                    io::stdout().lock(),
+                    "{}",
+                    json!({"schema":1,"artifact":artifact})
+                )
+            } else {
+                writeln!(io::stdout().lock(), "Materialized artifact {id}.")
             }
         }
         PipelineCommand::Recover { id, project } => {

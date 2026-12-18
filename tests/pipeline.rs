@@ -236,3 +236,58 @@ fn running_attempts_can_be_cancelled_by_an_independent_cli() {
         assert!(!store.request_cancel(active).unwrap());
     });
 }
+
+#[cfg(unix)]
+#[test]
+fn identical_artifacts_reuse_content_but_keep_each_run_provenance() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path();
+    let repo = Repository::initialize(root).unwrap();
+    fs::write(root.join("page"), b"<h1>verified</h1>").unwrap();
+    fs::write(root.join("pipeline.toml"),format!("{HEADER}[[tasks]]\nname='page'\nargv=['cp','page','index.html']\noutputs=['index.html']\n")).unwrap();
+    repo.stage_files(vec![
+        "pipeline.toml".parse().unwrap(),
+        "page".parse().unwrap(),
+    ])
+    .unwrap();
+    let who = Identity {
+        name: b"A".to_vec(),
+        email: b"a@example.test".to_vec(),
+        seconds: 1,
+        offset_minutes: 0,
+    };
+    let id = repo
+        .commit_staged(&"main".parse().unwrap(), who, b"artifact source".to_vec())
+        .unwrap();
+    let plan = repo
+        .pipeline_plan(&Revision::Commit(id), &"pipeline.toml".parse().unwrap())
+        .unwrap();
+    let store = ravel::run_store::RunStore::open(&root.join(".ravel"), true).unwrap();
+    let execute = || {
+        store
+            .run_trusted_host(&plan, |into| {
+                repo.materialize(&Revision::Commit(id), into).map(|_| ())
+            })
+            .unwrap()
+    };
+    let first = execute();
+    let second = execute();
+    assert_eq!(first.state, "succeeded");
+    assert_eq!(second.state, "succeeded");
+    assert_ne!(first.id, second.id);
+    let first_artifact = store.run_artifacts(first.id).unwrap().remove(0);
+    let second_artifact = store.run_artifacts(second.id).unwrap().remove(0);
+    assert_eq!(first_artifact, second_artifact);
+    assert_eq!(first_artifact.1.entries[0].path, "index.html");
+    let out = root.join("export");
+    let parsed = first_artifact.1.id.parse().unwrap();
+    store.materialize_artifact(parsed, &out).unwrap();
+    assert_eq!(
+        fs::read(out.join("index.html")).unwrap(),
+        b"<h1>verified</h1>"
+    );
+    fs::write(out.join("index.html"), b"preserve").unwrap();
+    assert!(store.materialize_artifact(parsed, &out).is_err());
+    assert_eq!(fs::read(out.join("index.html")).unwrap(), b"preserve");
+    assert!(!root.join("index.html").exists());
+}

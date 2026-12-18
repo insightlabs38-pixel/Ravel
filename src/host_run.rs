@@ -80,10 +80,27 @@ impl RunStore {
                 self.cancellation_requested(id)
             });
             match result {
-                Ok((true, code, None)) => {
-                    passed.insert(task_name.clone());
-                    attempt(&c, id, task_name, "running", "succeeded", code, None)?;
-                }
+                Ok((true, code, None)) => match self.capture_outputs(id, task, &captured) {
+                    Ok(Some(_)) => {
+                        passed.insert(task_name.clone());
+                    }
+                    Ok(None) => {
+                        passed.insert(task_name.clone());
+                        attempt(&c, id, task_name, "running", "succeeded", code, None)?;
+                    }
+                    Err(error) => {
+                        failed_any = true;
+                        attempt(
+                            &c,
+                            id,
+                            task_name,
+                            "running",
+                            "failed",
+                            code,
+                            Some(&error.to_string()),
+                        )?;
+                    }
+                },
                 Ok((_, code, Some(why))) if why == "cancelled by request" => {
                     attempt(&c, id, task_name, "running", "cancelled", code, Some(&why))?;
                     finish(self, id, "cancelled", Some(&why))?;
