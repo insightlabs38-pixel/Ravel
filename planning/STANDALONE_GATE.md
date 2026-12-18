@@ -9,3 +9,5 @@ Git exchange scope: see [Git exchange](GIT_EXCHANGE.md). Native switch/merge app
 The gate is not a release or a claim that every planned VCS feature exists. Long-tail patch application, rebase/cherry-pick, automatic conflict markers, nonportable path checkout, destructive reclamation, and remote bridging are outside this checkpoint.
 
 Verified from fresh source checkout at `f9f0950221c513beafbc561ce137d016437fec560d8cb0d9ee3600b509eeb9e5`: 73 Linux x86-64 tests passed, strict Clippy and rustfmt passed, clean checkout preserved. The updated hosted four-platform run is independent from this local gate.
+
+Hosted matrix 50411296633: Ubuntu x86-64, macOS and Windows passed; Ubuntu ARM64 failed the raw lock fixture on immediate reacquisition. The test now invokes explicit unlock, matching production, before dropping its descriptor. Process-exit recovery cut tests remain unchanged. The follow-up portability run is separate.

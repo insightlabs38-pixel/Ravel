@@ -152,7 +152,7 @@ fn divergent_preflight_refuses_dirty_changes_without_mutating_files_or_active_br
 }
 
 #[test]
-fn cooperating_worktree_lock_blocks_conflicting_processes_and_releases_on_close() {
+fn cooperating_worktree_lock_blocks_conflicting_processes_and_releases_on_unlock() {
     use fs2::FileExt;
     let dir = tempfile::tempdir().unwrap();
     let repo = Repository::initialize(dir.path()).unwrap();
@@ -199,6 +199,10 @@ fn cooperating_worktree_lock_blocks_conflicting_processes_and_releases_on_close(
     let path = dir.path().join("file");
     fs::write(&path, b"unchanged").unwrap();
     assert!(repo.stage_files(vec!["file".parse().unwrap()]).is_err());
+    // Match the production lock guard. A different test can fork in parallel
+    // while this descriptor is open; on Unix the child retains the open-file
+    // description until exec, so dropping only our fd is not an unlock.
+    FileExt::unlock(&lock).unwrap();
     drop(lock);
     repo.restore_missing(&main, &"restore-me".parse().unwrap())
         .unwrap();
