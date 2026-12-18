@@ -45,6 +45,15 @@ impl Repository {
             };
         };
         let plan = &pending.plan;
+        if plan.advances_branch() {
+            if let Some(old) = plan.old_tip {
+                if self.commit_merge_bases(old, plan.new_tip)?.as_slice() != [old] {
+                    return Err(invalid(
+                        "journaled ref advancement is not a fast-forward of the old tip",
+                    ));
+                }
+            }
+        }
         if plan.changes
             != between(
                 &self.tree_files(plan.old_tip)?,
@@ -673,5 +682,53 @@ mod tests {
         assert_eq!(repo.current_branch().unwrap().as_str(), "topic");
         assert_eq!(fs::read(root.join("b-replace")).unwrap(), b"topic");
         assert!(!root.join("a-added").exists());
+    }
+    #[test]
+    fn interrupted_ref_advance_keeps_active_branch_and_old_tip_until_resume() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let (repo, switch) = fixture(root);
+        assert!(repo.cancel_prepared_switch(switch).unwrap());
+        let topic = "topic".parse().unwrap();
+        let original = repo.read_branch(&topic).unwrap().unwrap();
+        let mut forward = repo
+            .inspect_revision(&"main".parse().unwrap())
+            .unwrap()
+            .commit;
+        forward.parents = vec![original];
+        forward.message = b"advance topic to new content".to_vec();
+        let new = repo
+            .pool()
+            .put_metadata(&crate::format::MetadataObject::Commit(forward))
+            .unwrap();
+        let merge = repo
+            .prepare_merge(&crate::selector::Revision::Commit(new), None)
+            .unwrap();
+        let operation = merge.operation.unwrap();
+        assert!(
+            repo.pending_switch()
+                .unwrap()
+                .unwrap()
+                .plan
+                .advances_branch()
+        );
+        assert!(
+            repo.compare_and_set_branch(&topic, Some(original), new)
+                .is_err()
+        );
+        cut(root, operation, "backup", 1);
+        let reopened = Repository::open(root).unwrap();
+        assert_eq!(reopened.current_branch().unwrap(), topic);
+        assert_eq!(reopened.read_branch(&topic).unwrap(), Some(original));
+        reopened.apply_pending_switch(operation).unwrap();
+        assert_eq!(reopened.current_branch().unwrap(), topic);
+        assert_eq!(reopened.read_branch(&topic).unwrap(), Some(new));
+        assert_eq!(fs::read(root.join("b-replace")).unwrap(), b"main");
+        assert_eq!(
+            fs::read(root.join("keep")).unwrap(),
+            b"unrelated local edits"
+        );
+        assert!(reopened.pending_switch().unwrap().is_none());
+        assert!(!root.join(format!(".ravel/switch-{operation}")).exists());
     }
 }

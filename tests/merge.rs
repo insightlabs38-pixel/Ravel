@@ -129,3 +129,102 @@ fn fast_forward_pins_exact_target_and_unrelated_plan_refuses() {
             .is_err()
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn journaled_three_way_merge_creates_two_ordered_parents_and_verified_files() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let repo = Repository::initialize(root).unwrap();
+    let base = commit(
+        &repo,
+        vec![],
+        &[
+            ("file", Mode::File, b"one\ntwo\nthree\n"),
+            ("other", Mode::File, b"same"),
+        ],
+    );
+    let left = commit(
+        &repo,
+        vec![base],
+        &[
+            ("file", Mode::File, b"ONE\ntwo\nthree\n"),
+            ("other", Mode::File, b"same"),
+        ],
+    );
+    let right = commit(
+        &repo,
+        vec![base],
+        &[
+            ("file", Mode::File, b"one\ntwo\nTHREE\n"),
+            ("other", Mode::File, b"same"),
+        ],
+    );
+    let main = "main".parse().unwrap();
+    let topic = "topic".parse().unwrap();
+    repo.compare_and_set_branch(&main, None, left).unwrap();
+    repo.compare_and_set_branch(&topic, None, right).unwrap();
+    std::fs::write(root.join("file"), b"dirty competing edit").unwrap();
+    std::fs::write(root.join("other"), b"local unrelated edit").unwrap();
+    let who = Identity {
+        name: b"A".to_vec(),
+        email: b"a@example.test".to_vec(),
+        seconds: 2,
+        offset_minutes: 0,
+    };
+    let revision = "topic".parse().unwrap();
+    assert!(
+        repo.prepare_merge(&revision, Some((who.clone(), b"merge".to_vec())))
+            .is_err()
+    );
+    assert!(repo.pending_switch().unwrap().is_none());
+    std::fs::write(root.join("file"), b"ONE\ntwo\nthree\n").unwrap();
+    let prepared = repo
+        .prepare_merge(&revision, Some((who, b"merge".to_vec())))
+        .unwrap();
+    assert_eq!(prepared.kind, MergeKind::ThreeWay);
+    let operation = prepared.operation.unwrap();
+    assert_eq!(repo.read_branch(&main).unwrap(), Some(left));
+    assert_eq!(
+        std::fs::read(root.join("file")).unwrap(),
+        b"ONE\ntwo\nthree\n"
+    );
+    repo.apply_pending_switch(operation).unwrap();
+    assert_eq!(
+        repo.read_branch(&main).unwrap(),
+        Some(prepared.resulting_commit)
+    );
+    assert_eq!(repo.read_branch(&topic).unwrap(), Some(right));
+    assert_eq!(repo.current_branch().unwrap(), main);
+    let merged = repo
+        .inspect_revision(&ravel::selector::Revision::Commit(
+            prepared.resulting_commit,
+        ))
+        .unwrap()
+        .commit;
+    assert_eq!(merged.parents, vec![left, right]);
+    assert_eq!(
+        std::fs::read(root.join("file")).unwrap(),
+        b"ONE\ntwo\nTHREE\n"
+    );
+    assert_eq!(
+        std::fs::read(root.join("other")).unwrap(),
+        b"local unrelated edit"
+    );
+
+    let same_tree = commit(
+        &repo,
+        vec![prepared.resulting_commit],
+        &[
+            ("file", Mode::File, b"ONE\ntwo\nTHREE\n"),
+            ("other", Mode::File, b"same"),
+        ],
+    );
+    let fast = repo
+        .prepare_merge(&ravel::selector::Revision::Commit(same_tree), None)
+        .unwrap();
+    assert_eq!(fast.kind, MergeKind::FastForward);
+    assert_eq!(repo.read_branch(&main).unwrap(), Some(same_tree));
+    assert!(repo.pending_switch().unwrap().is_none());
+    repo.apply_pending_switch(fast.operation.unwrap()).unwrap();
+}

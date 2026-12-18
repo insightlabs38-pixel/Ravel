@@ -58,6 +58,14 @@ pub struct MergePlan {
     pub conflicts: Vec<Conflict>,
 }
 
+#[cfg(unix)]
+#[derive(Debug)]
+pub struct PreparedMerge {
+    pub kind: MergeKind,
+    pub resulting_commit: ObjectId,
+    pub operation: Option<uuid::Uuid>,
+}
+
 impl Repository {
     pub fn plan_merge(&self, target: &Revision) -> io::Result<MergePlan> {
         let mut db = database(&self.info().root.join(".ravel"), false)?;
@@ -168,6 +176,75 @@ impl Repository {
             crate::transition::between(&our_files, &plan.files)?;
         }
         Ok(plan)
+    }
+
+    /// Prepare merge publication without rewriting working files. A
+    /// zero-file ref advancement can complete in this metadata transaction.
+    #[cfg(unix)]
+    pub fn prepare_merge(
+        &self,
+        target: &Revision,
+        metadata: Option<(crate::format::Identity, Vec<u8>)>,
+    ) -> io::Result<PreparedMerge> {
+        let plan = self.plan_merge(target)?;
+        if !plan.conflicts.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                format!("merge has {} unresolved path(s)", plan.conflicts.len()),
+            ));
+        }
+        let result = match plan.kind {
+            MergeKind::UpToDate => {
+                return Ok(PreparedMerge {
+                    kind: plan.kind,
+                    resulting_commit: plan
+                        .ours
+                        .ok_or_else(|| invalid("active branch has no commit"))?,
+                    operation: None,
+                });
+            }
+            MergeKind::FastForward => plan.theirs,
+            MergeKind::ThreeWay => {
+                let (author, message) = metadata.ok_or_else(|| {
+                    invalid("a three-way merge needs author identity and a message")
+                })?;
+                if author.name.is_empty() || author.email.is_empty() || message.is_empty() {
+                    return Err(invalid(
+                        "a three-way merge needs author identity and a message",
+                    ));
+                }
+                for (path, bytes) in &plan.synthesized {
+                    if self.pool().put_blob(bytes.as_slice(), bytes.len() as u64)?
+                        != plan.files[path].1
+                    {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "merge blob differs from promised identity",
+                        ));
+                    }
+                }
+                let root = self.materialize_files(&plan.files)?;
+                let old = plan
+                    .ours
+                    .ok_or_else(|| invalid("active branch has no commit"))?;
+                self.pool()
+                    .put_metadata(&crate::format::MetadataObject::Commit(
+                        crate::format::Commit {
+                            root,
+                            parents: vec![old, plan.theirs],
+                            committer: author.clone(),
+                            author,
+                            message,
+                        },
+                    ))?
+            }
+        };
+        let operation = self.record_advance_intent(&plan.branch, plan.ours, result)?;
+        Ok(PreparedMerge {
+            kind: plan.kind,
+            resulting_commit: result,
+            operation: Some(operation),
+        })
     }
 
     fn combine_nodes(&self, base: Node, ours: Node, theirs: Node) -> io::Result<Combined> {

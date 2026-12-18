@@ -15,7 +15,7 @@ use std::path::PathBuf;
 pub(crate) fn active_branch(c: &Connection) -> io::Result<BranchName> {
     match schema(c)? {
         1..=3 => "main".parse().map_err(io::Error::other),
-        4..=7 => {
+        4..=8 => {
             let name: String = c
                 .query_row(
                     "SELECT active_branch FROM workspace WHERE singleton=1",
@@ -43,10 +43,15 @@ pub struct SwitchPlan {
     pub old_tip: Option<ObjectId>,
     pub new_tip: ObjectId,
     pub(crate) index_generation: i64,
+    pub(crate) advance: bool,
     pub changes: Vec<(RepoPath, Transition)>,
 }
 
 impl SwitchPlan {
+    pub fn advances_branch(&self) -> bool {
+        self.advance
+    }
+
     pub fn index_generation(&self) -> i64 {
         self.index_generation
     }
@@ -95,8 +100,21 @@ impl Repository {
             &self.tree_files(old_tip)?,
             &self.tree_files(Some(new_tip))?,
         )?;
+        self.preflight_changes(&changes)?;
+        Ok(SwitchPlan {
+            origin,
+            destination: dest.clone(),
+            old_tip,
+            new_tip,
+            index_generation,
+            advance: false,
+            changes,
+        })
+    }
+
+    pub(crate) fn preflight_changes(&self, changes: &[(RepoPath, Transition)]) -> io::Result<()> {
         let root = Dir::open_ambient_dir(&self.info().root, ambient_authority())?;
-        for (path, step) in &changes {
+        for (path, step) in changes {
             match step {
                 Transition::Add { new } => {
                     verify_absent(&root, path)?;
@@ -109,14 +127,7 @@ impl Repository {
                 }
             }
         }
-        Ok(SwitchPlan {
-            origin,
-            destination: dest.clone(),
-            old_tip,
-            new_tip,
-            index_generation,
-            changes,
-        })
+        Ok(())
     }
 
     /// Until divergent checkout is journaled, only identical-tree switching

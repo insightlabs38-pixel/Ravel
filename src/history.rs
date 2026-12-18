@@ -123,6 +123,21 @@ impl Repository {
         Ok(id)
     }
 
+    #[cfg(unix)]
+    pub(crate) fn materialize_files(
+        &self,
+        files: &crate::transition::Files,
+    ) -> io::Result<ObjectId> {
+        let mut edit = TreeEdit::default();
+        for (path, (mode, id)) in files {
+            edit.place(path.as_str(), Edit::File(*mode, *id))?;
+        }
+        match merge_tree(self, None, edit)? {
+            Some(root) => Ok(root),
+            None => self.pool().put_metadata(&MetadataObject::Tree(Vec::new())),
+        }
+    }
+
     pub fn first_parent_log(
         &self,
         branch: &BranchName,

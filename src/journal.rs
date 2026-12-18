@@ -27,6 +27,58 @@ impl Repository {
         if plan.changes.is_empty() {
             return invalid("no file changes; use the metadata-only switch");
         }
+        self.persist_plan(plan)
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn record_advance_intent(
+        &self,
+        origin: &BranchName,
+        old_tip: Option<ObjectId>,
+        new_tip: ObjectId,
+    ) -> io::Result<Uuid> {
+        let _worktree = self.lock_worktree(true)?;
+        let mut db = database(&self.info().root.join(".ravel"), false)?;
+        let tx = db.transaction().map_err(sql_error)?;
+        ensure_idle(&tx)?;
+        if active_branch(&tx)? != *origin || read_branch(&tx, origin)? != old_tip {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "active branch has changed; replan merge",
+            ));
+        }
+        let (index_generation, staged) = index::snapshot(&tx)?;
+        if !staged.is_empty() || !index::removals(&tx)?.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "commit or unstage changes before merging",
+            ));
+        }
+        tx.commit().map_err(sql_error)?;
+        self.verify_commit_closure(new_tip)?;
+        if let Some(old) = old_tip {
+            if self.commit_merge_bases(old, new_tip)?.as_slice() != [old] {
+                return invalid("new tip is not a descendant of the active branch");
+            }
+        }
+        let changes = crate::transition::between(
+            &self.tree_files(old_tip)?,
+            &self.tree_files(Some(new_tip))?,
+        )?;
+        self.preflight_changes(&changes)?;
+        let plan = SwitchPlan {
+            origin: origin.clone(),
+            destination: origin.clone(),
+            old_tip,
+            new_tip,
+            index_generation,
+            changes,
+            advance: true,
+        };
+        self.persist_plan(plan)
+    }
+
+    fn persist_plan(&self, plan: SwitchPlan) -> io::Result<Uuid> {
         if plan.changes.len() > 1_000_000 {
             return invalid("switch journal exceeds its path budget");
         }
@@ -35,16 +87,7 @@ impl Repository {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql_error)?;
         ensure_idle(&tx)?;
-        if active_branch(&tx)? != plan.origin
-            || read_branch(&tx, &plan.origin)? != plan.old_tip
-            || read_branch(&tx, &plan.destination)? != Some(plan.new_tip)
-            || index::existing_generation(&tx)? != plan.index_generation()
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::WouldBlock,
-                "workspace changed after switch preflight",
-            ));
-        }
+        validate_tips(&tx, &plan)?;
         ensure_workspace(&tx)?;
         if schema(&tx)? < 5 {
             tx.execute_batch(
@@ -72,19 +115,35 @@ impl Repository {
             .map_err(sql_error)?;
         }
         let operation = Uuid::new_v4();
-        tx.execute(
-            "INSERT INTO switch_intent(singleton,operation,origin,destination,old_tip,new_tip,index_generation,path_count) VALUES(1,?1,?2,?3,?4,?5,?6,?7)",
-            params![
-                operation.to_string(),
-                plan.origin.as_str(),
-                plan.destination.as_str(),
-                plan.old_tip.map(|id| id.0.to_vec()),
-                &plan.new_tip.0[..],
-                plan.index_generation(),
-                plan.changes.len()
-            ],
-        )
-        .map_err(sql_error)?;
+        if plan.advance {
+            migrate_executor(&tx)?;
+            if plan.changes.is_empty() {
+                crate::refs::install_branch(&tx, &plan.origin, plan.new_tip)?;
+                record_completion(&tx, &plan, operation, false)?;
+                tx.commit().map_err(sql_error)?;
+                return Ok(operation);
+            }
+        }
+        let with_advance = schema(&tx)? >= 8;
+        let (sql, advance) = if with_advance {
+            ("INSERT INTO switch_intent(singleton,operation,origin,destination,old_tip,new_tip,index_generation,path_count,advance)
+                VALUES(1,?1,?2,?3,?4,?5,?6,?7,?8)", Some(plan.advance))
+        } else {
+            ("INSERT INTO switch_intent(singleton,operation,origin,destination,old_tip,new_tip,index_generation,path_count)
+                VALUES(1,?1,?2,?3,?4,?5,?6,?7)", None)
+        };
+        let args: [&dyn rusqlite::ToSql; 8] = [
+            &operation.to_string(),
+            &plan.origin.as_str(),
+            &plan.destination.as_str(),
+            &plan.old_tip.map(|id| id.0.to_vec()),
+            &&plan.new_tip.0[..],
+            &plan.index_generation(),
+            &plan.changes.len(),
+            &advance,
+        ];
+        tx.execute(sql, &args[..if with_advance { 8 } else { 7 }])
+            .map_err(sql_error)?;
         let mut insert = tx
             .prepare("INSERT INTO switch_paths VALUES(?1,?2,?3,?4,?5,?6,?7)")
             .map_err(sql_error)?;
@@ -117,10 +176,16 @@ impl Repository {
         if schema(&tx)? < 5 {
             return Ok(None);
         }
-        let select = if schema(&tx)? >= 6 {
-            "SELECT operation,origin,destination,old_tip,new_tip,index_generation,path_count,applying FROM switch_intent WHERE singleton=1"
-        } else {
-            "SELECT operation,origin,destination,old_tip,new_tip,index_generation,path_count,0 FROM switch_intent WHERE singleton=1"
+        let select = match schema(&tx)? {
+            8 => {
+                "SELECT operation,origin,destination,old_tip,new_tip,index_generation,path_count,applying,advance FROM switch_intent WHERE singleton=1"
+            }
+            6..=7 => {
+                "SELECT operation,origin,destination,old_tip,new_tip,index_generation,path_count,applying,0 FROM switch_intent WHERE singleton=1"
+            }
+            _ => {
+                "SELECT operation,origin,destination,old_tip,new_tip,index_generation,path_count,0,0 FROM switch_intent WHERE singleton=1"
+            }
         };
         let header = tx
             .query_row(select, [], |r| {
@@ -133,6 +198,7 @@ impl Repository {
                     r.get::<_, i64>(5)?,
                     r.get::<_, usize>(6)?,
                     r.get::<_, u8>(7)?,
+                    r.get::<_, u8>(8)?,
                 ))
             })
             .optional()
@@ -146,6 +212,7 @@ impl Repository {
             index_generation,
             path_count,
             phase,
+            advance,
         )) = header
         else {
             return Ok(None);
@@ -197,6 +264,11 @@ impl Repository {
                 old_tip: old_tip.map(id).transpose()?,
                 new_tip: id(new_tip)?,
                 index_generation,
+                advance: match advance {
+                    0 => false,
+                    1 => true,
+                    _ => return invalid("invalid ref advancement mode"),
+                },
                 changes,
             },
         }))
@@ -231,14 +303,8 @@ impl Repository {
     }
 }
 
-#[cfg(unix)]
-pub(crate) fn begin_apply(repo: &Repository, pending: &PendingSwitch) -> io::Result<()> {
-    let mut db = database(&repo.info().root.join(".ravel"), false)?;
-    let tx = db
-        .transaction_with_behavior(TransactionBehavior::Immediate)
-        .map_err(sql_error)?;
-    validate_tips(&tx, &pending.plan)?;
-    if schema(&tx)? == 5 {
+fn migrate_executor(tx: &rusqlite::Transaction<'_>) -> io::Result<()> {
+    if schema(tx)? == 5 {
         tx.execute_batch(
             "ALTER TABLE switch_intent ADD COLUMN applying INTEGER NOT NULL DEFAULT 0 CHECK(applying IN (0,1));
              ALTER TABLE workspace_switches ADD COLUMN operation TEXT;
@@ -246,13 +312,45 @@ pub(crate) fn begin_apply(repo: &Repository, pending: &PendingSwitch) -> io::Res
              PRAGMA user_version=6;",
         ).map_err(sql_error)?;
     }
-    if schema(&tx)? == 6 {
+    if schema(tx)? == 6 {
         tx.execute_batch(
             "ALTER TABLE workspace_switches ADD COLUMN old_tip BLOB CHECK(old_tip IS NULL OR length(old_tip)=32);
              ALTER TABLE workspace_switches ADD COLUMN cleanup_pending INTEGER NOT NULL DEFAULT 0 CHECK(cleanup_pending IN (0,1));
              PRAGMA user_version=7;",
         ).map_err(sql_error)?;
     }
+    if schema(tx)? == 7 {
+        tx.execute_batch(
+            "ALTER TABLE switch_intent ADD COLUMN advance INTEGER NOT NULL DEFAULT 0 CHECK(advance IN (0,1));
+             ALTER TABLE workspace_switches ADD COLUMN advance INTEGER NOT NULL DEFAULT 0 CHECK(advance IN (0,1));
+             PRAGMA user_version=8;",
+        ).map_err(sql_error)?;
+    }
+    Ok(())
+}
+
+fn record_completion(
+    tx: &rusqlite::Transaction<'_>,
+    plan: &SwitchPlan,
+    operation: Uuid,
+    cleanup: bool,
+) -> io::Result<()> {
+    tx.execute(
+        "INSERT INTO workspace_switches(source,destination,tip,operation,old_tip,cleanup_pending,advance) VALUES(?1,?2,?3,?4,?5,?6,?7)",
+        params![plan.origin.as_str(),plan.destination.as_str(),&plan.new_tip.0[..],operation.to_string(),
+            plan.old_tip.map(|id| id.0.to_vec()),cleanup,plan.advance],
+    ).map_err(sql_error)?;
+    Ok(())
+}
+
+#[cfg(unix)]
+pub(crate) fn begin_apply(repo: &Repository, pending: &PendingSwitch) -> io::Result<()> {
+    let mut db = database(&repo.info().root.join(".ravel"), false)?;
+    let tx = db
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(sql_error)?;
+    validate_tips(&tx, &pending.plan)?;
+    migrate_executor(&tx)?;
     if tx
         .execute(
             "UPDATE switch_intent SET applying=1 WHERE operation=?1",
@@ -284,22 +382,16 @@ pub(crate) fn finish_apply(repo: &Repository, pending: &PendingSwitch) -> io::Re
     {
         return invalid("applying switch intent disappeared before completion");
     }
-    tx.execute(
-        "UPDATE workspace SET active_branch=?1 WHERE singleton=1",
-        [pending.plan.destination.as_str()],
-    )
-    .map_err(sql_error)?;
-    tx.execute(
-        "INSERT INTO workspace_switches(source,destination,tip,operation,old_tip,cleanup_pending) VALUES(?1,?2,?3,?4,?5,1)",
-        params![
-            pending.plan.origin.as_str(),
-            pending.plan.destination.as_str(),
-            &pending.plan.new_tip.0[..],
-            operation,
-            pending.plan.old_tip.map(|id| id.0.to_vec()),
-        ],
-    )
-    .map_err(sql_error)?;
+    if pending.plan.advance {
+        crate::refs::install_branch(&tx, &pending.plan.origin, pending.plan.new_tip)?;
+    } else {
+        tx.execute(
+            "UPDATE workspace SET active_branch=?1 WHERE singleton=1",
+            [pending.plan.destination.as_str()],
+        )
+        .map_err(sql_error)?;
+    }
+    record_completion(&tx, &pending.plan, pending.operation, true)?;
     tx.commit().map_err(sql_error)
 }
 
@@ -348,11 +440,14 @@ pub(crate) fn finish_cleanup(repo: &Repository, operation: Uuid) -> io::Result<(
     Ok(())
 }
 
-#[cfg(unix)]
 fn validate_tips(tx: &Connection, plan: &SwitchPlan) -> io::Result<()> {
     if active_branch(tx)? != plan.origin
         || read_branch(tx, &plan.origin)? != plan.old_tip
-        || read_branch(tx, &plan.destination)? != Some(plan.new_tip)
+        || if plan.advance {
+            plan.destination != plan.origin
+        } else {
+            read_branch(tx, &plan.destination)? != Some(plan.new_tip)
+        }
         || index::existing_generation(tx)? != plan.index_generation()
     {
         return invalid("switch branch or index no longer matches the journal");
