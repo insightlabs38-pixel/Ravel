@@ -1,0 +1,266 @@
+use ravel::{
+    format::{Kind, Mode},
+    repository::Repository,
+};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+};
+
+fn git(root: &Path, args: &[&str]) -> String {
+    let result = Command::new("git")
+        .current_dir(root)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", root.join("nonexistent-git-config"))
+        .env("GIT_AUTHOR_NAME", "Writer")
+        .env("GIT_AUTHOR_EMAIL", "writer@example.test")
+        .env("GIT_COMMITTER_NAME", "Reviewer")
+        .env("GIT_COMMITTER_EMAIL", "reviewer@example.test")
+        .env("GIT_AUTHOR_DATE", "1760000000 +0530")
+        .env("GIT_COMMITTER_DATE", "1760000001 -0400")
+        .args(["-c", "commit.gpgSign=false", "-c", "tag.gpgSign=false"])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "git {args:?} {}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    String::from_utf8(result.stdout)
+        .unwrap()
+        .trim_end()
+        .to_owned()
+}
+
+fn external_git() -> bool {
+    Command::new("git")
+        .arg("--version")
+        .output()
+        .is_ok_and(|out| out.status.success())
+}
+
+fn cli(root: &Path, args: &[&str]) -> serde_json::Value {
+    let out = Command::new(env!("CARGO_BIN_EXE_ravel"))
+        .arg("--json")
+        .arg("--at")
+        .arg(root)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{args:?} {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    serde_json::from_slice(&out.stdout).unwrap()
+}
+
+fn source(temp: &Path, name: &str) -> PathBuf {
+    let root = temp.join(name);
+    fs::create_dir(&root).unwrap();
+    git(
+        &root,
+        &[
+            "init",
+            "--object-format=sha1",
+            "--initial-branch=main",
+            "-q",
+        ],
+    );
+    fs::create_dir(root.join("nested")).unwrap();
+    fs::write(root.join("nested/core"), b"original text\n").unwrap();
+    fs::write(root.join("blob"), b"\0binary\r\n").unwrap();
+    git(&root, &["add", "."]);
+    git(&root, &["update-index", "--chmod=+x", "nested/core"]);
+    git(&root, &["commit", "-m", "initial"]);
+    root
+}
+
+#[test]
+fn packed_git_round_trip_preserves_exact_refs_ordered_merge_parents_and_metadata() {
+    if !external_git() {
+        eprintln!("Git executable unavailable: independent packed round-trip was not exercised.");
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let from = source(temp.path(), "source");
+    let initial = git(&from, &["rev-parse", "HEAD"]);
+    git(&from, &["tag", "base"]);
+    git(&from, &["branch", "topic"]);
+    fs::write(from.join("main-file"), b"main\n").unwrap();
+    git(&from, &["add", "main-file"]);
+    git(&from, &["commit", "-m", "main change"]);
+    let left = git(&from, &["rev-parse", "HEAD"]);
+    git(&from, &["switch", "topic"]);
+    fs::write(from.join("topic-file"), b"topic\n").unwrap();
+    git(&from, &["add", "topic-file"]);
+    git(&from, &["commit", "-m", "topic change"]);
+    let right = git(&from, &["rev-parse", "HEAD"]);
+    git(&from, &["switch", "main"]);
+    git(&from, &["merge", "--no-ff", "--no-edit", "topic"]);
+    let merged = git(&from, &["rev-parse", "HEAD"]);
+    git(&from, &["tag", "-a", "v1", "-m", "release notes"]);
+    let refs = git(&from, &["show-ref", "--heads", "--tags"]);
+    git(&from, &["gc", "--prune=now"]);
+
+    let into = temp.path().join("native");
+    let result = cli(
+        &from,
+        &[
+            "git",
+            "import",
+            from.to_str().unwrap(),
+            "--into",
+            into.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(result["import"]["head"], "main");
+    assert_eq!(result["import"]["branches"], 2);
+    assert_eq!(result["import"]["tags"], 2);
+    assert!(!into.join("topic-file").exists());
+    let report = cli(&into, &["verify", "--deep"]);
+    assert_eq!(report["verification"]["objects"]["commits"], 4);
+    let left_native = cli(&into, &["git", "map", &left])["native"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let right_native = cli(&into, &["git", "map", &right])["native"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let merged_native = cli(&into, &["git", "map", &merged])["native"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(cli(&into, &["git", "map", &initial])["native"].is_string());
+    let inspected = cli(&into, &["show", "tag:v1"]);
+    assert_eq!(
+        inspected["parents"],
+        serde_json::json!([left_native, right_native])
+    );
+    assert_eq!(inspected["id"], merged_native);
+    assert_eq!(inspected["author"]["offset_minutes"], 330);
+    assert_eq!(inspected["committer"]["offset_minutes"], -240);
+    assert_eq!(inspected["tag"]["annotation"]["message"], "release notes\n");
+
+    let repo = Repository::open(&into).unwrap();
+    let initial_native = repo.inspect_revision(&"tag:base".parse().unwrap()).unwrap();
+    let root_tree = repo
+        .pool()
+        .get_metadata(initial_native.commit.root, Kind::Tree)
+        .unwrap();
+    let ravel::format::MetadataObject::Tree(entries) = root_tree else {
+        panic!("root is not Tree");
+    };
+    let nested = entries.iter().find(|e| e.name == b"nested").unwrap();
+    let ravel::format::MetadataObject::Tree(nested) =
+        repo.pool().get_metadata(nested.child, Kind::Tree).unwrap()
+    else {
+        panic!("nested is not Tree");
+    };
+    assert_eq!(nested[0].mode, Mode::Executable);
+
+    let exported = temp.path().join("exported.git");
+    let export = cli(
+        &into,
+        &["git", "export", "--into", exported.to_str().unwrap()],
+    );
+    assert_eq!(export["export"]["head"], "main");
+    assert_eq!(git(&exported, &["show-ref", "--heads", "--tags"]), refs);
+    assert_eq!(git(&exported, &["rev-parse", "HEAD"]), merged);
+    git(&exported, &["fsck", "--full", "--strict"]);
+    assert_eq!(
+        git(&from, &["show-ref", "--heads", "--tags"]),
+        refs,
+        "source was modified"
+    );
+}
+
+#[test]
+fn incompatible_git_history_never_installs_native_refs() {
+    if !external_git() {
+        eprintln!("Git executable unavailable: incompatible Git fixture was not exercised.");
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let from = source(temp.path(), "unsupported");
+    let current = git(&from, &["rev-parse", "HEAD"]);
+    let shallow = temp.path().join("shallow");
+    fs::write(from.join(".git/shallow"), format!("{current}\n")).unwrap();
+    assert!(ravel::git_exchange::import(&from, &shallow).is_err());
+    assert!(!shallow.exists());
+    fs::remove_file(from.join(".git/shallow")).unwrap();
+    git(
+        &from,
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("160000,{current},external"),
+        ],
+    );
+    git(&from, &["commit", "-m", "gitlink"]);
+    let into = temp.path().join("no-gitlinks");
+    assert!(ravel::git_exchange::import(&from, &into).is_err());
+    let repo = Repository::open(&into).unwrap();
+    assert!(repo.branches().unwrap().is_empty());
+}
+
+#[test]
+fn native_git_adapter_works_without_a_git_executable_on_path() {
+    use ravel::format::Identity;
+    let temp = tempfile::tempdir().unwrap();
+    let original = temp.path().join("native");
+    fs::create_dir(&original).unwrap();
+    let repo = Repository::initialize(&original).unwrap();
+    fs::write(original.join("hello"), b"native content\n").unwrap();
+    repo.stage_files(vec!["hello".parse().unwrap()]).unwrap();
+    let main = "main".parse().unwrap();
+    let who = Identity {
+        name: b"Writer".to_vec(),
+        email: b"w@example.test".to_vec(),
+        seconds: 1_760_000_000,
+        offset_minutes: 330,
+    };
+    let commit = repo
+        .commit_staged(&main, who.clone(), b"message\n".to_vec())
+        .unwrap();
+    let annotated = repo
+        .create_tag(
+            &"release".parse().unwrap(),
+            commit,
+            Some((who, b"release\n".to_vec())),
+        )
+        .unwrap();
+
+    let bare = temp.path().join("portable.git");
+    let restored = temp.path().join("restored");
+    let naked = |args: &[&str]| {
+        let r = Command::new(env!("CARGO_BIN_EXE_ravel"))
+            .arg("--at")
+            .arg(&original)
+            .env("PATH", "")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            r.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&r.stderr)
+        );
+    };
+    naked(&["git", "export", "--into", bare.to_str().unwrap()]);
+    naked(&[
+        "git",
+        "import",
+        bare.to_str().unwrap(),
+        "--into",
+        restored.to_str().unwrap(),
+    ]);
+    let reopened = Repository::open(&restored).unwrap();
+    assert_eq!(reopened.read_branch(&main).unwrap(), Some(commit));
+    assert_eq!(reopened.tags().unwrap()[0].id, annotated.id);
+    assert_eq!(reopened.verify(true).unwrap().objects.commits, 1);
+}

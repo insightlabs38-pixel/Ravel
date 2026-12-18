@@ -1,6 +1,7 @@
 pub mod context;
 pub mod diff;
 pub mod format;
+pub mod git_exchange;
 pub mod graph;
 pub mod history;
 pub mod index;

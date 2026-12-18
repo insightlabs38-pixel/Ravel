@@ -114,6 +114,11 @@ enum Command {
         #[arg(long)]
         all_parents: bool,
     },
+    /// Import/export complete local Git repositories without executing Git.
+    Git {
+        #[command(subcommand)]
+        command: GitCommand,
+    },
     /// Inspect or reverse a recorded repository operation.
     Op {
         #[command(subcommand)]
@@ -132,6 +137,23 @@ enum Command {
         left: ravel::selector::Revision,
         right: ravel::selector::Revision,
     },
+}
+
+#[derive(Subcommand)]
+enum GitCommand {
+    /// Import complete local SHA-1 history into a new native repository.
+    Import {
+        source: PathBuf,
+        #[arg(long)]
+        into: PathBuf,
+    },
+    /// Export a pinned native snapshot into a new bare Git repository.
+    Export {
+        #[arg(long)]
+        into: PathBuf,
+    },
+    /// Look up the native object corresponding to an imported SHA-1 Git ID.
+    Map { id: String },
 }
 
 #[derive(Subcommand)]
@@ -269,6 +291,7 @@ fn main() -> ExitCode {
         Command::MergeBase { left, right } => merge_base(&cli, left, right),
         Command::Merge(args) => merge(&cli, args),
         Command::Op { command } => operation(&cli, command),
+        Command::Git { command } => git_exchange(&cli, command),
         Command::Reflog { branch, limit } => reflog(&cli, branch.as_ref(), *limit),
         Command::Tag(args) => tag(&cli, args),
         Command::Show { revision, stat } => show(&cli, revision, *stat),
@@ -296,6 +319,7 @@ fn main() -> ExitCode {
         Command::MergeBase { .. } => "MERGE_BASE",
         Command::Merge(_) => "MERGE",
         Command::Op { .. } => "OPERATION",
+        Command::Git { .. } => "GIT_EXCHANGE",
         Command::Reflog { .. } => "REFLOG",
         Command::Show { .. } => "SHOW",
         Command::Tag(_) => "TAG",
@@ -646,6 +670,55 @@ tree {}",
             }
         }
         Ok(())
+    }
+}
+
+fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
+    use ravel::git_exchange;
+    let mut out = io::stdout().lock();
+    match command {
+        GitCommand::Import { source, into } => {
+            let report = git_exchange::import(source, into)?;
+            if cli.json {
+                writeln!(out, "{}", json!({"schema":1,"import":report}))
+            } else {
+                writeln!(
+                    out,
+                    "Imported {} objects, {} branches and {} tags (HEAD {}). Working files were not checked out.",
+                    report.mapped_objects, report.branches, report.tags, report.head
+                )
+            }
+        }
+        GitCommand::Export { into } => {
+            let report = git_exchange::export(&repository_at(cli)?, into)?;
+            if cli.json {
+                writeln!(out, "{}", json!({"schema":1,"export":report}))
+            } else {
+                writeln!(
+                    out,
+                    "Exported {} objects, {} branches and {} tags (HEAD {}).",
+                    report.objects, report.branches, report.tags, report.head
+                )
+            }
+        }
+        GitCommand::Map { id } => {
+            let result =
+                git_exchange::mapped_object(&repository_at(cli)?, id)?.ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::NotFound,
+                        "no imported mapping for this Git ID",
+                    )
+                })?;
+            if cli.json {
+                writeln!(
+                    out,
+                    "{}",
+                    json!({"schema":1,"git":id,"native":result.0.to_string(),"kind":result.1 as u8})
+                )
+            } else {
+                writeln!(out, "{} -> {}", id, result.0)
+            }
+        }
     }
 }
 

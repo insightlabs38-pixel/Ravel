@@ -98,7 +98,11 @@ impl LoosePool {
     }
 
     pub(crate) fn blob_envelope(&self, id: ObjectId) -> io::Result<()> {
-        envelope(&mut self.open_object(id)?, Kind::Blob, MAX_BLOB).map(|_| ())
+        self.blob_length(id).map(|_| ())
+    }
+
+    pub(crate) fn blob_length(&self, id: ObjectId) -> io::Result<u64> {
+        envelope(&mut self.open_object(id)?, Kind::Blob, MAX_BLOB).map(|(_, length, _)| length)
     }
 
     pub fn verify_blob(&self, id: ObjectId) -> io::Result<()> {

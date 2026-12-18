@@ -1,0 +1,1048 @@
+//! Local-only Git exchange through Gitoxide. No hooks, filters, checkout,
+//! subprocesses, or implicit network access are used by the adapter.
+use crate::{
+    format::{Commit, Identity, Kind, MetadataObject, Mode, Tag, TreeEntry},
+    object::ObjectId,
+    operations::{Event, OperationKind, record},
+    path::RepoPath,
+    refs::BranchName,
+    repository::{Repository, database, sql_error},
+    tags::TagName,
+};
+use gix::{
+    ObjectId as GitId,
+    objs::{self, Kind as GitKind, WriteTo, tree::EntryKind},
+};
+use rusqlite::{TransactionBehavior, params};
+use serde::Serialize;
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    fs, io,
+    path::{Path, PathBuf},
+};
+use uuid::Uuid;
+
+const MAX_OBJECT_BYTES: u64 = 64 << 20;
+const MAX_OBJECTS: usize = 1_000_000;
+const MAX_REFS: usize = 10_000;
+
+#[derive(Debug, Serialize)]
+pub struct GitImport {
+    pub algorithm: &'static str,
+    pub head: String,
+    pub branches: usize,
+    pub tags: usize,
+    pub mapped_objects: usize,
+    pub ignored_refs: usize,
+    pub worktree_materialized: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct SourceRefs {
+    head: BranchName,
+    branch: BTreeMap<String, GitId>,
+    tag: BTreeMap<String, GitId>,
+    ignored: usize,
+}
+
+#[derive(Clone, Copy)]
+struct Imported {
+    id: ObjectId,
+    kind: Kind,
+}
+
+pub fn import(source: &Path, into: &Path) -> io::Result<GitImport> {
+    let mut source = open_local(source)?;
+    source.object_cache_size(8 << 20);
+    let refs = read_source_refs(&source)?;
+    // Destination must be new. An error after allocation leaves no published
+    // imported refs; isolated partial files are not deleted behind the caller.
+    fs::create_dir(into)?;
+    let local = Repository::initialize(into)?;
+    let mut reader = ImportReader {
+        git: &source,
+        local: &local,
+        map: HashMap::new(),
+    };
+    for &commit in refs.branch.values() {
+        reader.translate(commit, GitKind::Commit)?;
+    }
+    for (name, &tag) in &refs.tag {
+        let kind = source.find_header(tag).map_err(git_err)?.kind();
+        if !matches!(kind, GitKind::Commit | GitKind::Tag) {
+            return Err(invalid("tag target is not a commit or annotation"));
+        }
+        let native = reader.translate(tag, kind)?;
+        if kind == GitKind::Tag {
+            match local.pool().get_metadata(native.id, Kind::Tag)? {
+                MetadataObject::Tag(value) if value.name == name.as_bytes() => (),
+                _ => return Err(invalid("tag ref name differs from its annotation")),
+            }
+        }
+    }
+    if read_source_refs(&source)? != refs {
+        return Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "Git refs changed during import; no refs were installed",
+        ));
+    }
+    publish_import(&local, &refs, &reader.map)?;
+    Ok(GitImport {
+        algorithm: "sha1",
+        head: refs.head.as_str().to_owned(),
+        branches: refs.branch.len(),
+        tags: refs.tag.len(),
+        mapped_objects: reader.map.len(),
+        ignored_refs: refs.ignored,
+        worktree_materialized: false,
+    })
+}
+
+fn open_local(path: &Path) -> io::Result<gix::Repository> {
+    if !fs::symlink_metadata(path)?.is_dir() {
+        return Err(invalid("Git source must be an ordinary local directory"));
+    }
+    let absolute = fs::canonicalize(path)?;
+    let dot = absolute.join(".git");
+    let gitdir = match fs::symlink_metadata(&dot) {
+        Ok(m) if m.is_dir() => dot,
+        Ok(_) => return Err(invalid("linked worktrees and Git files are unsupported")),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => absolute,
+        Err(e) => return Err(e),
+    };
+    for name in [
+        "commondir",
+        "shallow",
+        "objects/info/alternates",
+        "objects/info/http-alternates",
+        "info/grafts",
+    ] {
+        match fs::symlink_metadata(gitdir.join(name)) {
+            Ok(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    format!("Git source uses unsupported {name}"),
+                ));
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e),
+        }
+    }
+    for name in ["HEAD", "config", "packed-refs"] {
+        match fs::symlink_metadata(gitdir.join(name)) {
+            Ok(m) if m.is_file() => (),
+            Ok(_) => return Err(invalid("Git administrative file is not ordinary")),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e),
+        }
+    }
+    check_git_nodes(gitdir.join("objects"))?;
+    check_git_nodes(gitdir.join("refs"))?;
+    let repo = gix::open_opts(
+        gitdir,
+        gix::open::Options::isolated()
+            .open_path_as_is(true)
+            .config_overrides(["core.useReplaceRefs=false"]),
+    )
+    .map_err(git_err)?;
+    if repo.object_hash() != gix::hash::Kind::Sha1 {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "baseline Git exchange only accepts complete SHA-1 repositories",
+        ));
+    }
+    if repo.is_shallow()
+        || repo
+            .config_snapshot()
+            .string("extensions.partialClone")
+            .is_some()
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "shallow and partial Git sources are unsupported",
+        ));
+    }
+    Ok(repo)
+}
+
+fn check_git_nodes(root: PathBuf) -> io::Result<()> {
+    match fs::symlink_metadata(&root) {
+        Ok(m) if m.is_dir() => (),
+        Ok(_) => return Err(invalid("Git data directory is not ordinary")),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    }
+    let mut pending = vec![(root, 0)];
+    let mut count = 0;
+    while let Some((directory, depth)) = pending.pop() {
+        if depth > 256 {
+            return Err(invalid("Git data directory exceeds depth bound"));
+        }
+        for child in fs::read_dir(directory)? {
+            let child = child?;
+            count += 1;
+            if count > MAX_OBJECTS + MAX_REFS {
+                return Err(invalid("Git data directory exceeds entry budget"));
+            }
+            let ty = child.file_type()?;
+            if ty.is_dir() {
+                pending.push((child.path(), depth + 1));
+            } else if !ty.is_file() {
+                return Err(invalid("Git data contains a symlink or special file"));
+            } else if child
+                .path()
+                .extension()
+                .is_some_and(|value| value == "promisor")
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "promisor Git packs are unsupported",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn read_source_refs(repo: &gix::Repository) -> io::Result<SourceRefs> {
+    let head = repo
+        .head_name()
+        .map_err(git_err)?
+        .ok_or_else(|| invalid("detached Git HEAD is unsupported"))?;
+    let head = utf8(head.as_bstr())?
+        .strip_prefix("refs/heads/")
+        .ok_or_else(|| invalid("Git HEAD must select a local branch"))?;
+    let head = head.parse().map_err(io::Error::other)?;
+    let mut result = SourceRefs {
+        head,
+        branch: BTreeMap::new(),
+        tag: BTreeMap::new(),
+        ignored: 0,
+    };
+    let iter = repo.references().map_err(git_err)?;
+    for reference in iter.all().map_err(git_err)? {
+        let reference = reference.map_err(git_err)?;
+        if result.branch.len() + result.tag.len() + result.ignored >= MAX_REFS {
+            return Err(invalid("Git ref count exceeds import budget"));
+        }
+        let name = utf8(reference.name().as_bstr())?;
+        if let Some(name) = name.strip_prefix("refs/heads/") {
+            name.parse::<BranchName>().map_err(io::Error::other)?;
+            insert_ref(&mut result.branch, name, &reference)?;
+        } else if let Some(name) = name.strip_prefix("refs/tags/") {
+            name.parse::<TagName>().map_err(io::Error::other)?;
+            insert_ref(&mut result.tag, name, &reference)?;
+        } else if name.starts_with("refs/replace/") {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "Git history replacement refs are unsupported",
+            ));
+        } else {
+            result.ignored += 1;
+        }
+    }
+    if !result.branch.contains_key(result.head.as_str()) {
+        return Err(invalid("unborn or absent Git HEAD branch is unsupported"));
+    }
+    Ok(result)
+}
+
+fn insert_ref(
+    map: &mut BTreeMap<String, GitId>,
+    name: &str,
+    reference: &gix::Reference<'_>,
+) -> io::Result<()> {
+    let id = reference
+        .try_id()
+        .ok_or_else(|| invalid("symbolic local branch or tag is unsupported"))?
+        .detach();
+    if map.insert(name.to_owned(), id).is_some() {
+        return Err(invalid("duplicate Git reference"));
+    }
+    Ok(())
+}
+
+struct ImportReader<'a> {
+    git: &'a gix::Repository,
+    local: &'a Repository,
+    map: HashMap<GitId, Imported>,
+}
+
+impl ImportReader<'_> {
+    fn translate(&mut self, start: GitId, kind: GitKind) -> io::Result<Imported> {
+        let mut pending = vec![(start, kind, false)];
+        let mut active = HashSet::new();
+        while let Some((id, expected, finalizing)) = pending.pop() {
+            if let Some(existing) = self.map.get(&id) {
+                if existing.kind != native_kind(expected) {
+                    return Err(invalid("Git object is referenced with inconsistent kinds"));
+                }
+                continue;
+            }
+            if self.map.len() + active.len() >= MAX_OBJECTS || pending.len() >= MAX_OBJECTS {
+                return Err(invalid("Git graph exceeds import work budget"));
+            }
+            let raw = read_git_object(self.git, id, expected)?;
+            if expected == GitKind::Blob {
+                let native = self
+                    .local
+                    .pool()
+                    .put_blob(raw.data.as_slice(), raw.data.len() as u64)?;
+                self.map.insert(
+                    id,
+                    Imported {
+                        id: native,
+                        kind: Kind::Blob,
+                    },
+                );
+                continue;
+            }
+            if finalizing {
+                let native = self.finalize(raw)?;
+                self.map.insert(
+                    id,
+                    Imported {
+                        id: native,
+                        kind: native_kind(expected),
+                    },
+                );
+                active.remove(&id);
+            } else {
+                if !active.insert(id) {
+                    return Err(invalid("Git graph contains a cycle"));
+                }
+                pending.push((id, expected, true));
+                let children = git_children(raw)?;
+                if pending.len() + children.len() > MAX_OBJECTS {
+                    return Err(invalid("Git dependency queue exceeds budget"));
+                }
+                pending.extend(
+                    children
+                        .into_iter()
+                        .rev()
+                        .map(|(id, kind)| (id, kind, false)),
+                );
+            }
+        }
+        self.map
+            .get(&start)
+            .copied()
+            .ok_or_else(|| invalid("Git translation lost its root"))
+    }
+
+    fn mapped(&self, id: GitId, kind: Kind) -> io::Result<ObjectId> {
+        self.map
+            .get(&id)
+            .filter(|value| value.kind == kind)
+            .map(|value| value.id)
+            .ok_or_else(|| invalid("missing translated Git dependency"))
+    }
+
+    fn finalize(&self, raw: gix::Object<'_>) -> io::Result<ObjectId> {
+        let item = match raw.kind {
+            GitKind::Commit => {
+                let object = raw.try_into_commit().map_err(git_err)?;
+                let decoded = object.decode().map_err(git_err)?;
+                if decoded.encoding.is_some() || !decoded.extra_headers.is_empty() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        "Git commit has headers not represented by native commits",
+                    ));
+                }
+                let author = from_signature(decoded.author().map_err(git_err)?)?;
+                let committer = from_signature(decoded.committer().map_err(git_err)?)?;
+                let tree = decoded.tree();
+                let parents: Vec<_> = decoded.parents().collect();
+                let native = Commit {
+                    root: self.mapped(tree, Kind::Tree)?,
+                    parents: parents
+                        .iter()
+                        .map(|&id| self.mapped(id, Kind::Commit))
+                        .collect::<io::Result<_>>()?,
+                    author,
+                    committer,
+                    message: decoded.message.to_vec(),
+                };
+                exact(&object.data, &git_commit(&native, tree, parents))?;
+                MetadataObject::Commit(native)
+            }
+            GitKind::Tree => {
+                let object = raw.try_into_tree().map_err(git_err)?;
+                let tree = object.decode().map_err(git_err)?;
+                let mut native = Vec::with_capacity(tree.entries.len());
+                let mut canonical = Vec::with_capacity(tree.entries.len());
+                let mut folded = BTreeSet::new();
+                for entry in tree.entries {
+                    let mode = from_git_mode(entry.mode.kind())?;
+                    let filename = utf8(entry.filename)?;
+                    if filename.contains('/') || !folded.insert(filename.to_lowercase()) {
+                        return Err(invalid(
+                            "Git tree has a non-component or a case-colliding name",
+                        ));
+                    }
+                    filename.parse::<RepoPath>().map_err(io::Error::other)?;
+                    let id = entry.oid.to_owned();
+                    let child = self.mapped(
+                        id,
+                        if mode == Mode::Directory {
+                            Kind::Tree
+                        } else {
+                            Kind::Blob
+                        },
+                    )?;
+                    canonical.push(objs::tree::Entry {
+                        mode: git_mode(mode).into(),
+                        filename: entry.filename.to_owned(),
+                        oid: id,
+                    });
+                    native.push(TreeEntry {
+                        name: entry.filename.to_vec(),
+                        mode,
+                        child,
+                    });
+                }
+                canonical.sort();
+                exact(&object.data, &objs::Tree { entries: canonical })?;
+                native.sort_by(|a, b| a.name.cmp(&b.name));
+                MetadataObject::Tree(native)
+            }
+            GitKind::Tag => {
+                let object = raw.try_into_tag().map_err(git_err)?;
+                let tag = object.decode().map_err(git_err)?;
+                if tag.target_kind != GitKind::Commit || tag.pgp_signature.is_some() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        "signed tags and non-commit tag targets are unsupported",
+                    ));
+                }
+                let git_target = GitId::from_hex(tag.target).map_err(git_err)?;
+                let native = Tag {
+                    target_kind: Kind::Commit,
+                    target: self.mapped(git_target, Kind::Commit)?,
+                    name: tag.name.to_vec(),
+                    tagger: from_signature(
+                        tag.tagger()
+                            .map_err(git_err)?
+                            .ok_or_else(|| invalid("Git annotated tag has no tagger"))?,
+                    )?,
+                    message: tag.message.to_vec(),
+                };
+                exact(&object.data, &git_tag(&native, git_target))?;
+                MetadataObject::Tag(native)
+            }
+            GitKind::Blob => return Err(invalid("unexpected Blob in metadata conversion")),
+        };
+        self.local.pool().put_metadata(&item)
+    }
+}
+
+fn git_children(raw: gix::Object<'_>) -> io::Result<Vec<(GitId, GitKind)>> {
+    match raw.kind {
+        GitKind::Commit => {
+            let value = raw.try_into_commit().map_err(git_err)?;
+            let commit = value.decode().map_err(git_err)?;
+            let mut result = vec![(commit.tree(), GitKind::Tree)];
+            result.extend(commit.parents().map(|id| (id, GitKind::Commit)));
+            Ok(result)
+        }
+        GitKind::Tree => {
+            let value = raw.try_into_tree().map_err(git_err)?;
+            value
+                .decode()
+                .map_err(git_err)?
+                .entries
+                .into_iter()
+                .map(|entry| {
+                    let mode = from_git_mode(entry.mode.kind())?;
+                    Ok((
+                        entry.oid.to_owned(),
+                        if mode == Mode::Directory {
+                            GitKind::Tree
+                        } else {
+                            GitKind::Blob
+                        },
+                    ))
+                })
+                .collect()
+        }
+        GitKind::Tag => {
+            let value = raw.try_into_tag().map_err(git_err)?;
+            let tag = value.decode().map_err(git_err)?;
+            if tag.target_kind != GitKind::Commit {
+                return Err(invalid("Git tag target must be a commit"));
+            }
+            Ok(vec![(
+                GitId::from_hex(tag.target).map_err(git_err)?,
+                GitKind::Commit,
+            )])
+        }
+        GitKind::Blob => Ok(Vec::new()),
+    }
+}
+
+fn read_git_object(
+    git: &gix::Repository,
+    id: GitId,
+    expected: GitKind,
+) -> io::Result<gix::Object<'_>> {
+    let header = git.find_header(id).map_err(git_err)?;
+    if header.kind() != expected || header.size() > MAX_OBJECT_BYTES {
+        return Err(invalid(
+            "Git object has the wrong kind or exceeds the decoded size bound",
+        ));
+    }
+    let object = git.find_object(id).map_err(git_err)?;
+    if object.kind != expected
+        || object.data.len() as u64 != header.size()
+        || objs::compute_hash(git.object_hash(), expected, &object.data).map_err(git_err)? != id
+    {
+        return Err(invalid(
+            "Git object bytes or identity do not match their header",
+        ));
+    }
+    Ok(object)
+}
+
+fn publish_import(
+    repo: &Repository,
+    refs: &SourceRefs,
+    map: &HashMap<GitId, Imported>,
+) -> io::Result<()> {
+    let mut roots = Vec::with_capacity(refs.branch.len() + refs.tag.len());
+    for id in refs.branch.values().chain(refs.tag.values()) {
+        let imported = map
+            .get(id)
+            .ok_or_else(|| invalid("missing imported root"))?;
+        roots.push((imported.kind, imported.id));
+    }
+    crate::verify::walk(repo, roots, true)?;
+    let _lock = repo.lock_worktree(true)?;
+    let mut db = database(&repo.info().root.join(".ravel"), false)?;
+    let tx = db
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(sql_error)?;
+    crate::journal::ensure_idle(&tx)?;
+    let (_, staged) = crate::index::snapshot(&tx)?;
+    if !staged.is_empty()
+        || !crate::index::removals(&tx)?.is_empty()
+        || tx
+            .query_row("SELECT EXISTS(SELECT 1 FROM refs)", [], |r| {
+                r.get::<_, bool>(0)
+            })
+            .map_err(sql_error)?
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "destination changed before import publication",
+        ));
+    }
+    crate::operations::ensure_schema(&tx)?;
+    tx.execute_batch(
+        "CREATE TABLE git_map_v1(
+            algorithm TEXT NOT NULL CHECK(algorithm='sha1'), git_id BLOB NOT NULL CHECK(length(git_id)=20),
+            native_id BLOB NOT NULL CHECK(length(native_id)=32), kind INTEGER NOT NULL CHECK(kind BETWEEN 1 AND 4),
+            PRIMARY KEY(algorithm,git_id)
+        ) WITHOUT ROWID, STRICT;"
+    ).map_err(sql_error)?;
+    {
+        let mut insert = tx
+            .prepare("INSERT INTO git_map_v1 VALUES('sha1',?1,?2,?3)")
+            .map_err(sql_error)?;
+        let mut entries: Vec<_> = map.iter().collect();
+        entries.sort_unstable_by_key(|(id, _)| **id);
+        for (git, value) in entries {
+            insert
+                .execute(params![git.as_slice(), &value.id.0[..], value.kind as u8])
+                .map_err(sql_error)?;
+        }
+    }
+    for (namespace, kind, references) in [
+        ("branch", OperationKind::Branch, &refs.branch),
+        ("tag", OperationKind::Tag, &refs.tag),
+    ] {
+        for (name, source) in references {
+            let value = map[source];
+            tx.execute(
+                "INSERT INTO refs(namespace,name,object_id) VALUES(?1,?2,?3)",
+                params![namespace, name, &value.id.0[..]],
+            )
+            .map_err(sql_error)?;
+            record(
+                &tx,
+                Uuid::new_v4(),
+                Event {
+                    kind,
+                    subject: name,
+                    from_branch: None,
+                    before: None,
+                    after: value.id,
+                    related: None,
+                },
+            )?;
+        }
+    }
+    tx.execute(
+        "UPDATE workspace SET active_branch=?1 WHERE singleton=1",
+        [refs.head.as_str()],
+    )
+    .map_err(sql_error)?;
+    tx.execute(
+        "UPDATE repository SET default_branch=?1 WHERE singleton=1",
+        [refs.head.as_str()],
+    )
+    .map_err(sql_error)?;
+    tx.commit().map_err(sql_error)
+}
+
+fn exact(raw: &[u8], value: &impl WriteTo) -> io::Result<()> {
+    let mut encoded = Vec::with_capacity(raw.len());
+    value.write_to(&mut encoded).map_err(git_err)?;
+    if raw != encoded {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "Git object's encoding cannot be represented byte-exactly",
+        ));
+    }
+    Ok(())
+}
+
+fn from_signature(value: gix::actor::SignatureRef<'_>) -> io::Result<Identity> {
+    let time = value.time().map_err(git_err)?;
+    if time.offset % 60 != 0 {
+        return Err(invalid("Git actor offset must be a whole minute"));
+    }
+    Ok(Identity {
+        name: value.name.to_vec(),
+        email: value.email.to_vec(),
+        seconds: time.seconds,
+        offset_minutes: i16::try_from(time.offset / 60).map_err(git_err)?,
+    })
+}
+
+fn git_signature(value: &Identity) -> gix::actor::Signature {
+    gix::actor::Signature {
+        name: value.name.clone().into(),
+        email: value.email.clone().into(),
+        time: gix::date::Time {
+            seconds: value.seconds,
+            offset: i32::from(value.offset_minutes) * 60,
+        },
+    }
+}
+
+fn git_commit(value: &Commit, tree: GitId, parents: Vec<GitId>) -> objs::Commit {
+    objs::Commit {
+        tree,
+        parents: parents.into_iter().collect(),
+        author: git_signature(&value.author),
+        committer: git_signature(&value.committer),
+        encoding: None,
+        message: value.message.clone().into(),
+        extra_headers: Vec::new(),
+    }
+}
+
+fn git_tag(value: &Tag, target: GitId) -> objs::Tag {
+    objs::Tag {
+        target,
+        target_kind: GitKind::Commit,
+        name: value.name.clone().into(),
+        tagger: Some(git_signature(&value.tagger)),
+        message: value.message.clone().into(),
+        pgp_signature: None,
+    }
+}
+
+fn from_git_mode(mode: EntryKind) -> io::Result<Mode> {
+    match mode {
+        EntryKind::Blob => Ok(Mode::File),
+        EntryKind::BlobExecutable => Ok(Mode::Executable),
+        EntryKind::Tree => Ok(Mode::Directory),
+        EntryKind::Link => Ok(Mode::Symlink),
+        EntryKind::Commit => Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "Git submodule entries are unsupported",
+        )),
+    }
+}
+
+fn git_mode(mode: Mode) -> EntryKind {
+    match mode {
+        Mode::File => EntryKind::Blob,
+        Mode::Executable => EntryKind::BlobExecutable,
+        Mode::Directory => EntryKind::Tree,
+        Mode::Symlink => EntryKind::Link,
+    }
+}
+
+fn native_kind(kind: GitKind) -> Kind {
+    match kind {
+        GitKind::Blob => Kind::Blob,
+        GitKind::Tree => Kind::Tree,
+        GitKind::Commit => Kind::Commit,
+        GitKind::Tag => Kind::Tag,
+    }
+}
+
+fn utf8(bytes: &[u8]) -> io::Result<&str> {
+    std::str::from_utf8(bytes)
+        .map_err(|_| invalid("Git ref or pathname is not representable as a portable Ravel path"))
+}
+
+fn invalid(message: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message)
+}
+fn git_err(error: impl std::fmt::Display) -> io::Error {
+    io::Error::other(format!("Gitoxide: {error}"))
+}
+
+#[derive(Debug, Serialize)]
+pub struct GitExport {
+    pub algorithm: &'static str,
+    pub head: String,
+    pub branches: usize,
+    pub tags: usize,
+    pub objects: usize,
+}
+
+#[derive(Clone)]
+struct NativeRef {
+    name: String,
+    id: ObjectId,
+    kind: Kind,
+}
+
+pub fn export(source: &Repository, into: &Path) -> io::Result<GitExport> {
+    let (head, refs) = read_native_refs(source)?;
+    crate::verify::walk(source, refs.iter().map(|r| (r.kind, r.id)).collect(), true)?;
+    fs::create_dir(into)?;
+    gix::init_bare(into).map_err(git_err)?;
+    let git = gix::open_opts(
+        into,
+        gix::open::Options::isolated()
+            .open_path_as_is(true)
+            .config_overrides(["core.logAllRefUpdates=false"]),
+    )
+    .map_err(git_err)?;
+    if git.object_hash() != gix::hash::Kind::Sha1 {
+        return Err(invalid(
+            "fresh Git repository did not initialize in baseline SHA-1 format",
+        ));
+    }
+    let marker = into.join("RAVEL-EXPORT-INCOMPLETE");
+    crate::io::publish_new(
+        &marker,
+        b"Ravel Git export has not published all objects and refs.\n",
+    )?;
+    let mut writer = ExportWriter {
+        git: &git,
+        local: source,
+        map: HashMap::new(),
+    };
+    let mut edits = Vec::with_capacity(refs.len() + 1);
+    let (mut branches, mut tags) = (0, 0);
+    for reference in &refs {
+        let id = writer.translate(reference.id, reference.kind)?;
+        if reference.name.starts_with("refs/heads/") {
+            branches += 1;
+        } else {
+            tags += 1;
+        }
+        edits.push(git_edit(
+            &reference.name,
+            gix::refs::Target::Object(id),
+            gix::refs::transaction::PreviousValue::MustNotExist,
+        )?);
+    }
+    let wanted_head = format!("refs/heads/{}", head.as_str());
+    let wanted_head: gix::refs::FullName = wanted_head.as_str().try_into().map_err(git_err)?;
+    edits.push(git_edit(
+        "HEAD",
+        gix::refs::Target::Symbolic(wanted_head),
+        gix::refs::transaction::PreviousValue::MustExist,
+    )?);
+    git.edit_references_as(edits, None).map_err(git_err)?;
+    let exported = read_source_refs(&git)?;
+    if exported.head != head || exported.branch.len() != branches || exported.tag.len() != tags {
+        return Err(invalid("Git export did not publish the expected refs"));
+    }
+    for reference in &refs {
+        let id = writer.map[&reference.id].0;
+        let found = if let Some(name) = reference.name.strip_prefix("refs/heads/") {
+            exported.branch.get(name)
+        } else if let Some(name) = reference.name.strip_prefix("refs/tags/") {
+            exported.tag.get(name)
+        } else {
+            None
+        };
+        if found != Some(&id) {
+            return Err(invalid(
+                "Git export ref readback did not match the translated object",
+            ));
+        }
+    }
+    fs::remove_file(marker)?;
+    #[cfg(unix)]
+    fs::File::open(into)?.sync_all()?;
+    Ok(GitExport {
+        algorithm: "sha1",
+        head: head.as_str().to_owned(),
+        branches,
+        tags,
+        objects: writer.map.len(),
+    })
+}
+
+pub fn mapped_object(repo: &Repository, oid: &str) -> io::Result<Option<(ObjectId, Kind)>> {
+    use rusqlite::OptionalExtension;
+    let id = GitId::from_hex(oid.as_bytes()).map_err(git_err)?;
+    if id.kind() != gix::hash::Kind::Sha1 {
+        return Err(invalid("expected full SHA-1 Git object ID"));
+    }
+    let db = database(&repo.info().root.join(".ravel"), false)?;
+    if !db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='git_map_v1' AND type='table')",
+            [],
+            |r| r.get::<_, bool>(0),
+        )
+        .map_err(sql_error)?
+    {
+        return Ok(None);
+    }
+    db.query_row(
+        "SELECT native_id,kind FROM git_map_v1 WHERE algorithm='sha1' AND git_id=?1",
+        [id.as_slice()],
+        |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, u8>(1)?)),
+    )
+    .optional()
+    .map_err(sql_error)?
+    .map(|(id, kind)| {
+        Ok((
+            ObjectId(
+                id.try_into()
+                    .map_err(|_| invalid("invalid Git map object ID"))?,
+            ),
+            Kind::try_from(kind).map_err(io::Error::other)?,
+        ))
+    })
+    .transpose()
+}
+
+fn git_edit(
+    name: &str,
+    target: gix::refs::Target,
+    expected: gix::refs::transaction::PreviousValue,
+) -> io::Result<gix::refs::transaction::RefEdit> {
+    use gix::refs::transaction::{Change, LogChange, RefEdit};
+    Ok(RefEdit {
+        name: name.try_into().map_err(git_err)?,
+        deref: false,
+        change: Change::Update {
+            log: LogChange::default(),
+            expected,
+            new: target,
+        },
+    })
+}
+
+fn read_native_refs(source: &Repository) -> io::Result<(BranchName, Vec<NativeRef>)> {
+    let mut db = database(&source.info().root.join(".ravel"), false)?;
+    let tx = db.transaction().map_err(sql_error)?;
+    let head = crate::workspace::active_branch(&tx)?;
+    if crate::refs::read_branch(&tx, &head)?.is_none() {
+        return Err(invalid("cannot export an unborn active branch"));
+    }
+    let mut result = Vec::new();
+    {
+        let mut query = tx
+            .prepare("SELECT namespace,name,object_id FROM refs ORDER BY namespace,name")
+            .map_err(sql_error)?;
+        let mut rows = query.query([]).map_err(sql_error)?;
+        while let Some(row) = rows.next().map_err(sql_error)? {
+            if result.len() >= MAX_REFS {
+                return Err(invalid("native ref count exceeds Git export budget"));
+            }
+            let namespace = row.get::<_, String>(0).map_err(sql_error)?;
+            let name = row.get::<_, String>(1).map_err(sql_error)?;
+            let raw = row.get::<_, Vec<u8>>(2).map_err(sql_error)?;
+            let id = ObjectId(
+                raw.try_into()
+                    .map_err(|_| invalid("malformed native ref"))?,
+            );
+            let (name, kind) = match namespace.as_str() {
+                "branch" => {
+                    name.parse::<BranchName>().map_err(io::Error::other)?;
+                    (format!("refs/heads/{name}"), Kind::Commit)
+                }
+                "tag" => {
+                    let tag = crate::tags::read_tag(
+                        source,
+                        &tx,
+                        &name.parse().map_err(io::Error::other)?,
+                    )?;
+                    (
+                        format!("refs/tags/{name}"),
+                        if tag.annotation.is_some() {
+                            Kind::Tag
+                        } else {
+                            Kind::Commit
+                        },
+                    )
+                }
+                _ => return Err(invalid("unsupported native ref namespace")),
+            };
+            result.push(NativeRef { name, id, kind });
+        }
+    }
+    tx.commit().map_err(sql_error)?;
+    Ok((head, result))
+}
+
+struct ExportWriter<'a> {
+    git: &'a gix::Repository,
+    local: &'a Repository,
+    map: HashMap<ObjectId, (GitId, Kind)>,
+}
+
+impl ExportWriter<'_> {
+    fn translate(&mut self, start: ObjectId, kind: Kind) -> io::Result<GitId> {
+        let mut pending = vec![(start, kind, false)];
+        let mut active = HashSet::new();
+        while let Some((id, kind, finalizing)) = pending.pop() {
+            if let Some(&(_, existing)) = self.map.get(&id) {
+                if existing != kind {
+                    return Err(invalid("native object is referenced with two kinds"));
+                }
+                continue;
+            }
+            if self.map.len() + active.len() >= MAX_OBJECTS || pending.len() >= MAX_OBJECTS {
+                return Err(invalid("native graph exceeds export work budget"));
+            }
+            if kind == Kind::Blob {
+                let size = self.local.pool().blob_length(id)?;
+                if size > MAX_OBJECT_BYTES {
+                    return Err(invalid("native Blob exceeds Git export size bound"));
+                }
+                let mut data = Vec::with_capacity(size as usize);
+                self.local.pool().copy_blob(id, &mut data)?;
+                let exported = self.git.write_blob(data).map_err(git_err)?.detach();
+                self.map.insert(id, (exported, kind));
+                continue;
+            }
+            let metadata = self.local.pool().get_metadata(id, kind)?;
+            if finalizing {
+                let oid = self.finalize(metadata)?;
+                self.map.insert(id, (oid, kind));
+                active.remove(&id);
+            } else {
+                if !active.insert(id) {
+                    return Err(invalid("native graph contains a cycle"));
+                }
+                pending.push((id, kind, true));
+                let child = native_children(metadata)?;
+                if pending.len() + child.len() > MAX_OBJECTS {
+                    return Err(invalid("Git export dependency queue exceeds budget"));
+                }
+                pending.extend(child.into_iter().rev().map(|(id, kind)| (id, kind, false)));
+            }
+        }
+        self.mapped(start, kind)
+    }
+
+    fn mapped(&self, id: ObjectId, kind: Kind) -> io::Result<GitId> {
+        self.map
+            .get(&id)
+            .filter(|&&(_, actual)| actual == kind)
+            .map(|&(id, _)| id)
+            .ok_or_else(|| invalid("missing translated native dependency"))
+    }
+
+    fn finalize(&self, metadata: MetadataObject) -> io::Result<GitId> {
+        match metadata {
+            MetadataObject::Commit(commit) => {
+                let tree = self.mapped(commit.root, Kind::Tree)?;
+                let parents = commit
+                    .parents
+                    .iter()
+                    .map(|&id| self.mapped(id, Kind::Commit))
+                    .collect::<io::Result<_>>()?;
+                Ok(self
+                    .git
+                    .write_object(git_commit(&commit, tree, parents))
+                    .map_err(git_err)?
+                    .detach())
+            }
+            MetadataObject::Tree(items) => {
+                let mut entries = Vec::with_capacity(items.len());
+                let mut folded = BTreeSet::new();
+                for item in items {
+                    let name = utf8(&item.name)?;
+                    if name.contains('/') || !folded.insert(name.to_lowercase()) {
+                        return Err(invalid(
+                            "native tree has a non-component or case-aliased name",
+                        ));
+                    }
+                    name.parse::<RepoPath>().map_err(io::Error::other)?;
+                    let oid = self.mapped(
+                        item.child,
+                        if item.mode == Mode::Directory {
+                            Kind::Tree
+                        } else {
+                            Kind::Blob
+                        },
+                    )?;
+                    entries.push(objs::tree::Entry {
+                        mode: git_mode(item.mode).into(),
+                        filename: item.name.into(),
+                        oid,
+                    });
+                }
+                entries.sort();
+                Ok(self
+                    .git
+                    .write_object(objs::Tree { entries })
+                    .map_err(git_err)?
+                    .detach())
+            }
+            MetadataObject::Tag(tag) => {
+                if tag.target_kind != Kind::Commit {
+                    return Err(invalid("Git export supports only tags of commits"));
+                }
+                let target = self.mapped(tag.target, Kind::Commit)?;
+                Ok(self
+                    .git
+                    .write_object(git_tag(&tag, target))
+                    .map_err(git_err)?
+                    .detach())
+            }
+        }
+    }
+}
+
+fn native_children(item: MetadataObject) -> io::Result<Vec<(ObjectId, Kind)>> {
+    match item {
+        MetadataObject::Commit(commit) => {
+            let mut result = vec![(commit.root, Kind::Tree)];
+            result.extend(commit.parents.into_iter().map(|id| (id, Kind::Commit)));
+            Ok(result)
+        }
+        MetadataObject::Tree(items) => Ok(items
+            .into_iter()
+            .map(|item| {
+                (
+                    item.child,
+                    if item.mode == Mode::Directory {
+                        Kind::Tree
+                    } else {
+                        Kind::Blob
+                    },
+                )
+            })
+            .collect()),
+        MetadataObject::Tag(tag) if tag.target_kind == Kind::Commit => {
+            Ok(vec![(tag.target, Kind::Commit)])
+        }
+        _ => Err(invalid("Git export supports only tags of commits")),
+    }
+}
