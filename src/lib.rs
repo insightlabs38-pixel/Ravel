@@ -6,6 +6,7 @@ pub mod history;
 pub mod index;
 pub mod io;
 pub mod journal;
+pub mod merge;
 pub mod object;
 pub mod path;
 pub mod pool;

@@ -1,0 +1,333 @@
+//! Read-only three-way merge planning. Filesystem publication is handled by
+//! the worktree journal, not by this planner.
+use crate::{
+    format::Mode,
+    object::{ObjectId, blob_id},
+    path::RepoPath,
+    refs::{BranchName, read_branch},
+    repository::{Repository, database, sql_error},
+    selector::{Revision, resolve},
+    text_diff::{EditKind, TextKind, compare_lines},
+    transition::Files,
+    workspace::active_branch,
+};
+use serde::Serialize;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io,
+};
+
+type Node = (Mode, ObjectId);
+type Combined = Result<(Node, Option<Vec<u8>>), ConflictKind>;
+const MERGE_SYNTHESIS_LIMIT: usize = 32 << 20;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MergeKind {
+    UpToDate,
+    FastForward,
+    ThreeWay,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ConflictKind {
+    BothAdded,
+    DeleteModify,
+    FileType,
+    OverlappingContent,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Conflict {
+    pub path: RepoPath,
+    pub kind: ConflictKind,
+    pub base: Option<Node>,
+    pub ours: Option<Node>,
+    pub theirs: Option<Node>,
+}
+
+#[derive(Debug)]
+pub struct MergePlan {
+    pub branch: BranchName,
+    pub ours: Option<ObjectId>,
+    pub theirs: ObjectId,
+    pub base: Option<ObjectId>,
+    pub kind: MergeKind,
+    pub files: Files,
+    pub synthesized: BTreeMap<RepoPath, Vec<u8>>,
+    pub conflicts: Vec<Conflict>,
+}
+
+impl Repository {
+    pub fn plan_merge(&self, target: &Revision) -> io::Result<MergePlan> {
+        let mut db = database(&self.info().root.join(".ravel"), false)?;
+        let tx = db.transaction().map_err(sql_error)?;
+        let branch = active_branch(&tx)?;
+        let ours = read_branch(&tx, &branch)?;
+        let theirs = resolve(self, &tx, target)?;
+        tx.commit().map_err(sql_error)?;
+
+        let base = match ours {
+            None => None,
+            Some(left) => match self.commit_merge_bases(left, theirs)?.as_slice() {
+                [base] => Some(*base),
+                [] => return Err(invalid("cannot merge unrelated histories")),
+                _ => {
+                    return Err(invalid(
+                        "multiple merge bases require recursive merge; no changes made",
+                    ));
+                }
+            },
+        };
+        let kind = if base == Some(theirs) {
+            MergeKind::UpToDate
+        } else if base == ours {
+            MergeKind::FastForward
+        } else {
+            MergeKind::ThreeWay
+        };
+        let mut plan = MergePlan {
+            branch,
+            ours,
+            theirs,
+            base,
+            kind,
+            files: Files::new(),
+            synthesized: BTreeMap::new(),
+            conflicts: Vec::new(),
+        };
+        if kind != MergeKind::ThreeWay {
+            plan.files = self.tree_files(if kind == MergeKind::UpToDate {
+                ours
+            } else {
+                Some(theirs)
+            })?;
+            return Ok(plan);
+        }
+
+        let base_files = self.tree_files(base)?;
+        let our_files = self.tree_files(ours)?;
+        let their_files = self.tree_files(Some(theirs))?;
+        let keys: BTreeSet<_> = base_files
+            .keys()
+            .chain(our_files.keys())
+            .chain(their_files.keys())
+            .collect();
+        let mut synthesized = 0;
+        for path in keys {
+            let versions = (
+                base_files.get(path).copied(),
+                our_files.get(path).copied(),
+                their_files.get(path).copied(),
+            );
+            let (base, ours, theirs) = versions;
+            if let Some(choice) = three_way(base, ours, theirs) {
+                if let Some(node) = choice {
+                    plan.files.insert(path.clone(), node);
+                }
+                continue;
+            }
+            match versions {
+                (Some(base), Some(ours), Some(theirs)) => {
+                    match self.combine_nodes(base, ours, theirs)? {
+                        Ok((node, bytes)) => {
+                            if let Some(bytes) = bytes {
+                                synthesized += bytes.len();
+                                if synthesized > MERGE_SYNTHESIS_LIMIT {
+                                    return Err(invalid(
+                                        "automatic merged content exceeds memory budget",
+                                    ));
+                                }
+                                plan.synthesized.insert(path.clone(), bytes);
+                            }
+                            plan.files.insert(path.clone(), node);
+                        }
+                        Err(kind) => plan.conflicts.push(Conflict {
+                            path: path.clone(),
+                            kind,
+                            base: Some(base),
+                            ours: Some(ours),
+                            theirs: Some(theirs),
+                        }),
+                    }
+                }
+                _ => plan.conflicts.push(Conflict {
+                    path: path.clone(),
+                    kind: if base.is_none() {
+                        ConflictKind::BothAdded
+                    } else {
+                        ConflictKind::DeleteModify
+                    },
+                    base,
+                    ours,
+                    theirs,
+                }),
+            }
+        }
+        if plan.conflicts.is_empty() {
+            crate::transition::between(&our_files, &plan.files)?;
+        }
+        Ok(plan)
+    }
+
+    fn combine_nodes(&self, base: Node, ours: Node, theirs: Node) -> io::Result<Combined> {
+        if [base.0, ours.0, theirs.0]
+            .into_iter()
+            .any(|mode| !matches!(mode, Mode::File | Mode::Executable))
+        {
+            return Ok(Err(ConflictKind::FileType));
+        }
+        let Some(mode) = three_way(base.0, ours.0, theirs.0) else {
+            return Ok(Err(ConflictKind::FileType));
+        };
+        if let Some(id) = three_way(base.1, ours.1, theirs.1) {
+            return Ok(Ok(((mode, id), None)));
+        }
+        let (a, b, c) = (
+            self.content(base.1)?,
+            self.content(ours.1)?,
+            self.content(theirs.1)?,
+        );
+        if let (Some(a), Some(b), Some(c)) = (a, b, c) {
+            if let Some(merged) = combine_text(&a, &b, &c) {
+                return Ok(Ok(((mode, blob_id(&merged)), Some(merged))));
+            }
+        }
+        Ok(Err(ConflictKind::OverlappingContent))
+    }
+}
+
+fn three_way<T: Copy + Eq>(base: T, ours: T, theirs: T) -> Option<T> {
+    if ours == theirs || theirs == base {
+        Some(ours)
+    } else if ours == base {
+        Some(theirs)
+    } else {
+        None
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct Hunk {
+    start: usize,
+    end: usize,
+    replacement: Vec<String>,
+}
+
+fn hunks(base: &[u8], target: &[u8]) -> Option<Vec<Hunk>> {
+    let diff = compare_lines(Some(base), Some(target), true);
+    if diff.kind != TextKind::Text || diff.edits_omitted {
+        return None;
+    }
+    let (mut old, mut new) = (0usize, 0usize);
+    let mut result = Vec::new();
+    let mut hunk: Option<Hunk> = None;
+    for edit in diff.edits {
+        let gap = edit.line.checked_sub(1)?.checked_sub(match edit.kind {
+            EditKind::Add => new,
+            EditKind::Remove => old,
+        })?;
+        if gap != 0 {
+            result.extend(hunk.take());
+            old += gap;
+            new += gap;
+        }
+        let current = hunk.get_or_insert_with(|| Hunk {
+            start: old,
+            end: old,
+            replacement: Vec::new(),
+        });
+        match edit.kind {
+            EditKind::Remove => {
+                old += 1;
+                current.end = old;
+            }
+            EditKind::Add => {
+                new += 1;
+                current.replacement.push(edit.text);
+            }
+        }
+    }
+    result.extend(hunk);
+    Some(result)
+}
+
+fn combine_text(base: &[u8], ours: &[u8], theirs: &[u8]) -> Option<Vec<u8>> {
+    let mut left = hunks(base, ours)?.into_iter().peekable();
+    let mut right = hunks(base, theirs)?.into_iter().peekable();
+    let lines: Vec<_> = std::str::from_utf8(base)
+        .ok()?
+        .split_inclusive('\n')
+        .collect();
+    let mut out = Vec::new();
+    let mut cursor = 0;
+    while left.peek().is_some() || right.peek().is_some() {
+        let hunk = match (left.peek(), right.peek()) {
+            (Some(a), Some(b)) if a == b => {
+                right.next();
+                left.next()?
+            }
+            (Some(a), Some(b)) if strictly_before(a, b) => left.next()?,
+            (Some(a), Some(b)) if strictly_before(b, a) => right.next()?,
+            (Some(_), Some(_)) => return None,
+            (Some(_), None) => left.next()?,
+            (None, Some(_)) => right.next()?,
+            (None, None) => break,
+        };
+        for line in lines.get(cursor..hunk.start)? {
+            out.extend_from_slice(line.as_bytes());
+        }
+        for line in &hunk.replacement {
+            out.extend_from_slice(line.as_bytes());
+        }
+        cursor = hunk.end;
+    }
+    for line in lines.get(cursor..)? {
+        out.extend_from_slice(line.as_bytes());
+    }
+    Some(out)
+}
+
+fn strictly_before(a: &Hunk, b: &Hunk) -> bool {
+    a.end < b.start || (a.end == b.start && a.start != a.end && b.start != b.end)
+}
+
+fn invalid(message: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn text_merge_combines_disjoint_edits_without_touching_other_bytes() {
+        assert_eq!(
+            combine_text(
+                b"a\nb\nc\nd\nlast",
+                b"A\nb\nc\nd\nlast",
+                b"a\nb\nc\nD\nlast"
+            ),
+            Some(b"A\nb\nc\nD\nlast".to_vec())
+        );
+        assert_eq!(
+            combine_text(
+                b"a\nb\nc\nd\nlast",
+                b"a\nc\nd\nlast",
+                b"a\nb\nc\nd\nlast\nplus\n"
+            ),
+            Some(b"a\nc\nd\nlast\nplus\n".to_vec())
+        );
+        assert_eq!(
+            combine_text(b"a\nb\nc\nd\n", b"a\nB\nc\nD\n", b"a\nB\nc\nd\n"),
+            Some(b"a\nB\nc\nD\n".to_vec())
+        );
+    }
+
+    #[test]
+    fn divergent_insertions_overlap_and_binary_never_text_merges() {
+        assert!(combine_text(b"a\n", b"b\na\n", b"c\na\n").is_none());
+        assert!(combine_text(b"a\nb\n", b"a\nB\n", b"a\nC\n").is_none());
+        assert!(combine_text(b"a\0b", b"c\0b", b"a\0d").is_none());
+    }
+}

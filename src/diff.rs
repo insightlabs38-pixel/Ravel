@@ -230,7 +230,7 @@ impl Repository {
         Ok(())
     }
 
-    fn content(&self, id: ObjectId) -> io::Result<Option<Vec<u8>>> {
+    pub(crate) fn content(&self, id: ObjectId) -> io::Result<Option<Vec<u8>>> {
         let mut buf = Preview::default();
         self.pool().copy_blob(id, &mut buf)?;
         Ok(buf.bytes())
