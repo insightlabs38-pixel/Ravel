@@ -44,7 +44,7 @@ enum Command {
         #[arg(required = true)]
         paths: Vec<ravel::path::RepoPath>,
     },
-    /// Commit explicitly staged files to the initial branch.
+    /// Commit explicitly staged files to the active branch.
     Commit {
         #[arg(short, long)]
         message: String,
@@ -64,13 +64,15 @@ enum Command {
         #[arg(long)]
         from: Option<ravel::refs::BranchName>,
     },
+    /// Switch to an identical committed tree without rewriting any files.
+    Switch { branch: ravel::refs::BranchName },
     /// Recreate a missing tracked file without overwriting any working entry.
     Restore {
         path: ravel::path::RepoPath,
         #[arg(long)]
         from: Option<ravel::refs::BranchName>,
     },
-    /// Show the first-parent history of the initial branch.
+    /// Show the first-parent history of the active branch.
     Log {
         #[arg(long, default_value_t = 20)]
         limit: usize,
@@ -97,6 +99,7 @@ fn main() -> ExitCode {
         ),
         Command::Log { limit } => log(&cli, *limit),
         Command::Branch { name, from } => branch(&cli, name.as_ref(), from.as_ref()),
+        Command::Switch { branch } => switch(&cli, branch),
         Command::Restore { path, from } => restore(&cli, path, from.as_ref()),
         Command::Status { tracked_only } => status(&cli, *tracked_only),
     };
@@ -109,6 +112,7 @@ fn main() -> ExitCode {
         Command::Commit { .. } => "COMMIT",
         Command::Log { .. } => "LOG",
         Command::Branch { .. } => "BRANCH",
+        Command::Switch { .. } => "SWITCH",
         Command::Restore { .. } => "RESTORE",
         Command::Status { .. } => "STATUS",
     };
@@ -250,11 +254,7 @@ fn commit(cli: &Cli, message: &str, name: Option<&str>, email: Option<&str>) -> 
             })
     }
     let repo = repository_at(cli)?;
-    let branch = repo
-        .info()
-        .default_branch
-        .parse()
-        .map_err(io::Error::other)?;
+    let branch = repo.current_branch()?;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_err(io::Error::other)?;
@@ -275,11 +275,7 @@ fn commit(cli: &Cli, message: &str, name: Option<&str>, email: Option<&str>) -> 
 
 fn log(cli: &Cli, limit: usize) -> io::Result<()> {
     let repo = repository_at(cli)?;
-    let branch = repo
-        .info()
-        .default_branch
-        .parse()
-        .map_err(io::Error::other)?;
+    let branch = repo.current_branch()?;
     let history = repo.first_parent_log(&branch, limit)?;
     let mut out = io::stdout().lock();
     if cli.json {
@@ -300,11 +296,7 @@ fn log(cli: &Cli, limit: usize) -> io::Result<()> {
 
 fn status(cli: &Cli, tracked_only: bool) -> io::Result<()> {
     let repo = repository_at(cli)?;
-    let branch = repo
-        .info()
-        .default_branch
-        .parse()
-        .map_err(io::Error::other)?;
+    let branch = repo.current_branch()?;
     let status = repo.status(&branch, !tracked_only)?;
     let mut out = io::stdout().lock();
     if cli.json {
@@ -338,11 +330,7 @@ fn rm(cli: &Cli, cached: bool, paths: Vec<ravel::path::RepoPath>) -> io::Result<
         ));
     }
     let repo = repository_at(cli)?;
-    let branch = repo
-        .info()
-        .default_branch
-        .parse()
-        .map_err(io::Error::other)?;
+    let branch = repo.current_branch()?;
     let paths = repo.stage_removals(&branch, paths)?;
     let mut out = io::stdout().lock();
     if cli.json {
@@ -377,11 +365,7 @@ fn branch(
 ) -> io::Result<()> {
     use ravel::refs::RefUpdate;
     let repo = repository_at(cli)?;
-    let default = repo
-        .info()
-        .default_branch
-        .parse()
-        .map_err(io::Error::other)?;
+    let default = repo.current_branch()?;
     let mut out = io::stdout().lock();
     if let Some(name) = name {
         let source = from.unwrap_or(&default);
@@ -419,7 +403,7 @@ fn branch(
             writeln!(
                 out,
                 "{}",
-                json!({"schema":1,"current":repo.info().default_branch,"branches":rows})
+                json!({"schema":1,"current":default.as_str(),"branches":rows})
             )
         } else {
             if !rows.iter().any(|(name, _)| name == &default) {
@@ -444,11 +428,7 @@ fn restore(
     from: Option<&ravel::refs::BranchName>,
 ) -> io::Result<()> {
     let repo = repository_at(cli)?;
-    let default = repo
-        .info()
-        .default_branch
-        .parse()
-        .map_err(io::Error::other)?;
+    let default = repo.current_branch()?;
     let id = repo.restore_missing(from.unwrap_or(&default), path)?;
     let mut out = io::stdout().lock();
     if cli.json {
@@ -459,5 +439,22 @@ fn restore(
         )
     } else {
         writeln!(out, "restored {}", path.as_str())
+    }
+}
+
+fn switch(cli: &Cli, branch: &ravel::refs::BranchName) -> io::Result<()> {
+    let repo = repository_at(cli)?;
+    let changed = repo.switch_identical(branch)?;
+    let mut out = io::stdout().lock();
+    if cli.json {
+        writeln!(
+            out,
+            "{}",
+            json!({"schema":1,"branch":branch.as_str(),"changed":changed})
+        )
+    } else if changed {
+        writeln!(out, "switched to {}", branch.as_str())
+    } else {
+        writeln!(out, "already on {}", branch.as_str())
     }
 }

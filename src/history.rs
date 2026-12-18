@@ -4,6 +4,7 @@ use crate::{
     object::ObjectId,
     refs::{BranchName, install_branch, read_branch},
     repository::{Repository, database, sql_error},
+    workspace::active_branch,
 };
 use rusqlite::TransactionBehavior;
 use std::{collections::BTreeMap, io};
@@ -60,6 +61,12 @@ impl Repository {
         }
         let mut db = database(&self.info().root.join(".ravel"), false)?;
         let snapshot = db.transaction().map_err(sql_error)?;
+        if active_branch(&snapshot)? != *branch {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "workspace branch changed",
+            ));
+        }
         let previous = read_branch(&snapshot, branch)?;
         let (generation, entries) = index::snapshot(&snapshot)?;
         let removed = index::removals(&snapshot)?;
@@ -98,7 +105,10 @@ impl Repository {
         let txn = db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql_error)?;
-        if read_branch(&txn, branch)? != previous || index::generation(&txn)? != generation {
+        if active_branch(&txn)? != *branch
+            || read_branch(&txn, branch)? != previous
+            || index::generation(&txn)? != generation
+        {
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
                 "branch or staged index changed; inspect before retrying",

@@ -4,6 +4,7 @@ use crate::{
     path::RepoPath,
     refs::{BranchName, read_branch},
     repository::{Repository, database, sql_error},
+    workspace::active_branch,
 };
 use cap_std::{ambient_authority, fs::Dir};
 use rusqlite::{Connection, Transaction, TransactionBehavior, params};
@@ -41,6 +42,7 @@ impl Repository {
     /// Capture only these paths. Failed captures do not update the index.
     /// Unreachable blobs from an abandoned batch are retained, not deleted speculatively.
     pub fn stage_files(&self, paths: Vec<RepoPath>) -> io::Result<Vec<StagedEntry>> {
+        let active = self.current_branch()?;
         let mut entries = Vec::new();
         let root = Dir::open_ambient_dir(&self.info().root, ambient_authority())?;
         for path in paths.into_iter().collect::<BTreeSet<_>>() {
@@ -77,6 +79,12 @@ impl Repository {
         let txn = c
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql_error)?;
+        if active_branch(&txn)? != active {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "workspace branch changed during staging",
+            ));
+        }
         migrate(&txn)?;
         let mut changed = 0;
         for item in &entries {
@@ -124,6 +132,12 @@ impl Repository {
         }
         let mut c = database(&self.info().root.join(".ravel"), false)?;
         let read = c.transaction().map_err(sql_error)?;
+        if active_branch(&read)? != *branch {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "workspace branch changed",
+            ));
+        }
         let base = read_branch(&read, branch)?;
         let epoch = existing_generation(&read)?;
         read.commit().map_err(sql_error)?;
@@ -139,7 +153,10 @@ impl Repository {
         let txn = c
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql_error)?;
-        if read_branch(&txn, branch)? != base || existing_generation(&txn)? != epoch {
+        if active_branch(&txn)? != *branch
+            || read_branch(&txn, branch)? != base
+            || existing_generation(&txn)? != epoch
+        {
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
                 "branch or staged index changed; inspect before retrying",
@@ -203,7 +220,7 @@ pub(crate) fn migrate(txn: &Transaction<'_>) -> io::Result<()> {
             CREATE TABLE index_clock(singleton INTEGER PRIMARY KEY CHECK(singleton=1), generation INTEGER NOT NULL) STRICT;
             INSERT INTO index_clock VALUES(1,0);",
         ).map_err(sql_error)?,
-        2 | 3 => (),
+        2..=4 => (),
         _ => return invalid("unknown index schema"),
     }
     if schema < 3 {
@@ -216,10 +233,10 @@ pub(crate) fn migrate(txn: &Transaction<'_>) -> io::Result<()> {
     Ok(())
 }
 
-fn existing_generation(c: &Connection) -> io::Result<i64> {
+pub(crate) fn existing_generation(c: &Connection) -> io::Result<i64> {
     match version(c)? {
         1 => Ok(0),
-        2 | 3 => generation(c),
+        2..=4 => generation(c),
         _ => invalid("unknown index schema"),
     }
 }
@@ -227,7 +244,7 @@ fn existing_generation(c: &Connection) -> io::Result<i64> {
 pub(crate) fn removals(c: &Connection) -> io::Result<Vec<RepoPath>> {
     match version(c)? {
         1 | 2 => return Ok(Vec::new()),
-        3 => (),
+        3 | 4 => (),
         _ => return invalid("unknown index schema"),
     }
     let mut query = c
@@ -266,7 +283,7 @@ pub(crate) fn bump(txn: &Transaction<'_>) -> io::Result<()> {
 pub(crate) fn snapshot(c: &Connection) -> io::Result<(i64, Vec<StagedEntry>)> {
     match version(c)? {
         1 => return Ok((0, Vec::new())),
-        2 | 3 => (),
+        2..=4 => (),
         _ => return invalid("unknown index schema"),
     }
     let clock = generation(c)?;

@@ -18,3 +18,5 @@
 - Index-only rm --cached and unstage verified: a staged deletion can be reversed, or committed while preserving the working file and pruning the empty tree. 32 local tests, formatting and strict Clippy. Next: named branches and additive/clean-file restore with a recoverable, testable transaction; no destructive switch without preflight.
 
 - Branch creation/listing and missing-file restore now work. Restore uses the exact named tip, verifies before publication, and never overwrites an existing worktree entry. 34 local tests including corruption refusal. Next: metadata-only identical-tree switch, then the separate durable workspace mutation plan for divergent trees; cross-platform cases remain unverified.
+
+- Metadata-only switch verified, including dirty files preserved, staged-index refusal, active branch durable across reopen, CLI commits going to the active branch, and divergent-tree refusal. 35 local tests. Divergent switching remains open; the bounded recovery design and crash-cut acceptance cases are in WORKTREE_RECOVERY.md. Implement the deterministic worktree plan and one same-filesystem path transition before exposing any destructive switch.
