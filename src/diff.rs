@@ -9,7 +9,7 @@ use crate::{
     refs::read_branch,
     repository::{Repository, database, sql_error},
     restore::open_directory,
-    selector::Revision,
+    selector::{Revision, resolve},
     text_diff::{TEXT_LIMIT, TextDiff, compare_lines},
     transition::Files,
     workspace::active_branch,
@@ -19,7 +19,6 @@ use cap_std::{
     ambient_authority,
     fs::{Dir, OpenOptions},
 };
-use rusqlite::Connection;
 use serde::Serialize;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -66,9 +65,11 @@ impl Repository {
         let mut db = database(&self.info().root.join(".ravel"), false)?;
         let tx = db.transaction().map_err(sql_error)?;
         let (tip, target, staged) = match comparison {
-            Comparison::Revisions(from, to) => {
-                (Some(resolve(&tx, from)?), Some(resolve(&tx, to)?), None)
-            }
+            Comparison::Revisions(from, to) => (
+                Some(resolve(self, &tx, from)?),
+                Some(resolve(self, &tx, to)?),
+                None,
+            ),
             Comparison::Staged | Comparison::Working => {
                 if matches!(comparison, Comparison::Working) {
                     crate::journal::ensure_idle(&tx)?;
@@ -140,6 +141,22 @@ impl Repository {
                 }
             }
         }
+        Ok(report.rows)
+    }
+
+    pub fn diff_commit(
+        &self,
+        old: Option<ObjectId>,
+        new: ObjectId,
+        with_edits: bool,
+    ) -> io::Result<Vec<DiffRow>> {
+        let mut report = Report::default();
+        self.diff_maps(
+            &self.tree_files(old)?,
+            &self.tree_files(Some(new))?,
+            with_edits,
+            &mut report,
+        )?;
         Ok(report.rows)
     }
 
@@ -217,18 +234,6 @@ impl Repository {
         let mut buf = Preview::default();
         self.pool().copy_blob(id, &mut buf)?;
         Ok(buf.bytes())
-    }
-}
-
-pub(crate) fn resolve(db: &Connection, revision: &Revision) -> io::Result<ObjectId> {
-    match revision {
-        Revision::Commit(id) => Ok(*id),
-        Revision::Branch(name) => read_branch(db, name)?.ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::NotFound,
-                format!("branch {} has no commits", name.as_str()),
-            )
-        }),
     }
 }
 

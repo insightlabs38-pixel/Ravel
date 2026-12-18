@@ -156,7 +156,7 @@ impl Repository {
     }
 }
 
-fn load_commit(repo: &Repository, id: ObjectId) -> io::Result<Commit> {
+pub(crate) fn load_commit(repo: &Repository, id: ObjectId) -> io::Result<Commit> {
     match repo.pool().get_metadata(id, Kind::Commit)? {
         MetadataObject::Commit(commit) => Ok(commit),
         _ => invalid("expected a Commit object"),

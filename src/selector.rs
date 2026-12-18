@@ -41,14 +41,26 @@ impl ObjectPrefix {
     }
 }
 
-use crate::{object::ObjectId, refs::BranchName};
+use crate::{
+    format::Commit,
+    history::load_commit,
+    object::ObjectId,
+    refs::{BranchName, read_branch},
+    repository::{Repository, database, sql_error},
+    tags::{TagName, TagRef, read_tag},
+    workspace::active_branch,
+};
+use rusqlite::Connection;
+use std::io;
 
 /// Initial shared revision syntax. Explicit branch: disambiguates a branch
 /// whose name is also a full hexadecimal object ID.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Revision {
+    Current,
     Branch(BranchName),
     Commit(ObjectId),
+    Tag(TagName),
 }
 
 impl FromStr for Revision {
@@ -56,6 +68,15 @@ impl FromStr for Revision {
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
         let invalid = |message| std::io::Error::new(std::io::ErrorKind::InvalidInput, message);
+        if value == "@" {
+            return Ok(Self::Current);
+        }
+        if let Some(name) = value.strip_prefix("tag:") {
+            return name
+                .parse()
+                .map(Self::Tag)
+                .map_err(|_| invalid("invalid tag name"));
+        }
         if let Some(id) = value.strip_prefix("commit:") {
             return id
                 .parse()
@@ -76,4 +97,50 @@ impl FromStr for Revision {
             .map(Self::Branch)
             .map_err(|_| invalid("expected a branch or full commit ID"))
     }
+}
+
+#[derive(Debug)]
+pub struct RevisionInfo {
+    pub id: ObjectId,
+    pub commit: Commit,
+    pub tag: Option<TagRef>,
+}
+
+impl Repository {
+    pub fn inspect_revision(&self, revision: &Revision) -> io::Result<RevisionInfo> {
+        let mut db = database(&self.info().root.join(".ravel"), false)?;
+        let snapshot = db.transaction().map_err(sql_error)?;
+        let (id, tag) = match revision {
+            Revision::Tag(name) => {
+                let tag = read_tag(self, &snapshot, name)?;
+                (tag.target, Some(tag))
+            }
+            _ => (resolve(self, &snapshot, revision)?, None),
+        };
+        snapshot.commit().map_err(sql_error)?;
+        let commit = load_commit(self, id)?;
+        Ok(RevisionInfo { id, commit, tag })
+    }
+}
+
+pub(crate) fn resolve(
+    repo: &Repository,
+    db: &Connection,
+    revision: &Revision,
+) -> io::Result<ObjectId> {
+    match revision {
+        Revision::Commit(id) => Ok(*id),
+        Revision::Tag(name) => Ok(read_tag(repo, db, name)?.target),
+        Revision::Branch(name) => branch_tip(db, name),
+        Revision::Current => branch_tip(db, &active_branch(db)?),
+    }
+}
+
+fn branch_tip(db: &Connection, name: &BranchName) -> io::Result<ObjectId> {
+    read_branch(db, name)?.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("branch {} has no commits", name.as_str()),
+        )
+    })
 }

@@ -76,6 +76,15 @@ enum Command {
         #[arg(long)]
         from: Option<ravel::refs::BranchName>,
     },
+    /// List or create immutable tags. Use tag:NAME to select one.
+    Tag(TagArgs),
+    /// Inspect a verified commit or tag and optionally summarize its changes.
+    Show {
+        #[arg(default_value = "@")]
+        revision: ravel::selector::Revision,
+        #[arg(long)]
+        stat: bool,
+    },
     /// Switch branches or recover an interrupted worktree transition.
     Switch(SwitchArgs),
     /// Recreate a missing tracked file without overwriting any working entry.
@@ -89,6 +98,21 @@ enum Command {
         #[arg(long, default_value_t = 20)]
         limit: usize,
     },
+}
+
+#[derive(Args)]
+struct TagArgs {
+    /// Omit to list tags.
+    name: Option<ravel::tags::TagName>,
+    #[arg(long, requires = "name")]
+    target: Option<ravel::selector::Revision>,
+    /// Create an annotated tag instead of a lightweight tag.
+    #[arg(long, short, requires = "name")]
+    message: Option<String>,
+    #[arg(long, requires = "message")]
+    author_name: Option<String>,
+    #[arg(long, requires = "message")]
+    author_email: Option<String>,
 }
 
 #[derive(Args)]
@@ -129,6 +153,8 @@ fn main() -> ExitCode {
             author_email.as_deref(),
         ),
         Command::Log { limit } => log(&cli, *limit),
+        Command::Tag(args) => tag(&cli, args),
+        Command::Show { revision, stat } => show(&cli, revision, *stat),
         Command::Diff {
             staged,
             from,
@@ -148,6 +174,8 @@ fn main() -> ExitCode {
         Command::Unstage { .. } => "INDEX_UNSTAGE",
         Command::Commit { .. } => "COMMIT",
         Command::Log { .. } => "LOG",
+        Command::Show { .. } => "SHOW",
+        Command::Tag(_) => "TAG",
         Command::Diff { .. } => "DIFF",
         Command::Branch { .. } => "BRANCH",
         Command::Switch(_) => "SWITCH",
@@ -278,7 +306,7 @@ fn add(cli: &Cli, paths: Vec<ravel::path::RepoPath>) -> io::Result<()> {
     }
 }
 
-fn commit(cli: &Cli, message: &str, name: Option<&str>, email: Option<&str>) -> io::Result<()> {
+fn identity(name: Option<&str>, email: Option<&str>) -> io::Result<ravel::format::Identity> {
     fn author(cli: Option<&str>, key: &str) -> io::Result<Vec<u8>> {
         cli.map(str::to_owned)
             .or_else(|| std::env::var(key).ok())
@@ -291,23 +319,161 @@ fn commit(cli: &Cli, message: &str, name: Option<&str>, email: Option<&str>) -> 
                 )
             })
     }
-    let repo = repository_at(cli)?;
-    let branch = repo.current_branch()?;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_err(io::Error::other)?;
-    let who = ravel::format::Identity {
+    Ok(ravel::format::Identity {
         name: author(name, "RAVEL_AUTHOR_NAME")?,
         email: author(email, "RAVEL_AUTHOR_EMAIL")?,
         seconds: i64::try_from(now.as_secs()).map_err(io::Error::other)?,
         offset_minutes: 0,
-    };
+    })
+}
+
+fn commit(cli: &Cli, message: &str, name: Option<&str>, email: Option<&str>) -> io::Result<()> {
+    let repo = repository_at(cli)?;
+    let branch = repo.current_branch()?;
+    let who = identity(name, email)?;
     let id = repo.commit_staged(&branch, who, message.as_bytes().to_vec())?;
     let mut out = io::stdout().lock();
     if cli.json {
         writeln!(out, "{}", json!({"schema":1,"commit":id.to_string()}))
     } else {
         writeln!(out, "committed {id}")
+    }
+}
+
+fn tag(cli: &Cli, args: &TagArgs) -> io::Result<()> {
+    let repo = repository_at(cli)?;
+    let mut out = io::stdout().lock();
+    let tags = if let Some(name) = &args.name {
+        let target = repo
+            .inspect_revision(
+                args.target
+                    .as_ref()
+                    .unwrap_or(&ravel::selector::Revision::Current),
+            )?
+            .id;
+        let annotated = args
+            .message
+            .as_ref()
+            .map(|msg| -> io::Result<_> {
+                Ok((
+                    identity(args.author_name.as_deref(), args.author_email.as_deref())?,
+                    msg.as_bytes().to_vec(),
+                ))
+            })
+            .transpose()?;
+        vec![repo.create_tag(name, target, annotated)?]
+    } else {
+        repo.tags()?
+    };
+    if cli.json {
+        let rows: Vec<_> = tags.iter().map(tag_json).collect();
+        writeln!(out, "{}", json!({"schema":1,"tags":rows}))
+    } else {
+        for tag in tags {
+            let category = if tag.annotation.is_some() {
+                "annotated"
+            } else {
+                "lightweight"
+            };
+            writeln!(out, "{} -> {} ({category})", tag.name.as_str(), tag.target)?;
+        }
+        Ok(())
+    }
+}
+
+fn identity_json(value: &ravel::format::Identity) -> serde_json::Value {
+    json!({"name":String::from_utf8_lossy(&value.name),"email":String::from_utf8_lossy(&value.email),
+        "seconds":value.seconds,"offset_minutes":value.offset_minutes})
+}
+
+fn tag_json(value: &ravel::tags::TagRef) -> serde_json::Value {
+    let annotation = value.annotation.as_ref().map(|tag| {
+        json!({
+            "message":String::from_utf8_lossy(&tag.message),
+            "tagger":identity_json(&tag.tagger),
+        })
+    });
+    json!({"name":value.name.as_str(),"object":value.id.to_string(),"target":value.target.to_string(),"annotation":annotation})
+}
+
+fn show(cli: &Cli, revision: &ravel::selector::Revision, stat: bool) -> io::Result<()> {
+    let repo = repository_at(cli)?;
+    let found = repo.inspect_revision(revision)?;
+    let commit = found.commit;
+    let rows = if stat {
+        Some(repo.diff_commit(commit.parents.first().copied(), found.id, false)?)
+    } else {
+        None
+    };
+    let mut out = io::stdout().lock();
+    if cli.json {
+        writeln!(
+            out,
+            "{}",
+            json!({"schema":1,"id":found.id.to_string(),
+            "root":commit.root.to_string(),"parents":commit.parents.iter().map(ToString::to_string).collect::<Vec<_>>(),
+            "author":identity_json(&commit.author),"committer":identity_json(&commit.committer),
+            "message":String::from_utf8_lossy(&commit.message),"tag":found.tag.as_ref().map(tag_json),"paths":rows})
+        )
+    } else {
+        if let Some(tag) = found.tag {
+            writeln!(out, "tag {} -> {}", tag.name.as_str(), tag.target)?;
+            if let Some(annotation) = tag.annotation {
+                for line in String::from_utf8_lossy(&annotation.message).lines() {
+                    writeln!(out, "  {}", line.escape_debug())?;
+                }
+            }
+        }
+        writeln!(
+            out,
+            "commit {}
+tree {}",
+            found.id, commit.root
+        )?;
+        for parent in &commit.parents {
+            writeln!(out, "parent {parent}")?;
+        }
+        writeln!(
+            out,
+            "author {} <{}>",
+            String::from_utf8_lossy(&commit.author.name).escape_debug(),
+            String::from_utf8_lossy(&commit.author.email).escape_debug()
+        )?;
+        for line in String::from_utf8_lossy(&commit.message).lines() {
+            writeln!(out, "  {}", line.escape_debug())?;
+        }
+        if let Some(rows) = rows {
+            for row in rows {
+                if let Some(prior) = row.prior_path {
+                    writeln!(
+                        out,
+                        "  {:?} {} -> {}",
+                        row.kind,
+                        prior.escape_debug(),
+                        row.path.escape_debug()
+                    )?;
+                } else {
+                    let stats = row
+                        .text
+                        .as_ref()
+                        .and_then(|text| text.inserted.zip(text.deleted));
+                    if let Some((add, drop)) = stats {
+                        writeln!(
+                            out,
+                            "  {:?} {} +{add} -{drop}",
+                            row.kind,
+                            row.path.escape_debug()
+                        )?;
+                    } else {
+                        writeln!(out, "  {:?} {}", row.kind, row.path.escape_debug())?;
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 }
 

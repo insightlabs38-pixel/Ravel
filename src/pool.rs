@@ -85,6 +85,18 @@ impl LoosePool {
         read_metadata(&mut self.open_object(id)?, id, kind)
     }
 
+    pub(crate) fn get_tag_or_commit(&self, id: ObjectId) -> io::Result<MetadataObject> {
+        let mut file = self.open_object(id)?;
+        let mut prefix = [0; 7];
+        file.read_exact(&mut prefix)?;
+        let kind = match Kind::try_from(prefix[6]).map_err(format_error)? {
+            kind @ (Kind::Commit | Kind::Tag) => kind,
+            _ => return invalid("tag ref does not name a Commit or Tag"),
+        };
+        file.rewind()?;
+        read_metadata(&mut file, id, kind)
+    }
+
     pub fn verify_blob(&self, id: ObjectId) -> io::Result<()> {
         self.copy_blob(id, io::sink())
     }
