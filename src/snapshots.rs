@@ -107,6 +107,16 @@ impl Project {
         expected: Option<ObjectId>,
         overrides: &BTreeMap<String, Revision>,
     ) -> io::Result<SnapshotIntent> {
+        self.prepare_linked_snapshot(reference, expected, overrides, None)
+    }
+
+    pub(crate) fn prepare_linked_snapshot(
+        &self,
+        reference: &BranchName,
+        expected: Option<ObjectId>,
+        overrides: &BTreeMap<String, Revision>,
+        linked: Option<(Uuid, ObjectId)>,
+    ) -> io::Result<SnapshotIntent> {
         let mut db = self.connection()?;
         let tx = db.transaction().map_err(sql_error)?;
         let manifest = load_current(&tx)?;
@@ -120,6 +130,13 @@ impl Project {
             .flatten();
         if expected.is_some() && parent.is_none() {
             return Err(invalid("Project ref points at a missing Snapshot"));
+        }
+        if linked.is_some()
+            && parent
+                .as_ref()
+                .is_none_or(|value| value.manifest != manifest.id)
+        {
+            return Err(stale("Change Set base manifest has changed"));
         }
         tx.commit().map_err(sql_error)?;
         let prior: BTreeMap<_, _> = parent
@@ -201,6 +218,9 @@ impl Project {
                 ])
                 .map_err(sql_error)?;
             }
+        }
+        if let Some((id, selection)) = linked {
+            crate::change_sets::associate(&tx, id, selection, expected, op)?;
         }
         tx.commit().map_err(sql_error)?;
         Ok(SnapshotIntent {
@@ -332,17 +352,26 @@ impl Project {
     }
 
     pub fn abort_snapshot(&self, operation: Uuid) -> io::Result<bool> {
-        let db = self.connection()?;
-        if version(&db)? < 2 {
+        let mut db = self.connection()?;
+        let tx = db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sql_error)?;
+        if version(&tx)? < 2 {
             return Ok(false);
         }
-        Ok(db
+        if tx
             .execute(
                 "UPDATE snapshot_intents SET phase=3 WHERE operation=?1 AND phase=1",
                 [operation.to_string()],
             )
             .map_err(sql_error)?
-            == 1)
+            != 1
+        {
+            return Ok(false);
+        }
+        crate::change_sets::abort_link(&tx, operation)?;
+        tx.commit().map_err(sql_error)?;
+        Ok(true)
     }
 
     pub fn snapshot_manifest(&self, id: ObjectId) -> io::Result<ManifestVersion> {
@@ -546,6 +575,7 @@ fn publish(c: &Connection, intent: &SnapshotIntent) -> io::Result<()> {
     {
         return Err(stale("Snapshot intent changed before publication"));
     }
+    crate::change_sets::complete(c, intent.operation, snapshot.id)?;
     Ok(())
 }
 
@@ -564,7 +594,7 @@ fn load_manifest(c: &Connection, id: ObjectId) -> io::Result<ManifestVersion> {
     Ok(ManifestVersion { id, manifest })
 }
 
-fn bound_repository(
+pub(crate) fn bound_repository(
     locations: &BTreeMap<Uuid, (Uuid, PathBuf)>,
     component: Uuid,
     expected: Uuid,

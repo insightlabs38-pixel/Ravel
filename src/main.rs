@@ -1,4 +1,5 @@
 mod cli_change;
+mod cli_change_set;
 mod cli_project;
 mod cli_snapshot;
 

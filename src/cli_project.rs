@@ -29,6 +29,11 @@ pub(super) enum ProjectCommand {
         #[arg(long)]
         expect: ObjectId,
     },
+    /// Coordinate immutable Change revisions across components.
+    ChangeSet {
+        #[command(subcommand)]
+        command: crate::cli_change_set::ChangeSetCommand,
+    },
     /// Prepare, publish, inspect, and compare exact Project Snapshots.
     Snapshot {
         #[command(subcommand)]
@@ -143,6 +148,9 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
             } else {
                 writeln!(out, "Manifest {}", next.id)
             }
+        }
+        ProjectCommand::ChangeSet { command } => {
+            crate::cli_change_set::run(cli, &project, command, &mut out)
         }
         ProjectCommand::Snapshot { command } => {
             crate::cli_snapshot::run(cli, &project, command, &mut out)

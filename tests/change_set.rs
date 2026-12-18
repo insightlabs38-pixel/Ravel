@@ -1,0 +1,142 @@
+use ravel::{
+    changes::RevisionCapture,
+    format::Identity,
+    project::{ComponentSpec, Project},
+    repository::Repository,
+    selector::Revision,
+};
+use std::{collections::BTreeMap, fs, path::Path, process::Command};
+
+fn cli(root: &Path, args: &[&str], ok: bool) -> serde_json::Value {
+    let o = Command::new(env!("CARGO_BIN_EXE_ravel"))
+        .arg("--at")
+        .arg(root)
+        .arg("--json")
+        .args(args)
+        .output()
+        .unwrap();
+    assert_eq!(
+        o.status.success(),
+        ok,
+        "{args:?}: {}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    serde_json::from_slice(if ok { &o.stdout } else { &o.stderr }).unwrap()
+}
+#[test]
+fn coordinated_publication_preserves_selected_revisions_and_untouched_component() {
+    let tmp = tempfile::tempdir().unwrap();
+    let who = Identity {
+        name: b"A".to_vec(),
+        email: b"a@example.test".to_vec(),
+        seconds: 1,
+        offset_minutes: 0,
+    };
+    let make = |name: &str| {
+        let path = tmp.path().join(name);
+        fs::create_dir(&path).unwrap();
+        let repo = Repository::initialize(&path).unwrap();
+        fs::write(path.join("f"), b"original").unwrap();
+        repo.stage_files(vec!["f".parse().unwrap()]).unwrap();
+        let tip = repo
+            .commit_staged(&"main".parse().unwrap(), who.clone(), b"base".to_vec())
+            .unwrap();
+        (repo, tip)
+    };
+    let (app, a0) = make("app");
+    let (lib, l0) = make("lib");
+    let (ops, o0) = make("ops");
+    let root = tmp.path().join("project");
+    fs::create_dir(&root).unwrap();
+    let project = Project::initialize(&root, "release").unwrap();
+    for (name, repo) in [("app", &app), ("lib", &lib), ("ops", &ops)] {
+        project
+            .add_component(
+                repo,
+                ComponentSpec {
+                    name: name.into(),
+                    mount: name.into(),
+                    role: "source".into(),
+                    requires: vec![],
+                },
+            )
+            .unwrap();
+    }
+    let main = "main".parse().unwrap();
+    let first = project
+        .prepare_snapshot(&main, None, &BTreeMap::new())
+        .unwrap();
+    project.resume_snapshot(first.operation).unwrap();
+    let capture = |repo: &Repository, expected, data: &str| {
+        fs::write(repo.info().root.join("f"), data).unwrap();
+        repo.revise_change(
+            "upgrade",
+            RevisionCapture {
+                include: vec!["f".parse().unwrap()],
+                remove: vec![],
+                author: who.clone(),
+                message: data.into(),
+                expected,
+            },
+        )
+        .unwrap()
+    };
+    let ca = app
+        .create_change("upgrade", "app change", &Revision::Current)
+        .unwrap();
+    let cl = lib
+        .create_change("upgrade", "library change", &Revision::Current)
+        .unwrap();
+    let aa = capture(&app, ca.current.id, "app v1");
+    let ll = capture(&lib, cl.current.id, "lib v1");
+    let create = [
+        "project",
+        "change-set",
+        "create",
+        "batch",
+        "--description",
+        "coordinated change",
+        "--select",
+        "app=upgrade",
+        "--select",
+        "lib=upgrade",
+    ];
+    cli(&root, &create, true);
+    let next = capture(&app, aa.id, "app later revision");
+    assert_ne!(next.proposed, aa.proposed);
+    assert_eq!(
+        cli(&root, &["project", "change-set", "validate", "batch"], true)["structural_validation"],
+        "passed"
+    );
+    let prepared = cli(&root, &["project", "change-set", "prepare", "batch"], true);
+    assert_eq!(prepared["change_set"]["phase"], "prepared");
+    assert_eq!(
+        project.snapshot_ref(&main).unwrap(),
+        Some(first.snapshot.id)
+    );
+    let operation = prepared["change_set"]["operation"].as_str().unwrap();
+    cli(&root, &["project", "snapshot", "resume", operation], true);
+    let published = cli(&root, &["project", "change-set", "publish", "batch"], true);
+    assert_eq!(published["change_set"]["phase"], "published");
+    let snap = project.snapshot_ref(&main).unwrap().unwrap();
+    assert_eq!(published["change_set"]["published"], snap.to_string());
+    let snapshot = project.snapshot(snap).unwrap().unwrap();
+    for (repo, expected, branch) in [
+        (&app, aa.proposed, a0),
+        (&lib, ll.proposed, l0),
+        (&ops, o0, o0),
+    ] {
+        assert_eq!(
+            snapshot
+                .pins
+                .iter()
+                .find(|p| p.repository == repo.info().id)
+                .unwrap()
+                .commit,
+            expected
+        );
+        assert_eq!(repo.read_branch(&main).unwrap(), Some(branch));
+    }
+    cli(&root, &["project", "change-set", "abort", "batch"], false);
+    assert_eq!(project.snapshots(10).unwrap().len(), 2);
+}
