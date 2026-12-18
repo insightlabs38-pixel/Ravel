@@ -1,7 +1,7 @@
 //! Roll a frozen, verified file plan forward using private same-volume backups.
 use crate::{
     format::Mode,
-    journal::{begin_apply, finish_apply, switch_completed},
+    journal::{begin_apply, cleanup_tips, finish_apply, finish_cleanup, switch_completed},
     object::ObjectId,
     path::RepoPath,
     repository::Repository,
@@ -33,6 +33,7 @@ impl Repository {
         let _lock = self.lock_worktree(true)?;
         let Some(pending) = self.pending_switch()?.filter(|p| p.operation == operation) else {
             return if switch_completed(self, operation)? {
+                let _ = self.clean_switch_locked(operation, &mut cut);
                 Ok(())
             } else {
                 Err(io::Error::new(
@@ -125,7 +126,64 @@ impl Repository {
         cut("before-commit", 0);
         finish_apply(self, &pending)?;
         cut("after-commit", 0);
+        // Cleanup is strictly after publication. Its failure does not turn a
+        // recorded successful checkout into a failure; it has its own receipt.
+        let _ = self.clean_switch_locked(operation, &mut cut);
         Ok(())
+    }
+
+    /// Retry cleanup of an already published checkout. No worktree files are
+    /// accessed; unknown files in the private backup directory are kept.
+    pub fn cleanup_completed_switch(&self, operation: Uuid) -> io::Result<()> {
+        let _lock = self.lock_worktree(true)?;
+        if !switch_completed(self, operation)? {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "no completed switch with this ID",
+            ));
+        }
+        self.clean_switch_locked(operation, &mut |_, _| {})
+    }
+
+    fn clean_switch_locked(
+        &self,
+        operation: Uuid,
+        cut: &mut impl FnMut(&str, usize),
+    ) -> io::Result<()> {
+        let Some((old, new)) = cleanup_tips(self, operation)? else {
+            return Ok(());
+        };
+        let root = Dir::open_ambient_dir(&self.info().root, ambient_authority())?;
+        let metadata = open_parent(root, ".ravel")?;
+        let key = format!("switch-{operation}");
+        let scratch = match open_directory(metadata.try_clone()?, &key) {
+            Ok(dir) => dir,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                sync_dir(&metadata)?;
+                return finish_cleanup(self, operation);
+            }
+            Err(e) => return Err(e),
+        };
+        let changes = between(&self.tree_files(old)?, &self.tree_files(Some(new))?)?;
+        for (i, (_, step)) in changes.iter().enumerate() {
+            let item = Item::new(i, step);
+            for (leaf, expected) in [(item.backup, item.old), (item.staged, item.new)] {
+                if let Some(expected) = expected {
+                    if matches_file(&scratch, &leaf, expected)? {
+                        scratch.remove_file(&leaf)?;
+                    }
+                }
+            }
+            cut("cleanup", i);
+        }
+        if scratch.entries()?.next().transpose()?.is_some() {
+            return Err(invalid("unrecognized checkout backup files were retained"));
+        }
+        sync_dir(&scratch)?;
+        metadata.remove_dir(&key)?;
+        sync_dir(&metadata)?;
+        cut("cleaned-directory", 0);
+        finish_cleanup(self, operation)
     }
 }
 
@@ -425,6 +483,8 @@ mod tests {
             ("install", 3),
             ("before-commit", 0),
             ("after-commit", 0),
+            ("cleanup", 1),
+            ("cleaned-directory", 0),
         ] {
             let temp = tempfile::tempdir().unwrap();
             let root = temp.path();
@@ -433,7 +493,7 @@ mod tests {
             drop(repo);
             cut(root, operation, tag, pos);
             let reopened = Repository::open(root).unwrap();
-            if tag == "after-commit" {
+            if matches!(tag, "after-commit" | "cleanup" | "cleaned-directory") {
                 assert_eq!(reopened.current_branch().unwrap().as_str(), "main");
                 assert!(reopened.pending_switch().unwrap().is_none());
             } else {
@@ -444,6 +504,8 @@ mod tests {
             assert!(!reopened.cancel_prepared_switch(operation).unwrap());
             reopened.apply_pending_switch(operation).unwrap();
             assert!(reopened.pending_switch().unwrap().is_none());
+            reopened.cleanup_completed_switch(operation).unwrap();
+            assert!(!root.join(format!(".ravel/switch-{operation}")).exists());
             assert_eq!(reopened.current_branch().unwrap().as_str(), "main");
             assert_eq!(fs::read(root.join("a-added")).unwrap(), b"add back");
             assert_eq!(fs::read(root.join("b-replace")).unwrap(), b"main");
@@ -509,5 +571,19 @@ mod tests {
         assert_eq!(fs::read(root.join("b-replace")).unwrap(), b"topic");
         assert_eq!(fs::read(root.join("c-remove")).unwrap(), b"remove");
         assert!(fs::read_dir(original.path()).unwrap().next().is_none());
+    }
+    #[test]
+    fn cleanup_never_discards_unrecognized_backup_bytes() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let (repo, operation) = fixture(root);
+        cut(root, operation, "after-commit", 0);
+        let scratch = root.join(format!(".ravel/switch-{operation}"));
+        let changed = scratch.join("old-1");
+        fs::write(&changed, b"do not discard this").unwrap();
+        assert!(repo.cleanup_completed_switch(operation).is_err());
+        assert_eq!(fs::read(changed).unwrap(), b"do not discard this");
+        assert_eq!(fs::read(root.join("b-replace")).unwrap(), b"main");
+        assert_eq!(repo.current_branch().unwrap().as_str(), "main");
     }
 }

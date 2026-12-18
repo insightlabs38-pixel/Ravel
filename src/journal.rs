@@ -236,6 +236,13 @@ pub(crate) fn begin_apply(repo: &Repository, pending: &PendingSwitch) -> io::Res
              PRAGMA user_version=6;",
         ).map_err(sql_error)?;
     }
+    if schema(&tx)? == 6 {
+        tx.execute_batch(
+            "ALTER TABLE workspace_switches ADD COLUMN old_tip BLOB CHECK(old_tip IS NULL OR length(old_tip)=32);
+             ALTER TABLE workspace_switches ADD COLUMN cleanup_pending INTEGER NOT NULL DEFAULT 0 CHECK(cleanup_pending IN (0,1));
+             PRAGMA user_version=7;",
+        ).map_err(sql_error)?;
+    }
     if tx
         .execute(
             "UPDATE switch_intent SET applying=1 WHERE operation=?1",
@@ -273,12 +280,13 @@ pub(crate) fn finish_apply(repo: &Repository, pending: &PendingSwitch) -> io::Re
     )
     .map_err(sql_error)?;
     tx.execute(
-        "INSERT INTO workspace_switches(source,destination,tip,operation) VALUES(?1,?2,?3,?4)",
+        "INSERT INTO workspace_switches(source,destination,tip,operation,old_tip,cleanup_pending) VALUES(?1,?2,?3,?4,?5,1)",
         params![
             pending.plan.origin.as_str(),
             pending.plan.destination.as_str(),
             &pending.plan.new_tip.0[..],
-            operation
+            operation,
+            pending.plan.old_tip.map(|id| id.0.to_vec()),
         ],
     )
     .map_err(sql_error)?;
@@ -297,6 +305,37 @@ pub(crate) fn switch_completed(repo: &Repository, operation: Uuid) -> io::Result
         |row| row.get(0),
     )
     .map_err(sql_error)
+}
+
+#[cfg(unix)]
+pub(crate) fn cleanup_tips(
+    repo: &Repository,
+    operation: Uuid,
+) -> io::Result<Option<(Option<ObjectId>, ObjectId)>> {
+    let c = database(&repo.info().root.join(".ravel"), false)?;
+    if schema(&c)? < 7 {
+        return Ok(None);
+    }
+    c.query_row(
+        "SELECT old_tip,tip FROM workspace_switches WHERE operation=?1 AND cleanup_pending=1",
+        [operation.to_string()],
+        |r| Ok((r.get::<_, Option<Vec<u8>>>(0)?, r.get::<_, Vec<u8>>(1)?)),
+    )
+    .optional()
+    .map_err(sql_error)?
+    .map(|(old, new)| Ok((old.map(id).transpose()?, id(new)?)))
+    .transpose()
+}
+
+#[cfg(unix)]
+pub(crate) fn finish_cleanup(repo: &Repository, operation: Uuid) -> io::Result<()> {
+    let c = database(&repo.info().root.join(".ravel"), false)?;
+    c.execute(
+        "UPDATE workspace_switches SET cleanup_pending=0 WHERE operation=?1 AND cleanup_pending=1",
+        [operation.to_string()],
+    )
+    .map_err(sql_error)?;
+    Ok(())
 }
 
 #[cfg(unix)]
