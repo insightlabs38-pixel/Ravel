@@ -85,6 +85,7 @@ impl Repository {
                 "workspace branch changed during staging",
             ));
         }
+        crate::journal::ensure_idle(&txn)?;
         migrate(&txn)?;
         let mut changed = 0;
         for item in &entries {
@@ -162,6 +163,7 @@ impl Repository {
                 "branch or staged index changed; inspect before retrying",
             ));
         }
+        crate::journal::ensure_idle(&txn)?;
         migrate(&txn)?;
         let mut changed = 0;
         for path in &paths {
@@ -191,6 +193,7 @@ impl Repository {
         let txn = c
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql_error)?;
+        crate::journal::ensure_idle(&txn)?;
         migrate(&txn)?;
         let mut changed = 0;
         for path in paths {
@@ -220,7 +223,7 @@ pub(crate) fn migrate(txn: &Transaction<'_>) -> io::Result<()> {
             CREATE TABLE index_clock(singleton INTEGER PRIMARY KEY CHECK(singleton=1), generation INTEGER NOT NULL) STRICT;
             INSERT INTO index_clock VALUES(1,0);",
         ).map_err(sql_error)?,
-        2..=4 => (),
+        2..=5 => (),
         _ => return invalid("unknown index schema"),
     }
     if schema < 3 {
@@ -236,7 +239,7 @@ pub(crate) fn migrate(txn: &Transaction<'_>) -> io::Result<()> {
 pub(crate) fn existing_generation(c: &Connection) -> io::Result<i64> {
     match version(c)? {
         1 => Ok(0),
-        2..=4 => generation(c),
+        2..=5 => generation(c),
         _ => invalid("unknown index schema"),
     }
 }
@@ -244,7 +247,7 @@ pub(crate) fn existing_generation(c: &Connection) -> io::Result<i64> {
 pub(crate) fn removals(c: &Connection) -> io::Result<Vec<RepoPath>> {
     match version(c)? {
         1 | 2 => return Ok(Vec::new()),
-        3 | 4 => (),
+        3..=5 => (),
         _ => return invalid("unknown index schema"),
     }
     let mut query = c
@@ -283,7 +286,7 @@ pub(crate) fn bump(txn: &Transaction<'_>) -> io::Result<()> {
 pub(crate) fn snapshot(c: &Connection) -> io::Result<(i64, Vec<StagedEntry>)> {
     match version(c)? {
         1 => return Ok((0, Vec::new())),
-        2..=4 => (),
+        2..=5 => (),
         _ => return invalid("unknown index schema"),
     }
     let clock = generation(c)?;

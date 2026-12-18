@@ -15,7 +15,7 @@ use std::path::PathBuf;
 pub(crate) fn active_branch(c: &Connection) -> io::Result<BranchName> {
     match schema(c)? {
         1..=3 => "main".parse().map_err(io::Error::other),
-        4 => {
+        4 | 5 => {
             let name: String = c
                 .query_row(
                     "SELECT active_branch FROM workspace WHERE singleton=1",
@@ -31,7 +31,7 @@ pub(crate) fn active_branch(c: &Connection) -> io::Result<BranchName> {
         )),
     }
 }
-fn schema(c: &Connection) -> io::Result<u32> {
+pub(crate) fn schema(c: &Connection) -> io::Result<u32> {
     c.query_row("PRAGMA user_version", [], |r| r.get(0))
         .map_err(sql_error)
 }
@@ -156,18 +156,8 @@ impl Repository {
                 "workspace, branch tips, or index changed before switching",
             ));
         }
-        index::migrate(&tx)?;
-        if schema(&tx)? < 4 {
-            tx.execute_batch(
-                "CREATE TABLE workspace(singleton INTEGER PRIMARY KEY CHECK(singleton=1),active_branch TEXT NOT NULL) STRICT;
-                 INSERT INTO workspace VALUES(1,'main');
-                 CREATE TABLE workspace_switches(
-                     sequence INTEGER PRIMARY KEY, source TEXT NOT NULL, destination TEXT NOT NULL,
-                     tip BLOB NOT NULL CHECK(length(tip)=32)
-                 ) STRICT;
-                 PRAGMA user_version=4;",
-            ).map_err(sql_error)?;
-        }
+        crate::journal::ensure_idle(&tx)?;
+        ensure_workspace(&tx)?;
         tx.execute(
             "UPDATE workspace SET active_branch=?1 WHERE singleton=1",
             [dest.as_str()],
@@ -182,6 +172,22 @@ impl Repository {
         Ok(true)
     }
 }
+pub(crate) fn ensure_workspace(tx: &rusqlite::Transaction<'_>) -> io::Result<()> {
+    index::migrate(tx)?;
+    if schema(tx)? < 4 {
+        tx.execute_batch(
+                "CREATE TABLE workspace(singleton INTEGER PRIMARY KEY CHECK(singleton=1),active_branch TEXT NOT NULL) STRICT;
+                 INSERT INTO workspace VALUES(1,'main');
+                 CREATE TABLE workspace_switches(
+                     sequence INTEGER PRIMARY KEY, source TEXT NOT NULL, destination TEXT NOT NULL,
+                     tip BLOB NOT NULL CHECK(length(tip)=32)
+                 ) STRICT;
+                 PRAGMA user_version=4;",
+            ).map_err(sql_error)?;
+    }
+    Ok(())
+}
+
 fn tree_id(repo: &Repository, id: ObjectId) -> io::Result<ObjectId> {
     match repo.pool().get_metadata(id, Kind::Commit)? {
         MetadataObject::Commit(commit) => Ok(commit.root),

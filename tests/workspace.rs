@@ -128,5 +128,25 @@ fn divergent_preflight_refuses_dirty_changes_without_mutating_files_or_active_br
     };
     assert!(!committed.message.is_empty());
     assert_eq!(repo.current_branch().unwrap(), topic);
+    let operation = repo.record_switch_intent(&main).unwrap();
+    let reopened = Repository::open(dir.path()).unwrap();
+    let pending = reopened.pending_switch().unwrap().unwrap();
+    assert_eq!(pending.operation, operation);
+    assert_eq!(pending.plan.old_tip, Some(updated));
+    assert_eq!(pending.plan.new_tip, base);
+    assert_eq!(pending.plan.changes, plan.changes);
+    assert_eq!(pending.plan.index_generation(), plan.index_generation());
+    let path = "file".parse().unwrap();
+    assert!(reopened.stage_files(vec![path]).is_err());
+    assert!(reopened.record_switch_intent(&main).is_err());
+    assert_eq!(reopened.current_branch().unwrap(), topic);
+    assert!(
+        !reopened
+            .cancel_prepared_switch(uuid::Uuid::new_v4())
+            .unwrap()
+    );
+    assert!(reopened.pending_switch().unwrap().is_some());
+    assert!(reopened.cancel_prepared_switch(operation).unwrap());
+    assert!(reopened.pending_switch().unwrap().is_none());
     assert_eq!(fs::read(file).unwrap(), b"topic");
 }

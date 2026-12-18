@@ -115,6 +115,7 @@ impl Repository {
         if current == Some(proposed) {
             return Ok(RefUpdate::Unchanged);
         }
+        crate::journal::ensure_idle(&txn)?;
         install_branch(&txn, branch, proposed)?;
         txn.commit().map_err(sql_error)?;
         Ok(RefUpdate::Applied)

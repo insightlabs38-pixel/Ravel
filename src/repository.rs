@@ -108,7 +108,7 @@ impl Repository {
                 )
                 .map_err(sql_error)?;
             }
-            1..=4 => (),
+            1..=5 => (),
             _ => return invalid("unknown SQLite repository schema version"),
         }
         txn.commit().map_err(sql_error)?;
@@ -137,7 +137,7 @@ impl Repository {
         let version: u32 = connection
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .map_err(sql_error)?;
-        if !matches!(version, 1..=4) {
+        if !matches!(version, 1..=5) {
             return invalid("unknown SQLite repository schema version");
         }
         let info = load_info(&connection, root, pool_id)?;

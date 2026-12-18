@@ -114,6 +114,7 @@ impl Repository {
                 "branch or staged index changed; inspect before retrying",
             ));
         }
+        crate::journal::ensure_idle(&txn)?;
         install_branch(&txn, branch, id)?;
         txn.execute_batch("DELETE FROM staged; DELETE FROM staged_removals;")
             .map_err(sql_error)?;
