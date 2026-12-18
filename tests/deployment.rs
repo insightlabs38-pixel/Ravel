@@ -230,3 +230,108 @@ fn project_snapshot_produces_and_serves_a_multi_repository_artifact() {
         b"unrelated working edit"
     );
 }
+
+#[test]
+fn protected_publication_requires_exact_proposal_run_not_content_equivalence() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path();
+    let source = root.join("source");
+    fs::create_dir(&source).unwrap();
+    let repo = Repository::initialize(&source).unwrap();
+    fs::write(
+        source.join("pipeline.toml"),
+        b"schema=1\nname='proof'\n[[tasks]]\nname='check'\nargv=['true']\n",
+    )
+    .unwrap();
+    repo.stage_files(vec!["pipeline.toml".parse().unwrap()])
+        .unwrap();
+    repo.commit_staged(
+        &"main".parse().unwrap(),
+        Identity {
+            name: b"A".to_vec(),
+            email: b"a@example.test".to_vec(),
+            seconds: 1,
+            offset_minutes: 0,
+        },
+        b"proof".to_vec(),
+    )
+    .unwrap();
+    let p = root.join("project");
+    fs::create_dir(&p).unwrap();
+    let project = ravel::project::Project::initialize(&p, "gated").unwrap();
+    project
+        .add_component(
+            &repo,
+            ravel::project::ComponentSpec {
+                name: "app".into(),
+                mount: "app".into(),
+                role: "source".into(),
+                requires: vec![],
+            },
+        )
+        .unwrap();
+    let identity = repo
+        .pipeline_plan(&Revision::Current, &"pipeline.toml".parse().unwrap())
+        .unwrap()
+        .pipeline;
+    let current = project.manifest().unwrap();
+    let mut desired = current.manifest;
+    desired.required_pipeline = Some(identity.to_string());
+    project.apply_manifest(current.id, desired).unwrap();
+    let main = "main".parse().unwrap();
+    let first = project
+        .prepare_snapshot(&main, None, &std::collections::BTreeMap::new())
+        .unwrap();
+    assert!(project.resume_snapshot(first.operation).is_err());
+    let cli = |args: &[&str]| {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_ravel"))
+            .arg("--at")
+            .arg(&p)
+            .arg("--json")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap()
+    };
+    let op = first.operation.to_string();
+    let run = cli(&[
+        "pipeline",
+        "run",
+        "pipeline.toml",
+        "--proposal",
+        &op,
+        "--component",
+        "app",
+        "--trusted-host",
+    ]);
+    let run_id = run["run"]["id"].as_str().unwrap();
+    cli(&["project", "snapshot", "attest", &op, "--run", run_id]);
+    assert_eq!(
+        project.resume_snapshot(first.operation).unwrap(),
+        first.snapshot
+    );
+    let second = project
+        .prepare_snapshot(
+            &main,
+            Some(first.snapshot.id),
+            &std::collections::BTreeMap::new(),
+        )
+        .unwrap();
+    assert_eq!(second.snapshot.content, first.snapshot.content);
+    assert_ne!(second.snapshot.id, first.snapshot.id);
+    assert!(
+        project
+            .attest_snapshot(second.operation, run_id.parse().unwrap())
+            .is_err()
+    );
+    assert!(project.resume_snapshot(second.operation).is_err());
+    assert_eq!(
+        project.snapshot_ref(&main).unwrap(),
+        Some(first.snapshot.id)
+    );
+}

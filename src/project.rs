@@ -125,6 +125,7 @@ impl Project {
                 let id = Uuid::new_v4();
                 let manifest = Manifest {
                     schema: 1,
+                    required_pipeline: None,
                     id,
                     name: name.to_owned(),
                     components: Vec::new(),

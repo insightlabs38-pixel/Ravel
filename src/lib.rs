@@ -38,6 +38,7 @@ pub mod snapshots;
 pub mod status;
 pub mod tags;
 pub mod transition;
+mod validation;
 pub mod verify;
 pub mod workspace;
 

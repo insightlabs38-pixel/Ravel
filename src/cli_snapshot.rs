@@ -24,6 +24,12 @@ pub(super) enum SnapshotCommand {
     Pending { operation: Option<Uuid> },
     /// Finish a proposal using its exact recorded component commits.
     Resume { operation: Uuid },
+    /// Attach a successful exact-pipeline Run to a prepared Snapshot.
+    Attest {
+        operation: Uuid,
+        #[arg(long)]
+        run: Uuid,
+    },
     /// Abort an unpublished proposal without deleting retention roots.
     Abort { operation: Uuid },
     /// Show a published Snapshot by ref or exact ID.
@@ -74,6 +80,21 @@ pub(super) fn run(
         }
         SnapshotCommand::Resume { operation } => {
             show_published(cli, out, &resume(project, *operation)?, Some(*operation))
+        }
+        SnapshotCommand::Attest { operation, run } => {
+            project.attest_snapshot(*operation, *run)?;
+            if cli.json {
+                writeln!(
+                    out,
+                    "{}",
+                    json!({"schema":1,"operation":operation,"run":run,"attested":true})
+                )
+            } else {
+                writeln!(
+                    out,
+                    "Recorded Run {run} as exact validation evidence for {operation}."
+                )
+            }
         }
         SnapshotCommand::Abort { operation } => {
             if !project.abort_snapshot(*operation)? {

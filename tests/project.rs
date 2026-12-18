@@ -47,6 +47,7 @@ fn portable_manifest_hash_is_order_independent_and_rejects_aliases_and_cycles() 
     api.requires.push(library.id);
     let mut manifest = Manifest {
         schema: 1,
+        required_pipeline: None,
         id: Uuid::new_v4(),
         name: "example".into(),
         components: vec![api, library],

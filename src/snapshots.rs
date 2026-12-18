@@ -290,6 +290,10 @@ impl Project {
                 "Snapshot base ref or manifest changed; no replacement was substituted",
             ));
         }
+        let policy = load_manifest(&snapshot, intent.snapshot.manifest)?
+            .manifest
+            .required_pipeline;
+        crate::validation::require(&snapshot, &intent, policy.as_deref())?;
         let locations = bindings(&snapshot)?;
         snapshot.commit().map_err(sql_error)?;
         cut("before-pins", 0);
@@ -344,6 +348,7 @@ impl Project {
                 "Project component binding changed; retry the exact Snapshot pins",
             ));
         }
+        crate::validation::require(&tx, &intent, policy.as_deref())?;
         publish(&tx, &intent)?;
         cut("before-publication", 0);
         tx.commit().map_err(sql_error)?;

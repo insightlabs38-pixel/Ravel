@@ -236,6 +236,28 @@ impl crate::project::Project {
         path: &RepoPath,
     ) -> io::Result<PipelinePlan> {
         let snapshot = self.resolve_snapshot(source)?;
+        self.pipeline_from_snapshot(&snapshot, component, path)
+    }
+    pub fn proposal_pipeline_plan(
+        &self,
+        operation: uuid::Uuid,
+        component: &str,
+        path: &RepoPath,
+    ) -> io::Result<PipelinePlan> {
+        let intent = self
+            .snapshot_intent(operation)?
+            .ok_or_else(|| invalid("Snapshot proposal not found"))?;
+        if intent.phase != crate::snapshots::SnapshotPhase::Prepared {
+            return Err(invalid("Snapshot proposal must be prepared"));
+        }
+        self.pipeline_from_snapshot(&intent.snapshot, component, path)
+    }
+    fn pipeline_from_snapshot(
+        &self,
+        snapshot: &crate::snapshot_identity::Snapshot,
+        component: &str,
+        path: &RepoPath,
+    ) -> io::Result<PipelinePlan> {
         let manifest = self.snapshot_manifest(snapshot.manifest)?.manifest;
         let component = manifest
             .components

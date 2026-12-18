@@ -198,6 +198,26 @@ impl Project {
         into: &Path,
     ) -> io::Result<ProjectMaterialization> {
         let snapshot = self.resolve_snapshot(source)?;
+        self.materialize_exact(&snapshot, into)
+    }
+    pub fn materialize_proposal(
+        &self,
+        operation: Uuid,
+        into: &Path,
+    ) -> io::Result<ProjectMaterialization> {
+        let intent = self
+            .snapshot_intent(operation)?
+            .ok_or_else(|| missing("Snapshot proposal does not exist"))?;
+        if intent.phase != crate::snapshots::SnapshotPhase::Prepared {
+            return Err(invalid("Snapshot proposal is not prepared"));
+        }
+        self.materialize_exact(&intent.snapshot, into)
+    }
+    fn materialize_exact(
+        &self,
+        snapshot: &Snapshot,
+        into: &Path,
+    ) -> io::Result<ProjectMaterialization> {
         let manifest = self.snapshot_manifest(snapshot.manifest)?.manifest;
         let local = bindings(&self.connection()?)?;
         let mut ready: Vec<(Component, Repository, ObjectId)> = Vec::new();

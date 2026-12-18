@@ -88,11 +88,13 @@ pub(super) enum PipelineCommand {
 #[derive(Args)]
 pub(super) struct SourceArgs {
     path: RepoPath,
-    #[arg(long, conflicts_with = "snapshot")]
+    #[arg(long, conflicts_with_all = ["snapshot","proposal"])]
     from: Option<Revision>,
     #[arg(long, requires = "component")]
     snapshot: Option<SnapshotSelector>,
-    #[arg(long, requires = "snapshot")]
+    #[arg(long, requires = "component", conflicts_with = "snapshot")]
+    proposal: Option<Uuid>,
+    #[arg(long)]
     component: Option<String>,
 }
 pub(super) enum Source {
@@ -117,15 +119,23 @@ impl Source {
             Self::Native(repo) => {
                 repo.pipeline_plan(args.from.as_ref().unwrap_or(&Revision::Current), &args.path)
             }
-            Self::Project(project) => project.pipeline_plan(
-                args.snapshot
-                    .as_ref()
-                    .ok_or_else(|| bad("Project pipeline needs a Snapshot"))?,
-                args.component
+            Self::Project(project) => {
+                let component = args
+                    .component
                     .as_deref()
-                    .ok_or_else(|| bad("Project pipeline needs a component"))?,
-                &args.path,
-            ),
+                    .ok_or_else(|| bad("Project pipeline needs a component"))?;
+                if let Some(id) = args.proposal {
+                    project.proposal_pipeline_plan(id, component, &args.path)
+                } else {
+                    project.pipeline_plan(
+                        args.snapshot
+                            .as_ref()
+                            .ok_or_else(|| bad("Project pipeline needs a Snapshot"))?,
+                        component,
+                        &args.path,
+                    )
+                }
+            }
         }
     }
     pub(super) fn metadata(&self) -> PathBuf {
@@ -135,22 +145,26 @@ impl Source {
         }
     }
     #[cfg(unix)]
-    fn run(&self, plan: &PipelinePlan) -> io::Result<RunReceipt> {
+    fn run(&self, plan: &PipelinePlan, proposal: Option<Uuid>) -> io::Result<RunReceipt> {
         let store = RunStore::open(&self.metadata(), true)?;
         store.run_trusted_host(plan, |path| match self {
             Self::Native(repo) => repo
                 .materialize(&Revision::Commit(plan.history), path)
                 .map(|_| ()),
-            Self::Project(project) => project
-                .materialize_snapshot(&SnapshotSelector::Id(plan.history), path)
-                .map(|_| ()),
+            Self::Project(project) => match proposal {
+                Some(id) => project.materialize_proposal(id, path).map(|_| ()),
+                None => project
+                    .materialize_snapshot(&SnapshotSelector::Id(plan.history), path)
+                    .map(|_| ()),
+            },
         })
     }
 }
 pub(super) fn run(cli: &crate::Cli, c: &PipelineCommand) -> io::Result<()> {
     match c {
         PipelineCommand::Validate(args) => {
-            let plan = Source::context(cli, args.snapshot.is_some())?.plan(args)?;
+            let plan = Source::context(cli, args.snapshot.is_some() || args.proposal.is_some())?
+                .plan(args)?;
             let mut out = io::stdout().lock();
             if cli.json {
                 writeln!(
@@ -179,8 +193,9 @@ pub(super) fn run(cli: &crate::Cli, c: &PipelineCommand) -> io::Result<()> {
             }
             #[cfg(unix)]
             {
-                let context = Source::context(cli, source.snapshot.is_some())?;
-                let receipt = context.run(&context.plan(source)?)?;
+                let context =
+                    Source::context(cli, source.snapshot.is_some() || source.proposal.is_some())?;
+                let receipt = context.run(&context.plan(source)?, source.proposal)?;
                 print(cli, &receipt)?;
                 if receipt.state != "succeeded" {
                     return Err(io::Error::other(format!(

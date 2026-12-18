@@ -21,6 +21,8 @@ pub struct Manifest {
     pub schema: u16,
     pub id: Uuid,
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub required_pipeline: Option<String>,
     #[serde(default)]
     pub components: Vec<Component>,
 }
@@ -82,6 +84,10 @@ impl Manifest {
             optional(&mut h, c.pipeline.as_deref());
             optional(&mut h, c.deployment.as_deref());
         }
+        if let Some(required) = value.required_pipeline {
+            h.update(b"\x01required-pipeline\x00");
+            field(&mut h, &required);
+        }
         Ok(ObjectId(*h.finalize().as_bytes()))
     }
 
@@ -91,6 +97,11 @@ impl Manifest {
         }
         if self.id.is_nil() || !valid_name(&self.name) {
             return Err(invalid("Project identity or name is invalid"));
+        }
+        if let Some(expected) = &self.required_pipeline {
+            expected
+                .parse::<ObjectId>()
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
         }
         if self.components.len() > COMPONENT_LIMIT {
             return Err(invalid("manifest exceeds component limit"));
