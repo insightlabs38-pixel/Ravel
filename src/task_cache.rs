@@ -1,0 +1,243 @@
+//! Verified action reuse for explicitly scoped isolated host tasks.
+use crate::{
+    artifacts::Artifact, isolated_tasks::DependencyOutput, object::ObjectId, pipeline::Task,
+    repository::sql_error, run_store::RunStore,
+};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use std::{
+    fs,
+    io::{self, Read},
+    path::Path,
+};
+use uuid::Uuid;
+
+#[derive(Clone, Copy)]
+pub(crate) struct CacheHit {
+    pub(crate) producer: Uuid,
+    pub(crate) artifact: ObjectId,
+}
+
+pub(crate) fn ensure(db: &Connection) -> io::Result<()> {
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS isolated_actions(
+             sequence INTEGER PRIMARY KEY,
+             action BLOB NOT NULL CHECK(length(action)=32), producer TEXT NOT NULL REFERENCES runs(id),
+             task TEXT NOT NULL, artifact BLOB NOT NULL CHECK(length(artifact)=32),
+             UNIQUE(action,producer,task)
+         ) STRICT;
+         CREATE INDEX IF NOT EXISTS isolated_actions_by_key ON isolated_actions(action,task,sequence);
+         CREATE TABLE IF NOT EXISTS isolated_task_replays(
+             run TEXT NOT NULL REFERENCES runs(id), task TEXT NOT NULL,
+             producer TEXT NOT NULL REFERENCES runs(id), action BLOB NOT NULL CHECK(length(action)=32),
+             PRIMARY KEY(run,task)
+         ) WITHOUT ROWID, STRICT;",
+    ).map_err(sql_error)
+}
+
+pub(crate) fn action_key(
+    task: &Task,
+    input: ObjectId,
+    outputs: &[DependencyOutput],
+    policy: ObjectId,
+    scope: &str,
+) -> io::Result<ObjectId> {
+    let executable = fingerprint(Path::new(&task.argv[0]))?;
+    let definition = serde_json::to_vec(task).map_err(io::Error::other)?;
+    let mut hash = blake3::Hasher::new();
+    hash.update(b"RAVEL\0ISOLATED-HOST-ACTION\0v1\0");
+    hash.update(&input.0);
+    hash.update(&policy.0);
+    hash.update(&executable.0);
+    hash.update(&rustix::process::geteuid().as_raw().to_le_bytes());
+    hash.update(&rustix::process::getegid().as_raw().to_le_bytes());
+    for value in [
+        std::env::consts::OS.as_bytes(),
+        std::env::consts::ARCH.as_bytes(),
+        scope.as_bytes(),
+        &definition,
+    ] {
+        field(&mut hash, value);
+    }
+    hash.update(&(outputs.len() as u32).to_le_bytes());
+    for item in outputs {
+        field(
+            &mut hash,
+            item.directory.as_deref().unwrap_or("").as_bytes(),
+        );
+        let id: ObjectId = item.artifact.id.parse().map_err(io::Error::other)?;
+        hash.update(&id.0);
+    }
+    Ok(ObjectId(*hash.finalize().as_bytes()))
+}
+
+fn field(hash: &mut blake3::Hasher, value: &[u8]) {
+    hash.update(&(value.len() as u64).to_le_bytes());
+    hash.update(value);
+}
+
+fn fingerprint(executable: &Path) -> io::Result<ObjectId> {
+    const MAX_EXECUTABLE: u64 = 128 << 20;
+    if !executable.is_absolute() || !fs::metadata(executable)?.is_file() {
+        return Err(invalid(
+            "isolated cache needs a regular absolute executable",
+        ));
+    }
+    let mut file = fs::File::open(executable)?;
+    let before = file.metadata()?;
+    if !before.is_file() || before.len() == 0 || before.len() > MAX_EXECUTABLE {
+        return Err(invalid(
+            "isolated cache executable exceeds fingerprint budget",
+        ));
+    }
+    let open = same_file::Handle::from_file(file.try_clone()?)?;
+    let mut hash = blake3::Hasher::new();
+    let copied = io::copy(&mut (&mut file).take(before.len() + 1), &mut hash)?;
+    let after = file.metadata()?;
+    if copied != before.len()
+        || before.len() != after.len()
+        || before.modified()? != after.modified()?
+        || same_file::Handle::from_path(executable)? != open
+    {
+        return Err(invalid(
+            "isolated cache executable changed while fingerprinting",
+        ));
+    }
+    Ok(ObjectId(*hash.finalize().as_bytes()))
+}
+
+pub(crate) fn lookup(
+    store: &RunStore,
+    key: ObjectId,
+    task: &str,
+) -> io::Result<Option<(CacheHit, Artifact)>> {
+    let db = store.connection()?;
+    let present: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='artifact_provenance' AND type='table')",
+        [],
+        |row| row.get(0),
+    ).map_err(sql_error)?;
+    if !present {
+        return Ok(None);
+    }
+    // If an allegedly deterministic action produced conflicting outputs,
+    // neither output becomes authority for a later task.
+    let mut query=db.prepare(
+        "SELECT MIN(a.producer),a.artifact FROM isolated_actions a
+         JOIN runs r ON a.producer=r.id
+         JOIN attempts t ON t.run=a.producer AND t.task=a.task AND t.attempt=1
+         JOIN artifact_provenance p ON p.run=a.producer AND p.task=a.task AND p.attempt=1 AND p.artifact=a.artifact
+         WHERE a.action=?1 AND a.task=?2 AND r.state='succeeded'
+           AND t.state='succeeded' AND t.exit_code=0
+         GROUP BY a.artifact LIMIT 2",
+    ).map_err(sql_error)?;
+    let mut rows = query.query(params![&key.0[..], task]).map_err(sql_error)?;
+    let Some(row) = rows.next().map_err(sql_error)? else {
+        return Ok(None);
+    };
+    let producer: Uuid = row
+        .get::<_, String>(0)
+        .map_err(sql_error)?
+        .parse()
+        .map_err(io::Error::other)?;
+    let artifact = ObjectId(
+        row.get::<_, Vec<u8>>(1)
+            .map_err(sql_error)?
+            .try_into()
+            .map_err(|_| invalid("invalid isolated cache artifact identity"))?,
+    );
+    if rows.next().map_err(sql_error)?.is_some() {
+        return Ok(None);
+    }
+    match store.verify_artifact(artifact) {
+        Ok(proof) => Ok(Some((CacheHit { producer, artifact }, proof))),
+        Err(_) => Ok(None),
+    }
+}
+
+pub(crate) fn remember(
+    db: &Connection,
+    run: Uuid,
+    task: &str,
+    key: ObjectId,
+    artifact: &Artifact,
+) -> io::Result<()> {
+    let artifact: ObjectId = artifact.id.parse().map_err(io::Error::other)?;
+    db.execute(
+        "INSERT INTO isolated_actions(action,producer,task,artifact) VALUES(?1,?2,?3,?4)",
+        params![&key.0[..], run.to_string(), task, &artifact.0[..]],
+    )
+    .map_err(sql_error)?;
+    Ok(())
+}
+
+pub(crate) fn replay(
+    store: &RunStore,
+    run: Uuid,
+    task: &str,
+    key: ObjectId,
+    hit: CacheHit,
+) -> io::Result<()> {
+    let mut db = store.connection()?;
+    let tx = db
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(sql_error)?;
+    let valid:Option<i64>=tx.query_row(
+        "SELECT a.sequence FROM isolated_actions a
+         JOIN runs r ON a.producer=r.id
+         JOIN attempts t ON t.run=a.producer AND t.task=a.task AND t.attempt=1
+         JOIN artifact_provenance p ON p.run=a.producer AND p.task=a.task AND p.attempt=1 AND p.artifact=a.artifact
+         WHERE a.action=?1 AND a.task=?2 AND a.producer=?3 AND a.artifact=?4
+           AND r.state='succeeded' AND t.state='succeeded' AND t.exit_code=0",
+        params![&key.0[..],task,hit.producer.to_string(),&hit.artifact.0[..]],
+        |row|row.get(0),
+    ).optional().map_err(sql_error)?;
+    let ambiguous: bool = tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM isolated_actions a
+         JOIN runs r ON a.producer=r.id
+         JOIN attempts t ON t.run=a.producer AND t.task=a.task AND t.attempt=1
+         WHERE a.action=?1 AND a.task=?2 AND a.artifact!=?3 AND r.state='succeeded'
+           AND t.state='succeeded' AND t.exit_code=0)",
+            params![&key.0[..], task, &hit.artifact.0[..]],
+            |row| row.get(0),
+        )
+        .map_err(sql_error)?;
+    if valid.is_none() || ambiguous {
+        return Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "isolated cache evidence changed before replay",
+        ));
+    }
+    if tx
+        .execute(
+            "UPDATE attempts SET state='succeeded',reason='verified isolated host task replay'
+         WHERE run=?1 AND task=?2 AND attempt=1 AND state='running'",
+            params![run.to_string(), task],
+        )
+        .map_err(sql_error)?
+        != 1
+    {
+        return Err(invalid("isolated attempt changed before cache replay"));
+    }
+    tx.execute(
+        "INSERT INTO artifact_provenance VALUES(?1,?2,1,?3)",
+        params![run.to_string(), task, &hit.artifact.0[..]],
+    )
+    .map_err(sql_error)?;
+    tx.execute(
+        "INSERT INTO isolated_task_replays VALUES(?1,?2,?3,?4)",
+        params![run.to_string(), task, hit.producer.to_string(), &key.0[..]],
+    )
+    .map_err(sql_error)?;
+    if tx.execute(
+        "UPDATE runs SET impact=?2 WHERE id=?1 AND state='running' AND (impact IS NULL OR impact=?2)",
+        params![run.to_string(),r#"{"isolated_task_replays":true}"#],
+    ).map_err(sql_error)?!=1 {
+        return Err(invalid("isolated Run changed before task replay receipt"));
+    }
+    tx.commit().map_err(sql_error)
+}
+
+fn invalid(message: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message)
+}

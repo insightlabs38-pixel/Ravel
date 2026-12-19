@@ -735,6 +735,7 @@ mod watch_output_tests {
             retry_of: None,
             impact: None,
             projected_inputs: None,
+            task_replays: Vec::new(),
             attempts: vec![],
         };
         let mut out = Vec::new();

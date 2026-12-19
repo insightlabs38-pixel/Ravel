@@ -4,8 +4,10 @@ use crate::{
     artifacts::Artifact,
     host_run::{Execution, attempt, execute},
     isolated_tasks::{self, DependencyOutput},
+    object::ObjectId,
     pipeline::{Pipeline, PipelinePlan, Task},
     run_store::RunStore,
+    task_cache::{self, CacheHit},
 };
 use cap_std::{ambient_authority, fs::Dir};
 use std::{
@@ -28,6 +30,21 @@ enum TaskState {
     Done(Option<Artifact>),
 }
 
+pub(crate) struct Options<'a> {
+    pub(crate) jobs: u8,
+    pub(crate) cache_scope: Option<&'a str>,
+}
+
+enum WorkerReceipt {
+    Executed(Execution, TempDir, Option<ObjectId>),
+    Reusable {
+        key: ObjectId,
+        hit: CacheHit,
+        artifact: Artifact,
+        checkout: TempDir,
+    },
+}
+
 pub(crate) enum Outcome {
     Succeeded,
     Failed,
@@ -48,9 +65,12 @@ pub(crate) fn schedule(
     captured: &Path,
     run: &Path,
     id: Uuid,
-    jobs: u8,
+    options: Options<'_>,
 ) -> io::Result<Outcome> {
     let db = store.connection()?;
+    if options.cache_scope.is_some() {
+        task_cache::ensure(&db)?;
+    }
     let tasks: Vec<&Task> = plan
         .order
         .iter()
@@ -129,7 +149,7 @@ pub(crate) fn schedule(
                     progress = true;
                     continue;
                 }
-                if running >= usize::from(jobs)
+                if running >= usize::from(options.jobs)
                     || !dependencies[i]
                         .iter()
                         .all(|&dep| matches!(states[dep], TaskState::Done(_)))
@@ -159,6 +179,8 @@ pub(crate) fn schedule(
                                 run,
                                 id,
                                 abort,
+                                policy: plan.config,
+                                cache: options.cache_scope,
                             };
                             worker.run(task, i, &outputs)
                         }))
@@ -209,12 +231,62 @@ pub(crate) fn schedule(
             }
             running -= 1;
             let task = tasks[i];
+            let result = match result {
+                Ok(WorkerReceipt::Reusable {
+                    key,
+                    hit,
+                    artifact,
+                    checkout,
+                }) => {
+                    if store.cancellation_requested(id)? {
+                        attempt(
+                            &db,
+                            id,
+                            &task.name,
+                            "running",
+                            "cancelled",
+                            None,
+                            Some("cancelled by request"),
+                        )?;
+                        states[i] = TaskState::Failed;
+                        cancelled = true;
+                        continue;
+                    }
+                    match task_cache::replay(store, id, &task.name, key, hit) {
+                        Ok(()) => {
+                            states[i] = TaskState::Done(Some(artifact));
+                            continue;
+                        }
+                        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                            let worker = WorkerContext {
+                                store,
+                                source: captured,
+                                run,
+                                id,
+                                abort: &abort,
+                                policy: plan.config,
+                                cache: None,
+                            };
+                            worker
+                                .execute_prepared(task, i, checkout)
+                                .map(|(outcome, checkout)| {
+                                    WorkerReceipt::Executed(outcome, checkout, None)
+                                })
+                        }
+                        Err(error) => return Err(error),
+                    }
+                }
+                result => result,
+            };
             match result {
-                Ok(((true, code, None), path)) => {
+                Ok(WorkerReceipt::Executed((true, code, None), path, key)) => {
                     match store.capture_outputs(id, task, path.path()) {
                         Ok(outputs) => {
                             if outputs.is_none() {
                                 attempt(&db, id, &task.name, "running", "succeeded", code, None)?;
+                            }
+                            if let (Some(key), Some(artifact)) = (key, outputs.as_ref()) {
+                                task_cache::remember(&db, id, &task.name, key, artifact)?;
                             }
                             states[i] = TaskState::Done(outputs);
                         }
@@ -233,7 +305,9 @@ pub(crate) fn schedule(
                         }
                     }
                 }
-                Ok(((false, code, Some(reason)), _)) if reason == "cancelled by request" => {
+                Ok(WorkerReceipt::Executed((false, code, Some(reason)), _, _))
+                    if reason == "cancelled by request" =>
+                {
                     attempt(
                         &db,
                         id,
@@ -246,7 +320,7 @@ pub(crate) fn schedule(
                     states[i] = TaskState::Failed;
                     cancelled = true;
                 }
-                Ok(((_, code, why), _)) => {
+                Ok(WorkerReceipt::Executed((_, code, why), _, _)) => {
                     attempt(
                         &db,
                         id,
@@ -259,6 +333,7 @@ pub(crate) fn schedule(
                     states[i] = TaskState::Failed;
                     failed = true;
                 }
+                Ok(WorkerReceipt::Reusable { .. }) => unreachable!("cache result was reconciled"),
                 Err(error)
                     if error.kind() == io::ErrorKind::Interrupted
                         && store.cancellation_requested(id)? =>
@@ -299,19 +374,53 @@ struct WorkerContext<'a> {
     run: &'a Path,
     id: Uuid,
     abort: &'a AtomicBool,
+    policy: ObjectId,
+    cache: Option<&'a str>,
 }
 impl WorkerContext<'_> {
+    fn cancelled(&self) -> io::Result<bool> {
+        Ok(self.abort.load(Ordering::Relaxed) || self.store.cancellation_requested(self.id)?)
+    }
+
     fn run(
         &self,
         task: &Task,
         index: usize,
         outputs: &[DependencyOutput],
-    ) -> io::Result<(Execution, TempDir)> {
-        let cancelled = || {
-            Ok(self.abort.load(Ordering::Relaxed) || self.store.cancellation_requested(self.id)?)
+    ) -> io::Result<WorkerReceipt> {
+        let cancelled = || self.cancelled();
+        let (checkout, projection) =
+            isolated_tasks::prepare(self.store, self.source, self.run, outputs, task, &cancelled)?;
+        let key_for = || {
+            self.cache.zip(projection).and_then(|(scope, input)| {
+                task_cache::action_key(task, input, outputs, self.policy, scope).ok()
+            })
         };
-        let checkout =
-            isolated_tasks::prepare(self.store, self.source, self.run, outputs, &cancelled)?;
+        let key = key_for();
+        if let Some(key) = key {
+            if let Some((hit, artifact)) = task_cache::lookup(self.store, key, &task.name)? {
+                if key_for() == Some(key) {
+                    return Ok(WorkerReceipt::Reusable {
+                        key,
+                        hit,
+                        artifact,
+                        checkout,
+                    });
+                }
+            }
+        }
+        let (execution, checkout) = self.execute_prepared(task, index, checkout)?;
+        let stable = key.filter(|key| key_for() == Some(*key));
+        Ok(WorkerReceipt::Executed(execution, checkout, stable))
+    }
+
+    fn execute_prepared(
+        &self,
+        task: &Task,
+        index: usize,
+        checkout: TempDir,
+    ) -> io::Result<(Execution, TempDir)> {
+        let cancelled = || self.cancelled();
         if cancelled()? {
             return Err(io::Error::new(
                 io::ErrorKind::Interrupted,

@@ -88,6 +88,8 @@ pub mod snapshots;
 pub mod stack_replay;
 pub mod status;
 pub mod tags;
+#[cfg(unix)]
+mod task_cache;
 pub mod transition;
 mod tree_review;
 mod validation;

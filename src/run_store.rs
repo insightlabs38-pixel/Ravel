@@ -49,8 +49,17 @@ pub struct RunReceipt {
     pub impact: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub projected_inputs: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub task_replays: Vec<TaskReplay>,
     pub attempts: Vec<AttemptReceipt>,
 }
+#[derive(Debug, Serialize)]
+pub struct TaskReplay {
+    pub task: String,
+    pub producer: Uuid,
+    pub action: String,
+}
+
 #[derive(Debug, Serialize)]
 pub struct AttemptReceipt {
     pub task: String,
@@ -286,6 +295,36 @@ impl RunStore {
                 Ok::<_, io::Error>(id.to_string())
             })
             .transpose()?;
+        let task_replays = if coverage
+            .as_ref()
+            .and_then(|value| value.get("isolated_task_replays"))
+            .and_then(serde_json::Value::as_bool)
+            == Some(true)
+        {
+            let mut query = tx.prepare(
+                "SELECT task,producer,action FROM isolated_task_replays WHERE run=?1 ORDER BY task",
+            ).map_err(sql_error)?;
+            let rows = query
+                .query_map([id.to_string()], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, Vec<u8>>(2)?,
+                    ))
+                })
+                .map_err(sql_error)?;
+            rows.map(|row| {
+                let (task, producer, action) = row.map_err(sql_error)?;
+                Ok(TaskReplay {
+                    task,
+                    producer: producer.parse().map_err(io::Error::other)?,
+                    action: hex(action)?,
+                })
+            })
+            .collect::<io::Result<Vec<_>>>()?
+        } else {
+            Vec::new()
+        };
         Ok(RunReceipt {
             id,
             history: hex(history)?,
@@ -298,12 +337,14 @@ impl RunStore {
             retry_of: retry_of
                 .map(|id| id.parse::<Uuid>().map_err(io::Error::other))
                 .transpose()?,
-            impact: if cache_of.is_some() || projected_inputs.is_some() {
+            impact: if cache_of.is_some() || projected_inputs.is_some() || !task_replays.is_empty()
+            {
                 None
             } else {
                 coverage
             },
             projected_inputs,
+            task_replays,
             attempts,
         })
     }

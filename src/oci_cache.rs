@@ -131,6 +131,21 @@ impl RunStore {
                 "trusted-host toolchain scope must be a short non-secret label",
             ));
         }
+        if plan.definition.isolated_jobs.is_some() {
+            if !plan
+                .definition
+                .tasks
+                .iter()
+                .any(|task| task.deterministic_host_cache)
+                || plan.definition.identity()? != plan.pipeline
+                || plan.definition.order()? != plan.order
+            {
+                return Err(invalid(
+                    "this pinned isolated DAG has no eligible trusted-host cache task",
+                ));
+            }
+            return self.run_cached_isolated_host(plan, scope, materialize);
+        }
         if plan.definition.tasks.len() != 1
             || !plan.definition.tasks[0].deterministic_host_cache
             || plan.definition.identity()? != plan.pipeline

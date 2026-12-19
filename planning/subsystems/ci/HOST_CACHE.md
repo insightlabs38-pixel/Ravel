@@ -2,7 +2,7 @@
 
 This is an explicit local convenience, not a sandbox, reproducible toolchain, or validation authority. Ordinary trusted-host Runs never consult this cache.
 
-A pinned pipeline can declare one task with `deterministic_host_cache = true`, an absolute executable path, source-relative `inputs`, and exact ordinary-file `outputs`. It must not contain OCI tasks. Use a short non-secret toolchain label you control:
+The original serial cache accepts a pinned pipeline with one task with `deterministic_host_cache = true`, an absolute executable path, source-relative `inputs`, and exact ordinary-file `outputs`. It must not contain OCI tasks. For opt-in reuse per independent DAG task, see [isolated tasks](ISOLATED_DAG.md#optional-task-level-reuse). Use a short non-secret toolchain label you control:
 
 ```sh
 ravel pipeline run pipeline.toml --from EXACT_COMMIT --trusted-host --host-cache-scope local-tools-v1

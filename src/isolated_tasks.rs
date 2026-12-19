@@ -2,12 +2,15 @@
 use crate::{
     artifacts::{Artifact, ArtifactEntry},
     format::Mode,
+    object::{ObjectId, blob_hasher},
     path::{RepoPath, portable_spelling},
+    pipeline::Task,
     pool::LoosePool,
     restore::{apply_mode, open_directory},
     run_store::RunStore,
 };
 use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt};
+use cap_std::fs::PermissionsExt as CapPermissionsExt;
 use cap_std::{
     ambient_authority,
     fs::{Dir, OpenOptions},
@@ -35,8 +38,9 @@ pub(crate) fn prepare(
     source: &Path,
     run: &Path,
     deps: &[DependencyOutput],
+    task: &Task,
     cancelled: &impl Fn() -> io::Result<bool>,
-) -> io::Result<TempDir> {
+) -> io::Result<(TempDir, Option<ObjectId>)> {
     let local = tempfile::Builder::new().prefix(".task-").tempdir_in(run)?;
     let exact = Dir::open_ambient_dir(source, ambient_authority())?;
     let output = Dir::open_ambient_dir(local.path(), ambient_authority())?;
@@ -51,9 +55,15 @@ pub(crate) fn prepare(
         }
         Ok(())
     };
-    copy_sources(&exact, &output, 0, &mut bounds, &mut buffer, &mut check)?;
+    let projection = if task.deterministic_host_cache {
+        project_sources(task, &exact, &output, &mut bounds, &mut buffer, &mut check)?;
+        Some(projection_identity(&output, &mut buffer, &mut check)?)
+    } else {
+        copy_sources(&exact, &output, 0, &mut bounds, &mut buffer, &mut check)?;
+        None
+    };
     apply_dependencies(store, &output, deps, &mut bounds, &mut check)?;
-    Ok(local)
+    Ok((local, projection))
 }
 
 struct Limits {
@@ -113,39 +123,7 @@ fn copy_sources(
                 check,
             )?;
         } else if mode.is_file() {
-            let mut read = source
-                .open_with(
-                    name,
-                    OpenOptions::new().read(true).follow(FollowSymlinks::No),
-                )?
-                .into_std();
-            let initial = read.metadata()?;
-            if !initial.is_file() {
-                return Err(invalid("isolated task source file was replaced"));
-            }
-            limit.item(initial.len())?;
-            let mut stage = into
-                .open_with(name, OpenOptions::new().write(true).create_new(true))?
-                .into_std();
-            // A bounded buffer lets a Run cancellation interrupt even a large checkout.
-            let mut remaining = initial.len();
-            while remaining != 0 {
-                check()?;
-                let step = remaining.min(buffer.len() as u64) as usize;
-                read.read_exact(&mut buffer[..step])?;
-                stage.write_all(&buffer[..step])?;
-                remaining -= step as u64;
-            }
-            let after = read.metadata()?;
-            if read.read(&mut [0])? != 0
-                || initial.len() != after.len()
-                || initial.modified()? != after.modified()?
-            {
-                return Err(invalid("isolated task source changed while being copied"));
-            }
-            if initial.permissions().mode() & 0o111 != 0 {
-                apply_mode(&stage, Mode::Executable)?;
-            }
+            copy_regular(source, into, name, limit, buffer, check)?;
         } else {
             return Err(invalid(
                 "isolated task checkout refuses links and nonordinary files",
@@ -153,6 +131,185 @@ fn copy_sources(
         }
     }
     Ok(())
+}
+
+fn copy_regular(
+    source: &Dir,
+    into: &Dir,
+    name: &str,
+    limit: &mut Limits,
+    buffer: &mut [u8],
+    check: &mut impl FnMut() -> io::Result<()>,
+) -> io::Result<()> {
+    let mut read = source
+        .open_with(
+            name,
+            OpenOptions::new().read(true).follow(FollowSymlinks::No),
+        )?
+        .into_std();
+    let initial = read.metadata()?;
+    if !initial.is_file() {
+        return Err(invalid("isolated task source file was replaced"));
+    }
+    limit.item(initial.len())?;
+    let mut stage = into
+        .open_with(name, OpenOptions::new().write(true).create_new(true))?
+        .into_std();
+    let mut remaining = initial.len();
+    while remaining != 0 {
+        check()?;
+        let step = remaining.min(buffer.len() as u64) as usize;
+        read.read_exact(&mut buffer[..step])?;
+        stage.write_all(&buffer[..step])?;
+        remaining -= step as u64;
+    }
+    let after = read.metadata()?;
+    if read.read(&mut [0])? != 0
+        || initial.len() != after.len()
+        || initial.modified()? != after.modified()?
+    {
+        return Err(invalid("isolated task source changed while being copied"));
+    }
+    if initial.permissions().mode() & 0o111 != 0 {
+        apply_mode(&stage, Mode::Executable)?;
+    }
+    Ok(())
+}
+
+fn project_sources(
+    task: &Task,
+    source: &Dir,
+    into: &Dir,
+    limit: &mut Limits,
+    buffer: &mut [u8],
+    check: &mut impl FnMut() -> io::Result<()>,
+) -> io::Result<()> {
+    let paths: BTreeSet<_> = task
+        .inputs
+        .iter()
+        .map(|input| {
+            let path = task
+                .directory
+                .as_ref()
+                .map_or_else(|| input.clone(), |dir| format!("{dir}/{input}"));
+            path.parse::<RepoPath>().map_err(io::Error::other)
+        })
+        .collect::<io::Result<_>>()?;
+    for path in &paths {
+        check()?;
+        let path = path.as_str();
+        if path.match_indices('/').any(|(end, _)| {
+            path[..end]
+                .parse::<RepoPath>()
+                .is_ok_and(|parent| paths.contains(&parent))
+        }) {
+            continue;
+        }
+        let (parent, leaf) = path.rsplit_once('/').unwrap_or(("", path));
+        let mut src = source.try_clone()?;
+        let mut dst = into.try_clone()?;
+        for part in parent.split('/').filter(|part| !part.is_empty()) {
+            src = open_directory(src, part)?;
+            match dst.create_dir(part) {
+                Ok(()) => limit.item(0)?,
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => (),
+                Err(error) => return Err(error),
+            }
+            dst = open_directory(dst, part)?;
+        }
+        let meta = src.symlink_metadata(leaf)?;
+        if meta.is_dir() {
+            dst.create_dir(leaf)?;
+            limit.item(0)?;
+            copy_sources(
+                &open_directory(src, leaf)?,
+                &open_directory(dst, leaf)?,
+                0,
+                limit,
+                buffer,
+                check,
+            )?;
+        } else if meta.is_file() {
+            copy_regular(&src, &dst, leaf, limit, buffer, check)?;
+        } else {
+            return Err(invalid(
+                "projected task input is not an ordinary file or directory",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn projection_identity(
+    dir: &Dir,
+    buffer: &mut [u8],
+    check: &mut impl FnMut() -> io::Result<()>,
+) -> io::Result<ObjectId> {
+    fn visit(
+        dir: &Dir,
+        prefix: &str,
+        hash: &mut blake3::Hasher,
+        buffer: &mut [u8],
+        check: &mut impl FnMut() -> io::Result<()>,
+    ) -> io::Result<()> {
+        let names = dir
+            .entries()?
+            .map(|row| row.map(|item| item.file_name()))
+            .collect::<io::Result<BTreeSet<_>>>()?;
+        for name in names {
+            check()?;
+            let name = name
+                .to_str()
+                .ok_or_else(|| invalid("projected input is not UTF-8"))?;
+            let path = if prefix.is_empty() {
+                name.to_owned()
+            } else {
+                format!("{prefix}/{name}")
+            };
+            let meta = dir.symlink_metadata(name)?;
+            hash.update(&(path.len() as u64).to_le_bytes());
+            hash.update(path.as_bytes());
+            if meta.is_dir() {
+                hash.update(b"D");
+                visit(
+                    &open_directory(dir.try_clone()?, name)?,
+                    &path,
+                    hash,
+                    buffer,
+                    check,
+                )?;
+            } else if meta.is_file() {
+                let mut file = dir
+                    .open_with(
+                        name,
+                        OpenOptions::new().read(true).follow(FollowSymlinks::No),
+                    )?
+                    .into_std();
+                let mut left = meta.len();
+                let mut bytes = blob_hasher(left);
+                while left != 0 {
+                    check()?;
+                    let n = left.min(buffer.len() as u64) as usize;
+                    file.read_exact(&mut buffer[..n])?;
+                    bytes.update(&buffer[..n]);
+                    left -= n as u64;
+                }
+                if file.read(&mut [0])? != 0 {
+                    return Err(invalid("projected input changed before cache proof"));
+                }
+                hash.update(b"F");
+                hash.update(&[u8::from(meta.permissions().mode() & 0o111 != 0)]);
+                hash.update(bytes.finalize().as_bytes());
+            } else {
+                return Err(invalid("projected input is not ordinary"));
+            }
+        }
+        Ok(())
+    }
+    let mut hash = blake3::Hasher::new();
+    hash.update(b"RAVEL\0ISOLATED-INPUTS\0v1\0");
+    visit(dir, "", &mut hash, buffer, check)?;
+    Ok(ObjectId(*hash.finalize().as_bytes()))
 }
 
 fn apply_dependencies(

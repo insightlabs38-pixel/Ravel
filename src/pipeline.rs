@@ -142,14 +142,9 @@ impl Pipeline {
         if let Some(jobs) = self.isolated_jobs {
             if !(2..=8).contains(&jobs)
                 || self.uses_oci()
-                || self
-                    .tasks
-                    .iter()
-                    .any(|task| task.deterministic_cache || task.deterministic_host_cache)
+                || self.tasks.iter().any(|task| task.deterministic_cache)
             {
-                return Err(invalid(
-                    "isolated_jobs must be 2–8 for a trusted-host DAG without a task cache profile",
-                ));
+                return Err(invalid("isolated_jobs must be 2–8 for a trusted-host DAG"));
             }
         }
         // An OCI DAG can never dispatch a task on the host, even if the
@@ -164,19 +159,21 @@ impl Pipeline {
                 "deterministic cache requires a single OCI task with declared outputs",
             ));
         }
-        if self.tasks.iter().any(|task| task.deterministic_host_cache)
-            && (self.tasks.len() != 1
-                || self.uses_oci()
-                || self.tasks[0].inputs.is_empty()
-                || self.tasks[0].outputs.is_empty()
-                || !self.tasks[0]
-                    .argv
-                    .first()
-                    .is_some_and(|exe| exe.starts_with('/')))
+        for task in self
+            .tasks
+            .iter()
+            .filter(|task| task.deterministic_host_cache)
         {
-            return Err(invalid(
-                "trusted-host cache requires one task with an absolute executable and declared inputs and outputs",
-            ));
+            if self.uses_oci()
+                || (self.isolated_jobs.is_none() && self.tasks.len() != 1)
+                || task.inputs.is_empty()
+                || task.outputs.is_empty()
+                || !task.argv.first().is_some_and(|exe| exe.starts_with('/'))
+            {
+                return Err(invalid(
+                    "trusted-host cache requires an absolute executable and declared inputs/outputs on one task or on eligible isolated DAG tasks",
+                ));
+            }
         }
         let mut names = BTreeSet::new();
         for task in &mut self.tasks {

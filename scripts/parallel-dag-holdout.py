@@ -5,6 +5,7 @@ import csv
 import hashlib
 import json
 from pathlib import Path
+import resource
 import subprocess
 import sys
 import tempfile
@@ -19,7 +20,7 @@ def cli(binary, root, *args):
     return json.loads(result.stdout)
 
 
-def seed(binary, root, jobs, functions, control_bytes):
+def seed(binary, root, jobs, functions, control_bytes, cache=False):
     root.mkdir()
     cli(binary, root, "init")
     tasks = ["schema=1", "name='deterministic-native-archive'"]
@@ -48,6 +49,8 @@ def seed(binary, root, jobs, functions, control_bytes):
                 "outputs=" + json.dumps([lane + ".o"]),
             )
         )
+        if cache:
+            tasks.extend(("inputs=" + json.dumps([file]), "deterministic_host_cache=true"))
     tasks.extend(
         (
             "[[tasks]]",
@@ -57,6 +60,10 @@ def seed(binary, root, jobs, functions, control_bytes):
             "outputs=['result.a']",
         )
     )
+    if cache:
+        tasks.extend(("inputs=['archive-policy']", "deterministic_host_cache=true"))
+        files.append("archive-policy")
+        (root / "archive-policy").write_text("deterministic archive fixture")
     (root / "pipeline.toml").write_text("\n".join(tasks) + "\n")
     if control_bytes:
         files.append("unused-source-data")
@@ -99,16 +106,63 @@ def compare(binary, scratch, rounds, jobs):
                     sys.stdout.flush()
 
 
+def cache_compare(binary, scratch, rounds, jobs):
+    writer = csv.writer(sys.stdout)
+    writer.writerow(("family", "round", "mode", "wall_ms", "cpu_ms", "replayed_tasks", "artifact"))
+    scope = "local-gnu-cc-held-fixed"
+    def cpu_ms():
+        usage = resource.getrusage(resource.RUSAGE_CHILDREN)
+        return (usage.ru_utime + usage.ru_stime) * 1e3
+
+    with tempfile.TemporaryDirectory(prefix="ravel-host-action-cache-", dir=scratch) as temp:
+        root = Path(temp) / "project"
+        seed(binary, root, jobs, 1200, 0, cache=True)
+        warm_args = ["pipeline","run","pipeline.toml","--trusted-host","--host-cache-scope",scope]
+        seed_run = cli(binary, root, *warm_args)["run"]
+        if not seed_run["full_coverage"]:
+            raise RuntimeError("the initial cache fill did not execute every task")
+        for index in range(rounds + 1):
+            if index:
+                lane = f"lane{(index-1)%4}.c"
+                with (root/lane).open("a") as file:
+                    file.write(f"\nuint32_t heldout_edit_{index}(uint32_t x) {{ return x + {index}u; }}\n")
+                cli(binary, root, "add", lane)
+                cli(binary, root, "commit", "-m", "one component edit", "--author-name", "Fixture",
+                    "--author-email", "fixture@example.test")
+            reference = None
+            for mode in ["fresh", "cached"][::1 if index % 2 == 0 else -1]:
+                args = warm_args if mode == "cached" else warm_args[:-2]
+                logical_cpu = cpu_ms()
+                start = time.perf_counter_ns()
+                result = cli(binary, root, *args)["run"]
+                elapsed = (time.perf_counter_ns() - start) / 1e6
+                cpu = cpu_ms() - logical_cpu
+                replays = result.get("task_replays", [])
+                expected_replays = (3 if index else 5) if mode == "cached" else 0
+                if len(replays) != expected_replays or result["full_coverage"] == bool(expected_replays):
+                    raise RuntimeError(f"unexpected task reuse/coverage on {mode} round {index}: {result}")
+                entries = cli(binary, root, "pipeline", "artifacts", result["id"])["artifacts"]
+                exact = {entry["task"]:entry["artifact"]["id"] for entry in entries}
+                if len(exact) != 5 or (reference is not None and reference != exact):
+                    raise RuntimeError("cached and fresh artifacts differ after an exact edit")
+                reference = exact
+                writer.writerow(("single-edit" if index else "unchanged", index, mode,
+                                 f"{elapsed:.3f}", f"{cpu:.3f}", len(replays), exact["archive"]))
+                sys.stdout.flush()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
     parser.add_argument("scratch", type=Path)
     parser.add_argument("--rounds", type=int, default=4)
     parser.add_argument("--jobs", type=int, default=4)
+    parser.add_argument("--cache", action="store_true", help="time held-out edits with per-task reuse")
     args = parser.parse_args()
     if args.rounds < 2 or not 2 <= args.jobs <= 8:
         parser.error("use at least two alternating rounds and 2–8 jobs")
-    compare(args.binary.resolve(), args.scratch.resolve(), args.rounds, args.jobs)
+    benchmark = cache_compare if args.cache else compare
+    benchmark(args.binary.resolve(), args.scratch.resolve(), args.rounds, args.jobs)
 
 
 if __name__ == "__main__":

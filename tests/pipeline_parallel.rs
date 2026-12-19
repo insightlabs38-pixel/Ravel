@@ -242,3 +242,230 @@ environment={{ JOINED={join} }}
     assert!(!scratch.path().join("late").exists());
     assert!(!scratch.path().join("joined").exists());
 }
+
+#[test]
+fn per_task_cache_reuses_only_unchanged_declared_inputs_and_exact_dependencies() {
+    let f = Fixture::new(
+        r#"schema=1
+name="cached-isolated-dag"
+isolated_jobs=2
+[[tasks]]
+name="alpha"
+argv=["/bin/sh","-c","set -e; test ! -e beta.txt; test ! -e unrelated; cat alpha.txt > alpha.out"]
+inputs=["alpha.txt"]
+outputs=["alpha.out"]
+deterministic_host_cache=true
+[[tasks]]
+name="beta"
+argv=["/bin/sh","-c","set -e; test ! -e alpha.txt; test ! -e unrelated; cat beta.txt > beta.out"]
+inputs=["beta.txt"]
+outputs=["beta.out"]
+deterministic_host_cache=true
+[[tasks]]
+name="join"
+needs=["alpha","beta"]
+argv=["/bin/sh","-c","set -e; test ! -e alpha.txt; cat prefix alpha.out beta.out > final"]
+inputs=["prefix"]
+outputs=["final"]
+deterministic_host_cache=true
+"#,
+    );
+    let source = &f.repo.info().root;
+    let stage = |entries: &[(&str, &[u8])]| {
+        let mut paths = Vec::new();
+        for (path, bytes) in entries {
+            fs::write(source.join(path), bytes).unwrap();
+            paths.push(path.parse().unwrap());
+        }
+        f.repo.stage_files(paths).unwrap();
+        let id = f
+            .repo
+            .commit_staged(
+                &"main".parse().unwrap(),
+                Identity {
+                    name: b"Fixture".to_vec(),
+                    email: b"fixture@example.test".to_vec(),
+                    seconds: 37819,
+                    offset_minutes: 0,
+                },
+                b"isolated source fixture".to_vec(),
+            )
+            .unwrap();
+        f.repo
+            .pipeline_plan(&Revision::Commit(id), &"pipeline.toml".parse().unwrap())
+            .unwrap()
+    };
+    let get = |plan: &PipelinePlan, label: &str| {
+        f.store
+            .run_cached_host(plan, label, |path| {
+                f.repo
+                    .materialize(&Revision::Commit(plan.history), path)
+                    .map(|_| ())
+            })
+            .unwrap()
+    };
+    let first = stage(&[
+        ("alpha.txt", b"A"),
+        ("beta.txt", b"B"),
+        ("prefix", b"prefix:"),
+        ("unrelated", b"x"),
+    ]);
+    let fresh = get(&first, "local-test-toolchain");
+    assert_eq!(fresh.state, "succeeded", "{:?}", fresh.attempts);
+    assert!(fresh.full_coverage);
+    assert!(fresh.task_replays.is_empty());
+    let before = f.store.run_artifacts(fresh.id).unwrap();
+
+    let second = stage(&[("unrelated", b"new unrelated file")]);
+    let replay = get(&second, "local-test-toolchain");
+    assert_ne!(fresh.history, replay.history);
+    assert_eq!(replay.state, "succeeded", "{:?}", replay.attempts);
+    assert!(!replay.full_coverage);
+    assert_eq!(replay.task_replays.len(), 3);
+    assert!(
+        replay
+            .task_replays
+            .iter()
+            .all(|row| row.producer == fresh.id)
+    );
+    assert_eq!(before, f.store.run_artifacts(replay.id).unwrap());
+
+    let third = stage(&[("alpha.txt", b"new-A")]);
+    let partial = get(&third, "local-test-toolchain");
+    assert_eq!(partial.state, "succeeded", "{:?}", partial.attempts);
+    assert!(!partial.full_coverage);
+    assert_eq!(partial.task_replays.len(), 1);
+    assert_eq!(partial.task_replays[0].task, "beta");
+    assert_eq!(partial.task_replays[0].producer, fresh.id);
+    let joined = f
+        .store
+        .run_artifacts(partial.id)
+        .unwrap()
+        .into_iter()
+        .find(|(task, _)| task == "join")
+        .unwrap()
+        .1;
+    let output = source.join("partial-proof");
+    f.store
+        .materialize_artifact(joined.id.parse().unwrap(), &output)
+        .unwrap();
+    assert_eq!(fs::read(output.join("final")).unwrap(), b"prefix:new-AB");
+
+    let standalone = f
+        .store
+        .run_trusted_host(&third, |path| {
+            f.repo
+                .materialize(&Revision::Commit(third.history), path)
+                .map(|_| ())
+        })
+        .unwrap();
+    assert_eq!(standalone.state, "succeeded");
+    assert!(standalone.full_coverage);
+    assert!(standalone.task_replays.is_empty());
+    let policy_miss = get(&third, "changed-toolchain-contract");
+    assert_eq!(policy_miss.state, "succeeded");
+    assert!(policy_miss.full_coverage);
+    assert!(policy_miss.task_replays.is_empty());
+
+    let beta = before.iter().find(|(task, _)| task == "beta").unwrap();
+    let id = &beta.1.entries[0].blob;
+    let blob = f
+        .store
+        .root()
+        .join("artifact-pool/objects")
+        .join(&id[..2])
+        .join(&id[2..]);
+    let original = fs::read(&blob).unwrap();
+    let mut altered = original.clone();
+    *altered.last_mut().unwrap() ^= 1;
+    fs::write(&blob, altered).unwrap();
+    let refused = get(&third, "local-test-toolchain");
+    fs::write(blob, original).unwrap();
+    assert_eq!(refused.state, "failed");
+    assert!(!refused.task_replays.iter().any(|task| task.task == "beta"));
+    assert_eq!(
+        refused
+            .attempts
+            .iter()
+            .find(|a| a.task == "join")
+            .unwrap()
+            .state,
+        "blocked"
+    );
+}
+
+#[test]
+fn protected_proposal_execution_requires_fresh_isolated_tasks() {
+    use ravel::project::{ComponentSpec, Project};
+    use std::collections::BTreeMap;
+    let f = Fixture::new(
+        r#"schema=1
+name="isolated-project-check"
+isolated_jobs=2
+[[tasks]]
+name="build"
+directory="app"
+argv=["/bin/sh","-c","cat source > artifact"]
+inputs=["source"]
+outputs=["artifact"]
+deterministic_host_cache=true
+"#,
+    );
+    let tmp = tempfile::tempdir().unwrap();
+    let project = Project::initialize(tmp.path(), "protected-isolated").unwrap();
+    project
+        .add_component(
+            &f.repo,
+            ComponentSpec {
+                name: "app".into(),
+                mount: "app".into(),
+                role: "source".into(),
+                requires: vec![],
+            },
+        )
+        .unwrap();
+    let proposal = project
+        .prepare_snapshot(&"main".parse().unwrap(), None, &BTreeMap::new())
+        .unwrap();
+    let operation = proposal.operation.to_string();
+    let args = [
+        "--json",
+        "pipeline",
+        "run",
+        "pipeline.toml",
+        "--proposal",
+        &operation,
+        "--component",
+        "app",
+        "--trusted-host",
+    ];
+    let refused = Command::new(env!("CARGO_BIN_EXE_ravel"))
+        .arg("--at")
+        .arg(tmp.path())
+        .args(args)
+        .args(["--host-cache-scope", "trusted-test"])
+        .output()
+        .unwrap();
+    assert!(!refused.status.success());
+    let refusal = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        refusal.contains("--host-cache-scope") && refusal.contains("--proposal"),
+        "{refusal}"
+    );
+    assert!(!tmp.path().join(".ravel-project/runtime").exists());
+    let allowed = Command::new(env!("CARGO_BIN_EXE_ravel"))
+        .arg("--at")
+        .arg(tmp.path())
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        allowed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&allowed.stderr)
+    );
+    let run: serde_json::Value = serde_json::from_slice(&allowed.stdout).unwrap();
+    assert_eq!(run["run"]["history"], proposal.snapshot.id.to_string());
+    assert_eq!(run["run"]["full_coverage"], true);
+    assert!(run["run"].get("task_replays").is_none());
+}

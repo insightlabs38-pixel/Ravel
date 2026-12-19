@@ -37,7 +37,7 @@ impl RunStore {
                 "OCI tasks cannot run on the host",
             ));
         }
-        self.run_tasks(plan, RunScope::Full, None, None, materialize)
+        self.run_tasks(plan, RunScope::Full, None, None, None, materialize)
     }
 
     pub fn run_local_docker(
@@ -51,7 +51,7 @@ impl RunStore {
                 "Docker mode requires a pinned image in every task",
             ));
         }
-        self.run_tasks(plan, RunScope::Full, None, None, materialize)
+        self.run_tasks(plan, RunScope::Full, None, None, None, materialize)
     }
 
     pub(crate) fn run_projected_docker(
@@ -66,7 +66,14 @@ impl RunStore {
                 "scoped input execution requires digest-pinned Docker",
             ));
         }
-        self.run_tasks(plan, RunScope::Projected(identity), None, None, materialize)
+        self.run_tasks(
+            plan,
+            RunScope::Projected(identity),
+            None,
+            None,
+            None,
+            materialize,
+        )
     }
 
     pub fn retry_full_run(
@@ -82,7 +89,7 @@ impl RunStore {
                 "retry provider must match the pinned pipeline",
             ));
         }
-        self.run_tasks(plan, RunScope::Full, Some(prior), None, materialize)
+        self.run_tasks(plan, RunScope::Full, Some(prior), None, None, materialize)
     }
 
     pub fn run_focused(
@@ -126,7 +133,14 @@ impl RunStore {
                 "focused Run selection omits required tasks",
             ));
         }
-        self.run_tasks(plan, RunScope::Focused(impact), None, None, materialize)
+        self.run_tasks(
+            plan,
+            RunScope::Focused(impact),
+            None,
+            None,
+            None,
+            materialize,
+        )
     }
 
     pub(crate) fn run_watched(
@@ -135,7 +149,16 @@ impl RunStore {
         rule: crate::object::ObjectId,
         materialize: impl FnOnce(&Path) -> io::Result<()>,
     ) -> io::Result<RunReceipt> {
-        self.run_tasks(plan, RunScope::Full, None, Some(rule), materialize)
+        self.run_tasks(plan, RunScope::Full, None, Some(rule), None, materialize)
+    }
+
+    pub(crate) fn run_cached_isolated_host(
+        &self,
+        plan: &PipelinePlan,
+        scope: &str,
+        materialize: impl FnOnce(&Path) -> io::Result<()>,
+    ) -> io::Result<RunReceipt> {
+        self.run_tasks(plan, RunScope::Full, None, None, Some(scope), materialize)
     }
 
     fn run_tasks(
@@ -144,6 +167,7 @@ impl RunStore {
         scope: RunScope<'_>,
         retry_of: Option<Uuid>,
         watch: Option<crate::object::ObjectId>,
+        cache_scope: Option<&str>,
         materialize: impl FnOnce(&Path) -> io::Result<()>,
     ) -> io::Result<RunReceipt> {
         let impact = match scope {
@@ -202,7 +226,8 @@ impl RunStore {
         let def = self.definition(id)?;
         if let Some(jobs) = def.isolated_jobs {
             use crate::host_parallel::Outcome;
-            match crate::host_parallel::schedule(self, &def, plan, &captured, &run, id, jobs)? {
+            let options = crate::host_parallel::Options { jobs, cache_scope };
+            match crate::host_parallel::schedule(self, &def, plan, &captured, &run, id, options)? {
                 Outcome::Succeeded => finish(self, id, "succeeded", None)?,
                 Outcome::Failed => finish(self, id, "failed", None)?,
                 Outcome::Cancelled => finish(self, id, "cancelled", Some("cancelled by request"))?,

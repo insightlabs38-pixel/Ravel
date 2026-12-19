@@ -110,8 +110,10 @@ name='local-dag'
 isolated_jobs=2
 [[tasks]]
 name='alpha'
-argv=['/bin/sh','-c','printf alpha > alpha.txt']
+argv=['/bin/sh','-c','cat seed > alpha.txt']
+inputs=['seed']
 outputs=['alpha.txt']
+deterministic_host_cache=true
 [[tasks]]
 name='beta'
 argv=['/bin/sh','-c','printf beta > beta.txt']
@@ -122,12 +124,21 @@ needs=['alpha','beta']
 argv=['/bin/sh','-c','cat alpha.txt beta.txt > combined.txt']
 outputs=['combined.txt']
 DAG
-"$binary" --at "$home/isolated-ci" add dag.toml >/dev/null
+printf alpha >"$home/isolated-ci/seed"
+"$binary" --at "$home/isolated-ci" add dag.toml seed >/dev/null
 "$binary" --at "$home/isolated-ci" commit -m 'Exact isolated DAG' --author-name 'Example User' --author-email 'example@example.test' >/dev/null
 dag_run="$("$binary" --json --at "$home/isolated-ci" pipeline run dag.toml --trusted-host | json_path run.id)"
 joined="$("$binary" --json --at "$home/isolated-ci" pipeline artifacts "$dag_run" | json_path artifacts.2.artifact.id)"
 "$binary" --at "$home/isolated-ci" pipeline export-artifact "$joined" --into "$home/combined-artifact" >/dev/null
 test "$(cat "$home/combined-artifact/combined.txt")" = alphabeta
+dag_producer="$("$binary" --json --at "$home/isolated-ci" pipeline run dag.toml --trusted-host --host-cache-scope dogfood-local | json_path run.id)"
+dag_cached="$("$binary" --json --at "$home/isolated-ci" pipeline run dag.toml --trusted-host --host-cache-scope dogfood-local)"
+test "$(json_path run.full_coverage <<<"$dag_cached")" = False
+test "$(json_path run.task_replays.0.task <<<"$dag_cached")" = alpha
+test "$(json_path run.task_replays.0.producer <<<"$dag_cached")" = "$dag_producer"
+dag_replayed="$(json_path run.id <<<"$dag_cached")"
+test "$("$binary" --json --at "$home/isolated-ci" pipeline artifacts "$dag_replayed" | json_path artifacts.2.artifact.id)" = "$joined"
+
 if "$binary" --at "$project" project snapshot resume "$proposal" >"$home/refusal" 2>&1; then
     printf '%s\n' 'Protected publication unexpectedly accepted a proposal without evidence.' >&2
     exit 1
