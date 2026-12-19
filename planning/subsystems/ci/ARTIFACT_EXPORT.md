@@ -25,13 +25,16 @@ executables. With a real captured 64 MiB opaque artifact, wall medians
 were 156 versus 105 ms and CPU 75 versus 60 ms. For 92 small files,
 wall medians were 103 versus 68 ms and CPU 18 versus 16 ms. Both layouts
 favored the candidate in four of six wall pairs; timing was variable.
-Peak process memory, output allocation and verified payload were
-unchanged in these fixtures. The acceptance reason is the stronger
+Output allocation and verified payload were unchanged. The original
+RSS column is not interpreted: the already-inflated Python fixture
+masked the child high-water mark. The acceptance reason is the stronger
 publication guarantee and elimination of the redundant verification
 read, not a universal speedup.
 
 [Raw rows](../../research/ci/ATOMIC_ARTIFACT_EXPORT_EXT4.csv).
-Reproduce with `python3 scripts/atomic-artifact-export-holdout.py BASE CANDIDATE ASSET EXT4_SCRATCH 6`.
+For controlled RSS, compile `scripts/s3-holdout-child-usage.c` and set
+`RAVEL_HOLDOUT_CHILD_USAGE` to the resulting absolute path before running
+`python3 scripts/atomic-artifact-export-holdout.py BASE CANDIDATE ASSET EXT4_SCRATCH 6`.
 Stock private revision `5e730c9`, executable
 `bbb0dd3c22aece12bf647b9f1d0296846adf9c3621e9683816f49daa22f766c0`;
 trial `ce1f2c056529bfeb5ebdebbfa4a72510d153a2d2e8703364096de6ed02b438a0`.
@@ -41,3 +44,12 @@ now share the record-key check. A manifest must match both its own
 canonical identity and the recorded output key. An inconsistent or
 missing manifest is a data error rather than a silently omitted output.
 The storage format and valid artifact IDs are unchanged.
+
+A [metered repeat](../../research/ci/ATOMIC_ARTIFACT_EXPORT_METERED_EXT4.csv)
+compared the independently unpacked v14 and v15 candidates, so the
+latter includes the Run record-key check. Large-fixture wall medians
+were 140 → 88 ms (six of six) and CPU 86 → 53 ms. The 92-small-file
+wall medians were 119 → 89 ms (five of six); CPU rose from 21 to 28 ms.
+Measured peak was 11,410 → 11,722 KiB (large) and 11,438 → 11,816 KiB
+(small). No broad memory benefit is claimed for this change. The
+test accepted the same exact artifact IDs, modes and allocated output.

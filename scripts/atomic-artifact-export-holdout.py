@@ -3,12 +3,14 @@
 import csv
 import importlib.util
 import json
+import os
 from pathlib import Path
 import shutil
 import stat
 import subprocess
 import sys
 import tempfile
+import time
 
 sys.dont_write_bytecode = True
 spec = importlib.util.spec_from_file_location(
@@ -24,6 +26,19 @@ source_sha = fixture.digest(asset)
 print("binaries", *binaries, "source asset", source_sha, "filesystem",
       subprocess.check_output(["findmnt", "-T", scratch, "-n", "-o", "FSTYPE"],
                               text=True).strip(), file=sys.stderr)
+def timed(argv):
+    meter = Path(os.environ["RAVEL_HOLDOUT_CHILD_USAGE"]).resolve(strict=True)
+    start = time.perf_counter_ns()
+    proc = subprocess.run([meter, *argv], capture_output=True)
+    elapsed = time.perf_counter_ns() - start
+    err = proc.stderr.decode()
+    assert proc.returncode == 0, err
+    usage = [line for line in err.splitlines() if line.startswith("ravel-holdout-usage:")]
+    assert len(usage) == 1, err
+    _, rss, cpu = usage[0].split(":")
+    return json.loads(proc.stdout), elapsed, float(cpu), int(rss)
+
+
 out = csv.writer(sys.stdout, lineterminator="\n")
 out.writerow(("fixture", "pair", "implementation", "elapsed_ns", "cpu_s", "rss_kib",
               "file_count", "payload_bytes", "allocated_file_bytes", "artifact"))
@@ -74,7 +89,7 @@ for layout in ("opaque-64mib", "92-small-files"):
             if pair % 2 == 0:
                 arms = arms[::-1]
             for label, binary in arms:
-                record, wall, cpu, rss = fixture.timed(fixture.command(
+                record, wall, cpu, rss = timed(fixture.command(
                     binary, repo, "pipeline", "export-artifact", artifact["id"], "--into", into))
                 assert record["artifact"] == artifact
                 seen = {path.relative_to(into).as_posix(): path
