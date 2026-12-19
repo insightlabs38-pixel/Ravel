@@ -10,9 +10,9 @@ README, install/command guides and demo belong to the release phase.
 
 ## Current checkpoint
 
-- **Known-good package: `ef76527`.** Full Linux: 496 passed, zero failed and
-  64 dedicated ignores; strict lint, 1 MiB stack and protected Project workflow.
-  Detached Git, atomic exports, workspace inventory and exact offline Change Set queries passed from the extracted CLI.
+- **Known-good package: `d69d06c`.** Full Linux: 498 passed, zero failed and
+  65 dedicated ignores; strict lint, 1 MiB stack and protected Project workflow.
+  Installed CLI pushed, reconciled and independently restored large segmented and 512-small-body Projects on RustFS.
   [Exact digest and earlier builds](qualification/LOCAL_PACKAGE.md).
 - **Remote workspace:** verified local/S3 plain Project workspace export
   materializes selected exact pins with optional dependencies; the

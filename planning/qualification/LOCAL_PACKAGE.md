@@ -18,6 +18,18 @@ script from that revision rather than expect an unstamped binary to qualify.
 
 ## Current private full build
 
+Exact Linux x86-64 source `d69d06c261e6acfe43ee646db2bae33c0c6f851cfaa9cabc492be0c27799d960`: 10,027,534 bytes; SHA-256
+`47b2f0e46bf21a7a78ea15bf01af313bd20b14545c7ff1d487fe8d13a8c3ad29`. The combined all-feature gate passed **498 tests,
+zero failed**, with 65 dedicated ignores. Strict lint, formatting,
+the 1 MiB CLI stack and the protected Project workflow passed.
+The independently unpacked Linux executable published two full Project
+fixtures to disposable loopback RustFS, reconciled their exact refs,
+then cloned and deep-verified the large segmented and 512-small-body
+controls. The [exact hosted RustFS workflow](https://github.com/insightlabs38-pixel/Ravel/actions/runs/50540728813/job/155947746169)
+passed all eight provider exercises. No public release was created.
+
+## Earlier private full build: ef76527
+
 Exact Linux x86-64 source `ef765274b7d55371ed102cd0a8a64d53d9ac055918475454f0cdfb4e98d94eda`: 10,020,737 bytes; SHA-256
 `2e38338d2e26afe4496add50d5984885d6fbde357ee573b2aa501bfb2df7cf27`. The combined all-feature gate passed **496 tests,
 zero failed**, with 64 dedicated ignores. Strict lint, formatting,
