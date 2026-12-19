@@ -48,10 +48,14 @@ impl Repository {
         Self::initialize_at(root, None, Some(pool))
     }
 
-    // Only verified Project restore uses the original logical repository
-    // identity. The object pool still gets a fresh, machine-local identity.
-    pub(crate) fn initialize_as(root: &Path, restored: Option<Uuid>) -> io::Result<Self> {
-        Self::initialize_at(root, restored, None)
+    /// Restore one independent member while its initialization lock is still
+    /// held and before its READY marker exists.
+    pub(crate) fn initialize_restored(
+        root: &Path,
+        restored: Uuid,
+        populate: impl FnOnce(&Self) -> io::Result<()>,
+    ) -> io::Result<Self> {
+        Self::initialize_at_with(root, Some(restored), None, populate)
     }
 
     fn initialize_at(
@@ -59,13 +63,13 @@ impl Repository {
         restored: Option<Uuid>,
         requested: Option<&SharedPool>,
     ) -> io::Result<Self> {
-        Self::initialize_at_with(root, restored, requested, || {})
+        Self::initialize_at_with(root, restored, requested, |_| Ok(()))
     }
     fn initialize_at_with(
         root: &Path,
         restored: Option<Uuid>,
         requested: Option<&SharedPool>,
-        before_ready: impl FnOnce(),
+        before_ready: impl FnOnce(&Self) -> io::Result<()>,
     ) -> io::Result<Self> {
         let root = fs::canonicalize(root)?;
         if let Some(pool) = requested {
@@ -178,11 +182,12 @@ impl Repository {
         if let Some(shared) = shared {
             shared.enroll(info.id, &info.root)?;
         }
-        before_ready();
+        let repo = Self { info, pool };
+        before_ready(&repo)?;
         publish_new(&metadata.join("READY"), READY)?;
         #[cfg(unix)]
-        File::open(&info.root)?.sync_all()?;
-        Ok(Self { info, pool })
+        File::open(&repo.info.root)?.sync_all()?;
+        Ok(repo)
     }
 
     pub fn open(root: &Path) -> io::Result<Self> {
@@ -362,7 +367,7 @@ mod shared_initialization_tests {
         };
         let pool_path = std::env::var_os("RAVEL_SHARED_CUT_POOL").unwrap();
         let pool = SharedPool::open(Path::new(&pool_path)).unwrap();
-        Repository::initialize_at_with(Path::new(&root), None, Some(&pool), || {
+        Repository::initialize_at_with(Path::new(&root), None, Some(&pool), |_| {
             std::process::exit(74);
         })
         .unwrap();
@@ -393,5 +398,68 @@ mod shared_initialization_tests {
         assert_eq!(resumed.info().id, members[0].repository);
         assert_eq!(Repository::open(&root).unwrap().info().pool_id, pool.id());
         assert_eq!(pool.members().unwrap().len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod restore_population_tests {
+    use super::*;
+    use std::process::Command;
+
+    const DATA: &[u8] = b"verified staged member content";
+
+    #[test]
+    fn population_cut_child() {
+        let Some(root) = std::env::var_os("RAVEL_POPULATION_CUT") else {
+            return;
+        };
+        let root = Path::new(&root);
+        let identity = Uuid::from_u128(0x4987_5954_98bd_4c44_85d2_e967_8c16_9361);
+        Repository::initialize_restored(root, identity, |repo| {
+            repo.pool().populate_provisional(|pool| -> io::Result<()> {
+                pool.put_blob(DATA, DATA.len() as u64, crate::object::blob_id(DATA))?;
+                assert!(Repository::open(root).is_err());
+                assert!(Repository::initialize(root).is_err());
+                std::process::exit(76);
+            })
+        })
+        .unwrap();
+        panic!("did not reach the deferred directory barrier");
+    }
+
+    #[test]
+    fn interrupted_population_cannot_open_as_a_ready_repository() {
+        let t = tempfile::tempdir().unwrap();
+        let original = t.path().join("abrupt");
+        fs::create_dir(&original).unwrap();
+        let result = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "repository::restore_population_tests::population_cut_child",
+            ])
+            .env("RAVEL_POPULATION_CUT", &original)
+            .status()
+            .unwrap();
+        assert_eq!(result.code(), Some(76));
+        assert!(!original.join(".ravel/READY").exists());
+        assert!(Repository::open(&original).is_err());
+
+        let retry = t.path().join("retry");
+        fs::create_dir(&retry).unwrap();
+        let id = crate::object::blob_id(DATA);
+        let same_identity = Uuid::from_u128(0x4987_5954_98bd_4c44_85d2_e967_8c16_9361);
+        Repository::initialize_restored(&retry, same_identity, |repo| {
+            repo.pool().populate_provisional(|pool| {
+                pool.put_blob(DATA, DATA.len() as u64, id)?;
+                Ok(())
+            })?;
+            assert!(Repository::open(&retry).is_err());
+            Ok(())
+        })
+        .unwrap();
+        let reopened = Repository::open(&retry).unwrap();
+        assert_eq!(reopened.info().id, same_identity);
+        assert_eq!(reopened.content(id).unwrap().unwrap(), DATA);
+        assert!(reopened.branches().unwrap().is_empty());
     }
 }

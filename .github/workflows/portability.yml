@@ -1,3 +1,4 @@
+# Qualification point: fresh restore-member directory barriers and process cut.
 # Qualification point: restore thin backups without staging a full archive.
 # Qualification point: direct thin Project backup and publication cut.
 # Qualification point: verified framed Blob copies on one handle.

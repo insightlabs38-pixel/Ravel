@@ -3,6 +3,7 @@
 use crate::{
     format::{Kind, MetadataObject},
     object::ObjectId,
+    pool::RecordPopulation,
     repository::Repository,
     selector::Revision,
 };
@@ -274,6 +275,15 @@ pub(crate) fn read_records(
     reader: &mut impl Read,
     total: &mut u64,
 ) -> io::Result<BTreeMap<ObjectId, Kind>> {
+    read_records_into(&mut repo.pool().record_population(), count, reader, total)
+}
+
+pub(crate) fn read_records_into(
+    into: &mut RecordPopulation<'_>,
+    count: usize,
+    reader: &mut impl Read,
+    total: &mut u64,
+) -> io::Result<BTreeMap<ObjectId, Kind>> {
     if count == 0 || count > MAX_COUNT {
         return Err(invalid("bundle object count exceeds bounds"));
     }
@@ -290,8 +300,7 @@ pub(crate) fn read_records(
         received.insert(id, kind);
         add_budget(total, len)?;
         let stored = if kind == Kind::Blob {
-            repo.pool()
-                .put_blob_expected((&mut *reader).take(len), len, id)?
+            into.put_blob((&mut *reader).take(len), len, id)?
         } else {
             if len > MAX_METADATA {
                 return Err(invalid("bundle metadata exceeds decoded limit"));
@@ -302,7 +311,7 @@ pub(crate) fn read_records(
             if item.canonical().map_err(io::Error::other)? != data {
                 return Err(invalid("bundle metadata is not canonical"));
             }
-            repo.pool().put_metadata_expected(&item, id)?
+            into.put_metadata(&item, id)?
         };
         if stored != id {
             return Err(invalid(

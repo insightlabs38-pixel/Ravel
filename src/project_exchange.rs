@@ -396,14 +396,17 @@ fn restore_from(
         objects = budget(objects, count)?;
         let location = area.join(repository.to_string());
         fs::create_dir(&location)?;
-        let repo = Repository::initialize_as(&location, Some(repository))?;
-        let actual = bundle::read_records(&repo, count, &mut reader, &mut bytes)?;
-        if actual != group.closure(&repo)? {
-            return Err(invalid(
-                "Project bundle members differ from the exact repository closure",
-            ));
-        }
-        group.verify(&repo)?;
+        let repo = Repository::initialize_restored(&location, repository, |repo| {
+            let actual = repo.pool().populate_provisional(|target| {
+                bundle::read_records_into(target, count, &mut reader, &mut bytes)
+            })?;
+            if actual != group.closure(repo)? {
+                return Err(invalid(
+                    "Project bundle members differ from the exact repository closure",
+                ));
+            }
+            group.verify(repo)
+        })?;
         repositories.insert(repository, repo);
     }
     let digest = reader.hash.finalize();

@@ -12,13 +12,13 @@ import tempfile
 import time
 
 
-def compare(binary, directory, rounds, files, size, changed, report, restoring):
+def compare(binary, directory, rounds, files, size, changed, report, restoring, baseline=None):
     with tempfile.TemporaryDirectory(dir=directory) as temporary:
         root = pathlib.Path(temporary)
 
-        def run(at, *args):
+        def run(at, *args, using=binary):
             stdout = subprocess.check_output(
-                [binary, "--json", "--at", str(at), *map(str, args)]
+                [using, "--json", "--at", str(at), *map(str, args)]
             )
             return json.loads(stdout)
 
@@ -94,12 +94,12 @@ def compare(binary, directory, rounds, files, size, changed, report, restoring):
         verified = run(root, "project", "verify-bundle-refs", expanded, "--scratch", root)
         expanded.unlink()
 
-        def recover(direct):
+        def recover(direct, using=binary):
             delta = root / "live.delta"
             dest = root / "recovered"
             start = time.perf_counter_ns()
             if direct:
-                receipt = run(root, "project", "restore-refs", delta, "--base", base, "--into", dest)
+                receipt = run(root, "project", "restore-refs", delta, "--base", base, "--into", dest, using=using)
             else:
                 run(root, "project", "expand-bundle", base, delta, "--into", expanded)
                 receipt = run(root, "project", "restore-refs", expanded, "--into", dest)
@@ -113,13 +113,16 @@ def compare(binary, directory, rounds, files, size, changed, report, restoring):
             return elapsed
 
         if restoring:
-            recover(False)
+            def old_route():
+                return recover(True, using=baseline) if baseline is not None else recover(False)
+
+            old_route()
             recover(True)
             for n in range(rounds):
                 if n % 2:
-                    direct, old = recover(True), recover(False)
+                    direct, old = recover(True), old_route()
                 else:
-                    old, direct = recover(False), recover(True)
+                    old, direct = old_route(), recover(True)
                 report.writerow((files, size, changed, n, old, direct, (root / "target.ravel").stat().st_size))
 
 
@@ -129,17 +132,23 @@ def main():
     parser.add_argument("scratch", type=pathlib.Path)
     parser.add_argument("--rounds", type=int, default=6)
     parser.add_argument("--restore", action="store_true", help="compare restoring instead of creating")
+    parser.add_argument("--baseline", type=pathlib.Path, help="compare both binaries using direct restore (--restore only)")
     options = parser.parse_args()
+    if options.baseline is not None and not options.restore:
+        parser.error("--baseline requires --restore")
     if not 1 <= options.rounds <= 30:
         parser.error("--rounds must be between 1 and 30")
     report = csv.writer(sys.stdout, lineterminator="\n")
     columns = ("files", "bytes_per_file", "changed", "round")
-    if options.restore:
+    if options.baseline is not None:
+        report.writerow((*columns, "old_direct_restore_us", "new_direct_restore_us", "full_bytes"))
+    elif options.restore:
         report.writerow((*columns, "expand_then_restore_us", "direct_restore_us", "full_bytes"))
     else:
         report.writerow((*columns, "full_then_delta_us", "direct_delta_us", "full_bytes", "file_delta_bytes", "live_delta_bytes"))
     for files, size, changed in ((64, 1 << 20, 1), (1024, 4096, 8), (32, 1 << 20, 32)):
-        compare(options.binary.resolve(strict=True), options.scratch, options.rounds, files, size, changed, report, options.restore)
+        baseline = options.baseline.resolve(strict=True) if options.baseline else None
+        compare(options.binary.resolve(strict=True), options.scratch, options.rounds, files, size, changed, report, options.restore, baseline)
 
 
 if __name__ == "__main__":

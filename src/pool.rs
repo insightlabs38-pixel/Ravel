@@ -23,6 +23,56 @@ pub struct LoosePool {
     objects: PathBuf,
 }
 
+/// Shared record decoder input. Immediate mode is mandatory for every live
+/// pool. A fresh restore may defer directory barriers while its owning
+/// repository is still locked and has no READY marker.
+pub(crate) struct RecordPopulation<'a> {
+    pool: &'a LoosePool,
+    publication: Publication,
+}
+
+enum Publication {
+    Immediate,
+    Provisional(Box<[bool; 256]>),
+}
+
+impl Publication {
+    fn immediate(&self) -> bool {
+        matches!(self, Self::Immediate)
+    }
+
+    fn barrier(&mut self, id: ObjectId, shard: &Path) -> io::Result<()> {
+        match self {
+            Self::Immediate => sync_dir(shard),
+            Self::Provisional(touched) => {
+                touched[usize::from(id.0[0])] = true;
+                Ok(())
+            }
+        }
+    }
+}
+
+impl RecordPopulation<'_> {
+    pub(crate) fn put_blob(
+        &mut self,
+        source: impl Read,
+        len: u64,
+        expected: ObjectId,
+    ) -> io::Result<ObjectId> {
+        self.pool
+            .put_blob_with_id(source, len, Some(expected), &mut self.publication)
+    }
+
+    pub(crate) fn put_metadata(
+        &mut self,
+        object: &MetadataObject,
+        expected: ObjectId,
+    ) -> io::Result<ObjectId> {
+        self.pool
+            .put_metadata_with_id(object, Some(expected), &mut self.publication)
+    }
+}
+
 impl LoosePool {
     pub fn open(root: &Path) -> io::Result<Self> {
         let root = fs::canonicalize(root)?;
@@ -40,9 +90,39 @@ impl LoosePool {
         Ok(Self { objects })
     }
 
+    pub(crate) fn record_population(&self) -> RecordPopulation<'_> {
+        RecordPopulation {
+            pool: self,
+            publication: Publication::Immediate,
+        }
+    }
+
+    /// Only for an independent pool beneath a not-ready, locked restore member.
+    /// Every payload remains individually synced; only directory barriers are
+    /// grouped. No usable repository or refs may be published on failure.
+    pub(crate) fn populate_provisional<T>(
+        &self,
+        write: impl FnOnce(&mut RecordPopulation<'_>) -> io::Result<T>,
+    ) -> io::Result<T> {
+        let mut population = RecordPopulation {
+            pool: self,
+            publication: Publication::Provisional(Box::new([false; 256])),
+        };
+        let value = write(&mut population)?;
+        if let Publication::Provisional(touched) = population.publication {
+            for (n, present) in touched.iter().enumerate() {
+                if *present {
+                    sync_dir(&self.objects.join(format!("{n:02x}")))?;
+                }
+            }
+            sync_dir(&self.objects)?;
+        }
+        Ok(value)
+    }
+
     /// Stream a raw Blob, verify the bytes written, and publish without replacing.
     pub fn put_blob(&self, source: impl Read, len: u64) -> io::Result<ObjectId> {
-        self.put_blob_with_id(source, len, None)
+        self.put_blob_with_id(source, len, None, &mut Publication::Immediate)
     }
 
     pub(crate) fn put_blob_expected(
@@ -51,7 +131,7 @@ impl LoosePool {
         len: u64,
         expected: ObjectId,
     ) -> io::Result<ObjectId> {
-        self.put_blob_with_id(source, len, Some(expected))
+        self.record_population().put_blob(source, len, expected)
     }
 
     fn put_blob_with_id(
@@ -59,10 +139,11 @@ impl LoosePool {
         mut source: impl Read,
         len: u64,
         expected: Option<ObjectId>,
+        publication: &mut Publication,
     ) -> io::Result<ObjectId> {
         limit(len)?;
         if len <= SMALL_BLOB as u64 {
-            return self.put_small_blob(&mut source, len as usize, expected);
+            return self.put_small_blob(&mut source, len as usize, expected, publication);
         }
         let mut staging = NamedTempFile::new_in(&self.objects)?;
         staging.write_all(&header(BLOB_KIND, RAW, len, len))?;
@@ -71,7 +152,7 @@ impl LoosePool {
         staging.as_file_mut().sync_all()?;
         staging.as_file_mut().rewind()?;
         verify_blob_bytes(staging.as_file_mut(), id, None, &mut io::sink())?;
-        self.publish(staging, id, Kind::Blob)?;
+        self.publish(staging, id, Kind::Blob, publication)?;
         Ok(id)
     }
 
@@ -80,6 +161,7 @@ impl LoosePool {
         source: &mut impl Read,
         len: usize,
         expected: Option<ObjectId>,
+        publication: &mut Publication,
     ) -> io::Result<ObjectId> {
         let mut buffer = [0; SMALL_BLOB];
         let data = &mut buffer[..len];
@@ -97,7 +179,7 @@ impl LoosePool {
                 // A cooperating writer may have linked the verified file
                 // but not yet synced its shard. Preserve the durable return
                 // contract before letting this caller publish a reference.
-                sync_dir(&shard)?;
+                publication.barrier(id, &shard)?;
                 return Ok(id);
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -110,27 +192,29 @@ impl LoosePool {
         staging.as_file_mut().sync_all()?;
         staging.as_file_mut().rewind()?;
         verify_blob_bytes(staging.as_file_mut(), id, None, &mut io::sink())?;
-        self.publish_at(staging, id, Kind::Blob, &shard, &path)?;
+        self.publish_at(staging, id, Kind::Blob, &shard, &path, publication)?;
         Ok(id)
     }
 
     /// Save a canonically encoded object, choosing Zstd only when it is smaller.
     pub fn put_metadata(&self, object: &MetadataObject) -> io::Result<ObjectId> {
-        self.put_metadata_with_id(object, None)
+        self.put_metadata_with_id(object, None, &mut Publication::Immediate)
     }
 
+    #[cfg(any(feature = "s3", test))]
     pub(crate) fn put_metadata_expected(
         &self,
         object: &MetadataObject,
         expected: ObjectId,
     ) -> io::Result<ObjectId> {
-        self.put_metadata_with_id(object, Some(expected))
+        self.record_population().put_metadata(object, expected)
     }
 
     fn put_metadata_with_id(
         &self,
         object: &MetadataObject,
         expected: Option<ObjectId>,
+        publication: &mut Publication,
     ) -> io::Result<ObjectId> {
         let payload = object.canonical().map_err(format_error)?;
         let kind = object.kind();
@@ -156,7 +240,7 @@ impl LoosePool {
         staging.as_file_mut().sync_all()?;
         staging.as_file_mut().rewind()?;
         read_metadata(staging.as_file_mut(), id, kind)?;
-        self.publish(staging, id, kind)?;
+        self.publish(staging, id, kind, publication)?;
         Ok(id)
     }
 
@@ -217,9 +301,15 @@ impl LoosePool {
         verify_blob_body(&mut file, id, decoded, dst)
     }
 
-    fn publish(&self, staging: NamedTempFile, id: ObjectId, kind: Kind) -> io::Result<()> {
+    fn publish(
+        &self,
+        staging: NamedTempFile,
+        id: ObjectId,
+        kind: Kind,
+        publication: &mut Publication,
+    ) -> io::Result<()> {
         let (shard, path) = self.location(id);
-        self.publish_at(staging, id, kind, &shard, &path)
+        self.publish_at(staging, id, kind, &shard, &path, publication)
     }
 
     fn publish_at(
@@ -229,9 +319,12 @@ impl LoosePool {
         kind: Kind,
         shard: &Path,
         path: &Path,
+        publication: &mut Publication,
     ) -> io::Result<()> {
         ensure_directory(shard)?;
-        sync_dir(&self.objects)?;
+        if publication.immediate() {
+            sync_dir(&self.objects)?;
+        }
         match staging.persist_noclobber(path) {
             Ok(_) => (),
             Err(e) if e.error.kind() == io::ErrorKind::AlreadyExists => {
@@ -243,7 +336,7 @@ impl LoosePool {
             }
             Err(e) => return Err(e.error),
         }
-        sync_dir(shard)
+        publication.barrier(id, shard)
     }
 
     fn open_object(&self, id: ObjectId) -> io::Result<File> {
