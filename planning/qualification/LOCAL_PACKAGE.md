@@ -18,6 +18,19 @@ script from that revision rather than expect an unstamped binary to qualify.
 
 ## Current private full build
 
+Exact Linux x86-64 source `1564fbfa3bd57e2ae24d46fd9fed7c5ef1889a5bb95b4d49c5025bdc88f0d75f`:
+9,885,891 bytes; SHA-256
+`6ecd57d81835d45b178d70e3f0a3c19c7897918ff94643e4b5c0396b3ff3f523`.
+The clean combined all-feature gate passed **460 tests, zero failed**,
+with 61 dedicated provider or measurement ignores. Strict lint, formatting,
+the 1 MiB main-stack proof, and protected CI, watch, coherent rollout and
+exact thin restore passed. The extracted executable matched its manifest
+and embedded revision and repeated all 80 exact Project history rows on
+the real 320-Snapshot holdout. [Hosted RustFS](https://github.com/insightlabs38-pixel/Ravel/actions/runs/50516668284/job/155872603886)
+passed the provider lane. This is a private candidate, not a release.
+
+## Earlier private full build: 38902e1
+
 Exact Linux x86-64 source `38902e1677b7484a8ff7b4c14a4036fa6764699cda709c2c9d1beee52c1a3258`:
 9,836,858 bytes; SHA-256
 `b438771d75b86becabf872fb5c3ca63a080c8277c058ca87dead7ef199191a66`.

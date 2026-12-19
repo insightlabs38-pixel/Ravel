@@ -40,7 +40,7 @@
 - `629dfea` directly verifies ordinary selected S3 files while streaming into the new private tree. Real 63 MiB Project input used 77→15 MiB peak process memory, byte-exact with a wall tradeoff. [RustFS job](https://github.com/insightlabs38-pixel/Ravel/actions/runs/50498931412/job/155817720910) passed six actual provider cases.
 - `0795760` resumes exact segmented Project S3 reads from a bounded, rechecked local part stage. [Real RustFS](https://github.com/insightlabs38-pixel/Ravel/actions/runs/50495606667/job/155807576733) independently restored 134,218,242 logical part bytes with no new part GETs on repeat. This is not an offline clone. `8c6ead0` eliminated a second whole-Blob transfer file for checked segments.
 - `4d5971e` clean combined Linux gate: **409 passed, 0 failed, 53 dedicated ignores**, 1 MiB stack and protected dogfood. Streaming packed restore reduced peak scratch; real figures and controls are in [packed storage](subsystems/storage/BLOB_PACK.md). The APFS first-writer failure was fixed and verified across all four native hosts at `62dffa7`.
-- Exact `38902e1` is the latest verified private Linux x86-64 full build: **454 passed, 0 failed**, strict lint, 1 MiB and protected Project workflow. The extracted binary independently compared structural merge against Git and preserved ordered JSON results. [Build proof and digest](qualification/LOCAL_PACKAGE.md#current-private-full-build).
+- Exact `38902e1` was a verified private Linux x86-64 full build: **454 passed, 0 failed**, strict lint, 1 MiB and protected Project workflow. The extracted binary independently compared structural merge against Git and preserved ordered JSON results. [Build proof and digest](qualification/LOCAL_PACKAGE.md#earlier-private-full-build-38902e1).
 - [Qualification map](qualification/QUALIFICATION_MAP.md) records earlier exact milestones and provider/platform boundaries. The [deferred ideas](backlog/IDEAS.md) are not shipped capabilities.
 
 - Explicit deep frozen pool audits can report the largest unseen loose files with a bounded exact ranking. The real two-member dogfood independently matched on-disk sizes without changing any object; a late-publication test demonstrates why the report grants no reclamation authority. [Scope and reproduction](subsystems/storage/SHARED_POOL.md).
@@ -69,6 +69,8 @@
 
 - Explicit Project history intervals now verify through the named ancestor without traversing older rows. The 320-Snapshot real Git-derived CLI fixture returned identical complete JSON; last-four median wall **8.32→4.06 ms**, full-range control flat. [Proof](subsystems/project/PROJECT_HISTORY.md).
 - S3 branch listing can target one explicit Project UUID without touching standalone refs or downloading content. Native tests check scope and wrong-Project rejection; the actual RustFS CLI fixture checks that default standalone and Project heads remain independent. [Scope](subsystems/exchange/S3_REMOTE.md#list-an-explicit-project-namespace).
+
+- Exact `1564fbf` is the latest verified private Linux x86-64 full build: **460 passed, zero failed**, plus strict lint and 1 MiB stack. The extracted binary matched all 80 Project history receipts; hosted RustFS passed at the same source. [Package proof](qualification/LOCAL_PACKAGE.md#current-private-full-build).
 
 ## Next
 

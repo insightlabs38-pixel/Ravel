@@ -288,11 +288,11 @@ reproduce with `cargo test --locked --features s3 --lib compare_branch_listing_w
 
 ### List an explicit Project namespace
 
-`ravel remote s3 PROFILE list --project PROJECT_UUID` lists the sorted
+`ravel remote s3 --endpoint URL --bucket NAME --prefix PREFIX list --project PROJECT_UUID` lists the sorted
 branch names and exact Snapshot heads for that Project only. The JSON
 output adds the Project UUID and retains the branch/head shape. Omit the
 option for the separate standalone Commit heads. The command performs no
 Project discovery, content download, or writes. It validates each Project
 ref against the requested UUID; it is not an atomic view across refs.
 The RustFS provider test compares Project and standalone listings from
-the same profile.
+the same endpoint, bucket and prefix.
