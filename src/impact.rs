@@ -1,0 +1,338 @@
+//! Read-only task impact. This selects validation work; it never creates
+//! successful Run evidence or grants permission to skip publication gates.
+use crate::{
+    format::{Kind, MetadataObject, Mode, TreeEntry},
+    history::load_commit,
+    object::ObjectId,
+    path::{RepoPath, portable_spelling},
+    pipeline::PipelinePlan,
+    project::Project,
+    repository::Repository,
+    selector::Revision,
+    snapshots::{SnapshotSelector, bound_repository},
+};
+use serde::Serialize;
+use std::{cmp::Ordering, collections::BTreeMap, io};
+
+const TREE_ENTRY_BUDGET: usize = 100_000;
+const REGION_BUDGET: usize = 4096;
+
+#[derive(Debug, Serialize)]
+pub struct Impact {
+    pub baseline: Option<String>,
+    pub target: String,
+    pub pipeline: String,
+    pub full: bool,
+    pub fallback: Option<&'static str>,
+    pub changed_regions: Vec<String>,
+    pub tasks: Vec<ImpactTask>,
+}
+#[derive(Debug, Serialize)]
+pub struct ImpactTask {
+    pub name: String,
+    pub selected: bool,
+    pub reason: &'static str,
+    pub trigger: Option<String>,
+}
+
+impl Repository {
+    pub fn pipeline_impact(
+        &self,
+        target: &Revision,
+        baseline: &Revision,
+        path: &RepoPath,
+    ) -> io::Result<Impact> {
+        let target = self.inspect_revision(target)?;
+        let plan = self.pipeline_plan(&Revision::Commit(target.id), path)?;
+        let Ok(base) = self.inspect_revision(baseline) else {
+            return Ok(full(&plan, None, "baseline unavailable"));
+        };
+        let base_id = Some(base.id);
+        if base.id != target.id
+            && !self
+                .commit_merge_bases(base.id, target.id)
+                .is_ok_and(|bases| bases.as_slice() == [base.id])
+        {
+            return Ok(full(&plan, base_id, "baseline is not a provable ancestor"));
+        }
+        let same_config = crate::restore::tree_entry(self, base.commit.root, path)
+            .ok()
+            .flatten()
+            .is_some_and(|(mode, id)| {
+                matches!(mode, Mode::File | Mode::Executable) && id == plan.config
+            });
+        if !same_config {
+            return Ok(full(
+                &plan,
+                base_id,
+                "pipeline definition changed or is unavailable at baseline",
+            ));
+        }
+        let mut changes = Changes::default();
+        if changes
+            .between(self, "", base.commit.root, target.commit.root, 0)
+            .is_err()
+        {
+            return Ok(full(
+                &plan,
+                base_id,
+                "complete path impact could not be proven",
+            ));
+        }
+        Ok(select(&plan, base.id, changes.regions))
+    }
+}
+
+impl Project {
+    pub fn pipeline_impact(
+        &self,
+        target: &SnapshotSelector,
+        baseline: &SnapshotSelector,
+        component: &str,
+        path: &RepoPath,
+    ) -> io::Result<Impact> {
+        let target = self.resolve_snapshot(target)?;
+        let plan = self.pipeline_from_snapshot(&target, component, path)?;
+        let Ok(base) = self.resolve_snapshot(baseline) else {
+            return Ok(full(&plan, None, "baseline Snapshot unavailable"));
+        };
+        let base_id = Some(base.id);
+        if base.manifest != target.manifest {
+            return Ok(full(&plan, base_id, "Project composition changed"));
+        }
+        let mut cursor = target.clone();
+        for _ in 0..4096 {
+            if cursor.id == base.id {
+                break;
+            }
+            let Some(parent) = cursor.parents.first() else {
+                break;
+            };
+            match self.snapshot(*parent) {
+                Ok(Some(next)) => cursor = next,
+                _ => break,
+            }
+        }
+        if cursor.id != base.id {
+            return Ok(full(
+                &plan,
+                base_id,
+                "baseline Snapshot is not a provable ancestor",
+            ));
+        }
+        if !self
+            .pipeline_from_snapshot(&base, component, path)
+            .is_ok_and(|earlier| earlier.config == plan.config)
+        {
+            return Ok(full(
+                &plan,
+                base_id,
+                "pipeline definition changed or is unavailable at baseline",
+            ));
+        }
+        let Ok(manifest) = self.snapshot_manifest(target.manifest) else {
+            return Ok(full(&plan, base_id, "Project manifest could not be reread"));
+        };
+        let Ok(local) = self.connection().and_then(|c| crate::project::bindings(&c)) else {
+            return Ok(full(&plan, base_id, "Project bindings could not be read"));
+        };
+        let mut changes = Changes::default();
+        for ((component, older), newer) in manifest
+            .manifest
+            .components
+            .iter()
+            .zip(&base.pins)
+            .zip(&target.pins)
+        {
+            if older.tree == newer.tree {
+                continue;
+            }
+            let result = (|| {
+                let repo = bound_repository(&local, component.id, component.repository)?;
+                if load_commit(&repo, older.commit)?.root != older.tree
+                    || load_commit(&repo, newer.commit)?.root != newer.tree
+                {
+                    return Err(io::Error::other("Project pin does not match its tree"));
+                }
+                changes.between(&repo, &component.mount, older.tree, newer.tree, 0)
+            })();
+            if result.is_err() {
+                return Ok(full(
+                    &plan,
+                    base_id,
+                    "complete Project path impact could not be proven",
+                ));
+            }
+        }
+        Ok(select(&plan, base.id, changes.regions))
+    }
+}
+
+#[derive(Default)]
+struct Changes {
+    entries: usize,
+    regions: Vec<String>,
+}
+impl Changes {
+    fn between(
+        &mut self,
+        repo: &Repository,
+        prefix: &str,
+        before: ObjectId,
+        after: ObjectId,
+        depth: u16,
+    ) -> io::Result<()> {
+        if before == after {
+            return Ok(());
+        }
+        if depth >= 256 {
+            return Err(io::Error::other("impact depth exceeds bound"));
+        }
+        let left = load_tree(repo, before)?;
+        let right = load_tree(repo, after)?;
+        self.entries += left.len() + right.len();
+        if self.entries > TREE_ENTRY_BUDGET {
+            return Err(io::Error::other("impact scan exceeds bound"));
+        }
+        let mut left = left.iter().peekable();
+        let mut right = right.iter().peekable();
+        loop {
+            let (old, new) = match (left.peek(), right.peek()) {
+                (Some(a), Some(b)) => match a.name.cmp(&b.name) {
+                    Ordering::Less => (left.next(), None),
+                    Ordering::Greater => (None, right.next()),
+                    Ordering::Equal => (left.next(), right.next()),
+                },
+                (Some(_), None) => (left.next(), None),
+                (None, Some(_)) => (None, right.next()),
+                (None, None) => break,
+            };
+            if old == new {
+                continue;
+            }
+            let entry = old
+                .or(new)
+                .ok_or_else(|| io::Error::other("missing changed entry"))?;
+            let name = std::str::from_utf8(&entry.name).map_err(io::Error::other)?;
+            let path = if prefix.is_empty() {
+                name.to_owned()
+            } else {
+                format!("{prefix}/{name}")
+            };
+            let _: RepoPath = path.parse().map_err(io::Error::other)?;
+            match (old, new) {
+                (Some(a), Some(b)) if a.mode == Mode::Directory && b.mode == Mode::Directory => {
+                    self.between(repo, &path, a.child, b.child, depth + 1)?;
+                }
+                _ => {
+                    if self.regions.len() == REGION_BUDGET {
+                        return Err(io::Error::other("impact region count exceeds bound"));
+                    }
+                    self.regions.push(path);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+fn load_tree(repo: &Repository, id: ObjectId) -> io::Result<Vec<TreeEntry>> {
+    match repo.pool().get_metadata(id, Kind::Tree)? {
+        MetadataObject::Tree(entries) => Ok(entries),
+        _ => Err(io::Error::other("impact graph expected a Tree")),
+    }
+}
+fn match_region<'a>(regions: &BTreeMap<String, &'a String>, path: &str) -> Option<&'a String> {
+    if let Some(exact) = regions.get(path) {
+        return Some(*exact);
+    }
+    for (i, _) in path.match_indices('/') {
+        if let Some(ancestor) = regions.get(&path[..i]) {
+            return Some(*ancestor);
+        }
+    }
+    let prefix = format!("{path}/");
+    let (candidate, original) = regions.range(prefix.clone()..).next()?;
+    candidate.starts_with(&prefix).then_some(*original)
+}
+fn full(plan: &PipelinePlan, baseline: Option<ObjectId>, reason: &'static str) -> Impact {
+    Impact {
+        baseline: baseline.map(|id| id.to_string()),
+        target: plan.history.to_string(),
+        pipeline: plan.pipeline.to_string(),
+        full: true,
+        fallback: Some(reason),
+        changed_regions: Vec::new(),
+        tasks: plan
+            .order
+            .iter()
+            .map(|name| ImpactTask {
+                name: name.clone(),
+                selected: true,
+                reason: "full validation fallback",
+                trigger: None,
+            })
+            .collect(),
+    }
+}
+fn select(plan: &PipelinePlan, baseline: ObjectId, mut regions: Vec<String>) -> Impact {
+    let tasks: BTreeMap<_, _> = plan
+        .definition
+        .tasks
+        .iter()
+        .map(|task| (&task.name, task))
+        .collect();
+    let mut include = BTreeMap::new();
+    regions.sort_unstable();
+    regions.dedup();
+    let mut portable = BTreeMap::new();
+    for region in &regions {
+        portable.entry(portable_spelling(region)).or_insert(region);
+    }
+    // Forward propagation uses impacted deps only. A prerequisite added in
+    // the reverse pass must not inadvertently pull in unrelated siblings.
+    for name in &plan.order {
+        let task = tasks[name];
+        let direct = task
+            .inputs
+            .iter()
+            .filter_map(|input| match_region(&portable, &portable_spelling(input)))
+            .min();
+        if task.inputs.is_empty() {
+            include.insert(name, ("undeclared inputs", None));
+        } else if let Some(path) = direct {
+            include.insert(name, ("declared input changed", Some(path.clone())));
+        } else if let Some(dependency) = task.needs.iter().find(|dep| include.contains_key(dep)) {
+            include.insert(name, ("impacted dependency", Some(dependency.clone())));
+        }
+    }
+    for name in plan.order.iter().rev() {
+        if include.contains_key(name) {
+            for need in &tasks[name].needs {
+                include
+                    .entry(need)
+                    .or_insert_with(|| ("prerequisite of selected task", Some(name.clone())));
+            }
+        }
+    }
+    Impact {
+        baseline: Some(baseline.to_string()),
+        target: plan.history.to_string(),
+        pipeline: plan.pipeline.to_string(),
+        full: false,
+        fallback: None,
+        changed_regions: regions,
+        tasks: plan
+            .order
+            .iter()
+            .map(|name| {
+                let reason = include.get(name);
+                ImpactTask {
+                    name: name.clone(),
+                    selected: reason.is_some(),
+                    reason: reason.map_or("no matched input or dependency", |(reason, _)| *reason),
+                    trigger: reason.and_then(|(_, trigger)| trigger.clone()),
+                }
+            })
+            .collect(),
+    }
+}

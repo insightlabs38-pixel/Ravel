@@ -29,6 +29,8 @@ pub struct Task {
     pub environment: BTreeMap<String, String>,
     #[serde(default)]
     pub outputs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inputs: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image: Option<String>,
 }
@@ -80,9 +82,16 @@ impl Pipeline {
         }
         if model.uses_oci() {
             h.update(b"RAVEL\0OCI-IMAGES\0v1\0");
-            for task in model.tasks {
+            for task in &model.tasks {
                 field(&mut h, &task.name);
                 field(&mut h, task.image.as_deref().unwrap_or(""));
+            }
+        }
+        if model.tasks.iter().any(|task| !task.inputs.is_empty()) {
+            h.update(b"RAVEL\0PATH-INPUTS\0v1\0");
+            for task in &model.tasks {
+                field(&mut h, &task.name);
+                strings(&mut h, &task.inputs);
             }
         }
         Ok(ObjectId(*h.finalize().as_bytes()))
@@ -134,11 +143,17 @@ impl Pipeline {
             if !(1..=3600).contains(&task.timeout_seconds) {
                 return Err(invalid("task timeout must be 1–3600 seconds"));
             }
-            for path in task.directory.iter().chain(&task.outputs) {
+            for path in task
+                .directory
+                .iter()
+                .chain(&task.outputs)
+                .chain(&task.inputs)
+            {
                 path.parse::<RepoPath>()
                     .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
             }
             if task.outputs.len() > 128
+                || task.inputs.len() > 128
                 || task.needs.len() > MAX_TASKS
                 || task.environment.len() > 128
             {
@@ -159,10 +174,12 @@ impl Pipeline {
             }
             task.needs.sort_unstable();
             task.outputs.sort_unstable();
+            task.inputs.sort_unstable();
             if task.needs.windows(2).any(|pair| pair[0] == pair[1])
                 || task.outputs.windows(2).any(|pair| pair[0] == pair[1])
+                || task.inputs.windows(2).any(|pair| pair[0] == pair[1])
             {
-                return Err(invalid("duplicate task dependency or output"));
+                return Err(invalid("duplicate task dependency, input or output"));
             }
         }
         self.tasks.sort_by(|a, b| a.name.cmp(&b.name));
@@ -293,7 +310,7 @@ impl crate::project::Project {
         }
         self.pipeline_from_snapshot(&intent.snapshot, component, path)
     }
-    fn pipeline_from_snapshot(
+    pub(crate) fn pipeline_from_snapshot(
         &self,
         snapshot: &crate::snapshot_identity::Snapshot,
         component: &str,

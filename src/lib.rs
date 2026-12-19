@@ -12,6 +12,7 @@ pub mod graph;
 pub mod history;
 #[cfg(unix)]
 pub mod host_run;
+pub mod impact;
 pub mod index;
 pub mod io;
 pub mod journal;

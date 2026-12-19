@@ -19,6 +19,13 @@ use uuid::Uuid;
 pub(super) enum PipelineCommand {
     /// Parse and validate a pinned pipeline without executing it.
     Validate(SourceArgs),
+    /// Explain task impact from an exact immutable baseline, without running commands.
+    Impact {
+        #[command(flatten)]
+        source: SourceArgs,
+        #[arg(long)]
+        baseline: String,
+    },
     /// Run exact pinned source with an explicitly authorized provider.
     Run {
         #[command(flatten)]
@@ -197,6 +204,54 @@ pub(super) fn run(cli: &crate::Cli, c: &PipelineCommand) -> io::Result<()> {
                     plan.pipeline,
                     plan.order.join(" -> ")
                 )
+            }
+        }
+        PipelineCommand::Impact { source, baseline } => {
+            if source.proposal.is_some() {
+                return Err(bad(
+                    "impact currently compares published Snapshots or repository revisions",
+                ));
+            }
+            let mode = Source::context(cli, source.snapshot.is_some())?;
+            let decision = match mode {
+                Source::Native(repo) => repo.pipeline_impact(
+                    source.from.as_ref().unwrap_or(&Revision::Current),
+                    &baseline.parse::<Revision>()?,
+                    &source.path,
+                )?,
+                Source::Project(project) => project.pipeline_impact(
+                    source
+                        .snapshot
+                        .as_ref()
+                        .ok_or_else(|| bad("Project impact requires a Snapshot"))?,
+                    &baseline.parse::<SnapshotSelector>()?,
+                    source
+                        .component
+                        .as_deref()
+                        .ok_or_else(|| bad("Project impact requires a component"))?,
+                    &source.path,
+                )?,
+            };
+            let mut out = io::stdout().lock();
+            if cli.json {
+                writeln!(
+                    out,
+                    "{}",
+                    json!({"schema":1,"impact":decision,"executed":false})
+                )
+            } else {
+                if let Some(reason) = decision.fallback {
+                    writeln!(out, "Full validation: {reason}.")?;
+                }
+                for task in &decision.tasks {
+                    let action = if task.selected { "select" } else { "skip" };
+                    if let Some(trigger) = &task.trigger {
+                        writeln!(out, "{action} {}: {} ({trigger})", task.name, task.reason)?;
+                    } else {
+                        writeln!(out, "{action} {}: {}", task.name, task.reason)?;
+                    }
+                }
+                writeln!(out, "No commands were run.")
             }
         }
         PipelineCommand::Run {
