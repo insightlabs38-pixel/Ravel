@@ -388,3 +388,11 @@ the copy reduced median local payload setup from 463.47 to 0.29 microseconds
 control was 90 to 30 ns. These are caller-side setup measurements, not
 network throughput or total process memory. Empty and 8 MiB round-trips and differing remote bytes were covered
 by focused native tests. The [real RustFS lane](https://github.com/insightlabs38-pixel/Ravel/actions/runs/50538969397/job/155942227327) also passed all eight provider tests, including segmented round-trip and part reuse.
+
+Project upload readback now compares the exact response stream directly
+to the retained verified local body, requiring the full declared range
+and EOF. In the [paired whole-CLI RustFS test](../../research/exchange/S3_PROJECT_STREAM_READBACK.md),
+a fresh 72 MiB Project push went from 589.44 to 522.23 ms median and
+42,172 to 34,070 KiB process peak RSS. The small-file control did not show
+a comparable memory saving. This does not change the wire format, transfer
+counts or order, or authorize a ref without the same complete proof.

@@ -521,19 +521,16 @@ impl S3Remote {
                 }
             }
         }
-        let current = self.transport.get_async(&key, length).await?;
-        let (existing, written, exact) = match current {
-            Some(existing) => {
-                let exact = existing.bytes == data;
-                (existing, false, exact)
-            }
+        let (version, written) = match self.compare_project_bytes(&key, &data).await? {
+            Some(version) => (version, false),
             None if previous.is_some() => {
                 return Err(invalid("prior S3 Project object is missing"));
             }
             None => {
-                // Retain the exact local bytes for readback, while the
-                // transport shares ownership rather than cloning a Blob or part.
                 let payload = object_store::PutPayload::from(data);
+                let [local] = payload.as_ref() else {
+                    return Err(invalid("local Project upload is not a single byte buffer"));
+                };
                 let written = match self
                     .transport
                     .put_async(&key, payload.clone(), PutMode::Create)
@@ -544,28 +541,21 @@ impl S3Remote {
                     Err(error) => return Err(error),
                 };
                 let readback = self
-                    .transport
-                    .get_async(&key, length)
+                    .compare_project_bytes(&key, local.as_ref())
                     .await?
                     .ok_or_else(|| {
                         missing("S3 Project object disappeared before exact readback")
                     })?;
-                let exact = matches!(payload.as_ref(), [local] if local.as_ref() == readback.bytes.as_slice());
-                (readback, written, exact)
+                (readback, written)
             }
         };
-        if !exact {
-            return Err(invalid(
-                "S3 Project object differs from its local verified bytes",
-            ));
-        }
         let witness = |e: Option<String>| e.filter(|s| !s.is_empty() && s.len() <= MAX_WITNESS);
         let row = BankRecord {
             id: id.to_string(),
             kind: kind as u8,
             bytes: length as u64,
-            etag: witness(existing.version.e_tag),
-            version: witness(existing.version.version),
+            etag: witness(version.e_tag),
+            version: witness(version.version),
             parts: Vec::new(),
         };
         Ok((
@@ -577,6 +567,17 @@ impl S3Remote {
                 Confirmation::ComparedBytes
             },
         ))
+    }
+
+    async fn compare_project_bytes(
+        &self,
+        key: &Key,
+        expected: &[u8],
+    ) -> io::Result<Option<UpdateVersion>> {
+        let Some(response) = self.transport.start_get(key).await? else {
+            return Ok(None);
+        };
+        compare_project_response(response, expected).await.map(Some)
     }
 
     pub(super) fn part_key(&self, id: ObjectId) -> io::Result<Key> {
@@ -1228,6 +1229,42 @@ fn checked_metadata(kind: Kind, data: &[u8]) -> io::Result<MetadataObject> {
     Ok(object)
 }
 
+// Compare against the retained verified local bytes exactly, without building
+// a second remote body. Only EOF with the complete expected range is accepted.
+async fn compare_project_response(
+    response: GetResult,
+    mut expected: &[u8],
+) -> io::Result<UpdateVersion> {
+    if response.meta.size != expected.len() as u64 || response.range != (0..response.meta.size) {
+        return Err(invalid(
+            "S3 Project response differs from its full expected length",
+        ));
+    }
+    let version = UpdateVersion {
+        e_tag: response.meta.e_tag.clone(),
+        version: response.meta.version.clone(),
+    };
+    let mut stream = response.into_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(provider)?;
+        let Some((local, suffix)) = expected.split_at_checked(chunk.len()) else {
+            return Err(invalid(
+                "S3 Project response exceeds its declared byte length",
+            ));
+        };
+        if local != chunk.as_ref() {
+            return Err(invalid(
+                "S3 Project object differs from its local verified bytes",
+            ));
+        }
+        expected = suffix;
+    }
+    if !expected.is_empty() {
+        return Err(invalid("S3 Project response is shorter than declared"));
+    }
+    Ok(version)
+}
+
 pub(super) struct PartWriter<F> {
     data: Vec<u8>,
     push: F,
@@ -1264,6 +1301,47 @@ impl<F: FnMut(Vec<u8>) -> io::Result<()>> io::Write for PartWriter<F> {
 mod tests {
     use super::*;
     use object_store::memory::InMemory;
+
+    #[test]
+    fn streamed_project_readback_requires_the_exact_range_and_eof() {
+        let response = |size, range, chunks: Vec<Vec<u8>>| GetResult {
+            payload: object_store::GetResultPayload::Stream(Box::pin(futures_util::stream::iter(
+                chunks.into_iter().map(|part| Ok(part.into())),
+            ))),
+            meta: object_store::ObjectMeta {
+                location: Key::parse("fixture/object").unwrap(),
+                last_modified: Default::default(),
+                size,
+                e_tag: Some("tag".into()),
+                version: Some("version".into()),
+            },
+            range,
+            attributes: Default::default(),
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let run = |response, expected: &[u8]| {
+            runtime.block_on(compare_project_response(response, expected))
+        };
+        let exact = run(
+            response(4, 0..4, vec![b"ab".to_vec(), vec![], b"cd".to_vec()]),
+            b"abcd",
+        )
+        .unwrap();
+        assert_eq!(exact.e_tag.as_deref(), Some("tag"));
+        assert_eq!(exact.version.as_deref(), Some("version"));
+        assert!(run(response(0, 0..0, vec![]), b"").is_ok());
+        for altered in [
+            response(4, 1..5, vec![b"abcd".to_vec()]),
+            response(3, 0..3, vec![b"abc".to_vec()]),
+            response(4, 0..4, vec![b"abc".to_vec()]),
+            response(4, 0..4, vec![b"ab".to_vec(), b"cz".to_vec()]),
+            response(4, 0..4, vec![b"abcd".to_vec(), b"late".to_vec()]),
+        ] {
+            assert!(run(altered, b"abcd").is_err());
+        }
+    }
 
     #[test]
     fn project_upload_shares_owned_body_and_still_requires_exact_remote_bytes() {
