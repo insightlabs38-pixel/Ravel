@@ -1,5 +1,7 @@
 //! Loopback-only static preview of an immutable verified artifact.
-use crate::{object::ObjectId, path::RepoPath, pool::LoosePool, run_store::RunStore};
+use crate::{
+    artifacts::Artifact, object::ObjectId, path::RepoPath, pool::LoosePool, run_store::RunStore,
+};
 use std::{
     collections::BTreeMap,
     io::{self, Read, Write},
@@ -16,20 +18,15 @@ pub struct StaticSite {
 impl StaticSite {
     pub fn load(store: &RunStore, id: ObjectId) -> io::Result<Self> {
         let artifact = store.artifact(id)?;
-        if artifact.entries.iter().map(|e| e.bytes).sum::<u64>() > MAX_SITE {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "static preview exceeds the memory budget",
-            ));
-        }
+        let mut remaining = MAX_SITE;
+        charge(
+            &mut remaining,
+            &artifact,
+            "static preview exceeds the memory budget",
+        )?;
         let pool = LoosePool::open_existing(&store.root().join("artifact-pool"))?;
         let mut files = BTreeMap::new();
-        for entry in artifact.entries {
-            let digest = entry.blob.parse().map_err(io::Error::other)?;
-            let mut bytes = Vec::with_capacity(entry.bytes as usize);
-            pool.copy_blob_sized(digest, entry.bytes, &mut bytes)?;
-            files.insert(entry.path, bytes);
-        }
+        copy_files(&pool, artifact, None, &mut files)?;
         Ok(Self {
             artifact: id,
             files,
@@ -44,7 +41,8 @@ impl StaticSite {
     ) -> io::Result<Self> {
         let mut files = BTreeMap::new();
         let mut prefixes = std::collections::BTreeSet::new();
-        let mut bytes = 0u64;
+        let mut remaining = MAX_SITE;
+        let mut manifests = Vec::new();
         for (name, artifact) in services {
             if !crate::project_manifest::valid_name(&name)
                 || !prefixes.insert(name.to_ascii_lowercase())
@@ -53,28 +51,29 @@ impl StaticSite {
                     "invalid or duplicate static service route",
                 ));
             }
-            for file in store.artifact(artifact)?.entries {
-                bytes = bytes
-                    .checked_add(file.bytes)
-                    .filter(|total| *total <= MAX_SITE)
-                    .ok_or_else(|| {
-                        io::Error::other("combined static release exceeds memory budget")
-                    })?;
-            }
-            let site = Self::load(store, artifact)?;
-            if !site.has_index() {
+            let manifest = store.artifact(artifact)?;
+            charge(
+                &mut remaining,
+                &manifest,
+                "combined static release exceeds memory budget",
+            )?;
+            if !manifest
+                .entries
+                .iter()
+                .any(|entry| entry.path == "index.html")
+            {
                 return Err(io::Error::other(
                     "static service artifact has no index.html",
                 ));
             }
-            for (path, data) in site.files {
-                let mounted = format!("{name}/{path}");
-                let _: RepoPath = mounted.parse().map_err(io::Error::other)?;
-                files.insert(mounted, data);
-            }
+            manifests.push((name, manifest));
         }
-        if files.is_empty() {
+        if manifests.is_empty() {
             return Err(io::Error::other("static release has no verified routes"));
+        }
+        let pool = LoosePool::open_existing(&store.root().join("artifact-pool"))?;
+        for (name, manifest) in manifests {
+            copy_files(&pool, manifest, Some(&name), &mut files)?;
         }
         Ok(Self {
             artifact: id,
@@ -200,6 +199,37 @@ impl StaticSite {
     }
 }
 
+fn charge(remaining: &mut u64, artifact: &Artifact, message: &'static str) -> io::Result<()> {
+    for entry in &artifact.entries {
+        *remaining = remaining
+            .checked_sub(entry.bytes)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, message))?;
+    }
+    Ok(())
+}
+
+fn copy_files(
+    pool: &LoosePool,
+    artifact: Artifact,
+    mount: Option<&str>,
+    files: &mut BTreeMap<String, Vec<u8>>,
+) -> io::Result<()> {
+    for entry in artifact.entries {
+        let path = if let Some(name) = mount {
+            let path = format!("{name}/{}", entry.path);
+            let _: RepoPath = path.parse().map_err(io::Error::other)?;
+            path
+        } else {
+            entry.path
+        };
+        let digest = entry.blob.parse().map_err(io::Error::other)?;
+        let mut bytes = Vec::with_capacity(entry.bytes as usize);
+        pool.copy_blob_sized(digest, entry.bytes, &mut bytes)?;
+        files.insert(path, bytes);
+    }
+    Ok(())
+}
+
 fn request_path(url: &str) -> Option<String> {
     let path = url.split('?').next()?.strip_prefix('/')?;
     if path.is_empty() {
@@ -257,5 +287,36 @@ fn mime(path: &str) -> &'static str {
         Some("woff2") => "font/woff2",
         Some("txt") => "text/plain; charset=utf-8",
         _ => "application/octet-stream",
+    }
+}
+
+#[cfg(test)]
+mod limits {
+    use super::*;
+
+    #[test]
+    fn static_budget_is_shared_across_mounts_and_allows_exact_limit() {
+        let row = |bytes| Artifact {
+            id: String::new(),
+            entries: vec![crate::artifacts::ArtifactEntry {
+                path: "index.html".into(),
+                bytes,
+                mode: 1,
+                blob: String::new(),
+            }],
+        };
+        let first = row(MAX_SITE / 2 + 1);
+        let mut remaining = MAX_SITE;
+        charge(&mut remaining, &first, "too large").unwrap();
+        assert_eq!(
+            charge(&mut remaining, &first, "too large")
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        charge(&mut remaining, &row(MAX_SITE / 2 - 1), "too large").unwrap();
+        charge(&mut remaining, &row(0), "too large").unwrap();
+        assert_eq!(remaining, 0);
+        assert!(charge(&mut remaining, &row(1), "too large").is_err());
     }
 }

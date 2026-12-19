@@ -16,3 +16,5 @@ The later combined checkpoint `e844957` passed 154 local all-feature tests, stri
 The first recheck (50428279944) got past the tree-builder error but caught an unnecessary Unix guard on common journal SQL imports. The next patch restores those imports everywhere. It does not make worktree replay writable on Windows; it allows the shared metadata journal and offline stack path to compile there.
 
 Recheck 50428503172 passed all four hosted platforms at `394fd8c`, including the Windows offline replay-stack test. This does not enable writable Windows cherry-pick. Anchored worktree status then passed fast CI at `8dc0428` (50428750180).
+
+Clean committed source 7345a52 passed 163 Linux all-feature tests (19 separately gated or measurement-only ignores), strict all-feature Clippy, formatting, and the default one-command dogfood. At 87b1a0b the expanded dogfood independently passed against the extracted Linux executable: two coordinated revisions, protection against absent and unrelated Run evidence, exact publication, two static services, and verified restore. The packaged proof is local, not a public release.
