@@ -20,7 +20,7 @@ task = "build-site"
 requires = ["api"]
 ```
 
-With the optional backend feature, a service may carry a strict `[services.backend]` definition within its service row. It uses the same schema as BACKEND_DEPLOYMENT.md: digest-pinned image, direct argv, unprivileged container port, ordinary health path and literal environment. No secrets belong in it. The backend definition participates in the release identity, so a changed runtime configuration is a different plan even when the artifact bytes match. A static rollout rejects backend evidence rather than falling back to static serving.
+With the optional backend feature, a service may carry a strict `[services.backend]` definition within its service row. It uses the same schema as ../deployment/BACKEND_DEPLOYMENT.md: digest-pinned image, direct argv, unprivileged container port, ordinary health path and literal environment. No secrets belong in it. The backend definition participates in the release identity, so a changed runtime configuration is a different plan even when the artifact bytes match. A static rollout rejects backend evidence rather than falling back to static serving.
 
 This command only emits a plan. It does not build, release, open ports, run migrations, or change desired state.
 

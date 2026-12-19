@@ -17,4 +17,4 @@ Independent tests compare full/thin receipts against ordinary file bundles, corr
 | 1,024 × 1 KiB | 1.78→1.59 s | 2.98→1.74 s | 67→56 ms | 54→51 ms |
 | 6 × 8 MiB | 205→122 ms | 459→205 ms | 219→119 ms | 295→123 ms |
 
-All 16 large-data pairs and all four small-file clone pairs were faster; small push/fetch timing varied. The direct-only experiment had slowed the small clone (2.79→3.03 s), which is why the final candidate also groups directory barriers in the still-unready clone. [Raw paired runs](LOCAL_REMOTE_TRANSFER_RESULTS.csv) include both variants. Every compared receipt matched and transferred histories independently passed deep verification.
+All 16 large-data pairs and all four small-file clone pairs were faster; small push/fetch timing varied. The direct-only experiment had slowed the small clone (2.79→3.03 s), which is why the final candidate also groups directory barriers in the still-unready clone. [Raw paired runs](../../research/exchange/LOCAL_REMOTE_TRANSFER_RESULTS.csv) include both variants. Every compared receipt matched and transferred histories independently passed deep verification.
