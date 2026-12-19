@@ -10,9 +10,6 @@ permissions:
 env:
   # Match the repository object format when checkout initializes a fresh clone.
   GIT_DEFAULT_HASH: sha256
-concurrency:
-  group: ravel-ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' }}
 jobs:
   fast:
     runs-on: ubuntu-24.04
