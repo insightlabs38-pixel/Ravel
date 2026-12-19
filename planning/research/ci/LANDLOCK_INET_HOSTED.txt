@@ -1,0 +1,7 @@
+Exact source d8f2877326ab742e5d97db84a71ee5237c60785cc1cf4415332690b7d11044cb
+Hosted workflow run 50532449209, job 155921793167, conclusions verified.
+2026-12-19T19:54:13.2156785Z Linux 7.0.0-1020-azure
+2026-12-19T19:54:13.4326449Z Landlock ABI 8: with requested filesystem rights installed
+2026-12-19T19:54:28.6162423Z Required filesystem, TCP bind and TCP connect restrictions survived child launch.
+2026-12-19T19:54:28.6173298Z Socket filter isolated check: IPv4/IPv6 denied and local IPC allowed.
+2026-12-19T19:54:28.6223699Z Strict filesystem and new IPv4/IPv6 socket restrictions survived child launch; local IPC control passed.

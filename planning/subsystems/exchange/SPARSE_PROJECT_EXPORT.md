@@ -138,3 +138,10 @@ an absent selected path refused. The focused native test also removed
 an omitted Blob from a selected mount; it did not block the two-file
 export. A child exit immediately before publication left the target
 absent and the exact retry succeeded.
+
+The [exact hosted RustFS job](https://github.com/insightlabs38-pixel/Ravel/actions/runs/50532379901/job/155921573272)
+passed all eight provider cases. Cross-mount path selection verified its
+two small files with fewer than 4,096 counted object bytes; the
+dependency-complete control read more than 64 MiB including the omitted
+segmented sibling. The previous shared-whole-file control still passed.
+This is an exact transfer-scope result on loopback, not a WAN claim.

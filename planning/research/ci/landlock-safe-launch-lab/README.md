@@ -56,7 +56,10 @@ The current local runner passed the isolated socket check; required
 Landlock refused the combined launch before the child. Local static
 x86-64 binary SHA-256:
 `76af5741d47dfa27d98c7ffdb1188042f30e6628c0c597a0c54ae9384500a7a2`.
-The new combined result awaits the separate hosted kernel.
+The [exact hosted Linux job](https://github.com/insightlabs38-pixel/Ravel/actions/runs/50532449209/job/155921793167)
+reported kernel 7.0.0-1020-azure / Landlock ABI 8. Filesystem-only, TCP,
+isolated socket filtration and the combined child all passed. See its
+[compact recorded receipt](../LANDLOCK_INET_HOSTED.txt).
 
 See the [kernel seccomp documentation](https://docs.kernel.org/userspace-api/seccomp_filter.html)
 for its intentionally limited syscall-filtering scope; the Rust adapter

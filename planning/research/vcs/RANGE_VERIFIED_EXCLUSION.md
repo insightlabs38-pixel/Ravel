@@ -3,7 +3,7 @@
 The prototype computes the same `ancestors(B) - ancestors(A)` results
 without building the common portion a second time. It strictly checks
 all of A's closure before skipping any of it. A missing parent is still
-an error even for equal anchors. A criss-cross-style merge with a
+an error even for equal anchors. A two-parent merge with a
 separate root kept every nonexcluded side parent.
 
 We ran ten order-alternated optimized CLI pairs for each of nine cases:
