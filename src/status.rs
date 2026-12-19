@@ -108,15 +108,18 @@ impl Repository {
             IgnoreRules::default()
         };
         let mut entries = BTreeMap::new();
-        for path in committed
-            .keys()
-            .chain(staged_by_path.keys())
-            .chain(removed.iter())
-        {
-            if entries.contains_key(path) {
-                continue;
-            }
-            let baseline = committed.get(path).copied();
+        let mut buffer = [0_u8; 64 * 1024];
+        let tracked = committed
+            .iter()
+            .map(|(path, &baseline)| (path, Some(baseline), staged_by_path.get(path).copied()))
+            .chain(staged_by_path.iter().filter_map(|(path, &indexed)| {
+                (!committed.contains_key(path)).then_some((path, None, Some(indexed)))
+            }))
+            .chain(removed.iter().filter_map(|path| {
+                (!committed.contains_key(path) && !staged_by_path.contains_key(path))
+                    .then_some((path, None, None))
+            }));
+        for (path, baseline, indexed) in tracked {
             if removed.contains(path) {
                 match working_root.symlink_metadata(path.to_native()) {
                     Ok(meta) => {
@@ -139,7 +142,6 @@ impl Repository {
                 }
                 continue;
             }
-            let indexed = staged_by_path.get(path).copied();
             let staged_change = match (baseline, indexed) {
                 (None, Some(_)) => Some(Change::Added),
                 (Some(old), Some(new)) if old != new => Some(Change::Modified),
@@ -148,8 +150,10 @@ impl Repository {
             let Some(expected) = indexed.or(baseline) else {
                 continue;
             };
-            let current = compare_file(&working_root, path, expected)?;
-            entries.insert(path.clone(), (staged_change, current));
+            let current = compare_file_buffered(&working_root, path, expected, &mut buffer)?;
+            if untracked || staged_change.is_some() || current.is_some() {
+                entries.insert(path.clone(), (staged_change, current));
+            }
         }
         if untracked {
             let mut visited = 0;
@@ -261,15 +265,25 @@ pub(crate) fn compare_file(
     path: &RepoPath,
     expected: (Mode, ObjectId),
 ) -> io::Result<Option<Change>> {
+    compare_file_buffered(root, path, expected, &mut [0; 64 * 1024])
+}
+
+fn compare_file_buffered(
+    root: &Dir,
+    path: &RepoPath,
+    expected: (Mode, ObjectId),
+    buffer: &mut [u8; 64 * 1024],
+) -> io::Result<Option<Change>> {
     let (prefix, leaf) = path
         .as_str()
         .rsplit_once('/')
         .unwrap_or(("", path.as_str()));
-    let mut parent = root.try_clone()?;
+    let mut opened = None;
     for segment in prefix.split('/').filter(|name| !name.is_empty()) {
         let entry = Path::new(segment);
+        let parent = opened.as_ref().unwrap_or(root);
         match parent.open_dir_nofollow(entry) {
-            Ok(next) => parent = next,
+            Ok(next) => opened = Some(next),
             Err(error) => match parent.symlink_metadata(entry) {
                 Ok(meta) if !meta.is_dir() => return Ok(Some(Change::TypeChanged)),
                 Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Some(Change::Deleted)),
@@ -280,6 +294,7 @@ pub(crate) fn compare_file(
             },
         }
     }
+    let parent = opened.as_ref().unwrap_or(root);
     let leaf = Path::new(leaf);
     let meta = match parent.symlink_metadata(leaf) {
         Ok(meta) => meta,
@@ -309,7 +324,6 @@ pub(crate) fn compare_file(
         return changed_during_scan();
     }
     let mut left = before.len();
-    let mut buffer = [0_u8; 64 * 1024];
     let mut digest = blob_hasher(left);
     while left > 0 {
         let size = left.min(buffer.len() as u64) as usize;

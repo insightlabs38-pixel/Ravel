@@ -172,3 +172,53 @@ fn status_treats_a_tracked_leaf_replaced_by_a_link_as_a_type_change() {
     assert_eq!(rows[0].working, Some(Change::TypeChanged));
     assert!(fs::symlink_metadata(file).unwrap().is_symlink());
 }
+
+#[test]
+fn clean_index_overlap_does_not_become_untracked_or_hide_edits() {
+    use ravel::format::Identity;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let repo = Repository::initialize(root).unwrap();
+    let branch = "main".parse().unwrap();
+    fs::create_dir(root.join("src")).unwrap();
+    let tracked = root.join("src/file");
+    let removed = root.join("src/removed");
+    fs::write(&tracked, b"before").unwrap();
+    fs::write(&removed, b"old").unwrap();
+    repo.stage_files(vec![
+        "src/file".parse().unwrap(),
+        "src/removed".parse().unwrap(),
+    ])
+    .unwrap();
+    repo.commit_staged(
+        &branch,
+        Identity {
+            name: b"A".to_vec(),
+            email: b"a@example.test".to_vec(),
+            seconds: 1,
+            offset_minutes: 0,
+        },
+        b"base".to_vec(),
+    )
+    .unwrap();
+    repo.stage_files(vec!["src/file".parse().unwrap()]).unwrap();
+    assert!(repo.workspace_status(false).unwrap().is_empty());
+    assert!(repo.workspace_status(true).unwrap().is_empty());
+
+    fs::write(&tracked, b"edited").unwrap(); // same file length as the exact indexed input
+    repo.stage_removals(&branch, vec!["src/removed".parse().unwrap()])
+        .unwrap();
+    let tracked_only = repo.workspace_status(false).unwrap();
+    let full = repo.workspace_status(true).unwrap();
+    assert_eq!(tracked_only.len(), 2);
+    assert_eq!(full.len(), 2);
+    for rows in [&tracked_only, &full] {
+        assert_eq!(rows[0].path, "src/file");
+        assert_eq!(rows[0].staged, None);
+        assert_eq!(rows[0].working, Some(Change::Modified));
+        assert_eq!(rows[1].path, "src/removed");
+        assert_eq!(rows[1].staged, Some(Change::Deleted));
+    }
+    assert_eq!(tracked_only[1].working, None);
+    assert_eq!(full[1].working, Some(Change::Untracked));
+}
