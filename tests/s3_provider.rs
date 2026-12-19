@@ -714,6 +714,41 @@ fn real_s3_component_projection_recovers_selected_small_or_segmented_repo() {
         .unwrap();
     assert_eq!(fs::read(app_files.join("app")).unwrap(), b"published app");
     assert!(!app_files.join("large").exists());
+    let sparse_app = temp.path().join("sparse-app");
+    let cli = std::process::Command::new(env!("CARGO_BIN_EXE_ravel"))
+        .args([
+            "--json",
+            "remote",
+            "s3",
+            "--endpoint",
+            &endpoint,
+            "--bucket",
+            &bucket,
+            "--prefix",
+            &prefix,
+            "project-export-paths",
+            "--project",
+            &project.info().id.to_string(),
+            "--component",
+            "app",
+            "--select",
+            "app",
+            "--into",
+        ])
+        .arg(&sparse_app)
+        .output()
+        .unwrap();
+    assert!(cli.status.success(), "{cli:?}");
+    let receipt: serde_json::Value = serde_json::from_slice(&cli.stdout).unwrap();
+    assert_eq!(receipt["export"]["snapshot"], snapshot.id.to_string());
+    assert_eq!(
+        receipt["export"]["materialized"]["commit"],
+        latest.to_string()
+    );
+    assert!(receipt["transferred_object_bytes"].as_u64().unwrap() < 2048);
+    assert!(receipt["transferred_descriptor_bytes"].as_u64().unwrap() > 0);
+    assert_eq!(fs::read(sparse_app.join("app")).unwrap(), b"published app");
+    assert!(!sparse_app.join(".ravel").exists());
 
     let began = Instant::now();
     let assets_out = temp.path().join("assets-only");
@@ -738,10 +773,39 @@ fn real_s3_component_projection_recovers_selected_small_or_segmented_repo() {
     body.clear();
     file.read_to_end(&mut body).unwrap();
     assert_eq!(body, b"last incomplete part");
+    let sparse_large = temp.path().join("sparse-large");
+    let (export, consumed, descriptor) = remote
+        .export_project_paths(
+            project.info().id,
+            &branch,
+            "assets",
+            &["large".parse().unwrap()],
+            &sparse_large,
+        )
+        .unwrap();
+    assert_eq!(export.materialized.commit, asset_tip.to_string());
+    assert!(consumed > (64 << 20));
+    assert_eq!(
+        descriptor as u64,
+        receipt["transferred_descriptor_bytes"].as_u64().unwrap()
+    );
+    let mut stream = fs::File::open(sparse_large.join("large")).unwrap();
+    let mut one = vec![0; PART];
+    for group in 0..8u8 {
+        stream.read_exact(&mut one).unwrap();
+        assert!(one.iter().all(|&v| v == group));
+    }
+    one.clear();
+    stream.read_to_end(&mut one).unwrap();
+    assert_eq!(one, b"last incomplete part");
     assert!(!asset_files.join("app").exists());
     println!(
         "S3 projected exact native closure: app {} bytes/{app_ms} ms, assets {} bytes/{assets_ms} ms, whole {} bytes",
         projected.object_bytes, projected_asset.object_bytes, whole.object_bytes
+    );
+    println!(
+        "S3 exact Project path export: app {} object bytes, large {consumed} object bytes, shared descriptor {descriptor} bytes",
+        receipt["transferred_object_bytes"]
     );
 }
 

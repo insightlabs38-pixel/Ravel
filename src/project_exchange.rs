@@ -625,6 +625,61 @@ pub(crate) struct SelectedComponent {
     requires: Vec<String>,
 }
 
+#[cfg(feature = "s3")]
+#[derive(Debug, Serialize)]
+pub struct ComponentPathExport {
+    pub project: Uuid,
+    pub snapshot: String,
+    pub component: Uuid,
+    pub name: String,
+    pub repository: Uuid,
+    pub materialized: crate::materialize::Materialized,
+}
+
+#[cfg(feature = "s3")]
+pub(crate) fn export_banked_component_paths(
+    selected: SelectedComponent,
+    paths: &[crate::path::RepoPath],
+    into: &Path,
+    mut metadata: impl FnMut(ObjectId, Kind) -> io::Result<crate::format::MetadataObject>,
+    blob: impl FnMut(ObjectId, &mut File) -> io::Result<()>,
+) -> io::Result<ComponentPathExport> {
+    let materialized = bundle::restore_new(
+        into,
+        |stage| {
+            let crate::format::MetadataObject::Commit(commit) =
+                metadata(selected.commit, Kind::Commit)?
+            else {
+                return Err(invalid(
+                    "selected Project path export needs an exact native Commit",
+                ));
+            };
+            if commit.root != selected.tree {
+                return Err(invalid(
+                    "selected Project Commit disagrees with its Snapshot pin",
+                ));
+            }
+            crate::materialize::materialize_private_paths(
+                selected.commit,
+                selected.tree,
+                paths,
+                stage,
+                |id| metadata(id, Kind::Tree),
+                blob,
+            )
+        },
+        || {},
+    )?;
+    Ok(ComponentPathExport {
+        project: selected.project,
+        snapshot: selected.snapshot.to_string(),
+        component: selected.component,
+        name: selected.name,
+        repository: selected.repository,
+        materialized,
+    })
+}
+
 pub(crate) fn select_banked_component(
     header: &[u8],
     project: Uuid,

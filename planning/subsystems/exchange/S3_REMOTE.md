@@ -49,3 +49,22 @@ filesystem clone: after native verification and checkout preparation, Linux,
 macOS and Windows publish the directory by a no-replace move on the same volume.
 The working tree and repository metadata become visible together; a late
 occupant stays untouched. This covers interrupted processes, not power loss.
+
+### Selected paths within a published Project component
+
+`ravel remote s3 … project-export-paths --project UUID --branch main --component app --select docs/guide --into NEW_DIRECTORY`
+reads a committed bank descriptor, selects the exact published component pin,
+and independently verifies the native Commit, its pinned tree and every
+selected body. Paths are relative to the component, not its Project mount.
+The byte receipt separates the authenticated descriptor from selected
+metadata and payload bytes; it omits the small ref response and HTTP overhead.
+Large selected Blobs stream verified parts and also check the whole exact
+Blob identity; unselected bodies and native history are not fetched.
+The complete bounded bank descriptor is still necessary and can dominate
+transfer when the inventory is much wider than the selection.
+
+This publishes only a fresh directory after verification. It does not create
+a checkout, attach a remote, recurse into other components or certify omitted
+data. A legacy archive ref must first be republished at the same Snapshot
+using the ordinary object-bank path. Missing or damaged selected bytes leave
+no visible partial directory; an existing destination is never replaced.

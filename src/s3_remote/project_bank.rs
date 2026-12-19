@@ -1,10 +1,11 @@
 //! Versioned content-addressed Project S3 transfer without an archive-sized object.
 use super::*;
 use crate::project_exchange::{
-    ComponentProjection, ProjectObjectTransfer, restore_component_projection,
-    restore_project_bank_checked, select_banked_component, verify_project_bank_header,
+    ComponentPathExport, ComponentProjection, ProjectObjectTransfer, export_banked_component_paths,
+    restore_component_projection, restore_project_bank_checked, select_banked_component,
+    verify_project_bank_header,
 };
-use std::collections::VecDeque;
+use std::{cell::Cell, collections::VecDeque};
 
 const MAX_BANK_OBJECTS: usize = 131_072;
 const MAX_WITNESS: usize = 1024;
@@ -59,7 +60,31 @@ struct Pending {
 }
 
 impl Descriptor {
+    fn row(&self, id: ObjectId, kind: Kind) -> io::Result<&BankRecord> {
+        // Descriptor validation has established sorted, canonical hex identities.
+        let text = id.to_string();
+        self.records
+            .binary_search_by(|row| row.id.cmp(&text))
+            .ok()
+            .map(|i| &self.records[i])
+            .filter(|row| row.kind == kind as u8)
+            .ok_or_else(|| invalid("S3 Project descriptor omits or misstates a selected object"))
+    }
+
     fn inventory(&self, project: Uuid, snapshot: ObjectId) -> io::Result<BTreeMap<ObjectId, Kind>> {
+        let mut records = BTreeMap::new();
+        self.validate(project, snapshot, |id, kind| {
+            records.insert(id, kind);
+        })?;
+        Ok(records)
+    }
+
+    fn validate(
+        &self,
+        project: Uuid,
+        snapshot: ObjectId,
+        mut visit: impl FnMut(ObjectId, Kind),
+    ) -> io::Result<()> {
         if !matches!(self.schema, 1 | 2)
             || self.project != project
             || self.snapshot != snapshot.to_string()
@@ -71,7 +96,6 @@ impl Descriptor {
                 "S3 Project object descriptor identity or limits differ",
             ));
         }
-        let mut records = BTreeMap::new();
         let mut previous = None;
         let mut bytes = 0u64;
         let mut parts = 0;
@@ -121,10 +145,10 @@ impl Descriptor {
                 }
             }
             budget(&mut bytes, row.bytes)?;
-            records.insert(id, kind);
+            visit(id, kind);
             previous = Some(id);
         }
-        Ok(records)
+        Ok(())
     }
 }
 
@@ -582,6 +606,14 @@ impl S3Remote {
     }
 
     fn restore_segmented_blob(&self, row: &BankRecord, out: &mut impl io::Write) -> io::Result<()> {
+        self.stream_project_parts(row, |bytes| out.write_all(bytes))
+    }
+
+    fn stream_project_parts(
+        &self,
+        row: &BankRecord,
+        mut consume: impl FnMut(&[u8]) -> io::Result<()>,
+    ) -> io::Result<()> {
         let mut remaining = row.bytes;
         for part in &row.parts {
             let id = part.id.parse().map_err(io::Error::other)?;
@@ -596,7 +628,7 @@ impl S3Remote {
                     "S3 Project Blob part does not match its declared identity",
                 ));
             }
-            out.write_all(&result.bytes)?;
+            consume(&result.bytes)?;
             remaining -= length;
         }
         if remaining != 0 {
@@ -611,6 +643,17 @@ impl S3Remote {
         project: Uuid,
         snapshot: ObjectId,
     ) -> io::Result<Descriptor> {
+        let (descriptor, _) = self.load_bank_descriptor(bank, project, snapshot)?;
+        verify_project_bank_header(descriptor.header.as_bytes(), project, snapshot)?;
+        Ok(descriptor)
+    }
+
+    fn load_bank_descriptor(
+        &self,
+        bank: ObjectId,
+        project: Uuid,
+        snapshot: ObjectId,
+    ) -> io::Result<(Descriptor, usize)> {
         let key = self
             .transport
             .key(&format!("project-object-banks/{bank}"))?;
@@ -622,9 +665,91 @@ impl S3Remote {
             return Err(invalid("S3 Project bank descriptor digest changed"));
         }
         let descriptor: Descriptor = decode(&raw.bytes)?;
-        descriptor.inventory(project, snapshot)?;
-        verify_project_bank_header(descriptor.header.as_bytes(), project, snapshot)?;
-        Ok(descriptor)
+        descriptor.validate(project, snapshot, |_, _| {})?;
+        Ok((descriptor, raw.bytes.len()))
+    }
+
+    /// Read only the selected paths of one exact published Project component.
+    /// Returns selected object bytes and the separate authenticated descriptor bytes.
+    pub fn export_project_paths(
+        &self,
+        project: Uuid,
+        reference: &BranchName,
+        name: &str,
+        paths: &[crate::path::RepoPath],
+        into: &Path,
+    ) -> io::Result<(ComponentPathExport, u64, usize)> {
+        use crate::object::blob_hasher;
+        use std::io::Write;
+        let (head, _) = self
+            .read_project_ref(project, reference)?
+            .ok_or_else(|| missing("S3 Project ref does not exist"))?;
+        let snapshot = head.snapshot.parse().map_err(io::Error::other)?;
+        let bank = head.bank.ok_or_else(|| io::Error::new(
+            io::ErrorKind::Unsupported,
+            "path export requires an object-bank ref; republish the exact Snapshot to migrate its legacy archive",
+        ))?.parse().map_err(io::Error::other)?;
+        let (descriptor, descriptor_bytes) = self.load_bank_descriptor(bank, project, snapshot)?;
+        let selected =
+            select_banked_component(descriptor.header.as_bytes(), project, snapshot, name)?;
+        let objects = Cell::new(0);
+        let transferred = Cell::new(0);
+        let reserve = |amount| -> io::Result<()> {
+            super::sparse::sparse_charge_object(&objects)?;
+            super::sparse::sparse_charge_bytes(&transferred, amount)
+        };
+        let read = |id: ObjectId, bytes: u64| -> io::Result<Vec<u8>> {
+            let key = self.transport.key(&format!("objects/{id}"))?;
+            let data = self
+                .transport
+                .get(&key, bytes as usize)?
+                .ok_or_else(|| missing("selected Project export object is missing"))?;
+            if data.bytes.len() as u64 != bytes {
+                return Err(invalid(
+                    "selected Project export object length differs from descriptor",
+                ));
+            }
+            Ok(data.bytes)
+        };
+        let result = export_banked_component_paths(
+            selected,
+            paths,
+            into,
+            |id, kind| {
+                let row = descriptor.row(id, kind)?;
+                if row.bytes > bundle::MAX_METADATA {
+                    return Err(invalid("selected Project metadata exceeds decoded limit"));
+                }
+                reserve(row.bytes)?;
+                let object = checked_metadata(kind, &read(id, row.bytes)?)?;
+                if object.id().map_err(io::Error::other)? != id {
+                    return Err(invalid("selected Project export metadata identity differs"));
+                }
+                Ok(object)
+            },
+            |id, output| {
+                let row = descriptor.row(id, Kind::Blob)?;
+                reserve(row.bytes)?;
+                if row.parts.is_empty() {
+                    let body = read(id, row.bytes)?;
+                    if blob_id(&body) != id {
+                        return Err(invalid("selected Project export Blob identity differs"));
+                    }
+                    output.write_all(&body)
+                } else {
+                    let mut hasher = blob_hasher(row.bytes);
+                    self.stream_project_parts(row, |part| {
+                        hasher.update(part);
+                        output.write_all(part)
+                    })?;
+                    if hasher.finalize().as_bytes() != &id.0 {
+                        return Err(invalid("selected segmented Project Blob identity differs"));
+                    }
+                    Ok(())
+                }
+            },
+        )?;
+        Ok((result, transferred.get(), descriptor_bytes))
     }
 
     /// Clone precisely one native repository pin of a published Project.
@@ -907,6 +1032,124 @@ impl<F: FnMut(Vec<u8>) -> io::Result<()>> io::Write for PartWriter<F> {
 mod tests {
     use super::*;
     use object_store::memory::InMemory;
+
+    #[test]
+    fn project_path_export_verifies_the_pin_and_only_reads_selected_paths() {
+        use crate::{format::Identity, project::ComponentSpec};
+        let temp = tempfile::tempdir().unwrap();
+        let app = temp.path().join("app");
+        let project_dir = temp.path().join("project");
+        fs::create_dir(&app).unwrap();
+        fs::create_dir(&project_dir).unwrap();
+        fs::create_dir(app.join("doc")).unwrap();
+        let repo = Repository::initialize(&app).unwrap();
+        let branch: BranchName = "main".parse().unwrap();
+        let wanted = b"exact current document";
+        let old = b"this is the omitted earlier version";
+        let omitted = b"this sibling must not be opened";
+        fs::write(app.join("doc/readme"), old).unwrap();
+        fs::write(app.join("omitted"), omitted).unwrap();
+        let commit = |message: &[u8]| {
+            repo.stage_files(vec![
+                "doc/readme".parse().unwrap(),
+                "omitted".parse().unwrap(),
+            ])
+            .unwrap();
+            repo.commit_staged(
+                &branch,
+                Identity {
+                    name: b"Fixture".to_vec(),
+                    email: b"fixture@example.test".to_vec(),
+                    seconds: 1,
+                    offset_minutes: 0,
+                },
+                message.to_vec(),
+            )
+            .unwrap()
+        };
+        commit(b"old version");
+        fs::write(app.join("doc/readme"), wanted).unwrap();
+        let tip = commit(b"current version");
+        let project = Project::initialize(&project_dir, "sparse-app").unwrap();
+        project
+            .add_component(
+                &repo,
+                ComponentSpec {
+                    name: "app".into(),
+                    mount: "app".into(),
+                    role: "source".into(),
+                    requires: vec![],
+                },
+            )
+            .unwrap();
+        let prepared = project
+            .prepare_snapshot(&branch, None, &BTreeMap::new())
+            .unwrap();
+        let snapshot = project.resume_snapshot(prepared.operation).unwrap();
+        let remote = S3Remote::create(Transport {
+            store: Box::new(InMemory::new()),
+            runtime: tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap(),
+            prefix: Key::parse("fixtures/project-sparse-path").unwrap(),
+        })
+        .unwrap();
+        let identity = project.info().id;
+        remote
+            .push_project(&project, &SnapshotSelector::Id(snapshot.id), &branch, None)
+            .unwrap();
+        for body in [old.as_slice(), omitted.as_slice()] {
+            let key = remote
+                .transport
+                .key(&format!("objects/{}", blob_id(body)))
+                .unwrap();
+            remote
+                .transport
+                .runtime
+                .block_on(remote.transport.store.delete(&key))
+                .unwrap();
+        }
+        let keep = temp.path().join("selected");
+        let selected = ["doc".parse().unwrap()];
+        let (receipt, objects, descriptor) = remote
+            .export_project_paths(identity, &branch, "app", &selected, &keep)
+            .unwrap();
+        assert_eq!(receipt.snapshot, snapshot.id.to_string());
+        assert_eq!(receipt.materialized.commit, tip.to_string());
+        assert_eq!(
+            (receipt.materialized.files, receipt.materialized.directories),
+            (1, 1)
+        );
+        assert!(objects < 2048 && descriptor > 0);
+        assert_eq!(fs::read(keep.join("doc/readme")).unwrap(), wanted);
+        assert!(!keep.join("omitted").exists());
+        assert!(!keep.join(".ravel").exists());
+
+        let key = remote
+            .transport
+            .key(&format!("objects/{}", blob_id(wanted)))
+            .unwrap();
+        remote
+            .transport
+            .put(&key, vec![b'x'; wanted.len()], PutMode::Overwrite)
+            .unwrap();
+        let refused = temp.path().join("refused");
+        assert!(
+            remote
+                .export_project_paths(identity, &branch, "app", &selected, &refused)
+                .is_err()
+        );
+        assert!(!refused.exists());
+        assert!(
+            remote
+                .export_project_paths(identity, &branch, "app", &selected, &keep)
+                .is_err()
+        );
+        assert_eq!(fs::read(keep.join("doc/readme")).unwrap(), wanted);
+        let (head, _) = remote.read_project_ref(identity, &branch).unwrap().unwrap();
+        assert_eq!(head.snapshot, snapshot.id.to_string());
+    }
 
     #[test]
     fn segmented_descriptor_refuses_wrong_shapes_and_reads_refuse_different_bytes() {

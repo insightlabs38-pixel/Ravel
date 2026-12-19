@@ -109,14 +109,14 @@ impl S3Remote {
     }
 }
 
-fn sparse_charge_bytes(total: &Cell<u64>, amount: u64) -> io::Result<()> {
+pub(super) fn sparse_charge_bytes(total: &Cell<u64>, amount: u64) -> io::Result<()> {
     let mut value = total.get();
     budget(&mut value, amount)?;
     total.set(value);
     Ok(())
 }
 
-fn sparse_charge_object(total: &Cell<usize>) -> io::Result<()> {
+pub(super) fn sparse_charge_object(total: &Cell<usize>) -> io::Result<()> {
     let value = total.get();
     if value >= MAX_COUNT {
         return Err(invalid(

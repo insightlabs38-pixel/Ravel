@@ -294,6 +294,19 @@ enum S3Command {
         #[arg(long)]
         into: PathBuf,
     },
+    /// Export selected paths from one exact published Project component.
+    ProjectExportPaths {
+        #[arg(long)]
+        project: uuid::Uuid,
+        #[arg(long, default_value = "main")]
+        branch: BranchName,
+        #[arg(long)]
+        component: String,
+        #[arg(long = "select", required = true)]
+        paths: Vec<ravel::path::RepoPath>,
+        #[arg(long)]
+        into: PathBuf,
+    },
     List,
     /// Upload the exact verified closure before advancing the expected remote head.
     Push {
@@ -377,6 +390,19 @@ fn s3(cli: &crate::Cli, args: &S3Args) -> io::Result<serde_json::Value> {
             into,
         } => {
             json!({"schema":1,"projection":remote.clone_project_component(*project,branch,component,into)?})
+        }
+        S3Command::ProjectExportPaths {
+            project,
+            branch,
+            component,
+            paths,
+            into,
+        } => {
+            let (export, object_bytes, descriptor_bytes) =
+                remote.export_project_paths(*project, branch, component, paths, into)?;
+            json!({"schema":1,"export":export,
+                "transferred_object_bytes":object_bytes,
+                "transferred_descriptor_bytes":descriptor_bytes})
         }
         S3Command::List => {
             let rows: Vec<_> = remote
