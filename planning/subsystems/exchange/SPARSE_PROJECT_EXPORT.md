@@ -171,3 +171,32 @@ unrelated owner offline, while full materialization correctly refused.
 The [fixture](../../../scripts/local-project-path-export-holdout.py)
 requires distinct binaries and checks that only the candidate exposes
 `--select`.
+
+### Stream segmented S3 files into the private export
+
+Selected Project exports now stream bounded remote chunks into an
+unpublished file instead of retaining a whole 8 MiB part. The reader
+still checks the complete range, size, part digest and exact EOF; the
+writer also checks the assembled native Blob before publication. A
+missing or changed late part leaves no target, and the exact retry
+remains possible. This does not change full clone or resumable receive.
+
+Six alternating loopback RustFS pairs per layout used the same exact
+bank and immutable Snapshot within each pair. The 72 MiB selection
+matched every byte and both reported transfer counters. Child peak fell
+from 24,258 to 16,126 KiB, approximately 7.9 MiB. Median wall time
+was 188 to 119 ms (five of six pairs); CPU 138 to 84 ms. The small
+unchanged control gave about 15 MiB in both builds, 8.2 versus 8.8 ms
+and three of six wall wins, with one unusually slow pair. These are
+local real-provider observations, not a WAN or full-clone promise.
+
+[Metered rows](../../research/exchange/S3_SELECTED_SEGMENT_STREAM_METERED.csv).
+The [first run](../../research/exchange/S3_SELECTED_SEGMENT_STREAM_PARENT_FLOOR.csv)
+retains the timing and exact outcome rows, but its RSS column reflected
+the Python launcher's inherited high-water floor. It is not used for
+memory. Use the [paired driver](../../../scripts/s3-sparse-segment-stream-holdout.py)
+with the disposable provider fixture and the small C launcher
+`scripts/s3-holdout-child-usage.c` compiled to the absolute path in
+`RAVEL_HOLDOUT_CHILD_USAGE`. Both runs used distinct executables:
+`9912a2096aa29c44279a1e484c27b54889ff3fe8792def1fb45f281e22d5b471`
+and `619336c96842d47387fccda4177ec180702c54d090a537232c5c9fbea24cf725`.

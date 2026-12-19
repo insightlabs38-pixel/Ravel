@@ -336,6 +336,20 @@ impl Transport {
         output: &mut fs::File,
     ) -> io::Result<bool> {
         use std::io::Write;
+        self.stream_export_blob(key, id, exact_size, reserve, |bytes| {
+            output.write_all(bytes)
+        })
+    }
+
+    /// Stream into a private consumer; the caller still owns publication.
+    fn stream_export_blob(
+        &self,
+        key: &Key,
+        id: ObjectId,
+        exact_size: Option<u64>,
+        reserve: impl FnOnce(u64) -> io::Result<()>,
+        mut consume: impl FnMut(&[u8]) -> io::Result<()>,
+    ) -> io::Result<bool> {
         self.runtime.block_on(async {
             let Some(response) = self.start_get(key).await? else {
                 return Ok(false);
@@ -359,7 +373,7 @@ impl Transport {
                     .checked_sub(chunk.len() as u64)
                     .ok_or_else(|| invalid("S3 Blob response exceeds its declared byte length"))?;
                 hash.update(&chunk);
-                output.write_all(&chunk)?;
+                consume(&chunk)?;
             }
             if left != 0 {
                 return Err(invalid("S3 Blob response is shorter than declared"));

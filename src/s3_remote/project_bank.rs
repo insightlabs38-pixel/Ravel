@@ -688,8 +688,18 @@ impl S3Remote {
         for part in &row.parts {
             let id = part.id.parse().map_err(io::Error::other)?;
             let length = remaining.min(PART as u64);
-            let part = self.fetch_checked_part(id, length as usize, SegmentOwner::Project)?;
-            consume(&part)?;
+            if length == 0 {
+                return Err(invalid("segmented Blob has an extra part"));
+            }
+            if !self.transport.stream_export_blob(
+                &self.part_key(id)?,
+                id,
+                Some(length),
+                |_| Ok(()),
+                &mut consume,
+            )? {
+                return Err(missing("S3 Project Blob part is missing"));
+            }
             remaining -= length;
         }
         if remaining != 0 {
@@ -934,13 +944,15 @@ impl S3Remote {
                 } else {
                     reserve(row.bytes)?;
                     let mut hasher = blob_hasher(row.bytes);
-                    self.stream_project_parts(row, |part| {
-                        hasher.update(part);
-                        output.write_all(part)
+                    let mut buffered = io::BufWriter::with_capacity(128 << 10, &mut *output);
+                    self.stream_project_parts(row, |chunk| {
+                        hasher.update(chunk);
+                        buffered.write_all(chunk)
                     })?;
                     if hasher.finalize().as_bytes() != &id.0 {
                         return Err(invalid("selected segmented Project Blob identity differs"));
                     }
+                    buffered.flush()?;
                 }
                 if let Some(cache) = donors.as_deref_mut() {
                     cache.retain(id, row.bytes, output);
@@ -1267,6 +1279,81 @@ impl<F: FnMut(Vec<u8>) -> io::Result<()>> io::Write for PartWriter<F> {
 mod tests {
     use super::*;
     use object_store::memory::InMemory;
+
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    fn selected_segment_stream_keeps_a_failed_late_part_private() {
+        use std::io::Write;
+        let remote = S3Remote {
+            transport: Transport {
+                store: Box::new(InMemory::new()),
+                runtime: tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap(),
+                prefix: Key::parse("selected-part-receipt").unwrap(),
+            },
+            id: Uuid::new_v4(),
+        };
+        let first = vec![77; PART];
+        let tail = b"exact final part";
+        let names = [blob_id(&first), blob_id(tail)];
+        let keys = names.map(|id| remote.part_key(id).unwrap());
+        remote
+            .transport
+            .put(&keys[0], first.clone(), PutMode::Create)
+            .unwrap();
+        let length = (first.len() + tail.len()) as u64;
+        let mut whole = crate::object::blob_hasher(length);
+        whole.update(&first);
+        whole.update(tail);
+        let row = BankRecord {
+            id: ObjectId(*whole.finalize().as_bytes()).to_string(),
+            kind: Kind::Blob as u8,
+            bytes: length,
+            etag: None,
+            version: None,
+            parts: names
+                .into_iter()
+                .map(|id| PartRecord {
+                    id: id.to_string(),
+                    etag: None,
+                    version: None,
+                })
+                .collect(),
+        };
+        let fixture = tempfile::tempdir().unwrap();
+        let output = fixture.path().join("selected");
+        let export = || {
+            bundle::restore_new(
+                &output,
+                |stage| {
+                    let mut file = fs::File::create(stage.join("asset"))?;
+                    remote.stream_project_parts(&row, |chunk| file.write_all(chunk))
+                },
+                || {},
+            )
+        };
+        assert!(export().is_err());
+        assert!(!output.exists());
+        let mut other = tail.to_vec();
+        other[0] ^= 1;
+        remote
+            .transport
+            .put(&keys[1], other, PutMode::Overwrite)
+            .unwrap();
+        assert!(export().is_err());
+        assert!(!output.exists());
+        remote
+            .transport
+            .put(&keys[1], tail.to_vec(), PutMode::Overwrite)
+            .unwrap();
+        export().unwrap();
+        let verified = fs::read(output.join("asset")).unwrap();
+        assert_eq!(&verified[..PART], first.as_slice());
+        assert_eq!(&verified[PART..], tail);
+        assert_eq!(blob_id(&verified).to_string(), row.id);
+    }
 
     #[test]
     fn streamed_project_readback_requires_the_exact_range_and_eof() {
