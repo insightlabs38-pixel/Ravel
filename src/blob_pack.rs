@@ -181,7 +181,23 @@ impl BlobPack {
         Ok(())
     }
 
+    /// Verify the complete pack first, then restore only its exact Blobs.
+    /// This never writes refs, indexes, or metadata objects.
+    pub fn hydrate(&mut self, pool: &LoosePool) -> io::Result<usize> {
+        self.verify_all()?;
+        for index in 0..self.entries.len() {
+            let (id, len) = self.open_entry(index)?;
+            pool.put_blob_expected((&mut self.file).take(len), len, id)?;
+        }
+        Ok(self.entries.len())
+    }
+
     fn read_entry(&mut self, index: usize, output: &mut impl Write) -> io::Result<()> {
+        let (id, len) = self.open_entry(index)?;
+        copy_checked(&mut self.file, id, len, output)
+    }
+
+    fn open_entry(&mut self, index: usize) -> io::Result<(ObjectId, u64)> {
         let entry = self.entries[index];
         let boundary = self
             .entries
@@ -193,7 +209,7 @@ impl BlobPack {
         if id != entry.id || record_end(entry.offset, len)? != boundary {
             return invalid("Blob pack header does not match its index");
         }
-        copy_checked(&mut self.file, id, len, output)
+        Ok((id, len))
     }
 }
 

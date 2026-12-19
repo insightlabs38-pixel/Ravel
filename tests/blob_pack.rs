@@ -381,3 +381,69 @@ fn actual_history_holdout() {
         );
     }
 }
+
+#[test]
+fn cli_hydrates_verified_blob_names_but_no_refs_or_metadata() {
+    use ravel::repository::Repository;
+    use std::process::Command;
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("source");
+    let destination = root.path().join("destination");
+    fs::create_dir(&source).unwrap();
+    fs::create_dir(&destination).unwrap();
+    let input = Repository::initialize(&source).unwrap();
+    let restored = Repository::initialize(&destination).unwrap();
+    let small = b"small for collision control";
+    let big = vec![0x1f; 32_768];
+    let a = input
+        .pool()
+        .put_blob(small.as_slice(), small.len() as u64)
+        .unwrap();
+    let b = input
+        .pool()
+        .put_blob(big.as_slice(), big.len() as u64)
+        .unwrap();
+    let pack = root.path().join("hydration.pack");
+    BlobPack::write(input.pool(), vec![b, a], &pack).unwrap();
+    fs::rename(source, root.path().join("source-away")).unwrap();
+    let intact = fs::read(&pack).unwrap();
+    let footer = intact.len() - 2 * 40 - 40;
+    let second = u64::from_le_bytes(
+        intact[footer + 40 + 32..footer + 2 * 40]
+            .try_into()
+            .unwrap(),
+    );
+    let mut bad = intact.clone();
+    bad[second as usize + 40] ^= 1;
+    fs::write(&pack, bad).unwrap();
+    let run = || {
+        Command::new(env!("CARGO_BIN_EXE_ravel"))
+            .arg("--json")
+            .arg("--at")
+            .arg(&destination)
+            .args(["pack", "hydrate"])
+            .arg(&pack)
+            .output()
+            .unwrap()
+    };
+    assert!(!run().status.success());
+    assert!(restored.pool().verify_blob(a).is_err());
+    assert!(restored.pool().verify_blob(b).is_err());
+    assert!(restored.branches().unwrap().is_empty());
+
+    fs::write(&pack, intact).unwrap();
+    for _ in 0..2 {
+        let result = run();
+        assert!(result.status.success(), "{result:?}");
+        let receipt: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+        assert_eq!(receipt["records"], 2);
+        assert_eq!(receipt["refs_changed"], false);
+        assert!(restored.branches().unwrap().is_empty());
+        let mut bytes = Vec::new();
+        restored.pool().copy_blob(a, &mut bytes).unwrap();
+        assert_eq!(bytes, small);
+        bytes.clear();
+        restored.pool().copy_blob(b, &mut bytes).unwrap();
+        assert_eq!(bytes, big);
+    }
+}

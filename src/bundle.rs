@@ -275,7 +275,8 @@ pub(crate) fn read_records(
         received.insert(id, kind);
         add_budget(total, len)?;
         let stored = if kind == Kind::Blob {
-            repo.pool().put_blob((&mut *reader).take(len), len)?
+            repo.pool()
+                .put_blob_expected((&mut *reader).take(len), len, id)?
         } else {
             if len > MAX_METADATA {
                 return Err(invalid("bundle metadata exceeds decoded limit"));
@@ -286,7 +287,7 @@ pub(crate) fn read_records(
             if item.canonical().map_err(io::Error::other)? != data {
                 return Err(invalid("bundle metadata is not canonical"));
             }
-            repo.pool().put_metadata(&item)?
+            repo.pool().put_metadata_expected(&item, id)?
         };
         if stored != id {
             return Err(invalid(

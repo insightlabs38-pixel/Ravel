@@ -41,14 +41,33 @@ impl LoosePool {
     }
 
     /// Stream a raw Blob, verify the bytes written, and publish without replacing.
-    pub fn put_blob(&self, mut source: impl Read, len: u64) -> io::Result<ObjectId> {
+    pub fn put_blob(&self, source: impl Read, len: u64) -> io::Result<ObjectId> {
+        self.put_blob_with_id(source, len, None)
+    }
+
+    pub(crate) fn put_blob_expected(
+        &self,
+        source: impl Read,
+        len: u64,
+        expected: ObjectId,
+    ) -> io::Result<ObjectId> {
+        self.put_blob_with_id(source, len, Some(expected))
+    }
+
+    fn put_blob_with_id(
+        &self,
+        mut source: impl Read,
+        len: u64,
+        expected: Option<ObjectId>,
+    ) -> io::Result<ObjectId> {
         limit(len)?;
         if len <= SMALL_BLOB as u64 {
-            return self.put_small_blob(&mut source, len as usize);
+            return self.put_small_blob(&mut source, len as usize, expected);
         }
         let mut staging = NamedTempFile::new_in(&self.objects)?;
         staging.write_all(&header(BLOB_KIND, RAW, len, len))?;
         let id = copy_hashed(&mut source, staging.as_file_mut(), len)?;
+        require_identity(expected, id)?;
         staging.as_file_mut().sync_all()?;
         staging.as_file_mut().rewind()?;
         verify_blob_bytes(staging.as_file_mut(), id, &mut io::sink())?;
@@ -56,12 +75,18 @@ impl LoosePool {
         Ok(id)
     }
 
-    fn put_small_blob(&self, source: &mut impl Read, len: usize) -> io::Result<ObjectId> {
+    fn put_small_blob(
+        &self,
+        source: &mut impl Read,
+        len: usize,
+        expected: Option<ObjectId>,
+    ) -> io::Result<ObjectId> {
         let mut buffer = [0; SMALL_BLOB];
         let data = &mut buffer[..len];
         source.read_exact(data)?;
         require_eof(source)?;
         let id = blob_id(data);
+        require_identity(expected, id)?;
         let (shard, path) = self.location(id);
         match fs::symlink_metadata(&path) {
             Ok(meta) => {
@@ -91,9 +116,26 @@ impl LoosePool {
 
     /// Save a canonically encoded object, choosing Zstd only when it is smaller.
     pub fn put_metadata(&self, object: &MetadataObject) -> io::Result<ObjectId> {
+        self.put_metadata_with_id(object, None)
+    }
+
+    pub(crate) fn put_metadata_expected(
+        &self,
+        object: &MetadataObject,
+        expected: ObjectId,
+    ) -> io::Result<ObjectId> {
+        self.put_metadata_with_id(object, Some(expected))
+    }
+
+    fn put_metadata_with_id(
+        &self,
+        object: &MetadataObject,
+        expected: Option<ObjectId>,
+    ) -> io::Result<ObjectId> {
         let payload = object.canonical().map_err(format_error)?;
         let kind = object.kind();
         let id = payload_id(kind, &payload);
+        require_identity(expected, id)?;
         let compressed = if payload.len() >= 256 {
             Some(zstd::bulk::compress(&payload, 3)?)
         } else {
@@ -334,4 +376,45 @@ fn sync_dir(_: &Path) -> io::Result<()> {
 
 fn invalid<T>(message: &'static str) -> io::Result<T> {
     Err(io::Error::new(io::ErrorKind::InvalidData, message))
+}
+
+fn require_identity(expected: Option<ObjectId>, actual: ObjectId) -> io::Result<()> {
+    if expected.is_some_and(|id| id != actual) {
+        return invalid("object bytes do not match the declared identity");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod expected_publication_tests {
+    use super::*;
+
+    #[test]
+    fn untrusted_declared_identity_never_publishes_alternate_objects() {
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir(root.path().join("objects")).unwrap();
+        let pool = LoosePool::open(root.path()).unwrap();
+        let incorrect = blob_id(b"different identity");
+        for len in [64, 65_536] {
+            let data = vec![0x31; len];
+            let actual = blob_id(&data);
+            assert!(
+                pool.put_blob_expected(data.as_slice(), len as u64, incorrect)
+                    .is_err()
+            );
+            assert!(!pool.location(actual).1.exists());
+            assert_eq!(
+                pool.put_blob_expected(data.as_slice(), len as u64, actual)
+                    .unwrap(),
+                actual
+            );
+            pool.verify_blob(actual).unwrap();
+        }
+        let tree = MetadataObject::Tree(vec![]);
+        let true_id = payload_id(Kind::Tree, &tree.canonical().unwrap());
+        assert!(pool.put_metadata_expected(&tree, incorrect).is_err());
+        assert!(!pool.location(true_id).1.exists());
+        assert_eq!(pool.put_metadata_expected(&tree, true_id).unwrap(), true_id);
+        assert_eq!(pool.get_metadata(true_id, Kind::Tree).unwrap(), tree);
+    }
 }

@@ -769,13 +769,14 @@ impl S3Remote {
             self.transport.fetch_objects(requests, |id, kind, data| {
                 budget(&mut bytes, data.len())?;
                 let stored = if kind == Kind::Blob {
-                    repo.pool().put_blob(data.as_slice(), data.len() as u64)?
+                    repo.pool()
+                        .put_blob_expected(data.as_slice(), data.len() as u64, id)?
                 } else {
                     let object = MetadataObject::decode(kind, &data).map_err(io::Error::other)?;
                     if object.canonical().map_err(io::Error::other)? != data {
                         return Err(invalid("S3 metadata bytes are not canonical"));
                     }
-                    let stored = repo.pool().put_metadata(&object)?;
+                    let stored = repo.pool().put_metadata_expected(&object, id)?;
                     if stored != id {
                         return Err(invalid(
                             "S3 metadata does not match the declared object identity",

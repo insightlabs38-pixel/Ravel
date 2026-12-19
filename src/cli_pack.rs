@@ -21,6 +21,12 @@ pub(super) enum PackCommand {
         #[arg(long)]
         recover_index: bool,
     },
+    /// Restore exact Blobs to the repository pool; no refs or repository metadata are changed.
+    Hydrate {
+        pack: PathBuf,
+        #[arg(long)]
+        recover_index: bool,
+    },
     /// Extract and verify one exact Blob into a new file without changing the pack.
     Extract {
         pack: PathBuf,
@@ -52,6 +58,15 @@ pub(super) fn run(cli: &crate::Cli, command: &PackCommand) -> io::Result<()> {
                 reader.verify_all()?;
             }
             json!({"schema":1,"action":"verify","pack":pack,"records":reader.len(),"recovered_index":recover_index})
+        }
+        PackCommand::Hydrate {
+            pack,
+            recover_index,
+        } => {
+            let repo = crate::repository_at(cli)?;
+            let mut reader = open(pack, *recover_index)?;
+            let objects = reader.hydrate(repo.pool())?;
+            json!({"schema":1,"action":"hydrate","pack":pack,"records":objects,"refs_changed":false})
         }
         PackCommand::Extract {
             pack,
@@ -98,6 +113,11 @@ pub(super) fn run(cli: &crate::Cli, command: &PackCommand) -> io::Result<()> {
                 } else {
                     ""
                 }
+            ),
+            PackCommand::Hydrate { pack, .. } => writeln!(
+                out,
+                "Hydrated verified Blobs from {}. No refs changed.",
+                pack.display()
             ),
             PackCommand::Extract { blob, into, .. } => {
                 writeln!(out, "Verified Blob {blob} into {}.", into.display())
