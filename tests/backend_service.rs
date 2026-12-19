@@ -484,6 +484,27 @@ mod hosted {
         assert_eq!(body(fixed), "alpha");
         assert_head(fixed, 5);
 
+        let home = store
+            .root()
+            .join("backend-runtime")
+            .join(state.id.to_string());
+        let mounted_attempts = || {
+            fs::read_dir(&home)
+                .unwrap()
+                .filter_map(|row| {
+                    let row = row.unwrap();
+                    let name = row.file_name().into_string().unwrap();
+                    let id = name.parse::<Uuid>().ok()?;
+                    (row.file_type().unwrap().is_dir() && id.to_string() == name).then_some(name)
+                })
+                .collect::<std::collections::BTreeSet<_>>()
+        };
+        let previous = mounted_attempts();
+        assert_eq!(
+            previous.len(),
+            1,
+            "expected exactly the serving attempt directory"
+        );
         let missing = profile(
             &format!("busybox@sha256:{}", "f".repeat(64)),
             "['/bin/false']",
@@ -493,17 +514,9 @@ mod hosted {
             state.desired == Some(absent.id) && state.problem.is_some()
         });
         assert_eq!(store.backend("web").unwrap().serving, Some(first.id));
-        let home = store
-            .root()
-            .join("backend-runtime")
-            .join(state.id.to_string());
-        let materialized = fs::read_dir(home)
-            .unwrap()
-            .map(|row| row.unwrap().file_type().unwrap())
-            .filter(|kind| kind.is_dir())
-            .count();
         assert_eq!(
-            materialized, 1,
+            mounted_attempts(),
+            previous,
             "absent image staged an unused private artifact"
         );
 
