@@ -18,6 +18,18 @@ script from that revision rather than expect an unstamped binary to qualify.
 
 ## Current private full build
 
+Exact Linux x86-64 source `a977bce72150074e35bfb0131dde34652f4e80809cb7d94e940539f6227a0048`: 10,076,253 bytes;
+SHA-256 `07653a1ebbe4b29c544d6336518510bb8d70fc23c17b4281b72570ea2ddbad04`. Full qualification passed **506 tests, zero
+failed**, with 65 dedicated ignores. Strict lint, formatting,
+1 MiB stack and protected Project verification passed. The unpacked
+build reproduced byte-exact large and small selected exports on RustFS.
+It also exercised the explicit ZeroS3 command adapter against stock
+ZeroS3, checking conditional Repository updates, stale refusal, and a
+deep two-component Project restore. These are private candidate tests,
+not a public release or a provider-wide compatibility claim.
+
+## Earlier private full build: b9904bf
+
 Exact Linux x86-64 source `b9904bf91e271ff87a66ac05cfb5cd4f0467b16b1dcde4d2664b7a820642915f`: 10,059,436 bytes;
 SHA-256 `abe1d6d63199c9d240cf38ce8b858560a12f3cc9980b240042f39a4217641bdd`. Full qualification passed **504 tests, zero
 failed**, with 65 dedicated ignores. Strict lint, formatting,

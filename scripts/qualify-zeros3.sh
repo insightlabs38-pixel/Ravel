@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
-if [[ $# != 2 || "$(uname -s)" != Linux ]]; then
-    printf 'Usage on Linux: bash scripts/qualify-zeros3.sh TRUSTED_ZEROS3 RAVEL\n' >&2
+if [[ $# -lt 2 || $# -gt 3 || "$(uname -s)" != Linux ]]; then
+    printf 'Usage on Linux: bash scripts/qualify-zeros3.sh TRUSTED_ZEROS3 RAVEL [LARGE_OPAQUE_SAMPLE]\n' >&2
     exit 2
 fi
 program=$(realpath "$1")
@@ -10,21 +10,33 @@ root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 test -x "$program"
 test -x "$binary"
 sha256sum "$program" "$binary"
-d=$(mktemp -d /tmp/ravel-zeros3-provider-fixture.XXXXXX)
+scratch=$(realpath "${RAVEL_ZEROS3_FIXTURE_SCRATCH:-${TMPDIR:-/tmp}}")
+test -d "$scratch"
+asset=""
+if [[ $# == 3 ]]; then
+    asset=$(realpath "$3")
+    test -f "$asset" && test -r "$asset"
+    test "$(wc -c <"$asset")" -ge 9437184
+fi
+d=$(mktemp -d "$scratch/ravel-zeros3-provider-fixture.XXXXXX")
 pid=""
-cleanup() {
-    if [[ -n "$pid" ]]; then kill "$pid" 2>/dev/null || :; wait "$pid" 2>/dev/null || :; fi
-    rm -rf -- "$d"
+stop() {
+    if [[ -n "$pid" ]]; then
+        kill "$pid" 2>/dev/null || :
+        wait "$pid" 2>/dev/null || :
+        pid=""
+    fi
 }
+cleanup() { stop; rm -rf -- "$d"; }
 trap cleanup EXIT
 port=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')
 export AWS_ACCESS_KEY_ID='RAVELLOCALFIXTURE2026'
 export AWS_SECRET_ACCESS_KEY='ravel-local-interoperability-fixture-credential'
 export AWS_REGION=us-east-1
 export RAVEL_ZS_FIXTURE_ENDPOINT="http://127.0.0.1:$port"
-"$program" serve -store "$d/store" -addr "127.0.0.1:$port" >"$d/server.log" 2>&1 &
-pid=$!
-mkdir "$d/client"
+start() {
+    "$program" serve -store "$d/store" -addr "127.0.0.1:$port" >"$d/server.log" 2>&1 &
+    pid=$!
 python3 - "$pid" "$port" <<'PY'
 import os, socket, sys, time
 from pathlib import Path
@@ -55,6 +67,9 @@ for name in ("tcp","tcp6"):
 assert listeners == [port], listeners
 print("verified ZeroS3 fixture listener",port)
 PY
+}
+mkdir "$d/client"
+start
 timeout 15 "$program" probe -endpoint "$RAVEL_ZS_FIXTURE_ENDPOINT" -json >"$d/probe.json"
 python3 - "$d/probe.json" <<'PYPROBE'
 import json,sys
@@ -64,4 +79,14 @@ print("documented ZeroS3 probe confirmed core profile",r["core_s3_profile"])
 PYPROBE
 curl -fsS --max-time 10 --noproxy '*' --aws-sigv4 'aws:amz:us-east-1:s3' \
     -u "$AWS_ACCESS_KEY_ID:$AWS_SECRET_ACCESS_KEY" -X PUT "$RAVEL_ZS_FIXTURE_ENDPOINT/ravel-fixture" >/dev/null
-python3 "$root/zeros3-native-smoke.py" "$binary" "$d/client" "$program"
+if [[ -z "$asset" ]]; then
+    python3 "$root/zeros3-native-smoke.py" "$binary" "$d/client" "$program"
+else
+    driver="$root/zeros3-segmented-proof.py"
+    python3 "$driver" publish "$binary" "$program" "$d/client" "$asset"
+    previous=$pid
+    stop
+    start
+    test "$pid" != "$previous"
+    python3 "$driver" verify "$binary" "$program" "$d/client" "$asset"
+fi

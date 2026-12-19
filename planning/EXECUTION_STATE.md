@@ -10,9 +10,9 @@ README, install/command guides and demo belong to the release phase.
 
 ## Current checkpoint
 
-- **Known-good package: `b9904bf`.** Full Linux: 504 passed, zero failed,
-  65 dedicated ignores. Strict lint, protected Project dogfood,
-  and independently installed large and many-small CI artifact exports passed.
+- **Known-good package: `a977bce`.** Full Linux: 506 passed, zero failed,
+  65 dedicated ignores. Strict lint, protected Project dogfood and
+  installed exact selected RustFS exports and optional ZeroS3 exchange passed.
   [Exact digest and earlier builds](qualification/LOCAL_PACKAGE.md).
 - **Remote workspace:** verified local/S3 plain Project workspace export
   materializes selected exact pins with optional dependencies; the
@@ -35,7 +35,7 @@ README, install/command guides and demo belong to the release phase.
 The R45 Project bisect freezes named endpoints and verifies each Run.
 Project queries now select exact published Change Set endpoints. Continue
 original storage lifecycle, portability and backup work before stretches.
-Single-pass atomic native CI artifact export is qualified. Next, test lower memory on exact segmented sparse S3 downloads.
+Atomic CI artifact export and memory-bounded selected S3 downloads are qualified. The optional ZeroS3 path passed exact Project restore across a normal restart.
 The runtime artifact pool is separate; current storage observations authorize no removal. H60: reassess candidate, real platforms/providers
 and defects. H66: aim for verified clean deliverables and accurate judging docs.
 

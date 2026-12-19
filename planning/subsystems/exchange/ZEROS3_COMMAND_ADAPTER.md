@@ -38,3 +38,22 @@ push, clone, and independent materialization.
 The [receipts](../../research/exchange/ZEROS3_COMMAND_ADAPTER_PROOF.json)
 are from isolated loopback fixtures. The test does not qualify WAN
 throughput, all provider versions, or optional ZeroS3 extensions.
+
+The independently unpacked private build `a977bce` also passed a
+segmented Project proof after stopping and restarting the same
+disposable stock provider. A 72 MiB selected file and the full
+two-component Project restored exactly; a same-head reconcile wrote
+zero object bytes. The checked fixtures do not model sudden power
+loss or guarantee other provider versions.
+
+To reproduce that stronger case, add an opaque non-sensitive sample
+of at least 9 MiB as the last argument:
+
+```sh
+bash scripts/qualify-zeros3.sh /path/to/zeros3 /path/to/ravel /path/to/opaque-sample
+```
+
+Use `RAVEL_ZEROS3_FIXTURE_SCRATCH` to choose a local disposable parent
+with spare space if the default temporary filesystem is small. The
+script owns the test processes and directories; it never stops a
+server from an existing Ravel configuration.

@@ -81,5 +81,76 @@
     },
     "stale_ref_refused": true,
     "status": "qualified-small-native-exchange"
-  }
+  },
+  "installed_small": {
+    "deep_payload_and_pin_checks": true,
+    "delta": {
+      "base": "9cba64a63a91a0fb2dd76a28efa98c333731d13516dffd73b8ff6a1cc89e0cc1",
+      "commit": "28cf71d8417593aae92c764f5719c23cd5d81703576323f05424d731e62a9701",
+      "objects": 3,
+      "payload_bytes": 285,
+      "source_repository": "8fadc4fc-cf6c-48ab-aa57-a5b7c4697509"
+    },
+    "library_commit": "e581bdd9fa1f42701e2653aa1a83a41a12de2e0d597b01e72f37d653480e5e62",
+    "project": {
+      "object_bytes": 792,
+      "objects": 9,
+      "project": "392362bf-762d-405f-a949-9928baa81e6b",
+      "repositories": 2,
+      "snapshot": "13fdeeebdec84eccbdf575daf9f51bbe90232ad1cabd73d62da30d3c5f92c672",
+      "snapshots": 1
+    },
+    "ravel": {
+      "arch": "x86_64",
+      "features": [
+        "backend",
+        "s3",
+        "signing"
+      ],
+      "os": "linux",
+      "revision": "a977bce72150074e35bfb0131dde34652f4e80809cb7d94e940539f6227a0048",
+      "schema": 1,
+      "version": "0.1.0"
+    },
+    "repo": {
+      "base": null,
+      "commit": "28cf71d8417593aae92c764f5719c23cd5d81703576323f05424d731e62a9701",
+      "objects": 6,
+      "payload_bytes": 537,
+      "source_repository": "8fadc4fc-cf6c-48ab-aa57-a5b7c4697509"
+    },
+    "stale_ref_refused": true,
+    "status": "qualified-small-native-exchange"
+  },
+  "installed_segmented_restart": {
+    "clone": {
+      "object_bytes": 75497979,
+      "objects": 6,
+      "project": "a5907237-bebc-43d4-a172-e713bfffc1e4",
+      "repositories": 2,
+      "snapshot": "e9db2e632f949df7099ce740c115e9d8aa55b825b4aaf163863be3bd6c0f2d8d",
+      "snapshots": 1
+    },
+    "descriptor_bytes": 3658,
+    "physical_payload_sha256": "5aea9955fcf50859af0510ee1947c758a7f9b2050a58fa5f6f2ccbe7d27353a2",
+    "reconciled": {
+      "object_bytes": 75497979,
+      "object_transfer": {
+        "copied_bytes": 0,
+        "copied_records": 0,
+        "provider_head_reuses": 15,
+        "verified_reused_bytes": 75497979,
+        "verified_reused_records": 6
+      },
+      "objects": 6,
+      "project": "a5907237-bebc-43d4-a172-e713bfffc1e4",
+      "repositories": 2,
+      "snapshot": "e9db2e632f949df7099ce740c115e9d8aa55b825b4aaf163863be3bd6c0f2d8d",
+      "snapshots": 1
+    },
+    "selected_bytes": 75497722,
+    "snapshot": "e9db2e632f949df7099ce740c115e9d8aa55b825b4aaf163863be3bd6c0f2d8d",
+    "status": "qualified-segmented-restart"
+  },
+  "installed_executable_sha256": "4ab66d9c0478241787959385b67cc9f9f3187c2bd899a5500dc6274eefaddd53"
 }
