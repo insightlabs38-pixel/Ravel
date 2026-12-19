@@ -1,6 +1,14 @@
-# Worktree transition plan
+# Worktree transitions and recovery
 
-Currently implemented: metadata-only switch between branches whose committed tree identities match. SQLite rechecks both branch tips, the workspace's active branch, and the index generation; the active branch and a switch receipt are updated together. Pending staging blocks a switch. Dirty bytes are not rewritten. Diverting to a different tree is explicitly refused.
+Ordinary regular-file branch switches and merge/replay application use a
+forward-only durable local journal on qualified Linux, macOS and Windows
+hosts. The exact two ref tips, active branch and index generation are
+rechecked before publication. Unknown worktree entries are not overwritten.
+Later sections give platform and operation-specific boundaries.
+
+## Earlier implementation checkpoints
+
+Initial implementation: metadata-only switch between branches whose committed tree identities match. SQLite rechecks both branch tips, the workspace's active branch, and the index generation; the active branch and a switch receipt are updated together. Pending staging blocks a switch. Dirty bytes are not rewritten. Diverting to a different tree is explicitly refused.
 
 For the next implementation, first qualify a deterministic pure path plan: form the old/new tree diff; check mode, file/directory, case, symlink and unsupported-path boundaries; leave paths whose content and mode do not change alone; refuse a conflicting dirty or untracked path. Verify new blobs before any worktree changes. Record the expected branch tips, active workspace, index generation and per-path old/new identities in a durable operation intent.
 
@@ -35,3 +43,34 @@ The portable spelling helper now handles ASCII using the identical lowercase spe
 Native hosted Windows checkout passed ordinary switches and all four subprocess cut boundaries. The Windows implementation uses the same retained journal and exact ref/index checks, with same-volume file identities from no-follow handles and a bounded physical-name check before worktree changes. It refuses changed paths with unsupported modes, read-only working files, aliased name casing, or unsupported parent types. The regular-file merge path now uses the same journal for fast-forward, clean three-way, and explicit recorded conflict resolutions. Portable CLI fixtures verify the real files, preserved independent refs, ordered parents, and staged resolution bytes; a separate Windows fixture cuts a fast-forward after backup. Regular-file replay and operation reversal now use that executor too. Dedicated fixtures cut resolved replay, undo and redo before and after file/ref changes, reject inconsistent source receipts before a worktree write, and check exact source choices and one-parent ancestry on restart. Native Windows job 155696200450 passed both process-cut suites, actual CLI conflict choices, undo/redo and dirty-state refusal at `75272ed`; Ubuntu x86-64, Ubuntu ARM64 and macOS also passed. Unsupported file modes and physical path aliases still refuse.
 
 File payloads and the SQLite transaction retain their explicit flushes. The Windows implementation does not claim directory-entry persistence after an OS or power failure; the [Win32 file flush contract](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-flushfilebuffers) requires a writable file handle. Native qualification covers ordinary add/replace/remove, dirty refusal and process exits after staging, backup, install and ref commit. Linux regressions remain covered by the original cut tests and the portable CLI fixture.
+
+## Switching between a file and a directory
+
+Ordinary branch switches on Linux/macOS can cross a tracked regular-file
+and directory boundary in either direction. Expansion stages the complete
+new subtree privately, links it to retained staging identities, and installs
+it with a descriptor-relative no-replace move. Collapse requires every old
+tracked file and the exact expected directory shape to be present, with no
+untracked entry (including empty directories). It moves the entire old
+tree into a private same-filesystem backup, verifies that backup, and links
+the staged new file without replacing an existing worktree entry.
+
+The old file or tree remains private until the installed shape and workspace
+are committed. Unexpected entries, dirty files, an occupied anchor or
+substitute content without the exact stage identity block recovery without
+discarding the original. Prepared cancellation and completed cleanup use
+only recognized private entries. Older binaries cannot apply the shape or
+unlink its separately named private staging. This is not recursive
+overwrite, applying-phase rollback, or power-loss qualification.
+Structural changes during merge/replay and Windows branch switching still
+refuse; ordinary Windows regular-file add/replace/remove remains available.
+
+On Linux/ext4 the 311-commit Git import dogfood exercised simultaneous
+expansion and collapse, 192 sibling directories with a 96-descriptor
+limit, an exact return switch, and refusal to collapse a directory holding
+untracked data. The old executable refused expansion and could not cancel
+or remove the active private stage; the new executable completed recovery.
+Sixteen explicit process cuts cover staging, each direction's publication,
+branch commit, and partially completed cleanup. Reproduce the Git fixture
+with `bash scripts/checkout-expansion-dogfood.sh OLD_RAVEL NEW_RAVEL SOURCE_REPO SOURCE_REF SCRATCH`.
+The native hosted matrix independently checks platform behavior.

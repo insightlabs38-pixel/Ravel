@@ -1,6 +1,6 @@
 # Ravel execution state
 
-## Checkpoint: 19 December 2026, 15:24 UTC
+## Checkpoint: 19 December 2026, 15:34 UTC
 
 - Code Olympics Endurance development ends **21 December 18:00 UTC**. Work in `develop` with one source writer. Leave earlier hosted runs and `main` alone. Releases, tags, and submission remain owner-controlled. ZeroS3 stays paused.
 - The approved H12 directive supplements v2.2. Finish original implementation, research and qualification ahead of X1–X6. Public README and guides belong to the release phase; operational help and engineering evidence stay current.
@@ -15,6 +15,8 @@
 - Live packs are additive and verified. Opt-in v17 packed restore publishes a fresh repository only after exact closure and compatibility checks. No in-place loose retirement, global reader fencing, or authority to reclaim stored data.
 
 ## Exact evidence
+
+- Ordinary branch switches support both tracked file/directory directions on the native Unix no-replace path. Linux/ext4 real-Git round trip with 192 sibling directories under a 96-FD cap, 16 explicit process cuts, exact old-CLI refusal, and dirty/foreign-entry controls passed. Windows structural switches and structural merge/replay still refuse. Exact native hosted matrix follows the checked Linux scope.
 
 - Scoped cache diagnostics preserve trust/replay/fresh-validation rules. Six rotated three-arm groups per input case kept all artifacts exact and replayed 5/3/0 tasks; the read-only report recorded 0/2/5 opt-in misses. Reports do not wait for an unrelated runtime DB writer. [Reproduction and scope](subsystems/ci/ISOLATED_DAG.md#inspecting-reuse-decisions).
 - The mixed Project rollout switches native static and pinned Docker routes together. [OCI at 54dcf7e](https://github.com/insightlabs38-pixel/Ravel/actions/runs/50502685147/job/155829300429) passed both old-route survival on failed rollout, viable preflight, healthy switch, eventual retirement and restart rollback.
@@ -32,5 +34,5 @@
 
 ## Next
 
-- Next: original worktree topology and wide S3 controls, then a meaningful combined check and current private package. The 256 KiB S3 output-buffer prototype was held; optional warm packaging reproduced both known private archives byte-for-byte.
+- Next: exact hosted worktree portability and wide S3 controls, then a meaningful combined check and current private package. The 256 KiB S3 output-buffer prototype was held; optional warm packaging reproduced both known private archives byte-for-byte.
 - Continue original storage lifecycle, portability and backup depth before X1–X6. No unrelated ref promotion. Use `bash scripts/qualify-local.sh --full` for combined Linux and `bash scripts/package-local.sh REV NEW_ARCHIVE.tar.gz full` for an exact private candidate.

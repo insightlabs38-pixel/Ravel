@@ -20,10 +20,29 @@ pub enum Transition {
 }
 
 pub fn between(old: &Files, new: &Files) -> io::Result<Vec<(RepoPath, Transition)>> {
+    between_inner(old, new, false)
+}
+
+pub(crate) fn checkout_between(
+    old: &Files,
+    new: &Files,
+) -> io::Result<Vec<(RepoPath, Transition)>> {
+    between_inner(
+        old,
+        new,
+        cfg!(any(target_os = "linux", target_os = "macos")),
+    )
+}
+
+fn between_inner(
+    old: &Files,
+    new: &Files,
+    topologies: bool,
+) -> io::Result<Vec<(RepoPath, Transition)>> {
     let mut folded = BTreeMap::new();
     let mut folded_bytes = 0usize;
     let mut previous = "";
-    for (path, _, _) in ordered_files(old, new) {
+    for (path, before, after) in ordered_files(old, new) {
         let full = path.as_str();
         // Check directory component spellings too, not just complete paths.
         for end in full
@@ -54,7 +73,12 @@ pub fn between(old: &Files, new: &Files) -> io::Result<Vec<(RepoPath, Transition
                 }
                 _ => (),
             }
-            if end != full.len() && (old.contains_key(spelling) || new.contains_key(spelling)) {
+            if end != full.len()
+                && ((new.contains_key(spelling)
+                    && !(topologies && before.is_some() && after.is_none()))
+                    || (old.contains_key(spelling)
+                        && !(topologies && before.is_none() && after.is_some())))
+            {
                 return invalid("file/directory transitions require explicit handling");
             }
         }

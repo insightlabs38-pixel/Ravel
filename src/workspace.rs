@@ -77,6 +77,15 @@ impl SwitchPlan {
         self.advance
     }
 
+    pub(crate) fn is_plain_switch(&self) -> bool {
+        self.origin != self.destination
+            && !self.advance
+            && !self.stage_remove
+            && self.reversal.is_none()
+            && self.replay.is_none()
+            && self.rebase.is_none()
+    }
+
     pub fn index_generation(&self) -> i64 {
         self.index_generation
     }
@@ -101,7 +110,7 @@ impl Repository {
             io::Error::new(io::ErrorKind::NotFound, "target branch has no commit")
         })?;
         snapshot.commit().map_err(sql_error)?;
-        crate::transition::between(&self.tree_files(old)?, &self.tree_files(Some(new))?)
+        crate::transition::checkout_between(&self.tree_files(old)?, &self.tree_files(Some(new))?)
     }
 
     /// Check initial filesystem preconditions without creating, replacing, or
@@ -121,7 +130,7 @@ impl Repository {
             ));
         }
         read.commit().map_err(sql_error)?;
-        let changes = crate::transition::between(
+        let changes = crate::transition::checkout_between(
             &self.tree_files(old_tip)?,
             &self.tree_files(Some(new_tip))?,
         )?;
@@ -144,11 +153,31 @@ impl Repository {
 
     pub(crate) fn preflight_changes(&self, changes: &[(RepoPath, Transition)]) -> io::Result<()> {
         let root = Dir::open_ambient_dir(&self.info().root, ambient_authority())?;
-        for (path, step) in changes {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let expansions = crate::checkout::topology::Groups::from_rows(changes)?;
+        for (position, (path, step)) in changes.iter().enumerate() {
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            let _ = position;
             match step {
                 Transition::Add { new } => {
-                    verify_absent(&root, path)?;
                     self.pool().verify_blob(new.1)?;
+                    #[cfg(any(target_os = "linux", target_os = "macos"))]
+                    {
+                        if let Some(group) = expansions.anchor(position) {
+                            if group.collapses() {
+                                if !group.check_initial_directory(&root, path)? {
+                                    return Err(conflict(
+                                        "directory to file would leave unknown or changed worktree entries",
+                                    ));
+                                }
+                                continue;
+                            }
+                        }
+                        if expansions.is_member(position) {
+                            continue;
+                        }
+                    }
+                    verify_absent(&root, path)?;
                 }
                 Transition::Remove { old } => verify_working(&root, path, *old)?,
                 Transition::Replace { old, new } => {

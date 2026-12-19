@@ -25,6 +25,9 @@ use std::io;
 use std::os::unix::fs::PermissionsExt;
 use uuid::Uuid;
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) mod topology;
+
 type FileState = (Mode, ObjectId);
 
 impl Repository {
@@ -119,10 +122,15 @@ impl Repository {
                 }
             }
         }
+        let planner = if plan.is_plain_switch() {
+            crate::transition::checkout_between
+        } else {
+            between
+        };
         if plan.stages_worktree_removal() {
             self.validate_worktree_removal(plan, true)?;
         } else if plan.changes
-            != between(
+            != planner(
                 &self.tree_files(plan.old_tip)?,
                 &self.tree_files(Some(plan.new_tip))?,
             )?
@@ -146,11 +154,33 @@ impl Repository {
         sync_dir(&metadata)?;
         let scratch = open_parent(metadata, &key)?;
         let dev = scratch.dir_metadata()?.dev();
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let expansions = topology::Groups::from_rows(&plan.changes)?;
 
         // Resolve every path before moving even one old entry. Initially
         // unsupported cross-volume, aliased, or incompatible parents leave
         // files intact.
         for (i, (path, step)) in plan.changes.iter().enumerate() {
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            {
+                if expansions.is_member(i) {
+                    continue;
+                }
+                if let Some(group) = expansions.anchor(i) {
+                    let (parent, leaf) = parent_of(&root, path, dev, None)?;
+                    let parent = parent.ok_or_else(|| path_conflict(path))?;
+                    if !pending.applying {
+                        group.prepare(self, &scratch, i, &mut cut)?;
+                    }
+                    let decision = group.observe(&parent, leaf, &scratch, i)?;
+                    if decision == Forward::Conflict
+                        || (!pending.applying && decision != Forward::BackUpOld)
+                    {
+                        return Err(path_conflict(path));
+                    }
+                    continue;
+                }
+            }
             let (parent, leaf) = parent_of(&root, path, dev, None)?;
             let item = Item::new(i, step);
             if parent.is_none() && item.old.is_some() {
@@ -167,6 +197,20 @@ impl Repository {
         begin_apply(self, &pending)?;
         cut("applying", 0);
         for (i, (path, step)) in plan.changes.iter().enumerate() {
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            {
+                if expansions.is_member(i) {
+                    continue;
+                }
+                if let Some(group) = expansions.anchor(i) {
+                    let (parent, leaf) = parent_of(&root, path, dev, None)?;
+                    let parent = parent.ok_or_else(|| path_conflict(path))?;
+                    if !group.apply(&parent, leaf, &scratch, i, &mut cut)? {
+                        return Err(path_conflict(path));
+                    }
+                    continue;
+                }
+            }
             let item = Item::new(i, step);
             let mut created = || cut("mkdir", i);
             let creation = item
@@ -196,7 +240,19 @@ impl Repository {
             }
         }
         for (i, (path, step)) in plan.changes.iter().enumerate() {
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            if expansions.is_member(i) {
+                continue;
+            }
             let (parent, leaf) = parent_of(&root, path, dev, None)?;
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            if let Some(group) = expansions.anchor(i) {
+                let parent = parent.ok_or_else(|| path_conflict(path))?;
+                if group.observe(&parent, leaf, &scratch, i)? != Forward::Verified {
+                    return Err(path_conflict(path));
+                }
+                continue;
+            }
             if Item::new(i, step).observe(parent.as_ref(), leaf, &scratch, step)?
                 != Forward::Verified
             {
@@ -240,8 +296,20 @@ impl Repository {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
             Err(e) => return Err(e),
         };
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let expansions = topology::Groups::from_rows(&pending.plan.changes)?;
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        for group in expansions.anchors() {
+            group.1.clean_stage(&scratch, group.0)?;
+        }
         for (i, (_, step)) in pending.plan.changes.iter().enumerate() {
             let item = Item::new(i, step);
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            let item = if expansions.uses_private_file_stage(i, step) {
+                Item::for_expansion(i, step)
+            } else {
+                item
+            };
             if let Some(new) = item.new {
                 item.clear_partial(&scratch)?;
                 if matches_file(&scratch, &item.staged, new)? {
@@ -278,10 +346,25 @@ impl Repository {
             self.verify_removed_paths(new, &paths, true)?;
             paths
         } else {
-            between(&self.tree_files(old)?, &self.tree_files(Some(new))?)?
+            crate::transition::checkout_between(
+                &self.tree_files(old)?,
+                &self.tree_files(Some(new))?,
+            )?
         };
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let expansions = topology::Groups::from_rows(&changes)?;
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        for (i, group) in expansions.anchors() {
+            group.clean_backup(&scratch, i, &mut *cut)?;
+        }
         for (i, (_, step)) in changes.iter().enumerate() {
             let item = Item::new(i, step);
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            let item = if expansions.uses_private_file_stage(i, step) {
+                Item::for_expansion(i, step)
+            } else {
+                item
+            };
             for (leaf, expected) in [(item.backup, item.old), (item.staged, item.new)] {
                 if let Some(expected) = expected {
                     if matches_file(&scratch, &leaf, expected)? {
@@ -319,6 +402,16 @@ impl Item {
             staged: format!("new-{i}"),
             partial: format!("partial-{i}"),
         }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn for_expansion(i: usize, step: &Transition) -> Self {
+        let mut item = Self::new(i, step);
+        // Older binaries cannot interpret topology groups. Their ordinary
+        // prepared cleanup must not unlink the retained staging identities.
+        item.staged = format!("tree-new-{i}");
+        item.partial = format!("tree-partial-{i}");
+        item
     }
 
     fn initial(&self) -> Forward {
@@ -731,6 +824,338 @@ mod tests {
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
         );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn expansion_fixture(root: &Path) -> (Repository, crate::refs::BranchName, ObjectId, ObjectId) {
+        use crate::format::{Commit, MetadataObject, TreeEntry};
+        let repo = Repository::initialize(root).unwrap();
+        let main = "main".parse().unwrap();
+        let branch = "expanded".parse().unwrap();
+        let who = Identity {
+            name: b"Fixture".to_vec(),
+            email: b"fixture@example.test".to_vec(),
+            seconds: 1,
+            offset_minutes: 0,
+        };
+        fs::write(root.join("shape"), b"old file").unwrap();
+        fs::write(root.join("untouched"), b"keep").unwrap();
+        repo.stage_files(vec!["shape".parse().unwrap()]).unwrap();
+        let old = repo
+            .commit_staged(&main, who.clone(), b"before".to_vec())
+            .unwrap();
+        let pool = repo.pool();
+        let leaf = |name: &str, body: &[u8], mode| TreeEntry {
+            name: name.as_bytes().to_vec(),
+            mode,
+            child: pool.put_blob(body, body.len() as u64).unwrap(),
+        };
+        let folder = |name: &str, children| TreeEntry {
+            name: name.as_bytes().to_vec(),
+            mode: Mode::Directory,
+            child: pool.put_metadata(&MetadataObject::Tree(children)).unwrap(),
+        };
+        let dir = folder(
+            "shape",
+            vec![
+                leaf("a", b"exact text", Mode::File),
+                folder(
+                    "nested",
+                    vec![leaf("run", b"#!/bin/sh\n", Mode::Executable)],
+                ),
+            ],
+        );
+        let tree = pool
+            .put_metadata(&MetadataObject::Tree(vec![
+                dir,
+                leaf("shape-", b"ordinary add", Mode::File),
+            ]))
+            .unwrap();
+        let new = pool
+            .put_metadata(&MetadataObject::Commit(Commit {
+                root: tree,
+                parents: vec![old],
+                author: who.clone(),
+                committer: who,
+                message: b"after".to_vec(),
+            }))
+            .unwrap();
+        repo.compare_and_set_branch(&branch, None, new).unwrap();
+        (repo, branch, old, new)
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn expansion_recovers_from_private_and_public_process_cuts_without_moving_either_ref() {
+        for (phase, at) in [
+            ("directory-stage-parent", "shape/nested/run"),
+            ("directory-stage-entry", "shape/a"),
+            ("applying", "shape"),
+            ("directory-backup", "shape"),
+            ("directory-install", "shape"),
+            ("before-commit", "shape"),
+            ("after-commit", "shape"),
+            ("cleanup", "shape"),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path();
+            let (repo, destination, old, new) = expansion_fixture(root);
+            let op = repo.record_switch_intent(&destination).unwrap();
+            let pending = repo.pending_switch().unwrap().unwrap();
+            let pos = pending
+                .plan
+                .changes
+                .iter()
+                .position(|(p, _)| p.as_str() == at)
+                .unwrap();
+            cut(root, op, phase, pos);
+            let present = repo.pending_switch().unwrap().is_some();
+            assert_eq!(present, !matches!(phase, "after-commit" | "cleanup"));
+            assert_eq!(
+                repo.current_branch().unwrap().as_str(),
+                if present { "main" } else { "expanded" }
+            );
+            assert_eq!(
+                repo.read_branch(&"main".parse().unwrap()).unwrap(),
+                Some(old)
+            );
+            assert_eq!(repo.read_branch(&destination).unwrap(), Some(new));
+            repo.apply_pending_switch(op).unwrap();
+            assert_eq!(repo.current_branch().unwrap(), destination);
+            assert_eq!(fs::read(root.join("shape/a")).unwrap(), b"exact text");
+            assert_eq!(
+                fs::read(root.join("shape/nested/run")).unwrap(),
+                b"#!/bin/sh\n"
+            );
+            assert_ne!(
+                fs::metadata(root.join("shape/nested/run"))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o111,
+                0
+            );
+            assert_eq!(fs::read(root.join("shape-")).unwrap(), b"ordinary add");
+            assert_eq!(fs::read(root.join("untouched")).unwrap(), b"keep");
+            assert!(!root.join(format!(".ravel/switch-{op}")).exists());
+            let back = repo.record_switch_intent(&"main".parse().unwrap()).unwrap();
+            repo.apply_pending_switch(back).unwrap();
+            assert_eq!(fs::read(root.join("shape")).unwrap(), b"old file");
+            assert_eq!(repo.current_branch().unwrap().as_str(), "main");
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn expansion_never_overwrites_dirty_or_newly_occupied_anchor() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let (repo, destination, _, _) = expansion_fixture(root);
+        fs::write(root.join("shape"), b"local edit").unwrap();
+        assert!(repo.record_switch_intent(&destination).is_err());
+        assert_eq!(fs::read(root.join("shape")).unwrap(), b"local edit");
+        fs::write(root.join("shape"), b"old file").unwrap();
+        let op = repo.record_switch_intent(&destination).unwrap();
+        cut(root, op, "directory-backup", 0);
+        fs::create_dir(root.join("shape")).unwrap();
+        fs::write(root.join("shape/foreign"), b"local foreign").unwrap();
+        assert!(repo.apply_pending_switch(op).is_err());
+        assert_eq!(
+            fs::read(root.join("shape/foreign")).unwrap(),
+            b"local foreign"
+        );
+        let backup = root.join(format!(".ravel/switch-{op}/old-0"));
+        assert_eq!(fs::read(backup).unwrap(), b"old file");
+        assert_eq!(repo.current_branch().unwrap().as_str(), "main");
+        fs::remove_file(root.join("shape/foreign")).unwrap();
+        fs::remove_dir(root.join("shape")).unwrap();
+        repo.apply_pending_switch(op).unwrap();
+        assert_eq!(fs::read(root.join("shape/a")).unwrap(), b"exact text");
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn expansion_rejects_new_leaf_with_identical_bytes_but_no_stage_identity() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let (repo, destination, _, _) = expansion_fixture(root);
+        let op = repo.record_switch_intent(&destination).unwrap();
+        let pending = repo.pending_switch().unwrap().unwrap();
+        let index = pending
+            .plan
+            .changes
+            .iter()
+            .position(|(p, _)| p.as_str() == "shape/a")
+            .unwrap();
+        cut(root, op, "directory-install", 0);
+        let leaf = root.join("shape/a");
+        fs::rename(&leaf, root.join("retained-file")).unwrap();
+        fs::write(&leaf, b"exact text").unwrap();
+        assert!(repo.apply_pending_switch(op).is_err());
+        assert_eq!(repo.current_branch().unwrap().as_str(), "main");
+        assert_eq!(fs::read(&leaf).unwrap(), b"exact text");
+        fs::remove_file(&leaf).unwrap();
+        let staged = root.join(format!(".ravel/switch-{op}/tree-new-{index}"));
+        fs::hard_link(&staged, &leaf).unwrap();
+        repo.apply_pending_switch(op).unwrap();
+        assert_eq!(fs::read(leaf).unwrap(), b"exact text");
+        assert_eq!(fs::read(root.join("retained-file")).unwrap(), b"exact text");
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn expansion_cancels_only_recognized_prepared_entries() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let (repo, destination, _, _) = expansion_fixture(root);
+        let op = repo.record_switch_intent(&destination).unwrap();
+        let pending = repo.pending_switch().unwrap().unwrap();
+        let index = pending
+            .plan
+            .changes
+            .iter()
+            .position(|(p, _)| p.as_str() == "shape/a")
+            .unwrap();
+        cut(root, op, "directory-stage-entry", index);
+        let foreign = root.join(format!(".ravel/switch-{op}/directory-0/foreign"));
+        fs::write(&foreign, b"do not remove").unwrap();
+        assert!(repo.cancel_prepared_switch(op).is_err());
+        assert_eq!(fs::read(&foreign).unwrap(), b"do not remove");
+        assert!(repo.pending_switch().unwrap().is_some());
+        fs::remove_file(foreign).unwrap();
+        assert!(repo.cancel_prepared_switch(op).unwrap());
+        assert_eq!(fs::read(root.join("shape")).unwrap(), b"old file");
+        assert!(!root.join(format!(".ravel/switch-{op}")).exists());
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    #[ignore = "requires an independently built older Ravel CLI"]
+    fn expansion_legacy_cli_cannot_apply_or_unlink_private_prepared_work() {
+        let legacy = std::env::var_os("RAVEL_LEGACY_SWITCH_CLI").unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let (repo, destination, _, _) = expansion_fixture(root);
+        let op = repo.record_switch_intent(&destination).unwrap();
+        let pending = repo.pending_switch().unwrap().unwrap();
+        let index = pending
+            .plan
+            .changes
+            .iter()
+            .position(|(p, _)| p.as_str() == "shape/a")
+            .unwrap();
+        cut(root, op, "directory-stage-entry", index);
+        let scratch = root.join(format!(".ravel/switch-{op}"));
+        let retained = scratch.join(format!("tree-new-{index}"));
+        let inode = std::os::unix::fs::MetadataExt::ino(&fs::metadata(&retained).unwrap());
+        for rejected in ["--resume", "--abort-prepared"] {
+            let result = Command::new(&legacy)
+                .arg("--at")
+                .arg(root)
+                .args(["switch", rejected])
+                .output()
+                .unwrap();
+            assert!(!result.status.success(), "{rejected}: {result:?}");
+            assert_eq!(fs::read(root.join("shape")).unwrap(), b"old file");
+            assert_eq!(fs::read(&retained).unwrap(), b"exact text");
+            assert_eq!(
+                std::os::unix::fs::MetadataExt::ino(&fs::metadata(&retained).unwrap()),
+                inode
+            );
+            assert!(repo.pending_switch().unwrap().is_some());
+        }
+        repo.apply_pending_switch(op).unwrap();
+        assert_eq!(fs::read(root.join("shape/a")).unwrap(), b"exact text");
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn collapse_keeps_the_exact_old_tree_until_recovery_publishes_the_file() {
+        for (phase, at) in [
+            ("stage-durable", "shape"),
+            ("applying", "shape"),
+            ("directory-backup", "shape"),
+            ("directory-install", "shape"),
+            ("before-commit", "shape"),
+            ("after-commit", "shape"),
+            ("directory-cleanup", "shape/a"),
+            ("cleanup", "shape"),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path();
+            let (repo, branch, old, new) = expansion_fixture(root);
+            let main = "main".parse().unwrap();
+            repo.apply_pending_switch(repo.record_switch_intent(&branch).unwrap())
+                .unwrap();
+            let op = repo.record_switch_intent(&main).unwrap();
+            let pending = repo.pending_switch().unwrap().unwrap();
+            let pos = pending
+                .plan
+                .changes
+                .iter()
+                .position(|(path, _)| path.as_str() == at)
+                .unwrap();
+            cut(root, op, phase, pos);
+            let published = matches!(phase, "after-commit" | "directory-cleanup" | "cleanup");
+            assert_eq!(
+                repo.current_branch().unwrap(),
+                if published {
+                    main.clone()
+                } else {
+                    branch.clone()
+                }
+            );
+            let saved = root.join(format!(".ravel/switch-{op}/directory-old-0"));
+            if matches!(
+                phase,
+                "directory-backup" | "directory-install" | "before-commit"
+            ) {
+                assert_eq!(fs::read(saved.join("a")).unwrap(), b"exact text");
+                assert_eq!(fs::read(saved.join("nested/run")).unwrap(), b"#!/bin/sh\n");
+            }
+            repo.apply_pending_switch(op).unwrap();
+            assert_eq!(fs::read(root.join("shape")).unwrap(), b"old file");
+            assert_eq!(fs::read(root.join("untouched")).unwrap(), b"keep");
+            assert!(!root.join(format!(".ravel/switch-{op}")).exists());
+            assert_eq!(repo.current_branch().unwrap(), main);
+            assert_eq!(repo.read_branch(&main).unwrap(), Some(old));
+            assert_eq!(repo.read_branch(&branch).unwrap(), Some(new));
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn collapse_rejects_untracked_directories_dirty_payloads_and_late_occupants() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let (repo, branch, _, _) = expansion_fixture(root);
+        let main = "main".parse().unwrap();
+        repo.apply_pending_switch(repo.record_switch_intent(&branch).unwrap())
+            .unwrap();
+        let foreign = root.join("shape/local");
+        fs::create_dir(&foreign).unwrap();
+        assert!(repo.record_switch_intent(&main).is_err());
+        assert!(repo.pending_switch().unwrap().is_none());
+        assert!(foreign.is_dir());
+        fs::remove_dir(foreign).unwrap();
+        let dirty = root.join("shape/a");
+        fs::write(&dirty, b"local dirty").unwrap();
+        assert!(repo.record_switch_intent(&main).is_err());
+        assert_eq!(fs::read(&dirty).unwrap(), b"local dirty");
+        fs::write(&dirty, b"exact text").unwrap();
+        let op = repo.record_switch_intent(&main).unwrap();
+        cut(root, op, "directory-backup", 0);
+        fs::write(root.join("shape"), b"newly occupied").unwrap();
+        assert!(repo.apply_pending_switch(op).is_err());
+        assert_eq!(fs::read(root.join("shape")).unwrap(), b"newly occupied");
+        assert_eq!(
+            fs::read(root.join(format!(".ravel/switch-{op}/directory-old-0/a"))).unwrap(),
+            b"exact text"
+        );
+        assert_eq!(repo.current_branch().unwrap(), branch);
+        fs::remove_file(root.join("shape")).unwrap();
+        repo.apply_pending_switch(op).unwrap();
+        assert_eq!(fs::read(root.join("shape")).unwrap(), b"old file");
     }
 
     #[test]
