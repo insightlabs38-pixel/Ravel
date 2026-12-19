@@ -1640,10 +1640,7 @@ fn diff(
     bounds: Option<(&ravel::selector::Revision, &ravel::selector::Revision)>,
     stat: bool,
 ) -> io::Result<()> {
-    use ravel::{
-        diff::{Comparison, DiffKind, DiffRow},
-        text_diff::{EditKind, TextKind},
-    };
+    use ravel::diff::{Comparison, DiffRow};
     let repo = repository_at(cli)?;
     let comparison = match bounds {
         Some((from, to)) => Comparison::Revisions(from, to),
@@ -1668,6 +1665,17 @@ fn diff(
         .map_err(io::Error::other)?;
         return writeln!(out);
     }
+    print_diff_rows(&mut out, rows)
+}
+
+pub(crate) fn print_diff_rows(
+    out: &mut impl Write,
+    rows: impl IntoIterator<Item = ravel::diff::DiffRow>,
+) -> io::Result<()> {
+    use ravel::{
+        diff::DiffKind,
+        text_diff::{EditKind, TextKind},
+    };
     for row in rows {
         let label = match row.kind {
             DiffKind::Add => "A",

@@ -35,6 +35,13 @@ pub(super) enum ChangeSetCommand {
     Validate {
         change_set: String,
     },
+    /// Review the frozen file changes at their exact published Project mounts.
+    Diff {
+        change_set: String,
+        /// Include bounded per-line edits in the review.
+        #[arg(long)]
+        patch: bool,
+    },
     Prepare {
         change_set: String,
         #[arg(long = "ref", default_value = "main")]
@@ -108,6 +115,37 @@ pub(super) fn run(
                     "Validated {} exact member revisions; no executable CI was run.",
                     result.members.len()
                 )
+            }
+        }
+        ChangeSetCommand::Diff { change_set, patch } => {
+            let review = p.diff_change_set(change_set, *patch)?;
+            if cli.json {
+                #[derive(serde::Serialize)]
+                struct Output<'a> {
+                    schema: u8,
+                    review: &'a ravel::change_sets::ChangeSetDiff,
+                }
+                serde_json::to_writer(
+                    &mut *out,
+                    &Output {
+                        schema: 1,
+                        review: &review,
+                    },
+                )
+                .map_err(io::Error::other)?;
+                writeln!(out)
+            } else {
+                writeln!(
+                    out,
+                    "{}: {} paths across {} exact component revisions.",
+                    review.name,
+                    review.paths,
+                    review.components.len()
+                )?;
+                for component in review.components {
+                    crate::print_diff_rows(out, component.paths)?;
+                }
+                Ok(())
             }
         }
         ChangeSetCommand::List { limit } => {

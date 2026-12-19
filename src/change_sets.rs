@@ -1,9 +1,11 @@
 //! Coordinated immutable Change revision selections over a published Snapshot.
 use crate::{
+    diff::DiffRow,
     object::ObjectId,
+    path::RepoPath,
     project::{Project, bindings},
     refs::BranchName,
-    repository::sql_error,
+    repository::{Repository, sql_error},
     selector::Revision,
     snapshot_identity::Snapshot,
     snapshots::{SnapshotIntent, SnapshotSelector, bound_repository},
@@ -12,7 +14,7 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::Serialize;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    io,
+    io::{self, Write},
 };
 use uuid::Uuid;
 
@@ -49,6 +51,45 @@ pub struct ChangeSet {
     pub operation: Option<Uuid>,
     pub published: Option<ObjectId>,
     pub members: Vec<Member>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ChangeSetDiff {
+    pub project: Uuid,
+    pub name: String,
+    pub selection: String,
+    pub base: String,
+    pub phase: SetPhase,
+    pub paths: usize,
+    pub patch: bool,
+    pub components: Vec<ChangeSetComponentDiff>,
+}
+#[derive(Debug, Serialize)]
+pub struct ChangeSetComponentDiff {
+    pub component: String,
+    pub component_id: Uuid,
+    pub mount: String,
+    pub repository: Uuid,
+    pub revision: String,
+    pub old_commit: String,
+    pub proposed_commit: String,
+    pub paths: Vec<DiffRow>,
+}
+
+struct ReviewBudget(usize);
+
+impl Write for ReviewBudget {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0 = self
+            .0
+            .checked_add(bytes.len())
+            .filter(|n| *n <= 32 << 20)
+            .ok_or_else(|| invalid("Change Set diff exceeds its combined response budget"))?;
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 impl Project {
@@ -191,25 +232,71 @@ impl Project {
             .ok_or_else(|| missing("Change Set base Snapshot does not exist"))?;
         let locations = bindings(&self.connection()?)?;
         for item in &set.members {
-            let pin = base.pins.iter().find(|pin| pin.component == item.component);
-            if !pin.is_some_and(|pin| {
-                pin.repository == item.repository && pin.commit == item.old_commit
-            }) {
-                return Err(invalid("Change Set base pin no longer matches"));
-            }
             let repo = bound_repository(&locations, item.component, item.repository)?;
-            let rev = repo.change_revision(item.revision)?;
-            if rev.change != item.change
-                || rev.base != item.old_commit
-                || rev.proposed != item.proposed_commit
-            {
-                return Err(invalid(
-                    "Change Set member differs from its immutable revision",
-                ));
-            }
-            repo.verify_commit_closure(rev.proposed)?;
+            validate_member(&base, item, &repo)?;
         }
         Ok(set)
+    }
+
+    /// Review exact recorded revisions under the pinned historical mount names.
+    /// Never stage files, prepare a proposal, or create CI evidence.
+    pub fn diff_change_set(&self, selector: &str, patch: bool) -> io::Result<ChangeSetDiff> {
+        let set = self.change_set(selector)?;
+        let base = self
+            .snapshot(set.base)?
+            .ok_or_else(|| missing("Change Set base Snapshot does not exist"))?;
+        let manifest = self.snapshot_manifest(base.manifest)?;
+        let locations = bindings(&self.connection()?)?;
+        let mut paths = 0;
+        let mut budget = ReviewBudget(0);
+        let mut components = Vec::with_capacity(set.members.len());
+        for item in &set.members {
+            let component = manifest
+                .manifest
+                .components
+                .iter()
+                .find(|c| c.id == item.component)
+                .ok_or_else(|| invalid("Change Set component is absent from its base manifest"))?;
+            let repo = bound_repository(&locations, item.component, item.repository)?;
+            validate_member(&base, item, &repo)?;
+            let mut rows = repo.diff_commit(Some(item.old_commit), item.proposed_commit, patch)?;
+            paths += rows.len();
+            if paths > 10_000 {
+                return Err(invalid("Change Set diff exceeds 10000 changed paths"));
+            }
+            let mount = &component.mount;
+            for row in &mut rows {
+                row.path = review_path(mount, &row.path)?;
+                row.prior_path = row
+                    .prior_path
+                    .as_deref()
+                    .map(|path| review_path(mount, path))
+                    .transpose()?;
+            }
+            let diff = ChangeSetComponentDiff {
+                component: component.name.clone(),
+                component_id: component.id,
+                mount: mount.clone(),
+                repository: item.repository,
+                revision: item.revision.to_string(),
+                old_commit: item.old_commit.to_string(),
+                proposed_commit: item.proposed_commit.to_string(),
+                paths: rows,
+            };
+            serde_json::to_writer(&mut budget, &diff).map_err(io::Error::other)?;
+            components.push(diff);
+        }
+        components.sort_unstable_by(|a, b| a.mount.cmp(&b.mount));
+        Ok(ChangeSetDiff {
+            project: self.info().id,
+            name: set.name,
+            selection: set.selection.to_string(),
+            base: set.base.to_string(),
+            phase: set.phase,
+            paths,
+            patch,
+            components,
+        })
     }
 
     pub fn prepare_change_set(
@@ -443,6 +530,29 @@ fn read(c: &Connection, project: Uuid, selector: &str) -> io::Result<ChangeSet> 
         published,
         members,
     })
+}
+
+fn validate_member(base: &Snapshot, item: &Member, repo: &Repository) -> io::Result<()> {
+    let pin = base.pins.iter().find(|pin| pin.component == item.component);
+    if !pin.is_some_and(|pin| pin.repository == item.repository && pin.commit == item.old_commit) {
+        return Err(invalid("Change Set base pin no longer matches"));
+    }
+    let rev = repo.change_revision(item.revision)?;
+    if rev.change != item.change
+        || rev.base != item.old_commit
+        || rev.proposed != item.proposed_commit
+    {
+        return Err(invalid(
+            "Change Set member differs from its immutable revision",
+        ));
+    }
+    repo.verify_commit_closure(rev.proposed)
+}
+
+fn review_path(mount: &str, path: &str) -> io::Result<String> {
+    let full = format!("{mount}/{path}");
+    full.parse::<RepoPath>().map_err(io::Error::other)?;
+    Ok(full)
 }
 
 fn selection_digest(project: Uuid, id: Uuid, base: ObjectId, members: &[Member]) -> ObjectId {

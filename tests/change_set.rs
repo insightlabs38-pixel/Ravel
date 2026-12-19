@@ -108,6 +108,49 @@ fn coordinated_publication_preserves_selected_revisions_and_untouched_component(
         cli(&root, &["project", "change-set", "validate", "batch"], true)["structural_validation"],
         "passed"
     );
+    fs::write(
+        lib.info().root.join("f"),
+        b"library dirty, never in frozen review",
+    )
+    .unwrap();
+    let pending_before = project.snapshot_intents(10).unwrap().len();
+    let review = cli(
+        &root,
+        &["project", "change-set", "diff", "batch", "--patch"],
+        true,
+    )["review"]
+        .clone();
+    assert_eq!(review["project"], project.info().id.to_string());
+    assert_eq!(review["phase"], "draft");
+    assert_eq!(review["paths"], 2);
+    assert_eq!(review["base"], first.snapshot.id.to_string());
+    assert_eq!(review["components"].as_array().unwrap().len(), 2);
+    for (index, (mount, revision, proposed, base, text)) in [
+        ("app", aa.id, aa.proposed, a0, "app v1"),
+        ("lib", ll.id, ll.proposed, l0, "lib v1"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let component = &review["components"][index];
+        assert_eq!(component["revision"], revision.to_string());
+        assert_eq!(component["old_commit"], base.to_string());
+        assert_eq!(component["proposed_commit"], proposed.to_string());
+        assert_eq!(component["paths"][0]["path"], format!("{mount}/f"));
+        let edits = &component["paths"][0]["text"]["edits"];
+        assert_eq!(edits[0]["text"], "original");
+        assert_eq!(edits[1]["text"], text);
+    }
+    let stats = cli(&root, &["project", "change-set", "diff", "batch"], true);
+    assert_eq!(
+        stats["review"]["components"][0]["paths"][0]["text"]["edits"],
+        serde_json::json!([])
+    );
+    assert_eq!(project.snapshot_intents(10).unwrap().len(), pending_before);
+    assert_eq!(
+        project.snapshot_ref(&main).unwrap(),
+        Some(first.snapshot.id)
+    );
     let prepared = cli(&root, &["project", "change-set", "prepare", "batch"], true);
     assert_eq!(prepared["change_set"]["phase"], "prepared");
     assert_eq!(
@@ -204,4 +247,25 @@ fn coordinated_publication_preserves_selected_revisions_and_untouched_component(
     );
     assert!(output.join("app/f").exists());
     assert_eq!(project.snapshots(10).unwrap().len(), 2);
+    project.remove_component("app").unwrap();
+    project
+        .add_component(
+            &app,
+            ComponentSpec {
+                name: "replacement".into(),
+                mount: "another/path".into(),
+                role: "source".into(),
+                requires: vec![],
+            },
+        )
+        .unwrap();
+    let old_mounts = cli(
+        &root,
+        &["project", "change-set", "diff", "batch", "--patch"],
+        true,
+    );
+    assert_eq!(old_mounts["review"]["phase"], "published");
+    assert_eq!(old_mounts["review"]["components"], review["components"]);
+    assert_eq!(old_mounts["review"]["selection"], review["selection"]);
+    assert_eq!(project.snapshot_ref(&main).unwrap(), Some(snap));
 }

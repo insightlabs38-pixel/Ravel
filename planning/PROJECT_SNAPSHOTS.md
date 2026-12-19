@@ -15,3 +15,5 @@ Inspect the intent with `project snapshot pending OPERATION`, then complete it w
 ## Independent Snapshot refs
 
 Use `ravel project snapshot refs` to list published pointers and `ravel project snapshot fork REVIEW --from EXISTING` to start a new line at an exact published Snapshot. It does not create another Snapshot, rerun CI, or edit a component. Existing names are never overwritten. A later advance of the fork is an ordinary proposal with independent expected-ref and validation checks.
+
+Before preparing a Change Set, run `ravel project change-set diff NAME` to inspect its frozen per-component changes under the historical Project mount names. Pass `--patch` when line edits are useful. The review binds the exact base Snapshot, selection ID and member revisions, even after a newer draft revision or a current manifest edit. It neither prepares nor publishes, never reads dirty working files, and is not CI evidence. Large/binary text retains the existing native diff limits; combined output fails rather than truncating across components.
