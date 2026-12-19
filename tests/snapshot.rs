@@ -1022,3 +1022,109 @@ fn project_bisect_selects_exact_multirepo_probe_and_preserves_flaky_evidence() {
     assert_eq!(flaky["status"], "flaky");
     assert!(flaky["next"].is_null());
 }
+
+#[test]
+fn project_sparse_export_uses_pinned_dependencies_and_never_reads_omitted_bindings() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let app_dir = directory(root, "app");
+    let library_dir = directory(root, "library");
+    let other_dir = directory(root, "other");
+    let app = Repository::initialize(&app_dir).unwrap();
+    let library = Repository::initialize(&library_dir).unwrap();
+    let other = Repository::initialize(&other_dir).unwrap();
+    native(&app, b"pinned app");
+    native(&library, b"pinned library");
+    native(&other, b"omitted");
+    let dir = directory(root, "project");
+    let p = Project::initialize(&dir, "sparse").unwrap();
+    let include = |repo: &Repository, name: &str, mount: &str, dependencies: Vec<String>| {
+        p.add_component(
+            repo,
+            ComponentSpec {
+                name: name.into(),
+                mount: mount.into(),
+                role: "source".into(),
+                requires: dependencies,
+            },
+        )
+        .unwrap()
+    };
+    let core = include(&library, "core", "libraries/core", vec![]);
+    let ui = include(&app, "ui", "apps/ui", vec!["core".into()]);
+    include(&other, "omitted", "elsewhere", vec![]);
+    let frozen = cli(&dir, &["project", "snapshot", "create"]);
+    let snapshot = frozen["snapshot"]["id"].as_str().unwrap();
+    cli(
+        &dir,
+        &[
+            "project",
+            "workspace",
+            "create",
+            "selected",
+            "--from",
+            snapshot,
+        ],
+    );
+    p.remove_component("ui").unwrap();
+    p.remove_component("core").unwrap();
+    fs::rename(&other_dir, root.join("omitted-away")).unwrap();
+    fs::rename(&library_dir, root.join("library-away")).unwrap();
+    fs::write(app_dir.join("f"), b"not staged").unwrap();
+    let only = root.join("only-ui");
+    let selected = cli(
+        &dir,
+        &[
+            "project",
+            "workspace",
+            "materialize",
+            "selected",
+            "--into",
+            only.to_str().unwrap(),
+            "--component",
+            "ui",
+        ],
+    );
+    let view = &selected["sparse_export"];
+    assert_eq!(view["snapshot"], snapshot);
+    assert_eq!(view["source_content"], frozen["snapshot"]["content"]);
+    assert_eq!(view["components"][0]["id"], ui.id.to_string());
+    assert_eq!(view["files"], 1);
+    assert_eq!(fs::read(only.join("apps/ui/f")).unwrap(), b"pinned app");
+    assert!(!only.join("libraries").exists());
+    assert!(!only.join("elsewhere").exists());
+
+    let with = root.join("with-dependencies");
+    let id = ui.id.to_string();
+    let args = [
+        "project",
+        "workspace",
+        "materialize",
+        "selected",
+        "--into",
+        with.to_str().unwrap(),
+        "--component",
+        &id,
+        "--include-dependencies",
+    ];
+    let missing = Command::new(env!("CARGO_BIN_EXE_ravel"))
+        .arg("--at")
+        .arg(&dir)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(!missing.status.success());
+    assert!(!with.exists());
+    fs::rename(root.join("library-away"), &library_dir).unwrap();
+    let selected = cli(&dir, &args);
+    let components = selected["sparse_export"]["components"].as_array().unwrap();
+    assert_eq!(components.len(), 2);
+    assert_eq!(components[0]["id"], ui.id.to_string());
+    assert_eq!(components[1]["id"], core.id.to_string());
+    assert_eq!(
+        fs::read(with.join("libraries/core/f")).unwrap(),
+        b"pinned library"
+    );
+    assert_eq!(fs::read(with.join("apps/ui/f")).unwrap(), b"pinned app");
+    assert!(!with.join("elsewhere").exists());
+}

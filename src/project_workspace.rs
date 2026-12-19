@@ -12,7 +12,11 @@ use crate::{
 };
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::Serialize;
-use std::{fs, io, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs, io,
+    path::Path,
+};
 use uuid::Uuid;
 
 #[derive(Debug)]
@@ -37,6 +41,20 @@ pub struct ProjectMaterialization {
     pub content: String,
     pub components: usize,
     pub files: usize,
+}
+#[derive(Debug, Serialize)]
+pub struct SparseProjectMaterialization {
+    pub snapshot: String,
+    pub source_content: String,
+    pub components: Vec<MaterializedComponent>,
+    pub files: usize,
+}
+#[derive(Debug, Serialize)]
+pub struct MaterializedComponent {
+    pub id: Uuid,
+    pub name: String,
+    pub mount: String,
+    pub commit: String,
 }
 impl Project {
     pub fn create_workspace(
@@ -200,6 +218,80 @@ impl Project {
         let snapshot = self.resolve_snapshot(source)?;
         self.materialize_exact(&snapshot, into)
     }
+    /// Export an explicit subset of one published source, never a live checkout.
+    pub fn materialize_components(
+        &self,
+        source: &SnapshotSelector,
+        picks: &[String],
+        dependencies: bool,
+        into: &Path,
+    ) -> io::Result<SparseProjectMaterialization> {
+        if picks.is_empty() || picks.len() > 1024 {
+            return Err(invalid("sparse export needs 1–1024 component selectors"));
+        }
+        let snapshot = self.resolve_snapshot(source)?;
+        let manifest = self.snapshot_manifest(snapshot.manifest)?.manifest;
+        let by_id: BTreeMap<_, _> = manifest.components.iter().map(|c| (c.id, c)).collect();
+        let by_name: BTreeMap<_, _> = manifest
+            .components
+            .iter()
+            .map(|c| (c.name.as_str(), c))
+            .collect();
+        let mut selected = BTreeSet::new();
+        for pick in picks {
+            let component = by_name
+                .get(pick.as_str())
+                .copied()
+                .or_else(|| {
+                    pick.parse::<Uuid>()
+                        .ok()
+                        .and_then(|id| by_id.get(&id).copied())
+                })
+                .ok_or_else(|| missing("sparse export component is not in the pinned manifest"))?;
+            if !selected.insert(component.id) {
+                return Err(invalid("sparse export repeats the same component"));
+            }
+        }
+        if dependencies {
+            let mut pending: Vec<_> = selected.iter().copied().collect();
+            while let Some(id) = pending.pop() {
+                let component = by_id
+                    .get(&id)
+                    .ok_or_else(|| missing("pinned component dependency is missing"))?;
+                for dependency in &component.requires {
+                    if selected.insert(*dependency) {
+                        pending.push(*dependency);
+                    }
+                }
+            }
+        }
+        let mut included = Vec::with_capacity(selected.len());
+        for pin in &snapshot.pins {
+            if selected.contains(&pin.component) {
+                let component = by_id
+                    .get(&pin.component)
+                    .ok_or_else(|| missing("pinned component is missing from manifest"))?;
+                included.push(MaterializedComponent {
+                    id: pin.component,
+                    name: component.name.clone(),
+                    mount: component.mount.clone(),
+                    commit: pin.commit.to_string(),
+                });
+            }
+        }
+        if included.len() != selected.len() {
+            return Err(invalid("sparse export selection has an unpinned component"));
+        }
+        included.sort_unstable_by(|a, b| a.mount.cmp(&b.mount));
+        let actual = self.materialize_with(&snapshot, into, Some(&selected))?;
+        Ok(SparseProjectMaterialization {
+            snapshot: actual.snapshot,
+            source_content: actual.content,
+            components: included,
+            files: actual.files,
+        })
+    }
+
     pub fn materialize_proposal(
         &self,
         operation: Uuid,
@@ -218,10 +310,22 @@ impl Project {
         snapshot: &Snapshot,
         into: &Path,
     ) -> io::Result<ProjectMaterialization> {
+        self.materialize_with(snapshot, into, None)
+    }
+
+    fn materialize_with(
+        &self,
+        snapshot: &Snapshot,
+        into: &Path,
+        chosen: Option<&BTreeSet<Uuid>>,
+    ) -> io::Result<ProjectMaterialization> {
         let manifest = self.snapshot_manifest(snapshot.manifest)?.manifest;
         let local = bindings(&self.connection()?)?;
         let mut ready: Vec<(Component, Repository, ObjectId)> = Vec::new();
         for pin in &snapshot.pins {
+            if chosen.is_some_and(|components| !components.contains(&pin.component)) {
+                continue;
+            }
             let component = manifest
                 .components
                 .iter()
@@ -243,6 +347,7 @@ impl Project {
         let marker = into.join(".ravel-project");
         crate::io::publish_new(&marker, b"Ravel Project materialization in progress.\n")?;
         let mut files = 0usize;
+        let components = ready.len();
         for (component, repo, commit) in ready {
             let mount = into.join(&component.mount);
             let cap = cap_std::fs::Dir::open_ambient_dir(into, cap_std::ambient_authority())?;
@@ -265,7 +370,7 @@ impl Project {
         Ok(ProjectMaterialization {
             snapshot: snapshot.id.to_string(),
             content: snapshot.content.to_string(),
-            components: snapshot.pins.len(),
+            components,
             files,
         })
     }

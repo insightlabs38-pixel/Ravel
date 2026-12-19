@@ -37,6 +37,10 @@ pub(super) enum WorkspaceCommand {
         name: Option<String>,
         #[arg(long)]
         into: PathBuf,
+        #[arg(long = "component")]
+        components: Vec<String>,
+        #[arg(long, requires = "components")]
+        include_dependencies: bool,
     },
 }
 pub(super) fn run(
@@ -104,8 +108,32 @@ pub(super) fn run(
                 Ok(())
             }
         }
-        WorkspaceCommand::Materialize { name, into } => {
+        WorkspaceCommand::Materialize {
+            name,
+            into,
+            components,
+            include_dependencies,
+        } => {
             let v = p.workspace(name.as_deref())?;
+            if !components.is_empty() {
+                let m = p.materialize_components(
+                    &SnapshotSelector::Id(v.snapshot),
+                    components,
+                    *include_dependencies,
+                    into,
+                )?;
+                return if cli.json {
+                    writeln!(out, "{}", json!({"schema":1,"sparse_export":m}))
+                } else {
+                    writeln!(
+                        out,
+                        "Exported {} selected component trees and {} files from {}.",
+                        m.components.len(),
+                        m.files,
+                        m.snapshot
+                    )
+                };
+            }
             let m = p.materialize_snapshot(&SnapshotSelector::Id(v.snapshot), into)?;
             if cli.json {
                 writeln!(out, "{}", json!({"schema":1,"materialized":m}))
