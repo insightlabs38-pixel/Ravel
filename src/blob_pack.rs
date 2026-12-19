@@ -60,7 +60,7 @@ impl BlobPack {
         destination: &Path,
     ) -> io::Result<(ObjectId, usize)> {
         let commit = repo.inspect_revision(source)?.id;
-        let blobs: Vec<_> = crate::bundle::closure_many(repo, &[commit])?
+        let blobs: Vec<_> = crate::bundle::closure_for_full_emission(repo, &[commit])?
             .into_iter()
             .filter_map(|(id, kind)| (kind == Kind::Blob).then_some(id))
             .collect();

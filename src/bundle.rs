@@ -41,7 +41,11 @@ impl Repository {
         into: &Path,
     ) -> io::Result<BundleReceipt> {
         let root = self.inspect_revision(revision)?.id;
-        let mut objects = closure(self, root)?;
+        let mut objects = if base.is_none() {
+            closure_for_full_emission(self, &[root])?
+        } else {
+            closure(self, root)?
+        };
         let base = base
             .map(|reference| self.inspect_revision(reference).map(|value| value.id))
             .transpose()?;
@@ -305,31 +309,38 @@ pub(crate) fn closure_many(
     repo: &Repository,
     roots: &[ObjectId],
 ) -> io::Result<BTreeMap<ObjectId, Kind>> {
-    closure_inventory(repo, roots, false)
+    closure_inventory(repo, roots, |id| repo.pool().blob_envelope(id))
 }
 
 pub(crate) fn closure_verified(
     repo: &Repository,
     root: ObjectId,
 ) -> io::Result<BTreeMap<ObjectId, Kind>> {
-    closure_inventory(repo, &[root], true)
+    closure_inventory(repo, &[root], |id| repo.pool().verify_blob(id))
+}
+
+/// Collect a typed inventory only for a provisional writer that fully verifies
+/// every selected Blob during emission, before publishing any destination.
+pub(crate) fn closure_for_full_emission(
+    repo: &Repository,
+    roots: &[ObjectId],
+) -> io::Result<BTreeMap<ObjectId, Kind>> {
+    closure_inventory(repo, roots, |_| Ok(()))
 }
 
 fn closure_inventory(
     repo: &Repository,
     roots: &[ObjectId],
-    deep: bool,
+    check_blob: impl FnMut(ObjectId) -> io::Result<()>,
 ) -> io::Result<BTreeMap<ObjectId, Kind>> {
     if roots.is_empty() || roots.len() > MAX_COUNT {
         return Err(invalid("bundle root count exceeds work limit"));
     }
     let mut values = BTreeMap::new();
-    // The ref verifier supplies the typed inventory while it checks file
-    // envelopes, queues and shared-tree depth. No parallel, shallow walker.
-    crate::verify::walk_with(
+    // All three callers share type, metadata, queue and tree-depth validation.
+    crate::verify::walk_with_blob_check(
         repo,
         roots.iter().map(|&id| (Kind::Commit, id)).collect(),
-        deep,
         |kind, id| match values.entry(id) {
             std::collections::btree_map::Entry::Vacant(entry) => {
                 entry.insert(kind);
@@ -340,6 +351,7 @@ fn closure_inventory(
                 Err(invalid("bundle contains inconsistent object kinds"))
             }
         },
+        check_blob,
     )?;
     Ok(values)
 }
@@ -533,6 +545,91 @@ mod inventory_benchmark {
                 .contains("depth 256")
         );
         assert!(baseline_inventory(&repo, &[exceeds, shallow]).is_err());
+    }
+
+    #[test]
+    #[ignore = "warm durable native emission timing"]
+    fn complete_emission_comparison() {
+        let parent = std::env::var_os("RAVEL_INVENTORY_BENCH_DIR").expect("benchmark parent");
+        let fixture = tempfile::tempdir_in(parent).unwrap();
+        let repo = Repository::initialize(fixture.path()).unwrap();
+        let person = Identity {
+            name: b"Fixture".to_vec(),
+            email: b"fixture@example.test".to_vec(),
+            seconds: 1,
+            offset_minutes: 0,
+        };
+        println!("records,bytes_per_record,round,shallow_then_emit_us,full_emission_us");
+        for (records, size) in [(4096u32, 1024usize), (128, 65536)] {
+            let mut payload = vec![0; size];
+            let mut tree = Vec::new();
+            for n in 0..records {
+                payload[..4].copy_from_slice(&n.to_le_bytes());
+                let child = repo
+                    .pool()
+                    .put_blob(payload.as_slice(), size as u64)
+                    .unwrap();
+                tree.push(TreeEntry {
+                    name: format!("file-{n:05}").into_bytes(),
+                    mode: Mode::File,
+                    child,
+                });
+            }
+            let root = repo
+                .pool()
+                .put_metadata(&MetadataObject::Tree(tree))
+                .unwrap();
+            let commit = repo
+                .pool()
+                .put_metadata(&MetadataObject::Commit(Commit {
+                    root,
+                    parents: vec![],
+                    author: person.clone(),
+                    committer: person.clone(),
+                    message: b"fixture".to_vec(),
+                }))
+                .unwrap();
+            let emit = |baseline: bool| {
+                let start = Instant::now();
+                let output = fixture.path().join("complete.ravel");
+                if baseline {
+                    let mut staged = tempfile::NamedTempFile::new_in(fixture.path()).unwrap();
+                    let objects = closure_many(&repo, &[commit]).unwrap();
+                    let mut writer = HashWriter::new(staged.as_file_mut());
+                    writer.write_all(MAGIC).unwrap();
+                    writer.write_all(repo.info().id.as_bytes()).unwrap();
+                    writer.write_all(&commit.0).unwrap();
+                    writer
+                        .write_all(&(objects.len() as u32).to_le_bytes())
+                        .unwrap();
+                    write_records(&repo, &objects, &mut writer, &mut 0).unwrap();
+                    let sum = writer.hash.finalize();
+                    staged.as_file_mut().write_all(sum.as_bytes()).unwrap();
+                    staged.as_file().sync_all().unwrap();
+                    staged.persist_noclobber(&output).unwrap();
+                    #[cfg(unix)]
+                    File::open(fixture.path()).unwrap().sync_all().unwrap();
+                } else {
+                    repo.write_bundle(&Revision::Commit(commit), &output)
+                        .unwrap();
+                }
+                let elapsed = start.elapsed().as_micros();
+                let data = fs::read(&output).unwrap();
+                fs::remove_file(output).unwrap();
+                (elapsed, blake3::hash(&data))
+            };
+            assert_eq!(emit(true).1, emit(false).1);
+            for round in 0..8 {
+                let (old, new) = if round % 2 == 0 {
+                    (emit(true), emit(false))
+                } else {
+                    let new = emit(false);
+                    (emit(true), new)
+                };
+                assert_eq!(old.1, new.1);
+                println!("{records},{size},{round},{},{}", old.0, new.0);
+            }
+        }
     }
 
     #[test]

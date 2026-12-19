@@ -170,7 +170,10 @@ fn write_bundle(
     for (repository, group) in &repos {
         let repo = bound_repository(bindings, group.component, *repository)?;
         group.verify(&repo)?;
-        let members = group.closure(&repo)?;
+        let members = bundle::closure_for_full_emission(
+            &repo,
+            &group.trees.keys().copied().collect::<Vec<_>>(),
+        )?;
         objects = budget(objects, members.len())?;
         out.write_all(repository.as_bytes())?;
         out.write_all(&(members.len() as u32).to_le_bytes())?;

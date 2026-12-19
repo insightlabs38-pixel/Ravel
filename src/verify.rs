@@ -373,8 +373,8 @@ pub(crate) fn walk_with(
     })
 }
 
-/// Retain the same graph validation while an explicit recovery caller verifies
-/// whether each exact Blob is intact locally or must be obtained from a donor.
+/// Keep graph validation identical when a caller verifies exact Blobs itself,
+/// either against recovery donors or while fully emitting a provisional archive.
 pub(crate) fn walk_with_blob_check(
     repo: &Repository,
     roots: Vec<(Kind, ObjectId)>,

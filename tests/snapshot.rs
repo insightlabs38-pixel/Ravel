@@ -440,6 +440,27 @@ fn project_bundle_restores_exact_snapshot_ancestry_from_independent_storage() {
             .any(|slice| slice == original_path)
     );
     assert_eq!(bytes, fs::read(repeat).unwrap());
+    let blob_id = dropped
+        .pool()
+        .put_blob(b"old library".as_slice(), 11)
+        .unwrap()
+        .to_string();
+    let blob = lib_path
+        .join(".ravel/pool/objects")
+        .join(&blob_id[..2])
+        .join(&blob_id[2..]);
+    let contents = fs::read(&blob).unwrap();
+    let mut corrupt = contents.clone();
+    *corrupt.last_mut().unwrap() ^= 1;
+    fs::write(&blob, corrupt).unwrap();
+    let unready = root.join("unready");
+    assert!(
+        p.write_snapshot_bundle(&SnapshotSelector::Id(second_id.parse().unwrap()), &unready)
+            .is_err()
+    );
+    assert!(!unready.exists());
+    fs::write(&blob, contents).unwrap();
+
     for source in [&app_path, &lib_path, &dir] {
         fs::rename(source, source.with_extension("away")).unwrap();
     }

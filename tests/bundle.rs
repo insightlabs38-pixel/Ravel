@@ -225,3 +225,66 @@ fn disposable_incremental_chain_requires_every_exact_predecessor() {
     assert!(!wrong_order.status.success(), "{wrong_order:?}");
     assert!(fs::read_dir(scratch).unwrap().next().is_none());
 }
+
+#[test]
+fn complete_native_writers_never_publish_missing_or_altered_ancestor_blob() {
+    let scratch = tempfile::tempdir().unwrap();
+    let root = scratch.path();
+    let repo = Repository::initialize(root).unwrap();
+    let who = Identity {
+        name: b"Fixture".to_vec(),
+        email: b"fixture@example.test".to_vec(),
+        seconds: 1,
+        offset_minutes: 0,
+    };
+    let main = "main".parse().unwrap();
+    let mut ids = Vec::new();
+    for data in [b"version one", b"version two"] {
+        ids.push(
+            repo.pool()
+                .put_blob(data.as_slice(), data.len() as u64)
+                .unwrap(),
+        );
+        fs::write(root.join("f"), data).unwrap();
+        repo.stage_files(vec!["f".parse().unwrap()]).unwrap();
+        repo.commit_staged(&main, who.clone(), data.to_vec())
+            .unwrap();
+    }
+    let hex = ids[0].to_string();
+    let blob = root
+        .join(".ravel/pool/objects")
+        .join(&hex[..2])
+        .join(&hex[2..]);
+    let original = fs::read(&blob).unwrap();
+    let mut altered = original.clone();
+    *altered.last_mut().unwrap() ^= 1;
+    for bytes in [&altered[..], &[]] {
+        if bytes.is_empty() {
+            fs::remove_file(&blob).unwrap();
+        } else {
+            fs::write(&blob, bytes).unwrap();
+            assert!(repo.verify(false).is_ok());
+        }
+        let before = fs::read_dir(root).unwrap().count();
+        let out = root.join("not-published");
+        assert!(repo.write_bundle(&Revision::Current, &out).is_err());
+        assert!(
+            ravel::blob_pack::BlobPack::write_revision(&repo, &Revision::Current, &out).is_err()
+        );
+        assert!(!out.exists());
+        assert_eq!(fs::read_dir(root).unwrap().count(), before);
+    }
+    fs::write(blob, original).unwrap();
+    assert!(
+        repo.write_bundle(&Revision::Current, &root.join("recovered.rv"))
+            .is_ok()
+    );
+    assert!(
+        ravel::blob_pack::BlobPack::write_revision(
+            &repo,
+            &Revision::Current,
+            &root.join("recovered.pack")
+        )
+        .is_ok()
+    );
+}
