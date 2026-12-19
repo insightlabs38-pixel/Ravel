@@ -108,6 +108,33 @@ impl Project {
         Ok(false)
     }
 
+    pub(crate) fn snapshot_comparison(
+        &self,
+        before: &SnapshotSelector,
+        after: &SnapshotSelector,
+    ) -> io::Result<crate::project_diff::Comparison> {
+        let mut c = self.connection()?;
+        let tx = c.transaction().map_err(sql_error)?;
+        let before = resolve_snapshot(&tx, before)?;
+        let after = resolve_snapshot(&tx, after)?;
+        let old_manifest = load_manifest(&tx, before.manifest)?;
+        let new_manifest = if before.manifest == after.manifest {
+            ManifestVersion {
+                id: old_manifest.id,
+                manifest: old_manifest.manifest.clone(),
+            }
+        } else {
+            load_manifest(&tx, after.manifest)?
+        };
+        Ok(crate::project_diff::Comparison {
+            before,
+            after,
+            old_manifest,
+            new_manifest,
+            bindings: bindings(&tx)?,
+        })
+    }
+
     pub(crate) fn exchange_selection(
         &self,
         selector: &SnapshotSelector,

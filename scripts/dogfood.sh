@@ -12,7 +12,7 @@ trap cleanup EXIT
 mkdir "$home/app" "$home/assets" "$home/project"
 json_path() {
     python3 -c 'import json,sys;value=json.load(sys.stdin)
-for name in sys.argv[1].split("."): value=value[name]
+for name in sys.argv[1].split("."): value=value[int(name)] if isinstance(value,list) else value[name]
 print(value)' "$1"
 }
 app="$home/app"
@@ -107,6 +107,11 @@ run="$(proposal_run "$proposal")"
 snapshot="$("$binary" --json --at "$project" project snapshot resume "$proposal" | json_path snapshot.id)"
 test "$("$binary" --json --at "$project" project change-set show coordinated | json_path change_set.published)" = "$snapshot"
 test "$snapshot" != "$baseline"
+published_diff="$("$binary" --json --at "$project" project snapshot diff "$baseline" "$snapshot" --patch)"
+test "$(json_path diff.to <<<"$published_diff")" = "$snapshot"
+test "$(json_path diff.paths.0.path <<<"$published_diff")" = 'app/page'
+test "$(json_path diff.paths.1.path <<<"$published_diff")" = 'assets/footer'
+
 test "$("$binary" --json --at "$app" query 'ancestors(@)' | json_path query.total)" = 1
 
 watch_run() {

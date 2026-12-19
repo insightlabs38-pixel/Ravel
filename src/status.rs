@@ -182,15 +182,23 @@ impl Repository {
         &self,
         tip: Option<ObjectId>,
     ) -> io::Result<BTreeMap<RepoPath, (Mode, ObjectId)>> {
-        let mut files = BTreeMap::new();
         let Some(tip) = tip else {
-            return Ok(files);
+            return Ok(BTreeMap::new());
         };
         let MetadataObject::Commit(commit) = self.pool().get_metadata(tip, Kind::Commit)? else {
             return invalid("expected the branch tip to be a Commit");
         };
-        let mut pending = vec![(String::new(), commit.root, 0_u16)];
-        let mut visited = 0;
+        let mut budget = MAX_PATHS;
+        self.tree_files_from_root(commit.root, &mut budget)
+    }
+
+    pub(crate) fn tree_files_from_root(
+        &self,
+        root: ObjectId,
+        budget: &mut usize,
+    ) -> io::Result<BTreeMap<RepoPath, (Mode, ObjectId)>> {
+        let mut files = BTreeMap::new();
+        let mut pending = vec![(String::new(), root, 0_u16)];
         while let Some((prefix, tree, depth)) = pending.pop() {
             if depth >= 256 {
                 return invalid("tree path exceeds depth limit");
@@ -199,10 +207,12 @@ impl Repository {
                 return invalid("expected Tree while enumerating commit");
             };
             for entry in tree {
-                visited += 1;
-                if visited > MAX_PATHS {
-                    return invalid("too many entries for an in-memory working status");
-                }
+                *budget = budget.checked_sub(1).ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "too many immutable tree entries for comparison",
+                    )
+                })?;
                 let name = std::str::from_utf8(&entry.name).map_err(|_| {
                     io::Error::new(
                         io::ErrorKind::InvalidData,

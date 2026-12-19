@@ -2029,3 +2029,130 @@ fn exact_project_backup_delta_reconstructs_and_restores_new_refs_without_source(
         2
     );
 }
+
+#[test]
+fn composed_snapshot_diff_reviews_exact_mounts_across_independent_pools() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path();
+    let app_path = directory(root, "app");
+    let lib_path = directory(root, "lib");
+    let idle_path = directory(root, "idle");
+    let app = Repository::initialize(&app_path).unwrap();
+    let lib = Repository::initialize(&lib_path).unwrap();
+    let idle = Repository::initialize(&idle_path).unwrap();
+    let main = "main".parse().unwrap();
+    let who = Identity {
+        name: b"Review".to_vec(),
+        email: b"fixture@example.test".to_vec(),
+        seconds: 1,
+        offset_minutes: 0,
+    };
+    let portable = b"move this unchanged between the two pools\n";
+    fs::write(app_path.join("moved"), portable).unwrap();
+    app.stage_files(vec!["moved".parse().unwrap()]).unwrap();
+    native(&app, b"line one\nold line\n");
+    native(&lib, b"unchanged library\n");
+    native(&idle, b"missing by review time\n");
+    let project_path = directory(root, "project");
+    let project = Project::initialize(&project_path, "snapshot-diff").unwrap();
+    add(&project, &app, "app");
+    add(&project, &idle, "idle");
+    project
+        .add_component(
+            &lib,
+            ComponentSpec {
+                name: "lib".into(),
+                mount: "libraries/lib".into(),
+                role: "library".into(),
+                requires: vec![],
+            },
+        )
+        .unwrap();
+    let old = cli(&project_path, &["project", "snapshot", "create"])["snapshot"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    cli(
+        &project_path,
+        &["project", "snapshot", "fork", "old", "--from", &old],
+    );
+
+    app.stage_removals(&main, vec!["moved".parse().unwrap()])
+        .unwrap();
+    native(&app, b"line one\nnew line\n");
+    fs::write(lib_path.join("renamed"), portable).unwrap();
+    lib.stage_files(vec!["renamed".parse().unwrap()]).unwrap();
+    lib.commit_staged(&main, who, b"move into library".to_vec())
+        .unwrap();
+    let newer = cli(
+        &project_path,
+        &[
+            "project", "snapshot", "create", "--pin", "app=@", "--pin", "lib=@",
+        ],
+    )["snapshot"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    fs::rename(&idle_path, idle_path.with_extension("away")).unwrap();
+    fs::write(app_path.join("f"), b"working edit only\n").unwrap();
+    fs::write(lib_path.join("random"), b"ignored\n").unwrap();
+    let args = ["project", "snapshot", "diff", "old", "main", "--patch"];
+    let v = cli(&project_path, &args);
+    let change = &v["diff"];
+    assert_eq!(change["from"], old);
+    assert_eq!(change["to"], newer);
+    assert_ne!(change["from_content"], change["to_content"]);
+    let rows = change["paths"].as_array().unwrap();
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert_eq!(rows[0]["path"], "app/f");
+    assert_eq!(rows[0]["kind"], "modify");
+    assert_eq!(rows[0]["text"]["edits"][0]["text"], "old line\n");
+    assert_eq!(rows[0]["text"]["edits"][1]["text"], "new line\n");
+    assert_eq!(rows[1]["kind"], "rename");
+    assert_eq!(rows[1]["prior_path"], "app/moved");
+    assert_eq!(rows[1]["path"], "libraries/lib/renamed");
+    assert_eq!(rows[1]["before"], rows[1]["after"]);
+
+    let reverse = cli(
+        &project_path,
+        &["project", "snapshot", "diff", &newer, &old],
+    );
+    assert_eq!(
+        reverse["diff"]["paths"][1]["prior_path"],
+        "libraries/lib/renamed"
+    );
+    assert_eq!(reverse["diff"]["paths"][1]["path"], "app/moved");
+    let empty = cli(
+        &project_path,
+        &["project", "snapshot", "diff", &newer, &newer],
+    );
+    assert_eq!(empty["diff"]["paths"], serde_json::json!([]));
+    project.remove_component("lib").unwrap();
+    add(&project, &lib, "different");
+    assert_eq!(cli(&project_path, &args), v);
+
+    let hex = rows[1]["before"].as_str().unwrap();
+    let old_blob = app_path
+        .join(".ravel/pool/objects")
+        .join(&hex[..2])
+        .join(&hex[2..]);
+    let original = fs::read(&old_blob).unwrap();
+    let mut corrupt = original.clone();
+    *corrupt.last_mut().unwrap() ^= 1;
+    fs::write(&old_blob, corrupt).unwrap();
+    let bad = Command::new(env!("CARGO_BIN_EXE_ravel"))
+        .arg("--at")
+        .arg(&project_path)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(!bad.status.success());
+    assert!(bad.stdout.is_empty());
+    fs::write(old_blob, original).unwrap();
+    assert_eq!(cli(&project_path, &args), v);
+    assert_eq!(
+        project.snapshot_ref(&main).unwrap(),
+        Some(newer.parse().unwrap())
+    );
+}

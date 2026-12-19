@@ -179,64 +179,14 @@ impl Repository {
     where
         I: Iterator<Item = (&'a RepoPath, Option<Node>, Option<Node>)>,
     {
-        let mut removed = BTreeMap::new();
-        let mut added = BTreeMap::new();
-        for (path, before, after) in pairs() {
-            match (before, after) {
-                (Some(node), None) => unique(&mut removed, node, path),
-                (None, Some(node)) => unique(&mut added, node, path),
-                _ => (),
-            }
-        }
-        for (path, before, after) in pairs() {
-            if before == after {
-                continue;
-            }
-            if let Some(node) = before.filter(|_| after.is_none()) {
-                let key = (node.0 as u8, node.1);
-                if let (Some(Some(_)), Some(Some(_))) = (removed.get(&key), added.get(&key)) {
-                    continue;
-                }
-            }
-            if let Some(node) = after.filter(|_| before.is_none()) {
-                let key = (node.0 as u8, node.1);
-                if let (Some(Some(prior)), Some(Some(_))) = (removed.get(&key), added.get(&key)) {
-                    // A rename is byte-and-mode exact, never inferred from a partial ID.
-                    self.pool().verify_blob(node.1)?;
-                    let mut entry = row(path, Some(node), Some(node), DiffKind::Rename, None);
-                    entry.prior_path = Some(prior.as_str().to_owned());
-                    report.push(entry)?;
-                    continue;
-                }
-            }
-            let kind = match (before, after) {
-                (None, Some(_)) => DiffKind::Add,
-                (Some(_), None) => DiffKind::Delete,
-                _ => DiffKind::Modify,
-            };
-            let text = if let (Some(old), Some(new)) = (before, after) {
-                if old.1 == new.1 {
-                    self.pool().verify_blob(old.1)?;
-                    compare_lines(Some(b""), Some(b""), false)
-                } else {
-                    let a = self.content(old.1)?;
-                    let b = self.content(new.1)?;
-                    compare_lines(a.as_deref(), b.as_deref(), with_edits)
-                }
-            } else {
-                let a = match before {
-                    Some(node) => self.content(node.1)?,
-                    None => Some(Vec::new()),
-                };
-                let b = match after {
-                    Some(node) => self.content(node.1)?,
-                    None => Some(Vec::new()),
-                };
-                compare_lines(a.as_deref(), b.as_deref(), with_edits)
-            };
-            report.push(row(path, before, after, kind, Some(text)))?;
-        }
-        Ok(())
+        compare_pairs(
+            pairs,
+            with_edits,
+            report,
+            |_, _, id| self.content(id),
+            |_, _, id| self.pool().verify_blob(id),
+            false,
+        )
     }
 
     pub(crate) fn content(&self, id: ObjectId) -> io::Result<Option<Vec<u8>>> {
@@ -246,6 +196,107 @@ impl Repository {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum Side {
+    Before,
+    After,
+}
+
+pub(crate) fn diff_composed_maps(
+    old: &Files,
+    new: &Files,
+    with_edits: bool,
+    content: impl Fn(Side, &RepoPath, ObjectId) -> io::Result<Option<Vec<u8>>>,
+    verify: impl Fn(Side, &RepoPath, ObjectId) -> io::Result<()>,
+) -> io::Result<Vec<DiffRow>> {
+    let mut report = Report::default();
+    compare_pairs(
+        || ordered_files(old, new),
+        with_edits,
+        &mut report,
+        content,
+        verify,
+        true,
+    )?;
+    Ok(report.rows)
+}
+
+fn compare_pairs<'a, I>(
+    pairs: impl Fn() -> I,
+    with_edits: bool,
+    report: &mut Report,
+    content: impl Fn(Side, &RepoPath, ObjectId) -> io::Result<Option<Vec<u8>>>,
+    verify: impl Fn(Side, &RepoPath, ObjectId) -> io::Result<()>,
+    separate_sources: bool,
+) -> io::Result<()>
+where
+    I: Iterator<Item = (&'a RepoPath, Option<Node>, Option<Node>)>,
+{
+    let mut removed = BTreeMap::new();
+    let mut added = BTreeMap::new();
+    for (path, before, after) in pairs() {
+        match (before, after) {
+            (Some(node), None) => unique(&mut removed, node, path),
+            (None, Some(node)) => unique(&mut added, node, path),
+            _ => (),
+        }
+    }
+    for (path, before, after) in pairs() {
+        if before == after {
+            continue;
+        }
+        if let Some(node) = before.filter(|_| after.is_none()) {
+            let key = (node.0 as u8, node.1);
+            if let (Some(Some(_)), Some(Some(_))) = (removed.get(&key), added.get(&key)) {
+                continue;
+            }
+        }
+        if let Some(node) = after.filter(|_| before.is_none()) {
+            let key = (node.0 as u8, node.1);
+            if let (Some(Some(prior)), Some(Some(_))) = (removed.get(&key), added.get(&key)) {
+                // A rename is byte-and-mode exact, never inferred from a partial ID.
+                verify(Side::Before, prior, node.1)?;
+                if separate_sources {
+                    verify(Side::After, path, node.1)?;
+                }
+                let mut entry = row(path, Some(node), Some(node), DiffKind::Rename, None);
+                entry.prior_path = Some(prior.as_str().to_owned());
+                report.push(entry)?;
+                continue;
+            }
+        }
+        let kind = match (before, after) {
+            (None, Some(_)) => DiffKind::Add,
+            (Some(_), None) => DiffKind::Delete,
+            _ => DiffKind::Modify,
+        };
+        let text = if let (Some(old), Some(new)) = (before, after) {
+            if old.1 == new.1 {
+                verify(Side::Before, path, old.1)?;
+                if separate_sources {
+                    verify(Side::After, path, new.1)?;
+                }
+                compare_lines(Some(b""), Some(b""), false)
+            } else {
+                let a = content(Side::Before, path, old.1)?;
+                let b = content(Side::After, path, new.1)?;
+                compare_lines(a.as_deref(), b.as_deref(), with_edits)
+            }
+        } else {
+            let a = match before {
+                Some(node) => content(Side::Before, path, node.1)?,
+                None => Some(Vec::new()),
+            };
+            let b = match after {
+                Some(node) => content(Side::After, path, node.1)?,
+                None => Some(Vec::new()),
+            };
+            compare_lines(a.as_deref(), b.as_deref(), with_edits)
+        };
+        report.push(row(path, before, after, kind, Some(text)))?;
+    }
+    Ok(())
+}
 fn unique<'a>(
     map: &mut BTreeMap<(u8, ObjectId), Option<&'a RepoPath>>,
     key: Node,

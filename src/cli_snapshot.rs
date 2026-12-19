@@ -76,6 +76,14 @@ pub(super) enum SnapshotCommand {
         #[arg(long, default_value_t = 50)]
         limit: usize,
     },
+    /// Compare files across the exact composed trees of published Snapshots.
+    Diff {
+        from: SnapshotSelector,
+        to: SnapshotSelector,
+        /// Include bounded per-line edits.
+        #[arg(long)]
+        patch: bool,
+    },
     /// Compare exact histories, pins and effective content identities.
     Compare {
         left: SnapshotSelector,
@@ -264,6 +272,34 @@ pub(super) fn run(
                     writeln!(out, "{} ({} components)", value.id, value.pins.len())?;
                 }
                 Ok(())
+            }
+        }
+        SnapshotCommand::Diff { from, to, patch } => {
+            let result = project.diff_snapshots(from, to, *patch)?;
+            if cli.json {
+                #[derive(serde::Serialize)]
+                struct Output {
+                    schema: u8,
+                    diff: ravel::project_diff::SnapshotDiff,
+                }
+                serde_json::to_writer(
+                    &mut *out,
+                    &Output {
+                        schema: 1,
+                        diff: result,
+                    },
+                )
+                .map_err(io::Error::other)?;
+                writeln!(out)
+            } else {
+                writeln!(
+                    out,
+                    "{} -> {} ({} changed paths)",
+                    result.from,
+                    result.to,
+                    result.paths.len()
+                )?;
+                crate::print_diff_rows(out, result.paths)
             }
         }
         SnapshotCommand::Compare { left, right } => {
