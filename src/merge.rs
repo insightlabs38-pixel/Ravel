@@ -100,7 +100,7 @@ pub struct CherryPickPlan {
     pub changed: Vec<RepoPath>,
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[derive(Debug)]
 pub struct PreparedMerge {
     pub kind: MergeKind,
@@ -108,7 +108,7 @@ pub struct PreparedMerge {
     pub operation: Option<uuid::Uuid>,
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[derive(Debug)]
 pub enum StartedMerge {
     Ready(PreparedMerge),
@@ -453,7 +453,7 @@ impl Repository {
 
     /// Prepare merge publication without rewriting working files. A
     /// zero-file ref advancement can complete in this metadata transaction.
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub fn prepare_merge(
         &self,
         target: &Revision,
@@ -462,7 +462,7 @@ impl Repository {
         self.prepare_planned_merge(self.plan_merge(target)?, metadata, None)
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub fn start_merge(
         &self,
         target: &Revision,
@@ -478,7 +478,7 @@ impl Repository {
         }
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub fn prepare_resolved_merge(
         &self,
         operation: uuid::Uuid,
@@ -528,7 +528,7 @@ impl Repository {
         self.prepare_planned_merge(plan, Some(metadata), Some(operation))
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     fn prepare_planned_merge(
         &self,
         plan: MergePlan,

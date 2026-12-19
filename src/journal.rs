@@ -33,7 +33,7 @@ impl Repository {
         self.persist_plan(plan, None)
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub(crate) fn record_advance_intent(
         &self,
         origin: &BranchName,
@@ -44,7 +44,7 @@ impl Repository {
         self.record_advance_locked(origin, old_tip, new_tip, None, None)
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub(crate) fn record_advance_locked(
         &self,
         origin: &BranchName,
@@ -76,7 +76,7 @@ impl Repository {
         )
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     fn record_advance_with(
         &self,
         origin: &BranchName,
@@ -134,6 +134,8 @@ impl Repository {
             replay,
             replay_choices,
         };
+        #[cfg(windows)]
+        self.validate_windows_checkout(&plan)?;
         self.persist_plan(plan, merge)
     }
 

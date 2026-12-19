@@ -8,6 +8,8 @@ on:
       - 'src/local_project_remote.rs'
       - 'src/checkout.rs'
       - 'tests/checkout_portable.rs'
+      - 'src/merge.rs'
+      - 'tests/merge_portable.rs'
   workflow_dispatch:
 permissions:
   contents: read

@@ -1425,9 +1425,9 @@ fn merge(cli: &Cli, args: &MergeArgs) -> io::Result<()> {
         }
         return Ok(());
     }
-    #[cfg(unix)]
-    return merge_unix(cli, args, &repo);
-    #[cfg(not(unix))]
+    #[cfg(any(unix, windows))]
+    return merge_worktree(cli, args, &repo);
+    #[cfg(not(any(unix, windows)))]
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
         "only merge preview is supported on this platform",
@@ -1441,8 +1441,8 @@ fn merge_conflict_json(c: &ravel::merge::Conflict) -> serde_json::Value {
     json!({"path":c.path.as_str(),"kind":c.kind,"base":node(c.base),"ours":node(c.ours),"theirs":node(c.theirs)})
 }
 
-#[cfg(unix)]
-fn merge_unix(cli: &Cli, args: &MergeArgs, repo: &Repository) -> io::Result<()> {
+#[cfg(any(unix, windows))]
+fn merge_worktree(cli: &Cli, args: &MergeArgs, repo: &Repository) -> io::Result<()> {
     use ravel::{merge::StartedMerge, merge_state::Choice};
     let draft = repo.pending_merge()?;
     let intent = repo.pending_switch()?.filter(|p| {
@@ -1563,6 +1563,13 @@ fn merge_unix(cli: &Cli, args: &MergeArgs, repo: &Repository) -> io::Result<()> 
         );
     }
     if let Some(path) = &args.resolve_file {
+        #[cfg(windows)]
+        if args.executable {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "Windows merge cannot install executable-mode conflict files",
+            ));
+        }
         let draft = draft
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no merge conflict draft"))?;
         let source = args.using.as_ref().expect("clap requires --using");
@@ -1647,7 +1654,7 @@ fn merge_unix(cli: &Cli, args: &MergeArgs, repo: &Repository) -> io::Result<()> 
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn merge_action(cli: &Cli, operation: uuid::Uuid, action: &str) -> io::Result<()> {
     let mut out = io::stdout().lock();
     if cli.json {
@@ -1661,7 +1668,7 @@ fn merge_action(cli: &Cli, operation: uuid::Uuid, action: &str) -> io::Result<()
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn merge_identity(args: &MergeArgs) -> io::Result<Option<(ravel::format::Identity, Vec<u8>)>> {
     args.message
         .as_ref()
@@ -1674,7 +1681,7 @@ fn merge_identity(args: &MergeArgs) -> io::Result<Option<(ravel::format::Identit
         .transpose()
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn apply_merge(
     cli: &Cli,
     repo: &Repository,
@@ -1691,13 +1698,13 @@ fn apply_merge(
     merge_result(cli, kind, prepared.resulting_commit, prepared.operation)
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn apply_merge_files(repo: &Repository, operation: uuid::Uuid) -> io::Result<()> {
     repo.apply_pending_switch(operation).map_err(|err|io::Error::new(err.kind(),format!(
         "merge {operation}: {err}; inspect with merge --pending or retry with merge --continue")))
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn merge_result(
     cli: &Cli,
     kind: &str,

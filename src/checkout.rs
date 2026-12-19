@@ -32,10 +32,10 @@ impl Repository {
         &self,
         plan: &crate::workspace::SwitchPlan,
     ) -> io::Result<()> {
-        if plan.advances_branch() || plan.replay_source().is_some() {
+        if plan.reversal_kind().is_some() || plan.replay_source().is_some() {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
-                "this advancing Windows worktree journal needs a supported executor",
+                "Windows replay or operation reversal still needs a supported executor",
             ));
         }
         let root = Dir::open_ambient_dir(&self.info().root, ambient_authority())?;
@@ -1360,5 +1360,42 @@ mod windows_tests {
         assert!(repo.pending_switch().unwrap().is_none());
         assert_eq!(fs::read(exact).unwrap(), b"later exact bytes");
         assert_eq!(repo.current_branch().unwrap().as_str(), "main");
+    }
+    #[test]
+    fn windows_fast_forward_merge_finishes_exactly_after_a_worktree_cut() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (repo, before, after, branch) = fixture(tmp.path());
+        repo.apply_pending_switch(repo.record_switch_intent(&branch).unwrap())
+            .unwrap();
+        assert_eq!(repo.read_branch(&branch).unwrap(), Some(before));
+        let prepared = repo
+            .prepare_merge(&crate::selector::Revision::Commit(after), None)
+            .unwrap();
+        let op = prepared.operation.unwrap();
+        let cut = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "checkout::windows_tests::native_windows_checkout_cut_child",
+            ])
+            .env("RAVEL_WINDOWS_SWITCH_CUT_ROOT", tmp.path())
+            .env("RAVEL_WINDOWS_SWITCH_CUT_OP", op.to_string())
+            .env("RAVEL_WINDOWS_SWITCH_CUT_PHASE", "backup")
+            .status()
+            .unwrap();
+        assert_eq!(cut.code(), Some(89));
+        let reopened = Repository::open(tmp.path()).unwrap();
+        assert_eq!(reopened.read_branch(&branch).unwrap(), Some(before));
+        reopened.apply_pending_switch(op).unwrap();
+        reopened.cleanup_completed_switch(op).unwrap();
+        assert_eq!(reopened.read_branch(&branch).unwrap(), Some(after));
+        assert_eq!(
+            reopened.read_branch(&"main".parse().unwrap()).unwrap(),
+            Some(after)
+        );
+        assert_eq!(
+            fs::read(tmp.path().join("tracked")).unwrap(),
+            b"later exact bytes"
+        );
+        reopened.verify(true).unwrap();
     }
 }
