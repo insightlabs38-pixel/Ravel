@@ -554,6 +554,54 @@ fn release_signature_binds_service_policy_and_exact_run_even_for_equal_artifacts
         status.serving.is_none(),
         "authorization is not server activation"
     );
+    let policy_path = tmp.path().join("trusted.toml");
+    let public_hex = fs::read_to_string(&public).unwrap();
+    let write_policy =
+        |scope| {
+            fs::write(&policy_path, format!(
+        "schema=1\n[[keys]]\npublic='{}'\nscopes=['{scope}']\nkinds=['project_release']\n",
+        public_hex.trim(),
+    )).unwrap()
+        };
+    assert!(
+        rollout(&["init", "policy-web", "--port", "48980"])
+            .status
+            .success()
+    );
+    let promote_policy = || {
+        rollout(&[
+            "promote-signed",
+            "policy-web",
+            policy.to_str().unwrap(),
+            "--snapshot",
+            &snapshot.id.to_string(),
+            "--run",
+            &one.to_string(),
+            "--trust",
+            policy_path.to_str().unwrap(),
+            "--signature",
+            envelope.to_str().unwrap(),
+        ])
+    };
+    write_policy(uuid::Uuid::new_v4());
+    assert!(!promote_policy().status.success());
+    assert!(
+        project
+            .rollout_status("policy-web")
+            .unwrap()
+            .desired
+            .is_none()
+    );
+    write_policy(project.info().id);
+    let permitted = promote_policy();
+    assert!(permitted.status.success(), "{permitted:?}");
+    assert!(
+        project
+            .rollout_status("policy-web")
+            .unwrap()
+            .desired
+            .is_some()
+    );
     let published = status.desired.unwrap();
     let proof = tmp.path().join("generation.signature.json");
     let result = command(&[
@@ -717,4 +765,64 @@ fn signed_tag_is_exact_for_its_name_and_survives_named_repository_recovery() {
     ravel::repository_archive::restore_refs(&archive, &restored).unwrap();
     assert!(verify(&restored, "release/v1").status.success());
     assert!(!verify(&restored, "other/v1").status.success());
+}
+
+#[test]
+fn trust_policy_distinguishes_unknown_revoked_wrong_scope_and_invalid_signature() {
+    use std::fs;
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("trust.toml");
+    let author = SigningKey::from_bytes(&[51; 32]);
+    let unrelated = SigningKey::from_bytes(&[52; 32]);
+    let scope = Uuid::new_v4();
+    let expected = Statement::new(SubjectKind::Commit, scope, blob_id(b"exact"));
+    let envelope = signing::sign(&author, expected.clone()).unwrap();
+    let key_line = |key: &SigningKey| {
+        use std::fmt::Write;
+        let mut hex = String::with_capacity(64);
+        for byte in key.verifying_key().as_bytes() {
+            write!(&mut hex, "{byte:02x}").unwrap();
+        }
+        hex
+    };
+    let use_policy = |key: &SigningKey, scope: Uuid, kind: &str, revoked: bool| {
+        fs::write(&path, format!(
+            "schema=1\n[[keys]]\npublic='{}'\nscopes=['{scope}']\nkinds=['{kind}']\nrevoked={revoked}\n",
+            key_line(key),
+        )).unwrap();
+        signing::TrustPolicy::read(&path).unwrap()
+    };
+    let wrong = use_policy(&unrelated, scope, "commit", false)
+        .verify(&envelope, &expected)
+        .unwrap_err();
+    assert!(wrong.to_string().contains("unknown"));
+    let revoked = use_policy(&author, scope, "commit", true)
+        .verify(&envelope, &expected)
+        .unwrap_err();
+    assert!(revoked.to_string().contains("revoked"));
+    let other_scope = use_policy(&author, Uuid::new_v4(), "commit", false)
+        .verify(&envelope, &expected)
+        .unwrap_err();
+    assert!(other_scope.to_string().contains("not authorized"));
+    let other_kind = use_policy(&author, scope, "project_snapshot", false)
+        .verify(&envelope, &expected)
+        .unwrap_err();
+    assert!(other_kind.to_string().contains("not authorized"));
+    let authorized = use_policy(&author, scope, "commit", false);
+    assert!(authorized.verify(&envelope, &expected).is_ok());
+    let mut damaged = envelope.clone();
+    let replacement = if damaged.signature.starts_with('0') {
+        "1"
+    } else {
+        "0"
+    };
+    damaged.signature.replace_range(..1, replacement);
+    assert_eq!(
+        authorized.verify(&damaged, &expected).unwrap_err().kind(),
+        std::io::ErrorKind::InvalidData
+    );
+    let text = fs::read_to_string(&path).unwrap();
+    let (_, rule) = text.split_once("[[keys]]").unwrap();
+    fs::write(&path, format!("{text}[[keys]]{rule}")).unwrap();
+    assert!(signing::TrustPolicy::read(&path).is_err());
 }

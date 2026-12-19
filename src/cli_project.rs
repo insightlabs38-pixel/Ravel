@@ -224,7 +224,7 @@ pub(super) enum RolloutCommand {
     Unfollow {
         name: String,
     },
-    /// Promote only after verifying the exact release against an independently trusted key.
+    /// Promote only after verifying the exact release against an explicit key or local trust policy.
     #[cfg(feature = "signing")]
     PromoteSigned {
         name: String,
@@ -235,10 +235,8 @@ pub(super) enum RolloutCommand {
         run: uuid::Uuid,
         #[arg(long)]
         expect: Option<uuid::Uuid>,
-        #[arg(long)]
-        public: PathBuf,
-        #[arg(long)]
-        signature: PathBuf,
+        #[command(flatten)]
+        verifier: crate::cli_signature::VerifierArgs,
     },
     Rollback {
         name: String,
@@ -538,16 +536,12 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
                 snapshot,
                 run,
                 expect,
-                public,
-                signature,
+                verifier,
             } => {
                 let bytes = ravel::io::read_bounded(File::open(input)?, 64 << 10)?;
                 let text = std::str::from_utf8(&bytes).map_err(io::Error::other)?;
                 let spec = ravel::project_release::ReleaseSpec::parse(text)?;
-                let trusted = ravel::signing::read_public(public)?;
-                let signature = ravel::signing::DetachedSignature::read(signature)?;
-                let verified =
-                    project.verify_signed_release(snapshot, *run, &spec, &signature, &trusted)?;
+                let verified = verifier.verify_release(&project, snapshot, *run, &spec)?;
                 let generation = project.rollout_promote_verified(name, *expect, verified)?;
                 print_generation(cli, &mut out, &generation)
             }

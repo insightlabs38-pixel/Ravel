@@ -10,7 +10,7 @@ ravel signature verify-commit EXACT_COMMIT --public signer.pub --signature commi
 
 Use `sign-snapshot` and `verify-snapshot` inside a Project for published Snapshot identities. Private key generation and reading require Unix owner-only regular seed files; no private bytes appear in receipts. Neither generation nor signature output overwrites an existing destination. To recover a public key from a valid seed use `signature public --private SEED --into PUB`.
 
-A verifier must obtain and choose the trusted public key independently; a key listed by an envelope is not trusted automatically. Signature verification establishes the selected key's detached statement over the exact object and scope, not a person's identity, wall-clock time or a successful build. A new Snapshot with equivalent content has a different history and needs a new signature. A Project archive restored under the same logical identity can still verify its original detached signature when given the separately retained public key and envelope. Key rotation, certificate chains, and policy enforcement are outside this slice.
+A verifier must obtain and choose the trusted public key independently; a key listed by an envelope is not trusted automatically. Signature verification establishes the selected key's detached statement over the exact object and scope, not a person's identity, wall-clock time or a successful build. A new Snapshot with equivalent content has a different history and needs a new signature. A Project archive restored under the same logical identity can still verify its original detached signature when given the separately retained public key and envelope. Automatic key rotation and certificate chains are outside this slice.
 
 
 `signature sign-output --run UUID --task TASK --private SEED --into OUTPUT.sig.json` signs verified output bytes under an exact Run statement. `signature verify-output --run UUID --task TASK --public PUB --signature OUTPUT.sig.json` checks both the local artifact bytes and the exact scope, Run, attempt, history, effective content, pipeline/config and coverage status, and the exact producer Run for a cache replay. Pass `--project` when the Run belongs to a Project. Two Runs that emit identical bytes still have distinct evidence. These commands require the corresponding local runtime records, and do not authorize a focused or cached Run for deployment or protected publication.
@@ -35,3 +35,28 @@ standalone Docker-backed service. This records its frozen runtime fingerprint
 and exact full Run output, not its current health or literal runtime config.
 Use `--backend --project` only if that standalone service lives inside the
 Project's runtime store; `--project` alone selects a coherent Project rollout.
+
+### Explicit policy for a verification or promotion
+
+Use `--trust TRUST.toml` instead of `--public PUB` to authorize a key only
+for designated logical Repository or Project scopes and statement types.
+For example, replace the placeholders with the contents of a public key
+file and the exact Project UUID:
+
+```toml
+schema = 1
+
+[[keys]]
+public = "<lowercase public key hex>"
+scopes = ["<project UUID>"]
+kinds = ["project_release"]
+```
+
+Policies are local, bounded files supplied by the operator. Unknown, revoked,
+and out-of-scope keys are refused with distinct diagnostics. An authorized
+key still has to verify the exact expected statement and signature. Use
+`revoked = true` on the one rule for a key to refuse it. `project rollout
+promote-signed --trust TRUST.toml` does not advance desired state if the
+policy rejects the signature. This policy only applies to commands where the
+caller selects it; unsigned promotion and explicit-key verification retain
+their previous semantics.

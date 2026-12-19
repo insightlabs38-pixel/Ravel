@@ -1,4 +1,4 @@
-use clap::Subcommand;
+use clap::{Args, Subcommand};
 use ravel::{
     selector::Revision,
     signing::{self, DetachedSignature, Statement, SubjectKind},
@@ -9,6 +9,69 @@ use std::{
     io::{self, Write},
     path::PathBuf,
 };
+
+#[derive(Args)]
+pub(super) struct VerifierArgs {
+    /// Trust this exact public key for this verification.
+    #[arg(long, required_unless_present = "trust", conflicts_with = "trust")]
+    public: Option<PathBuf>,
+    /// Apply a local key, scope and statement-type allowlist.
+    #[arg(long)]
+    trust: Option<PathBuf>,
+    #[arg(long)]
+    signature: PathBuf,
+}
+
+impl VerifierArgs {
+    pub(super) fn verify_release(
+        &self,
+        project: &ravel::project::Project,
+        snapshot: &SnapshotSelector,
+        run: uuid::Uuid,
+        spec: &ravel::project_release::ReleaseSpec,
+    ) -> io::Result<signing::VerifiedRelease> {
+        let envelope = DetachedSignature::read(&self.signature)?;
+        if let Some(path) = &self.trust {
+            project.verify_policy_release(
+                snapshot,
+                run,
+                spec,
+                &envelope,
+                &signing::TrustPolicy::read(path)?,
+            )
+        } else if let Some(path) = &self.public {
+            project.verify_signed_release(
+                snapshot,
+                run,
+                spec,
+                &envelope,
+                &signing::read_public(path)?,
+            )
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "select a public key or trust policy",
+            ))
+        }
+    }
+
+    fn verify(&self, expected: &Statement) -> io::Result<(String, &'static str)> {
+        let envelope = DetachedSignature::read(&self.signature)?;
+        if let Some(path) = &self.trust {
+            signing::TrustPolicy::read(path)?.verify(&envelope, expected)?;
+            Ok((envelope.public_key_id, "policy"))
+        } else if let Some(path) = &self.public {
+            let key = signing::read_public(path)?;
+            envelope.verify(expected, &key)?;
+            Ok((envelope.public_key_id, "explicit_key"))
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "select a public key or trust policy",
+            ))
+        }
+    }
+}
 
 #[derive(Subcommand)]
 pub(super) enum SignatureCommand {
@@ -36,10 +99,8 @@ pub(super) enum SignatureCommand {
     },
     VerifyCommit {
         revision: Revision,
-        #[arg(long)]
-        public: PathBuf,
-        #[arg(long)]
-        signature: PathBuf,
+        #[command(flatten)]
+        verifier: VerifierArgs,
     },
     /// Sign the exact tag name and its verified native target.
     SignTag {
@@ -52,10 +113,8 @@ pub(super) enum SignatureCommand {
     /// Verify a detached signature for the exact tag, not another alias.
     VerifyTag {
         name: ravel::tags::TagName,
-        #[arg(long)]
-        public: PathBuf,
-        #[arg(long)]
-        signature: PathBuf,
+        #[command(flatten)]
+        verifier: VerifierArgs,
     },
     SignSnapshot {
         snapshot: SnapshotSelector,
@@ -83,10 +142,8 @@ pub(super) enum SignatureCommand {
         task: String,
         #[arg(long)]
         project: bool,
-        #[arg(long)]
-        public: PathBuf,
-        #[arg(long)]
-        signature: PathBuf,
+        #[command(flatten)]
+        verifier: VerifierArgs,
     },
     /// Sign an exact retained deployment generation and its verified producer.
     SignDeployment {
@@ -113,10 +170,8 @@ pub(super) enum SignatureCommand {
         /// Select a standalone Docker-backed service instead of a static or coherent rollout.
         #[arg(long)]
         backend: bool,
-        #[arg(long)]
-        public: PathBuf,
-        #[arg(long)]
-        signature: PathBuf,
+        #[command(flatten)]
+        verifier: VerifierArgs,
     },
     /// Sign the exact Project release plan, not a deployment or submission.
     SignRelease {
@@ -137,17 +192,13 @@ pub(super) enum SignatureCommand {
         snapshot: SnapshotSelector,
         #[arg(long)]
         run: uuid::Uuid,
-        #[arg(long)]
-        public: PathBuf,
-        #[arg(long)]
-        signature: PathBuf,
+        #[command(flatten)]
+        verifier: VerifierArgs,
     },
     VerifySnapshot {
         snapshot: SnapshotSelector,
-        #[arg(long)]
-        public: PathBuf,
-        #[arg(long)]
-        signature: PathBuf,
+        #[command(flatten)]
+        verifier: VerifierArgs,
     },
 }
 
@@ -170,15 +221,10 @@ pub(super) fn run(cli: &crate::Cli, command: &SignatureCommand) -> io::Result<()
             signed.write(into)?;
             json!({"schema":1,"statement":signed.statement,"public_key_id":signed.public_key_id})
         }
-        SignatureCommand::VerifyCommit {
-            revision,
-            public,
-            signature,
-        } => {
+        SignatureCommand::VerifyCommit { revision, verifier } => {
             let subject = commit(cli, revision)?;
-            let key = signing::read_public(public)?;
-            DetachedSignature::read(signature)?.verify(&subject, &key)?;
-            json!({"schema":1,"verified":true,"statement":subject,"public_key_id":signing::fingerprint(&key)})
+            let (key_id, trust) = verifier.verify(&subject)?;
+            json!({"schema":1,"verified":true,"statement":subject,"public_key_id":key_id,"trust":trust})
         }
         SignatureCommand::SignTag {
             name,
@@ -190,15 +236,10 @@ pub(super) fn run(cli: &crate::Cli, command: &SignatureCommand) -> io::Result<()
             signed.write(into)?;
             json!({"schema":1,"statement":signed.statement,"evidence":evidence,"public_key_id":signed.public_key_id})
         }
-        SignatureCommand::VerifyTag {
-            name,
-            public,
-            signature,
-        } => {
+        SignatureCommand::VerifyTag { name, verifier } => {
             let (subject, evidence) = crate::repository_at(cli)?.tag_statement(name)?;
-            let key = signing::read_public(public)?;
-            DetachedSignature::read(signature)?.verify(&subject, &key)?;
-            json!({"schema":1,"verified":true,"statement":subject,"evidence":evidence,"public_key_id":signing::fingerprint(&key)})
+            let (key_id, trust) = verifier.verify(&subject)?;
+            json!({"schema":1,"verified":true,"statement":subject,"evidence":evidence,"public_key_id":key_id,"trust":trust})
         }
         SignatureCommand::SignSnapshot {
             snapshot,
@@ -226,13 +267,11 @@ pub(super) fn run(cli: &crate::Cli, command: &SignatureCommand) -> io::Result<()
             run,
             task,
             project,
-            public,
-            signature,
+            verifier,
         } => {
             let (subject, evidence) = output(cli, *project, *run, task)?;
-            let key = signing::read_public(public)?;
-            DetachedSignature::read(signature)?.verify(&subject, &key)?;
-            json!({"schema":1,"verified":true,"statement":subject,"evidence":evidence,"public_key_id":signing::fingerprint(&key)})
+            let (key_id, trust) = verifier.verify(&subject)?;
+            json!({"schema":1,"verified":true,"statement":subject,"evidence":evidence,"public_key_id":key_id,"trust":trust})
         }
         SignatureCommand::SignDeployment {
             name,
@@ -252,13 +291,11 @@ pub(super) fn run(cli: &crate::Cli, command: &SignatureCommand) -> io::Result<()
             generation,
             project,
             backend,
-            public,
-            signature,
+            verifier,
         } => {
             let (subject, evidence) = deployment(cli, *project, *backend, name, *generation)?;
-            let key = signing::read_public(public)?;
-            DetachedSignature::read(signature)?.verify(&subject, &key)?;
-            json!({"schema":1,"verified":true,"statement":subject,"evidence":evidence,"public_key_id":signing::fingerprint(&key)})
+            let (key_id, trust) = verifier.verify(&subject)?;
+            json!({"schema":1,"verified":true,"statement":subject,"evidence":evidence,"public_key_id":key_id,"trust":trust})
         }
         SignatureCommand::SignRelease {
             spec,
@@ -276,23 +313,16 @@ pub(super) fn run(cli: &crate::Cli, command: &SignatureCommand) -> io::Result<()
             spec,
             snapshot,
             run,
-            public,
-            signature,
+            verifier,
         } => {
             let (subject, plan) = release(cli, spec, snapshot, *run)?;
-            let key = signing::read_public(public)?;
-            DetachedSignature::read(signature)?.verify(&subject, &key)?;
-            json!({"schema":1,"verified":true,"statement":subject,"plan":plan.id,"public_key_id":signing::fingerprint(&key)})
+            let (key_id, trust) = verifier.verify(&subject)?;
+            json!({"schema":1,"verified":true,"statement":subject,"plan":plan.id,"public_key_id":key_id,"trust":trust})
         }
-        SignatureCommand::VerifySnapshot {
-            snapshot,
-            public,
-            signature,
-        } => {
+        SignatureCommand::VerifySnapshot { snapshot, verifier } => {
             let subject = project_snapshot(cli, snapshot)?;
-            let key = signing::read_public(public)?;
-            DetachedSignature::read(signature)?.verify(&subject, &key)?;
-            json!({"schema":1,"verified":true,"statement":subject,"public_key_id":signing::fingerprint(&key)})
+            let (key_id, trust) = verifier.verify(&subject)?;
+            json!({"schema":1,"verified":true,"statement":subject,"public_key_id":key_id,"trust":trust})
         }
     };
     let mut out = io::stdout().lock();

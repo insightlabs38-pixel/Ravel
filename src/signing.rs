@@ -15,9 +15,12 @@ use uuid::Uuid;
 #[cfg(unix)]
 use zeroize::Zeroizing;
 
+mod trust;
+pub use trust::TrustPolicy;
+
 const DOMAIN: &[u8] = b"RAVEL\0DETACHED-STATEMENT\0ED25519\0v1\0";
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SubjectKind {
     Commit,
@@ -188,6 +191,19 @@ impl crate::project::Project {
             plan,
         ))
     }
+    pub fn verify_policy_release(
+        &self,
+        snapshot: &crate::snapshots::SnapshotSelector,
+        run: Uuid,
+        spec: &crate::project_release::ReleaseSpec,
+        envelope: &DetachedSignature,
+        policy: &TrustPolicy,
+    ) -> io::Result<VerifiedRelease> {
+        let (statement, plan) = self.release_statement(snapshot, run, spec)?;
+        policy.verify(envelope, &statement)?;
+        Ok(VerifiedRelease(plan))
+    }
+
     pub fn verify_signed_release(
         &self,
         snapshot: &crate::snapshots::SnapshotSelector,

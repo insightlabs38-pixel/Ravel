@@ -7,6 +7,7 @@ on:
       - 'Cargo.lock'
       - 'Cargo.toml'
       - 'src/signing.rs'
+      - 'src/signing/**'
       - 'src/cli_signature.rs'
       - 'src/project_exchange.rs'
       - 'src/project_release.rs'
