@@ -104,3 +104,17 @@ a 96-descriptor limit. The incumbent refused the shift and the new CLI
 refused an untracked occupant before continuing. Reproduce with
 `bash scripts/structural-merge-dogfood.sh OLD_RAVEL NEW_RAVEL RIPGREP_BARE SCRATCH`
 with `compat-holdout` at the pin checked by the script.
+
+### Inspect a structural target without changing the current tree
+
+If a platform does not support the requested in-place file/directory
+transition, materialize the exact target into a fresh directory:
+`ravel materialize BRANCH --into NEW_DIRECTORY`. This produces verified
+files, not a second writable repository, and leaves the original refs,
+worktree and pending journal untouched. The source branch is not moved.
+
+The portable fixture now covers both structural directions with 32
+siblings. It checks the native switch for Linux/macOS and the refusal
+on Windows, then verifies the fresh export against the intended exact
+tip. The Windows branch of this fixture is not itself authority to
+enable any new in-place transition.
