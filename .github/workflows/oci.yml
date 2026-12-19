@@ -22,6 +22,7 @@ on:
       - 'src/cli_dev.rs'
       - 'tests/dev_environment.rs'
       - 'tests/backend_service.rs'
+      - 'tests/snapshot.rs'
       - 'src/backend_config.rs'
       - 'src/backend_runtime.rs'
       - 'src/cli_backend.rs'
@@ -51,4 +52,7 @@ jobs:
       - run: cargo +1.85.1 test --locked --features signing --test oci_runtime -- --ignored
       - run: docker compose version
       - run: cargo +1.85.1 test --locked --test dev_environment -- --ignored
+      - run: >-
+          cargo +1.85.1 test --locked --features backend --test snapshot
+          project_release_plan_binds_all_services_to_one_successful_exact_snapshot -- --exact
       - run: cargo +1.85.1 test --locked --features backend --test backend_service -- --ignored

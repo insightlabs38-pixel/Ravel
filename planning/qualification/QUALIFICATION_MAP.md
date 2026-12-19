@@ -7,6 +7,10 @@ checkpoint does not substitute for an exact later build.
 
 | Current evidence | Supported scope |
 | --- | --- |
+| Exact `c331ea2` clean full Linux and private Linux x86-64 package | 436 passed, no failures, 56 dedicated ignores, strict Clippy, formatting and 1 MiB stack. Extracted Project/round-trip and actual v16 compatibility fences passed. [Archive digest](LOCAL_PACKAGE.md#current-private-full-build). |
+| `79a45a4` [real RustFS](https://github.com/insightlabs38-pixel/Ravel/actions/runs/50505855001/job/155839116855) | Exact hosted provider lane passed. Separate local real 32,768-path Project verified every selected byte in six complete groups. |
+| `f7a2a29` [native portability](https://github.com/insightlabs38-pixel/Ravel/actions/runs/50505602398) | Both Linux architectures, macOS and Windows passed; actual macOS job 155838327248 ran structural process cuts. Windows remains ordinary-file only. |
+| `d0dad3a` hosted CI 50504594052, signing 50504594064 and OCI 50504594027 | Exact all three lanes passed for cache diagnostics. Separate `54dcf7e` real Docker verified mixed runtime promotion, failed candidate, and restart rollback. |
 | `fc4458c` clean full local, CI 50492971509 and RustFS 50492971562 | 406 passed, 0 failed, 53 dedicated ignores; 1 MiB and integrated protected workflow. Fresh packed restore cut tests, exact old v16 refusal, and ordinary existing routes verified on their own lanes. Portability 50492971610 passed on all four hosts; native Windows 155799507908 directly ran fresh packed history and actual publication cuts. |
 | `11ee43a` portability 50492697723 | All four native hosts passed. Native Windows job 155798647607 ran actual multi-path JSON resolution, stale-choice refusal and interrupted SQLite batch recovery. |
 | `5a7b3f7` CI 50492430310 and portability 50492430308 | Default and all four native hosts passed the exact same-file Change composition line. |

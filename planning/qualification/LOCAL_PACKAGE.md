@@ -16,6 +16,19 @@ unstamped build reports no package revision. The embedded revision is not a
 signature. For a historical revision that predates this check, use the package
 script from that revision rather than expect an unstamped binary to qualify.
 
+## Current private full build
+
+Exact Linux x86-64 source `c331ea2c52e1aff127f793b0d763221d786eba38da7f7039d00057c9aaebd381`:
+9,794,207 bytes; SHA-256
+`5f9bd8fb8cf7c47527064380e194dec9e8c91ef71bc59b1db822ba7b5b049a6b`.
+The combined all-feature gate passed 436 tests with no failures (56 dedicated
+or measurement-only ignores), formatting, strict lint, the 1 MiB main-stack
+smoke, and the protected Project workflow. The extracted executable repeated
+the protected workflow and both directions of a real Git topology switch
+under a 96-descriptor limit. The actual v16 executable independently refused
+verification and writes on both packed v17 restore modes, while accepting the
+ordinary receiver. No tag, public release or submission was made.
+
 ## Independent build roots
 
 The `stable-linux-paths-v1` recipe remaps Rust source, registry and generated
