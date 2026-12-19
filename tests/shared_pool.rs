@@ -1,0 +1,99 @@
+use ravel::{format::Identity, object::blob_id, repository::Repository, shared_pool::SharedPool};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+};
+
+fn folder(root: &Path, name: &str) -> PathBuf {
+    let p = root.join(name);
+    fs::create_dir(&p).unwrap();
+    p
+}
+
+#[test]
+fn independent_repository_histories_enroll_and_reuse_one_physical_blob() {
+    let t = tempfile::tempdir().unwrap();
+    let pool_root = t.path().join("independent-storage");
+    let pool = SharedPool::initialize(&pool_root).unwrap();
+    let a = folder(t.path(), "one");
+    let b = folder(t.path(), "two");
+    let a = Repository::initialize_shared(&a, &pool).unwrap();
+    let init = Command::new(env!("CARGO_BIN_EXE_ravel"))
+        .args(["--json", "--at"])
+        .arg(&b)
+        .args(["init", "--pool"])
+        .arg(&pool_root)
+        .output()
+        .unwrap();
+    assert!(
+        init.status.success(),
+        "{}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+    let b = Repository::open(&b).unwrap();
+    let main = "main".parse().unwrap();
+    assert_ne!(a.info().id, b.info().id);
+    assert_eq!(a.info().pool_id, b.info().pool_id);
+    assert_eq!(a.info().pool_id, pool.id());
+    assert!(!a.info().root.join(".ravel/pool").exists());
+
+    let data = b"same immutable bytes";
+    let commit = |repo: &Repository, comment: &[u8]| {
+        fs::write(repo.info().root.join("f"), data).unwrap();
+        repo.stage_files(vec!["f".parse().unwrap()]).unwrap();
+        repo.commit_staged(
+            &main,
+            Identity {
+                name: b"A".to_vec(),
+                email: b"a@example.test".to_vec(),
+                seconds: 1,
+                offset_minutes: 0,
+            },
+            comment.to_vec(),
+        )
+        .unwrap()
+    };
+    let one = commit(&a, b"one");
+    assert!(b.read_branch(&main).unwrap().is_none());
+    let two = commit(&b, b"two");
+    assert_ne!(one, two);
+    assert_eq!(a.read_branch(&main).unwrap(), Some(one));
+    assert_eq!(b.read_branch(&main).unwrap(), Some(two));
+    let blob = blob_id(data).to_string();
+    assert!(
+        pool_root
+            .join("objects")
+            .join(&blob[..2])
+            .join(&blob[2..])
+            .is_file()
+    );
+    let unique = fs::read_dir(pool_root.join("objects"))
+        .unwrap()
+        .map(|dir| fs::read_dir(dir.unwrap().path()).unwrap().count())
+        .sum::<usize>();
+    assert_eq!(unique, 4); // two distinct commits, one tree, one Blob
+    assert_eq!(pool.members().unwrap().len(), 2);
+    assert!(a.verify(true).is_ok());
+    assert!(b.verify(true).is_ok());
+}
+
+#[test]
+fn unavailable_or_replaced_shared_pool_never_falls_back_to_private_storage() {
+    let t = tempfile::tempdir().unwrap();
+    let pool_root = t.path().join("pool");
+    let pool = SharedPool::initialize(&pool_root).unwrap();
+    let repo = folder(t.path(), "repo");
+    assert!(Repository::initialize_shared(&pool_root.join("objects"), &pool).is_err());
+    Repository::initialize_shared(&repo, &pool).unwrap();
+    let away = t.path().join("away");
+    fs::rename(&pool_root, &away).unwrap();
+    assert!(Repository::open(&repo).is_err());
+    assert!(!repo.join(".ravel/pool").exists());
+    let alternate = SharedPool::initialize(&pool_root).unwrap();
+    assert_ne!(alternate.id(), pool.id());
+    assert!(Repository::open(&repo).is_err());
+    fs::rename(&pool_root, t.path().join("other")).unwrap();
+    fs::rename(away, pool_root).unwrap();
+    assert_eq!(Repository::open(&repo).unwrap().info().pool_id, pool.id());
+}

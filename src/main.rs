@@ -4,6 +4,7 @@ mod cli_change_set;
 mod cli_deployment;
 mod cli_dev;
 mod cli_pipeline;
+mod cli_pool;
 mod cli_project;
 mod cli_remote;
 mod cli_snapshot;
@@ -47,7 +48,16 @@ enum Command {
         deep: bool,
     },
     /// Initialize a native repository in an existing directory.
-    Init,
+    Init {
+        /// Use an existing independent shared object pool.
+        #[arg(long)]
+        pool: Option<std::path::PathBuf>,
+    },
+    /// Create or inspect a machine-local shared object pool.
+    Pool {
+        #[command(subcommand)]
+        command: cli_pool::PoolCommand,
+    },
     /// Stage explicit repository-root-relative regular files.
     Add {
         #[arg(required = true)]
@@ -314,7 +324,8 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
     let result = match &cli.command {
         Command::Root => print_roots(&cli),
-        Command::Init => init(&cli),
+        Command::Init { pool } => init(&cli, pool.as_deref()),
+        Command::Pool { command } => cli_pool::run(&cli, command),
         Command::Verify { deep } | Command::Doctor { deep } => verify(&cli, *deep),
         Command::Add { paths } => add(&cli, paths.clone()),
         Command::Rm { cached, paths } => rm(&cli, *cached, paths.clone()),
@@ -371,7 +382,8 @@ fn main() -> ExitCode {
     };
     let code = match cli.command {
         Command::Root => "ROOT_DISCOVERY",
-        Command::Init => "REPOSITORY_INIT",
+        Command::Init { .. } => "REPOSITORY_INIT",
+        Command::Pool { .. } => "SHARED_POOL",
         Command::Verify { .. } => "VERIFY",
         Command::Doctor { .. } => "DOCTOR",
         Command::Add { .. } => "INDEX_ADD",
@@ -456,7 +468,7 @@ fn print_roots(cli: &Cli) -> io::Result<()> {
     }
 }
 
-fn init(cli: &Cli) -> io::Result<()> {
+fn init(cli: &Cli, pool: Option<&std::path::Path>) -> io::Result<()> {
     let at = match &cli.at {
         Some(at) => at.clone(),
         None => std::env::current_dir()?,
@@ -468,7 +480,12 @@ fn init(cli: &Cli) -> io::Result<()> {
             "repository path is not representable as JSON text",
         ));
     }
-    let repo = Repository::initialize(&at)?;
+    let repo = match pool {
+        Some(path) => {
+            Repository::initialize_shared(&at, &ravel::shared_pool::SharedPool::open(path)?)?
+        }
+        None => Repository::initialize(&at)?,
+    };
     let mut out = io::stdout().lock();
     if cli.json {
         #[derive(Serialize)]

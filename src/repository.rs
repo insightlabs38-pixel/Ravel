@@ -1,4 +1,4 @@
-use crate::{io::publish_new, pool::LoosePool};
+use crate::{io::publish_new, pool::LoosePool, shared_pool::SharedPool};
 use fs2::FileExt;
 use rusqlite::{Connection, OpenFlags, params};
 use serde::Serialize;
@@ -40,13 +40,36 @@ impl Repository {
     /// Initialize an ordinary directory without mutating tracked workspace files.
     /// The ready marker is published only after the independent pool and committed SQLite schema.
     pub fn initialize(root: &Path) -> io::Result<Self> {
-        Self::initialize_as(root, None)
+        Self::initialize_at(root, None, None)
+    }
+
+    pub fn initialize_shared(root: &Path, pool: &SharedPool) -> io::Result<Self> {
+        Self::initialize_at(root, None, Some(pool))
     }
 
     // Only verified Project restore uses the original logical repository
     // identity. The object pool still gets a fresh, machine-local identity.
     pub(crate) fn initialize_as(root: &Path, restored: Option<Uuid>) -> io::Result<Self> {
+        Self::initialize_at(root, restored, None)
+    }
+
+    fn initialize_at(
+        root: &Path,
+        restored: Option<Uuid>,
+        requested: Option<&SharedPool>,
+    ) -> io::Result<Self> {
+        Self::initialize_at_with(root, restored, requested, || {})
+    }
+    fn initialize_at_with(
+        root: &Path,
+        restored: Option<Uuid>,
+        requested: Option<&SharedPool>,
+        before_ready: impl FnOnce(),
+    ) -> io::Result<Self> {
         let root = fs::canonicalize(root)?;
+        if let Some(pool) = requested {
+            pool.require_independent(&root)?;
+        }
         let metadata = root.join(".ravel");
         match fs::create_dir(&metadata) {
             Ok(()) => (),
@@ -82,13 +105,33 @@ impl Repository {
             ));
         }
         let pool_dir = metadata.join("pool");
-        ensure_directory(&pool_dir)?;
-        let pool_id = if metadata.join(DB).try_exists()? {
-            read_pool_id(&pool_dir)?
-        } else {
-            ensure_pool_id(&pool_dir)?
+        let bound = SharedPool::binding(&metadata, &root)?;
+        let shared = match (bound.as_ref(), requested) {
+            (Some(old), Some(new)) if old.id() != new.id() || old.root() != new.root() => {
+                return invalid("interrupted initialization already names a different shared pool");
+            }
+            (Some(old), _) if restored.is_none() => Some(old),
+            (Some(_), _) => return invalid("Project restore cannot reuse a shared pool binding"),
+            (None, Some(new)) => {
+                if metadata.join(DB).try_exists()? || pool_dir.try_exists()? {
+                    return invalid("cannot replace an existing initialization with a shared pool");
+                }
+                new.write_binding(&metadata, &root)?;
+                Some(new)
+            }
+            (None, None) => None,
         };
-        let pool = LoosePool::open(&pool_dir)?;
+        let (pool_id, pool) = if let Some(shared) = shared {
+            (shared.id(), shared.objects()?)
+        } else {
+            ensure_directory(&pool_dir)?;
+            let id = if metadata.join(DB).try_exists()? {
+                read_pool_id(&pool_dir)?
+            } else {
+                ensure_pool_id(&pool_dir)?
+            };
+            (id, LoosePool::open(&pool_dir)?)
+        };
         let mut connection = database(&metadata, true)?;
         connection
             .pragma_update(None, "journal_mode", "WAL")
@@ -131,6 +174,10 @@ impl Repository {
         if restored.is_some_and(|id| id != info.id) {
             return invalid("interrupted repository restore has a different identity");
         }
+        if let Some(shared) = shared {
+            shared.enroll(info.id, &info.root)?;
+        }
+        before_ready();
         publish_new(&metadata.join("READY"), READY)?;
         #[cfg(unix)]
         File::open(&info.root)?.sync_all()?;
@@ -146,11 +193,19 @@ impl Repository {
         if read_small(&metadata.join("READY"))? != READY {
             return invalid("unrecognized or incomplete repository marker");
         }
-        let pool_dir = metadata.join("pool");
-        if !fs::symlink_metadata(&pool_dir)?.is_dir() {
-            return invalid("private pool path is not an ordinary directory");
-        }
-        let pool_id = read_pool_id(&pool_dir)?;
+        let shared = SharedPool::binding(&metadata, &root)?;
+        let (pool_id, pool) = if let Some(shared) = &shared {
+            (shared.id(), shared.objects()?)
+        } else {
+            let pool_dir = metadata.join("pool");
+            if !fs::symlink_metadata(&pool_dir)?.is_dir() {
+                return invalid("private pool path is not an ordinary directory");
+            }
+            (
+                read_pool_id(&pool_dir)?,
+                LoosePool::open_existing(&pool_dir)?,
+            )
+        };
         let connection = database(&metadata, false)?;
         let version: u32 = connection
             .query_row("PRAGMA user_version", [], |r| r.get(0))
@@ -159,7 +214,9 @@ impl Repository {
             return invalid("unknown SQLite repository schema version");
         }
         let info = load_info(&connection, root, pool_id)?;
-        let pool = LoosePool::open_existing(&pool_dir)?;
+        if let Some(shared) = &shared {
+            shared.require_member(info.id, &info.root)?;
+        }
         Ok(Self { info, pool })
     }
 
@@ -220,9 +277,7 @@ fn load_info(c: &Connection, root: PathBuf, pool_id: Uuid) -> io::Result<Reposit
         .map_err(sql_error)?;
     if parse_uuid(&bound)? != pool_id || default_branch.parse::<crate::refs::BranchName>().is_err()
     {
-        return invalid(
-            "repository metadata has a mismatched private pool or invalid default branch",
-        );
+        return invalid("repository metadata has a mismatched pool or invalid default branch");
     }
     Ok(RepositoryInfo {
         id: parse_uuid(&id)?,
@@ -245,7 +300,7 @@ fn ensure_pool_id(dir: &Path) -> io::Result<Uuid> {
     }
 }
 
-fn read_pool_id(dir: &Path) -> io::Result<Uuid> {
+pub(crate) fn read_pool_id(dir: &Path) -> io::Result<Uuid> {
     let data = read_small(&dir.join("ID"))?;
     let s = std::str::from_utf8(&data).map_err(io::Error::other)?;
     parse_uuid(s)
@@ -292,4 +347,50 @@ fn invalid<T>(why: &'static str) -> io::Result<T> {
 
 pub(crate) fn sql_error(e: rusqlite::Error) -> io::Error {
     io::Error::other(e)
+}
+
+#[cfg(test)]
+mod shared_initialization_tests {
+    use super::*;
+    use std::process::Command;
+
+    #[test]
+    fn enrollment_cut_child() {
+        let Some(root) = std::env::var_os("RAVEL_SHARED_CUT_REPO") else {
+            return;
+        };
+        let pool_path = std::env::var_os("RAVEL_SHARED_CUT_POOL").unwrap();
+        let pool = SharedPool::open(Path::new(&pool_path)).unwrap();
+        Repository::initialize_at_with(Path::new(&root), None, Some(&pool), || {
+            std::process::exit(74);
+        })
+        .unwrap();
+        panic!("did not reach the enrollment cut");
+    }
+
+    #[test]
+    fn interrupted_enrollment_resumes_exact_identity_before_ready() {
+        let t = tempfile::tempdir().unwrap();
+        let pool = SharedPool::initialize(&t.path().join("shared")).unwrap();
+        let root = t.path().join("repo");
+        fs::create_dir(&root).unwrap();
+        let out = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "repository::shared_initialization_tests::enrollment_cut_child",
+            ])
+            .env("RAVEL_SHARED_CUT_REPO", &root)
+            .env("RAVEL_SHARED_CUT_POOL", pool.root())
+            .status()
+            .unwrap();
+        assert_eq!(out.code(), Some(74));
+        assert!(Repository::open(&root).is_err());
+        let members = pool.members().unwrap();
+        assert_eq!(members.len(), 1);
+        assert_eq!(members[0].root, root.canonicalize().unwrap());
+        let resumed = Repository::initialize(&root).unwrap();
+        assert_eq!(resumed.info().id, members[0].repository);
+        assert_eq!(Repository::open(&root).unwrap().info().pool_id, pool.id());
+        assert_eq!(pool.members().unwrap().len(), 1);
+    }
 }
