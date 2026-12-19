@@ -1,0 +1,593 @@
+--- a/src/project_exchange.rs
++++ b/src/project_exchange.rs
+@@ -801,16 +801,22 @@
+ }
+ 
+ /// Populate the final private native pool directly when the entire selected
+-/// history needs one repository. For multiple independent pools retain the
+-/// verified donor strategy. Parse the authoritative header only once.
++/// history needs one repository. In multi-pool restores, transfer a large
++/// Blob straight to its final pool only if the exact checked closure proves
++/// it has one owner. Shared objects retain the independent-copy strategy.
+ #[cfg(feature = "s3")]
+ pub(crate) fn restore_remote_project_bank(
+     data: &[u8],
+     (project, snapshot): (Uuid, ObjectId),
+     (into, reference): (&Path, &BranchName),
+-    (expected, transferred): (&BTreeMap<ObjectId, Kind>, u64),
+-    fill: impl FnOnce(&crate::pool::LoosePool) -> io::Result<()>,
++    proof: ProjectBankProof<'_>,
++    fill: impl Fn(&mut crate::pool::RecordPopulation<'_>, BankFill<'_>) -> io::Result<u64>,
+ ) -> io::Result<ProjectExchangeReceipt> {
++    let ProjectBankProof {
++        expected,
++        transferred,
++        large_blobs,
++    } = proof;
+     let selection = checked_bank_header(data, project, snapshot)?;
+     let groups = selection.roots()?;
+     if groups.len() == 1 {
+@@ -825,7 +831,15 @@
+             fs::create_dir(&location)?;
+             let repo =
+                 Repository::initialize_bundle_restore(&location, Some(repository), |repo| {
+-                    fill(repo.pool())?;
++                    if repo
++                        .pool()
++                        .populate_provisional(|population| fill(population, BankFill::All))?
++                        != transferred
++                    {
++                        return Err(invalid(
++                            "direct Project bank differs from its declared bytes",
++                        ));
++                    }
+                     if &group.closure(repo)? != expected {
+                         return Err(invalid(
+                             "direct Project bank differs from the exact verified closure",
+@@ -846,8 +860,98 @@
+         .unwrap_or_else(|| Path::new("."));
+     let temporary = tempfile::tempdir_in(parent)?;
+     let bank = crate::pool::LoosePool::open(temporary.path())?;
+-    fill(&bank)?;
+-    restore_project_selection_from_bank(selection, groups, &bank, into, reference, Some(expected))
++    // Do not pay for a split download when only one wide record could
++    // benefit. A single-owner Project still uses the direct path above.
++    if large_blobs.len() < 2 {
++        bank.populate_provisional(|population| fill(population, BankFill::All))?;
++        return restore_project_selection_from_bank(
++            selection,
++            groups,
++            &bank,
++            into,
++            reference,
++            Some(expected),
++        );
++    }
++    let (planned, mut exclusive) = bank.populate_provisional(|population| {
++        let eligible = large_blobs.keys().copied().collect();
++        fill(population, BankFill::Without(&eligible))?;
++        let planned = plan_project_bank_groups(&bank, &groups, expected)?;
++        let mut owners = BTreeMap::<ObjectId, (Uuid, bool)>::new();
++        for (&repository, records) in &planned {
++            for id in large_blobs.keys() {
++                if records.contains_key(id) {
++                    owners
++                        .entry(*id)
++                        .and_modify(|(_, shared)| *shared = true)
++                        .or_insert((repository, false));
++                }
++            }
++        }
++        let mut exclusive = BTreeMap::<Uuid, BTreeSet<ObjectId>>::new();
++        let mut shared = BTreeSet::new();
++        for (id, (repository, multiple)) in owners {
++            if multiple {
++                shared.insert(id);
++            } else {
++                exclusive.entry(repository).or_default().insert(id);
++            }
++        }
++        if !shared.is_empty() {
++            fill(population, BankFill::Only(&shared))?;
++        }
++        Ok((planned, exclusive))
++    })?;
++    restore_project_groups(
++        selection,
++        groups,
++        planned,
++        &bank,
++        into,
++        reference,
++        |repository, pool, records, bytes| {
++            let targets = exclusive.remove(&repository);
++            if let Some(targets) = &targets {
++                let copy = records
++                    .iter()
++                    .filter(|(id, _)| !targets.contains(id))
++                    .map(|(&id, &kind)| (id, kind))
++                    .collect();
++                bundle::copy_private_pool_records(&bank, pool, &copy, bytes)?;
++            } else {
++                bundle::copy_private_pool_records(&bank, pool, records, bytes)?;
++            }
++            if let Some(targets) = targets {
++                let before = *bytes;
++                for id in &targets {
++                    bundle::add_budget(bytes, large_blobs[id])?;
++                }
++                if pool
++                    .populate_provisional(|population| fill(population, BankFill::Only(&targets)))?
++                    != *bytes - before
++                {
++                    return Err(invalid(
++                        "exclusive Project Blobs differ from declared bytes",
++                    ));
++                }
++            }
++            Ok(())
++        },
++    )
++}
++
++#[cfg(feature = "s3")]
++pub(crate) enum BankFill<'a> {
++    All,
++    Without(&'a BTreeSet<ObjectId>),
++    Only(&'a BTreeSet<ObjectId>),
++}
++
++#[cfg(feature = "s3")]
++pub(crate) struct ProjectBankProof<'a> {
++    pub expected: &'a BTreeMap<ObjectId, Kind>,
++    pub transferred: u64,
++    pub large_blobs: &'a BTreeMap<ObjectId, u64>,
+ }
+ 
+ pub(crate) fn restore_project_bank_checked(
+@@ -872,32 +976,70 @@
+     reference: &BranchName,
+     expected_records: Option<&BTreeMap<ObjectId, Kind>>,
+ ) -> io::Result<ProjectExchangeReceipt> {
++    let planned = if let Some(expected) = expected_records {
++        plan_project_bank_groups(bank, &groups, expected)?
++    } else {
++        BTreeMap::new()
++    };
++    restore_project_groups(
++        selection,
++        groups,
++        planned,
++        bank,
++        into,
++        reference,
++        |_, pool, records, bytes| bundle::copy_private_pool_records(bank, pool, records, bytes),
++    )
++}
++
++type ProjectBankPlan = BTreeMap<Uuid, BTreeMap<ObjectId, Kind>>;
++
++fn plan_project_bank_groups(
++    bank: &crate::pool::LoosePool,
++    groups: &BTreeMap<Uuid, NativeGroup>,
++    expected: &BTreeMap<ObjectId, Kind>,
++) -> io::Result<ProjectBankPlan> {
+     let mut planned = BTreeMap::new();
+-    if let Some(expected) = expected_records {
+-        let mut observed = BTreeSet::new();
+-        let mut count = 0;
+-        // Check the entire remote descriptor against logical roots before
+-        // creating any destination. Reuse these verified traversal results.
+-        for (&repository, group) in &groups {
+-            let roots = group.trees.keys().copied().collect::<Vec<_>>();
+-            let records = bundle::inventory_from_pool_for_emission(bank, &roots)?;
+-            count = budget(count, records.len())?;
+-            for (&id, &kind) in &records {
+-                if expected.get(&id) != Some(&kind) {
+-                    return Err(invalid(
+-                        "Project bank descriptor omits or misstates a required record",
+-                    ));
+-                }
+-                observed.insert(id);
++    let mut observed = BTreeSet::new();
++    let mut count = 0;
++    // Validate descriptor equality without opening Blob bodies. These exact
++    // ownership proofs apply only to the checked selected graphs.
++    for (&repository, group) in groups {
++        let roots = group.trees.keys().copied().collect::<Vec<_>>();
++        let records = bundle::inventory_from_pool_for_emission(bank, &roots)?;
++        count = budget(count, records.len())?;
++        for (&id, &kind) in &records {
++            if expected.get(&id) != Some(&kind) {
++                return Err(invalid(
++                    "Project bank descriptor omits or misstates a required record",
++                ));
+             }
+-            planned.insert(repository, records);
+-        }
+-        if observed.len() != expected.len() {
+-            return Err(invalid(
+-                "Project bank descriptor includes records outside the exact closure",
+-            ));
++            observed.insert(id);
+         }
++        planned.insert(repository, records);
+     }
++    if observed.len() != expected.len() {
++        return Err(invalid(
++            "Project bank descriptor includes records outside the exact closure",
++        ));
++    }
++    Ok(planned)
++}
++
++fn restore_project_groups(
++    selection: Selection,
++    groups: BTreeMap<Uuid, NativeGroup>,
++    mut planned: ProjectBankPlan,
++    bank: &crate::pool::LoosePool,
++    into: &Path,
++    reference: &BranchName,
++    mut copy: impl FnMut(
++        Uuid,
++        &crate::pool::LoosePool,
++        &BTreeMap<ObjectId, Kind>,
++        &mut u64,
++    ) -> io::Result<()>,
++) -> io::Result<ProjectExchangeReceipt> {
+     restore_project_directory(into, |stage, final_root| {
+         let mut target = RestoreTarget::create(stage, &selection)?;
+         for (repository, group) in groups {
+@@ -912,7 +1054,7 @@
+             let location = target.area.join(repository.to_string());
+             fs::create_dir(&location)?;
+             let restored = Repository::initialize_restored(&location, repository, |repo| {
+-                bundle::copy_private_pool_records(bank, repo.pool(), &records, &mut target.bytes)?;
++                copy(repository, repo.pool(), &records, &mut target.bytes)?;
+                 if group.closure(repo)? != records {
+                     return Err(invalid(
+                         "Project bank restore differs from exact repository closure",
+@@ -1700,3 +1842,162 @@
+         assert_eq!(fs::read(checkout.join("dep/payload")).unwrap(), b"dep");
+     }
+ }
++
++#[cfg(all(
++    test,
++    feature = "s3",
++    any(target_os = "linux", target_os = "macos", windows)
++))]
++mod exclusive_bank_tests {
++    use super::*;
++    use crate::{format::Identity, object::blob_id, project::ComponentSpec};
++    use std::cell::RefCell;
++
++    #[test]
++    fn exclusive_project_routing_proves_full_owners_and_never_cross_copies() {
++        let tmp = tempfile::tempdir().unwrap();
++        let top = tmp.path();
++        let root = top.join("project");
++        fs::create_dir(&root).unwrap();
++        let project = Project::initialize(&root, "ownership").unwrap();
++        let main = "main".parse().unwrap();
++        let payloads = [b"shared fixture".as_slice(), b"app only", b"support only"];
++        let [shared, app, support] = payloads.map(blob_id);
++        let large = payloads
++            .into_iter()
++            .map(|x| (blob_id(x), x.len() as u64))
++            .collect::<BTreeMap<_, _>>();
++        let mut memberships = BTreeMap::new();
++        for (name, payload) in [("app", payloads[1]), ("support", payloads[2])] {
++            let home = top.join(name);
++            fs::create_dir(&home).unwrap();
++            let repo = Repository::initialize(&home).unwrap();
++            fs::write(home.join("shared"), payloads[0]).unwrap();
++            fs::write(home.join("exclusive"), payload).unwrap();
++            repo.stage_files(vec![
++                "shared".parse().unwrap(),
++                "exclusive".parse().unwrap(),
++            ])
++            .unwrap();
++            repo.commit_staged(
++                &main,
++                Identity {
++                    name: b"Fixture".to_vec(),
++                    email: b"fixture@example.test".to_vec(),
++                    seconds: 1,
++                    offset_minutes: 0,
++                },
++                b"qualify exact ownership".to_vec(),
++            )
++            .unwrap();
++            project
++                .add_component(
++                    &repo,
++                    ComponentSpec {
++                        name: name.into(),
++                        mount: name.into(),
++                        role: "source".into(),
++                        requires: vec![],
++                    },
++                )
++                .unwrap();
++            memberships.insert(repo.info().id, blob_id(payload));
++        }
++        let intent = project
++            .prepare_snapshot(&main, None, &BTreeMap::new())
++            .unwrap();
++        let snapshot = project.resume_snapshot(intent.operation).unwrap();
++        let plan = project.plan_remote_object_bank(snapshot.id, None).unwrap();
++        let mut expected = BTreeMap::new();
++        let mut counts = BTreeMap::new();
++        for (index, group) in plan.groups.iter().enumerate() {
++            for (&id, &kind) in &group.records {
++                expected.entry(id).or_insert(kind);
++                counts.entry(id).or_insert(index);
++            }
++        }
++        let calls = RefCell::new(Vec::new());
++        for scenario in ["success", "interruption", "misdeclared"] {
++            calls.borrow_mut().clear();
++            let mut descriptor = expected.clone();
++            if scenario == "misdeclared" {
++                descriptor.remove(&app);
++            }
++            let into = top.join(scenario);
++            let result = restore_remote_project_bank(
++                &plan.header,
++                (project.info().id, snapshot.id),
++                (&into, &main),
++                ProjectBankProof {
++                    expected: &descriptor,
++                    transferred: 0,
++                    large_blobs: &large,
++                },
++                |writer, scope| {
++                    if let BankFill::Only(ids) = &scope {
++                        let mut calls = calls.borrow_mut();
++                        calls.push((*ids).clone());
++                        if scenario == "interruption" && ids.contains(&app) {
++                            return Err(io::Error::other("private transfer interrupted"));
++                        }
++                    }
++                    let mut total = 0;
++                    for (&id, &kind) in &expected {
++                        let chosen = match &scope {
++                            BankFill::All => {
++                                panic!("large multi-pool fixture bypassed routing")
++                            }
++                            BankFill::Only(set) => set.contains(&id),
++                            BankFill::Without(set) => !set.contains(&id),
++                        };
++                        if chosen {
++                            copy_bank_record(
++                                plan.groups[counts[&id]].source.pool(),
++                                writer,
++                                id,
++                                kind,
++                                &mut total,
++                            )?;
++                        }
++                    }
++                    Ok(total)
++                },
++            );
++            if scenario == "success" {
++                let restored = result.unwrap();
++                assert_eq!(restored.snapshot, snapshot.id.to_string());
++                let exact_calls: BTreeSet<_> = calls.borrow().iter().cloned().collect();
++                assert_eq!(calls.borrow().len(), 3);
++                assert_eq!(
++                    exact_calls,
++                    [shared, app, support]
++                        .into_iter()
++                        .map(|id| BTreeSet::from([id]))
++                        .collect::<BTreeSet<_>>()
++                );
++                for (uuid, id) in &memberships {
++                    let repo = Repository::open(
++                        &into
++                            .join(METADATA)
++                            .join("repositories")
++                            .join(uuid.to_string()),
++                    )
++                    .unwrap();
++                    assert!(repo.pool().contains_record(*id).unwrap());
++                    assert!(repo.pool().contains_record(shared).unwrap());
++                    let foreign = if *id == app { support } else { app };
++                    assert!(!repo.pool().contains_record(foreign).unwrap());
++                }
++                Project::open(&into)
++                    .unwrap()
++                    .verify_published_refs(true)
++                    .unwrap();
++            } else {
++                assert!(result.is_err() && !into.exists());
++                if scenario == "misdeclared" {
++                    assert!(calls.borrow().is_empty());
++                }
++            }
++        }
++    }
++}
+--- a/src/s3_remote/project_bank.rs
++++ b/src/s3_remote/project_bank.rs
+@@ -5,11 +5,14 @@
+     *,
+ };
+ use crate::project_exchange::{
+-    ComponentPathExport, ComponentProjection, ProjectObjectTransfer, export_banked_component_paths,
+-    restore_component_projection, restore_remote_project_bank, select_banked_component,
+-    verify_project_bank_header,
++    BankFill, ComponentPathExport, ComponentProjection, ProjectBankProof, ProjectObjectTransfer,
++    export_banked_component_paths, restore_component_projection, restore_remote_project_bank,
++    select_banked_component, verify_project_bank_header,
++};
++use std::{
++    cell::Cell,
++    collections::{BTreeSet, VecDeque},
+ };
+-use std::{cell::Cell, collections::VecDeque};
+ 
+ const MAX_BANK_OBJECTS: usize = 131_072;
+ const MAX_WITNESS: usize = 1024;
+@@ -978,6 +981,16 @@
+         }
+         let descriptor = self.read_bank_descriptor(bank, project, snapshot)?;
+         let (expected, transferred) = descriptor.inventory(project, snapshot)?;
++        const DIRECT_BLOB_MIN: u64 = 16 << 20;
++        let large = descriptor
++            .records
++            .iter()
++            .filter(|row| row.kind == Kind::Blob as u8 && row.bytes > DIRECT_BLOB_MIN)
++            .map(|row| {
++                let id = row.id.parse::<ObjectId>().map_err(io::Error::other)?;
++                Ok((id, row.bytes))
++            })
++            .collect::<io::Result<BTreeMap<_, _>>>()?;
+         let cache = resume_dir
+             .map(|path| PartStage::open(path, &ResumePin::new(self.id, project, snapshot, bank)))
+             .transpose()?;
+@@ -985,11 +998,44 @@
+             descriptor.header.as_bytes(),
+             (project, snapshot),
+             (into, reference),
+-            (&expected, transferred),
+-            |pool| {
+-                pool.populate_provisional(|population| {
+-                    self.install_bank_rows(population, descriptor.records.iter(), cache.as_ref())
+-                })
++            ProjectBankProof {
++                expected: &expected,
++                transferred,
++                large_blobs: &large,
++            },
++            |population, scope| {
++                let mut size = 0;
++                match scope {
++                    BankFill::All => {
++                        self.install_bank_rows(
++                            population,
++                            descriptor.records.iter(),
++                            cache.as_ref(),
++                        )?;
++                        size = transferred;
++                    }
++                    BankFill::Without(omit) => {
++                        let omit = omit
++                            .iter()
++                            .map(ToString::to_string)
++                            .collect::<BTreeSet<_>>();
++                        let rows = descriptor
++                            .records
++                            .iter()
++                            .filter(|row| !omit.contains(row.id.as_str()))
++                            .inspect(|row| size += row.bytes);
++                        self.install_bank_rows(population, rows, cache.as_ref())?;
++                    }
++                    BankFill::Only(ids) => {
++                        let rows = ids
++                            .iter()
++                            .map(|&id| descriptor.row(id, Kind::Blob))
++                            .collect::<io::Result<Vec<_>>>()?;
++                        let rows = rows.into_iter().inspect(|row| size += row.bytes);
++                        self.install_bank_rows(population, rows, cache.as_ref())?;
++                    }
++                }
++                Ok(size)
+             },
+         )?;
+         Ok((result, cache.as_ref().map(PartStage::stats)))
+--- a/scripts/s3-project-direct-stage-holdout.py
++++ b/scripts/s3-project-direct-stage-holdout.py
+@@ -19,6 +19,7 @@
+ p = argparse.ArgumentParser(description=__doc__)
+ for name in ("baseline", "candidate", "corpus", "scratch"):
+     p.add_argument(name, type=lambda s: Path(s).resolve(strict=True))
++p.add_argument("--exclusive-matrix", action="store_true")
+ args = p.parse_args()
+ endpoint = os.environ["RAVEL_S3_TEST_ENDPOINT"]
+ assert urllib.parse.urlsplit(endpoint).hostname in ("127.0.0.1", "::1", "localhost")
+@@ -50,13 +51,19 @@
+     root=Path(name)
+     def old(at,*command):
+         return execute(argv(args.baseline,at,*command))
+-    for family,nrepo,size in (
+-        ("small-one",1,16 << 10), ("raw-one",1,63 << 20), ("shared-two",2,24 << 20)
+-    ):
++    cases = (
++        ("tiny-two",2,16 << 10), ("shared-two",2,24 << 20),
++        ("disjoint-two",2,24 << 20), ("mixed-two",2,24 << 20),
++        ("two-shared-bodies",2,21 << 20),
++    ) if args.exclusive_matrix else (
++        ("small-one",1,16 << 10), ("raw-one",1,63 << 20), ("shared-two",2,24 << 20),
++    )
++    for family,nrepo,size in cases:
+         model=root/"model"
+         model.mkdir()
+         old(model,"project","init","native-bank-holdout")
+-        expected=None
++        expected=[]
++        shared=None
+         for i in range(nrepo):
+             source=root/f"source-{i}"
+             source.mkdir()
+@@ -67,11 +74,27 @@
+                     with args.corpus.open("rb") as corpus:
+                         while left and (block:=corpus.read(min(1 << 20,left))):
+                             left -= out.write(block)
++            if family in ("tiny-two", "disjoint-two", "mixed-two"):
++                with (source/"download.bin").open("r+b") as output:
++                    actual = output.read(1)
++                    output.seek(0)
++                    output.write(bytes((actual[0] ^ i,)))
++            if family in ("mixed-two", "two-shared-bodies"):
++                with (source/"shared.bin").open("wb") as output:
++                    remaining = 18 << 20
++                    while remaining:
++                        with args.corpus.open("rb") as corpus:
++                            while remaining and (block := corpus.read(min(1 << 20, remaining))):
++                                remaining -= output.write(block)
++                current = digest(source/"shared.bin")
++                assert shared is None or shared == current
++                shared = current
+             (source/"label").write_text(f"verified independent source {i}\n")
+             actual=digest(source/"download.bin")
+-            assert expected is None or actual==expected
+-            expected=actual
+-            old(source,"add","download.bin","label")
++            if expected:
++                assert (actual == expected[0]) == (family in ("shared-two", "two-shared-bodies"))
++            expected.append(actual)
++            old(source,"add","download.bin","label",*(("shared.bin",) if shared else ()))
+             old(source,"commit","-m","Raw Project fixture","--author-name","Fixture",
+                 "--author-email","fixture@example.test")
+             old(model,"project","component","add",f"source-{i}","--repo",source,
+@@ -102,7 +125,9 @@
+                 execute(argv(binary,dest,"project","workspace","materialize","held","--into",files))
+                 for i in range(nrepo):
+                     selected=files/f"source-{i}"
+-                    assert digest(selected/"download.bin")==expected
++                    assert digest(selected/"download.bin")==expected[i]
++                    if shared:
++                        assert digest(selected/"shared.bin")==shared
+                     assert (selected/"label").read_text()==f"verified independent source {i}\n"
+                 if nrepo==2:
+                     native=(dest/".ravel-project"/"repositories")
+@@ -115,7 +140,15 @@
+                         assert len(candidates)==1
+                         matches.append(candidates[0].stat().st_ino)
+                     assert matches[0]!=matches[1]
+-                writer.writerow((family,nrepo,size,pair,order,mode,elapsed,cpu,rss,blocks,expected))
++                    if shared:
++                        shared_links = []
++                        for repo in pools:
++                            candidates = [f for f in (repo/".ravel"/"pool"/"objects").glob("??/*")
++                                          if f.is_file() and f.stat().st_size == (18 << 20) + 24]
++                            assert len(candidates) == 1
++                            shared_links.append(candidates[0].stat().st_ino)
++                        assert shared_links[0] != shared_links[1]
++                writer.writerow((family,nrepo,size,pair,order,mode,elapsed,cpu,rss,blocks,";".join(expected)))
+                 sys.stdout.flush()
+                 shutil.rmtree(dest)
+                 shutil.rmtree(files)

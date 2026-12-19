@@ -978,6 +978,13 @@ impl S3Remote {
         }
         let descriptor = self.read_bank_descriptor(bank, project, snapshot)?;
         let (expected, transferred) = descriptor.inventory(project, snapshot)?;
+        #[cfg(target_os = "linux")]
+        let large = descriptor
+            .records
+            .iter()
+            .filter(|row| row.kind == Kind::Blob as u8 && row.bytes > TRANSFER_BATCH_BYTES as u64)
+            .map(|row| row.id.parse::<ObjectId>().map_err(io::Error::other))
+            .collect::<io::Result<std::collections::BTreeSet<_>>>()?;
         let cache = resume_dir
             .map(|path| PartStage::open(path, &ResumePin::new(self.id, project, snapshot, bank)))
             .transpose()?;
@@ -986,6 +993,8 @@ impl S3Remote {
             (project, snapshot),
             (into, reference),
             (&expected, transferred),
+            #[cfg(target_os = "linux")]
+            &large,
             |pool| {
                 pool.populate_provisional(|population| {
                     self.install_bank_rows(population, descriptor.records.iter(), cache.as_ref())

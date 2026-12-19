@@ -296,3 +296,42 @@ Project discovery, content download, or writes. It validates each Project
 ref against the requested UUID; it is not an atomic view across refs.
 The RustFS provider test compares Project and standalone listings from
 the same endpoint, bucket and prefix.
+
+### Exclusive large objects in a multi-repository restore
+
+On Linux, a multi-repository object-bank restore still downloads and checks
+the same remote stream. After the complete typed closure proves a Blob
+larger than 16 MiB belongs to exactly one native destination pool, restore
+can adopt its already-written file from its own temporary bank. The link
+does not replace anything. It is checked again for exact length and complete
+native identity, then the temporary name is removed before the Project
+becomes ready. If the filesystem cannot link, restore uses the verified copy
+path. Source pools and live repositories are never modified. A Blob needed
+by two native repositories still gets separate, independently verified files.
+The single-repository direct path and remote wire protocol are unchanged.
+
+On six alternating RustFS/ext4 pairs per case, all 60 full restore
+receipts and independently materialized bytes matched. Linux reported
+**198,360→100,040** output blocks for two disjoint 24 MiB bodies and
+**308,976→210,656** for the mixed case with a shared 18 MiB body.
+Each write reduction held in all six pairs; wall time improved in five of
+six in both cases. Two shared-only controls and a tiny-object control
+kept exactly the same output counts and varied in wall time. The shared
+files kept different final inodes. These are kernel counters on the local
+test, not a claim about SSD writes or WAN latency.
+
+A two-phase direct network-routing alternative reduced bytes but slowed
+the all-shared case, so it was not enabled. The admitted path instead
+retains the original network order. It passed collision, corrupt staged
+bytes, exact native inventory, and real provider segmented restore/resume
+checks. [Admitted runs](../../research/exchange/S3_PROJECT_POOL_HANDOFF.csv);
+[earlier route V1](../../research/exchange/S3_PROJECT_EXCLUSIVE_ROUTE_V1.csv),
+[V2](../../research/exchange/S3_PROJECT_EXCLUSIVE_ROUTE_V2.csv), and
+[held V2 patch](../../research/exchange/S3_PROJECT_EXCLUSIVE_ROUTE_V2.patch).
+
+Reproduce with `scripts/s3-project-direct-stage-holdout.py OLD NEW CORPUS EXT4_SCRATCH --exclusive-matrix`
+against an isolated compatible provider. Linux binary SHA-256 values:
+`e38e9cfd53eda424cdb8f000eff36cb1545cffe51fc3812fe28b35cbad61b753`
+and `311b748307cb314da7e2132d4d8c27de72d1ed9caecdfb1eb76c793c486c9447` (the
+measured executable carries a source-specific trial stamp). Corpus hash:
+`635dd4916d2a769a0bde6fe03e76e51010af04186e8215a91b524a2b1cb61131`.

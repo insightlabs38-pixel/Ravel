@@ -78,6 +78,8 @@
 
 - Recent CI Run lists now show one consistent database snapshot. The 100-row actual local workflow took **21.69→7.85 ms** median with exact receipts, including failed Runs and verified replays. [Proof](subsystems/ci/RUNTIME_DIAGNOSTICS.md#consistent-recent-run-receipts).
 
+- Multi-repository Linux S3 restores can adopt a checked large Blob only when exactly one native pool owns it. Disjoint 24 MiB pairs accounted **198,360→100,040** output blocks; three controls kept identical counts, and shared files kept separate inodes. [Exact proof](subsystems/exchange/S3_REMOTE.md#exclusive-large-objects-in-a-multi-repository-restore).
+
 ## Next
 
 - Continue original storage and portability work. No reclamation or public release is authorized. The 256 KiB S3 output-buffer prototype was held; optional warm packaging reproduced both known private archives byte-for-byte.

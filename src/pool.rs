@@ -26,6 +26,28 @@ pub struct LoosePool {
     catalog: Catalog,
 }
 
+#[cfg(all(feature = "s3", target_os = "linux"))]
+pub(crate) struct TemporaryBlobBank {
+    pool: LoosePool,
+    _owner: tempfile::TempDir,
+}
+
+#[cfg(all(feature = "s3", target_os = "linux"))]
+impl TemporaryBlobBank {
+    pub(crate) fn new(parent: &Path) -> io::Result<Self> {
+        let owner = tempfile::tempdir_in(parent)?;
+        let pool = LoosePool::open(owner.path())?;
+        Ok(Self {
+            pool,
+            _owner: owner,
+        })
+    }
+
+    pub(crate) fn pool(&self) -> &LoosePool {
+        &self.pool
+    }
+}
+
 /// Shared record decoder input. Immediate mode is mandatory for every live
 /// pool. A fresh restore may defer directory barriers while its owning
 /// repository is still locked and has no READY marker.
@@ -89,6 +111,49 @@ impl RecordPopulation<'_> {
             Err(error) => return Err(error),
         }
         Ok(())
+    }
+
+    /// Re-home one uniquely selected Blob from an owned disposable bank.
+    /// Neither physical pool is published while a second name can exist.
+    /// The destination independently checks the full native bytes.
+    #[cfg(all(feature = "s3", target_os = "linux"))]
+    pub(crate) fn take_temporary_blob(
+        &mut self,
+        source: &TemporaryBlobBank,
+        id: ObjectId,
+        budget: impl FnOnce(u64) -> io::Result<()>,
+    ) -> io::Result<()> {
+        if self.publication.immediate() {
+            return invalid("temporary bank transfer requires an unpublished pool");
+        }
+        let mut file = source.pool.open_object(id)?;
+        let (_, length, _) = envelope(&mut file, Kind::Blob, MAX_BLOB)?;
+        budget(length)?;
+        let (_, from) = source.pool.location(id);
+        let (shard, into) = self.pool.location(id);
+        ensure_directory(&shard)?;
+        match fs::hard_link(&from, &into) {
+            Ok(()) => {
+                drop(file);
+                self.pool.copy_blob_sized(id, length, io::sink())?;
+                fs::remove_file(from)?;
+                self.publication.barrier(id, &shard)
+            }
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::Unsupported
+                        | io::ErrorKind::PermissionDenied
+                        | io::ErrorKind::CrossesDevices
+                ) =>
+            {
+                // A filesystem may disallow linking. Preserve a verified
+                // independent copy, never replace a conflicting destination.
+                self.put_blob(file, length, id)?;
+                Ok(())
+            }
+            Err(error) => Err(error),
+        }
     }
 
     pub(crate) fn store_imported_blob(
@@ -1074,5 +1139,64 @@ mod framed_blob_tests {
                 println!("{count},{size},{n},{a},{b}");
             }
         }
+    }
+}
+
+#[cfg(all(test, feature = "s3", target_os = "linux"))]
+mod temporary_bank_tests {
+    use super::*;
+    use std::os::unix::fs::MetadataExt;
+
+    #[test]
+    fn temporary_blob_handoff_is_independently_checked_and_never_replaces() {
+        let root = tempfile::tempdir().unwrap();
+        let bank = TemporaryBlobBank::new(root.path()).unwrap();
+        let dst = tempfile::tempdir_in(root.path()).unwrap();
+        let target = LoosePool::open(dst.path()).unwrap();
+        let bytes: &[u8] = b"exclusive immutable verified payload";
+        let id = bank.pool().put_blob(bytes, bytes.len() as u64).unwrap();
+        let (_, from) = bank.pool().location(id);
+        let before = fs::metadata(&from).unwrap().ino();
+        let mut count = 0;
+        target
+            .populate_provisional(|population| {
+                population.take_temporary_blob(&bank, id, |length| {
+                    count += length;
+                    Ok(())
+                })
+            })
+            .unwrap();
+        assert_eq!(count, bytes.len() as u64);
+        assert!(!from.exists());
+        let (_, into) = target.location(id);
+        assert_eq!(fs::metadata(&into).unwrap().ino(), before);
+        assert_eq!(fs::metadata(&into).unwrap().nlink(), 1);
+        target.verify_blob(id).unwrap();
+
+        bank.pool().put_blob(bytes, bytes.len() as u64).unwrap();
+        let occupied = target
+            .populate_provisional(|population| {
+                population.take_temporary_blob(&bank, id, |_| Ok(()))
+            })
+            .unwrap_err();
+        assert_eq!(occupied.kind(), io::ErrorKind::AlreadyExists);
+        assert!(from.exists());
+        assert_eq!(fs::metadata(&into).unwrap().ino(), before);
+
+        let junk: &[u8] = b"independent damaged staged object";
+        let wrong_id = bank.pool().put_blob(junk, junk.len() as u64).unwrap();
+        let (_, damaged) = bank.pool().location(wrong_id);
+        let mut changed = fs::read(&damaged).unwrap();
+        changed[HEADER] ^= 1;
+        fs::write(&damaged, changed).unwrap();
+        assert!(
+            target
+                .populate_provisional(|population| {
+                    population.take_temporary_blob(&bank, wrong_id, |_| Ok(()))
+                })
+                .is_err()
+        );
+        assert!(damaged.exists());
+        assert!(target.verify_blob(wrong_id).is_err());
     }
 }

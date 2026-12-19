@@ -809,6 +809,7 @@ pub(crate) fn restore_remote_project_bank(
     (project, snapshot): (Uuid, ObjectId),
     (into, reference): (&Path, &BranchName),
     (expected, transferred): (&BTreeMap<ObjectId, Kind>, u64),
+    #[cfg(target_os = "linux")] large: &BTreeSet<ObjectId>,
     fill: impl FnOnce(&crate::pool::LoosePool) -> io::Result<()>,
 ) -> io::Result<ProjectExchangeReceipt> {
     let selection = checked_bank_header(data, project, snapshot)?;
@@ -844,6 +845,56 @@ pub(crate) fn restore_remote_project_bank(
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
+    #[cfg(target_os = "linux")]
+    if !large.is_empty() {
+        let bank = crate::pool::TemporaryBlobBank::new(parent)?;
+        fill(bank.pool())?;
+        let planned = plan_project_bank_groups(bank.pool(), &groups, expected)?;
+        let mut exclusive = BTreeMap::<ObjectId, Option<Uuid>>::new();
+        for (&repository, records) in &planned {
+            for id in large {
+                if records.contains_key(id) {
+                    exclusive
+                        .entry(*id)
+                        .and_modify(|owner| *owner = None)
+                        .or_insert(Some(repository));
+                }
+            }
+        }
+        let mut movers = BTreeMap::<Uuid, BTreeSet<ObjectId>>::new();
+        for (id, owner) in exclusive {
+            if let Some(owner) = owner {
+                movers.entry(owner).or_default().insert(id);
+            }
+        }
+        return restore_project_groups(
+            selection,
+            groups,
+            planned,
+            bank.pool(),
+            into,
+            reference,
+            |repository, pool, records, bytes| {
+                let Some(moving) = movers.remove(&repository) else {
+                    return bundle::copy_private_pool_records(bank.pool(), pool, records, bytes);
+                };
+                let copy = records
+                    .iter()
+                    .filter(|(id, _)| !moving.contains(id))
+                    .map(|(&id, &kind)| (id, kind))
+                    .collect();
+                bundle::copy_private_pool_records(bank.pool(), pool, &copy, bytes)?;
+                pool.populate_provisional(|writer| {
+                    for id in moving {
+                        writer.take_temporary_blob(&bank, id, |length| {
+                            bundle::add_budget(bytes, length)
+                        })?;
+                    }
+                    Ok(())
+                })
+            },
+        );
+    }
     let temporary = tempfile::tempdir_in(parent)?;
     let bank = crate::pool::LoosePool::open(temporary.path())?;
     fill(&bank)?;
@@ -872,32 +923,70 @@ fn restore_project_selection_from_bank(
     reference: &BranchName,
     expected_records: Option<&BTreeMap<ObjectId, Kind>>,
 ) -> io::Result<ProjectExchangeReceipt> {
+    let planned = if let Some(expected) = expected_records {
+        plan_project_bank_groups(bank, &groups, expected)?
+    } else {
+        BTreeMap::new()
+    };
+    restore_project_groups(
+        selection,
+        groups,
+        planned,
+        bank,
+        into,
+        reference,
+        |_, pool, records, bytes| bundle::copy_private_pool_records(bank, pool, records, bytes),
+    )
+}
+
+type ProjectBankPlan = BTreeMap<Uuid, BTreeMap<ObjectId, Kind>>;
+
+fn plan_project_bank_groups(
+    bank: &crate::pool::LoosePool,
+    groups: &BTreeMap<Uuid, NativeGroup>,
+    expected: &BTreeMap<ObjectId, Kind>,
+) -> io::Result<ProjectBankPlan> {
     let mut planned = BTreeMap::new();
-    if let Some(expected) = expected_records {
-        let mut observed = BTreeSet::new();
-        let mut count = 0;
-        // Check the entire remote descriptor against logical roots before
-        // creating any destination. Reuse these verified traversal results.
-        for (&repository, group) in &groups {
-            let roots = group.trees.keys().copied().collect::<Vec<_>>();
-            let records = bundle::inventory_from_pool_for_emission(bank, &roots)?;
-            count = budget(count, records.len())?;
-            for (&id, &kind) in &records {
-                if expected.get(&id) != Some(&kind) {
-                    return Err(invalid(
-                        "Project bank descriptor omits or misstates a required record",
-                    ));
-                }
-                observed.insert(id);
+    let mut observed = BTreeSet::new();
+    let mut count = 0;
+    // Validate descriptor equality without opening Blob bodies. These exact
+    // ownership proofs apply only to the checked selected graphs.
+    for (&repository, group) in groups {
+        let roots = group.trees.keys().copied().collect::<Vec<_>>();
+        let records = bundle::inventory_from_pool_for_emission(bank, &roots)?;
+        count = budget(count, records.len())?;
+        for (&id, &kind) in &records {
+            if expected.get(&id) != Some(&kind) {
+                return Err(invalid(
+                    "Project bank descriptor omits or misstates a required record",
+                ));
             }
-            planned.insert(repository, records);
+            observed.insert(id);
         }
-        if observed.len() != expected.len() {
-            return Err(invalid(
-                "Project bank descriptor includes records outside the exact closure",
-            ));
-        }
+        planned.insert(repository, records);
     }
+    if observed.len() != expected.len() {
+        return Err(invalid(
+            "Project bank descriptor includes records outside the exact closure",
+        ));
+    }
+    Ok(planned)
+}
+
+fn restore_project_groups(
+    selection: Selection,
+    groups: BTreeMap<Uuid, NativeGroup>,
+    mut planned: ProjectBankPlan,
+    bank: &crate::pool::LoosePool,
+    into: &Path,
+    reference: &BranchName,
+    mut copy: impl FnMut(
+        Uuid,
+        &crate::pool::LoosePool,
+        &BTreeMap<ObjectId, Kind>,
+        &mut u64,
+    ) -> io::Result<()>,
+) -> io::Result<ProjectExchangeReceipt> {
     restore_project_directory(into, |stage, final_root| {
         let mut target = RestoreTarget::create(stage, &selection)?;
         for (repository, group) in groups {
@@ -912,7 +1001,7 @@ fn restore_project_selection_from_bank(
             let location = target.area.join(repository.to_string());
             fs::create_dir(&location)?;
             let restored = Repository::initialize_restored(&location, repository, |repo| {
-                bundle::copy_private_pool_records(bank, repo.pool(), &records, &mut target.bytes)?;
+                copy(repository, repo.pool(), &records, &mut target.bytes)?;
                 if group.closure(repo)? != records {
                     return Err(invalid(
                         "Project bank restore differs from exact repository closure",
