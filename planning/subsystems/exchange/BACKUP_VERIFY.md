@@ -23,8 +23,16 @@ For all published history in a single repository, use `ravel bundle write-refs -
 The same final-directory move covers exact named-ref archive restore and
 selected Project-component repository recovery. It is performed after
 verification and native ready-state preparation, not during ingest.
-The complete multi-repository Project restore retains its separate
-binding-publication protocol.
+Linux, macOS and Windows also use this boundary for whole Project restores,
+including thin reconstruction and local/S3 Project bank restores. Each
+component is verified at its exact private repository location; the Project
+records the corresponding final absolute path before publication. The move
+does not make arbitrary later relocations supported. A process cut before
+the move leaves the requested path available for retry; a competing empty
+or populated destination is preserved. The staged directory may remain
+after a killed process. Other platforms keep the final-directory READY
+gate. These are process-exit and no-replacement guarantees, not a claim
+about power loss.
 
 ### Compact single-revision native bundles
 

@@ -1993,8 +1993,24 @@ fn exact_project_backup_delta_reconstructs_and_restores_new_refs_without_source(
     assert!(
         ravel::project_exchange::restore_ref_delta(&base, &late_damage, &late_destination).is_err()
     );
-    assert!(late_destination.is_dir());
     assert!(Project::open(&late_destination).is_err());
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    {
+        assert!(!late_destination.exists());
+        let retried =
+            ravel::project_exchange::restore_ref_delta(&base, &live, &late_destination).unwrap();
+        assert_eq!(retried.refs, expected.refs);
+        assert_eq!(
+            Project::open(&late_destination)
+                .unwrap()
+                .verify_published_refs(true)
+                .unwrap()
+                .refs,
+            expected.refs
+        );
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    assert!(late_destination.is_dir());
     assert!(
         ravel::backup_verify::verify_project_ref_delta(&base, &late_damage, Some(&checked))
             .is_err()

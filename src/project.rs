@@ -453,14 +453,39 @@ pub(crate) fn write_binding(
     c: &Component,
     repo: &Repository,
 ) -> io::Result<()> {
+    write_binding_at(tx, c, repo, &repo.info().root)
+}
+
+pub(crate) fn write_exchange_binding(
+    tx: &Transaction<'_>,
+    c: &Component,
+    repo: &Repository,
+    staged_project: &Path,
+    final_project: &Path,
+) -> io::Result<()> {
+    let layout = PathBuf::from(METADATA)
+        .join("repositories")
+        .join(repo.info().id.to_string());
+    if repo.info().root != staged_project.join(&layout) || !final_project.is_absolute() {
+        return Err(invalid(
+            "restored component is outside its exact staged layout",
+        ));
+    }
+    write_binding_at(tx, c, repo, &final_project.join(layout))
+}
+
+fn write_binding_at(
+    tx: &Transaction<'_>,
+    c: &Component,
+    repo: &Repository,
+    path: &Path,
+) -> io::Result<()> {
     if c.repository != repo.info().id {
         return Err(invalid(
             "selected repository UUID does not match the component",
         ));
     }
-    let location = repo
-        .info()
-        .root
+    let location = path
         .to_str()
         .ok_or_else(|| invalid("local repository path is not UTF-8"))?;
     tx.execute(

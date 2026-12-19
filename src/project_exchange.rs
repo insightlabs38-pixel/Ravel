@@ -735,35 +735,37 @@ pub(crate) fn restore_project_bank_checked(
             ));
         }
     }
-    let mut target = RestoreTarget::create(into, &selection)?;
-    for (repository, group) in groups {
-        let records = match planned.remove(&repository) {
-            Some(records) => records,
-            None => {
-                let roots = group.trees.keys().copied().collect::<Vec<_>>();
-                bundle::inventory_from_pool_for_emission(bank, &roots)?
-            }
-        };
-        target.objects = budget(target.objects, records.len())?;
-        let location = target.area.join(repository.to_string());
-        fs::create_dir(&location)?;
-        let restored = Repository::initialize_restored(&location, repository, |repo| {
-            repo.pool().populate_provisional(|population| {
-                for (&id, &kind) in &records {
-                    copy_bank_record(bank, population, id, kind, &mut target.bytes)?;
+    restore_project_directory(into, |stage, final_root| {
+        let mut target = RestoreTarget::create(stage, &selection)?;
+        for (repository, group) in groups {
+            let records = match planned.remove(&repository) {
+                Some(records) => records,
+                None => {
+                    let roots = group.trees.keys().copied().collect::<Vec<_>>();
+                    bundle::inventory_from_pool_for_emission(bank, &roots)?
                 }
-                Ok(())
+            };
+            target.objects = budget(target.objects, records.len())?;
+            let location = target.area.join(repository.to_string());
+            fs::create_dir(&location)?;
+            let restored = Repository::initialize_restored(&location, repository, |repo| {
+                repo.pool().populate_provisional(|population| {
+                    for (&id, &kind) in &records {
+                        copy_bank_record(bank, population, id, kind, &mut target.bytes)?;
+                    }
+                    Ok(())
+                })?;
+                if group.closure(repo)? != records {
+                    return Err(invalid(
+                        "Project bank restore differs from exact repository closure",
+                    ));
+                }
+                group.verify(repo)
             })?;
-            if group.closure(repo)? != records {
-                return Err(invalid(
-                    "Project bank restore differs from exact repository closure",
-                ));
-            }
-            group.verify(repo)
-        })?;
-        target.repositories.insert(repository, restored);
-    }
-    target.finish(into, &selection, Some(reference), || {})
+            target.repositories.insert(repository, restored);
+        }
+        target.finish(final_root, &selection, Some(reference), || {})
+    })
 }
 
 pub(crate) fn restore_bound_snapshot_file(
@@ -848,40 +850,66 @@ fn restore_from(
     let expected = input.roots()?;
     let head = input.head()?;
     check_identity(input.project, head.id)?;
-    let mut target = RestoreTarget::create(into, &input)?;
-    for (repository, group) in expected {
-        let checkpoint = Uuid::from_bytes(read(&mut reader)?);
-        if checkpoint != repository {
-            return Err(invalid(
-                "Project bundle repository records are missing or unordered",
-            ));
-        }
-        let count = u32::from_le_bytes(read(&mut reader)?) as usize;
-        target.objects = budget(target.objects, count)?;
-        let location = target.area.join(repository.to_string());
-        fs::create_dir(&location)?;
-        let repo = Repository::initialize_restored(&location, repository, |repo| {
-            let actual = repo.pool().populate_provisional(|pool| {
-                bundle::read_records_into(pool, count, &mut reader, &mut target.bytes)
-            })?;
-            if actual != group.closure(repo)? {
+    restore_project_directory(into, |stage, final_root| {
+        let mut target = RestoreTarget::create(stage, &input)?;
+        for (repository, group) in expected {
+            let checkpoint = Uuid::from_bytes(read(&mut reader)?);
+            if checkpoint != repository {
                 return Err(invalid(
-                    "Project bundle members differ from the exact repository closure",
+                    "Project bundle repository records are missing or unordered",
                 ));
             }
-            group.verify(repo)
-        })?;
-        target.repositories.insert(repository, repo);
-    }
-    let digest = reader.hash.finalize();
-    let footer = read::<32>(&mut reader.source)?;
-    let mut trailing = [0];
-    if digest.as_bytes() != &footer || reader.source.read(&mut trailing)? != 0 {
-        return Err(invalid(
-            "Project bundle checksum mismatch or trailing bytes",
-        ));
-    }
-    target.finish(into, &input, reference, before_ready)
+            let count = u32::from_le_bytes(read(&mut reader)?) as usize;
+            target.objects = budget(target.objects, count)?;
+            let location = target.area.join(repository.to_string());
+            fs::create_dir(&location)?;
+            let repo = Repository::initialize_restored(&location, repository, |repo| {
+                let actual = repo.pool().populate_provisional(|pool| {
+                    bundle::read_records_into(pool, count, &mut reader, &mut target.bytes)
+                })?;
+                if actual != group.closure(repo)? {
+                    return Err(invalid(
+                        "Project bundle members differ from the exact repository closure",
+                    ));
+                }
+                group.verify(repo)
+            })?;
+            target.repositories.insert(repository, repo);
+        }
+        let digest = reader.hash.finalize();
+        let footer = read::<32>(&mut reader.source)?;
+        let mut trailing = [0];
+        if digest.as_bytes() != &footer || reader.source.read(&mut trailing)? != 0 {
+            return Err(invalid(
+                "Project bundle checksum mismatch or trailing bytes",
+            ));
+        }
+        target.finish(final_root, &input, reference, before_ready)
+    })
+}
+
+fn restore_project_directory(
+    into: &Path,
+    build: impl FnOnce(&Path, &Path) -> io::Result<ProjectExchangeReceipt>,
+) -> io::Result<ProjectExchangeReceipt> {
+    let leaf = into
+        .file_name()
+        .ok_or_else(|| invalid("Project restore needs a new directory name"))?;
+    let parent = into
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let published = fs::canonicalize(parent)?.join(leaf);
+    bundle::restore_new(
+        &published,
+        |staged| build(staged, &published),
+        || {
+            #[cfg(test)]
+            if std::env::var_os("RAVEL_PROJECT_RESTORE_DIRECTORY_CUT").is_some() {
+                std::process::exit(73);
+            }
+        },
+    )
 }
 
 struct RestoreTarget {
@@ -899,7 +927,6 @@ impl RestoreTarget {
             .manifests
             .get(&head.manifest)
             .ok_or_else(|| invalid("missing current manifest"))?;
-        fs::create_dir(into)?;
         let project = Project::initialize_as(into, &current.manifest.name, Some(input.project))?;
         let area = project.info().root.join(METADATA).join("repositories");
         fs::create_dir(&area)?;
@@ -914,7 +941,7 @@ impl RestoreTarget {
 
     fn finish(
         self,
-        into: &Path,
+        final_root: &Path,
         input: &Selection,
         reference: Option<&BranchName>,
         before_ready: impl FnOnce(),
@@ -942,6 +969,7 @@ impl RestoreTarget {
             &input.snapshots,
             &input.manifests,
             &repositories,
+            final_root,
         )?;
         #[cfg(unix)]
         {
@@ -950,16 +978,8 @@ impl RestoreTarget {
         }
         before_ready();
         project.mark_ready()?;
-        #[cfg(unix)]
-        {
-            let parent = into
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or(Path::new("."));
-            File::open(parent)?.sync_all()?;
-        }
         #[cfg(not(unix))]
-        let _ = (area, into);
+        let _ = area;
         input.receipt(repositories.len(), objects, bytes)
     }
 }
@@ -1230,7 +1250,9 @@ mod tests {
                 Path::new(&bundle),
                 Path::new(&into),
                 || {
-                    std::process::exit(71);
+                    if std::env::var_os("RAVEL_PROJECT_RESTORE_DIRECTORY_CUT").is_none() {
+                        std::process::exit(71);
+                    }
                 },
             )
             .unwrap();
@@ -1247,7 +1269,9 @@ mod tests {
             },
             None,
             || {
-                std::process::exit(71);
+                if std::env::var_os("RAVEL_PROJECT_RESTORE_DIRECTORY_CUT").is_none() {
+                    std::process::exit(71);
+                }
             },
         )
         .unwrap();
@@ -1285,10 +1309,18 @@ mod tests {
             .status()
             .unwrap();
         assert_eq!(result.code(), Some(71));
-        assert!(interrupted.is_dir());
         assert!(Project::open(&interrupted).is_err());
-        assert!(restore_ref_delta(&base, &delta, &interrupted).is_err());
-        let recovered = t.path().join("recovered");
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        let recovered = {
+            assert!(!interrupted.exists());
+            interrupted
+        };
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+        let recovered = {
+            assert!(interrupted.is_dir());
+            assert!(restore_ref_delta(&base, &delta, &interrupted).is_err());
+            t.path().join("recovered")
+        };
         let receipt = restore_ref_delta(&base, &delta, &recovered).unwrap();
         assert_eq!(receipt.refs.len(), 2);
         let installed = Project::open(&recovered).unwrap();
@@ -1404,5 +1436,108 @@ mod tests {
                 .unwrap(),
             Some(published.id)
         );
+    }
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos", windows)))]
+mod project_publication_directory_tests {
+    use super::*;
+    use crate::{format::Identity, project::ComponentSpec};
+    use std::process::Command;
+
+    #[test]
+    fn complete_project_publication_uses_final_component_bindings_and_never_replaces_an_occupant() {
+        let t = tempfile::tempdir().unwrap();
+        let project_dir = t.path().join("source-project");
+        fs::create_dir(&project_dir).unwrap();
+        let project = Project::initialize(&project_dir, "atomic-project").unwrap();
+        let mut owners = Vec::new();
+        for name in ["app", "dep"] {
+            let root = t.path().join(name);
+            fs::create_dir(&root).unwrap();
+            let repo = Repository::initialize(&root).unwrap();
+            fs::write(root.join("payload"), name.as_bytes()).unwrap();
+            repo.stage_files(vec!["payload".parse().unwrap()]).unwrap();
+            repo.commit_staged(
+                &"main".parse().unwrap(),
+                Identity {
+                    name: b"A".to_vec(),
+                    email: b"a@example.test".to_vec(),
+                    seconds: 3,
+                    offset_minutes: 0,
+                },
+                b"bound exact component".to_vec(),
+            )
+            .unwrap();
+            project
+                .add_component(
+                    &repo,
+                    ComponentSpec {
+                        name: name.into(),
+                        mount: name.into(),
+                        role: "source".into(),
+                        requires: vec![],
+                    },
+                )
+                .unwrap();
+            owners.push(root);
+        }
+        let main = "main".parse().unwrap();
+        let token = project
+            .prepare_snapshot(&main, None, &BTreeMap::new())
+            .unwrap();
+        let exact = project.resume_snapshot(token.operation).unwrap();
+        let archive = t.path().join("archive");
+        project.write_ref_bundle(&main, &archive).unwrap();
+        for owner in owners {
+            fs::rename(&owner, owner.with_extension("offline")).unwrap();
+        }
+        let output = t.path().join("output");
+        let child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "project_exchange::tests::project_restore_cut_child",
+            ])
+            .env("RAVEL_RESTORE_CUT_BUNDLE", &archive)
+            .env("RAVEL_RESTORE_CUT_INTO", &output)
+            .env("RAVEL_RESTORE_CUT_REFS", "1")
+            .env("RAVEL_PROJECT_RESTORE_DIRECTORY_CUT", "1")
+            .status()
+            .unwrap();
+        assert_eq!(child.code(), Some(73));
+        assert!(!output.exists());
+        for occupied in [false, true] {
+            let error = restore_with(&archive, &output, None, None, || {
+                fs::create_dir(&output).unwrap();
+                if occupied {
+                    fs::write(output.join("owner"), b"competing owner").unwrap();
+                }
+            })
+            .unwrap_err();
+            assert!(
+                matches!(
+                    error.kind(),
+                    io::ErrorKind::AlreadyExists | io::ErrorKind::PermissionDenied
+                ),
+                "{error}"
+            );
+            assert!(Project::open(&output).is_err());
+            if occupied {
+                assert_eq!(fs::read(output.join("owner")).unwrap(), b"competing owner");
+                fs::remove_file(output.join("owner")).unwrap();
+            } else {
+                assert_eq!(fs::read_dir(&output).unwrap().count(), 0);
+            }
+            fs::remove_dir(&output).unwrap();
+        }
+        restore_ref_bundle(&archive, &output).unwrap();
+        let restored = Project::open(&output).unwrap();
+        assert_eq!(restored.snapshot_ref(&main).unwrap(), Some(exact.id));
+        let checkout = t.path().join("checkout");
+        restored
+            .materialize_snapshot(&SnapshotSelector::Id(exact.id), &checkout)
+            .unwrap();
+        assert_eq!(fs::read(checkout.join("app/payload")).unwrap(), b"app");
+        assert_eq!(fs::read(checkout.join("dep/payload")).unwrap(), b"dep");
     }
 }

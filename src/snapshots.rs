@@ -13,7 +13,7 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use std::{
     collections::{BTreeMap, BTreeSet},
     io,
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
 use uuid::Uuid;
 
@@ -220,6 +220,7 @@ impl Project {
         history: &[Snapshot],
         manifests: &BTreeMap<ObjectId, ManifestVersion>,
         repositories: &BTreeMap<Uuid, Repository>,
+        final_project: &Path,
     ) -> io::Result<()> {
         let mut db = self.connection()?;
         let tx = db
@@ -271,7 +272,13 @@ impl Project {
                     .ok_or_else(|| invalid("missing restored repository"))?;
                 retained.entry(pin.repository).or_default().push((op, *pin));
                 if bound.insert(component.id) {
-                    crate::project::write_binding(&tx, component, repo)?;
+                    crate::project::write_exchange_binding(
+                        &tx,
+                        component,
+                        repo,
+                        &self.info().root,
+                        final_project,
+                    )?;
                 }
                 pin_insert
                     .execute(params![
