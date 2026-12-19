@@ -1,4 +1,4 @@
-//! A bounded native root ignore file. No glob engine or Git behavior is assumed.
+//! Bounded native ignore rules: rooted paths or literal names at any depth.
 use crate::path::RepoPath;
 use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt};
 use cap_std::fs::{Dir, OpenOptions};
@@ -12,6 +12,8 @@ const MAX_RULES: usize = 1024;
 pub(crate) struct IgnoreRules {
     any: BTreeSet<String>,
     directory: BTreeSet<String>,
+    any_name: BTreeSet<String>,
+    directory_name: BTreeSet<String>,
 }
 
 impl IgnoreRules {
@@ -57,38 +59,103 @@ impl IgnoreRules {
                     ".ravelignore exceeds 1024 rules",
                 ));
             }
-            let x = x.strip_prefix('/').unwrap_or(x);
             let bad = || {
                 io::Error::new(
                     io::ErrorKind::InvalidData,
                     format!(
-                        ".ravelignore line {} needs a literal portable root-relative path",
+                        ".ravelignore line {} needs a literal portable root-relative path or **/NAME",
                         index + 1
                     ),
                 )
             };
-            if x.starts_with('!') || x.chars().any(|c| matches!(c, '[' | ']')) {
+            // Recognize the unanchored form before stripping a root slash.
+            let (name_rule, x) = match x.strip_prefix("**/") {
+                Some(name) => (true, name),
+                None => (false, x.strip_prefix('/').unwrap_or(x)),
+            };
+            let (only_directory, name) = match x.strip_suffix('/') {
+                Some(name) => (true, name),
+                None => (false, x),
+            };
+            if name.starts_with('!')
+                || name.chars().any(|c| matches!(c, '[' | ']'))
+                || (name_rule && name.contains('/'))
+            {
                 return Err(bad());
             }
-            if let Some(folder) = x.strip_suffix('/') {
-                let parsed: RepoPath = folder.parse().map_err(|_| bad())?;
-                result.directory.insert(parsed.as_str().to_owned());
-            } else {
-                let parsed: RepoPath = x.parse().map_err(|_| bad())?;
-                result.any.insert(parsed.as_str().to_owned());
-            }
+            let parsed: RepoPath = name.parse().map_err(|_| bad())?;
+            let set = match (name_rule, only_directory) {
+                (false, false) => &mut result.any,
+                (false, true) => &mut result.directory,
+                (true, false) => &mut result.any_name,
+                (true, true) => &mut result.directory_name,
+            };
+            set.insert(parsed.as_str().to_owned());
         }
         Ok(result)
     }
 
     pub(crate) fn matches(&self, path: &str, is_directory: bool) -> bool {
-        if self.any.is_empty() && self.directory.is_empty() {
+        let rooted = !self.any.is_empty() || !self.directory.is_empty();
+        if rooted
+            && (self.any.contains(path)
+                || (is_directory && self.directory.contains(path))
+                || path.match_indices('/').any(|(cut, _)| {
+                    self.any.contains(&path[..cut]) || self.directory.contains(&path[..cut])
+                }))
+        {
+            return true;
+        }
+        if self.any_name.is_empty() && self.directory_name.is_empty() {
             return false;
         }
-        self.any.contains(path)
-            || (is_directory && self.directory.contains(path))
-            || path.match_indices('/').any(|(cut, _)| {
-                self.any.contains(&path[..cut]) || self.directory.contains(&path[..cut])
-            })
+        let mut parts = path.rsplit('/');
+        let leaf = parts.next().unwrap_or(path);
+        self.any_name.contains(leaf)
+            || (is_directory && self.directory_name.contains(leaf))
+            || parts.any(|name| self.any_name.contains(name) || self.directory_name.contains(name))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::IgnoreRules;
+
+    #[test]
+    fn literal_name_rules_apply_to_real_directories_and_ancestors() {
+        let rules = IgnoreRules::parse("**/target/\n**/.DS_Store\n/root-only/\n").unwrap();
+        for (path, directory) in [
+            ("target", true),
+            ("target/hidden", false),
+            ("a/target", true),
+            ("a/b/target/hidden", false),
+            (".DS_Store", false),
+            ("a/.DS_Store", true),
+            ("a/.DS_Store/hidden", false),
+            ("root-only/hidden", false),
+        ] {
+            assert!(rules.matches(path, directory), "{path}");
+        }
+        for path in [
+            "target",
+            "a/target",
+            "a/Target/visible",
+            "a/target-output/visible",
+            "a/root-only/visible",
+            "a/visible.DS_Store",
+        ] {
+            assert!(!rules.matches(path, false), "{path}");
+        }
+        for bad in [
+            "**/",
+            "**/a/b",
+            "/**/target",
+            "**/*",
+            "**/[ab]",
+            "!**/a",
+            "**/../",
+        ] {
+            assert!(IgnoreRules::parse(bad).is_err(), "{bad}");
+        }
     }
 }

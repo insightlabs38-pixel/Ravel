@@ -309,3 +309,79 @@ fn literal_scopes_match_exact_tracked_subset_without_exposing_other_rows() {
         .unwrap();
     assert!(!require.status.success());
 }
+
+#[test]
+fn basename_ignore_keeps_tracked_files_and_recursive_stage_exact() {
+    use ravel::format::Identity;
+    let temporary = tempfile::tempdir().unwrap();
+    let root = temporary.path();
+    let repo = Repository::initialize(root).unwrap();
+    let main = "main".parse().unwrap();
+    let save = |path: &str, bytes: &[u8]| {
+        let path = root.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, bytes).unwrap();
+    };
+    save("packages/core/target/checked", b"old");
+    repo.stage_files(vec!["packages/core/target/checked".parse().unwrap()])
+        .unwrap();
+    repo.commit_staged(
+        &main,
+        Identity {
+            name: b"Test".to_vec(),
+            email: b"test@example.invalid".to_vec(),
+            seconds: 1,
+            offset_minutes: 0,
+        },
+        b"base".to_vec(),
+    )
+    .unwrap();
+    save(".ravelignore", b"**/target/\n**/.DS_Store\n");
+    save("packages/core/target/checked", b"new");
+    save("packages/core/target/cache", b"generated");
+    save("packages/tools/.DS_Store", b"generated");
+    save("packages/tools/target", b"a plain file");
+    save("packages/ui/target/deep/a", b"generated");
+    save("packages/ui/target-output/visible", b"source");
+    // An ignored subtree can have a changed tracked entry, but status must
+    // not enumerate its untracked leaves or hide that tracked entry.
+    let shown = repo.workspace_status_including_ignored().unwrap();
+    let paths: Vec<_> = shown
+        .iter()
+        .filter(|row| row.path.starts_with("packages/"))
+        .map(|row| (row.path.as_str(), row.working))
+        .collect();
+    assert_eq!(
+        paths,
+        [
+            ("packages/core/target", Some(Change::Ignored)),
+            ("packages/core/target/checked", Some(Change::Modified)),
+            ("packages/tools/.DS_Store", Some(Change::Ignored)),
+            ("packages/tools/target", Some(Change::Untracked)),
+            ("packages/ui/target", Some(Change::Ignored)),
+            ("packages/ui/target-output/visible", Some(Change::Untracked)),
+        ]
+    );
+    repo.stage_recursive(ravel::index::RecursiveAdd::Directories(vec![
+        "packages".parse().unwrap(),
+    ]))
+    .unwrap();
+    let staged = || {
+        repo.staged_entries()
+            .unwrap()
+            .into_iter()
+            .map(|row| row.path.as_str().to_owned())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        staged(),
+        [
+            "packages/core/target/checked",
+            "packages/tools/target",
+            "packages/ui/target-output/visible",
+        ]
+    );
+    repo.stage_files(vec!["packages/core/target/cache".parse().unwrap()])
+        .unwrap();
+    assert!(staged().iter().any(|p| p == "packages/core/target/cache"));
+}

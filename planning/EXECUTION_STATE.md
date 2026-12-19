@@ -72,6 +72,8 @@
 
 - Exact `1564fbf` is the latest verified private Linux x86-64 full build: **460 passed, zero failed**, plus strict lint and 1 MiB stack. The extracted binary matched all 80 Project history receipts; hosted RustFS passed at the same source. [Package proof](qualification/LOCAL_PACKAGE.md#current-private-full-build).
 
+- Native `.ravelignore` can express one literal basename at any depth. The real Git-derived monorepo fixture matched 96 expanded path rules exactly and covered all 1,100 output roots with one rule, without hiding tracked edits or changing explicit staging. [Proof](subsystems/vcs/WORKTREE_IGNORE.md#monorepo-holdout).
+
 ## Next
 
 - Continue original storage and portability work. No reclamation or public release is authorized. The 256 KiB S3 output-buffer prototype was held; optional warm packaging reproduced both known private archives byte-for-byte.
