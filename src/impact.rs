@@ -21,6 +21,9 @@ use std::{
 };
 use uuid::Uuid;
 
+#[cfg(unix)]
+mod observed;
+
 const TREE_ENTRY_BUDGET: usize = 100_000;
 const REGION_BUDGET: usize = 4096;
 
@@ -35,11 +38,183 @@ pub struct Impact {
     pub tasks: Vec<ImpactTask>,
 }
 #[derive(Debug, Serialize)]
+pub struct CompilerObservation {
+    run: Uuid,
+    task: String,
+    artifact: String,
+    file: String,
+    inputs: usize,
+}
+
+#[derive(Debug, Serialize)]
 pub struct ImpactTask {
     pub name: String,
     pub selected: bool,
     pub reason: &'static str,
     pub trigger: Option<String>,
+}
+
+#[cfg(unix)]
+impl Impact {
+    /// Widen an exact baseline comparison using verified positive compiler observations.
+    /// Missing, stale or incompatible evidence never narrows the existing decision.
+    pub fn add_compiler_observations(
+        &mut self,
+        plan: &PipelinePlan,
+        metadata: &std::path::Path,
+        run: Uuid,
+        inputs: &[String],
+    ) -> io::Result<Vec<CompilerObservation>> {
+        let by_task: BTreeMap<_, _> = plan
+            .definition
+            .tasks
+            .iter()
+            .map(|task| (task.name.as_str(), task))
+            .collect();
+        if self
+            .tasks
+            .iter()
+            .map(|task| &task.name)
+            .ne(plan.order.iter())
+            || self
+                .tasks
+                .iter()
+                .any(|task| !by_task.contains_key(task.name.as_str()))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "impact task identities differ from the pinned plan",
+            ));
+        }
+        let mut selections = BTreeMap::new();
+        if inputs.is_empty() || inputs.len() > 32 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "select 1–32 observed task outputs",
+            ));
+        }
+        for input in inputs {
+            let (task, file) = input.split_once('=').ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "depfile must be TASK=OUTPUT")
+            })?;
+            let file = file.parse::<RepoPath>().map_err(io::Error::other)?;
+            if !by_task
+                .get(task)
+                .is_some_and(|defined| defined.outputs.iter().any(|p| p == file.as_str()))
+                || selections.insert(task, file).is_some()
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "depfile requires a distinct task and a declared output path",
+                ));
+            }
+        }
+        if self.full {
+            return Ok(Vec::new());
+        }
+        let verify = || -> io::Result<_> {
+            let baseline = self
+                .baseline
+                .as_deref()
+                .ok_or_else(|| io::Error::other("exact baseline required"))?;
+            let runtime = crate::run_store::RunStore::open_read_only(metadata)?;
+            let prior = runtime.receipt(run)?;
+            if prior.state != "succeeded"
+                || !prior.full_coverage
+                || prior.history != baseline
+                || prior.pipeline != plan.pipeline.to_string()
+                || prior.config != plan.config.to_string()
+                || self.pipeline != prior.pipeline
+                || self.target != plan.history.to_string()
+            {
+                return Err(io::Error::other(
+                    "observations are not from a fresh exact baseline Run",
+                ));
+            }
+            let mut observations = Vec::new();
+            let mut direct = BTreeMap::new();
+            let mut remaining = 32768usize;
+            let mut portable = BTreeMap::new();
+            for region in &self.changed_regions {
+                portable.entry(portable_spelling(region)).or_insert(region);
+            }
+            for (task, file) in selections {
+                let (artifact, bytes) =
+                    runtime.observed_artifact_file(run, task, &file, observed::MAX_DEPFILE)?;
+                let paths = observed::paths(&bytes)?;
+                remaining = remaining
+                    .checked_sub(paths.len())
+                    .ok_or_else(|| io::Error::other("combined observation path budget exceeded"))?;
+                if let Some(region) = paths
+                    .iter()
+                    .filter_map(|path| match_region(&portable, &portable_spelling(path.as_str())))
+                    .min()
+                {
+                    direct.insert(task, region.clone());
+                }
+                observations.push(CompilerObservation {
+                    run,
+                    task: task.to_owned(),
+                    artifact,
+                    file: file.as_str().to_owned(),
+                    inputs: paths.len(),
+                });
+            }
+            Ok((observations, direct))
+        };
+        let Ok((observations, direct)) = verify() else {
+            self.full = true;
+            self.fallback =
+                Some("retained compiler evidence could not be proven for the exact baseline");
+            for task in &mut self.tasks {
+                task.selected = true;
+                task.reason = "full validation fallback";
+                task.trigger = None;
+            }
+            return Ok(Vec::new());
+        };
+
+        let mut active = std::collections::BTreeSet::new();
+        for task in &mut self.tasks {
+            if task.selected && task.reason != "prerequisite of selected task" {
+                active.insert(task.name.clone());
+                continue;
+            }
+            if let Some(path) = direct.get(task.name.as_str()) {
+                task.selected = true;
+                task.reason = "observed compiler input changed";
+                task.trigger = Some(path.clone());
+                active.insert(task.name.clone());
+            } else if let Some(need) = by_task[task.name.as_str()]
+                .needs
+                .iter()
+                .find(|need| active.contains(*need))
+            {
+                task.selected = true;
+                task.reason = "impacted dependency";
+                task.trigger = Some(need.clone());
+                active.insert(task.name.clone());
+            }
+        }
+        let mut prerequisites = BTreeMap::<&str, String>::new();
+        for task in self.tasks.iter_mut().rev() {
+            if let Some(witness) = prerequisites.get(task.name.as_str()) {
+                if !task.selected {
+                    task.selected = true;
+                    task.reason = "prerequisite of selected task";
+                    task.trigger = Some(witness.clone());
+                }
+            }
+            if task.selected {
+                for name in &by_task[task.name.as_str()].needs {
+                    prerequisites
+                        .entry(name)
+                        .or_insert_with(|| task.name.clone());
+                }
+            }
+        }
+        Ok(observations)
+    }
 }
 
 impl Repository {

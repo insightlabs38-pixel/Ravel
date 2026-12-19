@@ -220,6 +220,46 @@ impl RunStore {
         }
         Ok(value)
     }
+    /// Read one bounded output with its exact manifest and native content identity.
+    #[cfg(unix)]
+    pub(crate) fn observed_artifact_file(
+        &self,
+        run: Uuid,
+        task: &str,
+        selected: &RepoPath,
+        max: usize,
+    ) -> io::Result<(String, Vec<u8>)> {
+        let db = self.connection()?;
+        let (raw, manifest): (Vec<u8>, String) = db.query_row(
+            "SELECT a.id,a.manifest FROM artifact_provenance p
+             JOIN artifacts a ON p.artifact=a.id
+             JOIN attempts t ON t.run=p.run AND t.task=p.task AND t.attempt=p.attempt
+             WHERE p.run=?1 AND p.task=?2 AND p.attempt=1 AND t.state='succeeded' AND t.exit_code=0",
+            params![run.to_string(), task], |row| Ok((row.get(0)?, row.get(1)?)),
+        ).optional().map_err(crate::repository::sql_error)?.ok_or_else(missing)?;
+        let manifest = decode(&manifest)?;
+        let exact: ObjectId = manifest.id.parse().map_err(io::Error::other)?;
+        if raw.as_slice() != exact.0 {
+            return Err(invalid("dependency record key differs from its manifest"));
+        }
+        let entry = manifest
+            .entries
+            .iter()
+            .find(|entry| entry.path == selected.as_str())
+            .ok_or_else(missing)?;
+        let bytes: usize = entry.bytes.try_into().map_err(io::Error::other)?;
+        if bytes > max {
+            return Err(invalid(
+                "dependency artifact exceeds the observation budget",
+            ));
+        }
+        let id = entry.blob.parse().map_err(io::Error::other)?;
+        let pool = LoosePool::open_existing(&self.root().join("artifact-pool"))?;
+        let mut contents = Vec::with_capacity(bytes);
+        pool.copy_blob_sized(id, entry.bytes, &mut contents)?;
+        Ok((manifest.id, contents))
+    }
+
     #[cfg(feature = "signing")]
     pub(crate) fn output_artifact_pool(&self) -> io::Result<LoosePool> {
         LoosePool::open_existing(&self.root().join("artifact-pool"))

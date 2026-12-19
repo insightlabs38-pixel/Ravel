@@ -638,3 +638,195 @@ inputs=['apps/application-extra']
         b"replacement"
     );
 }
+
+#[test]
+#[cfg(unix)]
+fn retained_c_depfile_expands_exact_project_impact_but_never_grants_coverage() {
+    let t = tempfile::tempdir().unwrap();
+    let app = Repository::initialize(&child(t.path(), "app")).unwrap();
+    let library = Repository::initialize(&child(t.path(), "library")).unwrap();
+    let project = Project::initialize(&child(t.path(), "product"), "product").unwrap();
+    let definition = r#"
+schema=1
+name='observed-c'
+[[tasks]]
+name='prepare'
+argv=['true']
+inputs=['build-settings']
+[[tasks]]
+name='compile'
+argv=['cc','-MMD','-MF','found.d','-MT','object.o','-Ilib','-c','app/front.c','-o','object.o']
+inputs=['app']
+outputs=['found.d','object.o']
+needs=['prepare']
+[[tasks]]
+name='review'
+argv=['true']
+inputs=['review']
+needs=['compile']
+[[tasks]]
+name='unrelated'
+argv=['true']
+inputs=['other']
+needs=['prepare']
+"#;
+    commit(
+        &app,
+        &[
+            ("pipeline.toml", definition),
+            (
+                "front.c",
+                "#include \"base header.h\"\nint f(void) { return BASE; }\n",
+            ),
+        ],
+    );
+    commit(
+        &library,
+        &[
+            ("base header.h", "#define BASE 10\n"),
+            ("unused.h", "#define UNUSED 0\n"),
+        ],
+    );
+    for (repo, name) in [(&app, "app"), (&library, "lib")] {
+        project
+            .add_component(
+                repo,
+                ComponentSpec {
+                    name: name.into(),
+                    mount: name.into(),
+                    role: "source".into(),
+                    requires: vec![],
+                },
+            )
+            .unwrap();
+    }
+    let branch = "main".parse().unwrap();
+    let initial = project
+        .prepare_snapshot(&branch, None, &BTreeMap::new())
+        .unwrap();
+    let base = project.resume_snapshot(initial.operation).unwrap();
+    let cli = |args: &[&str]| {
+        let result = Command::new(env!("CARGO_BIN_EXE_ravel"))
+            .args(["--json", "--at"])
+            .arg(&project.info().root)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        serde_json::from_slice::<serde_json::Value>(&result.stdout).unwrap()
+    };
+    let compiled = cli(&[
+        "pipeline",
+        "run",
+        "pipeline.toml",
+        "--component",
+        "app",
+        "--snapshot",
+        &base.id.to_string(),
+        "--trusted-host",
+    ]);
+    let run = compiled["run"]["id"].as_str().unwrap();
+    assert_eq!(compiled["run"]["full_coverage"], true);
+
+    let publish = |before| {
+        let prepared = project
+            .prepare_snapshot(
+                &branch,
+                Some(before),
+                &BTreeMap::from([("lib".into(), Revision::Current)]),
+            )
+            .unwrap();
+        project.resume_snapshot(prepared.operation).unwrap()
+    };
+    commit(&library, &[("unused.h", "#define UNUSED 1\n")]);
+    let control = publish(base.id);
+    commit(&library, &[("base header.h", "#define BASE 34\n")]);
+    let next = publish(control.id);
+
+    let impact = |base: ObjectId, next: ObjectId, observed: bool| {
+        let a = base.to_string();
+        let b = next.to_string();
+        let mut args = vec![
+            "pipeline",
+            "impact",
+            "pipeline.toml",
+            "--component",
+            "app",
+            "--snapshot",
+            &b,
+            "--baseline",
+            &a,
+        ];
+        if observed {
+            args.extend(["--observed-from", run, "--depfile", "compile=found.d"]);
+        }
+        cli(&args)
+    };
+    let explanation = |report: &serde_json::Value, task: &str| {
+        report["impact"]["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|value| value["name"] == task)
+            .unwrap()
+            .clone()
+    };
+    let without = impact(base.id, next.id, false);
+    assert_eq!(explanation(&without, "compile")["selected"], false);
+    let disjoint = impact(base.id, control.id, true);
+    assert_eq!(explanation(&disjoint, "compile")["selected"], false);
+    assert_eq!(disjoint["observed"][0]["inputs"], 2);
+    let with = impact(base.id, next.id, true);
+    assert_eq!(with["executed"], false);
+    assert_eq!(with["observed"][0]["run"], run);
+    assert_eq!(
+        explanation(&with, "compile")["reason"],
+        "observed compiler input changed"
+    );
+    assert_eq!(
+        explanation(&with, "compile")["trigger"],
+        "lib/base header.h"
+    );
+    assert_eq!(
+        explanation(&with, "prepare")["reason"],
+        "prerequisite of selected task"
+    );
+    assert_eq!(
+        explanation(&with, "review")["reason"],
+        "impacted dependency"
+    );
+    assert_eq!(explanation(&with, "unrelated")["selected"], false);
+    assert_eq!(impact(control.id, next.id, true)["impact"]["full"], true);
+
+    let store =
+        ravel::run_store::RunStore::open(&project.info().root.join(".ravel-project"), false)
+            .unwrap();
+    assert_eq!(store.recent(10).unwrap().len(), 1);
+    let outputs = store.run_artifacts(run.parse().unwrap()).unwrap();
+    let dep = &outputs
+        .iter()
+        .find(|(task, _)| task == "compile")
+        .unwrap()
+        .1
+        .entries
+        .iter()
+        .find(|entry| entry.path == "found.d")
+        .unwrap()
+        .blob;
+    fs::write(
+        store
+            .root()
+            .join("artifact-pool/objects")
+            .join(&dep[..2])
+            .join(&dep[2..]),
+        b"corrupt",
+    )
+    .unwrap();
+    let unavailable = impact(base.id, next.id, true);
+    assert_eq!(unavailable["impact"]["full"], true);
+    assert_eq!(unavailable["executed"], false);
+}

@@ -30,6 +30,12 @@ pub(super) enum PipelineCommand {
             required_unless_present = "proposal"
         )]
         baseline: Option<String>,
+        /// Use one fresh successful exact baseline Run as positive dependency evidence.
+        #[arg(long, requires = "depfile", conflicts_with = "proposal")]
+        observed_from: Option<Uuid>,
+        /// Observe this declared task output as a portable single-rule compiler depfile.
+        #[arg(long, requires = "observed_from", value_name = "TASK=OUTPUT")]
+        depfile: Vec<String>,
     },
     /// Run exact pinned source with an explicitly authorized provider.
     Run {
@@ -379,11 +385,17 @@ pub(super) fn run(cli: &crate::Cli, c: &PipelineCommand) -> io::Result<()> {
                 )
             }
         }
-        PipelineCommand::Impact { source, baseline } => {
+        PipelineCommand::Impact {
+            source,
+            baseline,
+            observed_from,
+            depfile,
+        } => {
             let mode =
                 Source::context(cli, source.snapshot.is_some() || source.proposal.is_some())?;
-            let decision = if let Some(operation) = source.proposal {
-                let Source::Project(project) = mode else {
+            let observed_plan = observed_from.map(|_| mode.plan(source)).transpose()?;
+            let mut decision = if let Some(operation) = source.proposal {
+                let Source::Project(project) = &mode else {
                     return Err(bad("proposal impact requires a Project"));
                 };
                 project.proposal_pipeline_impact(
@@ -400,16 +412,38 @@ pub(super) fn run(cli: &crate::Cli, c: &PipelineCommand) -> io::Result<()> {
                     baseline
                         .as_deref()
                         .ok_or_else(|| bad("impact requires an exact baseline"))?,
-                    None,
+                    observed_plan.as_ref().map(|plan| plan.history),
                 )?
+            };
+            let observed = match (observed_from, observed_plan) {
+                (Some(prior), Some(plan)) => {
+                    #[cfg(unix)]
+                    {
+                        decision.add_compiler_observations(
+                            &plan,
+                            &mode.metadata(),
+                            *prior,
+                            depfile,
+                        )?
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        let _ = (prior, plan, depfile, &mut decision);
+                        return Err(io::Error::new(
+                            io::ErrorKind::Unsupported,
+                            "compiler observations are not qualified on this platform",
+                        ));
+                    }
+                }
+                _ => Vec::<ravel::impact::CompilerObservation>::new(),
             };
             let mut out = io::stdout().lock();
             if cli.json {
-                writeln!(
-                    out,
-                    "{}",
-                    json!({"schema":1,"impact":decision,"executed":false})
-                )
+                let mut output = json!({"schema":1,"impact":decision,"executed":false});
+                if !observed.is_empty() {
+                    output["observed"] = json!(observed);
+                }
+                writeln!(out, "{output}")
             } else {
                 write_impact_tasks(&mut out, &decision)
             }

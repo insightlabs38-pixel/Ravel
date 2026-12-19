@@ -32,7 +32,7 @@ pub(crate) fn projected_scope(id: ObjectId) -> serde_json::Value {
 pub struct RunStore {
     root: PathBuf,
     #[cfg(unix)]
-    read_only_cache_source: bool,
+    read_only_runtime: bool,
     #[cfg(unix)]
     pub(crate) cache_donor: Option<(Uuid, Box<RunStore>)>,
 }
@@ -90,7 +90,7 @@ impl RunStore {
         let store = Self {
             root,
             #[cfg(unix)]
-            read_only_cache_source: false,
+            read_only_runtime: false,
             #[cfg(unix)]
             cache_donor: None,
         };
@@ -141,6 +141,19 @@ impl RunStore {
         Ok(store)
     }
     #[cfg(unix)]
+    pub(crate) fn open_read_only(metadata: &Path) -> io::Result<Self> {
+        let store = Self {
+            root: metadata.join("runtime"),
+            read_only_runtime: true,
+            cache_donor: None,
+        };
+        if !matches!(version(&store.connection()?)?, 1..=4) {
+            return Err(invalid("read-only runtime schema is unsupported"));
+        }
+        Ok(store)
+    }
+
+    #[cfg(unix)]
     pub(crate) fn set_host_cache_donor(
         &mut self,
         destination: &crate::project::Project,
@@ -160,17 +173,10 @@ impl RunStore {
         if destination.info().id == donor.id() {
             return Err(invalid("trusted cache donor must be a different Project"));
         }
-        let root = donor.root().join(".ravel-project").join("runtime");
-        let donor_store = Self {
-            root,
-            read_only_cache_source: true,
-            cache_donor: None,
-        };
-        match donor_store.connection() {
-            Ok(db) if matches!(version(&db)?, 1..=4) => {
+        match Self::open_read_only(&donor.root().join(".ravel-project")) {
+            Ok(donor_store) => {
                 self.cache_donor = Some((donor.id(), Box::new(donor_store)));
             }
-            Ok(_) => return Err(invalid("cache donor runtime schema is unsupported")),
             Err(error) if error.kind() == io::ErrorKind::NotFound => (),
             Err(error) => return Err(error),
         }
@@ -537,9 +543,9 @@ impl RunStore {
     }
     pub(crate) fn connection(&self) -> io::Result<Connection> {
         #[cfg(unix)]
-        if self.read_only_cache_source {
+        if self.read_only_runtime {
             if !fs::symlink_metadata(&self.root)?.is_dir() {
-                return Err(invalid("cache donor runtime is not an ordinary directory"));
+                return Err(invalid("read-only runtime is not an ordinary directory"));
             }
             return crate::repository::database_read_only(&self.root);
         }
