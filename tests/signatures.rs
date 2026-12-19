@@ -431,4 +431,50 @@ fn release_signature_binds_service_policy_and_exact_run_even_for_equal_artifacts
     assert!(!verify(one).status.success());
     fs::write(&policy, content).unwrap();
     assert!(verify(one).status.success());
+    let rollout = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_ravel"))
+            .arg("--json")
+            .arg("--at")
+            .arg(&workspace)
+            .args(["project", "rollout"])
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    assert!(
+        rollout(&["init", "web", "--port", "48971"])
+            .status
+            .success()
+    );
+    let promote = |id: uuid::Uuid| {
+        rollout(&[
+            "promote-signed",
+            "web",
+            policy.to_str().unwrap(),
+            "--snapshot",
+            &snapshot.id.to_string(),
+            "--run",
+            &id.to_string(),
+            "--public",
+            public.to_str().unwrap(),
+            "--signature",
+            envelope.to_str().unwrap(),
+        ])
+    };
+    let rejected = promote(two);
+    assert!(!rejected.status.success(), "{rejected:?}");
+    assert!(project.rollout_status("web").unwrap().desired.is_none());
+    let applied = promote(one);
+    assert!(applied.status.success(), "{applied:?}");
+    let generation: serde_json::Value = serde_json::from_slice(&applied.stdout).unwrap();
+    assert_eq!(generation["generation"]["release"], signed["plan"]);
+    let status = project.rollout_status("web").unwrap();
+    assert_eq!(
+        status.desired.unwrap().to_string(),
+        generation["generation"]["id"].as_str().unwrap()
+    );
+    assert!(
+        status.serving.is_none(),
+        "authorization is not server activation"
+    );
 }

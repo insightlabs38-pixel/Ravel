@@ -57,6 +57,9 @@ pub struct RunOutputEvidence {
     pub cache_of: Option<Uuid>,
 }
 
+/// Proof that a locally reconstructed release was signed by the caller's chosen key.
+pub struct VerifiedRelease(pub(crate) crate::project_release::ReleasePlan);
+
 impl crate::project::Project {
     pub fn release_statement(
         &self,
@@ -70,6 +73,18 @@ impl crate::project::Project {
             Statement::new(SubjectKind::ProjectRelease, self.info().id, identity),
             plan,
         ))
+    }
+    pub fn verify_signed_release(
+        &self,
+        snapshot: &crate::snapshots::SnapshotSelector,
+        run: Uuid,
+        spec: &crate::project_release::ReleaseSpec,
+        envelope: &DetachedSignature,
+        trusted: &VerifyingKey,
+    ) -> io::Result<VerifiedRelease> {
+        let (statement, plan) = self.release_statement(snapshot, run, spec)?;
+        envelope.verify(&statement, trusted)?;
+        Ok(VerifiedRelease(plan))
     }
 }
 

@@ -130,6 +130,22 @@ pub(super) enum RolloutCommand {
         #[arg(long)]
         expect: Option<uuid::Uuid>,
     },
+    /// Promote only after verifying the exact release against an independently trusted key.
+    #[cfg(feature = "signing")]
+    PromoteSigned {
+        name: String,
+        input: PathBuf,
+        #[arg(long)]
+        snapshot: ravel::snapshots::SnapshotSelector,
+        #[arg(long)]
+        run: uuid::Uuid,
+        #[arg(long)]
+        expect: Option<uuid::Uuid>,
+        #[arg(long)]
+        public: PathBuf,
+        #[arg(long)]
+        signature: PathBuf,
+    },
     Rollback {
         name: String,
         #[arg(long)]
@@ -287,6 +303,26 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
                 let text = std::str::from_utf8(&bytes).map_err(io::Error::other)?;
                 let spec = ravel::project_release::ReleaseSpec::parse(text)?;
                 let generation = project.rollout_promote(name, *expect, snapshot, *run, &spec)?;
+                print_generation(cli, &mut out, &generation)
+            }
+            #[cfg(feature = "signing")]
+            RolloutCommand::PromoteSigned {
+                name,
+                input,
+                snapshot,
+                run,
+                expect,
+                public,
+                signature,
+            } => {
+                let bytes = ravel::io::read_bounded(File::open(input)?, 64 << 10)?;
+                let text = std::str::from_utf8(&bytes).map_err(io::Error::other)?;
+                let spec = ravel::project_release::ReleaseSpec::parse(text)?;
+                let trusted = ravel::signing::read_public(public)?;
+                let signature = ravel::signing::DetachedSignature::read(signature)?;
+                let verified =
+                    project.verify_signed_release(snapshot, *run, &spec, &signature, &trusted)?;
+                let generation = project.rollout_promote_verified(name, *expect, verified)?;
                 print_generation(cli, &mut out, &generation)
             }
             RolloutCommand::Rollback { name, expect, to } => {

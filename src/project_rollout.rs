@@ -89,6 +89,21 @@ impl Project {
         self.rollout_activate(name, expected, &plan.id, &plan.evidence)
     }
 
+    /// Activate only the exact local plan that has passed detached signature verification.
+    #[cfg(feature = "signing")]
+    pub fn rollout_promote_verified(
+        &self,
+        name: &str,
+        expected: Option<Uuid>,
+        verified: crate::signing::VerifiedRelease,
+    ) -> io::Result<ProjectGeneration> {
+        let plan = verified.0;
+        if plan.evidence.project != self.info().id {
+            return invalid("signed release belongs to a different Project");
+        }
+        self.rollout_activate(name, expected, &plan.id, &plan.evidence)
+    }
+
     pub fn rollout_rollback(
         &self,
         name: &str,
