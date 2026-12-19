@@ -658,6 +658,16 @@ mod hosted {
             let (mixed_text, _) = text.rsplit_once("[services.backend]").unwrap();
             ReleaseSpec::parse(&mixed_text.replace(good, api)).unwrap()
         };
+        let mixed_probe = project
+            .preflight_backend_release(&SnapshotSelector::Id(old), old_run, &mixed(good))
+            .unwrap();
+        assert_eq!(mixed_probe.ready, ["api", "web"]);
+        assert_eq!(mixed_probe.snapshot, old.to_string());
+        assert_eq!(
+            project.rollout_status("group").unwrap().desired,
+            Some(rollback.id)
+        );
+        assert!(find_preflight(false).is_empty());
         let mixed_first = project
             .rollout_promote(
                 "group",
@@ -667,11 +677,40 @@ mod hosted {
                 &mixed(good),
             )
             .unwrap();
+        let await_one_backend = || {
+            // The route-map commit is intentionally visible before old
+            // in-flight references release their containers. Check the
+            // eventual native cleanup separately from route admission.
+            let deadline = Instant::now() + Duration::from_secs(20);
+            loop {
+                let owned = nodes(true);
+                let running = nodes(false);
+                if owned.len() == 1 && owned == running {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "mixed rollout did not retire superseded containers: {owned:?}, {running:?}"
+                );
+                thread::sleep(Duration::from_millis(80));
+            }
+        };
         let mut mixed_runner = Supervisor::start_project(&root, owner, 7);
         await_state(mixed_first.id, mixed_first.id, false);
         read("one");
-        assert_eq!(nodes(false).len(), 1);
+        await_one_backend();
 
+        assert!(
+            project
+                .preflight_backend_release(
+                    &SnapshotSelector::Id(next),
+                    next_run,
+                    &mixed("['/bin/false']")
+                )
+                .is_err()
+        );
+        await_state(mixed_first.id, mixed_first.id, false);
+        assert!(find_preflight(false).is_empty());
         let mixed_bad = project
             .rollout_promote(
                 "group",
@@ -683,7 +722,7 @@ mod hosted {
             .unwrap();
         await_state(mixed_bad.id, mixed_first.id, true);
         read("one");
-        assert_eq!(nodes(false).len(), 1);
+        await_one_backend();
 
         let mixed_ready = project
             .rollout_promote(

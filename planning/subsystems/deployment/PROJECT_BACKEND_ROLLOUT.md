@@ -23,11 +23,11 @@ A late observer must match both the exact desired generation and the previously 
 
 ### Preflight a published candidate without changing routes
 
-Run `ravel project release-preflight RELEASE.toml --snapshot EXACT_SNAPSHOT --run FULL_RUN_ID` to exercise startup of up to eight pinned backend services from an exact published Snapshot and successful full Run. It verifies release inputs, starts each trusted digest in dependency order with the normal backend controls, and checks all services together. It then verifies cleanup. There is no rollout listener, desired/serving change, or implicit promotion; candidate container health ports are local temporary loopback ports. This is an advisory startup check, not protected validation, a traffic canary, or a guarantee about mutable external services. Only use trusted images/configuration, as for the normal backend runtime. Manual migrations and mixed service modes are refused.
+Run `ravel project release-preflight RELEASE.toml --snapshot EXACT_SNAPSHOT --run FULL_RUN_ID` to exercise startup of up to eight services with at least one pinned backend from an exact published Snapshot and successful full Run. It verifies release inputs, starts each trusted digest in dependency order with the normal backend controls, and checks all services together. It then verifies cleanup. There is no rollout listener, desired/serving change, or implicit promotion; candidate container health ports are local temporary loopback ports. This is an advisory startup check, not protected validation, a traffic canary, or a guarantee about mutable external services. Only use trusted images/configuration, as for the normal backend runtime. Manual migrations are refused. For mixed specifications, the probe checks the same bounded static artifact shape and bytes without attaching routes or starting a container for those services.
 
 The probe has a distinct stable owner scope, not a serving rollout's owner. `ravel project release-preflight-recover` cleans an interrupted probe without needing the original release specification. It cannot select a production backend or route. Provider qualification checks a healthy and a failing candidate while the previous route retains its exact output, and a real process exit followed by scoped recovery.
 
-The mixed-provider regression fixture serves one actual Docker API and
+The mixed-provider regression fixture checks one actual Docker API and
 one native static page on the same loopback listener. A failed candidate
 API preserves both prior routes, a healthy candidate changes both, and
 rollback after restart restores both. An additional local test verifies

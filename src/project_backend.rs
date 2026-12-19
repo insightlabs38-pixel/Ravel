@@ -76,14 +76,22 @@ impl Project {
                 .evidence
                 .services
                 .iter()
-                .any(|service| service.backend.is_none())
+                .all(|service| service.backend.is_none())
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "backend preflight requires 1–8 pinned backend services",
+                "backend preflight requires 1–8 services with at least one pinned backend",
             ));
         }
         let store = RunStore::open(&self.info().root.join(METADATA), false)?;
+        if plan
+            .evidence
+            .services
+            .iter()
+            .any(|service| service.backend.is_none())
+        {
+            crate::project_rollout::check_mixed_preflight_inventory(&store, &plan.evidence)?;
+        }
         let owner = preflight_owner(self.info().id);
         let host = RuntimeHost::open_probe(&store.root().join("backend-preflight"), owner)?;
         let exact_snapshot = plan.evidence.snapshot.clone();

@@ -533,6 +533,14 @@ fn validate_backends(
     Ok(())
 }
 
+#[cfg(all(feature = "backend", unix))]
+pub(crate) fn check_mixed_preflight_inventory(
+    store: &RunStore,
+    evidence: &ReleaseEvidence,
+) -> io::Result<()> {
+    backend_artifact_inventory(store, evidence).map(|_| ())
+}
+
 #[cfg(feature = "backend")]
 fn backend_artifact_inventory(
     store: &RunStore,
