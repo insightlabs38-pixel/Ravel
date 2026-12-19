@@ -1,6 +1,6 @@
 # Ravel execution state
 
-## Checkpoint: 19 December 2026, 07:44 UTC
+## Checkpoint: 19 December 2026, 07:54 UTC
 
 - Code Olympics Endurance. Work began after the official start. Authoritative branch is `develop`; preserve `main` and all prior CI runs. No public tag, release, or submission without owner approval. Judged work ends **21 December 18:00 UTC**.
 - One source writer. Resume from the actual remote head and the first incomplete verified task; never infer completion from local artifacts. Ravel work does not write to ZeroS3.
@@ -16,6 +16,8 @@
 
 ## Latest exact qualification
 
+- `04cfcf5`: exact full Linux gate 293 pass, 0 fail, 41 dedicated ignores; integrated dogfood and strict lint. All four portability jobs passed, including real Windows pool-pointer cuts. Private Linux full package was verified after unpacking.
+
 - `952101c`: exact full gate 275 pass, 0 fail, 40 dedicated ignores; strict lint/format, integrated dogfood, four-platform portability, default CI, OCI and signing. The private Linux x86-64 full package passed its own unpacked qualification.
 - `0b4d8ae`: clean Linux all-feature gate **242 passed, 0 failures, 40 dedicated/measurement ignores**; strict lint and formatting; 1 MiB CLI smoke; integrated two-repository protected CI/watch, static rollout, and offline thin restore.
 - `0b4d8ae` hosted default CI run 50452092798 passed. Hosted four-platform portability run 50452092821 passed. `fb8952b` default, S3 and all four platform jobs passed independently. Keep older runs.
@@ -28,7 +30,7 @@
 
 - Standalone filesystem remotes now copy verified native objects directly. The final four-pair ext4 run cut the 1,024-file clone 2.98→1.74 s and the 48 MiB clone 459→205 ms; every receipt matched and both cut/retry paths passed. See [local remote](subsystems/exchange/LOCAL_REMOTE.md).
 - Filesystem Project remotes now publish exact named refs from a verified object bank, reusing shared component/generation payloads. Both ext4 physical holds reduced update time and allocation; disjoint initial ingest was slower. The old full-archive local ref migrates at the same Snapshot. S3 Project now also uses a versioned native object bank. Real RustFS round-tripped 72 MiB; one edit uploaded and read back 582 object bytes. Legacy archives remain readable; the per-object size bound and multipart gap remain.
-- Retain rejected experiments in [the canonical engineering backlog](backlog/IDEAS.md). Additive verified live Blob pack reads are qualified. The advisory packed census checks committed locators and distinct observed roots. An offline same-UUID pool move can be rebound per verified member without ref changes. Packed-only production refs, online moves, globally frozen roots, retirement and reclamation remain gated. Next storage passes: complete packed inventory and reduce repeated verified read and closure work.
+- Retain rejected experiments in [the canonical engineering backlog](backlog/IDEAS.md). Additive verified live Blob pack reads are qualified. The advisory packed census checks committed locators and distinct observed roots. An offline same-UUID pool move can be rebound per verified member without ref changes. Packed-only production refs, online moves, globally frozen roots, retirement and reclamation remain gated. Same-walk verified tree height now avoids repeat metadata reads without weakening depth or payload checks. Next: coalesce other exact proof work and keep storage authority additive until retention fencing is proven.
 - Windows regular-file merge now shares the journaled switch executor, with portable exact resolution/parent tests and a Windows fast-forward cut fixture. Native Windows merge CI passed; writable replay and reversal passed native process cuts in 50459701434.
 - Continuous Project CI watch now wakes on exact local ref publication and reconciles missed hints from a durable coalesced epoch. One-shot, authorization and immutable Run semantics stay intact. Explicit isolated trusted-host DAGs now execute up to eight independent tasks with verified artifact handoff; four-way native compilation 11.59→3.15 s with identical artifacts. Opt-in isolated task caching now reuses exact projected inputs and dependency artifacts; four single-file edits saved 76% median CPU with matching artifacts. Mixed replay remains non-authoritative. Standalone static deployment now consumes transactional local events, keeps verified serving during changes, and idles without periodic accept polling. Coherent Project static rollout now consumes committed Run/ref and operator events on the same supervisor, fenced against concurrent ref advance.
 - Writable Project provisioning now creates independent named component checkouts on Linux/macOS, records exact physical ownership, resumes two real process cuts without discarding local edits, and refuses occupied destinations. Exact committed checkout outputs now prepare protected Project proposals with persistent workspace provenance, unchanged owner refs, and dirty/staged bytes excluded.

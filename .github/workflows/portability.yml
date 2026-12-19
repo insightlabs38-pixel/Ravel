@@ -17,6 +17,7 @@ on:
       - 'tests/operations.rs'
       - 'src/deployment_events.rs'
       - 'src/pack_catalog.rs'
+      - 'src/verify.rs'
       - 'tests/live_pack.rs'
       - 'src/shared_pool.rs'
       - 'tests/shared_pool.rs'

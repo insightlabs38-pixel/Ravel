@@ -390,6 +390,138 @@ pub(crate) fn walk_in_pool(
     mut visit: impl FnMut(Kind, ObjectId) -> io::Result<()>,
     mut check_blob: impl FnMut(ObjectId) -> io::Result<()>,
 ) -> io::Result<VerifiedObjects> {
+    struct TreeFinish {
+        after: usize,
+        id: ObjectId,
+        height: u16,
+    }
+    fn complete_height(parent: Option<&mut TreeFinish>, height: u16) {
+        if let Some(parent) = parent {
+            parent.height = parent.height.max(height + 1);
+        }
+    }
+    let mut pending: Vec<_> = roots.into_iter().map(|(kind, id)| (kind, id, 0)).collect();
+    // A completed height is valid only for this verified graph walk.
+    // A repeated edge still pays its path depth, without decoding the same
+    // immutable tree again. None denotes an active DFS ancestor, not proof.
+    let mut heights = HashMap::<ObjectId, Option<u16>>::new();
+    let mut finishing = Vec::<TreeFinish>::new();
+    let mut seen = HashSet::new();
+    let mut work = 0;
+    let mut count = VerifiedObjects::default();
+    loop {
+        while finishing
+            .last()
+            .is_some_and(|frame| frame.after == pending.len())
+        {
+            let TreeFinish { id, height, .. } = finishing.pop().expect("frame exists");
+            heights.insert(id, Some(height));
+            complete_height(finishing.last_mut(), height);
+        }
+        let Some((kind, id, depth)) = pending.pop() else {
+            break;
+        };
+        if kind == Kind::Tree {
+            if depth > TREE_DEPTH {
+                return Err(invalid("tree closure exceeds depth 256"));
+            }
+            match heights.entry(id) {
+                std::collections::hash_map::Entry::Occupied(previous) => match previous.get() {
+                    Some(height) if depth + *height <= TREE_DEPTH => {
+                        complete_height(finishing.last_mut(), *height);
+                        continue;
+                    }
+                    Some(_) => return Err(invalid("tree closure exceeds depth 256")),
+                    None => return Err(invalid("tree closure contains an active ancestor")),
+                },
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    entry.insert(None);
+                    count.trees += 1;
+                }
+            }
+        } else if !seen.insert((kind, id)) {
+            continue;
+        }
+        work += 1;
+        if work > OBJECT_BUDGET || pending.len() > OBJECT_BUDGET {
+            return Err(invalid("object verification exceeds work budget"));
+        }
+        visit(kind, id)?;
+        if kind == Kind::Blob {
+            check_blob(id).map_err(|err| with_object(err, kind, id))?;
+            count.blobs += 1;
+            continue;
+        }
+        match pool
+            .get_metadata(id, kind)
+            .map_err(|err| with_object(err, kind, id))?
+        {
+            MetadataObject::Commit(commit) => {
+                count.commits += 1;
+                if pending.len() + commit.parents.len() + 1 > OBJECT_BUDGET {
+                    return Err(invalid("verification queue exceeds budget"));
+                }
+                for parent in commit.parents {
+                    pending.push((Kind::Commit, parent, 0));
+                }
+                pending.push((Kind::Tree, commit.root, 1));
+            }
+            MetadataObject::Tree(tree) => {
+                if pending.len() + tree.len() > OBJECT_BUDGET {
+                    return Err(invalid("verification queue exceeds budget"));
+                }
+                let after = pending.len();
+                let mut has_directories = false;
+                for entry in tree {
+                    let kind = if entry.mode == Mode::Directory {
+                        has_directories = true;
+                        Kind::Tree
+                    } else {
+                        Kind::Blob
+                    };
+                    pending.push((kind, entry.child, depth + 1));
+                }
+                if has_directories {
+                    finishing.push(TreeFinish {
+                        after,
+                        id,
+                        height: 0,
+                    });
+                } else {
+                    heights.insert(id, Some(0));
+                    complete_height(finishing.last_mut(), 0);
+                }
+            }
+            MetadataObject::Tag(tag) => {
+                count.tags += 1;
+                pending.push((tag.target_kind, tag.target, 0));
+            }
+        }
+    }
+    Ok(count)
+}
+
+fn with_object(error: io::Error, kind: Kind, id: ObjectId) -> io::Error {
+    io::Error::new(error.kind(), format!("{kind:?} {id}: {error}"))
+}
+
+fn decode_id(raw: Vec<u8>) -> io::Result<ObjectId> {
+    raw.try_into()
+        .map(ObjectId)
+        .map_err(|_| invalid("malformed object identity in repository metadata"))
+}
+
+fn invalid(message: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
+#[cfg(test)]
+fn walk_depth_reopen_reference(
+    pool: &crate::pool::LoosePool,
+    roots: Vec<(Kind, ObjectId)>,
+    mut visit: impl FnMut(Kind, ObjectId) -> io::Result<()>,
+    mut check_blob: impl FnMut(ObjectId) -> io::Result<()>,
+) -> io::Result<VerifiedObjects> {
     let mut pending: Vec<_> = roots.into_iter().map(|(kind, id)| (kind, id, 0)).collect();
     let mut trees = HashMap::new();
     let mut seen = HashSet::new();
@@ -457,16 +589,296 @@ pub(crate) fn walk_in_pool(
     Ok(count)
 }
 
-fn with_object(error: io::Error, kind: Kind, id: ObjectId) -> io::Error {
-    io::Error::new(error.kind(), format!("{kind:?} {id}: {error}"))
-}
+#[cfg(test)]
+mod frontier_tests {
+    use super::*;
+    use crate::{
+        format::{Identity, TreeEntry},
+        pool::LoosePool,
+    };
+    use std::{fs, path::Path, time::Instant};
 
-fn decode_id(raw: Vec<u8>) -> io::Result<ObjectId> {
-    raw.try_into()
-        .map(ObjectId)
-        .map_err(|_| invalid("malformed object identity in repository metadata"))
-}
+    fn nest(pool: &LoosePool, child: ObjectId) -> ObjectId {
+        pool.put_metadata(&MetadataObject::Tree(vec![TreeEntry {
+            name: b"nested".to_vec(),
+            mode: Mode::Directory,
+            child,
+        }]))
+        .unwrap()
+    }
 
-fn invalid(message: &'static str) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, message)
+    fn compare(
+        pool: &LoosePool,
+        roots: &[(Kind, ObjectId)],
+    ) -> io::Result<(usize, usize, usize, usize)> {
+        let mut old_ids = HashSet::new();
+        let mut new_ids = HashSet::new();
+        let old = walk_depth_reopen_reference(
+            pool,
+            roots.to_vec(),
+            |k, id| {
+                old_ids.insert((k, id));
+                Ok(())
+            },
+            |id| pool.verify_blob(id),
+        );
+        let new = walk_in_pool(
+            pool,
+            roots.to_vec(),
+            |k, id| {
+                new_ids.insert((k, id));
+                Ok(())
+            },
+            |id| pool.verify_blob(id),
+        );
+        match (old, new) {
+            (Ok(old), Ok(new)) => {
+                assert_eq!(old_ids, new_ids);
+                let raw = (old.commits, old.trees, old.blobs, old.tags);
+                assert_eq!(raw, (new.commits, new.trees, new.blobs, new.tags));
+                Ok(raw)
+            }
+            (Err(old), Err(new)) => {
+                assert_eq!(old.kind(), new.kind());
+                assert_eq!(old.to_string(), new.to_string());
+                Err(new)
+            }
+            pairs => panic!("depth verification disagrees: {pairs:?}"),
+        }
+    }
+
+    #[test]
+    fn memo_keeps_exact_depth_limit_even_when_shared_tree_was_already_verified() {
+        let root = tempfile::tempdir().unwrap();
+        let pool = LoosePool::open(root.path()).unwrap();
+        let data = pool.put_blob(&b"depth limit"[..], 11).unwrap();
+        let leaf = pool
+            .put_metadata(&MetadataObject::Tree(vec![TreeEntry {
+                name: b"body".to_vec(),
+                mode: Mode::File,
+                child: data,
+            }]))
+            .unwrap();
+        let mut top = leaf;
+        let mut anchors = vec![(Kind::Tree, leaf)];
+        for depth in 1..=TREE_DEPTH {
+            top = nest(&pool, top);
+            if depth % 13 == 0 {
+                anchors.push((Kind::Tree, top));
+            }
+        }
+        anchors.insert(0, (Kind::Tree, top));
+        assert_eq!(
+            compare(&pool, &anchors).unwrap(),
+            (0, usize::from(TREE_DEPTH) + 1, 1, 0)
+        );
+        let too_deep = nest(&pool, top);
+        anchors.insert(0, (Kind::Tree, too_deep));
+        assert!(
+            compare(&pool, &anchors)
+                .unwrap_err()
+                .to_string()
+                .contains("depth")
+        );
+        anchors.reverse();
+        assert!(
+            compare(&pool, &anchors)
+                .unwrap_err()
+                .to_string()
+                .contains("depth")
+        );
+    }
+
+    #[test]
+    fn height_of_an_alias_keeps_its_already_verified_descendants() {
+        let root = tempfile::tempdir().unwrap();
+        let pool = LoosePool::open(root.path()).unwrap();
+        let leaf = pool
+            .put_metadata(&MetadataObject::Tree(Vec::new()))
+            .unwrap();
+        let mut long = leaf;
+        for _ in 0..250 {
+            long = nest(&pool, long);
+        }
+        let alias = nest(&pool, long);
+        let mut too_deep = alias;
+        for _ in 0..6 {
+            too_deep = nest(&pool, too_deep);
+        }
+        // Pop long, then its alias, then the same alias under a deeper
+        // enclosing tree. The alias height must retain all cached edges.
+        let shallow = vec![(Kind::Tree, alias), (Kind::Tree, long)];
+        assert!(compare(&pool, &shallow).is_ok());
+        let invalid = vec![
+            (Kind::Tree, too_deep),
+            (Kind::Tree, alias),
+            (Kind::Tree, long),
+        ];
+        assert!(
+            compare(&pool, &invalid)
+                .unwrap_err()
+                .to_string()
+                .contains("depth")
+        );
+    }
+
+    #[test]
+    fn shared_graphs_keep_exact_inventory_across_varied_root_order_and_shapes() {
+        let root = tempfile::tempdir().unwrap();
+        let pool = LoosePool::open(root.path()).unwrap();
+        let mut state = 1_040_723_997u64;
+        let mut next = |limit: usize| {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            ((state >> 32) as usize) % limit
+        };
+        let blobs = (0..12u8)
+            .map(|n| pool.put_blob(&[n; 128][..], 128).unwrap())
+            .collect::<Vec<_>>();
+        let mut trees = vec![
+            pool.put_metadata(&MetadataObject::Tree(Vec::new()))
+                .unwrap(),
+        ];
+        for _ in 0..90 {
+            let mut entries = Vec::new();
+            for index in 0..next(7) {
+                let dir = next(4) != 0;
+                entries.push(TreeEntry {
+                    name: format!("entry-{index:02}").into_bytes(),
+                    mode: if dir { Mode::Directory } else { Mode::File },
+                    child: if dir {
+                        trees[next(trees.len())]
+                    } else {
+                        blobs[next(blobs.len())]
+                    },
+                });
+            }
+            trees.push(pool.put_metadata(&MetadataObject::Tree(entries)).unwrap());
+        }
+        for _ in 0..24 {
+            let mut roots = (0..18)
+                .map(|_| (Kind::Tree, trees[next(trees.len())]))
+                .collect::<Vec<_>>();
+            let forward = compare(&pool, &roots).unwrap();
+            roots.reverse();
+            assert_eq!(compare(&pool, &roots).unwrap(), forward);
+        }
+    }
+
+    fn import_tree(pool: &LoosePool, at: &Path) -> ObjectId {
+        let mut entries = Vec::new();
+        for item in fs::read_dir(at).unwrap() {
+            let item = item.unwrap();
+            let meta = item.file_type().unwrap();
+            let name = item
+                .file_name()
+                .into_string()
+                .expect("fixture names are portable")
+                .into_bytes();
+            let (mode, child) = if meta.is_dir() {
+                (Mode::Directory, import_tree(pool, &item.path()))
+            } else {
+                assert!(meta.is_file());
+                let file = fs::File::open(item.path()).unwrap();
+                let bytes = file.metadata().unwrap().len();
+                (Mode::File, pool.put_blob(file, bytes).unwrap())
+            };
+            entries.push(TreeEntry { name, mode, child });
+        }
+        entries.sort_by(|a, b| a.name.cmp(&b.name));
+        pool.put_metadata(&MetadataObject::Tree(entries)).unwrap()
+    }
+
+    #[test]
+    #[ignore = "physical verified-frontier A/B; explicit source corpus, scratch and optimized build"]
+    fn verify_shared_depth_frontier_holdout() {
+        let scratch = std::env::var_os("RAVEL_VERIFY_SCRATCH").expect("explicit scratch");
+        let corpus = std::env::var_os("RAVEL_VERIFY_CORPUS").expect("explicit source corpus");
+        let root = tempfile::tempdir_in(scratch).unwrap();
+        let pool = LoosePool::open(root.path()).unwrap();
+        let body = import_tree(&pool, Path::new(&corpus));
+        let root_at = |tree| {
+            let who = Identity {
+                name: b"Fixture".to_vec(),
+                email: b"fixture@example.test".to_vec(),
+                seconds: 1,
+                offset_minutes: 0,
+            };
+            pool.put_metadata(&MetadataObject::Commit(crate::format::Commit {
+                root: tree,
+                parents: Vec::new(),
+                author: who.clone(),
+                committer: who,
+                message: b"frontier fixture".to_vec(),
+            }))
+            .unwrap()
+        };
+        let regular = vec![(Kind::Commit, root_at(body))];
+        let mut depth = vec![(Kind::Commit, root_at(body))];
+        let mut current = body;
+        for _ in 0..32 {
+            current = nest(&pool, current);
+            depth.insert(0, (Kind::Commit, root_at(current)));
+        }
+        let mut same_depth = Vec::new();
+        for n in 0u8..32 {
+            let selector = [n; 32];
+            let blob = pool.put_blob(&selector[..], selector.len() as u64).unwrap();
+            let outer = pool
+                .put_metadata(&MetadataObject::Tree(vec![
+                    TreeEntry {
+                        name: b"marker".to_vec(),
+                        mode: Mode::File,
+                        child: blob,
+                    },
+                    TreeEntry {
+                        name: b"source".to_vec(),
+                        mode: Mode::Directory,
+                        child: body,
+                    },
+                ]))
+                .unwrap();
+            same_depth.push((Kind::Commit, root_at(outer)));
+        }
+        for (family, roots) in [
+            ("single-tree", &regular),
+            ("same-depth-history", &same_depth),
+            ("repeated-depths", &depth),
+        ] {
+            let expected = compare(&pool, roots).unwrap();
+            for round in 0..8 {
+                for memo in if round % 2 == 0 {
+                    [false, true]
+                } else {
+                    [true, false]
+                } {
+                    let start = Instant::now();
+                    let mut tree_reads = 0;
+                    let tree_visit = |kind, _| {
+                        tree_reads += usize::from(kind == Kind::Tree);
+                        Ok(())
+                    };
+                    let counts = if memo {
+                        walk_in_pool(&pool, roots.clone(), tree_visit, |id| pool.verify_blob(id))
+                    } else {
+                        walk_depth_reopen_reference(&pool, roots.clone(), tree_visit, |id| {
+                            pool.verify_blob(id)
+                        })
+                    }
+                    .unwrap();
+                    assert_eq!(
+                        (counts.commits, counts.trees, counts.blobs, counts.tags),
+                        expected
+                    );
+                    println!(
+                        "frontier,{family},{round},{},{},{},{},{tree_reads},{:.3}",
+                        memo as u8,
+                        counts.commits,
+                        counts.trees,
+                        counts.blobs,
+                        start.elapsed().as_secs_f64() * 1000.
+                    );
+                }
+            }
+        }
+    }
 }
