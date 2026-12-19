@@ -197,14 +197,30 @@ impl Repository {
         root: ObjectId,
         budget: &mut usize,
     ) -> io::Result<BTreeMap<RepoPath, (Mode, ObjectId)>> {
+        self.tree_files_with_root(root, None, budget)
+    }
+
+    pub(crate) fn tree_files_with_root(
+        &self,
+        root: ObjectId,
+        mut loaded: Option<Vec<crate::format::TreeEntry>>,
+        budget: &mut usize,
+    ) -> io::Result<BTreeMap<RepoPath, (Mode, ObjectId)>> {
         let mut files = BTreeMap::new();
         let mut pending = vec![(String::new(), root, 0_u16)];
         while let Some((prefix, tree, depth)) = pending.pop() {
             if depth >= 256 {
                 return invalid("tree path exceeds depth limit");
             }
-            let MetadataObject::Tree(tree) = self.pool().get_metadata(tree, Kind::Tree)? else {
-                return invalid("expected Tree while enumerating commit");
+            let tree = match loaded.take() {
+                Some(root) => root,
+                None => {
+                    let MetadataObject::Tree(tree) = self.pool().get_metadata(tree, Kind::Tree)?
+                    else {
+                        return invalid("expected Tree while enumerating commit");
+                    };
+                    tree
+                }
             };
             for entry in tree {
                 *budget = budget.checked_sub(1).ok_or_else(|| {

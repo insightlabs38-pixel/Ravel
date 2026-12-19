@@ -8,6 +8,7 @@ use crate::{
     snapshot_identity::{Pin, Snapshot},
     snapshots::{SnapshotSelector, bound_repository},
     transition::Files,
+    tree_review::changed_tree_files,
 };
 use serde::Serialize;
 use std::{
@@ -59,8 +60,22 @@ impl Project {
             entries: ENTRY_BUDGET,
             paths: PATH_BUDGET,
         };
-        let before = project_files(&a, &b, &selection.bindings, &mut repos, &mut budget)?;
-        let after = project_files(&b, &a, &selection.bindings, &mut repos, &mut budget)?;
+        let mut before = project_files(&a, &b, &selection.bindings, &mut repos, &mut budget)?;
+        let mut after = project_files(&b, &a, &selection.bindings, &mut repos, &mut budget)?;
+        for (&mount, old) in &a {
+            let Some(new) = b
+                .get(mount)
+                .filter(|new| paired(old, new) && old.tree != new.tree)
+            else {
+                continue;
+            };
+            let repo = member(&mut repos, &selection.bindings, old)?;
+            verify_pin(repo, old)?;
+            verify_pin(repo, new)?;
+            let (left, right) = changed_tree_files(repo, old.tree, new.tree, &mut budget.entries)?;
+            append(&mut before, mount, left, &mut budget)?;
+            append(&mut after, mount, right, &mut budget)?;
+        }
         let source = |side, path: &RepoPath| {
             let endpoints = match side {
                 Side::Before => &a,
@@ -119,36 +134,60 @@ fn project_files(
 ) -> io::Result<Files> {
     let mut files = Files::new();
     for (&mount, pin) in this {
-        if other
-            .get(mount)
-            .is_some_and(|compare| compare.repository == pin.repository && compare.tree == pin.tree)
-        {
-            // An unchanged mount need not be rebound or enumerated to compare bytes.
+        if other.get(mount).is_some_and(|compare| {
+            (compare.repository == pin.repository && compare.tree == pin.tree)
+                || paired(pin, compare)
+        }) {
+            // Equal mounts do not enter the projection. Paired changed mounts
+            // are visited together so they can prune identical subtrees.
             continue;
         }
-        let repo = match repos.entry((pin.component, pin.repository)) {
-            Entry::Occupied(entry) => entry.into_mut(),
-            Entry::Vacant(entry) => {
-                entry.insert(bound_repository(bindings, pin.component, pin.repository)?)
-            }
-        };
-        if load_commit(repo, pin.commit)?.root != pin.tree {
-            return Err(invalid("Snapshot pin does not match its tree"));
-        }
-        for (file, entry) in repo.tree_files_from_root(pin.tree, &mut budget.entries)? {
-            let full: RepoPath = format!("{mount}/{}", file.as_str())
-                .parse()
-                .map_err(io::Error::other)?;
-            budget.paths = budget
-                .paths
-                .checked_sub(full.as_str().len())
-                .ok_or_else(|| invalid("composed diff exceeds its path memory budget"))?;
-            if files.insert(full, entry).is_some() {
-                return Err(invalid("composed diff has overlapping mounts"));
-            }
-        }
+        let repo = member(repos, bindings, pin)?;
+        verify_pin(repo, pin)?;
+        let projected = repo.tree_files_from_root(pin.tree, &mut budget.entries)?;
+        append(&mut files, mount, projected, budget)?;
     }
     Ok(files)
+}
+
+fn paired(a: &Pin, b: &Pin) -> bool {
+    a.component == b.component && a.repository == b.repository
+}
+
+fn member<'a>(
+    repos: &'a mut Repositories,
+    bindings: &Bindings,
+    pin: &Pin,
+) -> io::Result<&'a Repository> {
+    match repos.entry((pin.component, pin.repository)) {
+        Entry::Occupied(entry) => Ok(entry.into_mut()),
+        Entry::Vacant(entry) => {
+            Ok(entry.insert(bound_repository(bindings, pin.component, pin.repository)?))
+        }
+    }
+}
+
+fn verify_pin(repo: &Repository, pin: &Pin) -> io::Result<()> {
+    if load_commit(repo, pin.commit)?.root != pin.tree {
+        return Err(invalid("Snapshot pin does not match its tree"));
+    }
+    Ok(())
+}
+
+fn append(files: &mut Files, mount: &str, local: Files, budget: &mut Budget) -> io::Result<()> {
+    for (file, entry) in local {
+        let full: RepoPath = format!("{mount}/{}", file.as_str())
+            .parse()
+            .map_err(io::Error::other)?;
+        budget.paths = budget
+            .paths
+            .checked_sub(full.as_str().len())
+            .ok_or_else(|| invalid("composed diff exceeds its path memory budget"))?;
+        if files.insert(full, entry).is_some() {
+            return Err(invalid("composed diff has overlapping mounts"));
+        }
+    }
+    Ok(())
 }
 
 fn invalid(reason: &'static str) -> io::Error {
