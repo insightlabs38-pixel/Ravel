@@ -386,5 +386,5 @@ used bytes from the exact dd9cfe6 compressed build. At 8 MiB, eliminating
 the copy reduced median local payload setup from 463.47 to 0.29 microseconds
 (16/16 pairs). The 2 MiB case was 44.38 to 0.10 microseconds; the 4 KiB
 control was 90 to 30 ns. These are caller-side setup measurements, not
-network throughput or total process memory. Nullable/large round-trip and
-differing remote bytes were covered by the focused native tests.
+network throughput or total process memory. Empty and 8 MiB round-trips and differing remote bytes were covered
+by focused native tests. The [real RustFS lane](https://github.com/insightlabs38-pixel/Ravel/actions/runs/50538969397/job/155942227327) also passed all eight provider tests, including segmented round-trip and part reuse.

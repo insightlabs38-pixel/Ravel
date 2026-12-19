@@ -8,6 +8,8 @@ checkpoint does not substitute for an exact later build.
 | Current evidence | Supported scope |
 | --- | --- |
 | Exact `ef76527` full native Linux gate and private full archive | 496 passed, zero failed, 64 dedicated ignores; strict lint, 1 MiB, protected Project dogfood and four independent unpacked CLI proofs. [Archive digest](LOCAL_PACKAGE.md#current-private-full-build). |
+| Exact `ef76527` native matrix 50538035540 | Linux x86-64, Linux ARM64, macOS and Windows passed. [Windows](https://github.com/insightlabs38-pixel/Ravel/actions/runs/50538035540/job/155939282994) ran the atomic export cuts, managed Change Set and workspace inventory. |
+| Exact `2bacc25` S3 qualification 50538969397 | [Real RustFS](https://github.com/insightlabs38-pixel/Ravel/actions/runs/50538969397/job/155942227327) passed eight provider tests with the shared owned upload payload, including segmented exact readback/reuse. |
 | Exact `ef04828` native matrix 50537392491 | Linux x86-64, Linux ARM64, macOS and Windows passed. [Windows](https://github.com/insightlabs38-pixel/Ravel/actions/runs/50537392491/job/155937260282) passed both local Project export process cuts and the late occupied destination case. |
 | Exact `8c2763d` OCI 50536990568 | [Real Docker](https://github.com/insightlabs38-pixel/Ravel/actions/runs/50536990568/job/155936013793) passed the named service failure and coherent withdrawal after the one repair attempt; both mixed routes refused after withdrawal. |
 | Exact `dd9cfe6` full native Linux gate and private full archive | 492 passed, zero failed, 64 dedicated ignores; strict lint, 1 MiB, protected Project dogfood and four independent unpacked CLI proofs. [Archive digest](LOCAL_PACKAGE.md#earlier-private-full-build-dd9cfe6). |
