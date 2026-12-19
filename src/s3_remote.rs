@@ -23,6 +23,8 @@ use uuid::Uuid;
 
 mod project_bank;
 mod repository_segments;
+mod resume;
+pub use resume::ResumePartStats;
 mod sparse;
 
 const MAX_OBJECT: usize = 64 << 20;
@@ -642,6 +644,35 @@ impl S3Remote {
         into: &Path,
         reference: &BranchName,
     ) -> io::Result<ProjectExchangeReceipt> {
+        self.clone_project_inner(project, branch, into, reference, None)
+            .map(|(receipt, _)| receipt)
+    }
+
+    /// Reuse locally saved exact parts of an explicitly pinned Project bank.
+    pub fn clone_project_resuming(
+        &self,
+        project: Uuid,
+        branch: &BranchName,
+        into: &Path,
+        reference: &BranchName,
+        resume_dir: &Path,
+    ) -> io::Result<(ProjectExchangeReceipt, ResumePartStats)> {
+        let (receipt, stats) =
+            self.clone_project_inner(project, branch, into, reference, Some(resume_dir))?;
+        Ok((
+            receipt,
+            stats.ok_or_else(|| invalid("resumable Project clone lost its part receipt"))?,
+        ))
+    }
+
+    fn clone_project_inner(
+        &self,
+        project: Uuid,
+        branch: &BranchName,
+        into: &Path,
+        reference: &BranchName,
+        resume_dir: Option<&Path>,
+    ) -> io::Result<(ProjectExchangeReceipt, Option<ResumePartStats>)> {
         let (row, _) = self
             .read_project_ref(project, branch)?
             .ok_or_else(|| missing("S3 Project ref does not exist"))?;
@@ -653,7 +684,11 @@ impl S3Remote {
                 snapshot,
                 into,
                 reference,
+                resume_dir,
             );
+        }
+        if resume_dir.is_some() {
+            return Err(invalid("Project S3 resume requires an object-bank ref"));
         }
         let bundle: ObjectId = row
             .bundle
@@ -673,7 +708,10 @@ impl S3Remote {
         let scratch = tempfile::tempdir()?;
         let file = scratch.path().join("project.bundle");
         fs::write(&file, bytes)?;
-        restore_bound_snapshot(&file, into, reference, project, snapshot)
+        Ok((
+            restore_bound_snapshot(&file, into, reference, project, snapshot)?,
+            None,
+        ))
     }
 
     fn read_project_ref(

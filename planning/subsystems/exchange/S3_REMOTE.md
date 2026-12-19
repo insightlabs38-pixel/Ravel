@@ -68,3 +68,29 @@ a checkout, attach a remote, recurse into other components or certify omitted
 data. A legacy archive ref must first be republished at the same Snapshot
 using the ordinary object-bank path. Missing or damaged selected bytes leave
 no visible partial directory; an existing destination is never replaced.
+
+## Verify and resume segmented Project downloads
+
+On Unix, add `--resume-dir PRIVATE_DIRECTORY` to
+`remote s3 ... project-clone` to retain verified segmented parts across an
+interruption. Use a fresh path or the same private, owner-only directory
+from the original attempt, separate from the new Project destination.
+The stage pins the remote UUID, Project UUID, exact Snapshot and bank.
+A moved ref cannot silently resume into a different bank. Ordinary
+non-resuming clone remains unchanged, and legacy archive-only refs
+cannot use this option.
+
+The receiver still fetches and verifies the ref and bank descriptor.
+Every saved part is rechecked for its exact length and Blob identity
+before reuse; each reconstructed native Blob and the whole Project
+closure are checked separately. Missing or corrupt parts cannot publish
+a partial destination. A wrong, unknown or damaged resume directory
+refuses rather than accepting its contents. A competing writer cannot
+share the stage lease.
+
+The stage retains up to 64 part files and 512 MiB of part data. Beyond
+that cap, remaining uncached portions are fetched normally without
+saving them. Successful restoration leaves the explicit cache in
+place. It is not an offline Project clone, provider integrity survey,
+or cleanup command. Reported fetched and reused bytes cover segmented
+parts only and include reuse of identical portions in the same restore.

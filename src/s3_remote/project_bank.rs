@@ -1,6 +1,7 @@
 //! Versioned content-addressed Project S3 transfer without an archive-sized object.
 use super::{
     repository_segments::{SegmentOwner, SegmentReader, decode_part_ids},
+    resume::{PartStage, ResumePin},
     *,
 };
 use crate::project_exchange::{
@@ -780,7 +781,7 @@ impl S3Remote {
                         blobs.push(row);
                     }
                 }
-                self.install_bank_rows(population, blobs.into_iter())?;
+                self.install_bank_rows(population, blobs.into_iter(), None)?;
                 Ok((inventory, bytes))
             })
         })
@@ -870,15 +871,20 @@ impl S3Remote {
         Ok(())
     }
 
-    fn project_segment_reader(&self, row: &BankRecord) -> io::Result<SegmentReader<'_>> {
+    fn project_segment_reader<'a>(
+        &'a self,
+        row: &BankRecord,
+        cache: Option<&'a PartStage>,
+    ) -> io::Result<SegmentReader<'a>> {
         let ids = decode_part_ids(row.parts.iter().map(|part| part.id.as_str()))?;
-        SegmentReader::new(self, ids, row.bytes, SegmentOwner::Project)
+        Ok(SegmentReader::new(self, ids, row.bytes, SegmentOwner::Project)?.with_resume(cache))
     }
 
     fn install_bank_rows<'a>(
         &self,
         population: &mut crate::pool::RecordPopulation<'_>,
         rows: impl Iterator<Item = &'a BankRecord>,
+        cache: Option<&PartStage>,
     ) -> io::Result<()> {
         let mut expected = rows.peekable();
         while let Some(row) = expected.peek() {
@@ -889,7 +895,7 @@ impl S3Remote {
                 // into the one provisional native Blob. The pool still
                 // checks the exact complete length and identity before
                 // persisting it; no whole-object transfer spool is needed.
-                let reader = self.project_segment_reader(row)?;
+                let reader = self.project_segment_reader(row, cache)?;
                 if population.put_blob(reader, row.bytes, id)? != id {
                     return Err(invalid("segmented Blob has incorrect logical identity"));
                 }
@@ -934,7 +940,8 @@ impl S3Remote {
         snapshot: ObjectId,
         into: &Path,
         reference: &BranchName,
-    ) -> io::Result<ProjectExchangeReceipt> {
+        resume_dir: Option<&Path>,
+    ) -> io::Result<(ProjectExchangeReceipt, Option<ResumePartStats>)> {
         match fs::symlink_metadata(into) {
             Ok(_) => {
                 return Err(io::Error::new(
@@ -945,8 +952,14 @@ impl S3Remote {
             Err(error) if error.kind() == io::ErrorKind::NotFound => (),
             Err(error) => return Err(error),
         }
+        if let Some(path) = resume_dir {
+            super::resume::require_independent_paths(into, path)?;
+        }
         let descriptor = self.read_bank_descriptor(bank, project, snapshot)?;
         let expected = descriptor.inventory(project, snapshot)?;
+        let cache = resume_dir
+            .map(|path| PartStage::open(path, &ResumePin::new(self.id, project, snapshot, bank)))
+            .transpose()?;
         let parent = into
             .parent()
             .filter(|path| !path.as_os_str().is_empty())
@@ -954,9 +967,9 @@ impl S3Remote {
         let temporary = tempfile::tempdir_in(parent)?;
         let staged = crate::pool::LoosePool::open(temporary.path())?;
         staged.populate_provisional(|population| {
-            self.install_bank_rows(population, descriptor.records.iter())
+            self.install_bank_rows(population, descriptor.records.iter(), cache.as_ref())
         })?;
-        restore_project_bank_checked(
+        let result = restore_project_bank_checked(
             descriptor.header.as_bytes(),
             &staged,
             into,
@@ -964,7 +977,8 @@ impl S3Remote {
             project,
             snapshot,
             Some(&expected),
-        )
+        )?;
+        Ok((result, cache.as_ref().map(PartStage::stats)))
     }
 }
 
@@ -1189,16 +1203,22 @@ mod tests {
         row.parts.truncate(1);
         row.bytes = 4;
         let mut out = Vec::new();
-        let err =
-            io::copy(&mut remote.project_segment_reader(&row).unwrap(), &mut out).unwrap_err();
+        let err = io::copy(
+            &mut remote.project_segment_reader(&row, None).unwrap(),
+            &mut out,
+        )
+        .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::NotFound);
         let key = remote.part_key(id).unwrap();
         remote
             .transport
             .put(&key, b"fake".to_vec(), PutMode::Create)
             .unwrap();
-        let err =
-            io::copy(&mut remote.project_segment_reader(&row).unwrap(), &mut out).unwrap_err();
+        let err = io::copy(
+            &mut remote.project_segment_reader(&row, None).unwrap(),
+            &mut out,
+        )
+        .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         assert!(out.is_empty());
     }
@@ -1245,7 +1265,7 @@ mod tests {
         };
         let install = |row: &BankRecord| {
             destination.populate_provisional(|population| {
-                remote.install_bank_rows(population, std::iter::once(row))
+                remote.install_bank_rows(population, std::iter::once(row), None)
             })
         };
         assert_eq!(install(&row).unwrap_err().kind(), io::ErrorKind::NotFound);

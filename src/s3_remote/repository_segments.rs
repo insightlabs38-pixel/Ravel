@@ -1,6 +1,7 @@
 //! Bounded standalone S3 Blob transport. Legacy raw objects remain unchanged.
 use super::*;
 use project_bank::PartWriter;
+use resume::PartStage;
 
 const MAX_DESCRIPTOR: usize = 8192;
 
@@ -122,7 +123,7 @@ impl S3Remote {
         Ok((len, reader))
     }
 
-    pub(super) fn fetch_checked_part(
+    fn fetch_part_body(
         &self,
         id: ObjectId,
         bytes: usize,
@@ -131,16 +132,25 @@ impl S3Remote {
         if bytes == 0 || bytes > PART {
             return Err(invalid("invalid S3 Blob part size"));
         }
-        let part = self
-            .transport
+        self.transport
             .get(&self.part_key(id)?, bytes)?
+            .map(|part| part.bytes)
             .ok_or_else(|| {
                 missing(match owner {
                     SegmentOwner::Repository => "S3 repository Blob part is missing",
                     SegmentOwner::Project => "S3 Project Blob part is missing",
                 })
-            })?;
-        if part.bytes.len() != bytes || blob_id(&part.bytes) != id {
+            })
+    }
+
+    pub(super) fn fetch_checked_part(
+        &self,
+        id: ObjectId,
+        bytes: usize,
+        owner: SegmentOwner,
+    ) -> io::Result<Vec<u8>> {
+        let part = self.fetch_part_body(id, bytes, owner)?;
+        if part.len() != bytes || blob_id(&part) != id {
             return Err(invalid(match owner {
                 SegmentOwner::Repository => {
                     "S3 repository Blob part does not match its declared identity"
@@ -150,7 +160,7 @@ impl S3Remote {
                 }
             }));
         }
-        Ok(part.bytes)
+        Ok(part)
     }
 }
 
@@ -177,6 +187,7 @@ pub(super) enum SegmentOwner {
 
 pub(super) struct SegmentReader<'a> {
     remote: &'a S3Remote,
+    cache: Option<&'a PartStage>,
     owner: SegmentOwner,
     remaining: u64,
     parts: std::vec::IntoIter<ObjectId>,
@@ -198,11 +209,19 @@ impl<'a> SegmentReader<'a> {
         }
         Ok(Self {
             remote,
+            cache: None,
             owner,
             remaining: bytes,
             parts: parts.into_iter(),
             current: io::Cursor::new(Vec::new()),
         })
+    }
+}
+
+impl<'a> SegmentReader<'a> {
+    pub(super) fn with_resume(mut self, cache: Option<&'a PartStage>) -> Self {
+        self.cache = cache;
+        self
     }
 }
 
@@ -222,7 +241,12 @@ impl io::Read for SegmentReader<'_> {
             .first()
             .ok_or_else(|| invalid("incomplete S3 Blob part inventory"))?;
         let bytes = self.remaining.min(PART as u64) as usize;
-        let part = self.remote.fetch_checked_part(id, bytes, self.owner)?;
+        let part = match self.cache {
+            Some(cache) => cache.fetch(id, bytes, || {
+                self.remote.fetch_part_body(id, bytes, self.owner)
+            })?,
+            None => self.remote.fetch_checked_part(id, bytes, self.owner)?,
+        };
         // Advance only when the whole part checked successfully. Retried
         // short/Interrupted reads cannot skip a remote part.
         let _ = self.parts.next();

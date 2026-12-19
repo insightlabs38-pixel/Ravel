@@ -1,0 +1,668 @@
+//! Explicit, bounded verified S3 Project part staging. A saved part may
+//! optimize transport only: the caller still checks the bank and native Blob.
+use super::{ObjectId, PART, Uuid, blob_id, invalid};
+use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
+use cap_std::{
+    ambient_authority,
+    fs::{Dir, OpenOptions},
+};
+use fs2::FileExt;
+use serde::{Deserialize, Serialize};
+use std::{
+    cell::Cell,
+    fs::File,
+    io::{self, Write},
+    path::Path,
+};
+
+const OWNER: &str = "project-resume.json";
+const LEASE: &str = "resume.lock";
+const PART_PREFIX: &str = "part-";
+const TEMP_PREFIX: &str = "pending-";
+const SUFFIX: usize = 32;
+const RECORDS: usize = 64;
+const LIMIT: u64 = 512 << 20;
+const MARKER_LIMIT: u64 = 4096;
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ResumePin {
+    schema: u8,
+    remote: Uuid,
+    project: Uuid,
+    snapshot: String,
+    bank: String,
+}
+
+impl ResumePin {
+    pub(super) fn new(remote: Uuid, project: Uuid, snapshot: ObjectId, bank: ObjectId) -> Self {
+        Self {
+            schema: 1,
+            remote,
+            project,
+            snapshot: snapshot.to_string(),
+            bank: bank.to_string(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize)]
+pub struct ResumePartStats {
+    pub fetched_parts: u64,
+    pub fetched_bytes: u64,
+    pub reused_parts: u64,
+    pub reused_bytes: u64,
+    pub retained_bytes: u64,
+}
+
+pub(super) struct PartStage {
+    directory: Dir,
+    root_sync: File,
+    lease: File,
+    usage: Cell<(usize, u64)>,
+    stats: Cell<ResumePartStats>,
+}
+
+pub(super) fn require_independent_paths(into: &Path, stage: &Path) -> io::Result<()> {
+    fn slot(path: &Path) -> io::Result<std::path::PathBuf> {
+        let name = path
+            .file_name()
+            .ok_or_else(|| invalid("resume and destination need explicit names"))?;
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        Ok(std::fs::canonicalize(parent)?.join(name))
+    }
+    let into = slot(into)?;
+    let stage = slot(stage)?;
+    if into.starts_with(&stage) || stage.starts_with(&into) {
+        return Err(invalid(
+            "Project destination and resume directory must be separate",
+        ));
+    }
+    Ok(())
+}
+
+impl PartStage {
+    pub(super) fn open(path: &Path, pin: &ResumePin) -> io::Result<Self> {
+        if !cfg!(unix) {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "Project S3 resume currently requires a private Unix directory",
+            ));
+        }
+        let parent_path = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let name = path
+            .file_name()
+            .ok_or_else(|| invalid("resume directory needs an explicit name"))?;
+        let parent = Dir::open_ambient_dir(parent_path, ambient_authority())?;
+        let directory = match parent.open_dir_nofollow(name) {
+            Ok(dir) => dir,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                #[cfg(unix)]
+                {
+                    use cap_std::fs::DirBuilder;
+                    use cap_std::fs::DirBuilderExt;
+                    let mut options = DirBuilder::new();
+                    options.mode(0o700);
+                    match parent.create_dir_with(name, &options) {
+                        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => (),
+                        result => result?,
+                    }
+                    crate::pool::sync_dir(parent_path)?;
+                }
+                parent.open_dir_nofollow(name)?
+            }
+            Err(error) => return Err(error),
+        };
+        #[cfg(unix)]
+        {
+            use cap_std::fs::{MetadataExt, PermissionsExt};
+            let metadata = directory.dir_metadata()?;
+            if metadata.permissions().mode() & 0o077 != 0
+                || metadata.uid() != rustix::process::geteuid().as_raw()
+            {
+                return Err(invalid(
+                    "resume directory must be private and owned by the current user",
+                ));
+            }
+        }
+
+        // No lease creation in an unrelated, already populated directory.
+        // A genuinely interrupted stage may have only its lock/temporary file.
+        let before = inventory(&directory)?;
+        if before.records > 0 && open_regular(&directory, OWNER)?.is_none() {
+            return Err(invalid(
+                "resume directory has parts but no complete owner marker",
+            ));
+        }
+        let lease = open_lease(&directory)?;
+        FileExt::try_lock_exclusive(&lease).map_err(|error| {
+            if error.kind() == io::ErrorKind::WouldBlock {
+                io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "resume directory has another active writer",
+                )
+            } else {
+                error
+            }
+        })?;
+        let root_sync = File::open(path)?;
+        if same_file::Handle::from_file(directory.try_clone()?.into_std_file())?
+            != same_file::Handle::from_file(root_sync.try_clone()?)?
+        {
+            return Err(invalid(
+                "resume directory changed while acquiring its lease",
+            ));
+        }
+        let actual = inventory(&directory)?;
+        if let Some(mut file) = open_regular(&directory, OWNER)? {
+            let bytes = crate::io::read_bounded(&mut file, MARKER_LIMIT)?;
+            let found: ResumePin = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
+            if &found != pin {
+                return Err(invalid(
+                    "resume directory belongs to a different exact Project Snapshot or bank",
+                ));
+            }
+        } else {
+            if actual.records != 0 {
+                return Err(invalid(
+                    "resume directory has parts but no complete owner marker",
+                ));
+            }
+            let bytes = serde_json::to_vec(pin).map_err(io::Error::other)?;
+            if actual.entries >= RECORDS {
+                return Err(invalid("resume directory has no room for its owner marker"));
+            }
+            publish_private(&directory, &root_sync, OWNER, &bytes)?;
+        }
+        Ok(Self {
+            directory,
+            root_sync,
+            lease,
+            usage: Cell::new((actual.entries, actual.bytes)),
+            stats: Cell::new(ResumePartStats {
+                retained_bytes: actual.bytes,
+                ..ResumePartStats::default()
+            }),
+        })
+    }
+
+    pub(super) fn fetch(
+        &self,
+        id: ObjectId,
+        length: usize,
+        load: impl FnOnce() -> io::Result<Vec<u8>>,
+    ) -> io::Result<Vec<u8>> {
+        if length == 0 || length > PART {
+            return Err(invalid("invalid resume part length"));
+        }
+        let name = format!("{PART_PREFIX}{id}");
+        if let Some(mut file) = open_regular(&self.directory, &name)? {
+            let bytes = crate::io::read_bounded(&mut file, length as u64)?;
+            if bytes.len() != length || blob_id(&bytes) != id {
+                return Err(invalid(
+                    "saved S3 part does not match its exact size and identity",
+                ));
+            }
+            let mut stats = self.stats.get();
+            stats.reused_parts += 1;
+            stats.reused_bytes += length as u64;
+            self.stats.set(stats);
+            return Ok(bytes);
+        }
+        let bytes = load()?;
+        if bytes.len() != length || blob_id(&bytes) != id {
+            return Err(invalid(
+                "downloaded S3 part does not match its exact size and identity",
+            ));
+        }
+        let (files, used) = self.usage.get();
+        let mut stats = self.stats.get();
+        stats.fetched_parts += 1;
+        stats.fetched_bytes += length as u64;
+        if files < RECORDS && used + length as u64 <= LIMIT {
+            publish_private(&self.directory, &self.root_sync, &name, &bytes)?;
+            self.usage.set((files + 1, used + length as u64));
+            stats.retained_bytes = used + length as u64;
+            #[cfg(test)]
+            if std::env::var_os("RAVEL_TEST_PROJECT_RESUME_CUT").is_some()
+                && stats.fetched_parts == 2
+            {
+                std::process::exit(96);
+            }
+        }
+        self.stats.set(stats);
+        Ok(bytes)
+    }
+
+    pub(super) fn stats(&self) -> ResumePartStats {
+        self.stats.get()
+    }
+}
+
+impl Drop for PartStage {
+    fn drop(&mut self) {
+        let _ = FileExt::unlock(&self.lease);
+    }
+}
+
+#[derive(Default)]
+struct Inventory {
+    entries: usize,
+    records: usize,
+    bytes: u64,
+}
+
+fn inventory(dir: &Dir) -> io::Result<Inventory> {
+    let mut sum = Inventory::default();
+    for row in dir.entries()? {
+        let row = row?;
+        let name = row.file_name();
+        let text = name
+            .to_str()
+            .ok_or_else(|| invalid("unexpected non-UTF-8 resume entry"))?;
+        if text == OWNER || text == LEASE {
+            if !dir.symlink_metadata(&name)?.is_file() {
+                return Err(invalid("resume control is not an ordinary file"));
+            }
+            continue;
+        }
+        let record = text
+            .strip_prefix(PART_PREFIX)
+            .is_some_and(|v| v.parse::<ObjectId>().is_ok_and(|id| id.to_string() == v));
+        let pending = text
+            .strip_prefix(TEMP_PREFIX)
+            .is_some_and(|v| v.len() == SUFFIX && v.bytes().all(|b| b.is_ascii_alphanumeric()));
+        if !record && !pending {
+            return Err(invalid("unrecognized entry in resume directory"));
+        }
+        let meta = dir.symlink_metadata(&name)?;
+        if !meta.is_file() || meta.len() > PART as u64 || sum.entries >= RECORDS {
+            return Err(invalid(
+                "resume directory exceeds its verified record budget",
+            ));
+        }
+        sum.entries += 1;
+        sum.records += usize::from(record);
+        sum.bytes = sum
+            .bytes
+            .checked_add(meta.len())
+            .filter(|&size| size <= LIMIT)
+            .ok_or_else(|| invalid("resume directory exceeds its 512 MiB data budget"))?;
+    }
+    Ok(sum)
+}
+
+fn file_options() -> OpenOptions {
+    let mut options = OpenOptions::new();
+    options.read(true).follow(FollowSymlinks::No);
+    #[cfg(unix)]
+    {
+        use cap_std::fs::OpenOptionsExt;
+        options.custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32);
+    }
+    options
+}
+
+fn open_regular(dir: &Dir, name: &str) -> io::Result<Option<File>> {
+    match dir.open_with(name, &file_options()) {
+        Ok(file) if file.metadata()?.is_file() => Ok(Some(file.into_std())),
+        Ok(_) => Err(invalid("resume entry is not an ordinary file")),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn open_lease(dir: &Dir) -> io::Result<File> {
+    let mut options = file_options();
+    options.write(true);
+    let answer = match dir.open_with(LEASE, &options) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            let mut exclusive = options.clone();
+            exclusive.create_new(true);
+            match dir.open_with(LEASE, &exclusive) {
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                    dir.open_with(LEASE, &options)
+                }
+                result => result,
+            }
+        }
+        result => result,
+    }?;
+    if !answer.metadata()?.is_file() {
+        return Err(invalid("resume lease is not an ordinary file"));
+    }
+    Ok(answer.into_std())
+}
+
+fn publish_private(dir: &Dir, sync_directory: &File, name: &str, data: &[u8]) -> io::Result<()> {
+    let pending = format!("{TEMP_PREFIX}{}", Uuid::new_v4().simple());
+    let mut options = file_options();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use cap_std::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = dir.open_with(&pending, &options)?;
+    let result = (|| {
+        file.write_all(data)?;
+        file.sync_all()?;
+        // linkat refuses replacement, and both names are relative to the
+        // same already opened private directory rather than ambient paths.
+        dir.hard_link(&pending, dir, name)?;
+        Ok::<(), io::Error>(())
+    })();
+    drop(file);
+    let removal = dir.remove_file(&pending);
+    result?;
+    removal?;
+    sync_directory.sync_all()
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use crate::{
+        format::Identity,
+        object::blob_hasher,
+        project::{ComponentSpec, Project},
+        repository::Repository,
+        s3_remote::{Key, S3Remote, Transport},
+        snapshots::SnapshotSelector,
+    };
+    use std::{collections::BTreeMap, fs, process::Command};
+
+    fn remote() -> S3Remote {
+        S3Remote {
+            transport: Transport {
+                store: Box::new(object_store::memory::InMemory::new()),
+                runtime: tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap(),
+                prefix: Key::parse("resume-proof").unwrap(),
+            },
+            id: Uuid::from_u128(80),
+        }
+    }
+
+    // Freeze the synthetic provider's exact bytes so a separate child can
+    // read the same bank without needing a network service for a cut test.
+    fn store_provider_fixture(remote: &S3Remote, directory: &Path) {
+        use futures_util::TryStreamExt;
+        let rows: Vec<_> = remote
+            .transport
+            .runtime
+            .block_on(remote.transport.store.list(None).try_collect())
+            .unwrap();
+        for row in rows {
+            let path = directory.join(row.location.as_ref());
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let bytes = remote
+                .transport
+                .get(&row.location, row.size as usize)
+                .unwrap()
+                .unwrap()
+                .bytes;
+            fs::write(path, bytes).unwrap();
+        }
+    }
+
+    fn read_provider_fixture(directory: &Path) -> S3Remote {
+        let remote = remote();
+        let mut dirs = vec![directory.to_path_buf()];
+        while let Some(dir) = dirs.pop() {
+            for entry in fs::read_dir(dir).unwrap() {
+                let entry = entry.unwrap();
+                let path = entry.path();
+                if entry.file_type().unwrap().is_dir() {
+                    dirs.push(path);
+                } else {
+                    let key = Key::parse(path.strip_prefix(directory).unwrap().to_str().unwrap())
+                        .unwrap();
+                    remote
+                        .transport
+                        .put(&key, fs::read(path).unwrap(), object_store::PutMode::Create)
+                        .unwrap();
+                }
+            }
+        }
+        remote
+    }
+
+    #[test]
+    fn project_resume_cut_child() {
+        let Some(root) = std::env::var_os("RAVEL_TEST_PROJECT_RESUME_ROOT") else {
+            return;
+        };
+        let root = Path::new(&root);
+        let project: Uuid = std::env::var("RAVEL_TEST_PROJECT_RESUME_ID")
+            .unwrap()
+            .parse()
+            .unwrap();
+        let branch = "main".parse().unwrap();
+        read_provider_fixture(&root.join("provider"))
+            .clone_project_resuming(
+                project,
+                &branch,
+                &root.join("retry"),
+                &branch,
+                &root.join("cache"),
+            )
+            .unwrap();
+        panic!("expected interruption after the second durable part");
+    }
+
+    #[test]
+    fn project_clone_recovers_two_verified_parts_after_a_real_process_exit() {
+        let scope = tempfile::tempdir().unwrap();
+        let root = scope.path();
+        let donor = root.join("donor");
+        let project_root = root.join("project");
+        let provider = root.join("provider");
+        for path in [&donor, &project_root, &provider] {
+            fs::create_dir(path).unwrap();
+        }
+        let remote = remote();
+        let owner = Repository::initialize(&donor).unwrap();
+        let length = (8 * PART + 129) as u64;
+        let mut hash = blob_hasher(length);
+        let mut asset = File::create(donor.join("asset")).unwrap();
+        let mut part_ids = Vec::new();
+        for value in [200, 211, 222, 222, 222, 222, 222, 222] {
+            let part = vec![value; PART];
+            part_ids.push(blob_id(&part));
+            asset.write_all(&part).unwrap();
+            hash.update(&part);
+        }
+        let tail = [18u8; 129];
+        asset.write_all(&tail).unwrap();
+        hash.update(&tail);
+        drop(asset);
+        let expected = ObjectId(*hash.finalize().as_bytes());
+        let branch = "main".parse().unwrap();
+        owner.stage_files(vec!["asset".parse().unwrap()]).unwrap();
+        owner
+            .commit_staged(
+                &branch,
+                Identity {
+                    name: b"Resume fixture".to_vec(),
+                    email: b"resume@example.test".to_vec(),
+                    seconds: 11,
+                    offset_minutes: 0,
+                },
+                b"segmented source".to_vec(),
+            )
+            .unwrap();
+        let project = Project::initialize(&project_root, "resume-proof").unwrap();
+        project
+            .add_component(
+                &owner,
+                ComponentSpec {
+                    name: "assets".into(),
+                    mount: "assets".into(),
+                    role: "source".into(),
+                    requires: vec![],
+                },
+            )
+            .unwrap();
+        let prepared = project
+            .prepare_snapshot(&branch, None, &BTreeMap::new())
+            .unwrap();
+        let pin = project.resume_snapshot(prepared.operation).unwrap();
+        let id = project.info().id;
+        remote
+            .push_project(&project, &SnapshotSelector::Id(pin.id), &branch, None)
+            .unwrap();
+        let (head, _) = remote.read_project_ref(id, &branch).unwrap().unwrap();
+        let bank = head.bank.unwrap().parse().unwrap();
+        store_provider_fixture(&remote, &provider);
+        drop(project);
+        drop(owner);
+        fs::remove_dir_all(donor).unwrap();
+        fs::remove_dir_all(project_root).unwrap();
+
+        let proc = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "s3_remote::resume::tests::project_resume_cut_child",
+            ])
+            .env("RAVEL_TEST_PROJECT_RESUME_ROOT", root)
+            .env("RAVEL_TEST_PROJECT_RESUME_ID", id.to_string())
+            .env("RAVEL_TEST_PROJECT_RESUME_CUT", "1")
+            .output()
+            .unwrap();
+        assert_eq!(proc.status.code(), Some(96), "{proc:?}");
+        assert!(!root.join("retry").exists());
+        let cache = root.join("cache");
+        assert_eq!(
+            fs::metadata(cache.join(format!("part-{}", part_ids[0])))
+                .unwrap()
+                .len(),
+            PART as u64
+        );
+        assert_eq!(
+            fs::metadata(cache.join(format!("part-{}", part_ids[1])))
+                .unwrap()
+                .len(),
+            PART as u64
+        );
+        let wrong_pin = ResumePin::new(remote.id, id, blob_id(b"other Snapshot"), bank);
+        assert!(PartStage::open(&cache, &wrong_pin).is_err());
+
+        // These fixture provider keys no longer serve either checked part.
+        for part in &part_ids[..2] {
+            let key = remote.part_key(*part).unwrap();
+            remote
+                .transport
+                .runtime
+                .block_on(remote.transport.store.delete(&key))
+                .unwrap();
+        }
+        let fresh = root.join("fresh-no-resume");
+        assert!(remote.clone_project(id, &branch, &fresh, &branch).is_err());
+        assert!(!fresh.exists());
+
+        let first_cache = cache.join(format!("part-{}", part_ids[0]));
+        fs::write(&first_cache, vec![0; PART]).unwrap();
+        let bad = root.join("corrupted-local-cache");
+        let error = remote
+            .clone_project_resuming(id, &branch, &bad, &branch, &cache)
+            .unwrap_err();
+        assert!(error.to_string().contains("saved S3 part does not match"));
+        assert!(!bad.exists());
+        fs::write(&first_cache, vec![200; PART]).unwrap();
+
+        let retry = root.join("retry");
+        let (finished, stats) = remote
+            .clone_project_resuming(id, &branch, &retry, &branch, &cache)
+            .unwrap();
+        assert_eq!(finished.snapshot, pin.id.to_string());
+        assert_eq!(stats.fetched_parts, 2);
+        assert_eq!(stats.fetched_bytes, (PART + 129) as u64);
+        assert_eq!(stats.reused_parts, 7);
+        assert_eq!(stats.reused_bytes, (7 * PART) as u64);
+        assert_eq!(stats.retained_bytes, (3 * PART + 129) as u64);
+        let restored = Project::open(&retry).unwrap();
+        let out = root.join("materialized");
+        restored
+            .materialize_snapshot(&SnapshotSelector::Id(pin.id), &out)
+            .unwrap();
+        let file = File::open(out.join("assets").join("asset")).unwrap();
+        assert_eq!(file.metadata().unwrap().len(), length);
+        assert_eq!(
+            crate::pool::copy_hashed(&mut &file, &mut io::sink(), length).unwrap(),
+            expected
+        );
+    }
+
+    #[test]
+    fn resume_rejects_unrelated_owner_paths_without_installing_a_lease() {
+        let temp = tempfile::tempdir().unwrap();
+        use std::os::unix::fs::{DirBuilderExt, symlink};
+        let local = temp.path().join("user-documents");
+        fs::DirBuilder::new().mode(0o700).create(&local).unwrap();
+        fs::write(local.join("important"), b"not Ravel state").unwrap();
+        let shared = ResumePin::new(Uuid::new_v4(), Uuid::new_v4(), blob_id(b"s"), blob_id(b"b"));
+        assert!(PartStage::open(&local, &shared).is_err());
+        assert!(!local.join(LEASE).exists());
+        let redirected = temp.path().join("link");
+        symlink(&local, &redirected).unwrap();
+        assert!(PartStage::open(&redirected, &shared).is_err());
+        assert!(!local.join(OWNER).exists());
+        assert_eq!(
+            fs::read(local.join("important")).unwrap(),
+            b"not Ravel state"
+        );
+        assert!(require_independent_paths(&local, &local).is_err());
+        assert!(require_independent_paths(&local.join("inside"), &local).is_err());
+    }
+
+    #[test]
+    fn a_full_resume_stage_still_reads_checked_parts_without_exceeding_its_cap() {
+        let temporary = tempfile::tempdir().unwrap();
+        let cache = temporary.path().join("stage");
+        let pin = ResumePin::new(
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            blob_id(b"snapshot"),
+            blob_id(b"bank"),
+        );
+        let stage = PartStage::open(&cache, &pin).unwrap();
+        for v in 0..RECORDS {
+            let bytes = v.to_le_bytes();
+            stage
+                .fetch(blob_id(&bytes), bytes.len(), || Ok(bytes.to_vec()))
+                .unwrap();
+        }
+        let extra = b"outside the optional part budget";
+        let id = blob_id(extra);
+        assert_eq!(
+            stage.fetch(id, extra.len(), || Ok(extra.to_vec())).unwrap(),
+            extra
+        );
+        assert!(!cache.join(format!("{PART_PREFIX}{id}")).exists());
+        let recorded = stage.stats();
+        assert_eq!(recorded.fetched_parts, RECORDS as u64 + 1);
+        assert_eq!(
+            recorded.retained_bytes,
+            (RECORDS * std::mem::size_of::<usize>()) as u64
+        );
+        drop(stage);
+        let reopened = PartStage::open(&cache, &pin).unwrap();
+        let first = 0usize.to_le_bytes();
+        assert_eq!(
+            reopened
+                .fetch(blob_id(&first), first.len(), || panic!("should be cached"))
+                .unwrap(),
+            first
+        );
+        assert_eq!(reopened.stats().reused_bytes, first.len() as u64);
+    }
+}

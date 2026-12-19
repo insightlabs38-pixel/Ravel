@@ -306,6 +306,9 @@ enum S3Command {
         into: PathBuf,
         #[arg(long, default_value = "main")]
         reference: BranchName,
+        /// Save and reuse checked parts in this private, exact-pinned Unix directory.
+        #[arg(long)]
+        resume_dir: Option<PathBuf>,
     },
     /// Restore one exact Project component without fetching sibling objects.
     ProjectCloneComponent {
@@ -404,8 +407,15 @@ fn s3(cli: &crate::Cli, args: &S3Args) -> io::Result<serde_json::Value> {
             branch,
             into,
             reference,
+            resume_dir,
         } => {
-            json!({"schema":1,"project_transfer":remote.clone_project(*project,branch,into,reference)?})
+            if let Some(cache) = resume_dir {
+                let (receipt, stats) =
+                    remote.clone_project_resuming(*project, branch, into, reference, cache)?;
+                json!({"schema":1,"project_transfer":receipt,"resume_parts":stats})
+            } else {
+                json!({"schema":1,"project_transfer":remote.clone_project(*project,branch,into,reference)?})
+            }
         }
         S3Command::ProjectCloneComponent {
             project,

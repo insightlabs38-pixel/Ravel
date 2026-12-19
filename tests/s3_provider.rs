@@ -578,10 +578,31 @@ fn segmented_project_blob_round_trips_and_reuses_unmodified_parts_on_real_provid
     drop(repo);
     fs::rename(&work, temp.path().join("offline")).unwrap();
     let restored = temp.path().join("restore");
-    remote
-        .clone_project(project.info().id, &branch, &restored, &branch)
+    let cache = temp.path().join("checked-parts");
+    let (receipt, first_read) = remote
+        .clone_project_resuming(project.info().id, &branch, &restored, &branch, &cache)
         .unwrap();
-    let restored = Project::open(&restored).unwrap();
+    assert_eq!(first_read.fetched_parts, 10);
+    assert_eq!(first_read.fetched_bytes, (9 * PART + TAIL) as u64);
+    assert_eq!(first_read.reused_parts, 8);
+    let repeated = temp.path().join("from-saved-parts");
+    let (same, after) = remote
+        .clone_project_resuming(project.info().id, &branch, &repeated, &branch, &cache)
+        .unwrap();
+    assert_eq!(
+        serde_json::to_value(receipt).unwrap(),
+        serde_json::to_value(same).unwrap()
+    );
+    assert_eq!(after.fetched_parts, 0);
+    assert_eq!(after.fetched_bytes, 0);
+    assert_eq!(after.reused_parts, 18);
+    assert_eq!(after.reused_bytes, (16 * PART + 2 * TAIL) as u64);
+    assert_eq!(after.retained_bytes, (9 * PART + TAIL) as u64);
+    println!(
+        "verified Project resume: {} part bytes reused, {} fetched",
+        after.reused_bytes, after.fetched_bytes
+    );
+    let restored = Project::open(&repeated).unwrap();
     for (snapshot, changed) in [(first.id, false), (next.id, true)] {
         let out = temp.path().join(format!("restored-{changed}"));
         restored
