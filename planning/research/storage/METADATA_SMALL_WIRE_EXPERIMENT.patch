@@ -1,0 +1,299 @@
+--- a/src/pool.rs
++++ b/src/pool.rs
+@@ -893,28 +893,60 @@
+     if data.len() as u64 != stored {
+         return invalid("truncated stored object");
+     }
++    decode_metadata_stored(&data, codec, decoded, id, kind, walk)
++}
++
++fn read_metadata_slice(
++    wire: &[u8],
++    id: ObjectId,
++    kind: Kind,
++    walk: Option<&mut MetadataWalkDecoder>,
++) -> io::Result<MetadataObject> {
++    if kind == Kind::Blob {
++        return invalid("use the streaming Blob reader for blob content");
++    }
++    let mut cursor = wire;
++    let (codec, decoded, stored) =
++        bounded_envelope(&mut cursor, wire.len() as u64, kind, MAX_METADATA)?;
++    let payload = &wire[HEADER..];
++    if payload.len() as u64 != stored {
++        return invalid("truncated stored object");
++    }
++    decode_metadata_stored(payload, codec, decoded, id, kind, walk)
++}
++
++fn decode_metadata_stored(
++    data: &[u8],
++    codec: u8,
++    decoded: u64,
++    id: ObjectId,
++    kind: Kind,
++    walk: Option<&mut MetadataWalkDecoder>,
++) -> io::Result<MetadataObject> {
++    let expanded;
+     let payload = if codec == ZSTD {
+-        let frame = zstd::zstd_safe::find_frame_compressed_size(&data)
++        let frame = zstd::zstd_safe::find_frame_compressed_size(data)
+             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid Zstd frame"))?;
+         if frame != data.len() {
+             return invalid("trailing Zstd data");
+         }
+-        if let Some(walk) = walk.filter(|_| decoded <= WALK_DECODER_PAYLOAD) {
++        expanded = if let Some(walk) = walk.filter(|_| decoded <= WALK_DECODER_PAYLOAD) {
+             let decoder = match &mut walk.0 {
+                 Some(decoder) => decoder,
+                 slot @ None => slot.insert(metadata_decoder()?),
+             };
+-            decoder.decompress(&data, decoded as usize)?
++            decoder.decompress(data, decoded as usize)?
+         } else {
+-            metadata_decoder()?.decompress(&data, decoded as usize)?
+-        }
++            metadata_decoder()?.decompress(data, decoded as usize)?
++        };
++        expanded.as_slice()
+     } else {
+         data
+     };
+-    if payload.len() as u64 != decoded || payload_id(kind, &payload) != id {
++    if payload.len() as u64 != decoded || payload_id(kind, payload) != id {
+         return invalid("metadata bytes do not match their object identity");
+     }
+-    MetadataObject::decode(kind, &payload).map_err(format_error)
++    MetadataObject::decode(kind, payload).map_err(format_error)
+ }
+ 
+ fn format_error(error: crate::format::FormatError) -> io::Error {
+@@ -1304,3 +1336,48 @@
+         assert!(target.verify_blob(wrong_id).is_err());
+     }
+ }
++
++#[cfg(test)]
++mod metadata_slice_tests {
++    use super::*;
++    use crate::format::{Mode, TreeEntry};
++
++    #[test]
++    fn whole_metadata_wire_and_existing_stream_match_for_raw_and_compressed() {
++        let rows: Vec<_> = (0..128)
++            .map(|n| TreeEntry {
++                name: format!("checked-tree-item-{n:03}").into_bytes(),
++                mode: Mode::File,
++                child: blob_id(b"independent native content"),
++            })
++            .collect();
++        let object = MetadataObject::Tree(rows);
++        let payload = object.canonical().unwrap();
++        let id = object.id().unwrap();
++        let zipped = zstd::bulk::compress(&payload, 3).unwrap();
++        let mut decoder = MetadataWalkDecoder::default();
++        for (codec, stored) in [(RAW, &payload), (ZSTD, &zipped)] {
++            let mut wire = header(
++                Kind::Tree as u8,
++                codec,
++                payload.len() as u64,
++                stored.len() as u64,
++            )
++            .to_vec();
++            wire.extend_from_slice(stored);
++            let direct = read_metadata_slice(&wire, id, Kind::Tree, Some(&mut decoder)).unwrap();
++            let streamed = read_metadata_range(
++                &mut wire.as_slice(),
++                wire.len() as u64,
++                id,
++                Kind::Tree,
++                Some(&mut decoder),
++            )
++            .unwrap();
++            assert_eq!(direct, object);
++            assert_eq!(streamed, object);
++            assert!(read_metadata_slice(&wire, ObjectId([0; 32]), Kind::Tree, None).is_err());
++            assert!(read_metadata_slice(&wire[..wire.len() - 1], id, Kind::Tree, None).is_err());
++        }
++    }
++}
+--- a/src/pool/metadata_pack.rs
++++ b/src/pool/metadata_pack.rs
+@@ -131,8 +131,14 @@
+             at: entry.offset,
+             left: u64::from(entry.wire),
+         };
+-        let obj = read_metadata_range(&mut reader, u64::from(entry.wire), id, kind, decoder)?;
+-        Ok(obj)
++        const SMALL_WIRE: usize = 4 << 10;
++        if entry.wire as usize <= SMALL_WIRE {
++            let mut scratch = [0; SMALL_WIRE];
++            let exact = &mut scratch[..entry.wire as usize];
++            reader.read_exact(exact)?;
++            return read_metadata_slice(exact, id, kind, decoder);
++        }
++        read_metadata_range(&mut reader, u64::from(entry.wire), id, kind, decoder)
+     }
+ 
+     fn exact_wire(&self, id: ObjectId, kind: Kind) -> io::Result<Vec<u8>> {
+--- /dev/null
++++ b/scripts/grouped-metadata-small-read-holdout.py
+@@ -0,0 +1,158 @@
++#!/usr/bin/env python3
++"""Compare equivalent whole CLI verification and point reads on the same sources."""
++import csv
++import hashlib
++import json
++import os
++from pathlib import Path
++import shutil
++import struct
++import subprocess
++import sys
++import tempfile
++import time
++
++old, new, source, ripgrep, scratch, meter = [Path(s).resolve(strict=True) for s in sys.argv[1:7]]
++pairs = int(sys.argv[7])
++
++
++def digest(path):
++    with path.open("rb") as f:
++        return hashlib.file_digest(f, "sha256").hexdigest()
++
++
++stamps = digest(old), digest(new)
++assert stamps[0] != stamps[1]
++print("binary sha256", *stamps, file=sys.stderr)
++
++
++def git(at, *args, env=None, body=None):
++    return subprocess.check_output(["git", "-C", at, *args], env=env, input=body)
++
++
++def cli(exe, at, *args, timed=False):
++    cmd = [exe, "--json", "--at", at, *args]
++    if timed:
++        cmd.insert(0, meter)
++    start = time.perf_counter_ns()
++    run = subprocess.run(cmd, capture_output=True, text=True)
++    spent = time.perf_counter_ns() - start
++    assert run.returncode == 0, (args, run.stderr)
++    result = json.loads(run.stdout)
++    if not timed:
++        return result
++    lines = [r for r in run.stderr.splitlines() if r.startswith("ravel-holdout-usage:")]
++    assert len(lines) == 1
++    _, rss, cpu = lines[0].split(":")
++    return result, spent, float(cpu), int(rss)
++
++
++def donor_at(top, case):
++    donor = top / "in.git"
++    is_rg = case == "ripgrep"
++    branch = "compat-holdout" if is_rg else "develop"
++    pin = ("4ee6dbe422f05025a26388a8a863ba4b99e43bb7" if is_rg else
++           "71018a3e02d402313719e7084872696acadbfc46275ba58c91722aa4f68102f9")
++    subprocess.run(["git", "clone", "-q", "--bare", "--single-branch", "--no-local",
++                    "--no-tags", "-b", branch, ripgrep if is_rg else source, donor], check=True)
++    if case in ("wide", "ripgrep"):
++        env = dict(os.environ, GIT_INDEX_FILE=str(top / "private.index"),
++                   GIT_AUTHOR_NAME="Fixture", GIT_AUTHOR_EMAIL="fixture@example.test",
++                   GIT_COMMITTER_NAME="Fixture", GIT_COMMITTER_EMAIL="fixture@example.test",
++                   GIT_AUTHOR_DATE="2026-12-19T18:00:00Z", GIT_COMMITTER_DATE="2026-12-19T18:00:00Z")
++        git(donor, "read-tree", pin, env=env)
++        if is_rg:
++            staged = b"0 " + b"0" * len(pin) + b"\tHomebrewFormula\n"
++            message = b"portable tip for exact clone holdout\n"
++        else:
++            # Add one wide ordinary Tree to the existing real history.
++            # Unique raw tiny bodies keep Tree IDs varied past 4 KiB on disk.
++            fields = []
++            wide_dir = top / "wide-bytes"
++            wide_dir.mkdir()
++            fixture_paths = []
++            for i in range(1024):
++                path = wide_dir / f"row-{i:05d}"
++                path.write_bytes(hashlib.sha256(f"wide fixture row {i}".encode()).digest())
++                fixture_paths.append(path)
++            id_rows = git(
++                donor, "hash-object", "-w", "--stdin-paths", env=env,
++                body=b"".join(os.fsencode(path) + b"\n" for path in fixture_paths),
++            ).splitlines()
++            assert len(id_rows) == len(fixture_paths)
++            for path, ident in zip(fixture_paths, id_rows):
++                fields.append(b"100644 " + ident + f"\twide-control/{path.name}\n".encode())
++            staged = b"".join(fields)
++            shutil.rmtree(wide_dir)
++            message = b"one large tree for packed point control\n"
++        git(donor, "update-index", "--index-info", env=env, body=staged)
++        tree = git(donor, "write-tree", env=env).decode().strip()
++        changed = git(donor, "commit-tree", tree, "-p", pin, env=env, body=message).decode().strip()
++        print(case, "Git pinned child", changed, file=sys.stderr)
++        pin = changed
++    git(donor, "update-ref", f"refs/heads/{branch}", pin)
++    return donor, branch
++
++
++def group_size(repo):
++    path = repo / ".ravel/pool/objects/metadata-v1.pack"
++    with path.open("rb") as f:
++        assert f.read(8) == b"RVMETA1\0"
++        count, reserved, data = struct.unpack("<IIQ", f.read(16))
++        assert reserved == 0 and count > 0
++        f.seek(24 + data)
++        raw = f.read()
++        assert len(raw) == 48 * count
++    widths = [length for _, _, length, _, _ in struct.iter_unpack("<32sQIB3s", raw)]
++    return count, sum(n > 4096 for n in widths), max(widths)
++
++
++out = csv.writer(sys.stdout, lineterminator="\n")
++out.writerow(("fixture", "operation", "pair", "order", "arm", "wall_ns", "cpu_s", "rss_kib",
++              "commit", "reply_sha256", "grouped_records", "large_wire_records", "max_wire_bytes"))
++for case in ("ravel", "ripgrep", "wide", "loose"):
++    with tempfile.TemporaryDirectory(dir=scratch, prefix="grouped-reader-holdout-") as td:
++        top = Path(td)
++        donor, branch = donor_at(top, case)
++        native, remote, receiver = (top / n for n in ("native", "remote", "receiver"))
++        cli(old, top, "git", "import", donor, "--branch", branch, "--into", native)
++        revision = cli(old, native, "show", "@")["id"]
++        shutil.rmtree(donor)
++        if case == "loose":
++            receiver = native
++            layout = 0, 0, 0
++        else:
++            cli(old, top, "remote", "init", remote)
++            cli(old, native, "remote", "push", remote)
++            report = cli(old, top, "remote", "clone", remote, "--expect-head", revision,
++                         "--packed", "--into", receiver)
++            assert report["minimum_repository_schema"] == 18
++            shutil.rmtree(native)
++            shutil.rmtree(remote)
++            layout = group_size(receiver)
++            assert layout[0] == report["metadata_pack"]["records"]
++            if case == "wide":
++                assert layout[2] > 30_000, layout
++        invariant = cli(old, receiver, "verify", "--deep")
++        assert invariant["verification"]["objects"]["commits"] > 250
++        if case == "wide":
++            low_stack = subprocess.check_output([
++                "bash", "-c", 'ulimit -s 1024; exec "$@"', "low-stack", new,
++                "--json", "--at", receiver, "verify", "--deep",
++            ])
++            assert json.loads(low_stack) == invariant
++            print("verified 1 MiB stack on the wide grouped receiver", file=sys.stderr)
++        for kind, args in (("point", ("show", "@")), ("graph", ("verify",)),
++                           ("deep", ("verify", "--deep"))):
++            expected = cli(old, receiver, *args)
++            for pair in range(1, pairs + 1):
++                arms = (("existing", old), ("one-read", new))
++                if pair % 2 == 0:
++                    arms = arms[::-1]
++                for position, (arm, exe) in enumerate(arms, 1):
++                    result, wall, cpu, rss = cli(exe, receiver, *args, timed=True)
++                    assert result == expected, (case, kind, pair, arm)
++                    checksum = hashlib.sha256(json.dumps(result, sort_keys=True).encode()).hexdigest()
++                    out.writerow((case, kind, pair, position, arm, wall, f"{cpu:.6f}", rss,
++                                  revision, checksum, *layout))
++                    sys.stdout.flush()
