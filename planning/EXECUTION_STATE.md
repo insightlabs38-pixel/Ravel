@@ -41,8 +41,9 @@ footprint; it authorizes no removal. Checkout-free warm replay was held
 after matched real DAG tests. Large fresh filesystem packed clones now
 group native metadata and declare a new-reader floor. The exact CLI
 controls and independent installed offline Project restore passed. Next:
-native platform readback and a private metadata-index reconstruction
-proof. Small-record read coalescing was held after equivalent CLI tests. H60:
+native platform readback and writable Project provisioning costs. The
+private metadata-index reconstruction proved exact recovery without
+changing live formats; small-record read coalescing was held. H60:
 reassess candidate, real platforms/providers and defects. H66: aim for
 verified clean deliverables and accurate judging docs.
 

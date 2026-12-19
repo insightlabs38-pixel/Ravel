@@ -1,0 +1,342 @@
+--- a/src/pool/metadata_pack.rs
++++ b/src/pool/metadata_pack.rs
+@@ -295,3 +295,7 @@
+         }
+     }
+ }
++
++#[cfg(all(test, unix))]
++#[path = "metadata_pack_recovery_lab.rs"]
++mod recovery_lab;
+--- /dev/null
++++ b/src/pool/metadata_pack_recovery_lab.rs
+@@ -0,0 +1,222 @@
++//! Disposable index reconstruction: never exchange or replace a live pack.
++use super::*;
++use crate::repository::{Repository, database};
++use std::io::BufReader;
++use std::os::unix::fs::MetadataExt;
++use std::time::Instant;
++
++fn rebuild_index_only(
++    source: &Path,
++    expected: GroupedMetadataStorage,
++    target: &Path,
++) -> io::Result<()> {
++    let file = open_regular_nofollow(source)?;
++    let original = file.metadata()?.len();
++    let mut input = BufReader::new(file);
++    let mut prefix = [0; PACK_HEADER as usize];
++    input.read_exact(&mut prefix)?;
++    if &prefix[..8] != MAGIC || prefix[12..16] != [0; 4] {
++        return invalid("recovery refuses an unknown metadata header");
++    }
++    let count = u32::from_le_bytes(prefix[8..12].try_into().unwrap()) as usize;
++    let data = u64::from_le_bytes(prefix[16..24].try_into().unwrap());
++    if count != expected.records || !within_data_budget(count, data) {
++        return invalid("recovery source disagrees with declared metadata");
++    }
++    let end = PACK_HEADER + data;
++    if original != end || expected.bytes != end + count as u64 * ROW {
++        return invalid("recovery requires the exact complete data extent without its index");
++    }
++    let parent = target
++        .parent()
++        .ok_or_else(|| io::Error::other("missing output parent"))?;
++    let mut stage = NamedTempFile::new_in(parent)?;
++    let mut rows = Vec::<Entry>::with_capacity(count);
++    {
++        let mut output = BufWriter::new(stage.as_file_mut());
++        output.write_all(&prefix)?;
++        let mut offset = PACK_HEADER;
++        let mut reused = metadata_decoder()?;
++        for _ in 0..count {
++            if end - offset < HEADER as u64 {
++                return invalid("metadata record header crosses data boundary");
++            }
++            let mut wire = [0; HEADER];
++            input.read_exact(&mut wire)?;
++            let kind = Kind::try_from(wire[6]).map_err(format_error)?;
++            if kind == Kind::Blob {
++                return invalid("metadata recovery refuses a Blob record");
++            }
++            let stored = u64::from_le_bytes(wire[16..24].try_into().unwrap());
++            let length = (HEADER as u64)
++                .checked_add(stored)
++                .filter(|&n| n <= end - offset)
++                .ok_or_else(|| {
++                    io::Error::new(io::ErrorKind::InvalidData, "record crosses metadata extent")
++                })?;
++            let (codec, decoded, stored) =
++                bounded_envelope(&mut wire.as_slice(), length, kind, MAX_METADATA)?;
++            let mut body = vec![0; stored as usize];
++            input.read_exact(&mut body)?;
++            let expanded;
++            let payload = if codec == ZSTD {
++                if zstd::zstd_safe::find_frame_compressed_size(&body).map_err(|_| {
++                    io::Error::new(io::ErrorKind::InvalidData, "invalid metadata frame")
++                })? != body.len()
++                {
++                    return invalid("metadata recovery refuses a non-exact frame");
++                }
++                expanded = if decoded <= WALK_DECODER_PAYLOAD {
++                    reused.decompress(&body, decoded as usize)?
++                } else {
++                    metadata_decoder()?.decompress(&body, decoded as usize)?
++                };
++                expanded.as_slice()
++            } else {
++                body.as_slice()
++            };
++            if payload.len() as u64 != decoded {
++                return invalid("metadata recovery decoded length differs");
++            }
++            let object = MetadataObject::decode(kind, payload).map_err(format_error)?;
++            if object.canonical().map_err(format_error)? != payload {
++                return invalid("metadata recovery refused noncanonical native bytes");
++            }
++            let id = payload_id(kind, payload);
++            if rows.last().is_some_and(|prior| prior.id >= id) {
++                return invalid("metadata recovery requires strictly ordered unique objects");
++            }
++            rows.push(Entry {
++                id,
++                kind,
++                offset,
++                wire: length as u32,
++            });
++            output.write_all(&wire)?;
++            output.write_all(&body)?;
++            offset += length;
++        }
++        if offset != end || input.read(&mut [0])? != 0 {
++            return invalid("metadata recovery records do not fill the declared extent");
++        }
++        for row in &rows {
++            output.write_all(&row.encode())?;
++        }
++        output.flush()?;
++    }
++    stage.as_file_mut().sync_all()?;
++    // A new output is still a candidate, not an attached or recovered owner.
++    let observed = MetadataPack::open(stage.path(), expected)?;
++    let mut decoder = MetadataWalkDecoder::default();
++    for row in &rows {
++        observed.get(row.id, row.kind, Some(&mut decoder))?;
++    }
++    drop(observed);
++    stage.persist_noclobber(target).map_err(|e| e.error)?;
++    sync_dir(parent)?;
++    Ok(())
++}
++
++fn copy_tree(source: &Path, destination: &Path, skip: &Path) -> io::Result<()> {
++    fs::create_dir(destination)?;
++    for row in fs::read_dir(source)? {
++        let row = row?;
++        let input = row.path();
++        if input == skip {
++            continue;
++        }
++        let kind = row.file_type()?;
++        let output = destination.join(row.file_name());
++        if kind.is_dir() {
++            copy_tree(&input, &output, skip)?;
++        } else if kind.is_file() {
++            fs::copy(input, output)?;
++        } else {
++            return invalid("recovery fixture requires ordinary files");
++        }
++    }
++    Ok(())
++}
++
++#[test]
++#[ignore = "bound this to an owned disposable grouped packed clone"]
++fn grouped_metadata_index_reconstruction_holdout() {
++    let root = std::env::var_os("RAVEL_META_REBUILD_REPO").unwrap();
++    let scratch = std::env::var_os("RAVEL_META_REBUILD_SCRATCH").unwrap();
++    let label = std::env::var("RAVEL_META_REBUILD_LABEL").unwrap();
++    let root = Path::new(&root);
++    let scratch = Path::new(&scratch);
++    let owner = Repository::open(root).unwrap();
++    let stock = owner.verify(true).unwrap();
++    let retained = owner.retained_object_ids(true).unwrap();
++    let state = database(&root.join(".ravel"), false).unwrap();
++    let expected = state
++        .query_row(
++            "SELECT records, bytes FROM packed_metadata_storage WHERE singleton=1",
++            [],
++            |r| {
++                Ok(GroupedMetadataStorage {
++                    records: r.get(0)?,
++                    bytes: r.get(1)?,
++                })
++            },
++        )
++        .unwrap();
++    drop(state);
++    drop(owner);
++    assert_eq!(
++        stock.objects.trees + stock.objects.commits,
++        expected.records + usize::from(label == "raloose") * 2
++    );
++    let rel = Path::new(".ravel/pool/objects/metadata-v1.pack");
++    let source = root.join(rel);
++    let tmp = tempfile::tempdir_in(scratch).unwrap();
++    let data = tmp.path().join("data-without-index");
++    let end = expected.bytes - expected.records as u64 * ROW;
++    let mut input = open_regular_nofollow(&source).unwrap().take(end);
++    let mut stage = File::create_new(&data).unwrap();
++    assert_eq!(io::copy(&mut input, &mut stage).unwrap(), end);
++    drop(stage);
++    let broken = tmp.path().join("missing-record-end");
++    let mut truncated = open_regular_nofollow(&data).unwrap().take(end - 1);
++    let mut stage = File::create_new(&broken).unwrap();
++    assert_eq!(io::copy(&mut truncated, &mut stage).unwrap(), end - 1);
++    drop(stage);
++    let absent = tmp.path().join("must-not-publish");
++    assert!(rebuild_index_only(&broken, expected, &absent).is_err());
++    assert!(!absent.exists());
++    let target = tmp.path().join("isolated-owner");
++    copy_tree(root, &target, &source).unwrap();
++    assert!(Repository::open(&target).is_err());
++    let rebuilt = target.join(rel);
++    let start = Instant::now();
++    rebuild_index_only(&data, expected, &rebuilt).unwrap();
++    let elapsed = start.elapsed();
++    assert_eq!(fs::read(&source).unwrap(), fs::read(&rebuilt).unwrap());
++    let recovered = Repository::open(&target).unwrap();
++    assert_eq!(recovered.retained_object_ids(true).unwrap(), retained);
++    let verified = recovered.verify(true).unwrap();
++    assert_eq!(
++        (
++            verified.objects.trees,
++            verified.objects.commits,
++            verified.objects.blobs
++        ),
++        (
++            stock.objects.trees,
++            stock.objects.commits,
++            stock.objects.blobs
++        )
++    );
++    let metadata = fs::metadata(&rebuilt).unwrap();
++    assert_eq!(metadata.len(), expected.bytes);
++    println!(
++        "metadata-index-recovery,{label},{},{},{},{},{},{}",
++        expected.records,
++        retained.len(),
++        end,
++        expected.bytes,
++        metadata.blocks() * 512,
++        elapsed.as_nanos()
++    );
++}
+--- /dev/null
++++ b/scripts/grouped-metadata-index-holdout.sh
+@@ -0,0 +1,104 @@
++#!/usr/bin/env bash
++# After applying the reconstruction experiment patch, run with packaged Ravel 46eb0b9.
++set -euo pipefail
++if [[ $# -lt 4 || $# -gt 5 || ( $# -eq 5 && $5 != wrong-owner ) ]]; then
++  echo 'Usage: bash scripts/grouped-metadata-index-holdout.sh RAVEL RAVEL_GIT RIPGREP_GIT EXT4_SCRATCH [wrong-owner]' >&2
++  exit 2
++fi
++tool=$(realpath -- "$1")
++ravel_git=$(realpath -- "$2")
++ripgrep_git=$(realpath -- "$3")
++scratch=$(realpath -- "$4")
++mode=${5:-reconstruct}
++cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
++if [[ "$mode" = reconstruct ]]; then
++  cargo test --locked --all-features --release --lib grouped_metadata_index_reconstruction_holdout
++fi
++box=$(mktemp -d "$scratch/ravel-metadata-index-fixtures.XXXXXX")
++trap 'rm -rf -- "$box"' EXIT
++export RAVEL_META_REBUILD_SCRATCH="$box"
++for label in ravel ripgrep; do
++  donor="$box/$label.input"
++  native="$box/$label.native"
++  remote="$box/$label.remote"
++  grouped="$box/$label.group"
++  if [[ "$label" = ravel ]]; then
++    branch=develop
++    git clone -q --bare --single-branch --no-local --no-tags -b "$branch" "$ravel_git" "$donor"
++    git -C "$donor" update-ref "refs/heads/$branch" 71018a3e02d402313719e7084872696acadbfc46275ba58c91722aa4f68102f9
++  else
++    branch=compat-holdout
++    git clone -q --bare --single-branch --no-local --no-tags -b "$branch" "$ripgrep_git" "$donor"
++    (
++      export GIT_INDEX_FILE="$box/portable.index"
++      export GIT_AUTHOR_NAME=Fixture GIT_AUTHOR_EMAIL=fixture@example.test GIT_COMMITTER_NAME=Fixture GIT_COMMITTER_EMAIL=fixture@example.test
++      export GIT_AUTHOR_DATE=2026-12-19T18:00:00Z GIT_COMMITTER_DATE=2026-12-19T18:00:00Z
++      pin=4ee6dbe422f05025a26388a8a863ba4b99e43bb7
++      git -C "$donor" read-tree "$pin"
++      printf '0 %040d\tHomebrewFormula\n' 0 | git -C "$donor" update-index --index-info
++      tree=$(git -C "$donor" write-tree)
++      portable=$(printf 'portable tip for exact clone holdout\n' | git -C "$donor" commit-tree "$tree" -p "$pin")
++      test "$portable" = 6b919103802a95c56393c260df1288fdc51ca893
++      git -C "$donor" update-ref "refs/heads/$branch" "$portable"
++    )
++  fi
++  "$tool" --at "$box" git import "$donor" --branch "$branch" --into "$native"
++  "$tool" --at "$box" remote init "$remote"
++  "$tool" --at "$native" remote push "$remote"
++  "$tool" --at "$box" remote clone "$remote" --packed --into "$grouped"
++  rm -rf -- "$donor" "$native" "$remote"
++  if [[ "$mode" = wrong-owner ]]; then continue; fi
++  RAVEL_META_REBUILD_REPO="$grouped" RAVEL_META_REBUILD_LABEL="$label" \
++    cargo test --locked --all-features --release --lib grouped_metadata_index_reconstruction_holdout -- --ignored --nocapture
++  if [[ "$label" = ravel ]]; then
++    printf 'later loose successor in this disposable receiver\n' >"$grouped/recovery-followup"
++    "$tool" --at "$grouped" add recovery-followup
++    "$tool" --at "$grouped" commit -m 'recovery holdout loose successor' --author-name Fixture --author-email fixture@example.test
++    RAVEL_META_REBUILD_REPO="$grouped" RAVEL_META_REBUILD_LABEL=raloose \
++      cargo test --locked --all-features --release --lib grouped_metadata_index_reconstruction_holdout -- --ignored --nocapture
++  fi
++  rm -rf -- "$grouped"
++done
++
++if [[ "$mode" = wrong-owner ]]; then
++  python3 - "$tool" "$box" <<'PY_SCOPE'
++import json
++from pathlib import Path
++import shutil
++import sqlite3
++import subprocess
++import sys
++
++tool, owned = map(Path, sys.argv[1:])
++ravel, ripgrep, mismatched = [owned / name for name in ("ravel.group", "ripgrep.group", "foreign-recovery")]
++relative = Path(".ravel/pool/objects/metadata-v1.pack")
++db_path = Path(".ravel/state.sqlite")
++
++def check(root, expect=True):
++    child = subprocess.run([tool, "--json", "--at", root, "verify", "--deep"], capture_output=True)
++    if expect:
++        assert child.returncode == 0, child.stderr
++        return json.loads(child.stdout)["verification"]["objects"]
++    assert child.returncode != 0, child.stdout
++    err = json.loads(child.stderr)
++    assert err["code"] == "NOT_FOUND" or "Commit" in err["message"], err
++    return err
++
++before = [check(ravel), check(ripgrep)]
++assert before[0]["commits"] == 355 and before[1]["commits"] == 291
++# Both extents are ordinary, intact packs from owned fixtures. Preserve
++# the first owner's refs, and change only a *fresh experimental copy*.
++shutil.copytree(ravel, mismatched)
++shutil.copyfile(ripgrep / relative, mismatched / relative)
++with sqlite3.connect((ripgrep / db_path).as_uri() + "?mode=ro", uri=True) as db:
++    receipt = db.execute("SELECT records,bytes FROM packed_metadata_storage").fetchone()
++with sqlite3.connect(mismatched / db_path) as db:
++    db.execute("UPDATE packed_metadata_storage SET records=?,bytes=?", receipt)
++assert (mismatched / relative).stat().st_size == receipt[1]
++rejected = check(mismatched, expect=False)
++assert [check(ravel), check(ripgrep)] == before
++print(json.dumps({"independently_valid_source_commits": [v["commits"] for v in before],
++                  "mismatched_owner_refused": True, "foreign_declared_records": receipt[0],
++                  "foreign_declared_bytes": receipt[1], "rejection": rejected}, sort_keys=True))
++PY_SCOPE
++fi

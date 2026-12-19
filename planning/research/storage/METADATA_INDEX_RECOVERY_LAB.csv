@@ -1,0 +1,4 @@
+fixture,grouped_metadata_records,exact_retained_objects,remaining_data_bytes,reconstructed_wire_bytes,allocated_bytes,rebuild_wall_ns
+ravel,2400,4807,2649111,2764311,2764800,30308218
+raloose,2400,4810,2649111,2764311,2764800,38387362
+ripgrep,860,1430,413054,454334,454656,11153350
