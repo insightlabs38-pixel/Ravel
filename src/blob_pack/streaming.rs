@@ -1,5 +1,5 @@
 //! Private ordered writer for checked bundle Blob records. It never installs
-//! a pack and can only return an owned temporary input for normal attachment.
+//! a pack; final bytes return to the catalog's owned staging file.
 use super::{
     COMPACT_MAX, COMPACT_MIN, Entry, Frame, MAX_ROWS, PREFIX, PackEncoding, add_decoded,
     compress_if_smaller, invalid, record_end, write_index,
@@ -11,7 +11,6 @@ use crate::{
 use std::{
     fs::File,
     io::{self, BufWriter, Read, Seek, SeekFrom, Write},
-    path::Path,
 };
 use tempfile::NamedTempFile;
 
@@ -34,8 +33,7 @@ pub(crate) struct StreamingPack {
 }
 
 impl StreamingPack {
-    pub(crate) fn new(owned_scratch: &Path) -> io::Result<Self> {
-        let temp = NamedTempFile::new_in(owned_scratch)?;
+    pub(crate) fn from_stage(temp: NamedTempFile) -> io::Result<Self> {
         let mut writer = BufWriter::new(temp.reopen()?);
         writer.write_all(ENCODING.magic())?;
         // The bundle count includes metadata records. The actual count is
@@ -112,7 +110,7 @@ impl StreamingPack {
             .seek(SeekFrom::Start(ENCODING.magic().len() as u64))?;
         self.writer.write_all(&(count as u32).to_le_bytes())?;
         self.writer.flush()?;
-        self.temp.as_file().sync_all()?;
+        // The catalog syncs the same file after independently verifying it.
         Ok((self.temp, count))
     }
 }
@@ -146,7 +144,7 @@ mod tests {
         let ids = records.iter().map(|(id, _)| *id).collect();
         BlobPack::write_encoded(&pool, ids, &expected, PackEncoding::Compact).unwrap();
 
-        let mut pack = StreamingPack::new(t.path()).unwrap();
+        let mut pack = StreamingPack::from_stage(NamedTempFile::new_in(t.path()).unwrap()).unwrap();
         for (id, bytes) in &records {
             let mut following = bytes.to_vec();
             following.extend_from_slice(b"later frame");
@@ -159,11 +157,14 @@ mod tests {
         assert_eq!(fs::read(file.path()).unwrap(), fs::read(expected).unwrap());
         BlobPack::open(file.path()).unwrap().verify_all().unwrap();
 
-        let mut wrong = StreamingPack::new(t.path()).unwrap();
+        let mut wrong =
+            StreamingPack::from_stage(NamedTempFile::new_in(t.path()).unwrap()).unwrap();
         assert!(wrong.push(&mut b"x".as_slice(), blob_id(b"y"), 1).is_err());
-        let mut short = StreamingPack::new(t.path()).unwrap();
+        let mut short =
+            StreamingPack::from_stage(NamedTempFile::new_in(t.path()).unwrap()).unwrap();
         assert!(short.push(&mut b"x".as_slice(), blob_id(b"xy"), 2).is_err());
-        let mut repeated = StreamingPack::new(t.path()).unwrap();
+        let mut repeated =
+            StreamingPack::from_stage(NamedTempFile::new_in(t.path()).unwrap()).unwrap();
         repeated
             .push(&mut b"x".as_slice(), blob_id(b"x"), 1)
             .unwrap();
@@ -185,7 +186,8 @@ mod tests {
         }
         hash.update(&block[..(LEN % block.len() as u64) as usize]);
         let id = ObjectId(*hash.finalize().as_bytes());
-        let mut pack = StreamingPack::new(tmp.path()).unwrap();
+        let mut pack =
+            StreamingPack::from_stage(NamedTempFile::new_in(tmp.path()).unwrap()).unwrap();
         pack.push(&mut io::repeat(82), id, LEN).unwrap();
         assert!(pack.payload.is_empty());
         let (file, count) = pack.finish().unwrap();

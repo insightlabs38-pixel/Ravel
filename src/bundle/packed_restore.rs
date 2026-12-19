@@ -1,14 +1,14 @@
-//! Fresh packed restore. Scratch owns all unpacked Blob writes; the candidate
-//! repository never receives a loose copy and stays unpublished until it can
-//! prove the exact closure with its own catalog.
+//! Fresh packed restore. The private candidate streams directly into a
+//! catalog stage, never writes loose Blob copies, and stays unpublished
+//! until it proves the exact closure with its own catalog.
 use super::{
     BundleReceipt, closure_verified, finish_archive, header, invalid, publish,
     read_record_inventory, restore_cut, restore_new, write_bundle_record,
 };
 use crate::object::ObjectId;
 use crate::{
-    blob_pack::StreamingPack,
     format::Kind,
+    pack_catalog::RestorePack,
     pool::PackAttachment,
     repository::{Repository, database, sql_error},
 };
@@ -46,16 +46,13 @@ pub fn restore_packed(input: &Path, into: &Path) -> io::Result<PackedRestoreRece
     restore_new(
         into,
         |target| {
-            let stage = target
-                .parent()
-                .ok_or_else(|| invalid("missing restore staging parent"))?;
             let mut total = 0;
             let mut packed = None;
             let repo = Repository::initialize_bundle_restore(target, None, |repo| {
                 let (records, builder) =
-                    read_private_packed_records(repo, stage, count, &mut reader, &mut total)?;
+                    read_private_packed_records(repo, count, &mut reader, &mut total)?;
                 finish_archive(reader)?;
-                let attached = attach_private_pack(repo, builder)?;
+                let attached = builder.publish()?;
                 restore_cut("packed-before-verify");
                 if closure_verified(repo, root)? != records {
                     return Err(invalid(
@@ -88,12 +85,11 @@ pub fn restore_packed(input: &Path, into: &Path) -> io::Result<PackedRestoreRece
 
 pub(crate) fn read_private_packed_records(
     repo: &Repository,
-    stage: &Path,
     count: usize,
     input: &mut impl Read,
     total: &mut u64,
-) -> io::Result<(BTreeMap<ObjectId, Kind>, StreamingPack)> {
-    let mut builder = StreamingPack::new(stage)?;
+) -> io::Result<(BTreeMap<ObjectId, Kind>, RestorePack)> {
+    let mut builder = repo.pool().begin_private_restore_pack()?;
     let records = repo.pool().populate_provisional(|population| {
         read_record_inventory(count, input, total, |input, id, kind, len| {
             if kind == Kind::Blob {
@@ -104,24 +100,6 @@ pub(crate) fn read_private_packed_records(
         })
     })?;
     Ok((records, builder))
-}
-
-pub(crate) fn attach_private_pack(
-    repo: &Repository,
-    builder: StreamingPack,
-) -> io::Result<PackAttachment> {
-    let (input_pack, blob_count) = builder.finish()?;
-    let attached = repo.pool().attach_blob_pack(input_pack.path())?;
-    input_pack.close()?;
-    if !attached.new_pack
-        || attached.entries != blob_count
-        || attached.newly_registered != blob_count
-    {
-        return Err(invalid(
-            "packed restore catalog differs from the checked Blob set",
-        ));
-    }
-    Ok(attached)
 }
 
 pub(crate) fn fence_reader(repo: &Repository) -> io::Result<()> {
@@ -177,10 +155,14 @@ mod tests {
         let input = temp.path().join("complete.bundle");
         repo.write_bundle(&Revision::Current, &input).unwrap();
         let dest = temp.path().join("destination");
-        for point in [
-            "packed-before-verify",
-            "packed-before-ready",
-            "before-directory",
+        for (variable, point, exit) in [
+            ("RAVEL_TEST_LIVE_PACK_CUT", "staged-payload", 77),
+            ("RAVEL_TEST_LIVE_PACK_CUT", "before-registration", 77),
+            ("RAVEL_TEST_LIVE_PACK_CUT", "before-catalog-commit", 77),
+            ("RAVEL_TEST_LIVE_PACK_CUT", "after-catalog-commit", 77),
+            ("RAVEL_TEST_BUNDLE_CUT", "packed-before-verify", 81),
+            ("RAVEL_TEST_BUNDLE_CUT", "packed-before-ready", 81),
+            ("RAVEL_TEST_BUNDLE_CUT", "before-directory", 81),
         ] {
             let result = Command::new(std::env::current_exe().unwrap())
                 .args([
@@ -189,10 +171,10 @@ mod tests {
                 ])
                 .env("RAVEL_TEST_PACKED_RESTORE_ARCHIVE", &input)
                 .env("RAVEL_TEST_PACKED_RESTORE_TARGET", &dest)
-                .env("RAVEL_TEST_BUNDLE_CUT", point)
+                .env(variable, point)
                 .output()
                 .unwrap();
-            assert_eq!(result.status.code(), Some(81), "{point}: {result:?}");
+            assert_eq!(result.status.code(), Some(exit), "{point}: {result:?}");
             assert!(!dest.exists());
             assert!(Repository::open(&dest).is_err());
         }

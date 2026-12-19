@@ -340,16 +340,8 @@ fn restore_refs_layout(
             let mut attachment = None;
             Repository::initialize_bundle_restore(target, Some(header.repository), |repo| {
                 let (actual, builder) = if packed {
-                    let stage = target
-                        .parent()
-                        .ok_or_else(|| invalid("missing named restore staging parent"))?;
-                    let (records, builder) = bundle::read_private_packed_records(
-                        repo,
-                        stage,
-                        count,
-                        &mut reader,
-                        &mut bytes,
-                    )?;
+                    let (records, builder) =
+                        bundle::read_private_packed_records(repo, count, &mut reader, &mut bytes)?;
                     (records, Some(builder))
                 } else {
                     (
@@ -366,7 +358,7 @@ fn restore_refs_layout(
                     ));
                 }
                 let expected = if let Some(builder) = builder {
-                    attachment = Some(bundle::attach_private_pack(repo, builder)?);
+                    attachment = Some(builder.publish()?);
                     bundle::restore_cut("packed-refs-before-verify");
                     header.closure_checked(repo, |id| repo.pool().verify_blob(id))?
                 } else {
@@ -530,10 +522,12 @@ mod packed_tests {
         let input = temporary.path().join("complete");
         repo.archive_refs_compact(&input).unwrap();
         let output = temporary.path().join("new-repo");
-        for boundary in [
-            "packed-refs-before-verify",
-            "packed-refs-before-ready",
-            "before-directory",
+        for (variable, boundary, exit) in [
+            ("RAVEL_TEST_LIVE_PACK_CUT", "staged-payload", 77),
+            ("RAVEL_TEST_LIVE_PACK_CUT", "after-catalog-commit", 77),
+            ("RAVEL_TEST_BUNDLE_CUT", "packed-refs-before-verify", 81),
+            ("RAVEL_TEST_BUNDLE_CUT", "packed-refs-before-ready", 81),
+            ("RAVEL_TEST_BUNDLE_CUT", "before-directory", 81),
         ] {
             let result = Command::new(std::env::current_exe().unwrap())
                 .args([
@@ -542,10 +536,10 @@ mod packed_tests {
                 ])
                 .env("RAVEL_TEST_PACKED_REFS_INPUT", &input)
                 .env("RAVEL_TEST_PACKED_REFS_OUTPUT", &output)
-                .env("RAVEL_TEST_BUNDLE_CUT", boundary)
+                .env(variable, boundary)
                 .output()
                 .unwrap();
-            assert_eq!(result.status.code(), Some(81), "{boundary}: {result:?}");
+            assert_eq!(result.status.code(), Some(exit), "{boundary}: {result:?}");
             assert!(!output.exists());
         }
         let result = restore_refs_packed(&input, &output).unwrap();

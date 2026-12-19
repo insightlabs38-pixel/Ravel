@@ -19,9 +19,7 @@ use uuid::Uuid;
 
 pub(crate) mod compact;
 mod packed_restore;
-pub(crate) use packed_restore::{
-    PACKED_RESTORE_SCHEMA, attach_private_pack, fence_reader, read_private_packed_records,
-};
+pub(crate) use packed_restore::{PACKED_RESTORE_SCHEMA, fence_reader, read_private_packed_records};
 pub use packed_restore::{PackedRestoreReceipt, restore_packed};
 
 const MAGIC: &[u8] = b"RAVEL-BUNDLE\x01";

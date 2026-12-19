@@ -162,6 +162,10 @@ impl LoosePool {
         pack_catalog::install(self.root(), source)
     }
 
+    pub(crate) fn begin_private_restore_pack(&self) -> io::Result<pack_catalog::RestorePack> {
+        pack_catalog::RestorePack::begin(self.root())
+    }
+
     /// Inspect or remove only abandoned unpublished staging files. The
     /// staging lease excludes every cooperating attach writer while inspecting.
     pub fn inspect_pack_staging(&self, cleanup: bool) -> io::Result<StagedPacks> {

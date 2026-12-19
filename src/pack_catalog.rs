@@ -1,6 +1,6 @@
 //! An explicit immutable Blob catalog. Packs are installed before index publication.
 use crate::{
-    blob_pack::{BlobPack, open_pack_file},
+    blob_pack::{BlobPack, StreamingPack, open_pack_file},
     object::ObjectId,
     repository::{database, sql_error},
 };
@@ -92,13 +92,55 @@ impl Readers {
 
 pub(crate) fn install(root: &Path, source: &Path) -> io::Result<Attachment> {
     let mut input = open_pack_file(source)?;
-    let expected = input.metadata()?.len();
-    if expected == 0 || expected > MAX_PHYSICAL_PACK {
-        return invalid("Blob pack exceeds physical publication budget");
-    }
-    let root =
-        directory(root, true)?.ok_or_else(|| io::Error::other("cannot create pack directory"))?;
+    let expected = physical_size(&input)?;
+    let root = writable_directory(root)?;
     let (_staging_lease, mut stage) = staging::writer(&root)?;
+    let identity = hash_physical(&mut input, expected, &mut stage)?;
+    publish_stage(&root, stage, expected, identity)
+}
+
+/// Only this module can supply a stage for this catalog. A fresh private
+/// repository streams into the normal unpublished namespace directly.
+pub(crate) struct RestorePack {
+    root: PathBuf,
+    writer: StreamingPack,
+    _lease: staging::HeldLease,
+}
+
+impl RestorePack {
+    pub(crate) fn begin(root: &Path) -> io::Result<Self> {
+        let root = writable_directory(root)?;
+        let (lease, stage) = staging::writer(&root)?;
+        Ok(Self {
+            root,
+            writer: StreamingPack::from_stage(stage)?,
+            _lease: lease,
+        })
+    }
+
+    pub(crate) fn push(&mut self, input: &mut impl Read, id: ObjectId, len: u64) -> io::Result<()> {
+        self.writer.push(input, id, len)
+    }
+
+    pub(crate) fn publish(self) -> io::Result<Attachment> {
+        let (stage, count) = self.writer.finish()?;
+        let expected = physical_size(stage.as_file())?;
+        // The actual frame count was backpatched. Independently hash the
+        // completed physical bytes from the owned inode, without a second copy.
+        let identity = hash_physical(&mut stage.reopen()?, expected, &mut io::sink())?;
+        let attached = publish_stage(&self.root, stage, expected, identity)?;
+        if !attached.new_pack || attached.entries != count || attached.newly_registered != count {
+            return invalid("packed restore catalog differs from the checked Blob set");
+        }
+        Ok(attached)
+    }
+}
+
+fn hash_physical(
+    input: &mut impl Read,
+    expected: u64,
+    copy: &mut impl Write,
+) -> io::Result<ObjectId> {
     let mut hash = blake3::Hasher::new();
     let mut left = expected;
     let mut buffer = vec![0; 256 << 10];
@@ -107,15 +149,35 @@ pub(crate) fn install(root: &Path, source: &Path) -> io::Result<Attachment> {
         let bytes = &mut buffer[..chunk];
         input.read_exact(bytes)?;
         hash.update(bytes);
-        stage.write_all(bytes)?;
+        copy.write_all(bytes)?;
         left -= bytes.len() as u64;
     }
     if input.read(&mut buffer[..1])? != 0 {
         return invalid("Blob pack changed length while staging");
     }
+    Ok(ObjectId(*hash.finalize().as_bytes()))
+}
+
+fn physical_size(input: &fs::File) -> io::Result<u64> {
+    let bytes = input.metadata()?.len();
+    if bytes == 0 || bytes > MAX_PHYSICAL_PACK {
+        return invalid("Blob pack exceeds physical publication budget");
+    }
+    Ok(bytes)
+}
+
+fn writable_directory(root: &Path) -> io::Result<PathBuf> {
+    directory(root, true)?.ok_or_else(|| io::Error::other("cannot create pack directory"))
+}
+
+fn publish_stage(
+    root: &Path,
+    stage: tempfile::NamedTempFile,
+    expected: u64,
+    pack: ObjectId,
+) -> io::Result<Attachment> {
     cut("staged-payload");
-    let pack = ObjectId(*hash.finalize().as_bytes());
-    let mut verified = BlobPack::open(stage.path())?;
+    let mut verified = BlobPack::open_inventory(stage.reopen()?)?;
     if verified.is_empty() {
         return invalid("empty Blob packs cannot be published to a live catalog");
     }
@@ -123,7 +185,7 @@ pub(crate) fn install(root: &Path, source: &Path) -> io::Result<Attachment> {
     let count = verified.len();
     let ids = verified.into_ids(); // Drop the verifying file handle before publication.
     stage.as_file().sync_all()?;
-    let target = file(&root, pack);
+    let target = file(root, pack);
     match stage.persist_noclobber(&target) {
         Ok(_) => (),
         Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => {
@@ -138,9 +200,9 @@ pub(crate) fn install(root: &Path, source: &Path) -> io::Result<Attachment> {
         Err(error) => return Err(error.error),
     }
     #[cfg(unix)]
-    crate::pool::sync_dir(&root)?;
+    crate::pool::sync_dir(root)?;
     cut("before-registration");
-    let mut db = database(&root, true)?;
+    let mut db = database(root, true)?;
     // Keep the catalog journal policy fixed. Switching SQLite journal mode
     // in competing first writers can return BUSY before the normal busy
     // handler serializes the publication transaction.
@@ -171,7 +233,7 @@ pub(crate) fn install(root: &Path, source: &Path) -> io::Result<Attachment> {
     cut("before-catalog-commit");
     tx.commit().map_err(sql_error)?;
     cut("after-catalog-commit");
-    crate::pool::sync_dir(&root)?;
+    crate::pool::sync_dir(root)?;
     Ok(Attachment {
         pack: pack.to_string(),
         bytes: expected,
@@ -353,6 +415,32 @@ mod tests {
     use super::*;
     use crate::{object::blob_id, pool::LoosePool};
     use std::process::Command;
+
+    #[test]
+    fn private_restore_publishes_the_same_owned_pack_file() {
+        let scratch = tempfile::tempdir().unwrap();
+        let pool = LoosePool::open(scratch.path()).unwrap();
+        let mut restore = RestorePack::begin(scratch.path()).unwrap();
+        let bytes = b"private restore Blob";
+        let id = blob_id(bytes);
+        restore
+            .push(&mut bytes.as_slice(), id, bytes.len() as u64)
+            .unwrap();
+        let packs = scratch.path().join("packs");
+        let staged = fs::read_dir(packs.join(staging::SHELF))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path.file_name().unwrap() != "writers.lock")
+            .unwrap();
+        let identity = same_file::Handle::from_path(&staged).unwrap();
+        let attachment = restore.publish().unwrap();
+        let installed = file(&packs, attachment.pack.parse().unwrap());
+        assert!(!staged.exists());
+        assert!(same_file::Handle::from_path(&installed).unwrap() == identity);
+        assert_eq!(attachment.entries, 1);
+        assert_eq!(attachment.newly_registered, 1);
+        pool.verify_blob(id).unwrap();
+    }
 
     #[test]
     fn cold_pack_open_does_not_hold_warm_reader_or_duplicate_cold_work() {

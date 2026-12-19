@@ -3,6 +3,7 @@
 import argparse
 import csv
 import os
+import random
 from pathlib import Path
 import runpy
 import shutil
@@ -20,7 +21,7 @@ def native(tool, at, *args):
     return execute(argv(tool, at, *args))
 
 
-def seed(tool, source, pin, root):
+def seed(tool, source, pin, root, mixed_mib):
     git = root / "source.git"
     subprocess.run(["git", "clone", "--quiet", "--bare", "--no-local", "--single-branch",
                     "--no-tags", "-b", "develop", source, git], check=True)
@@ -34,7 +35,12 @@ def seed(tool, source, pin, root):
     gitcall("update-ref", "refs/heads/develop", pin)
     gitcall("branch", "older", pin + "~16")
     blob = gitcall("hash-object", "-w", "--stdin", body=b"independent named lower root\n")
-    tree = gitcall("mktree", body=f"100644 blob {blob}\tindependent.txt\n".encode())
+    tree_rows = [f"100644 blob {blob}\tindependent.txt\n"]
+    if mixed_mib:
+        opaque = gitcall("hash-object", "-w", "--stdin",
+                         body=random.Random(628733).randbytes(mixed_mib << 20))
+        tree_rows.append(f"100644 blob {opaque}\topaque-control.bin\n")
+    tree = gitcall("mktree", body="".join(tree_rows).encode())
     orphan = gitcall("commit-tree", tree, "-m", "Independent named ancestry")
     gitcall("update-ref", "refs/heads/independent", orphan)
     donor = root / "donor"
@@ -65,6 +71,8 @@ def main():
     parser.add_argument("pin")
     parser.add_argument("scratch", type=Path)
     parser.add_argument("--rounds", type=int, default=4)
+    parser.add_argument("--baseline-packed", type=Path)
+    parser.add_argument("--mixed-mib", default=0, type=int, choices=range(33), metavar="0..32")
     args = parser.parse_args()
     if args.rounds < 4:
         parser.error("at least four alternating pairs required")
@@ -72,22 +80,29 @@ def main():
     print("executable", digest(tool), "source", args.pin, "filesystem",
           subprocess.check_output(["findmnt", "-no", "FSTYPE", "-T", scratch], text=True).splitlines()[0],
           file=sys.stderr)
+    baseline = args.baseline_packed.resolve() if args.baseline_packed else None
+    if baseline:
+        print("baseline", digest(baseline), "mixed_mib", args.mixed_mib, file=sys.stderr)
     results = csv.writer(sys.stdout, lineterminator="\n")
     results.writerow(("round", "profile", "ns", "cpu_s", "rss_kib", "retained_bytes",
-                      "retained_inodes", "refs", "objects", "archive_bytes", "peak_sample_bytes"))
+                      "retained_inodes", "refs", "objects", "archive_bytes", "peak_sample_bytes", "pack"))
 
     with tempfile.TemporaryDirectory(dir=scratch, prefix="packed-named-") as space:
         root = Path(space)
-        archive, expected, expects, verified = seed(tool, source, args.pin, root)
+        archive, expected, expects, verified = seed(tool, source, args.pin, root, args.mixed_mib)
         stage = root / "chosen"
         stage.mkdir()
         dest = stage / "receiver"
+        profiles = ("packed-copy", "packed-stage") if baseline else ("loose", "packed")
         for pair in range(args.rounds + 1):
             sampling = pair == args.rounds
-            models = ("loose", "packed") if pair % 2 == 0 else ("packed", "loose")
+            models = profiles if pair % 2 == 0 else profiles[::-1]
+            pair_pack = None
             for model in models:
-                flags = ("--packed",) if model == "packed" else ()
-                command = argv(tool, root, "bundle", "restore-refs", archive, "--into", dest, *flags)
+                flags = () if model == "loose" else ("--packed",)
+                reader = baseline if model == "packed-copy" else tool
+                command = argv(reader, root, "bundle", "restore-refs", archive, "--into", dest, *flags)
+                pack = ""
                 if sampling:
                     peak, _ = sample_peak(command, stage)
                     ns = cpu = rss = ""
@@ -97,6 +112,10 @@ def main():
                     if flags:
                         assert receipt["pack"]["entries"] == verified["blobs"]
                         assert receipt["minimum_repository_schema"] == 17
+                        pack = receipt["pack"]["pack"]
+                        if pair_pack is not None:
+                            assert pack == pair_pack
+                        pair_pack = pack
                     peak = ""
                 verification = native(tool, dest, "verify", "--deep")["verification"]
                 assert verification["objects"] == verified
@@ -114,7 +133,7 @@ def main():
                     shutil.rmtree(material)
                 results.writerow(("peak" if sampling else pair + 1, model, ns, cpu, rss,
                                   physical, inodes, len(expected["refs"]), expected["objects"],
-                                  archive.stat().st_size, peak))
+                                  archive.stat().st_size, peak, pack))
                 sys.stdout.flush()
                 shutil.rmtree(dest)
                 assert not any(stage.iterdir())

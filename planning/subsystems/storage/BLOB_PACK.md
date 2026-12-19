@@ -236,3 +236,37 @@ allocation was sampled in separate runs. See the
 [raw results](../../research/storage/PACKED_NAMED_EXT4.csv),
 [build pin](../../research/storage/PACKED_NAMED_EXT4.meta) and
 [reproducer](../../../scripts/named-packed-holdout.py).
+
+### Publish the private pack from its own catalog stage
+
+Both packed receivers now use the same owned pack file from first write
+to final catalog publication. They independently hash the backpatched
+physical bytes, verify every frame under the existing catalog writer
+lease, sync and publish without replacement, then check the complete
+native closure through the finished catalog. An ordinary external pack
+attachment still copies its potentially independent source before
+verification. No live objects are retired.
+
+| Named holdout | Packed copied peak | Single stage peak | Retained in both |
+| --- | ---: | ---: | ---: |
+| 242-commit real source and unrelated history | 26,816,512 B | 17,301,504 B | 17,297,408 B |
+| Same histories plus 24 MiB opaque file | 77,053,952 B | 42,467,328 B | 42,463,232 B |
+
+Peak samples were separate from six rotated timing pairs per family.
+Each pair matched the physical pack ID, exact exported archive, and
+all five checked-out ref selectors. The real-source median was
+2.36→2.41 s wall and 0.892→0.898 CPU-s; the mixed median was
+2.34→2.58 s wall and 1.105→1.086 CPU-s. This is a reduction in peak
+disk demand and writes, not a restore-latency claim. A first version
+using a generic read-to-hasher buffer showed higher source CPU; the
+final comparison gives both publishers the same 256 KiB read loop.
+
+Actual child exits before and after private catalog publication and
+around outer-directory publication exposed no partial destination.
+Independent tests confirmed the final pack is the same file that was
+staged. [Source pairs](../../research/storage/PACKED_STAGE_EXT4_0.csv),
+[mixed pairs](../../research/storage/PACKED_STAGE_EXT4_24.csv),
+[exact build pins](../../research/storage/PACKED_STAGE_EXT4.meta), and
+[reproducer](../../../scripts/named-packed-holdout.py) (`--baseline-packed`).
+The [initial comparison](../../research/storage/PACKED_STAGE_INITIAL_EXT4.meta)
+retains its independent source and mixed receipts alongside the final data.
