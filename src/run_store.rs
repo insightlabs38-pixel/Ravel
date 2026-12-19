@@ -35,7 +35,7 @@ pub struct RunStore {
     #[cfg(unix)]
     pub(crate) cache_donor: Option<(Uuid, Box<RunStore>)>,
     #[cfg(all(unix, feature = "signing"))]
-    pub(crate) cache_capsule: Option<crate::signing::ActionDonor>,
+    pub(crate) cache_capsules: Option<crate::signing::ActionDonors>,
 }
 #[derive(Debug, Serialize)]
 pub struct RunReceipt {
@@ -102,7 +102,7 @@ impl RunStore {
             #[cfg(unix)]
             cache_donor: None,
             #[cfg(all(unix, feature = "signing"))]
-            cache_capsule: None,
+            cache_capsules: None,
         };
         if create {
             let mut c = database(&store.root, true)?;
@@ -157,7 +157,7 @@ impl RunStore {
             #[cfg(unix)]
             cache_donor: None,
             #[cfg(all(unix, feature = "signing"))]
-            cache_capsule: None,
+            cache_capsules: None,
         };
         if !matches!(version(&store.connection()?)?, 1..=4) {
             return Err(invalid("read-only runtime schema is unsupported"));

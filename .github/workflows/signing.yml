@@ -13,6 +13,8 @@ on:
       - 'src/project_release.rs'
       - 'src/project_rollout.rs'
       - 'tests/signatures.rs'
+      - 'tests/project_cache.rs'
+      - 'src/task_cache.rs'
   workflow_dispatch:
 permissions:
   contents: read
@@ -28,4 +30,4 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - run: rustup toolchain install 1.85.1 --profile minimal
-      - run: cargo +1.85.1 test --locked --features signing,backend --test signatures
+      - run: cargo +1.85.1 test --locked --features signing,backend --test signatures --test project_cache

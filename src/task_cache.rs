@@ -136,12 +136,13 @@ pub(crate) fn lookup(
 ) -> io::Result<Option<(CacheHit, Artifact)>> {
     let local = local_evidence(store, key, task)?;
     #[cfg(feature = "signing")]
-    if let Some(source) = store
-        .cache_capsule
+    match store
+        .cache_capsules
         .as_ref()
-        .filter(|cap| cap.action == key && cap.task == task)
+        .map(|capsules| capsules.evidence(task, key))
     {
-        match &local {
+        Some(crate::signing::CapsuleEvidence::Ambiguous) => return Ok(None),
+        Some(crate::signing::CapsuleEvidence::Exact(source)) => match &local {
             Evidence::Ambiguous => return Ok(None),
             Evidence::Exact(here) if here.artifact != source.artifact => return Ok(None),
             Evidence::Missing => {
@@ -158,7 +159,8 @@ pub(crate) fn lookup(
                 }));
             }
             Evidence::Exact(_) => (),
-        }
+        },
+        Some(crate::signing::CapsuleEvidence::Missing) | None => (),
     }
     let remote = store
         .cache_donor
@@ -320,14 +322,11 @@ pub(crate) fn replay(
             return Err(evidence_changed());
         }
         #[cfg(feature = "signing")]
-        if !store.cache_capsule.as_ref().is_some_and(|source| {
-            source.proof == proof
-                && source.action == key
-                && source.task == task
-                && Some(source.scope) == hit.donor_project
-                && source.run == hit.producer
-                && source.artifact == hit.artifact
-        }) {
+        if !matches!(store.cache_capsules.as_ref().map(|set| set.evidence(task, key)),
+            Some(crate::signing::CapsuleEvidence::Exact(source))
+            if source.proof == proof && Some(source.scope) == hit.donor_project
+                && source.run == hit.producer && source.artifact == hit.artifact)
+        {
             return Err(evidence_changed());
         }
     } else if let Some(project) = hit.donor_project {
@@ -343,10 +342,18 @@ pub(crate) fn replay(
     }
     if hit.donor_project.is_none() {
         #[cfg(feature = "signing")]
-        if store.cache_capsule.as_ref().is_some_and(|source| {
-            source.action == key && source.task == task && source.artifact != hit.artifact
-        }) {
-            return Err(evidence_changed());
+        match store
+            .cache_capsules
+            .as_ref()
+            .map(|set| set.evidence(task, key))
+        {
+            Some(crate::signing::CapsuleEvidence::Ambiguous) => return Err(evidence_changed()),
+            Some(crate::signing::CapsuleEvidence::Exact(source))
+                if source.artifact != hit.artifact =>
+            {
+                return Err(evidence_changed());
+            }
+            _ => (),
         }
         if let Some((_, donor)) = &store.cache_donor {
             match local_evidence(donor, key, task) {
@@ -416,7 +423,13 @@ pub(crate) fn replay(
         .map_err(sql_error)?;
         #[cfg(feature = "signing")]
         if let Some(proof) = hit.capsule {
-            let source = store.cache_capsule.as_ref().ok_or_else(evidence_changed)?;
+            let Some(crate::signing::CapsuleEvidence::Exact(source)) = store
+                .cache_capsules
+                .as_ref()
+                .map(|set| set.evidence(task, key))
+            else {
+                return Err(evidence_changed());
+            };
             tx.execute(
                 "INSERT INTO signed_isolated_task_replays VALUES(?1,?2,?3,?4)",
                 params![run.to_string(), task, &proof.0[..], source.signer],

@@ -308,6 +308,7 @@ pub(crate) struct ActionDonor {
     pub artifact: ObjectId,
     pub proof: ObjectId,
     pub signer: String,
+    bytes: u64,
     key: VerifyingKey,
     file: std::path::PathBuf,
 }
@@ -339,6 +340,12 @@ impl ActionDonor {
                 .parse()
                 .map_err(io::Error::other)?,
             signer: cert.proof.public_key_id,
+            bytes: header
+                .artifact
+                .entries
+                .iter()
+                .map(|entry| entry.bytes)
+                .sum(),
             key,
             file: file.to_path_buf(),
         })
@@ -378,6 +385,85 @@ impl ActionDonor {
         })?;
         recipient.import_cache_artifact_from_pool(&temporary, &header.artifact)?;
         Ok(header.artifact)
+    }
+}
+
+#[cfg(unix)]
+pub(crate) enum CapsuleEvidence<'a> {
+    Missing,
+    Ambiguous,
+    Exact(&'a ActionDonor),
+}
+
+#[cfg(unix)]
+type TaskEvidence = std::collections::BTreeMap<ObjectId, Option<ActionDonor>>;
+
+#[cfg(unix)]
+pub(crate) struct ActionDonors {
+    tasks: std::collections::BTreeMap<String, TaskEvidence>,
+}
+
+#[cfg(unix)]
+impl ActionDonors {
+    pub(crate) fn open(
+        paths: &[std::path::PathBuf],
+        key: VerifyingKey,
+        scope: Uuid,
+    ) -> io::Result<Self> {
+        const MAX_CAPSULES: usize = 16;
+        const MAX_BYTES: u64 = 2 << 30;
+        if paths.is_empty() || paths.len() > MAX_CAPSULES {
+            return Err(invalid("portable reuse needs between 1 and 16 capsules"));
+        }
+        let mut set = Self {
+            tasks: Default::default(),
+        };
+        let mut bytes = 0u64;
+        for path in paths {
+            let donor = ActionDonor::open(path, key, scope)?;
+            bytes = bytes
+                .checked_add(donor.bytes)
+                .filter(|&size| size <= MAX_BYTES)
+                .ok_or_else(|| {
+                    invalid("selected cache capsules exceed their 2 GiB artifact budget")
+                })?;
+            set.insert(donor);
+        }
+        Ok(set)
+    }
+
+    fn insert(&mut self, donor: ActionDonor) {
+        use std::collections::btree_map::Entry;
+        match self
+            .tasks
+            .entry(donor.task.clone())
+            .or_default()
+            .entry(donor.action)
+        {
+            Entry::Vacant(entry) => {
+                entry.insert(Some(donor));
+            }
+            Entry::Occupied(mut entry) => match entry.get() {
+                Some(other) if other.artifact != donor.artifact => {
+                    entry.insert(None);
+                }
+                Some(other)
+                    if (donor.run, donor.proof, &donor.file)
+                        < (other.run, other.proof, &other.file) =>
+                {
+                    entry.insert(Some(donor));
+                }
+                _ => (),
+            },
+        }
+    }
+
+    pub(crate) fn evidence(&self, task: &str, action: ObjectId) -> CapsuleEvidence<'_> {
+        match self.tasks.get(task).and_then(|items| items.get(&action)) {
+            None => CapsuleEvidence::Missing,
+            Some(None) => CapsuleEvidence::Ambiguous,
+            Some(Some(item)) => CapsuleEvidence::Exact(item),
+        }
     }
 }
 

@@ -87,10 +87,10 @@ pub(super) enum PipelineCommand {
         /// Read eligible fresh outputs from one other explicitly trusted local Project.
         #[arg(long, requires = "host_cache_scope")]
         host_cache_from_project: Option<std::path::PathBuf>,
-        /// Use one explicitly trusted signed isolated-action capsule from another Project.
+        /// Use trusted signed isolated-action capsules from another Project (repeatable).
         #[cfg(all(unix, feature = "signing"))]
         #[arg(long, requires_all = ["host_cache_scope", "host_cache_capsule_key", "host_cache_capsule_project", "snapshot"], conflicts_with = "host_cache_from_project")]
-        host_cache_capsule: Option<std::path::PathBuf>,
+        host_cache_capsule: Vec<std::path::PathBuf>,
         /// Public key independently trusted to sign the selected capsule.
         #[cfg(all(unix, feature = "signing"))]
         #[arg(long, requires = "host_cache_capsule")]
@@ -204,7 +204,10 @@ enum ReuseRequest<'a> {
     Docker,
     ProjectedDocker,
     #[cfg(feature = "signing")]
-    Capsule(&'a str, (Uuid, &'a std::path::Path, &'a std::path::Path)),
+    Capsule(
+        &'a str,
+        (Uuid, &'a [std::path::PathBuf], &'a std::path::Path),
+    ),
     Host(&'a str, Option<&'a std::path::Path>),
 }
 impl Source {
@@ -348,7 +351,7 @@ impl Source {
                             "portable cache reuse requires a published Project Snapshot",
                         ));
                     };
-                    store.run_cached_host_from_capsule(plan, scope, target, inputs, materialize)
+                    store.run_cached_host_from_capsules(plan, scope, target, inputs, materialize)
                 }
                 ReuseRequest::Host(scope, _) => match donor {
                     Some((target, source)) => store.run_cached_host_from_project(
@@ -628,7 +631,7 @@ pub(super) fn run(cli: &crate::Cli, c: &PipelineCommand) -> io::Result<()> {
                     None => ReuseRequest::None,
                 };
                 #[cfg(feature = "signing")]
-                let reuse = if let Some(capsule) = host_cache_capsule.as_deref() {
+                let reuse = if !host_cache_capsule.is_empty() {
                     ReuseRequest::Capsule(
                         host_cache_scope
                             .as_deref()
@@ -637,7 +640,7 @@ pub(super) fn run(cli: &crate::Cli, c: &PipelineCommand) -> io::Result<()> {
                             host_cache_capsule_project.ok_or_else(|| {
                                 bad("portable cache reuse needs a producer Project")
                             })?,
-                            capsule,
+                            host_cache_capsule,
                             host_cache_capsule_key
                                 .as_deref()
                                 .ok_or_else(|| bad("portable cache reuse needs a public key"))?,

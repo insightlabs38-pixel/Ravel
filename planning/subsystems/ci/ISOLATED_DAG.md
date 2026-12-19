@@ -60,17 +60,23 @@ binds the exact action key to the producing Run, Project, task and artifact.
 A partially reused Run, unattached action, or disagreeing local producer
 evidence cannot be exported through this option.
 
-A different published Project may explicitly select the capsule, its
-independently trusted key and the exact producing Project UUID:
+A different published Project may explicitly select one or more capsules,
+one independently trusted key and the exact producing Project UUID:
 
 ```sh
 ravel pipeline run pipeline.toml --snapshot EXACT --component app \
   --trusted-host --host-cache-scope local-tools-v1 \
-  --host-cache-capsule ACTION_FILE --host-cache-capsule-key SIGNER.pub \
+  --host-cache-capsule FIRST_ACTION --host-cache-capsule SECOND_ACTION \
+  --host-cache-capsule-key SIGNER.pub \
   --host-cache-capsule-project PRODUCER_PROJECT_UUID
 ```
 
-The recipient computes its own current isolated action key. A changed
+The option is repeatable up to 16 capsules and 2 GiB in aggregate declared
+artifact output. Each selected header must verify against that same
+explicit signer and Project. If valid capsules for one action disagree
+on the artifact, Ravel runs the task fresh regardless of selection
+order. Equivalent evidence resolves deterministically. The recipient
+computes its own current isolated action key. A changed
 input, executable, dependency artifact or operator toolchain scope cannot
 reuse the signed output. A wrong signer, altered action statement or
 ordinary unsigned-action capsule is refused at selection. On a matched
@@ -96,3 +102,26 @@ and intermediate artifact ID matched between fresh and portable Runs.
 Fresh producer execution and export are outside replay timings.
 [Raw receipts](../../research/ci/PORTABLE_ACTION_CAPSULE_EXT4.csv) and
 [reproducer](../../../scripts/project-capsule-holdout.py).
+
+
+### Full portable compiler DAG
+
+A separate run with five signed capsules (836,020 bytes total, 294 ms
+observed to export) covered all four real GCC lanes and their GNU ar
+join. The donor and its signing seed were removed before all recipient
+runs. Six rotated ext4 pairs in each family produced identical
+intermediate and final artifact IDs:
+
+| Recipient input | Replay hits | Fresh → portable CPU | Fresh → portable wall |
+| --- | ---: | ---: | ---: |
+| Equivalent | 5 | 3.99 s → 38 ms (6/6) | 1.13 s → 86 ms (6/6) |
+| One lane edited | 3 | 4.78 s → 1.07 s (6/6) | 1.28 s → 1.09 s (5/6) |
+| All four lanes edited | 0 | 4.16 s → 4.18 s (4/6) | 1.16 s → 1.15 s (5/6) |
+
+Medians are within each case and exclude producer execution and export.
+The joined artifact replays only while its exact dependency artifacts
+match. Separate fixtures asserted fresh execution on two valid but
+disagreeing producer artifacts and refusal beyond 16 selected capsules.
+[Rotated receipts](../../research/ci/PORTABLE_ACTION_SET_EXT4.csv),
+[build pin](../../research/ci/PORTABLE_ACTION_SET_EXT4.meta) and
+[reproducer](../../../scripts/project-capsule-holdout.py) (`--all-actions`).

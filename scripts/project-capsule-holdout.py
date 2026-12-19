@@ -22,6 +22,7 @@ def main():
     parser.add_argument("scratch", type=Path)
     parser.add_argument("--rounds", type=int, default=6)
     parser.add_argument("--functions", type=int, default=900)
+    parser.add_argument("--all-actions", action="store_true")
     args = parser.parse_args()
     if args.rounds < 6:
         parser.error("at least six rotated pairs required")
@@ -49,23 +50,37 @@ def main():
         assert original["full_coverage"]
         # The Project identity is read from the explicitly checked signed
         # statement rather than inferred from a path or a runtime database.
-        private, public, capsule = (root / name for name in ("fixture.seed", "fixture.pub", "lane3.action"))
+        private, public = (root / name for name in ("fixture.seed", "fixture.pub"))
         cli(binary, donor, "signature", "keygen", "--private", private, "--public", public)
+        tasks = ("lane0", "lane1", "lane2", "lane3", "archive") if args.all_actions else ("lane3",)
+        imported = {}
+        caps = []
         start = time.perf_counter_ns()
-        result = cli(binary, donor, "signature", "pack-output", "--project", "--cache-action",
-                     "--run", original["id"], "--task", "lane3", "--private", private,
-                     "--into", capsule)["capsule"]
+        for task in tasks:
+            capsule = root / f"{task}.action"
+            received = cli(binary, donor, "signature", "pack-output", "--project", "--cache-action",
+                           "--run", original["id"], "--task", task, "--private", private,
+                           "--into", capsule)["capsule"]
+            imported[task] = received
+            caps.append(capsule)
         cost = (time.perf_counter_ns() - start) / 1e6
-        producer = result["statement"]["scope"]
-        print("capsule_bytes", capsule.stat().st_size, "pack_ms", round(cost, 3),
-              "action", result["cache_action"], file=sys.stderr)
+        producer_scopes = {row["statement"]["scope"] for row in imported.values()}
+        assert len(producer_scopes) == 1
+        producer = producer_scopes.pop()
+        print("capsules", len(caps), "capsule_bytes", sum(c.stat().st_size for c in caps),
+              "pack_ms", round(cost, 3), "actions", [r["cache_action"] for r in imported.values()],
+              file=sys.stderr)
         shutil.rmtree(donor)
         private.unlink()
         assert not donor.exists()
-        select = ("--host-cache-capsule", capsule, "--host-cache-capsule-key", public,
-                  "--host-cache-capsule-project", producer)
-        for family, modified, expected in [("equivalent", set(), 1), ("other-lane", {1}, 1),
-                                           ("declared-input-changed", {3}, 0)]:
+        select = tuple(arg for cap in caps for arg in ("--host-cache-capsule", cap)) + (
+            "--host-cache-capsule-key", public, "--host-cache-capsule-project", producer)
+        none_changed = {0, 1, 2, 3} if args.all_actions else {3}
+        for family, modified, expected in [
+            ("equivalent", set(), len(tasks)),
+            ("other-lane", {1}, 3 if args.all_actions else 1),
+            ("declared-input-changed", none_changed, 0),
+        ]:
             for i in range(args.rounds):
                 by_variant = {}
                 order = ("fresh", "portable") if i % 2 == 0 else ("portable", "fresh")
@@ -83,13 +98,15 @@ def main():
                         assert len(hits) == (expected if variant == "portable" else 0), receipt
                         assert receipt["full_coverage"] == (not hits), receipt
                         if hits:
-                            [hit] = hits
-                            assert hit["producer"] == original["id"]
-                            assert hit["producer_project"] == producer
-                            assert hit["task"] == "lane3"
-                            assert hit["action"] == result["cache_action"]
-                            assert hit["capsule"]["signer"] == result["signer"]
-                            proof = hit["capsule"]["statement"]
+                            proofs = []
+                            for hit in hits:
+                                record = imported[hit["task"]]
+                                assert hit["producer"] == original["id"]
+                                assert hit["producer_project"] == producer
+                                assert hit["action"] == record["cache_action"]
+                                assert hit["capsule"]["signer"] == record["signer"]
+                                proofs.append(hit["capsule"]["statement"])
+                            proof = ";".join(sorted(proofs))
                         rows = cli(binary, destination, "pipeline", "artifacts", receipt["id"],
                                    "--project")["artifacts"]
                         artifacts = {item["task"]: item["artifact"]["id"] for item in rows}

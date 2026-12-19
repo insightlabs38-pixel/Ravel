@@ -552,3 +552,212 @@ fn signed_portable_evidence_cannot_override_a_conflicting_fresh_local_artifact()
         b"newly executed output"
     );
 }
+
+#[cfg(feature = "signing")]
+fn capsule_command(
+    recipient: &Product,
+    capsules: &[&Path],
+    key: &Path,
+    producer: Uuid,
+    scope: &str,
+) -> Command {
+    let mut cli = recipient.command();
+    cli.args([
+        "pipeline",
+        "run",
+        "pipeline.toml",
+        "--snapshot",
+        &recipient.snapshot.to_string(),
+        "--component",
+        "app",
+        "--trusted-host",
+        "--host-cache-scope",
+        scope,
+        "--host-cache-capsule-project",
+        &producer.to_string(),
+        "--host-cache-capsule-key",
+    ])
+    .arg(key);
+    for file in capsules {
+        cli.arg("--host-cache-capsule").arg(file);
+    }
+    cli
+}
+
+#[cfg(feature = "signing")]
+fn capsule_run(
+    recipient: &Product,
+    capsules: &[&Path],
+    key: &Path,
+    producer: Uuid,
+    scope: &str,
+) -> serde_json::Value {
+    let output = capsule_command(recipient, capsules, key, producer, scope)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()["run"].clone()
+}
+
+#[cfg(feature = "signing")]
+#[test]
+fn a_signed_capsule_set_reuses_each_exact_action_and_join_without_the_donor() {
+    use ravel::signing;
+    let t = tempfile::tempdir().unwrap();
+    let donor = Product::new(t.path(), "set-donor", "A");
+    let dest = Product::new(t.path(), "set-recipient", "A");
+    let changed = Product::new(t.path(), "set-edited-lane", "new alpha");
+    let run = donor.run(None, "capsule-set");
+    let original = run_id(&run);
+    let project = donor.project.info().id;
+    let expected = donor.store().run_artifacts(original).unwrap();
+    let key = t.path().join("key");
+    let seed = t.path().join("seed");
+    signing::generate(&seed, &key).unwrap();
+    let signing = signing::read_private(&seed).unwrap();
+    let paths: Vec<_> = ["alpha", "beta", "joined"]
+        .into_iter()
+        .map(|task| {
+            let file = t.path().join(task);
+            donor
+                .store()
+                .pack_signed_cache_action(
+                    signing::OutputSelection {
+                        scope: project,
+                        run: original,
+                        task,
+                    },
+                    &signing,
+                    &file,
+                )
+                .unwrap();
+            file
+        })
+        .collect();
+    let removed = donor.project.info().root.clone();
+    drop(donor);
+    fs::remove_dir_all(removed).unwrap();
+    let mut list: Vec<_> = paths.iter().map(PathBuf::as_path).rev().collect();
+    list.resize(17, paths[0].as_path());
+    let excess = capsule_command(&dest, &list, &key, project, "capsule-set")
+        .output()
+        .unwrap();
+    assert!(!excess.status.success(), "{excess:?}");
+    assert!(
+        String::from_utf8_lossy(&excess.stderr).contains("between 1 and 16 capsules"),
+        "{excess:?}"
+    );
+    list.pop(); // The exact limit, with identical evidence for alpha, is accepted.
+    let result = capsule_run(&dest, &list, &key, project, "capsule-set");
+    let receipt = dest.store().receipt(run_id(&result)).unwrap();
+    assert_eq!(receipt.task_replays.len(), 3);
+    assert!(
+        receipt
+            .task_replays
+            .iter()
+            .all(|row| row.capsule.is_some() && row.producer == original)
+    );
+    assert_eq!(dest.store().run_artifacts(receipt.id).unwrap(), expected);
+    let edit = capsule_run(&changed, &list, &key, project, "capsule-set");
+    let edit = changed.store().receipt(run_id(&edit)).unwrap();
+    assert_eq!(edit.task_replays.len(), 1);
+    assert_eq!(edit.task_replays[0].task, "beta");
+    let archive = changed
+        .store()
+        .run_artifacts(edit.id)
+        .unwrap()
+        .into_iter()
+        .find(|(name, _)| name == "joined")
+        .unwrap()
+        .1;
+    let output = t.path().join("updated-join");
+    changed
+        .store()
+        .materialize_artifact(archive.id.parse().unwrap(), &output)
+        .unwrap();
+    assert_eq!(fs::read(output.join("output")).unwrap(), b"p:new alphaB");
+}
+
+#[cfg(feature = "signing")]
+#[test]
+fn disagreeing_valid_capsules_from_one_logical_project_cannot_select_an_artifact() {
+    use ravel::{project_exchange, signing};
+    let temp = tempfile::tempdir().unwrap();
+    let external = temp.path().join("outside-controlled-fixture");
+    let definition = DEFINITION.replace(
+        "'cat app/input > first'",
+        &format!(
+            r#"'cat "$1" > first','fixture',{}"#,
+            serde_json::to_string(&external).unwrap()
+        ),
+    );
+    let original =
+        Product::with_definition(temp.path(), "same-logical-producer", "same", &definition);
+    let receipt_archive = temp.path().join("independent-source");
+    original
+        .project
+        .write_ref_bundle(&"main".parse().unwrap(), &receipt_archive)
+        .unwrap();
+    let other_root = temp.path().join("same-producer-second-runtime");
+    project_exchange::restore_ref_bundle(&receipt_archive, &other_root).unwrap();
+    let other = Product {
+        project: Project::open(&other_root).unwrap(),
+        snapshot: original.snapshot,
+    };
+    assert_eq!(other.project.info().id, original.project.info().id);
+    let recipient =
+        Product::with_definition(temp.path(), "capsule-conflict-reader", "same", &definition);
+    let secret = temp.path().join("secret");
+    let key = temp.path().join("public");
+    signing::generate(&secret, &key).unwrap();
+    let signer = signing::read_private(&secret).unwrap();
+    let origin = original.project.info().id;
+    let mut paths = Vec::new();
+    let mut actions = Vec::new();
+    let mut artifacts = Vec::new();
+    for (producer, value, name) in [(&original, b'A', "first"), (&other, b'B', "second")] {
+        fs::write(&external, [value]).unwrap();
+        let fresh = producer.run(None, "explicit-misdeclared-fixture");
+        let file = temp.path().join(name);
+        let checked = producer
+            .store()
+            .pack_signed_cache_action(
+                signing::OutputSelection {
+                    scope: origin,
+                    run: run_id(&fresh),
+                    task: "alpha",
+                },
+                &signer,
+                &file,
+            )
+            .unwrap();
+        actions.push(checked.cache_action.unwrap());
+        artifacts.push(checked.evidence.artifact);
+        paths.push(file);
+    }
+    assert_eq!(actions[0], actions[1]);
+    assert_ne!(artifacts[0], artifacts[1]);
+    fs::write(&external, b"C").unwrap();
+    let result = capsule_run(
+        &recipient,
+        &paths.iter().map(PathBuf::as_path).collect::<Vec<_>>(),
+        &key,
+        origin,
+        "explicit-misdeclared-fixture",
+    );
+    assert_eq!(result["full_coverage"], true);
+    assert!(result["task_replays"].is_null());
+    let store = recipient.store();
+    let chosen = store
+        .run_artifacts(run_id(&result))
+        .unwrap()
+        .into_iter()
+        .find(|(task, _)| task == "alpha")
+        .unwrap()
+        .1;
+    let work = temp.path().join("capsule-conflict-bytes");
+    store
+        .materialize_artifact(chosen.id.parse().unwrap(), &work)
+        .unwrap();
+    assert_eq!(fs::read(work.join("first")).unwrap(), b"C");
+}

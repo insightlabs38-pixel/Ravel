@@ -134,11 +134,29 @@ impl RunStore {
 
     #[cfg(feature = "signing")]
     pub fn run_cached_host_from_capsule(
-        mut self,
+        self,
         plan: &PipelinePlan,
         scope: &str,
         destination: &Project,
         (producer_project, capsule, public_key): (Uuid, &Path, &Path),
+        materialize: impl FnOnce(&Path) -> io::Result<()>,
+    ) -> io::Result<RunReceipt> {
+        self.run_cached_host_from_capsules(
+            plan,
+            scope,
+            destination,
+            (producer_project, &[capsule.to_path_buf()], public_key),
+            materialize,
+        )
+    }
+
+    #[cfg(feature = "signing")]
+    pub fn run_cached_host_from_capsules(
+        mut self,
+        plan: &PipelinePlan,
+        scope: &str,
+        destination: &Project,
+        (producer_project, capsules, public_key): (Uuid, &[std::path::PathBuf], &Path),
         materialize: impl FnOnce(&Path) -> io::Result<()>,
     ) -> io::Result<RunReceipt> {
         if plan.definition.isolated_jobs.is_none()
@@ -152,8 +170,8 @@ impl RunStore {
             ));
         }
         let key = crate::signing::read_public(public_key)?;
-        self.cache_capsule = Some(crate::signing::ActionDonor::open(
-            capsule,
+        self.cache_capsules = Some(crate::signing::ActionDonors::open(
+            capsules,
             key,
             producer_project,
         )?);
