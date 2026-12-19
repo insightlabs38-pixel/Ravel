@@ -81,3 +81,37 @@ The full pinned ripgrep input (2,381 Commits) and the pinned
 metadata-only scan found signature headers in 982 of the pinned ripgrep
 Commits. These are compatibility checks, not import speed comparisons.
 [Exact refs and receipts](../../research/exchange/GIT_INDEPENDENT_HISTORY_RECEIPTS.json).
+
+## Import an immediately usable working tree
+
+Add `--checkout` to `ravel git import SOURCE --into NEW_DIRECTORY` (also
+works with `--branch NAME`). The selected active branch is materialized
+from its verified native objects, never from the Git working tree. Staged
+or dirty Git work is not copied, and no Git hook or filter runs. Ordinary
+import without the option still installs history only.
+
+On Linux, macOS and Windows the new repository and its worktree are
+prepared together before one no-replace directory publication. A failed
+checkout or earlier process interruption cannot expose a usable
+repository at the requested name. Other hosts still require READY.
+Unsupported tip modes refuse, including Git symlinks and, on non-Unix,
+executable modes. These objects may still exist in imported history.
+Use history-only import if the selected worktree cannot be represented.
+
+The local SHA-1 and SHA-256 tests compare the exact selected IDs, binary
+and text bytes, clean native status and unchanged dirty Git source.
+Linux process cuts cover writing files and the last boundary before the
+directory move. The real ripgrep holdout retained the original link in
+history after explicitly removing it at a new disposable tip; the
+original link-bearing tip correctly refused checkout. Six alternating
+pairs for that history and six with a 16 MiB opaque file matched native
+receipts and every path, payload, and executable mode with Git's archive.
+The one-command path was not faster than import plus materialize plus
+copy on this ext4 test (1.93→1.98 s and 1.91→2.60 s median). The benefit
+is one exact safe publication, not latency.
+
+[Raw comparisons](../../research/exchange/GIT_POPULATED_IMPORT_RESULTS.csv).
+Run `python3 scripts/git-populated-import-holdout.py OLD NEW RIPGREP_BARE EXT4_SCRATCH`
+with the pinned `compat-holdout` ref. Linux executable SHA-256:
+`e38e9cfd53eda424cdb8f000eff36cb1545cffe51fc3812fe28b35cbad61b753`
+and `2ef36cd382a58f9996979a27123aef4a80d348e0ef658f3850cd36d62b9b8e3e`.

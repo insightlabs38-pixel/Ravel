@@ -1,10 +1,10 @@
 # Ravel execution state
 
-## Checkpoint: 19 December 2026, 17:19 UTC
+## Checkpoint: 19 December 2026, 17:31 UTC
 
 - Code Olympics Endurance development ends **21 December 18:00 UTC**. Work in `develop` with one source writer. Leave earlier hosted runs and `main` alone. Releases, tags, and submission remain owner-controlled. ZeroS3 stays paused.
 - The approved H12 directive supplements v2.2. Finish original implementation, research and qualification ahead of X1–X6. Public README and guides belong to the release phase; operational help and engineering evidence stay current.
-- Resume from the actual remote HEAD and exact receipts, not this timestamp. The latest clean combined Linux gate and private build are exact `38902e1`.
+- Resume from the actual remote HEAD and exact receipts, not this timestamp. The latest clean combined Linux gate and private build are exact `1564fbf`.
 
 ## Proven product path
 
@@ -73,6 +73,8 @@
 - Exact `1564fbf` is the latest verified private Linux x86-64 full build: **460 passed, zero failed**, plus strict lint and 1 MiB stack. The extracted binary matched all 80 Project history receipts; hosted RustFS passed at the same source. [Package proof](qualification/LOCAL_PACKAGE.md#current-private-full-build).
 
 - Native `.ravelignore` can express one literal basename at any depth. The real Git-derived monorepo fixture matched 96 expanded path rules exactly and covered all 1,100 output roots with one rule, without hiding tracked edits or changing explicit staging. [Proof](subsystems/vcs/WORKTREE_IGNORE.md#monorepo-holdout).
+
+- Explicit `git import --checkout` prepares the exact native worktree and history before publishing one new directory. Linux process cuts, actual SHA-1/SHA-256 fixtures, and 24 real-byte comparisons passed. This is a safe migration convenience, not a speed claim. [History and mode scope](subsystems/exchange/GIT_EXCHANGE.md#import-an-immediately-usable-working-tree).
 
 ## Next
 

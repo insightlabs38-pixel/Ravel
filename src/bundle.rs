@@ -182,7 +182,7 @@ pub(crate) fn restore_new<T>(
         Ok(_) => {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
-                "bundle destination already exists",
+                "new destination already exists",
             ));
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => (),

@@ -231,9 +231,40 @@ impl Repository {
         into: &Path,
         grouped: bool,
     ) -> io::Result<Materialized> {
-        write_materialized(commit, manifest, into, grouped, false, |id, file| {
-            self.pool().copy_blob(id, file)
-        })
+        write_materialized(
+            commit,
+            manifest,
+            into,
+            grouped,
+            MaterializeRoot::Create,
+            |id, file| self.pool().copy_blob(id, file),
+        )
+    }
+
+    /// Populate only the private, guarded root of a new repository before READY.
+    pub(crate) fn materialize_pending_import(&self, commit: ObjectId) -> io::Result<Materialized> {
+        let root = &self.info().root;
+        self.require_pending_git_import()?;
+        let tree = crate::history::load_commit(self, commit)?.root;
+        let manifest = Manifest::collect(self, tree, None)?;
+        #[cfg(not(unix))]
+        if manifest
+            .entries
+            .values()
+            .any(|(mode, _)| *mode == Mode::Executable)
+        {
+            return Err(invalid(
+                "this host cannot materialize the imported tree's executable modes",
+            ));
+        }
+        write_materialized(
+            commit,
+            manifest,
+            root,
+            true,
+            MaterializeRoot::PendingRepository,
+            |id, file| self.pool().copy_blob(id, file),
+        )
     }
 
     pub(crate) fn materialize_private_paths(
@@ -264,7 +295,21 @@ pub(crate) fn materialize_private_paths(
 ) -> io::Result<Materialized> {
     let picks = selected_paths(paths)?;
     let manifest = Manifest::collect_from(tree, Some(&picks), tree_reader)?;
-    write_materialized(commit, manifest, private, true, true, blob_writer)
+    write_materialized(
+        commit,
+        manifest,
+        private,
+        true,
+        MaterializeRoot::Private,
+        blob_writer,
+    )
+}
+
+#[derive(Clone, Copy)]
+enum MaterializeRoot {
+    Create,
+    Private,
+    PendingRepository,
 }
 
 fn write_materialized(
@@ -272,19 +317,20 @@ fn write_materialized(
     manifest: Manifest,
     into: &Path,
     grouped: bool,
-    private_created: bool,
+    destination: MaterializeRoot,
     mut blob_writer: impl FnMut(ObjectId, &mut fs::File) -> io::Result<()>,
 ) -> io::Result<Materialized> {
-    // A remote caller passes a staged, newly allocated root. Ordinary
-    // callers still reserve the final path themselves without replacing it.
-    if !private_created {
+    if matches!(destination, MaterializeRoot::Create) {
         fs::create_dir(into)?;
     }
     let root = Dir::open_ambient_dir(into, ambient_authority())?;
-    let mut flag = root.open_with(MARKER, OpenOptions::new().write(true).create_new(true))?;
-    flag.write_all(b"Ravel materialization incomplete; do not use partial files.\n")?;
-    flag.into_std().sync_all()?;
-    sync_dir(&root)?;
+    let add_marker = !matches!(destination, MaterializeRoot::PendingRepository);
+    if add_marker {
+        let mut flag = root.open_with(MARKER, OpenOptions::new().write(true).create_new(true))?;
+        flag.write_all(b"Ravel materialization incomplete; do not use partial files.\n")?;
+        flag.into_std().sync_all()?;
+        sync_dir(&root)?;
+    }
     let mut entries = manifest.entries.into_iter().peekable();
     while let Some((path, entry)) = entries.next() {
         let (parent, name) = entry_location(&path);
@@ -306,7 +352,9 @@ fn write_materialized(
         // Keep the marker until the last consecutive parent group has been synced.
         sync_dir(&directory)?;
     }
-    root.remove_file(MARKER)?;
+    if add_marker {
+        root.remove_file(MARKER)?;
+    }
     sync_dir(&root)?;
     #[cfg(unix)]
     fs::File::open(

@@ -865,3 +865,121 @@ fn unrepresentable_git_tag_names_the_exact_unsupported_tag_object() {
     assert!(!message.contains("Opaque tag text"));
     assert!(Repository::open(&into).is_err());
 }
+
+#[test]
+fn populated_git_migration_keeps_native_mode_and_does_not_copy_dirty_work() {
+    populated_migration("sha1");
+}
+
+#[test]
+fn populated_sha256_git_migration_keeps_exact_native_identity() {
+    populated_migration("sha256");
+}
+
+fn populated_migration(algorithm: &str) {
+    if !external_git() {
+        eprintln!("Git executable unavailable: populated migration fixture skipped");
+        return;
+    }
+    let t = tempfile::tempdir().unwrap();
+    let from = source_with_algorithm(t.path(), "from", algorithm);
+    git(&from, &["switch", "-c", "topic"]);
+    fs::write(from.join("topic"), b"exact topic\n").unwrap();
+    git(&from, &["add", "topic"]);
+    // Git retains Unix executable metadata on Windows, but a native checkout
+    // cannot faithfully materialize it there. Exercise an ordinary tip.
+    #[cfg(not(unix))]
+    git(&from, &["update-index", "--chmod=-x", "nested/core"]);
+    git(&from, &["commit", "-m", "topic"]);
+    let topic = git(&from, &["rev-parse", "HEAD"]);
+    git(&from, &["switch", "main"]);
+    fs::write(from.join("nested/core"), b"dirty\n").unwrap();
+    fs::write(from.join("untracked"), b"private\n").unwrap();
+
+    let into = t.path().join("native");
+    let dst = into.to_str().unwrap();
+    let src = from.to_str().unwrap();
+    let args = [
+        "git",
+        "import",
+        src,
+        "--into",
+        dst,
+        "--branch",
+        "topic",
+        "--checkout",
+    ];
+    let imported = cli(t.path(), &args);
+    assert_eq!(imported["import"]["algorithm"], algorithm);
+    assert_eq!(imported["import"]["head"], "topic");
+    assert_eq!(imported["import"]["branches"], 1);
+    assert_eq!(imported["import"]["worktree_materialized"], true);
+    let mapped = cli(&into, &["git", "map", &topic]);
+    assert!(mapped["native"].is_string());
+    assert_eq!(
+        fs::read(into.join("nested/core")).unwrap(),
+        b"original text\n"
+    );
+    assert_eq!(fs::read(into.join("blob")).unwrap(), b"\0binary\r\n");
+    assert_eq!(fs::read(into.join("topic")).unwrap(), b"exact topic\n");
+    assert!(!into.join("untracked").exists());
+    assert!(
+        cli(&into, &["status"])["paths"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_ne!(
+            fs::metadata(into.join("nested/core"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o111,
+            0
+        );
+    }
+
+    #[cfg(not(unix))]
+    {
+        let rejected = t.path().join("executable-tip");
+        let failed = Command::new(env!("CARGO_BIN_EXE_ravel"))
+            .args([
+                "git",
+                "import",
+                src,
+                "--into",
+                rejected.to_str().unwrap(),
+                "--checkout",
+            ])
+            .output()
+            .unwrap();
+        assert!(!failed.status.success(), "{failed:?}");
+        assert!(String::from_utf8_lossy(&failed.stderr).contains("executable modes"));
+        #[cfg(windows)]
+        assert!(!rejected.exists());
+    }
+
+    // Existing populated and empty destinations cannot be taken over.
+    let occupied = t.path().join("occupied");
+    fs::create_dir(&occupied).unwrap();
+    for dest in [&into, &occupied] {
+        let e = Command::new(env!("CARGO_BIN_EXE_ravel"))
+            .args([
+                "git",
+                "import",
+                src,
+                "--into",
+                dest.to_str().unwrap(),
+                "--checkout",
+            ])
+            .output()
+            .unwrap();
+        assert!(!e.status.success(), "{e:?}");
+    }
+    assert_eq!(fs::read_dir(&occupied).unwrap().count(), 0);
+    assert_eq!(fs::read(from.join("nested/core")).unwrap(), b"dirty\n");
+    assert_eq!(fs::read(from.join("untracked")).unwrap(), b"private\n");
+}

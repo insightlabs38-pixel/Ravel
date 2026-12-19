@@ -1,4 +1,4 @@
-//! Local-only Git exchange through Gitoxide. No hooks, filters, checkout,
+//! Local-only Git exchange through Gitoxide. No hooks, filters, Git checkout,
 //! subprocesses, or implicit network access are used by the adapter.
 use crate::{
     format::{Commit, Identity, Kind, MetadataObject, Mode, Tag, TreeEntry},
@@ -179,6 +179,20 @@ pub fn import_branch(source: &Path, into: &Path, branch: &BranchName) -> io::Res
     Ok(import_selection(source, into, Some(branch), NORMAL_IMPORT)?.0)
 }
 
+/// Import exactly the selected Git refs and build their active native worktree
+/// in the same private destination before publishing it.
+pub fn import_checkout(
+    source: &Path,
+    into: &Path,
+    branch: Option<&BranchName>,
+) -> io::Result<GitImport> {
+    crate::bundle::restore_new(
+        into,
+        |target| Ok(import_selection_with(source, target, branch, NORMAL_IMPORT, true, || {})?.0),
+        || {},
+    )
+}
+
 fn select_refs(
     mut refs: SourceRefs,
     selected: Option<&BranchName>,
@@ -205,7 +219,7 @@ fn import_selection(
     selected: Option<&BranchName>,
     limits: ImportLimits,
 ) -> io::Result<(GitImport, SourceRefs)> {
-    import_selection_with(source, into, selected, limits, || {})
+    import_selection_with(source, into, selected, limits, false, || {})
 }
 
 fn import_selection_with(
@@ -213,6 +227,7 @@ fn import_selection_with(
     into: &Path,
     selected: Option<&BranchName>,
     limits: ImportLimits,
+    checkout: bool,
     before_ready: impl FnOnce(),
 ) -> io::Result<(GitImport, SourceRefs)> {
     let mut source = open_local(source)?;
@@ -220,7 +235,9 @@ fn import_selection_with(
     let (refs, excluded) = select_refs(read_source_refs(&source)?, selected)?;
     // Git translation may leave isolated verified objects on failure, but
     // the destination itself never becomes ready before its exact ref set.
-    fs::create_dir(into)?;
+    if !checkout {
+        fs::create_dir(into)?;
+    }
     let mut mapped_objects = 0;
     Repository::initialize_git_import(into, |local| {
         let map = local.pool().populate_provisional(|pool| {
@@ -256,6 +273,10 @@ fn import_selection_with(
             ));
         }
         publish_fresh_import(local, &refs, &map)?;
+        if checkout {
+            let head = map[&refs.branch[refs.head.as_str()]].id;
+            local.materialize_pending_import(head)?;
+        }
         mapped_objects = map.len();
         before_ready();
         Ok(())
@@ -268,7 +289,7 @@ fn import_selection_with(
         mapped_objects,
         ignored_refs: refs.ignored,
         excluded_local_refs: excluded,
-        worktree_materialized: false,
+        worktree_materialized: checkout,
     };
     Ok((report, refs))
 }
@@ -1630,12 +1651,76 @@ mod unpublished_import_tests {
             Path::new(&into),
             None,
             NORMAL_IMPORT,
+            false,
             || {
                 std::process::exit(79);
             },
         )
         .unwrap();
         panic!("Git import did not reach the pre-ready transaction boundary");
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[test]
+    fn populated_import_cut_child() {
+        let Some(source) = std::env::var_os("RAVEL_GIT_POPULATED_SOURCE") else {
+            return;
+        };
+        let into = std::env::var_os("RAVEL_GIT_POPULATED_DESTINATION").unwrap();
+        import_checkout(Path::new(&source), Path::new(&into), None).unwrap();
+        panic!("populated import did not reach its process cut");
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[test]
+    fn populated_import_does_not_publish_during_file_or_directory_cut() {
+        let t = tempfile::tempdir().unwrap();
+        let native = t.path().join("source");
+        fs::create_dir(&native).unwrap();
+        let repo = Repository::initialize(&native).unwrap();
+        fs::create_dir(native.join("sub")).unwrap();
+        fs::write(native.join("sub/file"), b"verified").unwrap();
+        repo.stage_files(vec!["sub/file".parse().unwrap()]).unwrap();
+        let main = "main".parse().unwrap();
+        repo.commit_staged(
+            &main,
+            Identity {
+                name: b"Import cut".to_vec(),
+                email: b"fixture@example.test".to_vec(),
+                seconds: 100,
+                offset_minutes: 0,
+            },
+            b"fixture".to_vec(),
+        )
+        .unwrap();
+        let git = t.path().join("bare.git");
+        export(&repo, &git).unwrap();
+        let into = t.path().join("recovered");
+        for (env, value, code) in [
+            ("RAVEL_MATERIALIZE_TEST_CUT", "1", 91),
+            ("RAVEL_TEST_BUNDLE_CUT", "before-directory", 81),
+        ] {
+            let status = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "git_exchange::unpublished_import_tests::populated_import_cut_child",
+                ])
+                .env("RAVEL_GIT_POPULATED_SOURCE", &git)
+                .env("RAVEL_GIT_POPULATED_DESTINATION", &into)
+                .env(env, value)
+                .status()
+                .unwrap();
+            assert_eq!(status.code(), Some(code));
+            assert!(!into.exists());
+        }
+        assert!(
+            import_checkout(&git, &into, None)
+                .unwrap()
+                .worktree_materialized
+        );
+        let recovered = Repository::open(&into).unwrap();
+        assert!(recovered.workspace_status(true).unwrap().is_empty());
+        assert_eq!(fs::read(into.join("sub/file")).unwrap(), b"verified");
     }
 
     #[test]

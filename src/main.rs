@@ -351,6 +351,9 @@ enum GitCommand {
         /// Import just this exact local branch and its ancestry, without tags.
         #[arg(long)]
         branch: Option<ravel::refs::BranchName>,
+        /// Also materialize the imported active branch before publishing the new repository.
+        #[arg(long)]
+        checkout: bool,
     },
     /// Check exact Git round-trip compatibility in disposable scratch.
     Check {
@@ -1319,18 +1322,31 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
             source,
             into,
             branch,
+            checkout,
         } => {
-            let report = match branch {
-                Some(branch) => git_exchange::import_branch(source, into, branch)?,
-                None => git_exchange::import(source, into)?,
+            let report = if *checkout {
+                git_exchange::import_checkout(source, into, branch.as_ref())?
+            } else {
+                match branch {
+                    Some(branch) => git_exchange::import_branch(source, into, branch)?,
+                    None => git_exchange::import(source, into)?,
+                }
             };
             if cli.json {
                 writeln!(out, "{}", json!({"schema":1,"import":report}))
             } else {
                 writeln!(
                     out,
-                    "Imported {} objects, {} branches and {} tags (HEAD {}). Working files were not checked out.",
-                    report.mapped_objects, report.branches, report.tags, report.head
+                    "Imported {} objects, {} branches and {} tags (HEAD {}). {}",
+                    report.mapped_objects,
+                    report.branches,
+                    report.tags,
+                    report.head,
+                    if report.worktree_materialized {
+                        "The active branch was checked out."
+                    } else {
+                        "Working files were not checked out."
+                    }
                 )
             }
         }

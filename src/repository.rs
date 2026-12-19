@@ -107,6 +107,20 @@ impl Repository {
         Self::initialize_at_with(root, None, None, Initialization::GitImport, populate)
     }
 
+    /// Fail closed if the transient guard was removed or READY already exists.
+    pub(crate) fn require_pending_git_import(&self) -> io::Result<()> {
+        let metadata = self.info().root.join(".ravel");
+        let (guard, _, _) = Initialization::GitImport.guard().expect("Git import guard");
+        if !fs::symlink_metadata(metadata.join(guard))?.is_file() {
+            return invalid("private materialization requires a pending Git import");
+        }
+        match fs::symlink_metadata(metadata.join("READY")) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
+            Ok(_) => invalid("an initialized repository cannot use private import materialization"),
+        }
+    }
+
     pub(crate) fn initialize_bundle_restore(
         root: &Path,
         identity: Option<Uuid>,
