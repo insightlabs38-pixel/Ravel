@@ -1068,7 +1068,7 @@ impl S3Remote {
             None,
             tip.head,
         )?;
-        crate::local_remote::publish_complete_clone(&repo, tip.head, &scratch, into, || {})?;
+        crate::local_remote::publish_complete_clone(repo, tip.head, &scratch, into, || {})?;
         Ok((downloaded, stage.as_ref().map(PartStage::stats)))
     }
     #[cfg(unix)]

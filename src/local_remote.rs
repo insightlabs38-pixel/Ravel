@@ -219,7 +219,7 @@ impl LocalRemote {
             receipt = Some(result);
             Ok(())
         })?;
-        publish_complete_clone(&repo, tip, &scratch, into, || {
+        publish_complete_clone(repo, tip, &scratch, into, || {
             bundle::restore_cut("packed-clone-before-visible");
         })?;
         receipt.ok_or_else(|| invalid("packed clone completed without a transfer receipt"))
@@ -248,7 +248,7 @@ impl LocalRemote {
             before_ref();
             bundle::publish(repo, &"main".parse().map_err(io::Error::other)?, None, tip)
         })?;
-        publish_complete_clone(&repo, tip, &scratch, into, before_visible)?;
+        publish_complete_clone(repo, tip, &scratch, into, before_visible)?;
         receipt.ok_or_else(|| invalid("clone completed without a transfer receipt"))
     }
     #[cfg(unix)]
@@ -431,7 +431,7 @@ fn clone_parent(into: &Path) -> &Path {
 }
 
 pub(crate) fn publish_complete_clone(
-    repo: &Repository,
+    repo: Repository,
     tip: ObjectId,
     scratch: &tempfile::TempDir,
     into: &Path,
@@ -459,14 +459,24 @@ pub(crate) fn publish_complete_clone(
 }
 
 pub(crate) fn materialize_verified_clone(
-    repo: &Repository,
+    repo: Repository,
     tip: ObjectId,
     into: &Path,
 ) -> io::Result<()> {
     // A clone is discoverable only after verified bytes have been written
     // to a new destination and the already-ready metadata is moved in.
     repo.materialize(&Revision::Commit(tip), into)?;
-    fs::rename(repo.info().root.join(".ravel"), into.join(".ravel"))?;
+    let metadata = repo.info().root.join(".ravel");
+    // A packed checkout can keep an indexed pack reader and a SQLite
+    // catalog cached in its Repository. Close the private pool before
+    // renaming its metadata directory, including on Windows.
+    drop(repo);
+    fs::rename(metadata, into.join(".ravel")).map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!("could not move verified clone metadata: {error}"),
+        )
+    })?;
     #[cfg(unix)]
     fs::File::open(into)?.sync_all()?;
     Ok(())

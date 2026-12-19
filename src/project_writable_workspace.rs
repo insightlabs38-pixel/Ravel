@@ -764,7 +764,7 @@ mod provision {
             bundle::publish(repo, &main, None, pin.commit)
         })?;
         let root = scratch.path().join("checkout");
-        materialize_verified_clone(&staged, pin.commit, &root)?;
+        materialize_verified_clone(staged, pin.commit, &root)?;
         crate::io::move_directory_new(&root, target)?;
         flush(stage)
     }

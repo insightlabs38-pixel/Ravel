@@ -368,3 +368,9 @@ before opening that directory. The normal independent resume
 validation still pins its exact observed ref generation and checks
 every retained part; a matching Commit is not permission to reuse
 an unrelated stage. The default without the flag is unchanged.
+
+The [exact hosted RustFS job](https://github.com/insightlabs38-pixel/Ravel/actions/runs/50535212133/job/155930441221)
+passed all eight provider tests, including a real moved standalone
+head that refused ordinary, resumed and sparse requests with the
+older Commit before creating their destination or recovery stage.
+The exact new head then restored the segmented payload independently.
