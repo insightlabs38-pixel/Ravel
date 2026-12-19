@@ -2,13 +2,13 @@
 //! repository never receives a loose copy and stays unpublished until it can
 //! prove the exact closure with its own catalog.
 use super::{
-    BundleReceipt, closure_inventory, closure_verified, finish_archive, header, invalid, publish,
-    read_private_records, restore_cut, restore_new,
+    BundleReceipt, closure_verified, finish_archive, header, invalid, publish,
+    read_record_inventory, restore_cut, restore_new, write_bundle_record,
 };
 use crate::{
-    blob_pack::{BlobPack, PackEncoding},
+    blob_pack::StreamingPack,
     format::Kind,
-    pool::{LoosePool, PackAttachment},
+    pool::PackAttachment,
     repository::{Repository, database, sql_error},
 };
 use rusqlite::TransactionBehavior;
@@ -41,43 +41,26 @@ pub fn restore_packed(input: &Path, into: &Path) -> io::Result<PackedRestoreRece
     restore_new(
         into,
         |target| {
-            // This sibling is inside restore_new's private enclosing stage.
-            // It is never an object pool bound to the published repository.
             let stage = target
                 .parent()
                 .ok_or_else(|| invalid("missing restore staging parent"))?;
-            let payload = tempfile::tempdir_in(stage)?;
-            let scratch = LoosePool::open(payload.path())?;
             let mut total = 0;
-            let records = read_private_records(&scratch, count, &mut reader, &mut total)?;
-            finish_archive(reader)?;
-            if closure_inventory(&scratch, &[root], |id| scratch.blob_envelope(id))? != records {
-                return Err(invalid("bundle records differ from the exact full closure"));
-            }
-            let blobs: Vec<_> = records
-                .iter()
-                .filter_map(|(&id, &kind)| (kind == Kind::Blob).then_some(id))
-                .collect();
-            if blobs.is_empty() {
-                return Err(invalid(
-                    "packed restore requires at least one Blob; use ordinary restore",
-                ));
-            }
-            let blob_count = blobs.len();
-            let input_pack = payload.path().join("complete.blobs");
-            BlobPack::write_encoded(&scratch, blobs, &input_pack, PackEncoding::Compact)?;
-
             let mut packed = None;
             let repo = Repository::initialize_bundle_restore(target, None, |repo| {
-                repo.pool().populate_provisional(|population| {
-                    for (&id, &kind) in &records {
-                        if kind != Kind::Blob {
-                            population.put_metadata(&scratch.get_metadata(id, kind)?, id)?;
+                let mut builder = StreamingPack::new(stage)?;
+                let records = repo.pool().populate_provisional(|population| {
+                    read_record_inventory(count, &mut reader, &mut total, |input, id, kind, len| {
+                        if kind == Kind::Blob {
+                            builder.push(input, id, len)
+                        } else {
+                            write_bundle_record(population, input, id, kind, len)
                         }
-                    }
-                    Ok(())
+                    })
                 })?;
-                let attached = repo.pool().attach_blob_pack(&input_pack)?;
+                finish_archive(reader)?;
+                let (input_pack, blob_count) = builder.finish()?;
+                let attached = repo.pool().attach_blob_pack(input_pack.path())?;
+                input_pack.close()?;
                 if !attached.new_pack
                     || attached.entries != blob_count
                     || attached.newly_registered != blob_count
@@ -99,8 +82,6 @@ pub fn restore_packed(input: &Path, into: &Path) -> io::Result<PackedRestoreRece
                 Ok(())
             })?;
             drop(repo);
-            drop(scratch);
-            payload.close()?;
             let pack = packed.ok_or_else(|| invalid("packed restore lost its verified receipt"))?;
             Ok(PackedRestoreReceipt {
                 bundle: BundleReceipt {

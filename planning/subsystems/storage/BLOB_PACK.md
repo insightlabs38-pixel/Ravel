@@ -127,7 +127,8 @@ this is not a power-loss or general reclamation claim.
 ## Fresh packed receivers
 
 `ravel bundle restore FULL --into NEW_DIRECTORY --packed` verifies the
-complete full bundle and builds a compact Blob pack inside private staging.
+complete full bundle and streams checked Blob records into a compact pack
+inside private staging, without creating a temporary loose Blob tree.
 The receiver itself gets only ordinary Commit/Tree metadata and the checked
 pack catalog. It deep-verifies its entire exact history with its own catalog
 before publishing the main ref, readiness and then the directory.
@@ -147,8 +148,8 @@ Real subprocess exits after pack attachment, after the fence/ref but before
 readiness, and before directory publication left no visible destination.
 Fresh retry passed. A process loss can leave an abandoned private temporary
 directory beside the destination; this is not an automatic cleanup or a
-power-loss claim. Temporary storage includes the privately unpacked archive
-and a candidate pack before publication. The method does not fence old
+power-loss claim. Temporary storage includes a private candidate pack and
+its checked catalog installation before publication, not a loose Blob tree. The method does not fence old
 processes already using an existing repository and is not an in-place
 retirement procedure.
 
@@ -171,3 +172,25 @@ timed runs. [Raw results](../../research/storage/PACKED_RESTORE_EXT4.csv) and
 [155799507908](https://github.com/insightlabs38-pixel/Ravel/actions/runs/50492971610/job/155799507908)
 ran the actual packed history and publication-cut tests; all four hosted
 platforms passed.
+
+### Direct streaming versus the initial packed receiver
+
+The next reader uses the Blob subsequence of sorted bundle records and
+backpatches only the private pack's count. It checked the same bundle
+footer, record identities, immutable attachment, v17 floor and final
+native closure. It produced the same physical pack ID for all twelve
+rotated packed comparisons, and every independent result Tree and
+materialized output matched. Retained allocation remained unchanged.
+
+| History | Initial packed sampled peak | Streamed sampled peak |
+| --- | ---: | ---: |
+| Real source | 67.71 MB | 26.71 MB |
+| Same history plus opaque controls | 120.66 MB | 60.71 MB |
+
+The mixed holdout's restore median was 5.82 → 2.47 s (5/6 faster, 1.97 →
+1.14 CPU-s). Early source-history timings overlapped a compilation restart;
+they are retained in the raw receipt but are not used as isolated wall
+evidence. Peak samples were taken separately, after compilation, with no
+timing assertion. Raw ordinary restore remains the default and the mixed
+streamed case still used slightly more peak space than ordinary restore.
+[Raw rotated receipts](../../research/storage/PACKED_STREAMING_EXT4.csv).

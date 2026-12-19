@@ -16,6 +16,8 @@ use std::{
 use tempfile::NamedTempFile;
 
 mod codec;
+mod streaming;
+pub(crate) use streaming::StreamingPack;
 
 pub use codec::PackEncoding;
 use codec::{COMPACT_MAX, COMPACT_MIN, Decoder, Frame};
@@ -123,14 +125,7 @@ impl BlobPack {
                     if (COMPACT_MIN..=COMPACT_MAX).contains(&len) {
                         payload.clear();
                         pool.copy_blob_sized(id, len, &mut payload)?;
-                        if compressor.is_none() {
-                            compressor = Some(zstd::bulk::Compressor::new(1)?);
-                        }
-                        let coded = compressor
-                            .as_mut()
-                            .ok_or_else(|| io::Error::other("no compact Blob encoder"))?
-                            .compress(&payload)?;
-                        if (coded.len() as u64 + 32) * 100 <= len * 95 {
+                        if let Some(coded) = compress_if_smaller(&mut compressor, &payload)? {
                             append(
                                 Frame {
                                     id,
@@ -152,16 +147,7 @@ impl BlobPack {
                     append(Frame::raw(id, len), out)
                 })?;
             }
-            let mut index_digest = index_hasher(encoding);
-            for entry in entries {
-                let mut row = [0; ROW as usize];
-                row[..32].copy_from_slice(&entry.id.0);
-                row[32..].copy_from_slice(&entry.offset.to_le_bytes());
-                index_digest.update(&row);
-                writer.write_all(&row)?;
-            }
-            writer.write_all(index_digest.finalize().as_bytes())?;
-            writer.write_all(&next.to_le_bytes())?;
+            write_index(&mut writer, entries, next, encoding)?;
             writer.flush()?;
         }
         temp.as_file().sync_all()?;
@@ -762,6 +748,38 @@ fn record_end(offset: u64, len: u64, encoding: PackEncoding) -> io::Result<u64> 
         .and_then(|n| n.checked_add(len))
         .filter(|n| *n <= MAX_BYTES)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Blob pack exceeds data bound"))
+}
+
+fn compress_if_smaller(
+    compressor: &mut Option<zstd::bulk::Compressor<'_>>,
+    payload: &[u8],
+) -> io::Result<Option<Vec<u8>>> {
+    if compressor.is_none() {
+        *compressor = Some(zstd::bulk::Compressor::new(1)?);
+    }
+    let coded = compressor
+        .as_mut()
+        .ok_or_else(|| io::Error::other("no compact Blob encoder"))?
+        .compress(payload)?;
+    Ok(((coded.len() + 32) * 100 <= payload.len() * 95).then_some(coded))
+}
+
+fn write_index(
+    out: &mut impl Write,
+    entries: impl IntoIterator<Item = Entry>,
+    next: u64,
+    encoding: PackEncoding,
+) -> io::Result<()> {
+    let mut index_digest = index_hasher(encoding);
+    for entry in entries {
+        let mut row = [0; ROW as usize];
+        row[..32].copy_from_slice(&entry.id.0);
+        row[32..].copy_from_slice(&entry.offset.to_le_bytes());
+        index_digest.update(&row);
+        out.write_all(&row)?;
+    }
+    out.write_all(index_digest.finalize().as_bytes())?;
+    out.write_all(&next.to_le_bytes())
 }
 
 fn index_hasher(encoding: PackEncoding) -> blake3::Hasher {

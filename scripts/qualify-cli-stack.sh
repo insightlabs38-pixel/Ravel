@@ -28,4 +28,7 @@ printf '%s\n' 'small exact packed record' > "$root/repo/source"
 "$binary" --at "$root/repo" commit -m 'small stack fixture' --author-name Fixture --author-email fixture@example.test >/dev/null
 "$binary" --at "$root/repo" pack from-revision --compact --into "$root/compact.pack" >/dev/null
 "$binary" pack verify "$root/compact.pack" >/dev/null
-printf '%s\n' 'Help, native commit, and compact pack verification fit a 1 MiB main stack.'
+"$binary" --at "$root/repo" bundle write --into "$root/full.bundle" >/dev/null
+"$binary" bundle restore "$root/full.bundle" --into "$root/packed" --packed >/dev/null
+"$binary" --at "$root/packed" verify --deep >/dev/null
+printf '%s\n' 'Help, native commit, compact pack verification and packed restore fit a 1 MiB main stack.'

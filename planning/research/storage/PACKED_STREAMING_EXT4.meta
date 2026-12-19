@@ -1,0 +1,7 @@
+fc4458cb45e64551f0ec85b79b61bc5efa5def20ecc9b6d1896d005395527609
+cd0bab2f6e5656b628b6ba180337595c24ede8b986cb47b48f90347a88fca5ff  src/blob_pack.rs
+5b91012ebb9dd2cca1400106b0ee842e27f02b8546869aba60f7e33f4a89bdb6  src/blob_pack/streaming.rs
+73ff6a96b465f4526da8a7d86e4c59f12d339cd3a4ab0384ec022847886d8f8c  src/bundle/packed_restore.rs
+53d4f4eda44888753f652f0218e2aa9b7250df254fcde3968aa265a5df3781f1  scripts/qualify-cli-stack.sh
+executable e4a50efe024e3cc6fc013c65761181946bdfb6f1da04191a40f48b5c81b478cc source b2e5797f6ebdac9998c35459681d4671c3276e8465bbc37a7386a55e833a7428 build {"arch": "x86_64", "features": ["backend", "s3", "signing"], "os": "linux", "revision": "fc4458cb45e64551f0ec85b79b61bc5efa5def20ecc9b6d1896d005395527609", "schema": 1, "version": "0.1.0"} filesystem ext4
+candidate 3c9b832dc7e4dfb6763d31d9053df398806af2132cbb1c8163be1a2aa5bd5fe4 build {"arch": "x86_64", "features": ["backend", "s3", "signing"], "os": "linux", "revision": null, "schema": 1, "version": "0.1.0"}
