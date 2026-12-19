@@ -84,6 +84,16 @@ pub(super) enum RemoteCommand {
         #[arg(long)]
         into: PathBuf,
     },
+    /// Export exact selected paths without cloning repository history.
+    ExportPaths {
+        path: PathBuf,
+        #[arg(long, default_value = "main")]
+        branch: BranchName,
+        #[arg(long = "select", required = true)]
+        paths: Vec<ravel::path::RepoPath>,
+        #[arg(long)]
+        into: PathBuf,
+    },
     /// Apply a guarded fast-forward to the active worktree.
     Pull {
         path: PathBuf,
@@ -160,6 +170,14 @@ pub(super) fn run(cli: &crate::Cli, c: &RemoteCommand) -> io::Result<()> {
         }
         RemoteCommand::Clone { path, branch, into } => {
             json!({"schema":1,"transfer":LocalRemote::open(path)?.clone_to(branch,into)?})
+        }
+        RemoteCommand::ExportPaths {
+            path,
+            branch,
+            paths,
+            into,
+        } => {
+            json!({"schema":1,"export":LocalRemote::open(path)?.export_paths(branch,paths,into)?})
         }
         RemoteCommand::Pull { path, branch } => {
             #[cfg(unix)]
@@ -301,6 +319,15 @@ enum S3Command {
         #[arg(long)]
         into: PathBuf,
     },
+    /// Download selected exact paths without cloning the remote graph.
+    ExportPaths {
+        #[arg(long, default_value = "main")]
+        branch: BranchName,
+        #[arg(long = "select", required = true)]
+        paths: Vec<ravel::path::RepoPath>,
+        #[arg(long)]
+        into: PathBuf,
+    },
     Pull {
         #[arg(long, default_value = "main")]
         branch: BranchName,
@@ -371,6 +398,14 @@ fn s3(cli: &crate::Cli, args: &S3Args) -> io::Result<serde_json::Value> {
         }
         S3Command::Clone { branch, into } => {
             json!({"schema":1, "transfer":remote.clone_to(branch,into)?})
+        }
+        S3Command::ExportPaths {
+            branch,
+            paths,
+            into,
+        } => {
+            let (export, bytes) = remote.export_paths(branch, paths, into)?;
+            json!({"schema":1,"export":export,"native_bytes_read":bytes})
         }
         S3Command::Pull { branch } => {
             #[cfg(unix)]

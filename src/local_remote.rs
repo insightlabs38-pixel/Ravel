@@ -3,7 +3,9 @@
 use crate::{
     bundle::{self, BundleReceipt},
     local_project_remote::LocalProjectStore,
+    materialize::Materialized,
     object::ObjectId,
+    path::RepoPath,
     project::Project,
     project_exchange::ProjectExchangeReceipt,
     refs::BranchName,
@@ -119,6 +121,31 @@ impl LocalRemote {
         bundle::publish(destination, into, None, remote)?;
         Ok(receipt)
     }
+    /// Export only exact selected paths; never creates a partial native repository.
+    pub fn export_paths(
+        &self,
+        branch: &BranchName,
+        paths: &[RepoPath],
+        into: &Path,
+    ) -> io::Result<Materialized> {
+        self.export_paths_with(branch, paths, into, || {})
+    }
+
+    fn export_paths_with(
+        &self,
+        branch: &BranchName,
+        paths: &[RepoPath],
+        into: &Path,
+        before_publish: impl FnOnce(),
+    ) -> io::Result<Materialized> {
+        let tip = self.tip(branch)?;
+        bundle::restore_new(
+            into,
+            |private| self.store.materialize_private_paths(tip, paths, private),
+            before_publish,
+        )
+    }
+
     pub fn clone_to(&self, branch: &BranchName, into: &Path) -> io::Result<BundleReceipt> {
         self.clone_with(branch, into, || {}, || {})
     }
@@ -288,6 +315,104 @@ mod transfer_interruption_tests {
             b"local push process cut".to_vec(),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn sparse_export_cut_child() {
+        let Some(source) = std::env::var_os("RAVEL_LOCAL_SPARSE_REMOTE") else {
+            return;
+        };
+        let output = std::env::var_os("RAVEL_LOCAL_SPARSE_OUTPUT").unwrap();
+        LocalRemote::open(Path::new(&source))
+            .unwrap()
+            .export_paths(
+                &"main".parse().unwrap(),
+                &["keep".parse().unwrap()],
+                Path::new(&output),
+            )
+            .unwrap();
+        panic!("sparse export did not reach the no-replacement boundary");
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[test]
+    fn sparse_export_uses_only_selected_paths_and_retries_the_exact_location_after_cut() {
+        let t = tempfile::tempdir().unwrap();
+        let path = t.path().join("source");
+        fs::create_dir(&path).unwrap();
+        let repo = Repository::initialize(&path).unwrap();
+        let previous = b"older content";
+        let omitted = b"irrelevant sibling";
+        commit(&repo, "keep", previous);
+        commit(&repo, "omitted", omitted);
+        let head = commit(&repo, "keep", b"exact selected content");
+        let main = "main".parse().unwrap();
+        let remote_path = t.path().join("remote");
+        let remote = LocalRemote::initialize(&remote_path).unwrap();
+        remote
+            .push(&repo, &Revision::Commit(head), &main, None)
+            .unwrap();
+        for bytes in [previous.as_slice(), omitted.as_slice()] {
+            let id = crate::object::blob_id(bytes).to_string();
+            fs::remove_file(
+                remote_path
+                    .join("data/.ravel/pool/objects")
+                    .join(&id[..2])
+                    .join(&id[2..]),
+            )
+            .unwrap();
+        }
+        let output = t.path().join("output");
+        let cut = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "local_remote::transfer_interruption_tests::sparse_export_cut_child",
+            ])
+            .env("RAVEL_LOCAL_SPARSE_REMOTE", &remote_path)
+            .env("RAVEL_LOCAL_SPARSE_OUTPUT", &output)
+            .env("RAVEL_TEST_BUNDLE_CUT", "before-directory")
+            .status()
+            .unwrap();
+        assert_eq!(cut.code(), Some(81));
+        assert!(!output.exists());
+        let late = t.path().join("late-path");
+        let refused = remote.export_paths_with(&main, &["keep".parse().unwrap()], &late, || {
+            fs::create_dir(&late).unwrap();
+            fs::write(late.join("owner"), b"late occupant").unwrap();
+        });
+        assert!(refused.is_err());
+        assert_eq!(fs::read(late.join("owner")).unwrap(), b"late occupant");
+        assert!(!late.join("keep").exists());
+
+        assert!(
+            remote
+                .clone_to(&main, &t.path().join("must-prove-full"))
+                .is_err()
+        );
+        let result = remote
+            .export_paths(&main, &["keep".parse().unwrap()], &output)
+            .unwrap();
+        assert_eq!(result.commit, head.to_string());
+        assert_eq!(result.files, 1);
+        assert_eq!(
+            fs::read(output.join("keep")).unwrap(),
+            b"exact selected content"
+        );
+        assert!(!output.join("omitted").exists());
+        assert!(!output.join(".ravel").exists());
+        assert!(
+            remote
+                .export_paths(&main, &["keep".parse().unwrap()], &output)
+                .is_err()
+        );
+        let bad = t.path().join("missing-data");
+        assert!(
+            remote
+                .export_paths(&main, &["omitted".parse().unwrap()], &bad)
+                .is_err()
+        );
+        assert!(!bad.exists());
+        assert_eq!(remote.branches().unwrap(), vec![(main, head)]);
     }
 
     #[test]

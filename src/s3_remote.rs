@@ -23,6 +23,7 @@ use uuid::Uuid;
 
 mod project_bank;
 mod repository_segments;
+mod sparse;
 
 const MAX_OBJECT: usize = 64 << 20;
 const PART: usize = 8 << 20;

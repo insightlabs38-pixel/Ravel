@@ -837,7 +837,57 @@ fn segmented_standalone_blob_transfers_only_one_edited_part_on_real_provider() {
     assert!(old_repo.verify(true).is_ok());
     let restored = t.path().join("latest");
     remote.clone_to(&branch, &restored).unwrap();
+    let selected = t.path().join("segmented-export");
+    let (segment, bytes) = remote
+        .export_paths(&branch, &["payload".parse().unwrap()], &selected)
+        .unwrap();
+    assert_eq!(segment.commit, next.to_string());
+    assert!((64 << 20) < bytes && bytes < (65 << 20));
+    assert_eq!(segment.files, 1);
+    assert!(!selected.join(".ravel").exists());
+    assert_same(&selected.join("payload"), &payload);
+    fs::write(source.join("small"), b"only this tiny remote file").unwrap();
+    repo.stage_files(vec!["small".parse().unwrap()]).unwrap();
+    let leaf = commit(b"small sibling");
+    remote
+        .push(&repo, &Revision::Commit(leaf), &branch, Some(next))
+        .unwrap();
+    let tiny = t.path().join("tiny-sparse");
+    let cli = std::process::Command::new(env!("CARGO_BIN_EXE_ravel"))
+        .args([
+            "--json",
+            "remote",
+            "s3",
+            "--endpoint",
+            &endpoint,
+            "--bucket",
+            &bucket,
+            "--prefix",
+            &prefix,
+            "export-paths",
+            "--select",
+            "small",
+            "--into",
+        ])
+        .arg(&tiny)
+        .output()
+        .unwrap();
+    assert!(
+        cli.status.success(),
+        "{}",
+        String::from_utf8_lossy(&cli.stderr)
+    );
+    let small: serde_json::Value = serde_json::from_slice(&cli.stdout).unwrap();
+    assert_eq!(small["export"]["commit"], leaf.to_string());
+    let transferred = small["native_bytes_read"].as_u64().unwrap();
+    assert!(transferred < 2048);
+    assert!(!tiny.join("payload").exists());
     drop(remote);
+    assert_eq!(
+        fs::read(tiny.join("small")).unwrap(),
+        b"only this tiny remote file"
+    );
+    eprintln!("S3 sparse exact bytes: segmented {bytes}; tiny {transferred}");
     assert_same(&restored.join("payload"), &payload);
     assert!(Repository::open(&restored).unwrap().verify(true).is_ok());
     eprintln!(

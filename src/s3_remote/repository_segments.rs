@@ -95,6 +95,16 @@ impl S3Remote {
         id: ObjectId,
         total: &mut u64,
     ) -> io::Result<()> {
+        let (len, reader) = self.repository_segment_reader(id, total)?;
+        repo.pool().put_blob_expected(reader, len, id)?;
+        Ok(())
+    }
+
+    pub(super) fn repository_segment_reader<'a>(
+        &'a self,
+        id: ObjectId,
+        total: &mut u64,
+    ) -> io::Result<(u64, SegmentReader<'a>)> {
         let result = self
             .transport
             .get(&self.repository_segment_key(id)?, MAX_DESCRIPTOR)?
@@ -123,13 +133,12 @@ impl S3Remote {
             parts: parts.into_iter(),
             current: io::Cursor::new(Vec::new()),
         };
-        // The pool verifies the reconstructed native Blob id before publishing.
-        repo.pool().put_blob_expected(reader, len, id)?;
-        Ok(())
+        // Both consumers verify the reconstructed native Blob before publication.
+        Ok((len, reader))
     }
 }
 
-struct SegmentReader<'a> {
+pub(super) struct SegmentReader<'a> {
     remote: &'a S3Remote,
     remaining: u64,
     parts: std::vec::IntoIter<ObjectId>,

@@ -61,3 +61,26 @@ finished. Small clones, existing destinations and ordinary fetch/push keep
 the serial path. On the actual 3,221-object source-history fixture the median
 fresh clone dropped from 10.51 to 5.54 seconds, with identical output and
 physical allocation. [Benchmarks and controls](../../research/exchange/PARALLEL_CLONE.md).
+
+## Export selected remote paths without cloning
+
+`ravel remote export-paths REMOTE --branch main --select docs --select Cargo.toml --into NEW_DIRECTORY`
+pins the exact current native commit of that ref and exports those relative
+paths with their original directory structure. A selected directory includes
+its descendants. It does not fetch Commit ancestry, read omitted Blob
+payloads, or create a partial native repository. Selected paths must exist
+and be materializable under the ordinary mode, depth and path constraints.
+The resulting directory has no native metadata or permissions to write
+remote refs.
+
+On Linux, macOS and Windows a prepared sibling directory is published
+without replacing any occupant. An incomplete staged export is never
+passed off as the requested destination. The same `export-paths` action
+is available with explicitly configured `remote s3`. Its receipt also
+reports native metadata and payload bytes received (not descriptor,
+retry or HTTP overhead). A selected segmented Blob is checked part by part
+and against its complete native identity before publication. The local and
+S3 fixtures remove unselected data and still export the required exact
+bytes; missing or damaged selected data fails closed. The RustFS lane
+exercises both a selected segmented file and a tiny sibling while omitting
+the segmented body.

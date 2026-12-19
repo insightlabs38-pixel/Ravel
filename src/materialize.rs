@@ -231,79 +231,125 @@ impl Repository {
         into: &Path,
         grouped: bool,
     ) -> io::Result<Materialized> {
-        // Each copy independently verifies its payload before installing it.
-        fs::create_dir(into)?;
-        let root = Dir::open_ambient_dir(into, ambient_authority())?;
-        let mut flag = root.open_with(MARKER, OpenOptions::new().write(true).create_new(true))?;
-        flag.write_all(b"Ravel materialization incomplete; do not use partial files.\n")?;
-        flag.into_std().sync_all()?;
-        sync_dir(&root)?;
-        let mut entries = manifest.entries.into_iter().peekable();
-        while let Some((path, entry)) = entries.next() {
-            let (parent, name) = entry_location(&path);
-            let directory = if parent.is_empty() {
-                root.try_clone()?
-            } else {
-                open_parent(root.try_clone()?, parent)?
-            };
-            self.install_materialized(&directory, name, entry)?;
-            if grouped {
-                while entries
-                    .peek()
-                    .is_some_and(|(next, _)| entry_location(next).0 == parent)
-                {
-                    let (next, entry) = entries.next().expect("materialization entry was peeked");
-                    self.install_materialized(&directory, entry_location(&next).1, entry)?;
-                }
-            }
-            // Keep the marker until the last consecutive parent group has been synced.
-            sync_dir(&directory)?;
-        }
-        root.remove_file(MARKER)?;
-        sync_dir(&root)?;
-        #[cfg(unix)]
-        fs::File::open(
-            into.parent()
-                .filter(|path| !path.as_os_str().is_empty())
-                .unwrap_or_else(|| Path::new(".")),
-        )?
-        .sync_all()?;
-        Ok(Materialized {
-            commit: commit.to_string(),
-            files: manifest.files,
-            directories: manifest.directories,
+        write_materialized(commit, manifest, into, grouped, false, |id, file| {
+            self.pool().copy_blob(id, file)
         })
     }
 
-    fn install_materialized(
+    pub(crate) fn materialize_private_paths(
         &self,
-        directory: &Dir,
-        name: &str,
-        entry: (Mode, ObjectId),
-    ) -> io::Result<()> {
-        let (mode, id) = entry;
-        if mode == Mode::Directory {
-            return directory.create_dir(name);
-        }
-        let staged = format!(".ravel-materialize-{}", Uuid::new_v4());
-        let mut file = directory
-            .open_with(&staged, OpenOptions::new().write(true).create_new(true))?
-            .into_std();
-        let install = (|| {
-            self.pool().copy_blob(id, &mut file)?;
-            apply_mode(&file, mode)?;
-            file.sync_all()?;
-            drop(file);
-            directory.hard_link(&staged, directory, name)
-        })();
-        let cleanup = directory.remove_file(staged);
-        install.and(cleanup)?;
-        #[cfg(test)]
-        if std::env::var_os("RAVEL_MATERIALIZE_TEST_CUT").is_some() {
-            std::process::exit(91);
-        }
-        Ok(())
+        commit: ObjectId,
+        paths: &[RepoPath],
+        private: &Path,
+    ) -> io::Result<Materialized> {
+        let root = crate::history::load_commit(self, commit)?.root;
+        materialize_private_paths(
+            commit,
+            root,
+            paths,
+            private,
+            |id| self.pool().get_metadata(id, Kind::Tree),
+            |id, file| self.pool().copy_blob(id, file),
+        )
     }
+}
+
+pub(crate) fn materialize_private_paths(
+    commit: ObjectId,
+    tree: ObjectId,
+    paths: &[RepoPath],
+    private: &Path,
+    tree_reader: impl FnMut(ObjectId) -> io::Result<MetadataObject>,
+    blob_writer: impl FnMut(ObjectId, &mut fs::File) -> io::Result<()>,
+) -> io::Result<Materialized> {
+    let picks = selected_paths(paths)?;
+    let manifest = Manifest::collect_from(tree, Some(&picks), tree_reader)?;
+    write_materialized(commit, manifest, private, true, true, blob_writer)
+}
+
+fn write_materialized(
+    commit: ObjectId,
+    manifest: Manifest,
+    into: &Path,
+    grouped: bool,
+    private_created: bool,
+    mut blob_writer: impl FnMut(ObjectId, &mut fs::File) -> io::Result<()>,
+) -> io::Result<Materialized> {
+    // A remote caller passes a staged, newly allocated root. Ordinary
+    // callers still reserve the final path themselves without replacing it.
+    if !private_created {
+        fs::create_dir(into)?;
+    }
+    let root = Dir::open_ambient_dir(into, ambient_authority())?;
+    let mut flag = root.open_with(MARKER, OpenOptions::new().write(true).create_new(true))?;
+    flag.write_all(b"Ravel materialization incomplete; do not use partial files.\n")?;
+    flag.into_std().sync_all()?;
+    sync_dir(&root)?;
+    let mut entries = manifest.entries.into_iter().peekable();
+    while let Some((path, entry)) = entries.next() {
+        let (parent, name) = entry_location(&path);
+        let directory = if parent.is_empty() {
+            root.try_clone()?
+        } else {
+            open_parent(root.try_clone()?, parent)?
+        };
+        install_materialized(&directory, name, entry, &mut blob_writer)?;
+        if grouped {
+            while entries
+                .peek()
+                .is_some_and(|(next, _)| entry_location(next).0 == parent)
+            {
+                let (next, entry) = entries.next().expect("materialization entry was peeked");
+                install_materialized(&directory, entry_location(&next).1, entry, &mut blob_writer)?;
+            }
+        }
+        // Keep the marker until the last consecutive parent group has been synced.
+        sync_dir(&directory)?;
+    }
+    root.remove_file(MARKER)?;
+    sync_dir(&root)?;
+    #[cfg(unix)]
+    fs::File::open(
+        into.parent()
+            .filter(|path| !path.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new(".")),
+    )?
+    .sync_all()?;
+    Ok(Materialized {
+        commit: commit.to_string(),
+        files: manifest.files,
+        directories: manifest.directories,
+    })
+}
+
+fn install_materialized(
+    directory: &Dir,
+    name: &str,
+    entry: (Mode, ObjectId),
+    blob_writer: &mut impl FnMut(ObjectId, &mut fs::File) -> io::Result<()>,
+) -> io::Result<()> {
+    let (mode, id) = entry;
+    if mode == Mode::Directory {
+        return directory.create_dir(name);
+    }
+    let staged = format!(".ravel-materialize-{}", Uuid::new_v4());
+    let mut file = directory
+        .open_with(&staged, OpenOptions::new().write(true).create_new(true))?
+        .into_std();
+    let install = (|| {
+        blob_writer(id, &mut file)?;
+        apply_mode(&file, mode)?;
+        file.sync_all()?;
+        drop(file);
+        directory.hard_link(&staged, directory, name)
+    })();
+    let cleanup = directory.remove_file(staged);
+    install.and(cleanup)?;
+    #[cfg(test)]
+    if std::env::var_os("RAVEL_MATERIALIZE_TEST_CUT").is_some() {
+        std::process::exit(91);
+    }
+    Ok(())
 }
 
 fn selected_paths(paths: &[RepoPath]) -> io::Result<BTreeSet<String>> {
@@ -331,6 +377,16 @@ impl Manifest {
         tree: ObjectId,
         selection: Option<&BTreeSet<String>>,
     ) -> io::Result<Self> {
+        Self::collect_from(tree, selection, |id| {
+            repo.pool().get_metadata(id, Kind::Tree)
+        })
+    }
+
+    fn collect_from(
+        tree: ObjectId,
+        selection: Option<&BTreeSet<String>>,
+        mut reader: impl FnMut(ObjectId) -> io::Result<MetadataObject>,
+    ) -> io::Result<Self> {
         let mut entries = BTreeMap::new();
         let mut pending = vec![(String::new(), tree, 0u16)];
         let mut files = 0;
@@ -342,7 +398,7 @@ impl Manifest {
             if depth >= 256 {
                 return Err(invalid("snapshot exceeds directory depth"));
             }
-            let MetadataObject::Tree(tree) = repo.pool().get_metadata(tree, Kind::Tree)? else {
+            let MetadataObject::Tree(tree) = reader(tree)? else {
                 return Err(invalid("snapshot root is not a Tree"));
             };
             let mut names = BTreeSet::new();
