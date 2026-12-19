@@ -49,9 +49,47 @@ test "$("$binary" --json --at "$app" query 'ancestors(@)' | json_path query.tota
 "$binary" --at "$project" project init dogfood >/dev/null
 "$binary" --at "$project" project component add app --repo "$app" --mount app >/dev/null
 "$binary" --at "$project" project component add assets --repo "$assets" --mount assets >/dev/null
-snapshot="$("$binary" --json --at "$project" project snapshot create | json_path snapshot.id)"
+pipeline="$("$binary" --json --at "$app" pipeline validate pipeline.toml | json_path pipeline)"
+manifest="$("$binary" --json --at "$project" project manifest | json_path manifest_id)"
+{
+    printf 'required_pipeline = "%s"\n' "$pipeline"
+    "$binary" --at "$project" project manifest
+} >"$home/project.toml"
+"$binary" --at "$project" project apply "$home/project.toml" --expect "$manifest" >/dev/null
+proposal_run() {
+    "$binary" --json --at "$project" pipeline run pipeline.toml --proposal "$1" --component app --trusted-host | json_path run.id
+}
+initial="$("$binary" --json --at "$project" project snapshot prepare | json_path intent.operation)"
+initial_run="$(proposal_run "$initial")"
+"$binary" --at "$project" project snapshot attest "$initial" --run "$initial_run" >/dev/null
+baseline="$("$binary" --json --at "$project" project snapshot resume "$initial" | json_path snapshot.id)"
+
+"$binary" --at "$app" change create update --description 'Update application page' >/dev/null
+"$binary" --at "$assets" change create update --description 'Update shared footer' >/dev/null
+printf '%s\n' '<h1>Ravel verified update</h1>' >"$app/page"
+printf '%s\n' '<p>coordinated assets revision</p>' >"$assets/footer"
+"$binary" --at "$app" change revise update --path page -m 'Update page' --author-name 'Example User' --author-email 'example@example.test' >/dev/null
+"$binary" --at "$assets" change revise update --path footer -m 'Update footer' --author-name 'Example User' --author-email 'example@example.test' >/dev/null
+"$binary" --at "$project" project change-set create coordinated --description 'Exact app and assets revisions' --base "$baseline" --select app=update --select assets=update >/dev/null
+proposal="$("$binary" --json --at "$project" project change-set prepare coordinated | json_path change_set.operation)"
 printf '%s\n' '<h1>uncommitted working edit</h1>' > "$app/page"
-run="$("$binary" --json --at "$project" pipeline run pipeline.toml --snapshot "$snapshot" --component app --trusted-host | json_path run.id)"
+if "$binary" --at "$project" project snapshot resume "$proposal" >"$home/refusal" 2>&1; then
+    printf '%s\n' 'Protected publication unexpectedly accepted a proposal without evidence.' >&2
+    exit 1
+fi
+grep -F 'attest the Run before publishing' "$home/refusal" >/dev/null
+if "$binary" --at "$project" project snapshot attest "$proposal" --run "$initial_run" >"$home/refusal" 2>&1; then
+    printf '%s\n' 'Protected publication unexpectedly accepted the earlier successful Run.' >&2
+    exit 1
+fi
+grep -F 'for this exact Snapshot' "$home/refusal" >/dev/null
+test "$("$binary" --json --at "$project" project snapshot show | json_path snapshot.id)" = "$baseline"
+run="$(proposal_run "$proposal")"
+"$binary" --at "$project" project snapshot attest "$proposal" --run "$run" >/dev/null
+snapshot="$("$binary" --json --at "$project" project snapshot resume "$proposal" | json_path snapshot.id)"
+test "$("$binary" --json --at "$project" project change-set show coordinated | json_path change_set.published)" = "$snapshot"
+test "$snapshot" != "$baseline"
+test "$("$binary" --json --at "$app" query 'ancestors(@)' | json_path query.total)" = 1
 
 port="$(python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1])')"
 "$binary" --at "$project" deploy --project init sample --port "$port" >/dev/null
@@ -71,7 +109,7 @@ fi
 curl -fsS --noproxy '*' --max-time 5 "http://127.0.0.1:$port/" >"$home/served"
 wait "$pid"
 pid=""
-printf '%s\n' '<h1>Ravel verified site</h1>' '<p>exact assets revision</p>' >"$home/expected"
+printf '%s\n' '<h1>Ravel verified update</h1>' '<p>coordinated assets revision</p>' >"$home/expected"
 cmp "$home/expected" "$home/served"
 
 cat > "$home/release.toml" <<'TOML'
