@@ -225,7 +225,8 @@ impl LocalProjectStore {
         project: Uuid,
         branch: &BranchName,
     ) -> io::Result<crate::project_exchange::RemoteProjectInventory> {
-        let (header, snapshot) = self.component_bank_header(project, branch, "Project describe")?;
+        let (header, snapshot) =
+            self.component_bank_header(project, branch, None, "Project describe")?;
         crate::project_exchange::inspect_banked_project(&header, project, snapshot)
     }
 
@@ -234,9 +235,11 @@ impl LocalProjectStore {
         project: Uuid,
         branch: &BranchName,
         name: &str,
+        expected: Option<ObjectId>,
         into: &Path,
     ) -> io::Result<ComponentProjection> {
-        let (header, snapshot) = self.component_bank_header(project, branch, "component clone")?;
+        let (header, snapshot) =
+            self.component_bank_header(project, branch, expected, "component clone")?;
         restore_banked_component(&header, &self.bank(false)?, project, snapshot, name, into)
     }
 
@@ -246,9 +249,11 @@ impl LocalProjectStore {
         branch: &BranchName,
         name: &str,
         paths: &[crate::path::RepoPath],
+        expected: Option<ObjectId>,
         into: &Path,
     ) -> io::Result<ComponentPathExport> {
-        let (header, snapshot) = self.component_bank_header(project, branch, "path export")?;
+        let (header, snapshot) =
+            self.component_bank_header(project, branch, expected, "path export")?;
         let selected = select_banked_component(&header, project, snapshot, name)?;
         let bank = self.bank(false)?;
         export_banked_component_paths(
@@ -264,11 +269,13 @@ impl LocalProjectStore {
         &self,
         project: Uuid,
         branch: &BranchName,
+        expected: Option<ObjectId>,
         operation: &str,
     ) -> io::Result<(Vec<u8>, ObjectId)> {
         let db = self.read_connection()?;
         let head = read_head(&db, project, branch)?
             .ok_or_else(|| missing("filesystem Project ref does not exist"))?;
+        crate::project_exchange::require_remote_project_snapshot(head.snapshot, expected)?;
         if head.storage != Storage::ObjectBank {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
@@ -626,6 +633,22 @@ mod tests {
         let absent = "absent".parse().unwrap();
         assert!(remote.describe_project(project_id, &absent).is_err());
         fs::rename(bank_offline, bank_path).unwrap();
+        let headers = remote_path.join(STORE).join("object-headers");
+        let offline_headers = remote_path.join("headers-offline");
+        fs::rename(&headers, &offline_headers).unwrap();
+        let stale = root.join("stale-selection");
+        let error = remote
+            .clone_project_component_at(project_id, &main, "app", Some(original), &stale)
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        assert!(error.to_string().contains(&selected.to_string()));
+        let paths = ["f".parse().unwrap()];
+        let rejected = remote
+            .export_project_paths_at(project_id, &main, "app", &paths, Some(original), &stale)
+            .unwrap_err();
+        assert_eq!(rejected.kind(), io::ErrorKind::WouldBlock);
+        assert!(!stale.exists());
+        fs::rename(offline_headers, headers).unwrap();
         let unknown = root.join("no-component");
         assert!(
             remote
@@ -652,7 +675,7 @@ mod tests {
         );
         let into = root.join("component-only");
         let receipt = remote
-            .clone_project_component(project_id, &main, "app", &into)
+            .clone_project_component_at(project_id, &main, "app", Some(selected), &into)
             .unwrap();
         assert_eq!(receipt.snapshot, selected.to_string());
         assert_eq!(receipt.repository, app_id);
@@ -676,9 +699,8 @@ mod tests {
 
         fs::remove_file(locate(b"older application")).unwrap();
         let sparse = root.join("selected-files");
-        let paths = ["f".parse().unwrap()];
         let exported = remote
-            .export_project_paths(project_id, &main, "app", &paths, &sparse)
+            .export_project_paths_at(project_id, &main, "app", &paths, Some(selected), &sparse)
             .unwrap();
         assert_eq!(exported.snapshot, selected.to_string());
         assert_eq!(exported.materialized.commit, exact.id.to_string());

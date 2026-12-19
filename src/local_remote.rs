@@ -211,8 +211,19 @@ impl LocalRemote {
         name: &str,
         into: &Path,
     ) -> io::Result<crate::project_exchange::ComponentProjection> {
-        crate::local_project_remote::LocalProjectStore::open(&self.root)
-            .clone_component(project, branch, name, into)
+        self.clone_project_component_at(project, branch, name, None, into)
+    }
+
+    /// Clone only if the observed ref matches the optional exact Snapshot.
+    pub fn clone_project_component_at(
+        &self,
+        project: uuid::Uuid,
+        branch: &BranchName,
+        name: &str,
+        expected: Option<ObjectId>,
+        into: &Path,
+    ) -> io::Result<crate::project_exchange::ComponentProjection> {
+        LocalProjectStore::open(&self.root).clone_component(project, branch, name, expected, into)
     }
 
     /// Export only the selected working files of one exact published component.
@@ -224,8 +235,21 @@ impl LocalRemote {
         paths: &[crate::path::RepoPath],
         into: &Path,
     ) -> io::Result<crate::project_exchange::ComponentPathExport> {
+        self.export_project_paths_at(project, branch, name, paths, None, into)
+    }
+
+    /// Export only if the observed ref matches the optional exact Snapshot.
+    pub fn export_project_paths_at(
+        &self,
+        project: uuid::Uuid,
+        branch: &BranchName,
+        name: &str,
+        paths: &[crate::path::RepoPath],
+        expected: Option<ObjectId>,
+        into: &Path,
+    ) -> io::Result<crate::project_exchange::ComponentPathExport> {
         LocalProjectStore::open(&self.root)
-            .export_component_paths(project, branch, name, paths, into)
+            .export_component_paths(project, branch, name, paths, expected, into)
     }
 
     pub fn clone_project(

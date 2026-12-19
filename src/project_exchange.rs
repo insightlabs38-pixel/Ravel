@@ -601,6 +601,19 @@ pub(crate) fn verify_project_bank_header(
     checked_bank_header(data, project, snapshot).map(|_| ())
 }
 
+pub(crate) fn require_remote_project_snapshot(
+    actual: ObjectId,
+    expected: Option<ObjectId>,
+) -> io::Result<()> {
+    if let Some(expected) = expected.filter(|expected| *expected != actual) {
+        return Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            format!("remote Project ref points to Snapshot {actual}, expected {expected}"),
+        ));
+    }
+    Ok(())
+}
+
 /// Metadata verified from a published object-bank head; no component objects are read.
 #[derive(Debug, Serialize)]
 pub struct RemoteProjectInventory {

@@ -31,3 +31,18 @@ refused; restoring the original header restored the identical receipt.
 Legacy whole-archive refs still restore normally but must first be
 republished in object-bank form for inspection.
 [Receipt](../../research/exchange/PROJECT_BANK_DESCRIBE.json).
+
+Use the reported Snapshot with `--expect-snapshot EXACT_ID` on
+`project-clone-component` or `project-export-paths`. If the named ref
+has advanced before the operation observes it, Ravel refuses before
+reading the bank header or creating an output directory. If it matches,
+the operation is bound to that observed immutable Snapshot. Omitting
+the flag explicitly selects the named ref as it is observed for the
+operation. It does not silently select an older historical Snapshot.
+
+The moving-ref fixture published a fast-forward after creating a real
+355-commit donor. While the new header was deliberately unavailable,
+stale selections were rejected without creating a target. After
+restoring the header, matching guards completed exact path export and
+a deeply verified independent component clone.
+[Receipt](../../research/exchange/PROJECT_BANK_EXPECT_SNAPSHOT.json).

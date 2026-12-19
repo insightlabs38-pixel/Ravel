@@ -778,10 +778,40 @@ fn real_s3_component_projection_recovers_selected_small_or_segmented_repo() {
     assert_eq!(inventory["components"][1]["name"], "assets");
     assert_eq!(inventory["components"][1]["commit"], asset_tip.to_string());
 
+    let stale = temp.path().join("stale-projection");
+    let error = remote
+        .clone_project_component_at(
+            project.info().id,
+            &branch,
+            "app",
+            Some(snapshot.content),
+            &stale,
+        )
+        .unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
+    let error = remote
+        .export_project_paths_at(
+            project.info().id,
+            &branch,
+            "app",
+            &["app".parse().unwrap()],
+            Some(snapshot.content),
+            &stale,
+        )
+        .unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
+    assert!(!stale.exists());
+
     let began = Instant::now();
     let app_out = temp.path().join("application-only");
     let projected = remote
-        .clone_project_component(project.info().id, &branch, "app", &app_out)
+        .clone_project_component_at(
+            project.info().id,
+            &branch,
+            "app",
+            Some(snapshot.id),
+            &app_out,
+        )
         .unwrap();
     let app_ms = began.elapsed().as_millis();
     assert_eq!(projected.commit, latest.to_string());
@@ -822,6 +852,8 @@ fn real_s3_component_projection_recovers_selected_small_or_segmented_repo() {
             "app",
             "--select",
             "app",
+            "--expect-snapshot",
+            &snapshot.id.to_string(),
             "--into",
         ])
         .arg(&sparse_app)

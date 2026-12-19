@@ -55,6 +55,9 @@ pub(super) enum RemoteCommand {
         branch: BranchName,
         #[arg(long)]
         component: String,
+        /// Refuse before reading objects if the named Project ref has advanced.
+        #[arg(long)]
+        expect_snapshot: Option<ObjectId>,
         #[arg(long)]
         into: PathBuf,
     },
@@ -69,6 +72,9 @@ pub(super) enum RemoteCommand {
         component: String,
         #[arg(long = "select", required = true)]
         paths: Vec<ravel::path::RepoPath>,
+        /// Refuse before reading objects if the named Project ref has advanced.
+        #[arg(long)]
+        expect_snapshot: Option<ObjectId>,
         #[arg(long)]
         into: PathBuf,
     },
@@ -175,9 +181,10 @@ pub(super) fn run(cli: &crate::Cli, c: &RemoteCommand) -> io::Result<()> {
             project,
             branch,
             component,
+            expect_snapshot,
             into,
         } => {
-            json!({"schema":1,"projection":LocalRemote::open(path)?.clone_project_component(*project,branch,component,into)?})
+            json!({"schema":1,"projection":LocalRemote::open(path)?.clone_project_component_at(*project,branch,component,*expect_snapshot,into)?})
         }
         RemoteCommand::ProjectExportPaths {
             path,
@@ -185,9 +192,10 @@ pub(super) fn run(cli: &crate::Cli, c: &RemoteCommand) -> io::Result<()> {
             branch,
             component,
             paths,
+            expect_snapshot,
             into,
         } => {
-            json!({"schema":1,"export":LocalRemote::open(path)?.export_project_paths(*project,branch,component,paths,into)?})
+            json!({"schema":1,"export":LocalRemote::open(path)?.export_project_paths_at(*project,branch,component,paths,*expect_snapshot,into)?})
         }
         RemoteCommand::ProjectRefs { path, project } => {
             json!({"schema":1,"project_refs":LocalRemote::open(path)?.project_refs(*project)?})
@@ -359,6 +367,9 @@ enum S3Command {
         branch: BranchName,
         #[arg(long)]
         component: String,
+        /// Refuse before reading objects if the named Project ref has advanced.
+        #[arg(long)]
+        expect_snapshot: Option<ObjectId>,
         #[arg(long)]
         into: PathBuf,
     },
@@ -372,6 +383,9 @@ enum S3Command {
         component: String,
         #[arg(long = "select", required = true)]
         paths: Vec<ravel::path::RepoPath>,
+        /// Refuse before reading objects if the named Project ref has advanced.
+        #[arg(long)]
+        expect_snapshot: Option<ObjectId>,
         #[arg(long)]
         into: PathBuf,
     },
@@ -473,19 +487,27 @@ fn s3(cli: &crate::Cli, args: &S3Args) -> io::Result<serde_json::Value> {
             project,
             branch,
             component,
+            expect_snapshot,
             into,
         } => {
-            json!({"schema":1,"projection":remote.clone_project_component(*project,branch,component,into)?})
+            json!({"schema":1,"projection":remote.clone_project_component_at(*project,branch,component,*expect_snapshot,into)?})
         }
         S3Command::ProjectExportPaths {
             project,
             branch,
             component,
             paths,
+            expect_snapshot,
             into,
         } => {
-            let (export, object_bytes, descriptor_bytes) =
-                remote.export_project_paths(*project, branch, component, paths, into)?;
+            let (export, object_bytes, descriptor_bytes) = remote.export_project_paths_at(
+                *project,
+                branch,
+                component,
+                paths,
+                *expect_snapshot,
+                into,
+            )?;
             json!({"schema":1,"export":export,
                 "transferred_object_bytes":object_bytes,
                 "transferred_descriptor_bytes":descriptor_bytes})

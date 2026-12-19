@@ -671,20 +671,33 @@ impl S3Remote {
         Ok((descriptor, raw.bytes.len()))
     }
 
+    fn selected_bank_head(
+        &self,
+        project: Uuid,
+        reference: &BranchName,
+        expected: Option<ObjectId>,
+        operation: &str,
+    ) -> io::Result<(ObjectId, ObjectId)> {
+        let (head, _) = self
+            .read_project_ref(project, reference)?
+            .ok_or_else(|| missing("S3 Project ref does not exist"))?;
+        let snapshot = head.snapshot.parse().map_err(io::Error::other)?;
+        crate::project_exchange::require_remote_project_snapshot(snapshot, expected)?;
+        let bank = head.bank.ok_or_else(|| io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!("{operation} requires an object-bank ref; republish the exact Snapshot to migrate its legacy archive"),
+        ))?.parse().map_err(io::Error::other)?;
+        Ok((snapshot, bank))
+    }
+
     /// Verify the exact Project head metadata without downloading component objects.
     pub fn describe_project(
         &self,
         project: Uuid,
         reference: &BranchName,
     ) -> io::Result<crate::project_exchange::RemoteProjectInventory> {
-        let (head, _) = self
-            .read_project_ref(project, reference)?
-            .ok_or_else(|| missing("S3 Project ref does not exist"))?;
-        let snapshot = head.snapshot.parse().map_err(io::Error::other)?;
-        let bank = head.bank.ok_or_else(|| io::Error::new(
-            io::ErrorKind::Unsupported,
-            "Project describe requires an object-bank ref; republish the exact Snapshot to migrate its legacy archive",
-        ))?.parse().map_err(io::Error::other)?;
+        let (snapshot, bank) =
+            self.selected_bank_head(project, reference, None, "Project describe")?;
         let (descriptor, _) = self.load_bank_descriptor(bank, project, snapshot)?;
         crate::project_exchange::inspect_banked_project(
             descriptor.header.as_bytes(),
@@ -703,16 +716,23 @@ impl S3Remote {
         paths: &[crate::path::RepoPath],
         into: &Path,
     ) -> io::Result<(ComponentPathExport, u64, usize)> {
+        self.export_project_paths_at(project, reference, name, paths, None, into)
+    }
+
+    /// Export selected paths only when the observed ref matches the optional Snapshot.
+    pub fn export_project_paths_at(
+        &self,
+        project: Uuid,
+        reference: &BranchName,
+        name: &str,
+        paths: &[crate::path::RepoPath],
+        expected: Option<ObjectId>,
+        into: &Path,
+    ) -> io::Result<(ComponentPathExport, u64, usize)> {
         use crate::object::blob_hasher;
         use std::io::Write;
-        let (head, _) = self
-            .read_project_ref(project, reference)?
-            .ok_or_else(|| missing("S3 Project ref does not exist"))?;
-        let snapshot = head.snapshot.parse().map_err(io::Error::other)?;
-        let bank = head.bank.ok_or_else(|| io::Error::new(
-            io::ErrorKind::Unsupported,
-            "path export requires an object-bank ref; republish the exact Snapshot to migrate its legacy archive",
-        ))?.parse().map_err(io::Error::other)?;
+        let (snapshot, bank) =
+            self.selected_bank_head(project, reference, expected, "path export")?;
         let (descriptor, descriptor_bytes) = self.load_bank_descriptor(bank, project, snapshot)?;
         let selected =
             select_banked_component(descriptor.header.as_bytes(), project, snapshot, name)?;
@@ -790,14 +810,20 @@ impl S3Remote {
         name: &str,
         into: &Path,
     ) -> io::Result<ComponentProjection> {
-        let (head, _) = self
-            .read_project_ref(project, reference)?
-            .ok_or_else(|| missing("S3 Project ref does not exist"))?;
-        let snapshot = head.snapshot.parse().map_err(io::Error::other)?;
-        let bank = head.bank.ok_or_else(|| io::Error::new(
-            io::ErrorKind::Unsupported,
-            "component clone requires an object-bank ref; republish the exact Snapshot to migrate its legacy archive",
-        ))?.parse().map_err(io::Error::other)?;
+        self.clone_project_component_at(project, reference, name, None, into)
+    }
+
+    /// Clone one component only when the observed ref matches the optional Snapshot.
+    pub fn clone_project_component_at(
+        &self,
+        project: Uuid,
+        reference: &BranchName,
+        name: &str,
+        expected: Option<ObjectId>,
+        into: &Path,
+    ) -> io::Result<ComponentProjection> {
+        let (snapshot, bank) =
+            self.selected_bank_head(project, reference, expected, "component clone")?;
         let (descriptor, _) = self.decode_bank_descriptor(bank)?;
         let mut rows = BTreeMap::new();
         descriptor.validate(project, snapshot, |id, _, row| {

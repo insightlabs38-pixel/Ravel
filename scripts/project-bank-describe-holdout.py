@@ -4,12 +4,15 @@ import hashlib
 import json
 from pathlib import Path
 import shutil
+import sqlite3
+import uuid
 import subprocess
 import sys
 import tempfile
 
 tool, source, scratch, opaque = [Path(x).resolve(strict=True) for x in sys.argv[1:5]]
 revision = sys.argv[5]
+check_move = len(sys.argv) == 7 and sys.argv[6] == "--moving-ref"
 
 
 def call(at, *args, error=None, machine=True):
@@ -52,9 +55,26 @@ with tempfile.TemporaryDirectory(dir=scratch, prefix="ravel-bank-inventory-") as
     snapshot = call(project, "project", "snapshot", "create")["snapshot"]
     call(root, "remote", "init", str(remote))
     call(project, "remote", "project-push", str(remote), "--branch", "published")
-    headers = list((remote / "projects-v1/object-headers").iterdir())
-    assert len(headers) == 1 and headers[0].is_file()
-    header = headers[0]
+    previous = snapshot["id"]
+    if check_move:
+        (native / "described-head.txt").write_text("exact new Project selection\n")
+        call(native, "add", "described-head.txt")
+        call(native, "commit", "-m", "Advance the published selection", "--author-name", "Fixture",
+             "--author-email", "fixture@example.test")
+        app_tip = call(native, "show", "@")
+        snapshot = call(project, "project", "snapshot", "create", "--expect", previous,
+                        "--pin", "app=@")["snapshot"]
+        assert snapshot["id"] != previous
+        call(project, "remote", "project-push", str(remote), "--branch", "published", "--expect", previous)
+    catalog = (remote / "projects-v1/state.sqlite").as_uri() + "?mode=ro"
+    with sqlite3.connect(catalog, uri=True) as db:
+        identity, digest = db.execute(
+            "SELECT snapshot, archive FROM project_refs WHERE project=? AND name=?",
+            (uuid.UUID(snapshot["project"]).bytes, "published"),
+        ).fetchone()
+    db.close()
+    assert identity.hex() == snapshot["id"]
+    header = remote / "projects-v1/object-headers" / digest.hex()
     header_bytes = header.read_bytes()
     bank = remote / "projects-v1/object-bank"
     objects_offline = root / "offline-objects"
@@ -88,11 +108,38 @@ with tempfile.TemporaryDirectory(dir=scratch, prefix="ravel-bank-inventory-") as
     assert call(root, *args) == description
     assert not bank.exists()
 
+    if check_move:
+        objects_offline.rename(bank)
+        hidden_header = root / "absent-current-header"
+        header.rename(hidden_header)
+        refuse = root / "requires-earlier"
+        named = (str(remote), "--project", snapshot["project"], "--branch", "published",
+                 "--component", "app")
+        for command, extra in [
+            ("project-clone-component", ()),
+            ("project-export-paths", ("--select", "described-head.txt")),
+        ]:
+            call(root, "remote", command, *named, *extra, "--expect-snapshot", previous,
+                 "--into", str(refuse), error=b"expected")
+            assert not refuse.exists()
+        hidden_header.rename(header)
+        exact = root / "exact-export"
+        export = call(root, "remote", "project-export-paths", *named, "--select", "described-head.txt",
+                      "--expect-snapshot", snapshot["id"], "--into", str(exact))["export"]
+        assert export["snapshot"] == snapshot["id"]
+        assert (exact / "described-head.txt").read_text() == "exact new Project selection\n"
+        projection = root / "exact-clone"
+        cloned = call(root, "remote", "project-clone-component", *named, "--expect-snapshot",
+                      snapshot["id"], "--into", str(projection))["projection"]
+        assert cloned["snapshot"] == snapshot["id"] and cloned["commit"] == app_tip["id"]
+        assert call(projection, "verify", "--deep")["verification"]["objects"]["commits"] == source_stats["commits"] + 1
+
     print(json.dumps({"git_source": revision, "native_commits": source_stats["commits"],
                       "exact_manifest": inventory["manifest"], "component_count": len(rows),
                       "head": inventory["snapshot"], "header_bytes": len(header_bytes),
                       "asset_bytes_not_loaded": opaque.stat().st_size,
                       "same_descriptor_after_restore": True,
+                      "moving_ref_guard_checked": check_move,
                       "exact_inventory_sha256": hashlib.sha256(json.dumps(
                           inventory, sort_keys=True).encode()).hexdigest(),
                       "origins_and_object_bank_offline": True}, sort_keys=True))
