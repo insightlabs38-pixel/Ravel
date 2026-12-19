@@ -8,7 +8,7 @@ use crate::{
     repository::{Repository, database, sql_error},
     selector::{Revision, resolve},
     text_diff::{EditKind, TextKind, compare_lines},
-    transition::Files,
+    transition::{Files, ordered_files},
     workspace::active_branch,
 };
 use serde::Serialize;
@@ -20,6 +20,40 @@ use std::{
 type Node = (Mode, ObjectId);
 type Combined = Result<(Node, Option<Vec<u8>>), ConflictKind>;
 const MERGE_SYNTHESIS_LIMIT: usize = 32 << 20;
+
+type ThreeNodes = (Option<Node>, Option<Node>, Option<Node>);
+
+fn merge_paths<'a>(
+    base: &'a Files,
+    ours: &'a Files,
+    theirs: &'a Files,
+) -> impl Iterator<Item = (&'a RepoPath, ThreeNodes)> {
+    let mut a = base.iter().peekable();
+    let mut b = ours.iter().peekable();
+    let mut c = theirs.iter().peekable();
+    std::iter::from_fn(move || {
+        let ap = a.peek().map(|&(name, _)| name);
+        let bp = b.peek().map(|&(name, _)| name);
+        let cp = c.peek().map(|&(name, _)| name);
+        let path = [ap, bp, cp].into_iter().flatten().min()?;
+        let base = if ap == Some(path) {
+            a.next().map(|(_, value)| *value)
+        } else {
+            None
+        };
+        let ours = if bp == Some(path) {
+            b.next().map(|(_, value)| *value)
+        } else {
+            None
+        };
+        let theirs = if cp == Some(path) {
+            c.next().map(|(_, value)| *value)
+        } else {
+            None
+        };
+        Some((path, (base, ours, theirs)))
+    })
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -142,16 +176,14 @@ impl Repository {
             },
             &before,
         )?;
-        let keys: BTreeSet<_> = before.keys().chain(plan.files.keys()).collect();
         let unresolved: BTreeSet<_> = plan
             .conflicts
             .iter()
             .map(|conflict| &conflict.path)
             .collect();
-        let changed = keys
-            .into_iter()
-            .filter(|path| !unresolved.contains(path) && before.get(*path) != plan.files.get(*path))
-            .cloned()
+        let changed = ordered_files(&before, &plan.files)
+            .filter(|(path, old, new)| old != new && !unresolved.contains(path))
+            .map(|(path, _, _)| path.clone())
             .collect();
         Ok(CherryPickPlan { plan, changed })
     }
@@ -351,21 +383,24 @@ impl Repository {
         self.three_way_plan(plan, &our_files)
     }
 
-    fn three_way_plan(&self, mut plan: MergePlan, our_files: &Files) -> io::Result<MergePlan> {
+    fn three_way_plan(&self, plan: MergePlan, our_files: &Files) -> io::Result<MergePlan> {
         let base_files = self.tree_files(plan.base)?;
         let their_files = self.tree_files(Some(plan.theirs))?;
-        let keys: BTreeSet<_> = base_files
-            .keys()
-            .chain(our_files.keys())
-            .chain(their_files.keys())
-            .collect();
+        self.three_way_nodes(
+            plan,
+            our_files,
+            merge_paths(&base_files, our_files, &their_files),
+        )
+    }
+
+    fn three_way_nodes<'a>(
+        &self,
+        mut plan: MergePlan,
+        our_files: &Files,
+        nodes: impl IntoIterator<Item = (&'a RepoPath, ThreeNodes)>,
+    ) -> io::Result<MergePlan> {
         let mut synthesized = 0;
-        for path in keys {
-            let versions = (
-                base_files.get(path).copied(),
-                our_files.get(path).copied(),
-                their_files.get(path).copied(),
-            );
+        for (path, versions) in nodes {
             let (base, ours, theirs) = versions;
             if let Some(choice) = three_way(base, ours, theirs) {
                 if let Some(node) = choice {
@@ -723,5 +758,153 @@ mod tests {
         assert!(combine_text(b"a\n", b"b\na\n", b"c\na\n").is_none());
         assert!(combine_text(b"a\nb\n", b"a\nB\n", b"a\nC\n").is_none());
         assert!(combine_text(b"a\0b", b"c\0b", b"a\0d").is_none());
+    }
+}
+
+#[cfg(test)]
+mod merge_scan_tests {
+    use super::*;
+    use std::{hint::black_box, time::Instant};
+
+    fn node(repo: &Repository, bytes: &[u8]) -> Node {
+        (
+            Mode::File,
+            repo.pool().put_blob(bytes, bytes.len() as u64).unwrap(),
+        )
+    }
+
+    fn seed() -> MergePlan {
+        MergePlan {
+            branch: "main".parse().unwrap(),
+            ours: None,
+            theirs: ObjectId([0; 32]),
+            base: None,
+            kind: MergeKind::ThreeWay,
+            files: Files::new(),
+            synthesized: BTreeMap::new(),
+            conflicts: Vec::new(),
+        }
+    }
+
+    fn legacy(repo: &Repository, base: &Files, ours: &Files, theirs: &Files) -> MergePlan {
+        let paths: BTreeSet<_> = base
+            .keys()
+            .chain(ours.keys())
+            .chain(theirs.keys())
+            .collect();
+        repo.three_way_nodes(
+            seed(),
+            ours,
+            paths.into_iter().map(|path| {
+                (
+                    path,
+                    (
+                        base.get(path).copied(),
+                        ours.get(path).copied(),
+                        theirs.get(path).copied(),
+                    ),
+                )
+            }),
+        )
+        .unwrap()
+    }
+    fn invoke(repo: &Repository, base: &Files, ours: &Files, theirs: &Files) -> MergePlan {
+        repo.three_way_nodes(seed(), ours, merge_paths(base, ours, theirs))
+            .unwrap()
+    }
+
+    fn exact(before: &MergePlan, after: &MergePlan) {
+        assert_eq!(before.files, after.files);
+        assert_eq!(before.conflicts, after.conflicts);
+        assert_eq!(before.synthesized, after.synthesized);
+    }
+
+    #[test]
+    fn ordered_merge_matches_reference_for_disjoint_paths_modes_and_content_conflicts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = Repository::initialize(tmp.path()).unwrap();
+        let old = node(&repo, b"first\nsecond\nthird\n");
+        let a = node(&repo, b"left\nsecond\nthird\n");
+        let b = node(&repo, b"right\nsecond\nthird\n");
+        let c = node(&repo, b"first\nsecond\nlast\n");
+        let rows = |items: &[(&str, Node)]| {
+            items
+                .iter()
+                .map(|(path, node)| (path.parse().unwrap(), *node))
+                .collect::<Files>()
+        };
+        let base = rows(&[("a", old), ("b", old), ("c", old), ("gone", old)]);
+        let ours = rows(&[
+            ("a", a),
+            ("b", a),
+            ("c", (Mode::Executable, old.1)),
+            ("left", a),
+        ]);
+        let theirs = rows(&[("a", b), ("b", c), ("c", c), ("gone", b), ("right", c)]);
+        let result = invoke(&repo, &base, &ours, &theirs);
+        exact(&legacy(&repo, &base, &ours, &theirs), &result);
+        assert_eq!(
+            result
+                .conflicts
+                .iter()
+                .map(|c| c.path.as_str())
+                .collect::<Vec<_>>(),
+            ["a", "gone"]
+        );
+        assert_eq!(result.synthesized["b"], b"left\nsecond\nlast\n");
+        assert_eq!(result.files["c"].0, Mode::Executable);
+    }
+
+    #[test]
+    #[ignore = "ordered Project replay and immutable merge planner A/B"]
+    fn ordered_merge_comparison() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = Repository::initialize(tmp.path()).unwrap();
+        let old = node(&repo, b"first\nsecond\nthird\n");
+        let a = node(&repo, b"left\nsecond\nthird\n");
+        let b = node(&repo, b"first\nsecond\nright\n");
+        let base: Files = (0..32_768usize)
+            .map(|i| {
+                (
+                    format!("src/deep/group-{}/data-{i:05}", i / 64)
+                        .parse()
+                        .unwrap(),
+                    old,
+                )
+            })
+            .collect();
+        for changed in [false, true] {
+            let mut ours = base.clone();
+            let mut theirs = base.clone();
+            if changed {
+                for (_, entry) in ours.iter_mut().step_by(128) {
+                    *entry = a;
+                }
+                for (_, entry) in theirs.iter_mut().skip(64).step_by(128) {
+                    *entry = b;
+                }
+            }
+            let reference = legacy(&repo, &base, &ours, &theirs);
+            for n in 0..8 {
+                let measure = |stock| {
+                    let t = Instant::now();
+                    let v = black_box(if stock {
+                        legacy(&repo, &base, &ours, &theirs)
+                    } else {
+                        invoke(&repo, &base, &ours, &theirs)
+                    });
+                    let us = t.elapsed().as_micros();
+                    exact(&reference, &v);
+                    us
+                };
+                let (a, b) = if n % 2 == 0 {
+                    (measure(true), measure(false))
+                } else {
+                    let b = measure(false);
+                    (measure(true), b)
+                };
+                println!("{changed},{n},{},{a},{b}", base.len());
+            }
+        }
     }
 }
