@@ -27,7 +27,7 @@ struct AdvanceEvidence {
     merge: Option<Uuid>,
     reversal: Option<(Uuid, OperationKind)>,
     replay: Option<(crate::replay::ReplaySource, crate::replay::ReplayChoices)>,
-    rebase: Option<crate::rebase::Recipe>,
+    rebase: Option<crate::rebase::BuiltRecipe>,
 }
 
 impl Repository {
@@ -102,7 +102,7 @@ impl Repository {
         origin: &BranchName,
         old_tip: ObjectId,
         new_tip: ObjectId,
-        recipe: crate::rebase::Recipe,
+        recipe: crate::rebase::BuiltRecipe,
     ) -> io::Result<Uuid> {
         let _worktree = self.lock_worktree(true)?;
         self.record_advance_with(
@@ -151,9 +151,10 @@ impl Repository {
             ));
         }
         tx.commit().map_err(sql_error)?;
-        if let Some(recipe) = &rebase {
-            self.verify_rebase_recipe(origin, old_tip, new_tip, recipe)?;
-        } else {
+        let rebase = rebase
+            .map(|built| built.into_recipe(old_tip, new_tip))
+            .transpose()?;
+        if rebase.is_none() {
             self.verify_commit_closure(new_tip)?;
             if let Some(old) = old_tip {
                 if self.commit_merge_bases(old, new_tip)?.as_slice() != [old] {

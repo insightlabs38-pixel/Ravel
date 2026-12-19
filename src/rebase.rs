@@ -42,6 +42,17 @@ pub struct PreparedRebase {
     pub receipt: Recipe,
 }
 
+/// The in-process stack planner derived each step from exact checked inputs
+/// and verified the final closure. A decoded journal can never make this type.
+pub(crate) struct BuiltRecipe(Recipe);
+
+impl BuiltRecipe {
+    pub(crate) fn into_recipe(self, old: Option<ObjectId>, new: ObjectId) -> io::Result<Recipe> {
+        self.0.check_binding(old, new)?;
+        Ok(self.0)
+    }
+}
+
 fn decode_id(s: &str) -> io::Result<ObjectId> {
     s.parse().map_err(io::Error::other)
 }
@@ -109,8 +120,12 @@ impl Repository {
                 })
                 .collect::<io::Result<_>>()?,
         };
+        receipt.check_binding(Some(source), planned.head)?;
+        if self.commit_merge_bases(source, planned.head)?.as_slice() == [source] {
+            return invalid("the result is not an active-branch history rewrite");
+        }
         let operation =
-            self.record_rebase_intent(&branch, source, planned.head, receipt.clone())?;
+            self.record_rebase_intent(&branch, source, planned.head, BuiltRecipe(receipt.clone()))?;
         Ok(PreparedRebase { operation, receipt })
     }
 

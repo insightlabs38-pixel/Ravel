@@ -22,3 +22,22 @@ cost sources; keep the evidence and measure each candidate independently.
 
 `python3 scripts/active-rebase-holdout.py RAVEL RAVEL_GIT SOURCE_REV EXT4_SCRATCH`.
 [Raw pairs](ACTIVE_REBASE_GIT_EXT4.csv) and [inputs](ACTIVE_REBASE_GIT_EXT4.meta).
+
+### Reuse the freshly built receipt, not a recovered proof
+
+A private typed value now conveys a successfully checked, unpublished
+stack to initial journal creation. The planner verified original inputs,
+every proposed delta and the final native closure. A deserialized recipe
+cannot acquire that type. The executor still independently verifies every
+recorded delta and checks the exact branch and journal when applying or
+resuming any file change.
+
+Six rotations through all orders of Git, baseline native, and the candidate
+kept the same final digest in each cohort. Two-commit native median wall
+fell 388→315 ms (5/6) and CPU 285→220 ms (5/6). Twelve-commit native CPU fell
+448→403 ms, but wall was noisy (1,211→1,238 ms, candidate faster in 4/6).
+This does not establish a longer-stack wall-time gain or Git parity.
+The Project integration test also proves an already-published Snapshot
+keeps its exact old component pin when its repository branch is rebased.
+
+[Rotated rows](ACTIVE_REBASE_PROOF_REUSE_EXT4.csv) and [binary IDs](ACTIVE_REBASE_PROOF_REUSE_EXT4.meta).

@@ -216,3 +216,115 @@ fn rebase_conflicts_refuse_before_publication_and_require_exact_per_source_choic
     );
     repo.verify(true).unwrap();
 }
+
+#[test]
+fn existing_project_snapshots_keep_exact_native_pins_through_active_rebase() {
+    use ravel::{
+        project::{ComponentSpec, Project},
+        selector::Revision,
+        snapshots::SnapshotSelector,
+    };
+    use std::collections::BTreeMap;
+    let t = tempfile::tempdir().unwrap();
+    let folder = |name| {
+        let path = t.path().join(name);
+        fs::create_dir(&path).unwrap();
+        path
+    };
+    let app_dir = folder("application");
+    let lib_dir = folder("dependency");
+    let project_dir = folder("composition");
+    let app = Repository::initialize(&app_dir).unwrap();
+    let lib = Repository::initialize(&lib_dir).unwrap();
+    let base = commit(&app, "foundation", b"published base\n", b"base");
+    success(call(&app_dir, &["branch", "upstream"]));
+    let old = commit(&app, "feature", b"topic version\n", b"topic");
+    success(call(&app_dir, &["switch", "upstream"]));
+    let onto = commit(&app, "new-upstream", b"independent upstream\n", b"upstream");
+    success(call(&app_dir, &["switch", "main"]));
+    let library = commit(&lib, "api", b"exact dependency\n", b"dependency");
+    let project = Project::initialize(&project_dir, "rebase-dogfood").unwrap();
+    for (repo, name) in [(&app, "app"), (&lib, "lib")] {
+        project
+            .add_component(
+                repo,
+                ComponentSpec {
+                    name: name.into(),
+                    mount: name.into(),
+                    role: "source".into(),
+                    requires: vec![],
+                },
+            )
+            .unwrap();
+    }
+    let main = "main".parse().unwrap();
+    let prepared = project
+        .prepare_snapshot(&main, None, &BTreeMap::new())
+        .unwrap();
+    let before = project.resume_snapshot(prepared.operation).unwrap();
+    let base = base.to_string();
+    let mut args = vec!["rebase", "--base", &base, "--onto", "branch:upstream"];
+    args.extend_from_slice(ACTOR);
+    let receipt = success(call(&app_dir, &args));
+    let new: ObjectId = receipt["rebase"]["head"].as_str().unwrap().parse().unwrap();
+    assert_ne!(old, new);
+    assert_eq!(
+        app.read_branch(&"upstream".parse().unwrap()).unwrap(),
+        Some(onto)
+    );
+    assert_eq!(project.snapshot_ref(&main).unwrap(), Some(before.id));
+    let kept = project
+        .resolve_snapshot(&SnapshotSelector::Id(before.id))
+        .unwrap();
+    assert!(
+        kept.pins
+            .iter()
+            .any(|pin| pin.repository == app.info().id && pin.commit == old)
+    );
+    assert!(
+        kept.pins
+            .iter()
+            .any(|pin| pin.repository == lib.info().id && pin.commit == library)
+    );
+
+    let prepared = project
+        .prepare_snapshot(
+            &main,
+            Some(before.id),
+            &BTreeMap::from([("app".to_owned(), Revision::Current)]),
+        )
+        .unwrap();
+    let after = project.resume_snapshot(prepared.operation).unwrap();
+    assert!(
+        after
+            .pins
+            .iter()
+            .any(|pin| pin.repository == app.info().id && pin.commit == new)
+    );
+    assert!(
+        after
+            .pins
+            .iter()
+            .any(|pin| pin.repository == lib.info().id && pin.commit == library)
+    );
+    let old_files = t.path().join("old-exact");
+    let new_files = t.path().join("new-exact");
+    project
+        .materialize_snapshot(&SnapshotSelector::Id(before.id), &old_files)
+        .unwrap();
+    project
+        .materialize_snapshot(&SnapshotSelector::Id(after.id), &new_files)
+        .unwrap();
+    assert!(!old_files.join("app/new-upstream").exists());
+    assert_eq!(
+        fs::read(new_files.join("app/new-upstream")).unwrap(),
+        b"independent upstream\n"
+    );
+    for path in ["app/feature", "lib/api"] {
+        assert_eq!(
+            fs::read(old_files.join(path)).unwrap(),
+            fs::read(new_files.join(path)).unwrap()
+        );
+    }
+    assert_eq!(project.verify_published_refs(true).unwrap().snapshots, 2);
+}
