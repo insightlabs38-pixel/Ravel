@@ -93,6 +93,12 @@ fn unavailable_or_replaced_shared_pool_never_falls_back_to_private_storage() {
     let alternate = SharedPool::initialize(&pool_root).unwrap();
     assert_ne!(alternate.id(), pool.id());
     assert!(Repository::open(&repo).is_err());
+    assert!(
+        pool.audit(false)
+            .unwrap_err()
+            .to_string()
+            .contains("different pool")
+    );
     fs::rename(&pool_root, t.path().join("other")).unwrap();
     fs::rename(away, pool_root).unwrap();
     assert_eq!(Repository::open(&repo).unwrap().info().pool_id, pool.id());
@@ -155,4 +161,7 @@ fn shared_pool_inventory_never_counts_objects_through_filesystem_links() {
     assert_eq!(report.physical_objects, 0);
     assert_eq!(report.object_file_bytes, 0);
     assert!(report.objects_unseen_in_observed_roots.is_none());
+    fs::rename(&objects, t.path().join("prior-objects")).unwrap();
+    symlink(t.path().join("unrelated"), objects).unwrap();
+    assert!(pool.audit(false).is_err());
 }

@@ -6,6 +6,13 @@ use crate::{
     pool::LoosePool,
     repository::{Repository, database, read_pool_id, sql_error},
 };
+use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
+#[cfg(unix)]
+use cap_std::fs::OpenOptionsExt;
+use cap_std::{
+    ambient_authority,
+    fs::{Dir, OpenOptions},
+};
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -146,6 +153,25 @@ impl SharedPool {
     /// but they do not freeze other participants or writers across the pool.
     pub fn audit(&self, deep: bool) -> io::Result<PoolAudit> {
         const LIMIT: usize = 1_000_000;
+        let root = Dir::open_ambient_dir(&self.root, ambient_authority())?;
+        let mut options = OpenOptions::new();
+        options.read(true).follow(FollowSymlinks::No);
+        #[cfg(unix)]
+        options.custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32);
+        let identity = root.open_with("ID", &options)?;
+        if !identity.metadata()?.is_file()
+            || read_bounded(identity, 64)? != self.id.to_string().as_bytes()
+        {
+            return Err(invalid(
+                "different pool occupies the requested inventory root",
+            ));
+        }
+        let objects = root.open_dir_nofollow("objects").map_err(|err| {
+            io::Error::new(
+                err.kind(),
+                format!("open shared pool objects directory: {err}"),
+            )
+        })?;
         let members = self.members()?;
         let mut retained = HashSet::new();
         let mut uncertain = Vec::new();
@@ -160,10 +186,7 @@ impl SharedPool {
             });
             match result {
                 Ok(ids) => {
-                    retained.extend(ids);
-                    if retained.len() > LIMIT {
-                        return Err(invalid("shared pool root union exceeds its budget"));
-                    }
+                    extend_retained(&mut retained, ids, LIMIT)?;
                 }
                 Err(_) => uncertain.push(member.repository),
             }
@@ -177,18 +200,17 @@ impl SharedPool {
         let allocated = None;
         let mut unexpected = 0usize;
         let mut examined = 0usize;
-        let objects = self.root.join("objects");
-        if !fs::symlink_metadata(&objects)?.is_dir() {
-            return Err(invalid("shared pool objects are not an ordinary directory"));
-        }
-        for shard in fs::read_dir(objects)? {
+        for shard in objects.entries()? {
             let shard = shard?;
             examined += 1;
             if examined > LIMIT {
                 return Err(invalid("shared pool inventory exceeds its budget"));
             }
-            let prefix = shard.file_name();
-            let Some(prefix) = prefix.to_str().and_then(|name| hex_byte(name.as_bytes())) else {
+            let shard_name = shard.file_name();
+            let Some(prefix) = shard_name
+                .to_str()
+                .and_then(|name| hex_byte(name.as_bytes()))
+            else {
                 unexpected += 1;
                 continue;
             };
@@ -196,7 +218,10 @@ impl SharedPool {
                 unexpected += 1;
                 continue;
             }
-            for entry in fs::read_dir(shard.path())? {
+            // Keep each scan anchored to an actual child directory, not a
+            // path that could be replaced with a link after the type check.
+            let shard_dir = objects.open_dir_nofollow(&shard_name)?;
+            for entry in shard_dir.entries()? {
                 let entry = entry?;
                 examined += 1;
                 if examined > LIMIT {
@@ -224,7 +249,7 @@ impl SharedPool {
                     .ok_or_else(|| invalid("shared pool byte total overflow"))?;
                 #[cfg(unix)]
                 {
-                    use std::os::unix::fs::MetadataExt;
+                    use cap_std::fs::MetadataExt;
                     allocated = allocated.and_then(|bytes| {
                         meta.blocks()
                             .checked_mul(512)
@@ -321,6 +346,25 @@ impl SharedPool {
         Ok(())
     }
 }
+fn extend_retained(
+    retained: &mut HashSet<ObjectId>,
+    ids: HashSet<ObjectId>,
+    limit: usize,
+) -> io::Result<()> {
+    if ids.len() <= limit.saturating_sub(retained.len()) {
+        retained.extend(ids);
+        return Ok(());
+    }
+    // Don't reserve space for an entire incompatible union only to reject it.
+    for id in ids {
+        if retained.len() == limit && !retained.contains(&id) {
+            return Err(invalid("shared pool root union exceeds its budget"));
+        }
+        retained.insert(id);
+    }
+    Ok(())
+}
+
 fn hex_byte(pair: &[u8]) -> Option<u8> {
     fn nibble(byte: u8) -> Option<u8> {
         match byte {
@@ -380,6 +424,17 @@ fn invalid(s: &'static str) -> io::Error {
 mod audit_names {
     use super::*;
     use std::fmt::Write;
+
+    #[test]
+    fn budget_checks_a_union_before_adding_an_extra_distinct_root() {
+        let one = ObjectId([1; 32]);
+        let two = ObjectId([2; 32]);
+        let three = ObjectId([3; 32]);
+        let mut retained = HashSet::from([one, two]);
+        extend_retained(&mut retained, HashSet::from([two]), 2).unwrap();
+        assert!(extend_retained(&mut retained, HashSet::from([two, three]), 2).is_err());
+        assert_eq!(retained, HashSet::from([one, two]));
+    }
 
     #[test]
     fn split_names_match_canonical_object_ids_and_refuse_invalid_bytes() {

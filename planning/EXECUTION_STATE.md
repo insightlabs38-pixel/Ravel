@@ -273,3 +273,7 @@
 - S17 shared-pool advisory inventory now parses each shard once and decodes leaf IDs without a per-file String or metadata calls for malformed names. Exact equality on all 16 A/B fixture pairs (65,539 entries), median 110.0 to 99.6 ms tmpfs and 168.9 to 137.7 ms ext4, with the candidate faster in 6/8 and 8/8 pairs respectively. Synthetic unretained names exercise inventory only; real retained roots, invalid names, link refusal and strict lint passed. No object-format or reclamation change.
 
 - Hosted OCI 50437534068 at exact 6138a0f passed the fixture that recovers a killed service without restarting its peer, keeps old routes on partial candidate failure, follows an exact successful Project ref/pipeline, and restores rollback on restart. The separate missing-image proof also passed; partial candidate files were not staged when the pinned image was unavailable.
+
+- S17 shared-pool inventory checks the holder's exact pool ID and keeps directory scans anchored to no-follow object and shard handles. It refuses a replaced pool and never counts linked external entries. The retained-root union now checks its distinct cap before growing over budget. Exact reports matched on 65,539 entries. The anchored check costs about 7% versus the parser-only ext4 build (123.4 to 131.9 ms); kept for directory and identity safety. Pool/shared-pool and budget tests plus strict lint passed.
+
+- Exact 6138a0f clean remote checkout passed 176 feature-enabled tests, 20 separate provider/measurement ignores, format, lint and integrated one-command qualification.
