@@ -248,7 +248,7 @@ mod hosted {
                 .unwrap()
         };
         let first = publish(None, a, &good);
-        let mut runner = Supervisor::start(root, state.id, 5);
+        let mut runner = Supervisor::start(root, state.id, 6);
         until(&store, |state| state.serving == Some(first.id));
         assert_eq!(body(fixed), "alpha");
         assert_head(fixed, 5);
@@ -269,13 +269,43 @@ mod hosted {
             .unwrap();
         until(&store, |state| state.serving == Some(first.id));
         assert_eq!(body(fixed), "alpha");
+
+        let docker_ids = || {
+            let filter = format!("label=org.ravel.backend={}", state.id);
+            let deadline = Instant::now() + Duration::from_secs(6);
+            loop {
+                let out = Command::new("docker")
+                    .args(["container", "ls", "-q", "--filter", &filter])
+                    .output()
+                    .unwrap();
+                assert!(out.status.success());
+                let ids = String::from_utf8(out.stdout).unwrap();
+                if ids.lines().count() == 1 {
+                    return ids;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "multiple backend instances survived rollout: {ids}"
+                );
+                thread::sleep(Duration::from_millis(50));
+            }
+        };
+        let running = docker_ids();
+        let equivalent = publish(Some(first.id), build(&repo, &store, "alpha"), &good);
+        assert_ne!(equivalent.source, first.source);
+        assert_eq!(equivalent.runtime, first.runtime);
+        until(&store, |state| state.serving == Some(equivalent.id));
+        assert_eq!(docker_ids(), running);
+        assert_eq!(body(fixed), "alpha");
         runner.finished();
 
         let mut restarted = Supervisor::start(root, state.id, 1);
-        until(&store, |state| state.serving == Some(first.id));
+        until(&store, |state| state.serving == Some(equivalent.id));
         assert_eq!(body(fixed), "alpha");
         restarted.finished();
-        store.select_backend("web", Some(first.id), None).unwrap();
+        store
+            .select_backend("web", Some(equivalent.id), None)
+            .unwrap();
         assert_eq!(store.backend("web").unwrap().desired, None);
     }
 }
