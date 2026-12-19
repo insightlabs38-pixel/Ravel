@@ -39,7 +39,7 @@ pub struct SnapshotIntent {
 enum SnapshotOrigin {
     Ordinary,
     ChangeSet(Uuid, ObjectId),
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     Workspace {
         id: Uuid,
         manifest: ObjectId,
@@ -435,7 +435,7 @@ impl Project {
         self.prepare_snapshot_inner(reference, expected, overrides, origin)
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     pub(crate) fn prepare_snapshot_from_writable_workspace(
         &self,
         reference: &BranchName,
@@ -553,7 +553,7 @@ impl Project {
             return Err(stale("Change Set base manifest has changed"));
         }
         let workspace_origin: Option<Uuid> = match origin {
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             SnapshotOrigin::Workspace {
                 id,
                 manifest: captured,

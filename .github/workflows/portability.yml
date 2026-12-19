@@ -14,6 +14,7 @@ on:
       - 'tests/repository_archive.rs'
       - 'tests/bundle.rs'
       - 'src/project_writable_workspace.rs'
+      - 'src/snapshots.rs'
       - 'src/checkout.rs'
       - 'tests/checkout_portable.rs'
       - 'src/merge.rs'

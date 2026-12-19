@@ -10,7 +10,6 @@ use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
-    fs::File,
     io::{self, Read, Write},
     path::Path,
 };
@@ -239,7 +238,7 @@ impl Repository {
         draft.as_file().sync_all()?;
         draft.persist_noclobber(into).map_err(|error| error.error)?;
         #[cfg(unix)]
-        File::open(parent)?.sync_all()?;
+        std::fs::File::open(parent)?.sync_all()?;
         Ok(header.receipt(objects.len(), bytes))
     }
 }
