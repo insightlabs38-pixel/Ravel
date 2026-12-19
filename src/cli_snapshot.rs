@@ -20,6 +20,14 @@ pub(super) enum SnapshotCommand {
     Create(CreateArgs),
     /// Record an immutable proposal without publishing a ref.
     Prepare(CreateArgs),
+    /// Prepare a new descendant that restores one exact ancestor's component pins.
+    PrepareRevert {
+        target: SnapshotSelector,
+        #[arg(long = "ref", default_value = "main")]
+        reference: BranchName,
+        #[arg(long)]
+        expect: ObjectId,
+    },
     /// Inspect one or all pending proposals.
     Pending { operation: Option<Uuid> },
     /// Finish a proposal using its exact recorded component commits.
@@ -128,6 +136,14 @@ pub(super) fn run(
             }
             let result = resume(project, intent.operation)?;
             show_published(cli, out, &result, Some(intent.operation))
+        }
+        SnapshotCommand::PrepareRevert {
+            target,
+            reference,
+            expect,
+        } => {
+            let intent = project.prepare_snapshot_revert(reference, *expect, target)?;
+            output_intent(cli, out, &intent)
         }
         SnapshotCommand::Resume { operation } => {
             show_published(cli, out, &resume(project, *operation)?, Some(*operation))
@@ -321,13 +337,18 @@ fn output_intent(
             intent.phase,
             intent.reference.as_str(),
             intent.snapshot.id
-        )
+        )?;
+        if let Some(earlier) = intent.revert_of {
+            writeln!(out, "Restores exact component pins from {earlier}")?;
+        }
+        Ok(())
     }
 }
 fn intent_json(intent: &SnapshotIntent) -> Value {
     json!({"operation":intent.operation,"reference":intent.reference.as_str(),
        "phase":match intent.phase {SnapshotPhase::Prepared=>"prepared",SnapshotPhase::Published=>"published",SnapshotPhase::Aborted=>"aborted"},
-       "expected":intent.expected.map(|id|id.to_string()),"snapshot":snapshot_json(&intent.snapshot)})
+       "expected":intent.expected.map(|id|id.to_string()),"revert_of":intent.revert_of.map(|id|id.to_string()),
+       "snapshot":snapshot_json(&intent.snapshot)})
 }
 fn snapshot_json(value: &Snapshot) -> Value {
     let pins: Vec<_> = value

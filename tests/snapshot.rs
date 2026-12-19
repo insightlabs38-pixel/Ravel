@@ -61,6 +61,124 @@ fn cli(root: &Path, args: &[&str]) -> serde_json::Value {
 }
 
 #[test]
+fn project_revert_prepares_exact_ancestor_pins_without_moving_component_branches() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path();
+    let app = Repository::initialize(&directory(root, "app")).unwrap();
+    let lib = Repository::initialize(&directory(root, "lib")).unwrap();
+    native(&app, b"old app");
+    native(&lib, b"old lib");
+    let project_path = directory(root, "project");
+    let project = Project::initialize(&project_path, "revert").unwrap();
+    add(&project, &app, "app");
+    add(&project, &lib, "lib");
+    let first = cli(&project_path, &["project", "snapshot", "create"])["snapshot"].clone();
+    let first_id = first["id"].as_str().unwrap();
+    let new_app = native(&app, b"new app");
+    let new_lib = native(&lib, b"new lib");
+    let current = cli(
+        &project_path,
+        &[
+            "project", "snapshot", "create", "--pin", "app=@", "--pin", "lib=@",
+        ],
+    )["snapshot"]
+        .clone();
+    let tip = current["id"].as_str().unwrap();
+    let unrelated = cli(
+        &project_path,
+        &["project", "snapshot", "create", "--ref", "side"],
+    )["snapshot"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    fs::write(app.info().root.join("f"), b"dirty app bytes").unwrap();
+
+    let attempt = |target: &str, expect: &str| {
+        Command::new(env!("CARGO_BIN_EXE_ravel"))
+            .arg("--at")
+            .arg(&project_path)
+            .args([
+                "project",
+                "snapshot",
+                "prepare-revert",
+                target,
+                "--expect",
+                expect,
+            ])
+            .output()
+            .unwrap()
+    };
+    assert!(!attempt(first_id, first_id).status.success());
+    assert!(!attempt(tip, tip).status.success());
+    assert!(!attempt(&unrelated, tip).status.success());
+    assert!(project.snapshot_intents(20).unwrap().is_empty());
+    let prepared = cli(
+        &project_path,
+        &[
+            "project",
+            "snapshot",
+            "prepare-revert",
+            first_id,
+            "--expect",
+            tip,
+        ],
+    );
+    let intent = &prepared["intent"];
+    let operation = intent["operation"].as_str().unwrap();
+    assert_eq!(intent["revert_of"], first_id);
+    assert_eq!(intent["snapshot"]["pins"], first["pins"]);
+    assert_eq!(intent["snapshot"]["content"], first["content"]);
+    assert_ne!(intent["snapshot"]["id"], first["id"]);
+    let reopened = Project::open(&project_path).unwrap();
+    assert_eq!(
+        cli(&project_path, &["project", "snapshot", "show"])["snapshot"]["id"],
+        tip
+    );
+    assert_eq!(
+        reopened
+            .snapshot_intent(operation.parse().unwrap())
+            .unwrap()
+            .unwrap()
+            .revert_of
+            .unwrap()
+            .to_string(),
+        first_id
+    );
+    let reverted =
+        cli(&project_path, &["project", "snapshot", "resume", operation])["snapshot"].clone();
+    assert_eq!(reverted["id"], intent["snapshot"]["id"]);
+    assert_eq!(reverted["parents"], serde_json::json!([tip]));
+    assert_eq!(reverted["pins"], first["pins"]);
+    assert_eq!(
+        app.read_branch(&"main".parse().unwrap()).unwrap(),
+        Some(new_app)
+    );
+    assert_eq!(
+        lib.read_branch(&"main".parse().unwrap()).unwrap(),
+        Some(new_lib)
+    );
+    assert_eq!(
+        fs::read(app.info().root.join("f")).unwrap(),
+        b"dirty app bytes"
+    );
+    let restored = root.join("restored");
+    project
+        .materialize_snapshot(
+            &reverted["id"].as_str().unwrap().parse().unwrap(),
+            &restored,
+        )
+        .unwrap();
+    assert_eq!(fs::read(restored.join("app/f")).unwrap(), b"old app");
+    assert_eq!(fs::read(restored.join("lib/f")).unwrap(), b"old lib");
+    project.remove_component("lib").unwrap();
+    assert!(
+        !attempt(first_id, reverted["id"].as_str().unwrap())
+            .status
+            .success()
+    );
+}
+
+#[test]
 fn cli_snapshot_keeps_unchanged_components_pinned_and_separates_content_from_history() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();

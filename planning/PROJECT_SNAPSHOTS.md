@@ -5,3 +5,9 @@ An existing Snapshot pins a manifest version and an ordered set of exact compone
 `ravel project snapshot prepare` saves a UUID and exact prior ref/manifest/pins. `snapshot resume UUID` verifies and durably retains each repository commit before a Project SQLite transaction inserts the immutable Snapshot and updates its ref. `snapshot create` performs both steps. `snapshot pending` exposes retryable operations. A missing or mismatched local binding never substitutes another repository or a newer head. Rebinding the exact repository and resuming keeps the original proposal.
 
 The component retention receipts are append-only. Aborting an unpublished proposal retains any pins already written; it does not erase objects or affect repository branches. Repeating a completed operation returns its Snapshot. Actual process exits were tested before pins, after each of two independent pins, before the Project commit, and after it. The contract is recoverable across databases, not distributed ACID.
+
+## Non-destructive Snapshot revert
+
+`ravel project snapshot prepare-revert ANCESTOR --ref main --expect CURRENT_SNAPSHOT` prepares a **new** descendant of the expected current tip with the exact published ancestor's pins. It records the ancestor in the local operation receipt and never edits component branches, indexes, or working files. Both snapshots must use the current exact Project manifest; a stale tip, different composition, or unrelated history refuses before preparation.
+
+Inspect the intent with `project snapshot pending OPERATION`, then complete it with the ordinary `project snapshot resume OPERATION`. A protected Project still needs a fresh full Run of that exact proposal, followed by its normal attestation. The ancestor's earlier successful Run does not qualify even when effective content is identical.

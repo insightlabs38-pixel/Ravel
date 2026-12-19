@@ -27,6 +27,17 @@ pub struct SnapshotIntent {
     pub expected: Option<ObjectId>,
     pub phase: SnapshotPhase,
     pub snapshot: Snapshot,
+    pub revert_of: Option<ObjectId>,
+}
+
+#[derive(Clone, Copy)]
+enum SnapshotOrigin {
+    Ordinary,
+    ChangeSet(Uuid, ObjectId),
+    Revert {
+        target: ObjectId,
+        manifest: ObjectId,
+    },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -217,7 +228,7 @@ impl Project {
         expected: Option<ObjectId>,
         overrides: &BTreeMap<String, Revision>,
     ) -> io::Result<SnapshotIntent> {
-        self.prepare_linked_snapshot(reference, expected, overrides, None)
+        self.prepare_snapshot_inner(reference, expected, overrides, SnapshotOrigin::Ordinary)
     }
 
     pub(crate) fn prepare_linked_snapshot(
@@ -226,6 +237,88 @@ impl Project {
         expected: Option<ObjectId>,
         overrides: &BTreeMap<String, Revision>,
         linked: Option<(Uuid, ObjectId)>,
+    ) -> io::Result<SnapshotIntent> {
+        let origin = linked.map_or(SnapshotOrigin::Ordinary, |(id, selection)| {
+            SnapshotOrigin::ChangeSet(id, selection)
+        });
+        self.prepare_snapshot_inner(reference, expected, overrides, origin)
+    }
+
+    /// Prepare a new descendant with a previously published ancestor's exact pins.
+    /// Component branches and working files never move.
+    pub fn prepare_snapshot_revert(
+        &self,
+        reference: &BranchName,
+        expected: ObjectId,
+        target: &SnapshotSelector,
+    ) -> io::Result<SnapshotIntent> {
+        let mut db = self.connection()?;
+        let tx = db.transaction().map_err(sql_error)?;
+        if read_ref(&tx, reference)? != Some(expected) {
+            return Err(stale("Project ref changed before Snapshot revert"));
+        }
+        let selected = resolve_snapshot(&tx, target)?;
+        if selected.id == expected {
+            return Err(invalid(
+                "Snapshot revert requires an older ancestor, not the current tip",
+            ));
+        }
+        let manifest = load_current(&tx)?;
+        let parent =
+            read_snapshot(&tx, expected)?.ok_or_else(|| invalid("missing current Snapshot"))?;
+        if selected.manifest != manifest.id || parent.manifest != manifest.id {
+            return Err(stale(
+                "Snapshot revert requires the same exact Project composition",
+            ));
+        }
+        let mut ancestor = parent.parents.first().copied();
+        let mut examined = 0;
+        let mut pins_seen = 0;
+        while ancestor != Some(selected.id) {
+            let Some(id) = ancestor else {
+                return Err(invalid(
+                    "Snapshot revert target is not an ancestor of the expected ref",
+                ));
+            };
+            if examined == 4096 {
+                return Err(invalid("Snapshot revert ancestor scan exceeds its budget"));
+            }
+            let earlier =
+                read_snapshot(&tx, id)?.ok_or_else(|| invalid("missing Snapshot ancestor"))?;
+            examined += 1;
+            pins_seen += earlier.pins.len();
+            if pins_seen > 65_536 {
+                return Err(invalid(
+                    "Snapshot revert ancestor scan exceeds its pin budget",
+                ));
+            }
+            ancestor = earlier.parents.first().copied();
+        }
+        let overrides = manifest
+            .manifest
+            .components
+            .iter()
+            .zip(&selected.pins)
+            .map(|(component, pin)| (component.name.clone(), Revision::Commit(pin.commit)))
+            .collect();
+        tx.commit().map_err(sql_error)?;
+        self.prepare_snapshot_inner(
+            reference,
+            Some(expected),
+            &overrides,
+            SnapshotOrigin::Revert {
+                target: selected.id,
+                manifest: manifest.id,
+            },
+        )
+    }
+
+    fn prepare_snapshot_inner(
+        &self,
+        reference: &BranchName,
+        expected: Option<ObjectId>,
+        overrides: &BTreeMap<String, Revision>,
+        origin: SnapshotOrigin,
     ) -> io::Result<SnapshotIntent> {
         let mut db = self.connection()?;
         let tx = db.transaction().map_err(sql_error)?;
@@ -241,13 +334,25 @@ impl Project {
         if expected.is_some() && parent.is_none() {
             return Err(invalid("Project ref points at a missing Snapshot"));
         }
-        if linked.is_some()
+        if matches!(origin, SnapshotOrigin::ChangeSet(..))
             && parent
                 .as_ref()
                 .is_none_or(|value| value.manifest != manifest.id)
         {
             return Err(stale("Change Set base manifest has changed"));
         }
+        let revert_of = match origin {
+            SnapshotOrigin::Revert {
+                target,
+                manifest: captured,
+            } => {
+                if manifest.id != captured {
+                    return Err(stale("Project composition changed during Snapshot revert"));
+                }
+                Some(target)
+            }
+            _ => None,
+        };
         tx.commit().map_err(sql_error)?;
         let prior: BTreeMap<_, _> = parent
             .as_ref()
@@ -329,8 +434,22 @@ impl Project {
                 .map_err(sql_error)?;
             }
         }
-        if let Some((id, selection)) = linked {
+        if let SnapshotOrigin::ChangeSet(id, selection) = origin {
             crate::change_sets::associate(&tx, id, selection, expected, op)?;
+        }
+        if let Some(target) = revert_of {
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS snapshot_reverts(
+                    operation TEXT PRIMARY KEY REFERENCES snapshot_intents(operation),
+                    target BLOB NOT NULL REFERENCES snapshots(id) CHECK(length(target)=32)
+                ) WITHOUT ROWID, STRICT;",
+            )
+            .map_err(sql_error)?;
+            tx.execute(
+                "INSERT INTO snapshot_reverts VALUES(?1,?2)",
+                params![op.to_string(), &target.0[..]],
+            )
+            .map_err(sql_error)?;
         }
         tx.commit().map_err(sql_error)?;
         Ok(SnapshotIntent {
@@ -339,6 +458,7 @@ impl Project {
             expected,
             phase: SnapshotPhase::Prepared,
             snapshot,
+            revert_of,
         })
     }
 
@@ -440,6 +560,7 @@ impl Project {
         if durable.snapshot != intent.snapshot
             || durable.reference != intent.reference
             || durable.expected != intent.expected
+            || durable.revert_of != intent.revert_of
             || load_current(&tx)?.id != intent.snapshot.manifest
             || read_ref(&tx, &intent.reference)? != intent.expected
         {
@@ -624,12 +745,39 @@ fn read_intent(c: &Connection, operation: Uuid) -> io::Result<Option<SnapshotInt
         3 => SnapshotPhase::Aborted,
         _ => return Err(invalid("invalid Snapshot operation phase")),
     };
+    let has_reverts: bool = c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='snapshot_reverts' AND type='table')",
+        [], |r| r.get(0),
+    ).map_err(sql_error)?;
+    let revert_of = if has_reverts {
+        c.query_row(
+            "SELECT target FROM snapshot_reverts WHERE operation=?1",
+            [operation.to_string()],
+            |r| r.get::<_, Vec<u8>>(0),
+        )
+        .optional()
+        .map_err(sql_error)?
+        .map(oid)
+        .transpose()?
+    } else {
+        None
+    };
+    if let Some(target) = revert_of {
+        let earlier =
+            read_snapshot(c, target)?.ok_or_else(|| invalid("missing Snapshot revert target"))?;
+        if earlier.manifest != snapshot.manifest || earlier.pins != snapshot.pins {
+            return Err(invalid(
+                "Snapshot revert target does not match the prepared pins",
+            ));
+        }
+    }
     Ok(Some(SnapshotIntent {
         operation,
         reference: reference.parse().map_err(io::Error::other)?,
         expected,
         phase,
         snapshot,
+        revert_of,
     }))
 }
 

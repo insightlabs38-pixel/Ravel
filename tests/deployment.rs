@@ -371,16 +371,19 @@ fn protected_publication_requires_exact_proposal_run_not_content_equivalence() {
             .is_err()
     );
     let op = first.operation.to_string();
-    let run = cli(&[
-        "pipeline",
-        "run",
-        "pipeline.toml",
-        "--proposal",
-        &op,
-        "--component",
-        "app",
-        "--trusted-host",
-    ]);
+    let run_for = |operation: &str| {
+        cli(&[
+            "pipeline",
+            "run",
+            "pipeline.toml",
+            "--proposal",
+            operation,
+            "--component",
+            "app",
+            "--trusted-host",
+        ])
+    };
+    let run = run_for(&op);
     let run_id = run["run"]["id"].as_str().unwrap();
     cli(&["project", "snapshot", "attest", &op, "--run", run_id]);
     assert_eq!(
@@ -405,5 +408,46 @@ fn protected_publication_requires_exact_proposal_run_not_content_equivalence() {
     assert_eq!(
         project.snapshot_ref(&main).unwrap(),
         Some(first.snapshot.id)
+    );
+    let second_run = run_for(&second.operation.to_string());
+    let second_run = second_run["run"]["id"].as_str().unwrap().parse().unwrap();
+    project
+        .attest_snapshot(second.operation, second_run)
+        .unwrap();
+    project.resume_snapshot(second.operation).unwrap();
+    let revert = project
+        .prepare_snapshot_revert(
+            &main,
+            second.snapshot.id,
+            &ravel::snapshots::SnapshotSelector::Id(first.snapshot.id),
+        )
+        .unwrap();
+    assert_eq!(revert.snapshot.content, first.snapshot.content);
+    assert_eq!(revert.revert_of, Some(first.snapshot.id));
+    assert!(
+        project
+            .attest_snapshot(revert.operation, run_id.parse().unwrap())
+            .is_err()
+    );
+    assert!(
+        project
+            .attest_snapshot(revert.operation, second_run)
+            .is_err()
+    );
+    assert!(project.resume_snapshot(revert.operation).is_err());
+    assert_eq!(
+        project.snapshot_ref(&main).unwrap(),
+        Some(second.snapshot.id)
+    );
+    let exact_run = run_for(&revert.operation.to_string());
+    project
+        .attest_snapshot(
+            revert.operation,
+            exact_run["run"]["id"].as_str().unwrap().parse().unwrap(),
+        )
+        .unwrap();
+    assert_eq!(
+        project.resume_snapshot(revert.operation).unwrap(),
+        revert.snapshot
     );
 }
