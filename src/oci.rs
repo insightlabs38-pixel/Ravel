@@ -1,7 +1,9 @@
 //! Local Docker execution policy. Containers reduce ambient privileges; they
 //! are not a boundary for hostile images or a promise of hermetic builds.
 use crate::pipeline::Task;
+use serde::Deserialize;
 use std::{
+    collections::{BTreeMap, BTreeSet},
     io,
     path::{Path, PathBuf},
     process::Command,
@@ -51,6 +53,15 @@ impl Docker {
         cmd
     }
 
+    pub(crate) fn inspect_created(&self, name: &str) -> Command {
+        // Exclude image/task environment entirely from the read-back.
+        const TEMPLATE: &str = r#"{"id":{{json .Id}},"name":{{json .Name}},"state":{{json .State.Status}},"user":{{json .Config.User}},"image":{{json .Config.Image}},"directory":{{json .Config.WorkingDir}},"entry":{{json .Config.Entrypoint}},"args":{{json .Config.Cmd}},"host":{{json .HostConfig}},"mounts":{{json .Mounts}}}"#;
+        let mut cmd = self.command();
+        cmd.args(["container", "inspect", "--format", TEMPLATE, name])
+            .stdout(std::process::Stdio::piped());
+        cmd
+    }
+
     pub(crate) fn create(&self, task: &Task, source: &Path, name: &str) -> io::Result<Command> {
         let mut cmd = self.command();
         let uid = rustix::process::geteuid().as_raw();
@@ -69,6 +80,174 @@ impl Docker {
         )?);
         Ok(cmd)
     }
+}
+
+#[derive(Deserialize)]
+struct CreatedPolicy {
+    id: String,
+    name: String,
+    state: String,
+    user: String,
+    image: String,
+    directory: String,
+    entry: Vec<String>,
+    args: Option<Vec<String>>,
+    host: HostPolicy,
+    mounts: Vec<MountPolicy>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct HostPolicy {
+    network_mode: String,
+    readonly_rootfs: bool,
+    privileged: bool,
+    cap_add: Option<Vec<String>>,
+    cap_drop: Vec<String>,
+    security_opt: Vec<String>,
+    memory: u64,
+    memory_swap: u64,
+    nano_cpus: u64,
+    pids_limit: u64,
+    pid_mode: String,
+    ipc_mode: String,
+    devices: Option<Vec<serde_json::Value>>,
+    device_requests: Option<Vec<serde_json::Value>>,
+    tmpfs: BTreeMap<String, String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct MountPolicy {
+    #[serde(rename = "Type")]
+    kind: String,
+    source: String,
+    destination: String,
+    propagation: String,
+    #[serde(rename = "RW")]
+    read_write: bool,
+}
+
+pub(crate) fn verify_created(
+    bytes: &[u8],
+    task: &Task,
+    source: &Path,
+    name: &str,
+) -> io::Result<String> {
+    verify_policy(
+        bytes,
+        task,
+        source,
+        name,
+        (
+            rustix::process::geteuid().as_raw(),
+            rustix::process::getegid().as_raw(),
+        ),
+    )
+}
+
+fn verify_policy(
+    bytes: &[u8],
+    task: &Task,
+    source: &Path,
+    name: &str,
+    (uid, gid): (u32, u32),
+) -> io::Result<String> {
+    let policy: CreatedPolicy = serde_json::from_slice(bytes)
+        .map_err(|_| invalid_policy("Docker returned an incomplete or invalid launch receipt"))?;
+    let directory = task
+        .directory
+        .as_ref()
+        .map_or_else(|| "/workspace".to_owned(), |p| format!("/workspace/{p}"));
+    if policy.id.len() != 64
+        || !policy
+            .id
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        || policy.name != format!("/{name}")
+        || policy.state != "created"
+        || uid == 0
+        || policy.user != format!("{uid}:{gid}")
+        || Some(policy.image.as_str()) != task.image.as_deref()
+        || policy.directory != directory
+        || policy.entry.as_slice() != task.argv.get(..1).unwrap_or_default()
+        || policy.args.as_deref().unwrap_or_default() != task.argv.get(1..).unwrap_or_default()
+    {
+        return Err(invalid_policy(
+            "Docker task identity, user or command did not match the pinned launch",
+        ));
+    }
+    let h = policy.host;
+    if h.network_mode != "none"
+        || !h.readonly_rootfs
+        || h.privileged
+        || h.cap_add.is_some_and(|caps| !caps.is_empty())
+        || h.cap_drop != ["ALL"]
+        || h.security_opt.len() != 1
+        || !matches!(
+            h.security_opt[0].as_str(),
+            "no-new-privileges" | "no-new-privileges=true" | "no-new-privileges:true"
+        )
+        || h.memory != 512 << 20
+        || h.memory_swap != 512 << 20
+        || h.nano_cpus != 1_000_000_000
+        || h.pids_limit != 128
+        || !h.pid_mode.is_empty()
+        || !matches!(h.ipc_mode.as_str(), "" | "private" | "shareable" | "none")
+        || h.devices.is_some_and(|d| !d.is_empty())
+        || h.device_requests.is_some_and(|d| !d.is_empty())
+    {
+        return Err(invalid_policy(
+            "Docker task isolation or resource controls did not match",
+        ));
+    }
+    let tmpfs = h
+        .tmpfs
+        .get("/tmp")
+        .map(|flags| flags.split(',').collect::<BTreeSet<_>>());
+    if h.tmpfs.len() != 1
+        || tmpfs
+            != Some(BTreeSet::from([
+                "rw",
+                "nosuid",
+                "nodev",
+                "size=32m",
+                "mode=1777",
+            ]))
+    {
+        return Err(invalid_policy(
+            "Docker task temporary storage did not match",
+        ));
+    }
+    let mut workspace = false;
+    let mut temporary = false;
+    for mount in policy.mounts {
+        match (mount.kind.as_str(), mount.destination.as_str()) {
+            ("bind", "/workspace")
+                if !workspace
+                    && mount.read_write
+                    && mount.propagation == "rprivate"
+                    && Path::new(&mount.source) == source =>
+            {
+                workspace = true
+            }
+            // Daemons may also expose the separately configured tmpfs in Mounts.
+            ("tmpfs", "/tmp") if !temporary && mount.source.is_empty() && mount.read_write => {
+                temporary = true
+            }
+            _ => return Err(invalid_policy("Docker task mounted an unexpected location")),
+        }
+    }
+    if !workspace {
+        return Err(invalid_policy(
+            "Docker task did not mount its own private checkout",
+        ));
+    }
+    Ok(policy.id)
+}
+
+fn invalid_policy(message: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::PermissionDenied, message)
 }
 
 pub(crate) fn name(id: Uuid, index: usize) -> String {
@@ -137,6 +316,68 @@ fn create_args(
 mod tests {
     use super::*;
     use crate::pipeline::Pipeline;
+    #[test]
+    fn prelaunch_receipt_requires_every_pinned_isolation_control() {
+        use serde_json::json;
+        let image = format!("fixture/tool@sha256:{}", "b".repeat(64));
+        let task = Pipeline::parse(&format!(
+            "schema=1\nname='policy'\n[[tasks]]\nname='one'\nimage='{image}'\nargv=['/bin/sh','-c','echo x | cat']\ndirectory='dir'\n",
+        )).unwrap().tasks.pop().unwrap();
+        let id = "d".repeat(64);
+        let base = json!({
+            "id": id, "name": "/owned", "state":"created",
+            "user": "1001:1002", "image": image, "directory":"/workspace/dir",
+            "entry":["/bin/sh"], "args":["-c","echo x | cat"],
+            "host":{
+                "NetworkMode":"none", "ReadonlyRootfs":true, "Privileged":false,
+                "CapAdd":null, "CapDrop":["ALL"], "SecurityOpt":["no-new-privileges=true"],
+                "Memory":536870912, "MemorySwap":536870912, "NanoCpus":1000000000,
+                "PidsLimit":128, "PidMode":"", "IpcMode":"private", "Devices":[],
+                "DeviceRequests":null, "Tmpfs":{"/tmp":"mode=1777,rw,nosuid,nodev,size=32m"}
+            },
+            "mounts":[{"Type":"bind","Source":"/tmp/checkout","Destination":"/workspace","Propagation":"rprivate","RW":true}]
+        });
+        let verify = |value: &serde_json::Value| {
+            verify_policy(
+                &serde_json::to_vec(value).unwrap(),
+                &task,
+                Path::new("/tmp/checkout"),
+                "owned",
+                (1001, 1002),
+            )
+        };
+        assert_eq!(verify(&base).unwrap(), id);
+        for (path, value) in [
+            ("/id", json!("wrong")),
+            ("/state", json!("running")),
+            ("/name", json!("/foreign")),
+            ("/user", json!("0:0")),
+            ("/args/1", json!("other")),
+            ("/host/NetworkMode", json!("bridge")),
+            ("/host/ReadonlyRootfs", json!(false)),
+            ("/host/Privileged", json!(true)),
+            ("/host/CapDrop", json!([])),
+            ("/host/MemorySwap", json!(0)),
+            ("/host/PidsLimit", json!(0)),
+            ("/host/IpcMode", json!("host")),
+            ("/host/Tmpfs", json!({})),
+            (
+                "/host/SecurityOpt",
+                json!(["no-new-privileges=true", "seccomp=unconfined"]),
+            ),
+            ("/mounts/0/Source", json!("/tmp/other-checkout")),
+        ] {
+            let mut altered = base.clone();
+            *altered.pointer_mut(path).unwrap() = value;
+            assert!(verify(&altered).is_err(), "{path}");
+        }
+        let mut added = base;
+        added["mounts"].as_array_mut().unwrap().push(json!({
+            "Type":"volume","Source":"/tmp/unexpected","Destination":"/other","Propagation":"","RW":true
+        }));
+        assert!(verify(&added).is_err());
+    }
+
     #[test]
     fn command_policy_limits_authority_and_preserves_literal_arguments() {
         let img = format!("fixture/image@sha256:{}", "d".repeat(64));

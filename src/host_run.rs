@@ -571,8 +571,39 @@ pub(crate) fn execute(
             if Instant::now() >= deadline {
                 return Ok((created, Some("task deadline exceeded".into())));
             }
+            let mut inspect = docker.inspect_created(name);
+            let identity = match wait_docker_until(
+                &mut inspect,
+                deadline.min(Instant::now() + Duration::from_secs(5)),
+                16 << 10,
+                &cancelled,
+            )
+            .and_then(|raw| oci::verify_created(&raw, task, &source, name))
+            {
+                Ok(id) => id,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {
+                    return Ok((created, Some("cancelled by request".into())));
+                }
+                Err(error)
+                    if error.kind() == io::ErrorKind::TimedOut && Instant::now() >= deadline =>
+                {
+                    return Ok((created, Some("task deadline exceeded".into())));
+                }
+                Err(error) => {
+                    return Ok((
+                        created,
+                        Some(format!("Docker task policy was not verified: {error}")),
+                    ));
+                }
+            };
+            if cancelled()? {
+                return Ok((created, Some("cancelled by request".into())));
+            }
+            if Instant::now() >= deadline {
+                return Ok((created, Some("task deadline exceeded".into())));
+            }
             let mut attach = docker.command();
-            attach.args(["container", "start", "--attach", name]);
+            attach.args(["container", "start", "--attach", &identity]);
             let (status, reason) = logs.process(&mut attach, deadline, &cancelled, true)?;
             if reason.is_some() || status.success() {
                 return Ok((status, reason));
@@ -581,7 +612,7 @@ pub(crate) fn execute(
             // Check the exact stopped container before cleaning it up.
             let verified = status
                 .code()
-                .is_some_and(|code| verify_docker_failure(docker, name, code));
+                .is_some_and(|code| verify_docker_failure(docker, &identity, name, code));
             let reason = if verified {
                 crate::run_store::VERIFIED_OCI_FAILURE
             } else {
@@ -712,7 +743,7 @@ fn matches_docker_failure(name: &str, code: i32, state: &[u8]) -> bool {
     (1..=124).contains(&code) && state == format!("/{name}|exited|{code}|false|ok\n").as_bytes()
 }
 
-fn verify_docker_failure(docker: &Docker, name: &str, code: i32) -> bool {
+fn verify_docker_failure(docker: &Docker, identity: &str, name: &str, code: i32) -> bool {
     if !(1..=124).contains(&code) {
         return false;
     }
@@ -721,7 +752,7 @@ fn verify_docker_failure(docker: &Docker, name: &str, code: i32) -> bool {
         "container",
         "inspect",
         "--format={{.Name}}|{{.State.Status}}|{{.State.ExitCode}}|{{.State.OOMKilled}}|{{if .State.Error}}engine-error{{else}}ok{{end}}",
-        name,
+        identity,
     ]).stdout(Stdio::piped());
     wait_docker(&mut inspect).is_ok_and(|state| matches_docker_failure(name, code, &state))
 }
@@ -752,33 +783,79 @@ fn remove_container(docker: &Docker, name: &str) -> io::Result<()> {
 }
 
 fn wait_docker(command: &mut Command) -> io::Result<Vec<u8>> {
+    wait_docker_until(
+        command,
+        Instant::now() + Duration::from_secs(5),
+        512,
+        &|| Ok(false),
+    )
+}
+
+fn wait_docker_until(
+    command: &mut Command,
+    deadline: Instant,
+    limit: usize,
+    cancelled: &impl Fn() -> io::Result<bool>,
+) -> io::Result<Vec<u8>> {
     command
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .process_group(0);
     let mut guard = ChildGuard(Some(command.spawn()?));
-    let child = guard
+    let mut pipe = guard
         .0
         .as_mut()
-        .ok_or_else(|| io::Error::other("missing Docker child"))?;
-    let deadline = Instant::now() + Duration::from_secs(5);
+        .ok_or_else(|| io::Error::other("missing Docker child"))?
+        .stdout
+        .take();
+    if let Some(pipe) = &pipe {
+        nonblocking(pipe)?;
+    }
+    let mut output = Vec::new();
+    let mut status = None;
+    let mut buffer = [0; 4096];
     loop {
-        if let Some(status) = child.try_wait()? {
-            let mut out = Vec::new();
-            if let Some(stdout) = child.stdout.take() {
-                stdout.take(512).read_to_end(&mut out)?;
+        if let Some(reader) = &mut pipe {
+            match reader.read(&mut buffer) {
+                Ok(0) => pipe = None,
+                Ok(n) if output.len() + n <= limit => output.extend_from_slice(&buffer[..n]),
+                Ok(_) => return Err(io::Error::other("Docker control output exceeds its bound")),
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                    ) => {}
+                Err(error) => return Err(error),
             }
-            guard.0.take();
+        }
+        if status.is_none() {
+            status = guard
+                .0
+                .as_mut()
+                .ok_or_else(|| io::Error::other("missing Docker child"))?
+                .try_wait()?;
+            if status.is_some() {
+                // Do not signal a process group after the child is reaped.
+                guard.0.take();
+            }
+        }
+        if let Some(status) = status.filter(|_| pipe.is_none()) {
             return if status.success() {
-                Ok(out)
+                Ok(output)
             } else {
-                Err(io::Error::other("Docker cleanup command failed"))
+                Err(io::Error::other("Docker control command failed"))
             };
+        }
+        if cancelled()? {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "Docker control cancelled by request",
+            ));
         }
         if Instant::now() >= deadline {
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
-                "Docker cleanup timed out",
+                "Docker control timed out",
             ));
         }
         thread::sleep(Duration::from_millis(10));

@@ -25,3 +25,22 @@ The task's deterministic declaration still applies: it must not depend on clocks
 Set `isolated_jobs = 2` through `8` for a digest-pinned OCI DAG and select `--docker` as usual. Independent ready tasks get separate disposable checkouts; only verified dependency outputs are mounted into a dependant's checkout. Without this setting the existing sequential shared-checkout profile is unchanged. There is no host fallback, and this profile does not use the single-task OCI cache or adaptive native host timing. Focused selection remains separate.
 
 The per-container policy (non-root identity, no network, read-only image, dropped capabilities and bounded resources) is unchanged. An unconfirmed cleanup leaves its attempt active for exact Run-owned recovery rather than marking a potentially live container as a normal terminal failure. The dedicated provider test covers simultaneous private mounts, a verified joined artifact, and actual interruption with two active containers. Local parser/scheduler tests are not provider qualification.
+
+### Confirm the provider's launch contract
+
+Before starting a newly created task container, Ravel reads back the
+container's exact ID and the effective Docker configuration. It checks the
+literal pinned image/command, numeric non-root user, working directory,
+network isolation, read-only root, capabilities and resource limits. The
+private checkout bind and bounded scratch tmpfs are the only accepted
+mounts. An image that adds an unexpected writable volume is not eligible
+for this policy. Ravel starts the verified ID, not a newly resolved name.
+
+Inspection has bounded output and uses the task deadline and cancellation.
+Ravel does not capture the container's environment in this check. An
+unverified configuration never launches task code and follows the
+owned-container cleanup/recovery path. This checks the local trusted
+daemon's configuration; it does not prove kernel enforcement against an
+untrusted daemon or make containers a general-purpose sandbox. See Docker's
+[inspection interface](https://docs.docker.com/reference/cli/docker/container/inspect/)
+and [runtime options](https://docs.docker.com/engine/containers/run/).
