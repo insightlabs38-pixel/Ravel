@@ -28,6 +28,8 @@ pub struct RunReceipt {
     pub state: String,
     pub full_coverage: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_of: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub impact: Option<serde_json::Value>,
     pub attempts: Vec<AttemptReceipt>,
 }
@@ -191,6 +193,21 @@ impl RunStore {
             .map_err(sql_error)?
             .collect::<rusqlite::Result<Vec<_>>>()
             .map_err(sql_error)?;
+        let coverage: Option<serde_json::Value> = impact
+            .as_deref()
+            .map(serde_json::from_str)
+            .transpose()
+            .map_err(io::Error::other)?;
+        let cache_of = coverage
+            .as_ref()
+            .and_then(|v| v.get("cache_of"))
+            .map(|id| {
+                id.as_str()
+                    .ok_or_else(|| invalid("cache replay Run UUID is not a string"))?
+                    .parse::<Uuid>()
+                    .map_err(io::Error::other)
+            })
+            .transpose()?;
         Ok(RunReceipt {
             id,
             history: hex(history)?,
@@ -198,12 +215,9 @@ impl RunStore {
             pipeline: hex(pipeline)?,
             config: hex(config)?,
             state,
-            full_coverage: impact.is_none(),
-            impact: impact
-                .as_deref()
-                .map(serde_json::from_str)
-                .transpose()
-                .map_err(io::Error::other)?,
+            full_coverage: coverage.is_none(),
+            cache_of,
+            impact: if cache_of.is_some() { None } else { coverage },
             attempts,
         })
     }

@@ -33,6 +33,11 @@ pub struct Task {
     pub inputs: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub deterministic_cache: bool,
+}
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 fn timeout() -> u32 {
     300
@@ -94,6 +99,13 @@ impl Pipeline {
                 strings(&mut h, &task.inputs);
             }
         }
+        if model.tasks.iter().any(|task| task.deterministic_cache) {
+            h.update(b"RAVEL\0DECLARED-OCI-CACHE\0v1\0");
+            for task in &model.tasks {
+                field(&mut h, &task.name);
+                h.update(&[u8::from(task.deterministic_cache)]);
+            }
+        }
         Ok(ObjectId(*h.finalize().as_bytes()))
     }
     pub fn order(&self) -> io::Result<Vec<String>> {
@@ -115,6 +127,13 @@ impl Pipeline {
         // author omitted an image on only one task.
         if self.uses_oci() && self.tasks.iter().any(|task| task.image.is_none()) {
             return Err(invalid("every OCI task must declare a pinned image"));
+        }
+        if self.tasks.iter().any(|task| task.deterministic_cache)
+            && (self.tasks.len() != 1 || !self.uses_oci() || self.tasks[0].outputs.is_empty())
+        {
+            return Err(invalid(
+                "deterministic cache requires a single OCI task with declared outputs",
+            ));
         }
         let mut names = BTreeSet::new();
         for task in &mut self.tasks {

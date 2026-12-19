@@ -6,6 +6,7 @@ on:
       - '.github/workflows/oci.yml'
       - 'src/oci.rs'
       - 'src/host_run.rs'
+      - 'src/oci_cache.rs'
       - 'src/cli_pipeline.rs'
       - 'src/pipeline.rs'
       - 'tests/oci_runtime.rs'

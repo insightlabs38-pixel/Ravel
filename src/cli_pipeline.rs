@@ -37,6 +37,9 @@ pub(super) enum PipelineCommand {
         /// Run the conservative impact set only; never creates full validation evidence.
         #[arg(long, conflicts_with = "proposal")]
         focus_from: Option<String>,
+        /// Reuse verified outputs only for an explicitly deterministic single OCI task.
+        #[arg(long, requires = "docker", conflicts_with_all = ["focus_from", "proposal"])]
+        reuse: bool,
     },
     /// Inspect a durable Run and its attempts.
     Status {
@@ -194,6 +197,7 @@ impl Source {
         proposal: Option<Uuid>,
         docker: bool,
         impact: Option<&ravel::impact::Impact>,
+        reuse: bool,
     ) -> io::Result<RunReceipt> {
         if docker != plan.definition.uses_oci() {
             return Err(bad(
@@ -212,7 +216,9 @@ impl Source {
                     .map(|_| ()),
             },
         };
-        if let Some(impact) = impact {
+        if reuse {
+            store.run_cached_docker(plan, materialize)
+        } else if let Some(impact) = impact {
             store.run_focused(plan, impact, docker, materialize)
         } else if docker {
             store.run_local_docker(plan, materialize)
@@ -278,6 +284,7 @@ pub(super) fn run(cli: &crate::Cli, c: &PipelineCommand) -> io::Result<()> {
             trusted_host,
             docker,
             focus_from,
+            reuse,
         } => {
             if !trusted_host && !docker {
                 return Err(bad(
@@ -293,7 +300,8 @@ pub(super) fn run(cli: &crate::Cli, c: &PipelineCommand) -> io::Result<()> {
                     .as_deref()
                     .map(|base| context.impact(source, base, Some(plan.history)))
                     .transpose()?;
-                let receipt = context.run(&plan, source.proposal, *docker, impact.as_ref())?;
+                let receipt =
+                    context.run(&plan, source.proposal, *docker, impact.as_ref(), *reuse)?;
                 print(cli, &receipt)?;
                 if receipt.state != "succeeded" {
                     return Err(io::Error::other(format!(
@@ -305,7 +313,7 @@ pub(super) fn run(cli: &crate::Cli, c: &PipelineCommand) -> io::Result<()> {
             }
             #[cfg(not(unix))]
             {
-                let _ = (source, docker, focus_from);
+                let _ = (source, docker, focus_from, reuse);
                 Err(io::Error::new(
                     io::ErrorKind::Unsupported,
                     "pipeline execution is not qualified on this platform",
@@ -453,7 +461,9 @@ fn print(cli: &crate::Cli, receipt: &RunReceipt) -> io::Result<()> {
     if cli.json {
         writeln!(out, "{}", json!({"schema":1,"run":receipt}))
     } else {
-        let coverage = if receipt.full_coverage {
+        let coverage = if receipt.cache_of.is_some() {
+            "verified cache replay"
+        } else if receipt.full_coverage {
             "full pipeline"
         } else {
             "focused coverage"

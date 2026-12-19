@@ -33,6 +33,8 @@ pub mod merge_state;
 pub mod object;
 #[cfg(unix)]
 mod oci;
+#[cfg(unix)]
+mod oci_cache;
 pub mod operations;
 pub mod path;
 pub mod pipeline;

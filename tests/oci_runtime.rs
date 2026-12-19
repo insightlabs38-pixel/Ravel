@@ -257,3 +257,114 @@ fn cancellation_stops_and_removes_the_actual_container() {
     );
     assert_removed(&cname);
 }
+
+#[test]
+#[ignore = "requires local Docker and a preloaded trusted digest"]
+fn deterministic_cache_reuses_verified_bytes_but_not_full_execution_evidence() {
+    use ravel::{format::MetadataObject, repository::Repository, selector::Revision};
+    let t = fixture(
+        "build",
+        "['/bin/sh','-c','cat input; cp input output']",
+        "outputs=['output']\ndeterministic_cache=true\n",
+    );
+    let run = |revision: &str| {
+        let out = cli(t.path())
+            .args([
+                "run",
+                "pipeline.toml",
+                "--docker",
+                "--reuse",
+                "--from",
+                revision,
+            ])
+            .output()
+            .unwrap();
+        let value = json(&out);
+        assert!(out.status.success(), "{value}");
+        value
+    };
+    let initial = run("@");
+    assert_eq!(initial["run"]["full_coverage"], true);
+    let origin = initial["run"]["id"].as_str().unwrap();
+    let repo = Repository::open(t.path()).unwrap();
+    let current = repo.inspect_revision(&Revision::Current).unwrap();
+    let mut equivalent = current.commit;
+    equivalent.parents = vec![current.id];
+    equivalent.message = b"separate history exact source".to_vec();
+    let different_history = repo
+        .pool()
+        .put_metadata(&MetadataObject::Commit(equivalent))
+        .unwrap();
+    let replay = run(&different_history.to_string());
+    assert_eq!(replay["run"]["history"], different_history.to_string());
+    assert_eq!(replay["run"]["content"], initial["run"]["content"]);
+    assert_eq!(replay["run"]["cache_of"], origin);
+    assert_eq!(replay["run"]["full_coverage"], false);
+    let store = ravel::run_store::RunStore::open(&t.path().join(".ravel"), false).unwrap();
+    let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+    store
+        .create_deployment("cache-proof", listener.local_addr().unwrap().port())
+        .unwrap();
+    let rejected = store
+        .promote(
+            "cache-proof",
+            None,
+            replay["run"]["id"].as_str().unwrap().parse().unwrap(),
+            "build",
+        )
+        .unwrap_err();
+    assert!(rejected.to_string().contains("successful full Run"));
+
+    assert_eq!(
+        replay["run"]["attempts"][0]["reason"],
+        "verified Docker cache replay"
+    );
+    let read = |value: &Value| {
+        json(
+            &cli(t.path())
+                .args(["artifacts", value["run"]["id"].as_str().unwrap()])
+                .output()
+                .unwrap(),
+        )
+    };
+    assert_eq!(
+        read(&initial)["artifacts"][0]["artifact"]["id"],
+        read(&replay)["artifacts"][0]["artifact"]["id"]
+    );
+
+    repo.stage_files(vec!["input".parse().unwrap()]).unwrap();
+    let changed = repo
+        .commit_staged(
+            &"main".parse().unwrap(),
+            Identity {
+                name: b"A".to_vec(),
+                email: b"a@example.test".to_vec(),
+                seconds: 2,
+                offset_minutes: 0,
+            },
+            b"new input".to_vec(),
+        )
+        .unwrap();
+    let miss = run(&changed.to_string());
+    assert_eq!(miss["run"]["full_coverage"], true);
+    assert!(miss["run"]["cache_of"].is_null());
+    assert_ne!(
+        read(&miss)["artifacts"][0]["artifact"]["id"],
+        read(&initial)["artifacts"][0]["artifact"]["id"]
+    );
+}
+
+#[test]
+fn deterministic_cache_declaration_refuses_host_and_multi_task_pipelines() {
+    use ravel::pipeline::Pipeline;
+    let declaration = "schema=1\nname='cache'\n[[tasks]]\nname='build'\nargv=['true']\noutputs=['file']\ndeterministic_cache=true\n";
+    assert!(Pipeline::parse(declaration).is_err());
+    let image = format!("image='busybox@sha256:{}'\n", "a".repeat(64));
+    assert!(Pipeline::parse(&format!("{declaration}{image}")).is_ok());
+    assert!(
+        Pipeline::parse(&format!(
+            "{declaration}{image}[[tasks]]\nname='other'\nargv=['true']\n{image}"
+        ))
+        .is_err()
+    );
+}
