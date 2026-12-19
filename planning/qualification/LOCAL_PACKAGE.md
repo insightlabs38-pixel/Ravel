@@ -18,6 +18,19 @@ script from that revision rather than expect an unstamped binary to qualify.
 
 ## Current private full build
 
+Exact Linux x86-64 source `71018a3e02d402313719e7084872696acadbfc46275ba58c91722aa4f68102f9`:
+9,920,146 bytes; SHA-256
+`7e10894cead336312fba94bd76f47cf79e15a7574e536f13780cf0e3cd5e5bfa`.
+The clean combined all-feature gate passed **474 tests, zero failed**,
+with 62 dedicated provider or measurement ignores. Strict lint, formatting,
+the 1 MiB main-stack check, protected CI, watch, coherent rollout, and
+exact thin restore passed. The unpacked executable matched its manifest
+and embedded revision; a separate restore deep-verified all 1,728
+Snapshots and exact refs from a 16-repository archive.
+This is a private build, not a release.
+
+## Earlier private full build: 0b4cc19
+
 Exact Linux x86-64 source `0b4cc1940b7b6b305b20f2eef0be5512ecf6311fec8e9d9d624f568057e777e5`:
 9,923,515 bytes; SHA-256
 `1e659814998bea0a6b8e96d84f80cf447659aca61bd06b613d09c36a1363dc0e`.

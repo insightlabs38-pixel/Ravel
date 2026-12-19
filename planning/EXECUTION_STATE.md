@@ -1,10 +1,10 @@
 # Ravel execution state
 
-## Checkpoint: 19 December 2026, 17:56 UTC
+## Checkpoint: 19 December 2026, 18:30 UTC
 
 - Code Olympics Endurance development ends **21 December 18:00 UTC**. Work in `develop` with one source writer. Leave earlier hosted runs and `main` alone. Releases, tags, and submission remain owner-controlled. ZeroS3 stays paused.
 - The approved H12 directive supplements v2.2. Finish original implementation, research and qualification ahead of X1–X6. Public README and guides belong to the release phase; operational help and engineering evidence stay current.
-- Resume from the actual remote HEAD and exact receipts, not this timestamp. The latest clean combined Linux gate and private build are exact `0b4cc19`.
+- Resume from the actual remote HEAD and exact receipts, not this timestamp. The latest clean combined Linux gate and private build are exact `71018a3`.
 
 ## Proven product path
 
@@ -82,13 +82,17 @@
 
 - CI task logs have an exact bounded tail. An actual 1.04 MB stream returned the last three lines in 43 bytes, preserving the full-stream default. [Evidence](subsystems/ci/RUNTIME_DIAGNOSTICS.md#inspect-just-the-end-of-a-task-log).
 
-- Exact `0b4cc19` is the latest verified private Linux x86-64 full build: **469 passed, zero failed**. The unpacked binary repeated protected Project workflows and 40 exact log-tail checks. Git checkout also passed independent Windows, macOS and both Linux jobs on its corrected source. [Package digest and provider scope](qualification/LOCAL_PACKAGE.md#current-private-full-build).
+- Exact `0b4cc19` was an earlier verified private Linux x86-64 full build: **469 passed, zero failed**. The unpacked binary repeated protected Project workflows and 40 exact log-tail checks. Git checkout also passed independent Windows, macOS and both Linux jobs on its corrected source. [Package digest and provider scope](qualification/LOCAL_PACKAGE.md#earlier-private-full-build-0b4cc19).
 
 - Selected-component S3 clones now index the checked descriptor once. The 384-Snapshot real Git-derived repeat used **25.08→18.23 ms** CPU in all eight pairs; complete Project restore remains unchanged. [Evidence](subsystems/exchange/S3_REMOTE.md#checked-inventory-for-a-selected-component).
 
 - Native verification reuses checked Commit trees within one invocation when Project pins repeat. On the 384-pin real history, deep CPU **29.73→21.52 ms** in all eight repeat pairs; every pin and native object still checked. [Proof](research/storage/REPEATED_PIN_VERIFY.md).
 
 - Project archive readers compare wide canonical headers with bounded scratch. The 7.60 MB header repeat used **33.97→30.48 MiB** peak RSS in all eight matched full restores; refs and exact bytes remained verified. [Proof](research/exchange/PROJECT_CANONICAL_WIRE.md).
+
+- Exact `71018a3` is the latest qualified private Linux x86-64 full build: **474 passed, zero failed**, strict lint and 1 MiB. The extracted release independently restored and deep-verified 1,728 Snapshots and exact refs across 16 component repositories. [Archive digest](qualification/LOCAL_PACKAGE.md#current-private-full-build).
+
+- The Unix parent-handle reuse experiment helped a dense tracked-status board but did not establish safe, consistent improvement for an ordinary checkout. Native status remains unchanged. [Held patch and matched reports](research/vcs/STATUS_PARENT_HANDLE.md).
 
 ## Next
 
