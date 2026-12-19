@@ -1,0 +1,2 @@
+Linux 6.18.64
+Landlock API query refused (38): Function not implemented

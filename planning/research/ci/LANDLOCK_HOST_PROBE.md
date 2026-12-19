@@ -1,0 +1,24 @@
+# Linux native filesystem restriction: capability probe only
+
+On the development runner, `uname -sr` reported Linux 6.18.64, but the
+unprivileged Landlock ABI query returned ENOSYS. A kernel release number
+does not establish that this execution environment exposes the facility.
+No rules were installed, no process was launched with a claimed policy,
+and no Ravel provider was enabled. Docker remains a separately tested
+hosted provider; trusted-host execution is not a sandbox.
+
+The [Linux kernel interface](https://docs.kernel.org/userspace-api/landlock.html)
+distinguishes file hierarchy controls (including ABI 2 link/rename and
+ABI 3 truncate) from ABI 4 TCP port controls. Filesystem rules alone do
+not provide full network or syscall isolation. A future explicitly
+scoped Linux provider should require the selected rights, a bounded
+inherited-descriptor set and successful enforcement before dispatch,
+never silently fall back to trusted-host execution. The
+[Rust binding](https://docs.rs/landlock/latest/landlock/) exposes a
+hard-requirement compatibility mode as one candidate for that behavior.
+
+Re-run the version-only probe with
+`cc -O2 -Wall -Wextra -Werror scripts/landlock-abi-probe.c -o ABI_PROBE`
+and then `ABI_PROBE`. A successful query would still need a separate
+actual qualification demonstrating ordinary fixture writes succeed only
+within the admitted tree and that forbidden reads/writes are denied.
