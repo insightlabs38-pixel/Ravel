@@ -2,6 +2,7 @@
 //! This command is read-only; it never puts observed bytes in the pool.
 use crate::{
     format::Mode,
+    history::load_commit,
     index,
     object::ObjectId,
     path::RepoPath,
@@ -80,17 +81,11 @@ impl Repository {
             }
         };
         tx.commit().map_err(sql_error)?;
+        if let Some(to) = target {
+            return self.diff_commit(tip, to, with_edits);
+        }
         let committed = self.tree_files(tip)?;
         let mut report = Report::default();
-        if let Some(to) = target {
-            self.diff_maps(
-                &committed,
-                &self.tree_files(Some(to))?,
-                with_edits,
-                &mut report,
-            )?;
-            return Ok(report.rows);
-        }
         let (adds, removes) = staged.ok_or_else(|| io::Error::other("staging snapshot missing"))?;
         let (baseline, mut staged) = if matches!(comparison, Comparison::Staged) {
             (Some(committed.clone()), committed)
@@ -151,12 +146,20 @@ impl Repository {
         with_edits: bool,
     ) -> io::Result<Vec<DiffRow>> {
         let mut report = Report::default();
-        self.diff_maps(
-            &self.tree_files(old)?,
-            &self.tree_files(Some(new))?,
-            with_edits,
-            &mut report,
-        )?;
+        let (before, after) = if let Some(old) = old {
+            let before = load_commit(self, old)?.root;
+            let after = if old == new {
+                before
+            } else {
+                load_commit(self, new)?.root
+            };
+            // Previously a comparison could enumerate up to one million
+            // inputs on each side. The paired walk caps the aggregate.
+            crate::tree_review::changed_tree_files(self, before, after, &mut 2_000_000)?
+        } else {
+            (Files::new(), self.tree_files(Some(new))?)
+        };
+        self.diff_maps(&before, &after, with_edits, &mut report)?;
         Ok(report.rows)
     }
 

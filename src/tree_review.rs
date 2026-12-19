@@ -20,9 +20,9 @@ pub(crate) fn changed_tree_files(
     }
     let left = tree(repo, Some(old))?;
     let right = tree(repo, Some(new))?;
-    if !shares_child_tree(&left, &right) {
-        // Dense and flat trees keep the original enumeration path without
-        // rereading either root. Both projections still enforce the budget.
+    if !has_common_child_directory(&left, &right) {
+        // With no matched directory branch there is nowhere to prune.
+        // Keep the original enumeration path without rereading the roots.
         return Ok((
             repo.tree_files_with_root(old, Some(left), budget)?,
             repo.tree_files_with_root(new, Some(right), budget)?,
@@ -82,7 +82,7 @@ pub(crate) fn changed_tree_files(
     Ok((before, after))
 }
 
-fn shares_child_tree(left: &[TreeEntry], right: &[TreeEntry]) -> bool {
+fn has_common_child_directory(left: &[TreeEntry], right: &[TreeEntry]) -> bool {
     let mut a = left
         .iter()
         .filter(|entry| entry.mode == Mode::Directory)
@@ -99,13 +99,7 @@ fn shares_child_tree(left: &[TreeEntry], right: &[TreeEntry]) -> bool {
             Ordering::Greater => {
                 b.next();
             }
-            Ordering::Equal => {
-                if old.child == new.child {
-                    return true;
-                }
-                a.next();
-                b.next();
-            }
+            Ordering::Equal => return true,
         }
     }
     false

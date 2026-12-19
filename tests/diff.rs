@@ -195,3 +195,48 @@ fn exact_diff_reports_sparse_edits_across_a_large_file_without_reading_dirty_byt
         b"dirty and unrelated\n"
     );
 }
+
+#[test]
+fn revision_diff_prunes_a_nested_unchanged_tree_and_keeps_global_renames() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    json(root, &["init"]);
+    for name in ["left", "right", "stable"] {
+        fs::create_dir_all(root.join("top").join(name)).unwrap();
+    }
+    fs::write(root.join("top/left/original"), b"same exact content").unwrap();
+    fs::write(root.join("top/right/changed"), b"before").unwrap();
+    fs::write(root.join("top/stable/untouched"), b"unchanged").unwrap();
+    json(
+        root,
+        &[
+            "add",
+            "top/left/original",
+            "top/right/changed",
+            "top/stable/untouched",
+        ],
+    );
+    let old = commit(root, "old");
+    fs::rename(root.join("top/left/original"), root.join("top/right/new")).unwrap();
+    fs::write(root.join("top/right/changed"), b"after").unwrap();
+    json(root, &["rm", "--cached", "top/left/original"]);
+    json(root, &["add", "top/right/new", "top/right/changed"]);
+    let new = commit(root, "new");
+    let rows = json(root, &["diff", "--from", &old, "--to", &new]);
+    let rows = rows["paths"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    let rename = rows.iter().find(|row| row["kind"] == "rename").unwrap();
+    assert_eq!(rename["prior_path"], "top/left/original");
+    assert_eq!(rename["path"], "top/right/new");
+    assert!(
+        rows.iter()
+            .any(|row| row["kind"] == "modify" && row["path"] == "top/right/changed")
+    );
+    assert_eq!(
+        json(root, &["diff", "--from", &old, "--to", &old])["paths"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+}
