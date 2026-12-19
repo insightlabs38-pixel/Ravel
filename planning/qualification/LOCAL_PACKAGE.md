@@ -39,3 +39,26 @@ CARGO_TARGET_DIR="$scratch/short/target" bash scripts/package-local.sh REV "$scr
 CARGO_TARGET_DIR="$scratch/independent-longer-root/target" bash scripts/package-local.sh REV "$scratch/independent-longer-root/ravel.tar.gz" full
 cmp "$scratch/short/ravel.tar.gz" "$scratch/independent-longer-root/ravel.tar.gz"
 ```
+
+## Native ZIP smoke outside Linux
+
+`python scripts/package-portable.py REV NEW_ARCHIVE.zip [core|full]`
+builds an exact native ZIP on the host, without requiring Bash or GNU tar.
+It requires Git, Python 3.12 and the pinned Rust toolchain. It checks the
+stamped revision/profile and manifest after unpacking, then runs a regular-file
+switch in both directions and an exact local transfer and deep-verify.
+The output needs a filesystem supporting an atomic same-volume hard link.
+An occupied or concurrently created output is never replaced.
+
+This is a package and installability smoke, not an authorization to publish,
+a package signature, a cross compiler, or a byte-for-byte reproducibility
+claim. Use the path-normalized Linux tar recipe for the tested Linux
+reproduction procedure. Optional compiled features do not make unsupported
+runtime providers available on that host. The scoped hosted ZIP smoke uses
+the [GitHub setup-python action](https://docs.github.com/en/actions/tutorials/build-and-test-code/python)
+on native Windows and macOS and does not upload the generated files.
+
+The first exact local ZIP used source `0986b93`, Linux x86-64 and Rust
+1.85.1. All extracted checks passed. The 6,133,548-byte core archive was
+`b19b897ea0775144c4db350aedc918048790ac04c1b235443105c7f19cd97002`
+(SHA-256). An occupied filename was also refused without changing its bytes.

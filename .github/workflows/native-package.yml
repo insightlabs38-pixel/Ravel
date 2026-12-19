@@ -1,0 +1,33 @@
+name: Native package smoke
+on:
+  push:
+    branches: [develop, main]
+    paths:
+      - '.github/workflows/native-package.yml'
+      - 'scripts/package-portable.py'
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  GIT_DEFAULT_HASH: sha256
+  RUSTUP_TOOLCHAIN: 1.85.1
+  CARGO_PROFILE_RELEASE_DEBUG: '0'
+  CARGO_INCREMENTAL: '0'
+jobs:
+  package:
+    timeout-minutes: 18
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: [windows-2022, macos-15]
+    runs-on: ${{ matrix.platform }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: rustup toolchain install 1.85.1 --profile minimal
+      - run: python scripts/package-portable.py HEAD "${{ runner.temp }}/ravel-native-core.zip" core

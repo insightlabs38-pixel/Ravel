@@ -1,0 +1,176 @@
+#!/usr/bin/env python3
+"""Build and privately qualify a native core/full ZIP from one Git commit."""
+import argparse
+import datetime
+import hashlib
+import json
+import os
+from pathlib import Path, PurePosixPath
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import zipfile
+
+
+def run(*args, cwd=None, env=None):
+    return subprocess.run(args, cwd=cwd, env=env, stdout=subprocess.PIPE,
+                          check=True, text=True, encoding="utf-8").stdout
+
+
+def digest(path):
+    h = hashlib.sha256()
+    with path.open("rb") as source:
+        for chunk in iter(lambda: source.read(1 << 20), b""):
+            h.update(chunk)
+    return {"bytes": path.stat().st_size, "sha256": h.hexdigest()}
+
+
+def unpack_source(archive, target):
+    with zipfile.ZipFile(archive) as z:
+        seen = set()
+        for item in z.infolist():
+            path = PurePosixPath(item.filename)
+            key = path.as_posix().casefold()
+            if (path.is_absolute() or not path.parts or ".." in path.parts or "\\" in item.filename
+                    or ":" in item.filename or stat.S_ISLNK(item.external_attr >> 16)
+                    or any(part.endswith((" ", ".")) for part in path.parts) or key in seen):
+                raise ValueError(f"unsupported Git archive path: {item.filename}")
+            seen.add(key)
+        z.extractall(target)
+
+
+def build(source, revision, epoch, full):
+    env = os.environ.copy()
+    if env.get("CARGO_BUILD_TARGET"):
+        raise ValueError("native packaging requires CARGO_BUILD_TARGET to be unset")
+    cache = Path(env.get("CARGO_TARGET_DIR") or source.parent / "target").absolute()
+    env["CARGO_TARGET_DIR"] = str(cache / "ravel-native-zip-v1" / revision)
+    env.update(RAVEL_PACKAGE_REVISION=revision, SOURCE_DATE_EPOCH=str(epoch))
+    cmd = ["cargo", "build", "--locked", "--release", "--bin", "ravel", "--message-format=json"]
+    if full:
+        cmd.append("--all-features")
+    paths = []
+    result = subprocess.run(cmd, cwd=source, env=env, stdout=subprocess.PIPE,
+                            text=True, encoding="utf-8")
+    output = result.stdout
+    for line in output.splitlines():
+        row = json.loads(line)
+        if row.get("reason") == "compiler-message":
+            sys.stderr.write(row.get("message", {}).get("rendered") or "")
+        if row.get("reason") == "compiler-artifact" and row.get("executable"):
+            paths.append(Path(row["executable"]))
+    result.check_returncode()
+    if len(paths) != 1:
+        raise ValueError("Cargo did not report exactly one native Ravel executable")
+    return paths[0]
+
+
+def verify_binary(binary, revision, features, scratch):
+    def cli(*args):
+        return run(str(binary), *args, cwd=scratch)
+
+    info = json.loads(cli("--json", "build-info"))
+    if (info.get("schema"), info.get("revision"), info.get("features")) != (1, revision, features):
+        raise ValueError("unpacked binary does not have the exact requested revision/profile")
+    if "s3" in features:
+        cli("remote", "s3", "--help")
+    if "backend" in features:
+        cli("backend", "--help")
+    if "signing" in features:
+        cli("signature", "--help")
+    cli("completion", "powershell")
+
+    origin = scratch / "native repo"
+    origin.mkdir()
+    cli("--at", origin, "init")
+    path = origin / "note.txt"
+    path.write_bytes(b"original\n")
+    author = ["--author-name", "Fixture", "--author-email", "fixture@example.test"]
+    cli("--at", origin, "add", "note.txt")
+    cli("--at", origin, "commit", *author, "-m", "First version")
+    cli("--at", origin, "branch", "older")
+    path.write_bytes(b"new exact bytes\n")
+    cli("--at", origin, "add", "note.txt")
+    cli("--at", origin, "commit", *author, "-m", "Second version")
+    cli("--at", origin, "switch", "older")
+    if path.read_bytes() != b"original\n":
+        raise ValueError("unpacked binary did not restore the older bytes")
+    cli("--at", origin, "switch", "main")
+    remote = scratch / "local remote"
+    receiver = scratch / "fresh clone"
+    cli("remote", "init", remote)
+    cli("--at", origin, "remote", "push", remote)
+    cli("remote", "clone", remote, "--into", receiver)
+    cli("--at", receiver, "verify", "--deep")
+    if path.read_bytes() != b"new exact bytes\n" or (receiver / "note.txt").read_bytes() != path.read_bytes():
+        raise ValueError("unpacked binary did not restore the exact native revision")
+
+
+def pack(commit, output, profile):
+    root = Path(__file__).resolve().parent.parent
+    revision = run("git", "rev-parse", "--verify", "--end-of-options", commit + "^{commit}",
+                   cwd=root).strip()
+    epoch = int(run("git", "show", "--no-patch", "--format=%ct", revision, cwd=root))
+    features = ["backend", "s3", "signing"] if profile == "full" else []
+    if output.suffix != ".zip" or os.path.lexists(output):
+        raise ValueError("destination must be a new .zip file")
+    with tempfile.TemporaryDirectory(prefix=".ravel-zip-", dir=output.parent) as temporary:
+        temp = Path(temporary)
+        source = temp / "source"
+        content = temp / "content"
+        content.mkdir()
+        archive = temp / "source.zip"
+        subprocess.run(["git", "archive", "--format=zip", "-o", str(archive), revision],
+                       cwd=root, check=True)
+        unpack_source(archive, source)
+        binary = build(source, revision, epoch, profile == "full")
+        executable = "ravel.exe" if os.name == "nt" else "ravel"
+        shutil.copyfile(binary, content / executable)
+        (content / "QUICKSTART.txt").write_bytes(
+            b"Put the Ravel executable on your PATH or run it from this directory.\n"
+            b"Use ravel --help, and ravel --json build-info to check this build.\n"
+            b"The manifest lists compiled features, not installed runtime providers.\n"
+        )
+        files = {name: digest(content / name) for name in [executable, "QUICKSTART.txt"]}
+        target = next(line.removeprefix("host: ") for line in run("rustc", "-vV").splitlines()
+                      if line.startswith("host: "))
+        manifest = {"schema": 1, "package": "native-zip-v1", "revision": revision,
+                    "profile": "release-" + profile, "target": target, "features": features,
+                    "compiler": run("rustc", "--version").strip(), "files": files}
+        manifest_path = content / "manifest.json"
+        manifest_path.write_bytes((json.dumps(manifest, sort_keys=True, indent=2) + "\n").encode())
+        stamp = datetime.datetime.fromtimestamp(epoch, datetime.timezone.utc)
+        if not 1980 <= stamp.year <= 2107:
+            stamp = datetime.datetime(1980, 1, 1, tzinfo=datetime.timezone.utc)
+        candidate = temp / "candidate.zip"
+        with zipfile.ZipFile(candidate, "w") as z:
+            for name in sorted([*files, "manifest.json"]):
+                member = zipfile.ZipInfo("ravel/" + name, stamp.timetuple()[:6])
+                member.create_system = 3
+                member.external_attr = (stat.S_IFREG | (0o755 if name == executable else 0o644)) << 16
+                z.writestr(member, (content / name).read_bytes(), zipfile.ZIP_DEFLATED)
+        proof = temp / "unpacked"
+        with zipfile.ZipFile(candidate) as z:
+            z.extractall(proof)
+        unpacked = proof / "ravel"
+        checked = json.loads((unpacked / "manifest.json").read_text(encoding="utf-8"))
+        if checked != manifest or any(digest(unpacked / n) != v for n, v in files.items()):
+            raise ValueError("archive did not preserve the recorded manifest and payloads")
+        (unpacked / executable).chmod(0o755)
+        verify_binary(unpacked / executable, revision, features, proof)
+        os.link(candidate, output)  # Same-volume atomic no-replace publication.
+    print(json.dumps({"archive": str(output), "revision": revision, **digest(output)}, sort_keys=True))
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("commit")
+    parser.add_argument("archive", type=Path)
+    parser.add_argument("profile", nargs="?", choices=["core", "full"], default="core")
+    args = parser.parse_args()
+    try:
+        pack(args.commit, args.archive.absolute(), args.profile)
+    except (ValueError, OSError, subprocess.CalledProcessError) as exc:
+        parser.exit(1, f"package failed: {exc}\n")
