@@ -335,3 +335,25 @@ against an isolated compatible provider. Linux binary SHA-256 values:
 and `311b748307cb314da7e2132d4d8c27de72d1ed9caecdfb1eb76c793c486c9447` (the
 measured executable carries a source-specific trial stamp). Corpus hash:
 `635dd4916d2a769a0bde6fe03e76e51010af04186e8215a91b524a2b1cb61131`.
+
+### Checked inventory for a selected component
+
+A selected-component clone authenticates the complete descriptor, builds
+its typed row index during validation, and verifies the exact Project
+header once before opening a destination. It still transfers and verifies
+only the selected native closure. Whole Project clone and its resume code
+keep their existing path.
+
+In the independent RustFS repeat, all 32 selected-component receipts
+matched and independently verified against the same Project. At 384
+published Snapshots with a real Git-derived component, process CPU dropped
+**25.08→18.23 ms** in all eight pairs; median wall **43.55→38.16 ms**, six
+of eight. The four-Snapshot control was essentially flat. Real selected
+small and segmented provider cases passed. The wider full-restore
+alternative remains [held](../../research/exchange/EXCHANGE_METADATA_HOLD.md).
+
+[Paired observations](../../research/exchange/S3_PROJECT_SELECTED_VERIFY_ONCE.csv).
+Run `python3 scripts/s3-project-validate-once-holdout.py OLD NEW RIPGREP_BARE SCRATCH --selected-only`
+against a disposable provider. Executable SHA-256:
+`13e94c569c9a0a641b483ef658295299680a05419e8f7554f820c80e70b50e65` and
+`f1e262094a7a1c972a78f7f95b6ab13bcff5688ff896c464119a0ac4e43f8267`.

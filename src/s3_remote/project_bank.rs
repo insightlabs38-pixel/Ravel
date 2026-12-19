@@ -81,17 +81,17 @@ impl Descriptor {
         snapshot: ObjectId,
     ) -> io::Result<(BTreeMap<ObjectId, Kind>, u64)> {
         let mut records = BTreeMap::new();
-        let budget = self.validate(project, snapshot, |id, kind| {
+        let budget = self.validate(project, snapshot, |id, kind, _| {
             records.insert(id, kind);
         })?;
         Ok((records, budget))
     }
 
-    fn validate(
-        &self,
+    fn validate<'a>(
+        &'a self,
         project: Uuid,
         snapshot: ObjectId,
-        mut visit: impl FnMut(ObjectId, Kind),
+        mut visit: impl FnMut(ObjectId, Kind, &'a BankRecord),
     ) -> io::Result<u64> {
         if !matches!(self.schema, 1 | 2)
             || self.project != project
@@ -153,7 +153,7 @@ impl Descriptor {
                 }
             }
             budget(&mut bytes, row.bytes)?;
-            visit(id, kind);
+            visit(id, kind, row);
             previous = Some(id);
         }
         Ok(bytes)
@@ -649,6 +649,14 @@ impl S3Remote {
         project: Uuid,
         snapshot: ObjectId,
     ) -> io::Result<(Descriptor, usize)> {
+        let (descriptor, bytes) = self.decode_bank_descriptor(bank)?;
+        descriptor.validate(project, snapshot, |_, _, _| {})?;
+        Ok((descriptor, bytes))
+    }
+
+    // Digest and wire canonicality are checked here. Consumers must run
+    // typed validation before consulting the inventory or writing a stage.
+    fn decode_bank_descriptor(&self, bank: ObjectId) -> io::Result<(Descriptor, usize)> {
         let key = self
             .transport
             .key(&format!("project-object-banks/{bank}"))?;
@@ -660,7 +668,6 @@ impl S3Remote {
             return Err(invalid("S3 Project bank descriptor digest changed"));
         }
         let descriptor: Descriptor = decode(&raw.bytes)?;
-        descriptor.validate(project, snapshot, |_, _| {})?;
         Ok((descriptor, raw.bytes.len()))
     }
 
@@ -769,14 +776,13 @@ impl S3Remote {
             io::ErrorKind::Unsupported,
             "component clone requires an object-bank ref; republish the exact Snapshot to migrate its legacy archive",
         ))?.parse().map_err(io::Error::other)?;
-        let descriptor = self.read_bank_descriptor(bank, project, snapshot)?;
+        let (descriptor, _) = self.decode_bank_descriptor(bank)?;
+        let mut rows = BTreeMap::new();
+        descriptor.validate(project, snapshot, |id, _, row| {
+            rows.insert(id, row);
+        })?;
         let selected =
             select_banked_component(descriptor.header.as_bytes(), project, snapshot, name)?;
-        let rows: BTreeMap<_, _> = descriptor
-            .records
-            .iter()
-            .map(|row| Ok((row.id.parse::<ObjectId>().map_err(io::Error::other)?, row)))
-            .collect::<io::Result<_>>()?;
         restore_component_projection(selected, into, |repo, commit| {
             repo.pool().populate_provisional(|population| {
                 self.fetch_component_metadata(population, &rows, commit)?;
@@ -1161,7 +1167,7 @@ mod tests {
         let snapshot = first.snapshot.parse().unwrap();
         let mut verified = 0;
         first
-            .validate(first.project, snapshot, |_, _| verified += 1)
+            .validate(first.project, snapshot, |_, _, _| verified += 1)
             .unwrap();
         assert_eq!(verified, count);
         println!(

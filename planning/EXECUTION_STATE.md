@@ -84,6 +84,8 @@
 
 - Exact `0b4cc19` is the latest verified private Linux x86-64 full build: **469 passed, zero failed**. The unpacked binary repeated protected Project workflows and 40 exact log-tail checks. Git checkout also passed independent Windows, macOS and both Linux jobs on its corrected source. [Package digest and provider scope](qualification/LOCAL_PACKAGE.md#current-private-full-build).
 
+- Selected-component S3 clones now index the checked descriptor once. The 384-Snapshot real Git-derived repeat used **25.08→18.23 ms** CPU in all eight pairs; complete Project restore remains unchanged. [Evidence](subsystems/exchange/S3_REMOTE.md#checked-inventory-for-a-selected-component).
+
 ## Next
 
 - Continue original storage and portability work. No reclamation or public release is authorized. The 256 KiB S3 output-buffer prototype was held; optional warm packaging reproduced both known private archives byte-for-byte.
