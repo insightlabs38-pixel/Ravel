@@ -64,6 +64,102 @@ fn validation_does_not_consume_live_uncommitted_pipeline_or_execute_it() {
 
 #[cfg(unix)]
 #[test]
+fn trusted_host_cache_reuses_only_verified_outputs_under_exact_local_contract() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("repo");
+    fs::create_dir(&source).unwrap();
+    let repo = Repository::initialize(&source).unwrap();
+    let executable = root.path().join("build");
+    let write_executable = |program| {
+        fs::write(&executable, program).unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+    };
+    write_executable("#!/bin/sh\ncat data > package; printf executed\n");
+    let pipeline = format!(
+        "{HEADER}[[tasks]]\nname='build'\nargv=[{:?}]\ninputs=['data']\noutputs=['package']\ndeterministic_host_cache=true\n",
+        executable.to_str().unwrap()
+    );
+    assert!(Pipeline::parse(&pipeline.replace("inputs=['data']\n", "")).is_err());
+    fs::write(source.join("pipeline.toml"), pipeline).unwrap();
+    fs::write(source.join("data"), b"pinned content").unwrap();
+    repo.stage_files(vec![
+        "pipeline.toml".parse().unwrap(),
+        "data".parse().unwrap(),
+    ])
+    .unwrap();
+    let author = Identity {
+        name: b"A".to_vec(),
+        email: b"a@example.test".to_vec(),
+        seconds: 1,
+        offset_minutes: 0,
+    };
+    let main = "main".parse().unwrap();
+    repo.commit_staged(&main, author.clone(), b"version one".to_vec())
+        .unwrap();
+    let run = |scope: &str, trusted: bool| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_ravel"));
+        cmd.arg("--at").arg(&source).args([
+            "--json",
+            "pipeline",
+            "run",
+            "pipeline.toml",
+            "--host-cache-scope",
+            scope,
+        ]);
+        if trusted {
+            cmd.arg("--trusted-host");
+        }
+        cmd.output().unwrap()
+    };
+    assert!(!run("toolset-v1", false).status.success());
+    assert!(!source.join(".ravel/runtime").exists());
+    let json = |result: std::process::Output| {
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        serde_json::from_slice::<serde_json::Value>(&result.stdout).unwrap()["run"].clone()
+    };
+    let cold = json(run("toolset-v1", true));
+    assert_eq!(cold["full_coverage"], true);
+    let store = ravel::run_store::RunStore::open(&source.join(".ravel"), false).unwrap();
+    let cold_id = cold["id"].as_str().unwrap().parse().unwrap();
+    let artifacts = store.run_artifacts(cold_id).unwrap();
+    assert_eq!(store.log(cold_id, "build", false).unwrap(), b"executed");
+    fs::write(source.join("data"), b"dirty").unwrap();
+    let hit = json(run("toolset-v1", true));
+    assert_eq!(hit["cache_of"], cold["id"]);
+    assert_eq!(hit["full_coverage"], false);
+    let hit_id = hit["id"].as_str().unwrap().parse().unwrap();
+    assert!(!store.root().join(hit["id"].as_str().unwrap()).exists());
+    assert_eq!(store.run_artifacts(hit_id).unwrap(), artifacts);
+
+    let new_scope = json(run("toolset-v2", true));
+    assert_eq!(new_scope["full_coverage"], true);
+    assert!(new_scope.get("cache_of").is_none());
+    write_executable("#!/bin/sh\ncat data > package; printf changed >> package\n");
+    let new_exe = json(run("toolset-v2", true));
+    assert_eq!(new_exe["full_coverage"], true);
+    let exe_id = new_exe["id"].as_str().unwrap().parse().unwrap();
+    assert_ne!(store.run_artifacts(exe_id).unwrap(), artifacts);
+
+    fs::write(
+        source.join("unlisted"),
+        b"ambient source is deliberately part of the key",
+    )
+    .unwrap();
+    repo.stage_files(vec!["unlisted".parse().unwrap()]).unwrap();
+    repo.commit_staged(&main, author, b"another exact tree".to_vec())
+        .unwrap();
+    let new_tree = json(run("toolset-v2", true));
+    assert_eq!(new_tree["full_coverage"], true);
+    assert_eq!(fs::read(source.join("data")).unwrap(), b"dirty");
+}
+
+#[cfg(unix)]
+#[test]
 fn trusted_host_records_pinned_attempts_and_blocks_failed_dependencies() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();

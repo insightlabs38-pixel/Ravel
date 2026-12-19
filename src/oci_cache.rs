@@ -1,5 +1,5 @@
-//! Opt-in verified replay for a disposable, single-task deterministic Docker
-//! pipeline. A replay is never represented as a fully executed Run.
+//! Opt-in verified output replay for single-task Docker or trusted-host pipelines.
+//! A replay is never represented as a fully executed Run.
 use crate::{
     dev_env::capture,
     object::ObjectId,
@@ -9,8 +9,33 @@ use crate::{
     run_store::{RunReceipt, RunStore},
 };
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
-use std::{fs, io, path::Path, time::Duration};
+use std::{
+    fs,
+    io::{self, Read},
+    path::Path,
+    time::Duration,
+};
 use uuid::Uuid;
+
+#[derive(Clone, Copy)]
+enum CacheKind {
+    Docker,
+    Host,
+}
+impl CacheKind {
+    fn table(self) -> &'static str {
+        match self {
+            Self::Docker => "oci_action_cache",
+            Self::Host => "host_action_cache",
+        }
+    }
+    fn reason(self) -> &'static str {
+        match self {
+            Self::Docker => "verified Docker cache replay",
+            Self::Host => "verified trusted-host cache replay",
+        }
+    }
+}
 
 impl RunStore {
     pub fn run_cached_docker(
@@ -36,36 +61,93 @@ impl RunStore {
         let docker = Docker::local(probe.path())?;
         let key = action_key(plan, &docker)?;
         let c = self.connection()?;
-        ensure(&c)?;
-        if let Some((producer, artifact)) = lookup(&c, key, &task.name)? {
+        ensure(&c, CacheKind::Docker)?;
+        if let Some((producer, artifact)) = lookup(&c, CacheKind::Docker, key, &task.name)? {
             if self.verify_artifact(artifact).is_ok() {
-                return self.replay_verified(plan, key, producer, artifact);
+                return self.replay_verified(plan, CacheKind::Docker, key, producer, artifact);
             }
         }
         let receipt = self.run_local_docker(plan, materialize)?;
-        if receipt.state == "succeeded" && receipt.full_coverage {
-            let artifact = self
-                .run_artifacts(receipt.id)?
-                .into_iter()
-                .find(|(name, _)| name == &task.name)
-                .ok_or_else(|| {
-                    invalid("successful deterministic Docker task did not capture its artifact")
-                })?
-                .1;
-            let artifact: ObjectId = artifact.id.parse().map_err(io::Error::other)?;
-            self.verify_artifact(artifact)?;
-            c.execute(
-                "INSERT INTO oci_action_cache(key,producer,task,artifact) VALUES(?1,?2,?3,?4)
-                 ON CONFLICT(key) DO UPDATE SET producer=excluded.producer,task=excluded.task,artifact=excluded.artifact",
-                params![&key.0[..],receipt.id.to_string(),task.name,&artifact.0[..]],
-            ).map_err(sql_error)?;
+        self.remember_verified(&c, CacheKind::Docker, key, &task.name, &receipt)?;
+        Ok(receipt)
+    }
+
+    pub fn run_cached_host(
+        &self,
+        plan: &PipelinePlan,
+        scope: &str,
+        materialize: impl FnOnce(&Path) -> io::Result<()>,
+    ) -> io::Result<RunReceipt> {
+        if scope.is_empty()
+            || scope.len() > 96
+            || !scope
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        {
+            return Err(invalid(
+                "trusted-host toolchain scope must be a short non-secret label",
+            ));
+        }
+        if plan.definition.tasks.len() != 1
+            || !plan.definition.tasks[0].deterministic_host_cache
+            || plan.definition.identity()? != plan.pipeline
+            || plan.definition.order()? != plan.order
+        {
+            return Err(invalid(
+                "this pinned pipeline did not declare an eligible trusted-host cache task",
+            ));
+        }
+        let task = &plan.definition.tasks[0];
+        let c = self.connection()?;
+        let key = host_action_key(plan, scope)?;
+        ensure(&c, CacheKind::Host)?;
+        if let Some((producer, artifact)) = lookup(&c, CacheKind::Host, key, &task.name)? {
+            if self.verify_artifact(artifact).is_ok()
+                && host_action_key(plan, scope).is_ok_and(|verified| verified == key)
+            {
+                return self.replay_verified(plan, CacheKind::Host, key, producer, artifact);
+            }
+        }
+        let receipt = self.run_trusted_host(plan, materialize)?;
+        if receipt.state == "succeeded"
+            && host_action_key(plan, scope).is_ok_and(|current| current == key)
+        {
+            self.remember_verified(&c, CacheKind::Host, key, &task.name, &receipt)?;
         }
         Ok(receipt)
+    }
+
+    fn remember_verified(
+        &self,
+        c: &Connection,
+        kind: CacheKind,
+        key: ObjectId,
+        task: &str,
+        receipt: &RunReceipt,
+    ) -> io::Result<()> {
+        if receipt.state != "succeeded" || !receipt.full_coverage {
+            return Ok(());
+        }
+        let artifact = self
+            .run_artifacts(receipt.id)?
+            .into_iter()
+            .find(|(name, _)| name == task)
+            .ok_or_else(|| invalid("successful cacheable task did not capture its artifact"))?
+            .1;
+        let artifact: ObjectId = artifact.id.parse().map_err(io::Error::other)?;
+        self.verify_artifact(artifact)?;
+        c.execute(
+            &format!("INSERT INTO {}(key,producer,task,artifact) VALUES(?1,?2,?3,?4)
+            ON CONFLICT(key) DO UPDATE SET producer=excluded.producer,task=excluded.task,artifact=excluded.artifact", kind.table()),
+            params![&key.0[..],receipt.id.to_string(),task,&artifact.0[..]],
+        ).map_err(sql_error)?;
+        Ok(())
     }
 
     fn replay_verified(
         &self,
         plan: &PipelinePlan,
+        kind: CacheKind,
         key: ObjectId,
         producer: Uuid,
         artifact: ObjectId,
@@ -76,7 +158,7 @@ impl RunStore {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql_error)?;
         let name = &plan.definition.tasks[0].name;
-        if lookup(&tx, key, name)? != Some((producer, artifact)) {
+        if lookup(&tx, kind, key, name)? != Some((producer, artifact)) {
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
                 "deterministic cache entry changed before replay",
@@ -85,8 +167,8 @@ impl RunStore {
         let coverage =
             serde_json::json!({"cache_of":producer,"action_key":key.to_string()}).to_string();
         Self::insert_execution(&tx, run, plan, None, None)?;
-        if tx.execute("UPDATE attempts SET state='succeeded',reason='verified Docker cache replay' WHERE run=?1 AND task=?2 AND attempt=1 AND state='queued'",
-            params![run.to_string(),name]).map_err(sql_error)? != 1 {
+        if tx.execute("UPDATE attempts SET state='succeeded',reason=?3 WHERE run=?1 AND task=?2 AND attempt=1 AND state='queued'",
+            params![run.to_string(),name,kind.reason()]).map_err(sql_error)? != 1 {
             return Err(invalid("planned cache replay changed before publication"));
         }
         tx.execute(
@@ -109,6 +191,47 @@ impl RunStore {
         tx.commit().map_err(sql_error)?;
         self.receipt(run)
     }
+}
+
+fn host_action_key(plan: &PipelinePlan, scope: &str) -> io::Result<ObjectId> {
+    const MAX_EXECUTABLE: u64 = 128 << 20;
+    let executable = Path::new(&plan.definition.tasks[0].argv[0]);
+    if !fs::metadata(executable)?.is_file() {
+        return Err(invalid("trusted-host cache requires a regular executable"));
+    }
+    let mut file = fs::File::open(executable)?;
+    let before = file.metadata()?;
+    if !before.is_file() || before.len() == 0 || before.len() > MAX_EXECUTABLE {
+        return Err(invalid(
+            "trusted-host cache executable size is outside its fingerprint budget",
+        ));
+    }
+    let handle = same_file::Handle::from_file(file.try_clone()?)?;
+    let mut fingerprint = blake3::Hasher::new();
+    let copied = io::copy(&mut (&mut file).take(before.len() + 1), &mut fingerprint)?;
+    let after = file.metadata()?;
+    if copied != before.len()
+        || before.len() != after.len()
+        || before.modified()? != after.modified()?
+        || same_file::Handle::from_path(executable)? != handle
+    {
+        return Err(invalid(
+            "trusted-host cache executable changed while fingerprinting",
+        ));
+    }
+    let mut h = blake3::Hasher::new();
+    h.update(b"RAVEL\0TRUSTED-HOST-ACTION\0v1\0");
+    h.update(&plan.pipeline.0);
+    h.update(&plan.content.0);
+    h.update(&plan.config.0);
+    h.update(fingerprint.finalize().as_bytes());
+    h.update(&rustix::process::geteuid().as_raw().to_le_bytes());
+    h.update(&rustix::process::getegid().as_raw().to_le_bytes());
+    for value in [std::env::consts::OS, std::env::consts::ARCH, scope] {
+        h.update(&(value.len() as u32).to_le_bytes());
+        h.update(value.as_bytes());
+    }
+    Ok(ObjectId(*h.finalize().as_bytes()))
 }
 
 fn action_key(plan: &PipelinePlan, docker: &Docker) -> io::Result<ObjectId> {
@@ -159,16 +282,22 @@ fn probe(docker: &Docker, args: &[&str]) -> io::Result<String> {
         .trim()
         .to_owned())
 }
-fn ensure(c: &Connection) -> io::Result<()> {
-    c.execute_batch(
-        "CREATE TABLE IF NOT EXISTS oci_action_cache(
+fn ensure(c: &Connection, kind: CacheKind) -> io::Result<()> {
+    c.execute_batch(&format!(
+        "CREATE TABLE IF NOT EXISTS {}(
         key BLOB PRIMARY KEY CHECK(length(key)=32), producer TEXT NOT NULL REFERENCES runs(id),
         task TEXT NOT NULL, artifact BLOB NOT NULL CHECK(length(artifact)=32)
     ) WITHOUT ROWID, STRICT;",
-    )
+        kind.table()
+    ))
     .map_err(sql_error)
 }
-fn lookup(c: &Connection, key: ObjectId, task: &str) -> io::Result<Option<(Uuid, ObjectId)>> {
+fn lookup(
+    c: &Connection,
+    kind: CacheKind,
+    key: ObjectId,
+    task: &str,
+) -> io::Result<Option<(Uuid, ObjectId)>> {
     let has_artifacts: bool = c
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='artifact_provenance')",
@@ -179,12 +308,21 @@ fn lookup(c: &Connection, key: ObjectId, task: &str) -> io::Result<Option<(Uuid,
     if !has_artifacts {
         return Ok(None);
     }
-    let b=c.query_row("SELECT oci_action_cache.producer,oci_action_cache.artifact FROM oci_action_cache
-        JOIN runs ON runs.id=oci_action_cache.producer
-        JOIN artifact_provenance p ON p.run=oci_action_cache.producer AND p.task=oci_action_cache.task
-            AND p.attempt=1 AND p.artifact=oci_action_cache.artifact
-        WHERE oci_action_cache.key=?1 AND oci_action_cache.task=?2 AND runs.state='succeeded' AND runs.impact IS NULL",
-        params![&key.0[..],task],|r|Ok((r.get::<_,String>(0)?,r.get::<_,Vec<u8>>(1)?))).optional().map_err(sql_error)?;
+    let b = c
+        .query_row(
+            &format!(
+                "SELECT cache.producer,cache.artifact FROM {} cache
+        JOIN runs ON runs.id=cache.producer
+        JOIN artifact_provenance p ON p.run=cache.producer AND p.task=cache.task
+            AND p.attempt=1 AND p.artifact=cache.artifact
+        WHERE cache.key=?1 AND cache.task=?2 AND runs.state='succeeded' AND runs.impact IS NULL",
+                kind.table()
+            ),
+            params![&key.0[..], task],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?)),
+        )
+        .optional()
+        .map_err(sql_error)?;
     b.map(|(source, bytes)| {
         let id: Uuid = source.parse().map_err(io::Error::other)?;
         Ok((
@@ -232,9 +370,9 @@ mod tests {
         let artifact = produced[0].1.id.parse::<ObjectId>().unwrap();
         let key = ObjectId([4; 32]);
         let c = store.connection().unwrap();
-        ensure(&c).unwrap();
+        ensure(&c, CacheKind::Docker).unwrap();
         let stale = store
-            .replay_verified(&plan, key, producer.id, artifact)
+            .replay_verified(&plan, CacheKind::Docker, key, producer.id, artifact)
             .unwrap_err();
         assert_eq!(stale.kind(), io::ErrorKind::WouldBlock);
         assert_eq!(store.recent(10).unwrap().len(), 1);
@@ -250,7 +388,7 @@ mod tests {
         .unwrap();
         assert!(
             store
-                .replay_verified(&plan, key, producer.id, artifact)
+                .replay_verified(&plan, CacheKind::Docker, key, producer.id, artifact)
                 .unwrap_err()
                 .to_string()
                 .contains("fixture cut")
@@ -264,7 +402,7 @@ mod tests {
         }
         c.execute_batch("DROP TRIGGER fixture_reject;").unwrap();
         let replayed = store
-            .replay_verified(&plan, key, producer.id, artifact)
+            .replay_verified(&plan, CacheKind::Docker, key, producer.id, artifact)
             .unwrap();
         assert_eq!(replayed.state, "succeeded");
         assert_eq!(replayed.cache_of, Some(producer.id));

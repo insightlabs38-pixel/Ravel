@@ -40,6 +40,9 @@ pub(super) enum PipelineCommand {
         /// Reuse verified outputs only for an explicitly deterministic single OCI task.
         #[arg(long, requires = "docker", conflicts_with_all = ["focus_from", "proposal"])]
         reuse: bool,
+        /// Reuse verified outputs under a local operator's explicit toolchain scope, not as validation.
+        #[arg(long, requires = "trusted_host", conflicts_with_all = ["focus_from", "proposal", "retry_of"])]
+        host_cache_scope: Option<String>,
         /// Start a fresh full Run from the exact inputs of a failed, interrupted or cancelled Run.
         #[arg(long, conflicts_with_all = ["focus_from", "proposal", "reuse"])]
         retry_of: Option<Uuid>,
@@ -118,6 +121,12 @@ pub(super) struct SourceArgs {
 pub(super) enum Source {
     Native(Repository),
     Project(Project),
+}
+#[cfg(unix)]
+enum ReuseRequest<'a> {
+    None,
+    Docker,
+    Host(&'a str),
 }
 impl Source {
     pub(super) fn context(cli: &crate::Cli, project: bool) -> io::Result<Self> {
@@ -200,7 +209,7 @@ impl Source {
         proposal: Option<Uuid>,
         docker: bool,
         impact: Option<&ravel::impact::Impact>,
-        reuse: bool,
+        reuse: ReuseRequest<'_>,
         retry_of: Option<Uuid>,
     ) -> io::Result<RunReceipt> {
         if docker != plan.definition.uses_oci() {
@@ -222,14 +231,20 @@ impl Source {
         };
         if let Some(prior) = retry_of {
             store.retry_full_run(plan, prior, docker, materialize)
-        } else if reuse {
-            store.run_cached_docker(plan, materialize)
-        } else if let Some(impact) = impact {
-            store.run_focused(plan, impact, docker, materialize)
-        } else if docker {
-            store.run_local_docker(plan, materialize)
         } else {
-            store.run_trusted_host(plan, materialize)
+            match reuse {
+                ReuseRequest::Docker => store.run_cached_docker(plan, materialize),
+                ReuseRequest::Host(scope) => store.run_cached_host(plan, scope, materialize),
+                ReuseRequest::None => {
+                    if let Some(impact) = impact {
+                        store.run_focused(plan, impact, docker, materialize)
+                    } else if docker {
+                        store.run_local_docker(plan, materialize)
+                    } else {
+                        store.run_trusted_host(plan, materialize)
+                    }
+                }
+            }
         }
     }
 }
@@ -291,6 +306,7 @@ pub(super) fn run(cli: &crate::Cli, c: &PipelineCommand) -> io::Result<()> {
             docker,
             focus_from,
             reuse,
+            host_cache_scope,
             retry_of,
         } => {
             if !trusted_host && !docker {
@@ -307,12 +323,17 @@ pub(super) fn run(cli: &crate::Cli, c: &PipelineCommand) -> io::Result<()> {
                     .as_deref()
                     .map(|base| context.impact(source, base, Some(plan.history)))
                     .transpose()?;
+                let reuse = match host_cache_scope.as_deref() {
+                    Some(scope) => ReuseRequest::Host(scope),
+                    None if *reuse => ReuseRequest::Docker,
+                    None => ReuseRequest::None,
+                };
                 let receipt = context.run(
                     &plan,
                     source.proposal,
                     *docker,
                     impact.as_ref(),
-                    *reuse,
+                    reuse,
                     *retry_of,
                 )?;
                 print(cli, &receipt)?;
@@ -326,7 +347,14 @@ pub(super) fn run(cli: &crate::Cli, c: &PipelineCommand) -> io::Result<()> {
             }
             #[cfg(not(unix))]
             {
-                let _ = (source, docker, focus_from, reuse, retry_of);
+                let _ = (
+                    source,
+                    docker,
+                    focus_from,
+                    reuse,
+                    host_cache_scope,
+                    retry_of,
+                );
                 Err(io::Error::new(
                     io::ErrorKind::Unsupported,
                     "pipeline execution is not qualified on this platform",

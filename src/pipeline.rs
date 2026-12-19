@@ -35,6 +35,8 @@ pub struct Task {
     pub image: Option<String>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub deterministic_cache: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub deterministic_host_cache: bool,
 }
 fn is_false(value: &bool) -> bool {
     !*value
@@ -106,6 +108,13 @@ impl Pipeline {
                 h.update(&[u8::from(task.deterministic_cache)]);
             }
         }
+        if model.tasks.iter().any(|task| task.deterministic_host_cache) {
+            h.update(b"RAVEL\0DECLARED-HOST-CACHE\0v1\0");
+            for task in &model.tasks {
+                field(&mut h, &task.name);
+                h.update(&[u8::from(task.deterministic_host_cache)]);
+            }
+        }
         Ok(ObjectId(*h.finalize().as_bytes()))
     }
     pub fn order(&self) -> io::Result<Vec<String>> {
@@ -133,6 +142,20 @@ impl Pipeline {
         {
             return Err(invalid(
                 "deterministic cache requires a single OCI task with declared outputs",
+            ));
+        }
+        if self.tasks.iter().any(|task| task.deterministic_host_cache)
+            && (self.tasks.len() != 1
+                || self.uses_oci()
+                || self.tasks[0].inputs.is_empty()
+                || self.tasks[0].outputs.is_empty()
+                || !self.tasks[0]
+                    .argv
+                    .first()
+                    .is_some_and(|exe| exe.starts_with('/')))
+        {
+            return Err(invalid(
+                "trusted-host cache requires one task with an absolute executable and declared inputs and outputs",
             ));
         }
         let mut names = BTreeSet::new();
