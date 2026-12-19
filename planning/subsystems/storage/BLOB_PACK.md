@@ -151,3 +151,23 @@ power-loss claim. Temporary storage includes the privately unpacked archive
 and a candidate pack before publication. The method does not fence old
 processes already using an existing repository and is not an in-place
 retirement procedure.
+
+On exact `fc4458c`, four alternating x86-64 Linux/ext4 restores each of a
+242-commit Ravel history and its opaque-data control reproduced the same
+native Tree and independent materialized byte/mode digest. This is physical
+allocation for the whole fresh repository, including its catalog and ordinary
+metadata, not only packed payload size.
+
+| History | Retained: loose → packed | Restore median | Separately sampled peak: loose → packed |
+| --- | ---: | ---: | ---: |
+| Real source | 40.89 → 17.29 MB | 2.20 → 4.79 s | 40.89 → 67.70 MB |
+| Same history plus opaque controls | 59.82 → 34.32 MB | 3.08 → 4.96 s | 59.83 → 120.66 MB |
+
+The initial layout is therefore a **retained-space** option, not a faster
+restore or the way to recover when only minimal free space remains. Peak
+measurements are separate sampled lower bounds and were not interleaved with
+timed runs. [Raw results](../../research/storage/PACKED_RESTORE_EXT4.csv) and
+[reproducer](../../../scripts/packed-restore-holdout.py). Native Windows
+[155799507908](https://github.com/insightlabs38-pixel/Ravel/actions/runs/50492971610/job/155799507908)
+ran the actual packed history and publication-cut tests; all four hosted
+platforms passed.

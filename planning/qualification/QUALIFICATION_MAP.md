@@ -7,6 +7,10 @@ checkpoint does not substitute for an exact later build.
 
 | Current evidence | Supported scope |
 | --- | --- |
+| `fc4458c` clean full local, CI 50492971509 and RustFS 50492971562 | 406 passed, 0 failed, 53 dedicated ignores; 1 MiB and integrated protected workflow. Fresh packed restore cut tests, exact old v16 refusal, and ordinary existing routes verified on their own lanes. Portability 50492971610 passed on all four hosts; native Windows 155799507908 directly ran fresh packed history and actual publication cuts. |
+| `11ee43a` portability 50492697723 | All four native hosts passed. Native Windows job 155798647607 ran actual multi-path JSON resolution, stale-choice refusal and interrupted SQLite batch recovery. |
+| `5a7b3f7` CI 50492430310 and portability 50492430308 | Default and all four native hosts passed the exact same-file Change composition line. |
+| `b516b76` CI 50492137872 and portability 50492137862 | Default and all four native hosts passed compact native patches. |
 | `ba0e8f6` clean full local | 397 passed, 0 failed, 53 dedicated ignores. Includes native patch preimage/checksum/rename tests and actual SQLite cut-and-retry; 1 MiB stack and protected Project CI/watch/rollout/thin restore. |
 | `000316f` CI 50491006436, RustFS 50491006487, portability 50491006523 | Exact ordinary CI, four native hosts and real S3-compatible provider all passed following replay Tree reuse. |
 | Exact private `000316f` Linux x86-64 full archive | 9,597,932 bytes; SHA-256 `a17624c00c80dc6221553baa50959a34076ec414b515ec378deb9f5844889eea`. Verified extracted member hashes, protected Project proof and v16 rebase verification; known older v15 executable refused v16 without opening it for use. |
