@@ -503,3 +503,22 @@ fn pipeline_oci_requires_explicit_digests_for_every_task() {
         assert!(Pipeline::parse(&format!("{HEADER}{A}image='{invalid}'\n")).is_err());
     }
 }
+
+#[test]
+fn isolated_docker_graph_requires_one_provider_and_rejects_serial_cache_policy() {
+    let image = format!("test/image@sha256:{}", "a".repeat(64));
+    let first = format!(
+        "schema=1\nname='oci-dag'\nisolated_jobs=2\n[[tasks]]\nname='a'\nargv=['true']\nimage='{image}'\noutputs=['a']\n"
+    );
+    let second = format!("[[tasks]]\nname='b'\nargv=['true']\nimage='{image}'\nneeds=['a']\n");
+    let graph = Pipeline::parse(&format!("{first}{second}")).unwrap();
+    assert!(graph.uses_oci());
+    assert_eq!(graph.isolated_jobs, Some(2));
+    assert_eq!(graph.order().unwrap(), ["a", "b"]);
+    assert!(Pipeline::parse(&format!("{first}[[tasks]]\nname='b'\nargv=['true']\n")).is_err());
+    assert!(Pipeline::parse(&format!("{first}deterministic_cache=true\n")).is_err());
+    assert!(
+        Pipeline::parse(&format!("{first}{second}").replace("isolated_jobs=2", "isolated_jobs=9"))
+            .is_err()
+    );
+}

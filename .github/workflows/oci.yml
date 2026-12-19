@@ -6,6 +6,8 @@ on:
       - '.github/workflows/oci.yml'
       - 'src/oci.rs'
       - 'src/host_run.rs'
+      - 'src/host_parallel.rs'
+      - 'src/isolated_tasks.rs'
       - 'src/project_bisect.rs'
       - 'src/project_watch.rs'
       - 'src/oci_cache.rs'

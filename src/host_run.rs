@@ -224,10 +224,37 @@ impl RunStore {
             return Err(io::Error::new(error.kind(), format!("Run {id}: {error}")));
         }
         let def = self.definition(id)?;
+        let docker = if def.uses_oci() {
+            match Docker::local(&run) {
+                Ok(provider) => Some(provider),
+                Err(error) => {
+                    finish(self, id, "failed", Some(&error.to_string()))?;
+                    return Err(io::Error::new(error.kind(), format!("Run {id}: {error}")));
+                }
+            }
+        } else {
+            None
+        };
         if let Some(jobs) = def.isolated_jobs {
             use crate::host_parallel::Outcome;
-            let options = crate::host_parallel::Options { jobs, cache_scope };
-            match crate::host_parallel::schedule(self, &def, plan, &captured, &run, id, options)? {
+            let options = crate::host_parallel::Options {
+                jobs,
+                cache_scope,
+                docker: docker.as_ref(),
+            };
+            let outcome = crate::host_parallel::schedule(
+                self, &def, plan, &captured, &run, id, options,
+            )
+            .map_err(|error| {
+                if docker.is_some() && error.kind() == io::ErrorKind::WouldBlock {
+                    io::Error::other(format!(
+                        "Run {id}: {error}; repair Docker availability then run pipeline recover"
+                    ))
+                } else {
+                    error
+                }
+            })?;
+            match outcome {
                 Outcome::Succeeded(timing) => {
                     finish(self, id, "succeeded", None)?;
                     if let Some(timing) = timing {
@@ -242,17 +269,6 @@ impl RunStore {
             fs2::FileExt::unlock(&lock)?;
             return self.receipt(id);
         }
-        let docker = if def.uses_oci() {
-            match Docker::local(&run) {
-                Ok(provider) => Some(provider),
-                Err(error) => {
-                    finish(self, id, "failed", Some(&error.to_string()))?;
-                    return Err(io::Error::new(error.kind(), format!("Run {id}: {error}")));
-                }
-            }
-        } else {
-            None
-        };
         let base = Dir::open_ambient_dir(&captured, ambient_authority())?;
         let mut passed = BTreeSet::new();
         let mut failed_any = false;

@@ -140,11 +140,10 @@ impl Pipeline {
             return Err(invalid("invalid pipeline name or task count"));
         }
         if let Some(jobs) = self.isolated_jobs {
-            if !(2..=8).contains(&jobs)
-                || self.uses_oci()
-                || self.tasks.iter().any(|task| task.deterministic_cache)
-            {
-                return Err(invalid("isolated_jobs must be 2–8 for a trusted-host DAG"));
+            if !(2..=8).contains(&jobs) || self.tasks.iter().any(|task| task.deterministic_cache) {
+                return Err(invalid(
+                    "isolated_jobs requires 2–8 workers and cannot use the single-task OCI cache",
+                ));
             }
         }
         // An OCI DAG can never dispatch a task on the host, even if the

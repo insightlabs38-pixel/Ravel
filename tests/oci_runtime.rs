@@ -786,3 +786,157 @@ fn project_bisect_uses_confirmed_docker_failure_but_excludes_reserved_and_legacy
     assert_eq!(historical.status, "missing_boundary_evidence");
     assert_eq!(historical.observations[2].inconclusive, vec![ids[2]]);
 }
+
+fn isolated_docker_fixture(sleep: u32) -> tempfile::TempDir {
+    let t = fixture("seed", "['/bin/true']", "");
+    let image = std::env::var("RAVEL_OCI_TEST_IMAGE").expect("preload the pinned OCI test image");
+    let root = t.path();
+    let config = format!(
+        r#"
+schema=1
+name='isolated-containers'
+isolated_jobs=2
+[[tasks]]
+name='alpha'
+image='{image}'
+argv=['/bin/sh','-c','set -e; printf left > private; sleep {sleep}; test "$(cat private)" = left; cat input > a']
+outputs=['a']
+[[tasks]]
+name='beta'
+image='{image}'
+argv=['/bin/sh','-c','set -e; printf right > private; sleep {sleep}; test "$(cat private)" = right; cat input > b']
+outputs=['b']
+[[tasks]]
+name='join'
+image='{image}'
+argv=['/bin/sh','-c','set -e; test ! -e private; cat a b > output']
+outputs=['output']
+needs=['alpha','beta']
+"#
+    );
+    fs::write(root.join("pipeline.toml"), config).unwrap();
+    let repo = Repository::open(root).unwrap();
+    repo.stage_files(vec!["pipeline.toml".parse().unwrap()])
+        .unwrap();
+    repo.commit_staged(
+        &"main".parse().unwrap(),
+        Identity {
+            name: b"A".to_vec(),
+            email: b"a@example.test".to_vec(),
+            seconds: 2,
+            offset_minutes: 0,
+        },
+        b"explicit isolated OCI DAG".to_vec(),
+    )
+    .unwrap();
+    t
+}
+
+fn simultaneous_oci(root: &Path, child: &mut Child) -> (String, [String; 2]) {
+    let (id, first, first_info) = active_container(root, child);
+    let second = first.strip_suffix("-0").unwrap().to_owned() + "-1";
+    let started = Instant::now();
+    loop {
+        let sampled = docker(&["container", "inspect", &first, &second]);
+        if sampled.status.success() {
+            let sample = json(&sampled);
+            if sample[0]["State"]["Running"] == true && sample[1]["State"]["Running"] == true {
+                assert_eq!(sample[1]["HostConfig"]["NetworkMode"], "none");
+                assert_eq!(sample[1]["HostConfig"]["ReadonlyRootfs"], true);
+                assert_ne!(
+                    first_info["Mounts"][0]["Source"],
+                    sample[1]["Mounts"][0]["Source"]
+                );
+                return (id, [first, second]);
+            }
+        }
+        if started.elapsed() > Duration::from_secs(8) {
+            child.kill().ok();
+            child.wait().ok();
+            let _ = cli(root).args(["recover", &id]).output();
+            panic!("two isolated Docker workers never overlapped");
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+#[ignore = "requires local Docker and a preloaded trusted digest"]
+fn isolated_oci_workers_overlap_without_shared_mutable_paths_and_export_exact_join() {
+    let t = isolated_docker_fixture(4);
+    let refused = cli(t.path())
+        .args(["run", "pipeline.toml", "--trusted-host"])
+        .output()
+        .unwrap();
+    assert!(!refused.status.success());
+    assert!(!t.path().join(".ravel/runtime").exists());
+    let mut child = cli(t.path())
+        .args(["run", "pipeline.toml", "--docker"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let (id, names) = simultaneous_oci(t.path(), &mut child);
+    let finished = child.wait_with_output().unwrap();
+    assert!(
+        finished.status.success(),
+        "{}",
+        String::from_utf8_lossy(&finished.stderr)
+    );
+    let run = json(&finished)["run"].clone();
+    assert_eq!(run["id"], id);
+    assert_eq!(run["full_coverage"], true);
+    let store = ravel::run_store::RunStore::open(&t.path().join(".ravel"), false).unwrap();
+    let artifacts = store.run_artifacts(id.parse().unwrap()).unwrap();
+    assert_eq!(artifacts.len(), 3);
+    let output = t.path().join("artifact");
+    let joined = artifacts
+        .iter()
+        .find(|(task, _)| task == "join")
+        .unwrap()
+        .1
+        .id
+        .parse()
+        .unwrap();
+    store.materialize_artifact(joined, &output).unwrap();
+    assert_eq!(
+        fs::read(output.join("output")).unwrap(),
+        b"frozen\nfrozen\n"
+    );
+    assert_eq!(fs::read(t.path().join("input")).unwrap(), b"working edit\n");
+    for name in names {
+        assert_removed(&name);
+    }
+}
+
+#[test]
+#[ignore = "requires local Docker and a preloaded trusted digest"]
+fn interrupted_isolated_oci_run_recovers_every_active_container() {
+    let t = isolated_docker_fixture(30);
+    let mut child = cli(t.path())
+        .args(["run", "pipeline.toml", "--docker"])
+        .spawn()
+        .unwrap();
+    let (id, names) = simultaneous_oci(t.path(), &mut child);
+    child.kill().unwrap();
+    child.wait().unwrap();
+    let recovered = cli(t.path()).args(["recover", &id]).output().unwrap();
+    assert!(
+        recovered.status.success(),
+        "{}",
+        String::from_utf8_lossy(&recovered.stderr)
+    );
+    let receipt = json(&recovered)["run"].clone();
+    assert_eq!(receipt["state"], "interrupted");
+    assert!(
+        receipt["attempts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|a| a["state"] == "interrupted")
+    );
+    for name in names {
+        assert_removed(&name);
+    }
+    assert!(!t.path().join("output").exists());
+}

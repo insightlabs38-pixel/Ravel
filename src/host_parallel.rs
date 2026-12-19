@@ -1,10 +1,11 @@
-//! Bounded trusted-host scheduling with a private mutable checkout per task.
-//! This is a workspace contract, not a host sandbox.
+//! Bounded task scheduling with a private mutable checkout per task.
+//! The trusted-host profile is a workspace contract, not a host sandbox.
 use crate::{
     artifacts::Artifact,
     host_run::{Execution, attempt, execute},
     isolated_tasks::{self, DependencyOutput},
     object::ObjectId,
+    oci::{self, Docker},
     pipeline::{Pipeline, PipelinePlan, Task},
     run_store::RunStore,
     task_cache::{self, CacheHit},
@@ -34,6 +35,7 @@ enum TaskState {
 pub(crate) struct Options<'a> {
     pub(crate) jobs: u8,
     pub(crate) cache_scope: Option<&'a str>,
+    pub(crate) docker: Option<&'a Docker>,
 }
 
 enum WorkerReceipt {
@@ -68,6 +70,14 @@ pub(crate) fn schedule(
     id: Uuid,
     options: Options<'_>,
 ) -> io::Result<Outcome> {
+    if options.docker.is_some() != definition.uses_oci()
+        || (options.docker.is_some() && options.cache_scope.is_some())
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "isolated scheduler provider does not match the pinned tasks",
+        ));
+    }
     let db = store.connection()?;
     if options.cache_scope.is_some() {
         task_cache::ensure(&db)?;
@@ -102,7 +112,9 @@ pub(crate) fn schedule(
                 .collect::<io::Result<Vec<_>>>()
         })
         .collect::<io::Result<Vec<_>>>()?;
-    let learn = options.cache_scope.is_none() && dependencies.iter().any(|row| !row.is_empty());
+    let learn = options.docker.is_none()
+        && options.cache_scope.is_none()
+        && dependencies.iter().any(|row| !row.is_empty());
     let priority = if learn {
         crate::host_task_timing::order(&db, plan, &dependencies)
             .ok()
@@ -194,6 +206,7 @@ pub(crate) fn schedule(
                                 abort,
                                 policy: plan.config,
                                 cache: options.cache_scope,
+                                docker: options.docker,
                             };
                             worker.run(task, i, &outputs)
                         }))
@@ -281,6 +294,7 @@ pub(crate) fn schedule(
                                 abort: &abort,
                                 policy: plan.config,
                                 cache: None,
+                                docker: options.docker,
                             };
                             worker
                                 .execute_prepared(task, i, checkout)
@@ -353,6 +367,13 @@ pub(crate) fn schedule(
                 }
                 Ok(WorkerReceipt::Reusable { .. }) => unreachable!("cache result was reconciled"),
                 Err(error)
+                    if options.docker.is_some() && error.kind() == io::ErrorKind::WouldBlock =>
+                {
+                    // Leave attempts running for exact named-container recovery.
+                    // The scoped workers still receive the abort signal before ownership returns.
+                    return Err(error);
+                }
+                Err(error)
                     if error.kind() == io::ErrorKind::Interrupted
                         && store.cancellation_requested(id)? =>
                 {
@@ -394,6 +415,7 @@ struct WorkerContext<'a> {
     abort: &'a AtomicBool,
     policy: ObjectId,
     cache: Option<&'a str>,
+    docker: Option<&'a Docker>,
 }
 impl WorkerContext<'_> {
     fn cancelled(&self) -> io::Result<bool> {
@@ -446,13 +468,14 @@ impl WorkerContext<'_> {
             ));
         }
         let root = Dir::open_ambient_dir(checkout.path(), ambient_authority())?;
+        let name = self.docker.map(|_| oci::name(self.id, index));
         let result = execute(
             task,
             &root,
             checkout.path(),
             self.run,
             index,
-            None,
+            self.docker.zip(name.as_deref()),
             cancelled,
         )?;
         Ok((result, checkout))
