@@ -73,6 +73,13 @@ pub(super) fn run(cli: &crate::Cli, command: &PoolCommand) -> io::Result<()> {
                 packed.retained_packed_only_observed,
                 packed.physical.unregistered_entries
             )?;
+            if packed.physical.relocated_blobs != 0 {
+                writeln!(
+                    out,
+                    "{} Blob routes use replacement packs; prior copies are retained.",
+                    packed.physical.relocated_blobs
+                )?;
+            }
             writeln!(
                 out,
                 "Distinct retained objects observed: {}. Unseen-object estimates withheld in packed mode.",

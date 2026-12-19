@@ -79,7 +79,7 @@ enum LocalCommand {
         #[command(subcommand)]
         command: cli_pool::PoolCommand,
     },
-    /// Create or inspect optional raw Blob packs without modifying repository storage.
+    /// Build, inspect and reorganize verified Blob pack representations.
     Pack {
         #[command(subcommand)]
         command: cli_pack::PackCommand,

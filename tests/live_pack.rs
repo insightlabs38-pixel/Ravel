@@ -281,3 +281,51 @@ fn packed_inventory_labels_unregistered_files_and_refuses_a_false_locator() {
     assert!(failure.to_string().contains("locator omits"), "{failure}");
     assert!(loose(pool.root(), id).exists());
 }
+
+#[test]
+fn cli_repack_retains_old_packs_and_is_noop_when_repeated() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path();
+    let repo = Repository::initialize(root).unwrap();
+    let mut sources = Vec::new();
+    let mut ids = Vec::new();
+    for (index, body) in [b"one exact Blob", b"two exact Blob"]
+        .into_iter()
+        .enumerate()
+    {
+        let id = repo.pool().put_blob(&body[..], body.len() as u64).unwrap();
+        let original = root.join(format!("source-{index}.pack"));
+        BlobPack::write(repo.pool(), vec![id], &original).unwrap();
+        sources.push(repo.pool().attach_blob_pack(&original).unwrap().pack);
+        ids.push(id);
+    }
+    let run = || {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_ravel"))
+            .args(["--json", "--at"])
+            .arg(root)
+            .args([
+                "pack",
+                "repack",
+                "--from",
+                &sources[0],
+                "--from",
+                &sources[1],
+            ])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()
+    };
+    let first = run();
+    assert_eq!(first["repacking"]["records"], 2);
+    assert!(first["repacking"]["target"].is_string());
+    assert_eq!(first["original_copies_retained"], true);
+    let old = root.join(".ravel/pool");
+    for source in sources.iter() {
+        assert!(old.join("packs").join(format!("{source}.pack")).exists());
+    }
+    assert!(ids.iter().all(|&id| loose(&old, id).is_file()));
+    let repeat = run();
+    assert_eq!(repeat["repacking"]["records"], 0);
+    assert_eq!(repeat["repacking"]["newly_registered_bytes"], 0);
+}

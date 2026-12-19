@@ -58,8 +58,50 @@ In eight interleaved production-library trials on ext4, production v2 reduced 24
 
 `ravel pack attach PATH` copies one raw or compact Blob pack to the selected repository's native pool (including a bound shared pool). It verifies every record and derives the immutable filename before publication, then atomically admits the exact Blob locator in SQLite. A crash before that transaction can leave an unindexed immutable pack but no partial catalog. Attaching the same verified bytes resumes that interrupted installation. Ordinary reads prefer a present loose file, fall back only for an absent Blob, and still verify the full logical ID. Damage in the selected loose or registered packed representation is not hidden by duplicates. An older live reader keeps its open handle while new packs are added. Neither refs nor any loose records are changed.
 
-Shared pool inventories report loose-file counts and a separate committed packed census; unseen-object estimates are still suppressed when packs exist. Until globally frozen roots, relocation, and legacy-reader fencing are qualified, there is no retirement, reclamation, compaction, or production packed-only ref command. Pack-only storage in the holdout is a **disposable fixture**, not a user migration recommendation.
+Shared pool inventories report loose-file counts and a separate committed packed census; unseen-object estimates are still suppressed when packs exist. Until globally frozen roots, relocation, and legacy-reader fencing are qualified, there is no retirement, reclamation, or production packed-only ref command. Pack-only storage in the holdout is a **disposable fixture**, not a user migration recommendation.
 
 In four alternating optimized ext4 CLI trials on three retained Ravel source histories, the disposable packed-only pool used **4.92→3.76 MB** including catalog and ordinary metadata (23% less). Adding 512 noisy small records and four high-entropy 4 MiB objects gave **24.13→20.81 MB** (14% less). Every deep-verification receipt, full exported bundle byte hash, and materialized tree matched. Source-history medians were **8.6→8.3 ms** for deep verification and **19.6→17.7 ms** for bundle writing, but each won only two of four pairs; mixed and materialization timings varied too. No general speed or cold-cache win is claimed. [Raw CLI trials](../../research/storage/LIVE_PACK_RESULTS.csv); reproduce with `scripts/live-pack-holdout.py RAVEL GIT_ROOT EXT4_SCRATCH`.
 
 A preliminary journal-mode-switch variant could return SQLite busy under competing first writers. It was rejected. In the fixed journal mode, all 100 independent first-writer pairs succeeded, three real publication cuts recovered, and an already open reader picked up a new pack without restarting. [Preliminary trials](../../research/storage/LIVE_PACK_WAL_EXPERIMENT.csv) are not the final timing data.
+
+### Additive repacking
+
+`ravel pack repack --from PACK_ID --from ANOTHER_PACK_ID` verifies the named
+source packs and combines the exact currently selected Blob routes into one
+replacement pack. Use IDs from pack attachment receipts. The command stages a
+complete immutable replacement first, then changes the selected routes in a
+single conditional catalog transaction. A stale operation cannot overwrite a
+newer routing choice. A process cut can leave an already verified extra pack;
+a retry is safe. The original files and first-owner locators are not changed.
+Previously opened and older readers can continue using those original copies.
+A deep pool audit verifies both the original and active routes, including
+every physical pack identity. A missing or misdirected active route fails
+rather than silently serving an alternate.
+
+The explicit operation is limited to 2–16 source packs, 32,768 moved Blobs,
+128 MiB decoded, and a 512 MiB source scan. It does not change refs, delete
+loose data, or reclaim any disk space; it can temporarily or permanently
+increase disk use. `--compact` selects the existing verified compact format.
+The no-removal boundary is deliberate; unlike
+[Git's multi-pack maintenance](https://git-scm.com/docs/git-multi-pack-index),
+there is no separate expire command until old-reader and retained-root fencing
+is qualified.
+
+In a disposable packed-read fixture on ext4, six interleaved fully verified
+sweeps across 12 fragmented packs fell from 494 to 57 ms after repacking;
+the two-pack control had nearly identical medians (9.3 ms each) but was slower in five individual pairs. In a second
+holdout of 109 real Ravel source paths across two Git snapshots and 136
+distinct retained Blobs, eight native deep-verification pairs fell from
+about 19 to 6 ms. Both old and new readers exported the exact same bundle
+and agreed on all verification fields. The latter replacement added 2,363,017
+file bytes; no prior copy was removed. This is a warm packed-fallback result,
+not a speed claim for ordinary loose-first reads or cold storage.
+
+[Fragmented fixture](../../research/storage/PACK_RELAYOUT_READS.csv) and
+[real history](../../research/storage/PACK_RELAYOUT_HISTORY.csv).
+For the first, set `RAVEL_RELAYOUT_BENCH_DIR=EXT4` and run
+`cargo test --locked --lib measure_verified_routed_reads -- --ignored --nocapture`.
+For the second, extract `src` from Git commits `04cfcf5` and `7ff6d65`
+into separate directories and set `RAVEL_RELAYOUT_CORPUS_A` and
+`RAVEL_RELAYOUT_CORPUS_B` respectively. Then run
+`cargo test --locked --lib measure_relayout_with_real_repository_history -- --ignored --nocapture`.

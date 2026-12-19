@@ -33,6 +33,13 @@ pub(super) enum PackCommand {
     },
     /// Add a complete verified Blob pack to the native read catalog. Keep all loose objects.
     Attach { pack: PathBuf },
+    /// Recombine the active routes of attached packs; keep every prior physical copy.
+    Repack {
+        #[arg(long = "from", required = true)]
+        sources: Vec<ObjectId>,
+        #[arg(long)]
+        compact: bool,
+    },
     /// Verify the index and every payload; optionally reconstruct a damaged footer in memory.
     Verify {
         pack: PathBuf,
@@ -106,6 +113,16 @@ pub(super) fn run(cli: &crate::Cli, command: &PackCommand) -> io::Result<()> {
             let repo = crate::repository_at(cli)?;
             let attachment = repo.pool().attach_blob_pack(pack)?;
             json!({"schema":1,"action":"attach","attachment":attachment,"loose_objects_retained":true})
+        }
+        PackCommand::Repack { sources, compact } => {
+            let repo = crate::repository_at(cli)?;
+            let encoding = if *compact {
+                PackEncoding::Compact
+            } else {
+                PackEncoding::Raw
+            };
+            let result = repo.pool().repack_blobs(sources, encoding)?;
+            json!({"schema":1,"action":"repack","repacking":result,"original_copies_retained":true})
         }
         PackCommand::Verify {
             pack,
@@ -182,6 +199,20 @@ pub(super) fn run(cli: &crate::Cli, command: &PackCommand) -> io::Result<()> {
                 result["attachment"]["pack"].as_str().unwrap_or("unknown"),
                 result["attachment"]["newly_registered"]
             ),
+            PackCommand::Repack { .. } => {
+                if let Some(target) = result["repacking"]["target"].as_str() {
+                    writeln!(
+                        out,
+                        "Moved {} Blob routes to verified pack {target}. Prior copies retained.",
+                        result["repacking"]["records"]
+                    )
+                } else {
+                    writeln!(
+                        out,
+                        "The selected packs do not span multiple active routes. Nothing changed."
+                    )
+                }
+            }
             PackCommand::Verify {
                 pack,
                 recover_index,

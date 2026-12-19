@@ -1,4 +1,4 @@
-pub use crate::pack_catalog::Attachment as PackAttachment;
+pub use crate::pack_catalog::{Attachment as PackAttachment, PackRelayout};
 use crate::{
     format::{Kind, MetadataObject, payload_id},
     object::{BLOB_KIND, ObjectId, blob_hasher, blob_id},
@@ -160,6 +160,18 @@ impl LoosePool {
     /// loose records, changes repository refs or requires packed-only storage.
     pub fn attach_blob_pack(&self, source: &Path) -> io::Result<PackAttachment> {
         pack_catalog::install(self.root(), source)
+    }
+
+    /// Change only new readers' routing after verifying a combined pack.
+    /// Keep every earlier locator and physical copy for open and legacy readers.
+    pub fn repack_blobs(
+        &self,
+        sources: &[ObjectId],
+        encoding: crate::blob_pack::PackEncoding,
+    ) -> io::Result<PackRelayout> {
+        let receipt = pack_catalog::relocate(self, self.root(), sources, encoding)?;
+        self.catalog.reopen_locator()?;
+        Ok(receipt)
     }
 
     fn with_pack<T>(

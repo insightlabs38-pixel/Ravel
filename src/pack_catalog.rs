@@ -14,6 +14,10 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+mod relayout;
+pub use relayout::PackRelayout;
+pub(crate) use relayout::relocate;
+
 const DEFINITIONS: &str = "
 CREATE TABLE IF NOT EXISTS packs(
     seq INTEGER PRIMARY KEY,
@@ -52,6 +56,7 @@ pub(crate) struct Catalog {
 #[derive(Default)]
 struct Readers {
     database: Option<Connection>,
+    routes: bool,
     handles: VecDeque<(ObjectId, usize, Reader)>,
     rows: usize,
 }
@@ -147,6 +152,14 @@ pub(crate) fn install(root: &Path, source: &Path) -> io::Result<Attachment> {
 }
 
 impl Catalog {
+    pub(crate) fn reopen_locator(&self) -> io::Result<()> {
+        self.state
+            .lock()
+            .map_err(|_| io::Error::other("Blob catalog lock poisoned"))?
+            .database = None;
+        Ok(())
+    }
+
     pub(crate) fn lookup(&self, root: &Path, id: ObjectId) -> io::Result<Option<Reader>> {
         let mut cache = self
             .state
@@ -165,16 +178,24 @@ impl Catalog {
             let db = database(&root, false)?;
             match version(&db)? {
                 0 => return Ok(None), // first writer has not committed a catalog
-                1 => cache.database = Some(db),
+                1 => {
+                    cache.routes = relayout::has_routes(&db)?;
+                    cache.database = Some(db);
+                }
                 _ => return invalid("unknown packed Blob catalog version"),
             }
         }
         let db = cache.database.as_ref().expect("catalog opened");
+        let locator = if cache.routes {
+            "SELECT p.identity,p.bytes,p.entries FROM packed_blobs b
+             LEFT JOIN packed_routes r USING(blob)
+             JOIN packs p ON p.seq=COALESCE(r.pack,b.pack) WHERE b.blob=?1"
+        } else {
+            "SELECT packs.identity,packs.bytes,packs.entries FROM packed_blobs
+             JOIN packs ON packs.seq=packed_blobs.pack WHERE packed_blobs.blob=?1"
+        };
         let selected = db
-            .prepare_cached(
-                "SELECT packs.identity,packs.bytes,packs.entries FROM packed_blobs
-             JOIN packs ON packs.seq=packed_blobs.pack WHERE packed_blobs.blob=?1",
-            )
+            .prepare_cached(locator)
             .map_err(sql_error)?
             .query_row([&id.0[..]], |row| {
                 Ok((
@@ -340,6 +361,11 @@ pub struct PackedInventory {
     pub catalog_file_bytes: u64,
     pub allocated_committed_and_catalog_bytes: Option<u64>,
     pub unregistered_entries: usize,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub relocated_blobs: usize,
+}
+fn is_zero(value: &usize) -> bool {
+    *value == 0
 }
 
 const INVENTORY_FILE_LIMIT: usize = 4096;
@@ -366,6 +392,7 @@ struct SurveyPack {
 struct Survey {
     packs: Vec<SurveyPack>,
     locators: std::collections::BTreeMap<ObjectId, (i64, bool)>,
+    routes: std::collections::BTreeMap<ObjectId, (i64, bool)>,
 }
 
 fn catalog_snapshot(directory: &cap_std::fs::Dir, root: &Path) -> io::Result<Survey> {
@@ -432,8 +459,26 @@ fn catalog_snapshot(directory: &cap_std::fs::Dir, root: &Path) -> io::Result<Sur
             snapshot.locators.insert(id, (owner, false));
         }
     }
+    if relayout::has_routes(&tx)? {
+        let mut statement = tx
+            .prepare("SELECT blob,pack FROM packed_routes ORDER BY blob LIMIT ?1")
+            .map_err(sql_error)?;
+        let mut rows = statement
+            .query([snapshot.locators.len() + 1])
+            .map_err(sql_error)?;
+        while let Some(row) = rows.next().map_err(sql_error)? {
+            let id = ObjectId(row.get::<_, [u8; 32]>(0).map_err(sql_error)?);
+            if !snapshot.locators.contains_key(&id) {
+                return invalid("active packed route has no legacy locator");
+            }
+            snapshot
+                .routes
+                .insert(id, (row.get(1).map_err(sql_error)?, false));
+        }
+    }
     // Release the SQLite snapshot before scanning physical payloads. The
-    // catalog can add a new pack concurrently, never mutate this generation.
+    // catalog can attach files or switch routes concurrently. The captured
+    // locator snapshot still names immutable packs that remain available.
     tx.commit().map_err(sql_error)?;
     Ok(snapshot)
 }
@@ -487,6 +532,11 @@ fn inventory_with(
                 return invalid("packed locator disagrees with first registered pack contents");
             }
             *seen = true;
+            if let Some((target, seen)) = snapshot.routes.get_mut(&object) {
+                if *target == seq {
+                    *seen = true;
+                }
+            }
         }
         add_blocks(&mut totals, &meta);
         totals.committed_files += 1;
@@ -497,6 +547,11 @@ fn inventory_with(
     if snapshot.locators.values().any(|(_, seen)| !seen) {
         return invalid("packed locator names an object outside its registered packs");
     }
+    if snapshot.routes.values().any(|(_, seen)| !seen) {
+        return invalid("active packed route disagrees with target pack contents");
+    }
+    totals.relocated_blobs = snapshot.routes.len();
+
     for (n, entry) in directory.entries()?.enumerate() {
         if n >= INVENTORY_FILE_LIMIT * 2 {
             return invalid("packed inventory directory exceeds its scan budget");
