@@ -625,6 +625,30 @@ impl LoosePool {
         }
     }
 
+    /// Feed one provisional body to a consumer that verifies its declared ID
+    /// and length before using it. Loose and packed records share the exact
+    /// decoded body contract; the packed path keeps its file bounds.
+    pub(crate) fn feed_provisional_blob<T>(
+        &self,
+        id: ObjectId,
+        consume: impl FnOnce(u64, &mut dyn Read) -> io::Result<T>,
+    ) -> io::Result<T> {
+        match self.open_object(id) {
+            Ok(mut file) => {
+                let (_, decoded, _) = envelope(&mut file, Kind::Blob, MAX_BLOB)?;
+                let result = consume(decoded, &mut file)?;
+                if file.read(&mut [0])? != 0 {
+                    return invalid("Blob body has trailing or unconsumed bytes");
+                }
+                Ok(result)
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                self.with_pack(id, error, |pack| pack.feed_record(id, consume))
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     /// Examine the envelope, emit an enclosing record header, and stream
     /// verified Blob bytes from the same open file. Output is provisional.
     pub(crate) fn copy_framed_blob<W: Write>(

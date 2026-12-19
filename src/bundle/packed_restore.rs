@@ -83,6 +83,60 @@ pub fn restore_packed(input: &Path, into: &Path) -> io::Result<PackedRestoreRece
     )
 }
 
+/// Populate one fresh local clone directly into its own packed catalog.
+pub(crate) fn copy_private_packed_clone(
+    source: &Repository,
+    into: &Repository,
+    tip: ObjectId,
+) -> io::Result<PackedRestoreReceipt> {
+    let records = super::closure_for_full_emission(source, &[tip])?;
+    if records.is_empty() || records.len() > super::MAX_COUNT {
+        return Err(invalid("packed clone object count exceeds bounds"));
+    }
+    if !records.values().any(|kind| *kind == Kind::Blob) {
+        return Err(invalid(
+            "packed clone needs at least one Blob; use ordinary clone",
+        ));
+    }
+    let mut total = 0;
+    let source_pool = source.pool();
+    super::copy_private_pool_records_scoped(
+        source_pool,
+        into.pool(),
+        &records,
+        &mut total,
+        super::PrivateRecordScope::Metadata,
+    )?;
+    let mut builder = into.pool().begin_private_restore_pack()?;
+    for (&id, &kind) in &records {
+        if kind == Kind::Blob {
+            source_pool.feed_provisional_blob(id, |len, mut body| {
+                super::add_budget(&mut total, len)?;
+                builder.push(&mut body, id, len)
+            })?;
+        }
+    }
+    let attached = builder.publish()?;
+    restore_cut("packed-clone-before-verify");
+    if closure_verified(into, tip)? != records {
+        return Err(invalid(
+            "packed clone does not reproduce the exact source closure",
+        ));
+    }
+    fence_reader(into)?;
+    Ok(PackedRestoreReceipt {
+        bundle: BundleReceipt {
+            commit: tip.to_string(),
+            source_repository: source.info().id,
+            objects: records.len(),
+            base: None,
+            payload_bytes: total,
+        },
+        pack: attached,
+        minimum_repository_schema: PACKED_RESTORE_SCHEMA,
+    })
+}
+
 pub(crate) fn read_private_packed_records(
     repo: &Repository,
     count: usize,

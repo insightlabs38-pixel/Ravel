@@ -93,3 +93,30 @@ authenticated committed Project header and the selected native Commit, trees
 and Blob bytes. It does not load unselected component payloads or earlier
 revisions and does not create checkout metadata. Missing selected data or an
 occupied destination refuses without replacing anything.
+
+## Clone with a packed local layout
+
+`ravel remote clone PATH --branch NAME --into NEW_PATH --packed` creates
+an independent working clone with its historical Blobs in a verified
+pack. The default remains the ordinary loose clone, particularly for
+small repositories or use with older Ravel binaries. Use the same
+working-file mode rules as the normal clone. A history with no Blobs
+requires the ordinary clone.
+
+The packed mode streams from the selected filesystem ref into an owned
+catalog stage without a full intermediate archive or loose destination
+Blob writes. Native Commit and Tree identity, exact whole closure,
+checkout bytes and publication barriers are still checked. The new
+directory is published once without replacing an existing path. Its
+schema-17 compatibility fence is in place before publication. No source
+ref, pool or storage policy is changed, and this option does not apply
+to S3 remotes.
+
+The [three-arm Linux/ext4 holdout](../../research/exchange/PACKED_LOCAL_CLONE.md)
+kept the same exact 355-commit closure, all working bytes and modes,
+and cut retained allocated metadata from 58.79 to 24.92 MB. Its
+bounded metadata workers took the packed clone from 4.003 to
+2.298 seconds median (ordinary clone 4.260 seconds). All six real
+comparisons favored the packed path with workers. The tiny control
+was slower and larger than ordinary cloning. Exact older v16
+refused both reading and staging on the new packed receiver.

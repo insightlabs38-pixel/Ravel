@@ -133,6 +133,9 @@ pub(super) enum RemoteCommand {
         branch: BranchName,
         #[arg(long)]
         into: PathBuf,
+        /// Publish a fresh packed layout that requires the packed repository reader.
+        #[arg(long)]
+        packed: bool,
     },
     /// Export exact selected paths without cloning repository history.
     ExportPaths {
@@ -289,8 +292,20 @@ pub(super) fn run(cli: &crate::Cli, c: &RemoteCommand) -> io::Result<()> {
         } => {
             json!({"schema":1,"transfer":LocalRemote::open(path)?.fetch(branch,&crate::repository_at(cli)?,into,*base)?})
         }
-        RemoteCommand::Clone { path, branch, into } => {
-            json!({"schema":1,"transfer":LocalRemote::open(path)?.clone_to(branch,into)?})
+        RemoteCommand::Clone {
+            path,
+            branch,
+            into,
+            packed,
+        } => {
+            let remote = LocalRemote::open(path)?;
+            if *packed {
+                let packed = remote.clone_to_packed(branch, into)?;
+                json!({"schema":1,"transfer":packed.bundle,"pack":packed.pack,
+                    "minimum_repository_schema":packed.minimum_repository_schema})
+            } else {
+                json!({"schema":1,"transfer":remote.clone_to(branch,into)?})
+            }
         }
         RemoteCommand::ExportPaths {
             path,
@@ -325,6 +340,13 @@ pub(super) fn run(cli: &crate::Cli, c: &RemoteCommand) -> io::Result<()> {
             receipt["project"], receipt["snapshot"]
         )
     } else if let Some(transfer) = result.get("transfer") {
+        if let Some(pack) = result.get("pack") {
+            writeln!(
+                out,
+                "Verified a packed clone with {} Blobs",
+                pack["entries"]
+            )?;
+        }
         writeln!(
             out,
             "Transferred {} objects for {}",

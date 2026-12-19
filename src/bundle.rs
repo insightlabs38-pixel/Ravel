@@ -19,7 +19,9 @@ use uuid::Uuid;
 
 pub(crate) mod compact;
 mod packed_restore;
-pub(crate) use packed_restore::{PACKED_RESTORE_SCHEMA, fence_reader, read_private_packed_records};
+pub(crate) use packed_restore::{
+    PACKED_RESTORE_SCHEMA, copy_private_packed_clone, fence_reader, read_private_packed_records,
+};
 pub use packed_restore::{PackedRestoreReceipt, restore_packed};
 
 const MAGIC: &[u8] = b"RAVEL-BUNDLE\x01";
@@ -397,10 +399,39 @@ pub(crate) fn copy_private_pool_records(
     records: &BTreeMap<ObjectId, Kind>,
     total: &mut u64,
 ) -> io::Result<()> {
+    copy_private_pool_records_scoped(source, into, records, total, PrivateRecordScope::All)
+}
+
+#[derive(Clone, Copy)]
+enum PrivateRecordScope {
+    All,
+    Metadata,
+}
+
+impl PrivateRecordScope {
+    fn includes(self, kind: Kind) -> bool {
+        matches!(self, Self::All) || kind != Kind::Blob
+    }
+}
+
+fn copy_private_pool_records_scoped(
+    source: &LoosePool,
+    into: &LoosePool,
+    records: &BTreeMap<ObjectId, Kind>,
+    total: &mut u64,
+    scope: PrivateRecordScope,
+) -> io::Result<()> {
     if records.is_empty() || records.len() > MAX_COUNT {
         return Err(invalid("private transfer object count exceeds bounds"));
     }
-    let workers = if records.len() >= 512 {
+    let count = match scope {
+        PrivateRecordScope::All => records.len(),
+        PrivateRecordScope::Metadata => records
+            .values()
+            .filter(|kind| scope.includes(**kind))
+            .count(),
+    };
+    let workers = if count >= 512 {
         std::thread::available_parallelism()
             .map_or(1, usize::from)
             .min(4)
@@ -410,14 +441,17 @@ pub(crate) fn copy_private_pool_records(
     if workers <= 1 {
         let mut charged = *total;
         into.populate_provisional(|population| {
-            copy_local_records(source, population, records.iter(), |n| {
-                add_budget(&mut charged, n)
-            })
+            copy_local_records(
+                source,
+                population,
+                records.iter().filter(|(_, kind)| scope.includes(**kind)),
+                |n| add_budget(&mut charged, n),
+            )
         })?;
         *total = charged;
         return Ok(());
     }
-    *total = populate_private_clone(source, into, records, workers, *total)?;
+    *total = populate_private_clone(source, into, records, workers, *total, scope)?;
     Ok(())
 }
 
@@ -427,6 +461,7 @@ fn populate_private_clone(
     needed: &BTreeMap<ObjectId, Kind>,
     workers: usize,
     already: u64,
+    scope: PrivateRecordScope,
 ) -> io::Result<u64> {
     use std::ops::Bound::{Excluded, Included, Unbounded};
     let total = AtomicU64::new(already);
@@ -447,14 +482,21 @@ fn populate_private_clone(
             },
         );
         into.populate_provisional(|population| {
-            copy_local_records(source, population, needed.range(range), |n| {
-                total
-                    .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |old| {
-                        old.checked_add(n).filter(|size| *size <= MAX_BYTES)
-                    })
-                    .map(|_| ())
-                    .map_err(|_| invalid("bundle payload exceeds 2 GiB budget"))
-            })
+            copy_local_records(
+                source,
+                population,
+                needed
+                    .range(range)
+                    .filter(|(_, kind)| scope.includes(**kind)),
+                |n| {
+                    total
+                        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |old| {
+                            old.checked_add(n).filter(|size| *size <= MAX_BYTES)
+                        })
+                        .map(|_| ())
+                        .map_err(|_| invalid("bundle payload exceeds 2 GiB budget"))
+                },
+            )
         })
     };
     std::thread::scope(|scope| {
@@ -1380,7 +1422,15 @@ mod parallel_clone_tests {
         needed.insert(tree_id, Kind::Tree);
         expected += tree.canonical().unwrap().len() as u64;
         assert_eq!(
-            populate_private_clone(source.pool(), destination.pool(), &needed, 4, 0).unwrap(),
+            populate_private_clone(
+                source.pool(),
+                destination.pool(),
+                &needed,
+                4,
+                0,
+                PrivateRecordScope::All
+            )
+            .unwrap(),
             expected
         );
         for (&id, &kind) in &needed {
@@ -1405,7 +1455,17 @@ mod parallel_clone_tests {
             .join(&broken[..2])
             .join(&broken[2..]);
         fs::write(payload, b"wrong physical bytes in a disposable fixture").unwrap();
-        assert!(populate_private_clone(source.pool(), incomplete.pool(), &needed, 4, 0).is_err());
+        assert!(
+            populate_private_clone(
+                source.pool(),
+                incomplete.pool(),
+                &needed,
+                4,
+                0,
+                PrivateRecordScope::All
+            )
+            .is_err()
+        );
         assert_eq!(
             incomplete.read_branch(&"main".parse().unwrap()).unwrap(),
             None

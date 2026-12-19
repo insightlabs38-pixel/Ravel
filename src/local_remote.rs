@@ -150,6 +150,47 @@ impl LocalRemote {
         self.clone_with(branch, into, || {}, || {})
     }
 
+    /// Construct an independent packed working clone; no source pool or ref
+    /// is modified. The fresh repository carries the packed reader fence.
+    pub fn clone_to_packed(
+        &self,
+        branch: &BranchName,
+        into: &Path,
+    ) -> io::Result<bundle::PackedRestoreReceipt> {
+        if !cfg!(any(target_os = "linux", target_os = "macos", windows)) {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "packed clone requires atomic new-directory publication",
+            ));
+        }
+        match fs::symlink_metadata(into) {
+            Ok(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "packed clone destination already exists",
+                ));
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        let tip = self.tip(branch)?;
+        let scratch = clone_stage(into)?;
+        let native = scratch.path().join("native");
+        fs::create_dir(&native)?;
+        let mut receipt = None;
+        let repo = Repository::initialize_bundle_restore(&native, None, |repo| {
+            let result = bundle::copy_private_packed_clone(&self.store, repo, tip)?;
+            bundle::publish(repo, &"main".parse().map_err(io::Error::other)?, None, tip)?;
+            bundle::restore_cut("packed-clone-before-ready");
+            receipt = Some(result);
+            Ok(())
+        })?;
+        publish_complete_clone(&repo, tip, &scratch, into, || {
+            bundle::restore_cut("packed-clone-before-visible");
+        })?;
+        receipt.ok_or_else(|| invalid("packed clone completed without a transfer receipt"))
+    }
+
     fn clone_with(
         &self,
         branch: &BranchName,
@@ -506,6 +547,110 @@ mod transfer_interruption_tests {
         );
         assert!(!bad.exists());
         assert_eq!(remote.branches().unwrap(), vec![(main, head)]);
+    }
+
+    #[test]
+    fn packed_clone_cut_child() {
+        let Some(source) = std::env::var_os("RAVEL_LOCAL_PACKED_CLONE_REMOTE") else {
+            return;
+        };
+        let target = std::env::var_os("RAVEL_LOCAL_PACKED_CLONE_TARGET").unwrap();
+        LocalRemote::open(Path::new(&source))
+            .unwrap()
+            .clone_to_packed(&"main".parse().unwrap(), Path::new(&target))
+            .unwrap();
+        panic!("packed clone did not reach the requested private cut");
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[test]
+    fn packed_clone_streams_from_a_packed_source_and_publishes_only_the_exact_target() {
+        let t = tempfile::tempdir().unwrap();
+        let source = t.path().join("source");
+        fs::create_dir(&source).unwrap();
+        let repo = Repository::initialize(&source).unwrap();
+        let old = b"prior body must survive the new layout";
+        let current = vec![57; 128 << 10];
+        let another = b"independent file at this same tip";
+        commit(&repo, "path", old);
+        commit(&repo, "path", &current);
+        let tip = commit(&repo, "sibling", another);
+        let src = t.path().join("remote");
+        let main = "main".parse().unwrap();
+        let remote = LocalRemote::initialize(&src).unwrap();
+        remote
+            .push(&repo, &Revision::Commit(tip), &main, None)
+            .unwrap();
+        let plain = t.path().join("ordinary-clone");
+        let standard = remote.clone_to(&main, &plain).unwrap();
+
+        let ids =
+            [old.as_slice(), current.as_slice(), another.as_slice()].map(crate::object::blob_id);
+        let donor = t.path().join("remote-blobs.pack");
+        crate::blob_pack::BlobPack::write_encoded(
+            remote.store.pool(),
+            ids.to_vec(),
+            &donor,
+            crate::blob_pack::PackEncoding::Compact,
+        )
+        .unwrap();
+        remote.store.pool().attach_blob_pack(&donor).unwrap();
+        for id in &ids {
+            let text = id.to_string();
+            fs::remove_file(
+                src.join("data/.ravel/pool/objects")
+                    .join(&text[..2])
+                    .join(&text[2..]),
+            )
+            .unwrap();
+        }
+        let visible = t.path().join("packed-clone");
+        for (variable, value, code) in [
+            ("RAVEL_TEST_LIVE_PACK_CUT", "before-catalog-commit", 77),
+            ("RAVEL_TEST_BUNDLE_CUT", "packed-clone-before-verify", 81),
+            ("RAVEL_TEST_BUNDLE_CUT", "packed-clone-before-ready", 81),
+            ("RAVEL_TEST_BUNDLE_CUT", "packed-clone-before-visible", 81),
+        ] {
+            let child = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "local_remote::transfer_interruption_tests::packed_clone_cut_child",
+                ])
+                .env("RAVEL_LOCAL_PACKED_CLONE_REMOTE", &src)
+                .env("RAVEL_LOCAL_PACKED_CLONE_TARGET", &visible)
+                .env(variable, value)
+                .output()
+                .unwrap();
+            assert_eq!(child.status.code(), Some(code), "{value}: {child:?}");
+            assert!(!visible.exists());
+            assert_eq!(remote.branches().unwrap(), vec![(main.clone(), tip)]);
+        }
+        let packed = LocalRemote::open(&src)
+            .unwrap()
+            .clone_to_packed(&main, &visible)
+            .unwrap();
+        assert_eq!(packed.bundle.commit, standard.commit);
+        assert_eq!(packed.bundle.objects, standard.objects);
+        assert_eq!(packed.bundle.payload_bytes, standard.payload_bytes);
+        assert_eq!(packed.bundle.source_repository, standard.source_repository);
+        assert_eq!(packed.minimum_repository_schema, 17);
+        assert_eq!(packed.pack.entries, 3);
+        for id in &ids {
+            let text = id.to_string();
+            assert!(
+                !visible
+                    .join(".ravel/pool/objects")
+                    .join(&text[..2])
+                    .join(&text[2..])
+                    .exists()
+            );
+        }
+        let result = Repository::open(&visible).unwrap();
+        assert_eq!(result.read_branch(&main).unwrap(), Some(tip));
+        assert_eq!(result.verify(true).unwrap().objects.blobs, 3);
+        assert_eq!(fs::read(visible.join("path")).unwrap(), current);
+        assert_eq!(fs::read(visible.join("sibling")).unwrap(), another);
+        assert_eq!(remote.branches().unwrap(), vec![(main, tip)]);
     }
 
     #[test]
