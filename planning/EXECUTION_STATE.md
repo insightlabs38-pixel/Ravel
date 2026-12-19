@@ -1,10 +1,10 @@
 # Ravel execution state
 
-## Checkpoint: 19 December 2026, 18:30 UTC
+## Checkpoint: 19 December 2026, 18:52 UTC
 
 - Code Olympics Endurance development ends **21 December 18:00 UTC**. Work in `develop` with one source writer. Leave earlier hosted runs and `main` alone. Releases, tags, and submission remain owner-controlled. ZeroS3 stays paused.
 - The approved H12 directive supplements v2.2. Finish original implementation, research and qualification ahead of X1–X6. Public README and guides belong to the release phase; operational help and engineering evidence stay current.
-- Resume from the actual remote HEAD and exact receipts, not this timestamp. The latest clean combined Linux gate and private build are exact `71018a3`.
+- Resume from the actual remote HEAD and exact receipts, not this timestamp. The latest clean combined Linux gate and private build are exact `2a9a31a`.
 
 ## Proven product path
 
@@ -90,9 +90,15 @@
 
 - Project archive readers compare wide canonical headers with bounded scratch. The 7.60 MB header repeat used **33.97→30.48 MiB** peak RSS in all eight matched full restores; refs and exact bytes remained verified. [Proof](research/exchange/PROJECT_CANONICAL_WIRE.md).
 
-- Exact `71018a3` is the latest qualified private Linux x86-64 full build: **474 passed, zero failed**, strict lint and 1 MiB. The extracted release independently restored and deep-verified 1,728 Snapshots and exact refs across 16 component repositories. [Archive digest](qualification/LOCAL_PACKAGE.md#current-private-full-build).
+- Exact `71018a3` was an earlier qualified private Linux x86-64 full build: **474 passed, zero failed**, strict lint and 1 MiB. The extracted release independently restored and deep-verified 1,728 Snapshots and exact refs across 16 component repositories. [Archive digest](qualification/LOCAL_PACKAGE.md#earlier-private-full-build-71018a3).
 
 - The Unix parent-handle reuse experiment helped a dense tracked-status board but did not establish safe, consistent improvement for an ordinary checkout. Native status remains unchanged. [Held patch and matched reports](research/vcs/STATUS_PARENT_HANDLE.md).
+
+- Actual 355-commit Change splits reuse one deep walk across both partition roots: file CPU **203→120 ms**, hunk CPU **189→114 ms**, exact atomic outputs and effectively flat tiny control. [Evidence](research/vcs/CHANGE_SPLIT_JOINT_VERIFY.md). Repeated static Artifact routes reuse the checked manifest inside one generation: 32-route repeat **11.16→6.69 ms** CPU in ten pairs; other deployment shapes did not establish a broad win. [Evidence](research/deployment/PREVIEW_MANIFEST_REUSE.md).
+
+- The explicit keyed-array merge can carry an unambiguous insertion while another side changes a contained row, without inferring competing order. The real 35-row preset holdout passed comparison in both directions, explicit native resolve/continue, ordered parents and deep verification. [Scope](subsystems/vcs/JSON_DIFF.md#explicit-keyed-ordered-arrays).
+
+- Exact `2a9a31a` was qualified with **476 passes, zero failed** and extracted private Linux CLI verification for the actual preset merge and both exact partition paths. [Archive digest](qualification/LOCAL_PACKAGE.md#current-private-full-build).
 
 ## Next
 

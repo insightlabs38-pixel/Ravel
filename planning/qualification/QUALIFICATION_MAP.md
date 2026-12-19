@@ -7,7 +7,8 @@ checkpoint does not substitute for an exact later build.
 
 | Current evidence | Supported scope |
 | --- | --- |
-| Exact `71018a3` full native Linux gate and private full archive | 474 passed, zero failed, 62 dedicated ignores; strict lint, 1 MiB stack, protected Project dogfood and independent exact 1,728-Snapshot archive restore. [Archive digest](LOCAL_PACKAGE.md#current-private-full-build). |
+| Exact `2a9a31a` full native Linux gate and private full archive | 476 passed, zero failed, 63 dedicated ignores; strict lint, 1 MiB stack, protected Project dogfood. Unpacked real keyed JSON merge and six exact split receipts passed. [Archive digest](LOCAL_PACKAGE.md#current-private-full-build). |
+| Exact `71018a3` full native Linux gate and private full archive | 474 passed, zero failed, 62 dedicated ignores; strict lint, 1 MiB stack, protected Project dogfood and independent exact 1,728-Snapshot archive restore. [Archive digest](LOCAL_PACKAGE.md#earlier-private-full-build-71018a3). |
 | Exact `0b4cc19` full native Linux gate and private full archive | 469 passed; independent 40-receipt task-log suffix check, selected Project S3 and actual Windows local Git mode qualification on their own earlier commits. [Archive digest](LOCAL_PACKAGE.md#earlier-private-full-build-0b4cc19). |
 | Exact `38902e1` full native Linux gate and private full archive | 454 passed, zero failed, 57 dedicated ignores; 1 MiB and protected Project dogfood. Extracted binary passed the independent 294-commit Git merge and 35-row preset proof. [Archive digest](LOCAL_PACKAGE.md#earlier-private-full-build-38902e1). |
 | `38902e1` native macOS [topology qualification](https://github.com/insightlabs38-pixel/Ravel/actions/runs/50512903168/job/155860929698) | Real ordinary merge and pending-topology verification subprocess-cut tests passed. Both Linux native jobs also passed; Windows topology still refuses. |
