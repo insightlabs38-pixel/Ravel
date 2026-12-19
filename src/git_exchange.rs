@@ -27,6 +27,20 @@ const MAX_OBJECT_BYTES: u64 = 64 << 20;
 const MAX_OBJECTS: usize = 1_000_000;
 const MAX_REFS: usize = 10_000;
 
+#[derive(Clone, Copy)]
+struct ImportLimits {
+    objects: usize,
+    total_bytes: Option<u64>,
+}
+const NORMAL_IMPORT: ImportLimits = ImportLimits {
+    objects: MAX_OBJECTS,
+    total_bytes: None,
+};
+const DISPOSABLE_CHECK: ImportLimits = ImportLimits {
+    objects: 65_536,
+    total_bytes: Some(512 << 20),
+};
+
 #[derive(Debug, Serialize)]
 pub struct GitImport {
     pub algorithm: &'static str,
@@ -35,7 +49,20 @@ pub struct GitImport {
     pub tags: usize,
     pub mapped_objects: usize,
     pub ignored_refs: usize,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub excluded_local_refs: usize,
     pub worktree_materialized: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct GitCheck {
+    pub selection: GitImport,
+    pub exact_ref_roundtrip: bool,
+    pub verified_native_objects: crate::verify::VerifiedObjects,
+}
+
+fn is_zero(total: &usize) -> bool {
+    *total == 0
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -53,9 +80,42 @@ struct Imported {
 }
 
 pub fn import(source: &Path, into: &Path) -> io::Result<GitImport> {
+    Ok(import_selection(source, into, None, NORMAL_IMPORT)?.0)
+}
+
+pub fn import_branch(source: &Path, into: &Path, branch: &BranchName) -> io::Result<GitImport> {
+    Ok(import_selection(source, into, Some(branch), NORMAL_IMPORT)?.0)
+}
+
+fn select_refs(
+    mut refs: SourceRefs,
+    selected: Option<&BranchName>,
+) -> io::Result<(SourceRefs, usize)> {
+    let Some(selected) = selected else {
+        return Ok((refs, 0));
+    };
+    let tip = refs.branch.get(selected.as_str()).copied().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            "selected local Git branch does not exist",
+        )
+    })?;
+    let excluded = refs.branch.len() + refs.tag.len() - 1;
+    refs.head = selected.clone();
+    refs.branch = BTreeMap::from([(selected.as_str().to_owned(), tip)]);
+    refs.tag.clear();
+    Ok((refs, excluded))
+}
+
+fn import_selection(
+    source: &Path,
+    into: &Path,
+    selected: Option<&BranchName>,
+    limits: ImportLimits,
+) -> io::Result<(GitImport, SourceRefs)> {
     let mut source = open_local(source)?;
     source.object_cache_size(8 << 20);
-    let refs = read_source_refs(&source)?;
+    let (refs, excluded) = select_refs(read_source_refs(&source)?, selected)?;
     // Destination must be new. An error after allocation leaves no published
     // imported refs; isolated partial files are not deleted behind the caller.
     fs::create_dir(into)?;
@@ -64,6 +124,8 @@ pub fn import(source: &Path, into: &Path) -> io::Result<GitImport> {
         git: &source,
         local: &local,
         map: HashMap::new(),
+        limits,
+        bytes: 0,
     };
     for &commit in refs.branch.values() {
         reader.translate(commit, GitKind::Commit)?;
@@ -81,21 +143,62 @@ pub fn import(source: &Path, into: &Path) -> io::Result<GitImport> {
             }
         }
     }
-    if read_source_refs(&source)? != refs {
+    if select_refs(read_source_refs(&source)?, selected)?.0 != refs {
         return Err(io::Error::new(
             io::ErrorKind::WouldBlock,
             "Git refs changed during import; no refs were installed",
         ));
     }
     publish_import(&local, &refs, &reader.map)?;
-    Ok(GitImport {
+    let report = GitImport {
         algorithm: "sha1",
         head: refs.head.as_str().to_owned(),
         branches: refs.branch.len(),
         tags: refs.tag.len(),
         mapped_objects: reader.map.len(),
         ignored_refs: refs.ignored,
+        excluded_local_refs: excluded,
         worktree_materialized: false,
+    };
+    Ok((report, refs))
+}
+
+/// Perform real import, native verification and reverse export without retaining a destination.
+pub fn check_roundtrip(
+    source: &Path,
+    branch: Option<&BranchName>,
+    scratch: Option<&Path>,
+) -> io::Result<GitCheck> {
+    check_limited(source, branch, scratch, DISPOSABLE_CHECK)
+}
+
+fn check_limited(
+    source: &Path,
+    branch: Option<&BranchName>,
+    scratch: Option<&Path>,
+    limits: ImportLimits,
+) -> io::Result<GitCheck> {
+    let temp = match scratch {
+        Some(path) => tempfile::tempdir_in(path)?,
+        None => tempfile::tempdir()?,
+    };
+    let restored = temp.path().join("native");
+    let (selection, refs) = import_selection(source, &restored, branch, limits)?;
+    let repo = Repository::open(&restored)?;
+    let verified_native_objects = repo.verify(true)?.objects;
+    let exported = temp.path().join("git");
+    export(&repo, &exported)?;
+    let observed = read_source_refs(&open_local(&exported)?)?;
+    if observed.head != refs.head || observed.branch != refs.branch || observed.tag != refs.tag {
+        return Err(invalid(
+            "Git check did not preserve the exact selected heads and tags",
+        ));
+    }
+    temp.close()?;
+    Ok(GitCheck {
+        selection,
+        verified_native_objects,
+        exact_ref_roundtrip: true,
     })
 }
 
@@ -267,6 +370,8 @@ struct ImportReader<'a> {
     git: &'a gix::Repository,
     local: &'a Repository,
     map: HashMap<GitId, Imported>,
+    limits: ImportLimits,
+    bytes: u64,
 }
 
 impl ImportReader<'_> {
@@ -280,10 +385,19 @@ impl ImportReader<'_> {
                 }
                 continue;
             }
-            if self.map.len() + active.len() >= MAX_OBJECTS || pending.len() >= MAX_OBJECTS {
+            if self.map.len() + active.len() >= self.limits.objects
+                || pending.len() >= self.limits.objects
+            {
                 return Err(invalid("Git graph exceeds import work budget"));
             }
             let raw = read_git_object(self.git, id, expected)?;
+            if let Some(limit) = self.limits.total_bytes.filter(|_| !finalizing) {
+                self.bytes = self
+                    .bytes
+                    .checked_add(raw.data.len() as u64)
+                    .filter(|bytes| *bytes <= limit)
+                    .ok_or_else(|| invalid("Git check exceeds its decoded input budget"))?;
+            }
             if expected == GitKind::Blob {
                 let native = self
                     .local
@@ -314,7 +428,7 @@ impl ImportReader<'_> {
                 }
                 pending.push((id, expected, true));
                 let children = git_children(raw)?;
-                if pending.len() + children.len() > MAX_OBJECTS {
+                if pending.len() + children.len() > self.limits.objects {
                     return Err(invalid("Git dependency queue exceeds budget"));
                 }
                 pending.extend(
@@ -1081,5 +1195,72 @@ fn native_children(item: MetadataObject) -> io::Result<Vec<(ObjectId, Kind)>> {
             Ok(vec![(tag.target, Kind::Commit)])
         }
         _ => Err(invalid("Git export supports only tags of commits")),
+    }
+}
+
+#[cfg(test)]
+mod preflight_tests {
+    use super::*;
+
+    #[test]
+    fn disposable_git_check_bounds_input_and_cleans_scratch_on_refusal() {
+        let t = tempfile::tempdir().unwrap();
+        let native = t.path().join("native");
+        fs::create_dir(&native).unwrap();
+        let repo = Repository::initialize(&native).unwrap();
+        fs::write(native.join("file"), b"ordinary source").unwrap();
+        repo.stage_files(vec!["file".parse().unwrap()]).unwrap();
+        let main = "main".parse().unwrap();
+        repo.commit_staged(
+            &main,
+            Identity {
+                name: b"Fixture".to_vec(),
+                email: b"fixture@example.test".to_vec(),
+                seconds: 1_760_000_000,
+                offset_minutes: 0,
+            },
+            b"fixture".to_vec(),
+        )
+        .unwrap();
+        let git = t.path().join("source.git");
+        export(&repo, &git).unwrap();
+        let scratch = t.path().join("scratch");
+        fs::create_dir(&scratch).unwrap();
+        let small = [
+            (
+                ImportLimits {
+                    objects: 1,
+                    total_bytes: None,
+                },
+                "dependency queue exceeds budget",
+            ),
+            (
+                ImportLimits {
+                    objects: 3,
+                    total_bytes: None,
+                },
+                "work budget",
+            ),
+            (
+                ImportLimits {
+                    objects: MAX_OBJECTS,
+                    total_bytes: Some(1),
+                },
+                "decoded input budget",
+            ),
+        ];
+        for (limits, reason) in small {
+            let error = check_limited(&git, None, Some(&scratch), limits).unwrap_err();
+            assert!(
+                error.to_string().contains(reason),
+                "expected {reason}: {error}"
+            );
+            assert_eq!(fs::read_dir(&scratch).unwrap().count(), 0);
+        }
+        let checked = check_roundtrip(&git, None, Some(&scratch)).unwrap();
+        assert!(checked.exact_ref_roundtrip);
+        assert_eq!(checked.selection.head, "main");
+        assert_eq!(checked.verified_native_objects.blobs, 1);
+        assert_eq!(fs::read_dir(&scratch).unwrap().count(), 0);
     }
 }

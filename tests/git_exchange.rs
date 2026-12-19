@@ -320,3 +320,109 @@ fn native_git_adapter_works_without_a_git_executable_on_path() {
     assert_eq!(reopened.tags().unwrap()[0].id, annotated.id);
     assert_eq!(reopened.verify(true).unwrap().objects.commits, 1);
 }
+
+#[test]
+fn explicit_git_branch_excludes_incompatible_side_history_and_verifies_offline() {
+    if !external_git() {
+        eprintln!("Git executable unavailable: selected Git fixture was not exercised.");
+        return;
+    }
+    let t = tempfile::tempdir().unwrap();
+    let source = source(t.path(), "branches");
+    let retained = git(&source, &["rev-parse", "HEAD"]);
+    git(&source, &["branch", "portable/one"]);
+    git(&source, &["tag", "-a", "release", "-m", "annotated"]);
+    git(
+        &source,
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("160000,{retained},external"),
+        ],
+    );
+    git(
+        &source,
+        &["commit", "-m", "unsupported Git link on the default branch"],
+    );
+    let excluded = git(&source, &["rev-parse", "HEAD"]);
+    git(&source, &["gc", "--prune=now"]);
+    fs::write(source.join("nested/core"), b"dirty source is not imported").unwrap();
+
+    let scratch = t.path().join("scratch");
+    fs::create_dir(&scratch).unwrap();
+    let bad = Command::new(env!("CARGO_BIN_EXE_ravel"))
+        .args([
+            "git",
+            "check",
+            source.to_str().unwrap(),
+            "--scratch",
+            scratch.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!bad.status.success(), "{bad:?}");
+    assert_eq!(fs::read_dir(&scratch).unwrap().count(), 0);
+
+    let checked = cli(
+        t.path(),
+        &[
+            "git",
+            "check",
+            source.to_str().unwrap(),
+            "--branch",
+            "portable/one",
+            "--scratch",
+            scratch.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(checked["check"]["exact_ref_roundtrip"], true);
+    assert_eq!(checked["check"]["selection"]["head"], "portable/one");
+    assert_eq!(checked["check"]["selection"]["branches"], 1);
+    assert_eq!(checked["check"]["selection"]["tags"], 0);
+    assert_eq!(checked["check"]["selection"]["excluded_local_refs"], 2);
+    assert_eq!(checked["check"]["verified_native_objects"]["commits"], 1);
+    assert_eq!(fs::read_dir(&scratch).unwrap().count(), 0);
+
+    let absent = t.path().join("absent");
+    assert!(
+        ravel::git_exchange::import_branch(&source, &absent, &"missing".parse().unwrap()).is_err()
+    );
+    assert!(!absent.exists());
+    let result = t.path().join("native");
+    let imported = cli(
+        t.path(),
+        &[
+            "git",
+            "import",
+            source.to_str().unwrap(),
+            "--branch",
+            "portable/one",
+            "--into",
+            result.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(checked["check"]["selection"], imported["import"]);
+    let repo = Repository::open(&result).unwrap();
+    assert_eq!(repo.current_branch().unwrap().as_str(), "portable/one");
+    assert_eq!(repo.branches().unwrap().len(), 1);
+    assert!(
+        ravel::git_exchange::mapped_object(&repo, &retained)
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        ravel::git_exchange::mapped_object(&repo, &excluded)
+            .unwrap()
+            .is_none()
+    );
+    let exported = t.path().join("checked.git");
+    ravel::git_exchange::export(&repo, &exported).unwrap();
+    assert_eq!(git(&exported, &["rev-parse", "HEAD"]), retained);
+    git(&exported, &["fsck", "--full", "--strict"]);
+    assert_eq!(git(&source, &["rev-parse", "HEAD"]), excluded);
+    assert_eq!(
+        fs::read(source.join("nested/core")).unwrap(),
+        b"dirty source is not imported"
+    );
+}

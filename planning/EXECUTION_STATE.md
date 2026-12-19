@@ -308,3 +308,6 @@
 
 - Exact 351076a passed all five hosted gates including independent portability 50440780919, Docker 50440780969, S3 50440780937 and signing 50440780985. No provider or checkout gate was weakened.
 - C05 portable spelling uses the exact ASCII lowercase mapping without entering Unicode normalization. In eight optimized A/B pairs with 32,768 names, primitive medians were 27.83 to 1.69 ms ASCII, 29.67 to 3.15 ms at 5% non-ASCII, and 36.12 to 35.86 ms all Unicode. Outcome equivalence and affected merge/transition suites passed. Held both decoded-tree cache variants after disjoint controls; recorded why in OPEN_IDEAS.
+
+- Exact 1d9a32e packed recovery passed default CI (50441060222) and all four portability jobs (50441060204). Exact d720179 ASCII portable spelling passed default CI (50441474302).
+- I14 `git import --branch` and `git check` now support explicit single-branch handoff and disposable verification. Packed fixture's unsupported Gitlink blocked all-ref import while the selected original branch retained the exact Git ID and independently passed strict Git fsck. Ignored branches/tags and dirty source bytes did not enter the native repository. Bounded disposable checking used actual import, deep verification and reverse export; controlled work/byte refusals cleaned scratch. Existing packed and no-external-Git fixtures and strict all-target lint passed.

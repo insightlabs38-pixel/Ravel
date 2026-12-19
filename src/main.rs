@@ -283,6 +283,17 @@ enum GitCommand {
         source: PathBuf,
         #[arg(long)]
         into: PathBuf,
+        /// Import just this exact local branch and its ancestry, without tags.
+        #[arg(long)]
+        branch: Option<ravel::refs::BranchName>,
+    },
+    /// Check exact Git round-trip compatibility in disposable scratch.
+    Check {
+        source: PathBuf,
+        #[arg(long)]
+        branch: Option<ravel::refs::BranchName>,
+        #[arg(long)]
+        scratch: Option<PathBuf>,
     },
     /// Export native branches and tags, or one exact revision, to a new bare Git repository.
     Export {
@@ -929,8 +940,15 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
     use ravel::git_exchange;
     let mut out = io::stdout().lock();
     match command {
-        GitCommand::Import { source, into } => {
-            let report = git_exchange::import(source, into)?;
+        GitCommand::Import {
+            source,
+            into,
+            branch,
+        } => {
+            let report = match branch {
+                Some(branch) => git_exchange::import_branch(source, into, branch)?,
+                None => git_exchange::import(source, into)?,
+            };
             if cli.json {
                 writeln!(out, "{}", json!({"schema":1,"import":report}))
             } else {
@@ -938,6 +956,23 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
                     out,
                     "Imported {} objects, {} branches and {} tags (HEAD {}). Working files were not checked out.",
                     report.mapped_objects, report.branches, report.tags, report.head
+                )
+            }
+        }
+        GitCommand::Check {
+            source,
+            branch,
+            scratch,
+        } => {
+            let report =
+                git_exchange::check_roundtrip(source, branch.as_ref(), scratch.as_deref())?;
+            if cli.json {
+                writeln!(out, "{}", json!({"schema":1,"check":report}))
+            } else {
+                writeln!(
+                    out,
+                    "Verified Git round trip: {} branches and {} tags (HEAD {}). No repository retained.",
+                    report.selection.branches, report.selection.tags, report.selection.head
                 )
             }
         }

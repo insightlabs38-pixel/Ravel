@@ -18,3 +18,9 @@ Rust 1.85.1 optimized binary on the Linux x86-64 development runner, Git 2.56.1,
 | [µEmacs](https://github.com/torvalds/uemacs) master `325a8e97973729da7d288e6deb49b36afa0b252a`, two local branches | 245 / 1,620 | 0.250 s / 16.8 MiB | 0.349 s / 10.3 MiB |
 
 The real input pack was approximately 1,000 KiB; its 58 nonlocal refs were counted but not imported. Measured RSS is OS per-child high-water accounting and includes startup. Reproduce with `python3 tests/bench/git_roundtrip.py --ravel target/release/ravel`, adding `--git-source PATH` for a local real corpus.
+
+### Selected branch and disposable compatibility check
+
+Use `ravel git import SOURCE --branch portable/topic --into NATIVE` to select exactly one local branch and its complete history. The native default branch adopts that name, and unrelated branch and tag objects are not imported. This can import an ordinary branch even if an unselected side branch has unsupported Git objects; it does not relax the rules for the selected history or allow unsupported Git administrative layouts.
+
+`ravel git check SOURCE [--branch NAME] [--scratch DIRECTORY]` performs actual import, deep native verification, and reverse export, comparing the exact Git HEAD and selected branch/tag IDs. The disposable check accepts up to 65,536 translated objects and 512 MiB of decoded input; the ordinary import's existing bounds are unchanged. Scratch is removed afterward on success or refusal. No existing checkout, ref, or destination is changed. The adapter still uses its local Rust implementation without launching Git or contacting a remote.
