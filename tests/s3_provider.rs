@@ -1164,6 +1164,31 @@ fn large_raw_blob_streams_in_repository_and_project_receivers() {
     remote
         .push_project(&project, &SnapshotSelector::Id(snapshot), &branch, None)
         .unwrap();
+    let listed = std::process::Command::new(env!("CARGO_BIN_EXE_ravel"))
+        .args([
+            "--json",
+            "remote",
+            "s3",
+            "--endpoint",
+            &endpoint,
+            "--bucket",
+            &bucket,
+            "--prefix",
+            &prefix,
+            "list",
+            "--project",
+            &project_id.to_string(),
+        ])
+        .output()
+        .unwrap();
+    assert!(listed.status.success(), "{listed:?}");
+    let refs: serde_json::Value = serde_json::from_slice(&listed.stdout).unwrap();
+    assert_eq!(refs["project"], project_id.to_string());
+    assert_eq!(
+        refs["branches"],
+        serde_json::json!([{"branch":"main","head":snapshot.to_string()}])
+    );
+    assert_eq!(remote.branches().unwrap(), [(branch.clone(), next)]);
     drop(project);
     drop(repo);
     fs::rename(&source, temp.path().join("independent")).unwrap();

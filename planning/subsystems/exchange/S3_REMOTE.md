@@ -285,3 +285,14 @@ was essentially unchanged. The widest cohort includes a slower candidate
 outlier in the [raw readings](../../research/exchange/S3_REF_LIST_RUSTFS.csv).
 These are loopback results. With the disposable RustFS test variables set,
 reproduce with `cargo test --locked --features s3 --lib compare_branch_listing_widths -- --ignored --nocapture`.
+
+### List an explicit Project namespace
+
+`ravel remote s3 PROFILE list --project PROJECT_UUID` lists the sorted
+branch names and exact Snapshot heads for that Project only. The JSON
+output adds the Project UUID and retains the branch/head shape. Omit the
+option for the separate standalone Commit heads. The command performs no
+Project discovery, content download, or writes. It validates each Project
+ref against the requested UUID; it is not an atomic view across refs.
+The RustFS provider test compares Project and standalone listings from
+the same profile.

@@ -68,6 +68,7 @@
 - S3 listings batch checked ref reads without changing sorted output or disappearance rules. The real 256-ref loopback inventory took **218→117 ms** median, all exact, with one ref unchanged. [Evidence](subsystems/exchange/S3_REMOTE.md#checked-branch-listing-batches).
 
 - Explicit Project history intervals now verify through the named ancestor without traversing older rows. The 320-Snapshot real Git-derived CLI fixture returned identical complete JSON; last-four median wall **8.32→4.06 ms**, full-range control flat. [Proof](subsystems/project/PROJECT_HISTORY.md).
+- S3 branch listing can target one explicit Project UUID without touching standalone refs or downloading content. Native tests check scope and wrong-Project rejection; the actual RustFS CLI fixture checks that default standalone and Project heads remain independent. [Scope](subsystems/exchange/S3_REMOTE.md#list-an-explicit-project-namespace).
 
 ## Next
 

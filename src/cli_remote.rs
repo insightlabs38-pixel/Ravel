@@ -334,7 +334,11 @@ enum S3Command {
         #[arg(long)]
         into: PathBuf,
     },
-    List,
+    List {
+        /// List Snapshot heads for this exact Project ID rather than repository branches.
+        #[arg(long)]
+        project: Option<uuid::Uuid>,
+    },
     /// Upload the exact verified closure before advancing the expected remote head.
     Push {
         #[arg(long, default_value = "@")]
@@ -441,13 +445,21 @@ fn s3(cli: &crate::Cli, args: &S3Args) -> io::Result<serde_json::Value> {
                 "transferred_object_bytes":object_bytes,
                 "transferred_descriptor_bytes":descriptor_bytes})
         }
-        S3Command::List => {
-            let rows: Vec<_> = remote
-                .branches()?
+        S3Command::List { project } => {
+            let heads = if let Some(project) = project {
+                remote.project_branches(*project)?
+            } else {
+                remote.branches()?
+            };
+            let rows: Vec<_> = heads
                 .into_iter()
                 .map(|(branch, head)| json!({"branch":branch.as_str(),"head":head.to_string()}))
                 .collect();
-            json!({"schema":1, "branches": rows})
+            if let Some(project) = project {
+                json!({"schema":1, "project":project, "branches":rows})
+            } else {
+                json!({"schema":1, "branches": rows})
+            }
         }
         S3Command::Push {
             from,

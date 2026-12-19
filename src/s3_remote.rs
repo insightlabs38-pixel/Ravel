@@ -240,6 +240,27 @@ impl Transport {
         Key::parse(format!("{}/{suffix}", self.prefix)).map_err(io::Error::other)
     }
 
+    fn branch_names(&self, prefix: &Key) -> io::Result<Vec<BranchName>> {
+        self.runtime.block_on(async {
+            let mut rows = Vec::new();
+            let mut stream = self.store.list(Some(prefix));
+            while let Some(item) = stream.next().await {
+                if rows.len() == 1024 {
+                    return Err(invalid("S3 remote exceeds branch listing limit"));
+                }
+                let key = item.map_err(provider)?.location;
+                let name = key
+                    .as_ref()
+                    .strip_prefix(prefix.as_ref())
+                    .and_then(|v| v.strip_prefix('/'))
+                    .ok_or_else(|| invalid("S3 listed ref outside its namespace"))?;
+                rows.push(name.parse::<BranchName>().map_err(io::Error::other)?);
+            }
+            rows.sort_unstable_by(|a, b| a.as_str().cmp(b.as_str()));
+            Ok::<_, io::Error>(rows)
+        })
+    }
+
     fn get(&self, key: &Key, limit: usize) -> io::Result<Option<ObjectData>> {
         self.runtime.block_on(self.get_async(key, limit))
     }
@@ -614,24 +635,7 @@ impl S3Remote {
 
     fn branches_with_width(&self, width: usize) -> io::Result<Vec<(BranchName, ObjectId)>> {
         let prefix = self.transport.key("refs")?;
-        let keys = self.transport.runtime.block_on(async {
-            let mut rows = Vec::new();
-            let mut stream = self.transport.store.list(Some(&prefix));
-            while let Some(item) = stream.next().await {
-                if rows.len() == 1024 {
-                    return Err(invalid("S3 remote exceeds branch listing limit"));
-                }
-                let key = item.map_err(provider)?.location;
-                let name = key
-                    .as_ref()
-                    .strip_prefix(prefix.as_ref())
-                    .and_then(|v| v.strip_prefix('/'))
-                    .ok_or_else(|| invalid("S3 listed ref outside its namespace"))?;
-                rows.push(name.parse::<BranchName>().map_err(io::Error::other)?);
-            }
-            rows.sort_unstable_by(|a, b| a.as_str().cmp(b.as_str()));
-            Ok::<_, io::Error>(rows)
-        })?;
+        let keys = self.transport.branch_names(&prefix)?;
         self.resolve_listed_refs(keys, width)
     }
 
@@ -893,10 +897,20 @@ impl S3Remote {
         project: Uuid,
         branch: &BranchName,
     ) -> io::Result<Option<(ProjectRef, UpdateVersion)>> {
+        self.transport
+            .runtime
+            .block_on(self.read_project_ref_async(project, branch))
+    }
+
+    async fn read_project_ref_async(
+        &self,
+        project: Uuid,
+        branch: &BranchName,
+    ) -> io::Result<Option<(ProjectRef, UpdateVersion)>> {
         let key = self
             .transport
             .key(&format!("projects/{project}/refs/{}", branch.as_str()))?;
-        let Some(raw) = self.transport.get(&key, MAX_CONTROL)? else {
+        let Some(raw) = self.transport.get_async(&key, MAX_CONTROL).await? else {
             return Ok(None);
         };
         let row: ProjectRef = decode(&raw.bytes)?;
@@ -911,6 +925,36 @@ impl S3Remote {
             return Err(invalid("invalid S3 Project ref record"));
         }
         Ok(Some((row, raw.version)))
+    }
+
+    /// List checked Snapshot heads under one explicitly supplied Project ID.
+    /// Project refs and ordinary repository refs are separate namespaces.
+    pub fn project_branches(&self, project: Uuid) -> io::Result<Vec<(BranchName, ObjectId)>> {
+        if project.is_nil() {
+            return Err(invalid("S3 Project listing requires a non-nil Project ID"));
+        }
+        let prefix = self.transport.key(&format!("projects/{project}/refs"))?;
+        let names = self.transport.branch_names(&prefix)?;
+        let mut rows = Vec::with_capacity(names.len());
+        for batch in names.chunks(TRANSFER_BATCH_OBJECTS) {
+            let responses = self
+                .transport
+                .runtime
+                .block_on(futures_util::future::join_all(
+                    batch
+                        .iter()
+                        .map(|name| self.read_project_ref_async(project, name)),
+                ));
+            for (branch, presence) in batch.iter().zip(responses) {
+                if let Some((head, _)) = presence? {
+                    rows.push((
+                        branch.clone(),
+                        head.snapshot.parse().map_err(io::Error::other)?,
+                    ));
+                }
+            }
+        }
+        Ok(rows)
     }
 
     pub fn fetch(
@@ -1918,6 +1962,81 @@ mod tests {
         );
         let winner = remote.branches().unwrap()[0].1;
         assert!(winner == left || winner == right);
+    }
+
+    #[test]
+    fn project_listing_is_scoped_and_rejects_a_foreign_project_record() {
+        let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let remote = S3Remote::create(transport(&objects)).unwrap();
+        let project = Uuid::new_v4();
+        let other = Uuid::new_v4();
+        let mut expected = Vec::new();
+        for n in (0..19u8).rev() {
+            let name = format!("name-{n:04}");
+            let head = blob_id(&[n]);
+            let key = remote
+                .transport
+                .key(&format!("projects/{project}/refs/{name}"))
+                .unwrap();
+            let row = ProjectRef {
+                project,
+                generation: Uuid::new_v4(),
+                snapshot: head.to_string(),
+                bank: Some(blob_id(b"bank").to_string()),
+                bundle: None,
+            };
+            remote
+                .transport
+                .put(&key, encode(&row).unwrap(), PutMode::Create)
+                .unwrap();
+            expected.push((name.parse().unwrap(), head));
+        }
+        expected.reverse();
+        let foreign = ProjectRef {
+            project: other,
+            generation: Uuid::new_v4(),
+            snapshot: blob_id(b"unrelated").to_string(),
+            bank: None,
+            bundle: Some(blob_id(b"archive").to_string()),
+        };
+        let other_key = remote
+            .transport
+            .key(&format!("projects/{other}/refs/main"))
+            .unwrap();
+        remote
+            .transport
+            .put(&other_key, encode(&foreign).unwrap(), PutMode::Create)
+            .unwrap();
+        let ordinary = remote.transport.key("refs/main").unwrap();
+        let row = RefRecord {
+            generation: Uuid::new_v4(),
+            source: Uuid::new_v4(),
+            head: blob_id(b"native").to_string(),
+        };
+        remote
+            .transport
+            .put(&ordinary, encode(&row).unwrap(), PutMode::Create)
+            .unwrap();
+        assert_eq!(remote.project_branches(project).unwrap(), expected);
+        assert_eq!(
+            remote.project_branches(other).unwrap(),
+            [("main".parse().unwrap(), blob_id(b"unrelated"))]
+        );
+        assert_eq!(
+            remote.branches().unwrap(),
+            [("main".parse().unwrap(), blob_id(b"native"))]
+        );
+        assert!(remote.project_branches(Uuid::new_v4()).unwrap().is_empty());
+        let mismatch = remote
+            .transport
+            .key(&format!("projects/{project}/refs/wrong"))
+            .unwrap();
+        remote
+            .transport
+            .put(&mismatch, encode(&foreign).unwrap(), PutMode::Create)
+            .unwrap();
+        assert!(remote.project_branches(project).is_err());
+        assert!(remote.project_branches(Uuid::nil()).is_err());
     }
 
     fn stored_branch_fixture(
