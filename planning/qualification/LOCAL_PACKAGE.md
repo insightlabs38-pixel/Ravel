@@ -70,3 +70,18 @@ Windows produced 4,995,835 bytes (SHA-256
 `fb27f8f3e74a7ffdda33d3908792ff4581e596173e64c28377bf9ed685feaf34`).
 Both verified and executed their unpacked archives; neither was published
 or retained as a public workflow artifact.
+
+## Integrated checkpoint: 19 December 2026
+
+Exact source `5d2ba2b3f2516ba436555c6ad38256cc446b8f96bfa2a9f4ea201ec9232bc840`
+passed the clean Linux x86-64 full gate: **421 passed, zero failed,
+53 dedicated ignores**, including the protected Project dogfood and 1 MiB
+CLI stack checks. Its full archive was **9,709,442 bytes**, with SHA-256
+`90d26e940384ffd3ae89a9f8bff988ef5df681c077d983ded60e385af3192b05`.
+The extracted binary identified the exact revision and passed the
+protected workflow independently. Version 16 at `000316f` reopened
+ordinary restores but refused both read verification and attempted
+staging on packed single-revision and named-ref v17 receivers.
+The refusal left each database unchanged; the new binary verified each
+closure and found no staged change. The build was a private test candidate,
+not a tag, public archive, or submission.

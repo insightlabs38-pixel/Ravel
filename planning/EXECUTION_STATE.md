@@ -1,10 +1,10 @@
 # Ravel execution state
 
-## Checkpoint: 19 December 2026, 14:32 UTC
+## Checkpoint: 19 December 2026, 14:42 UTC
 
 - Code Olympics Endurance development ends **21 December 18:00 UTC**. Work in `develop` with one source writer. Leave earlier hosted runs and `main` alone. Releases, tags, and submission remain owner-controlled. ZeroS3 stays paused.
 - The approved H12 directive supplements v2.2. Finish original implementation, research and qualification ahead of X1–X6. Public README and guides belong to the release phase; operational help and engineering evidence stay current.
-- Resume from the actual remote HEAD and exact receipts, not this timestamp. The latest clean combined Linux gate is `4d5971e`; later code has separate focused and hosted evidence below.
+- Resume from the actual remote HEAD and exact receipts, not this timestamp. The latest clean combined Linux gate is `5d2ba2b`; later code has separate focused or hosted evidence below.
 
 ## Proven product path
 
@@ -16,16 +16,17 @@
 
 ## Exact evidence
 
+- `6a8d2a8` divides one frozen file by exact checked hunks, with optional whole-file picks. Both Changes are created atomically; real 242-commit import with edits to a 369-line file split and rejoined to the exact full tree while refs, index, and original source stayed unchanged. Focused Linux/stack passed; hosted runs are independent.
 - `62ea731` signed portable action sets: six rotated real four-GCC-lane plus GNU ar pairs per case, absent producer, exact intermediate and final IDs. Equal inputs replayed five actions (3.99 s → 38 ms CPU); one edit replayed three; four edits replayed none. [Signing job](https://github.com/insightlabs38-pixel/Ravel/actions/runs/50497639210/job/155813724172) ran disagreement and donor-removed tests; CI, OCI and all four native platforms passed.
 - `c7561cf` packed named restore: exact branch/tag identities and bytes through a real 242-commit history and an unrelated root; retained ext4 allocation 40.8 → 17.3 MB, slower restore. [Native Windows job](https://github.com/insightlabs38-pixel/Ravel/actions/runs/50497218168/job/155812441546) ran the named restore and cut tests. All four native platforms, CI, and RustFS passed.
-- Current single-stage packed restore preserves verified physical IDs and native closure while reducing mixed named-restore peak from **77.1 to 42.5 MB**; it is not a general latency win. Both receivers pass actual catalog and publication cuts. Combined qualification of this newer implementation is next.
+- `5d2ba2b` single-stage packed restore preserves physical IDs and exact native closure while reducing mixed named-restore peak from **77.1 to 42.5 MB**; it is not a general latency win. Both receivers pass actual catalog and publication cuts. Exact clean Linux full gate **421 passed, 0 failed, 53 dedicated ignores**, 1 MiB stack and protected Project smoke. Exact hosted S3 and CI passed.
 - `629dfea` directly verifies ordinary selected S3 files while streaming into the new private tree. Real 63 MiB Project input used 77→15 MiB peak process memory, byte-exact with a wall tradeoff. [RustFS job](https://github.com/insightlabs38-pixel/Ravel/actions/runs/50498931412/job/155817720910) passed six actual provider cases.
 - `0795760` resumes exact segmented Project S3 reads from a bounded, rechecked local part stage. [Real RustFS](https://github.com/insightlabs38-pixel/Ravel/actions/runs/50495606667/job/155807576733) independently restored 134,218,242 logical part bytes with no new part GETs on repeat. This is not an offline clone. `8c6ead0` eliminated a second whole-Blob transfer file for checked segments.
 - `4d5971e` clean combined Linux gate: **409 passed, 0 failed, 53 dedicated ignores**, 1 MiB stack and protected dogfood. Streaming packed restore reduced peak scratch; real figures and controls are in [packed storage](subsystems/storage/BLOB_PACK.md). The APFS first-writer failure was fixed and verified across all four native hosts at `62dffa7`.
-- Exact `4d5971e` is the latest privately delivered Linux x86-64 full package. Its manifest and protected workflow passed after extraction; actual v16 rejected v17 packed read and attempted writes. The normalized recipe produced byte-identical archives of `f287a48` in two clean roots under the same toolchain. [Build proof](qualification/LOCAL_PACKAGE.md).
+- Exact `5d2ba2b` is the latest privately delivered Linux x86-64 full build. Manifest and protected workflow passed after extraction. Actual v16 rejects both reading and writing packed v17 single and named restores. The normalized recipe also independently reproduced `f287a48` in two clean roots. [Build proof and digest](qualification/LOCAL_PACKAGE.md).
 - [Qualification map](qualification/QUALIFICATION_MAP.md) records earlier exact milestones and provider/platform boundaries. The [deferred ideas](backlog/IDEAS.md) are not shipped capabilities.
 
 ## Next
 
-- Run a clean combined gate and extract an exact updated Linux package. Keep measured but unproven later experiments out of that candidate.
+- Qualify the same-pack contended read experiment and improve repeat packaging resource use without weakening source pinning. Keep unproven work out of the private integrated candidate.
 - Continue original storage lifecycle, portability and backup depth before X1–X6. No unrelated ref promotion. Use `bash scripts/qualify-local.sh --full` for combined Linux and `bash scripts/package-local.sh REV NEW_ARCHIVE.tar.gz full` for an exact private candidate.
