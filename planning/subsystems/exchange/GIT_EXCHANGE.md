@@ -56,3 +56,28 @@ A read-only round-trip at exact Ravel `develop` commit
 selected 219 commits and mapped 2,888 objects. Native deep verification passed
 and the SHA-256 Git branch tip was reproduced exactly.
 [Recorded receipt](../../research/exchange/GIT_SHA256_RAVEL_RECEIPT.json).
+
+### Actionable refusals and independent histories
+
+When a Commit carries metadata the native encoding cannot represent,
+import/check now reports the exact Git object ID and bounded header
+categories (for example signature metadata). It does not print the header
+values or silently rewrite or omit them. Unsupported annotated tag
+targets also report their exact tag object ID. Use an explicit compatible
+branch only if that is the history you intend to exchange.
+
+Read-only checks of independent public source on Linux used complete local
+SHA-1 branches. Deep native verification and a separate
+`git fsck --full --strict` passed, with an identical exported Git tip,
+for [a compatible ripgrep prefix](https://github.com/BurntSushi/ripgrep/tree/4ee6dbe422f05025a26388a8a863ba4b99e43bb7)
+(290 Commits, 1,428 objects) and
+[the zlib v1.2.11 release commit](https://github.com/madler/zlib/releases/tag/v1.2.11)
+(419 Commits, 4,855 objects). The latter selected the commit as a branch;
+it did not import or verify the signed release tag.
+
+The full pinned ripgrep input (2,381 Commits) and the pinned
+[libuv v1.0.0](https://github.com/libuv/libuv/tree/v1.0.0) release history
+(2,998 Commits) refused instead of publishing a lossy history. A separate
+metadata-only scan found signature headers in 982 of the pinned ripgrep
+Commits. These are compatibility checks, not import speed comparisons.
+[Exact refs and receipts](../../research/exchange/GIT_INDEPENDENT_HISTORY_RECEIPTS.json).

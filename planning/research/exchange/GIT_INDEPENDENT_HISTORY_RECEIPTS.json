@@ -1,0 +1,138 @@
+{
+  "tool": "Ravel 416eb95 all-feature optimized Linux build, local bare Git SHA-1",
+  "selected_compatible_histories": [
+    {
+      "corpus": "ripgrep-prefix",
+      "source": "https://github.com/BurntSushi/ripgrep",
+      "git_tip": "4ee6dbe422f05025a26388a8a863ba4b99e43bb7",
+      "complete_branch_commits": 290,
+      "exact_exported_tip": true,
+      "independent_git_fsck_strict": true,
+      "receipts": {
+        "import": {
+          "import": {
+            "algorithm": "sha1",
+            "branches": 1,
+            "excluded_local_refs": 1,
+            "head": "compat-holdout",
+            "ignored_refs": 0,
+            "mapped_objects": 1428,
+            "tags": 0,
+            "worktree_materialized": false
+          },
+          "schema": 1
+        },
+        "verify": {
+          "schema": 1,
+          "verification": {
+            "deep": true,
+            "active_branch": "compat-holdout",
+            "branches": 1,
+            "tags": 0,
+            "staged": 0,
+            "pending_worktree": null,
+            "pending_merge": null,
+            "retained_roots": 0,
+            "project_pins": 0,
+            "change_revisions": 0,
+            "objects": {
+              "commits": 290,
+              "trees": 568,
+              "blobs": 570,
+              "tags": 0
+            }
+          }
+        },
+        "export": {
+          "export": {
+            "algorithm": "sha1",
+            "branches": 1,
+            "head": "compat-holdout",
+            "objects": 1428,
+            "source_revision": "01469730ec6af4fc2333ae664dd7ad135043fc6a199084dcc3e8a1f4cf1522d4",
+            "tags": 0
+          },
+          "schema": 1
+        }
+      }
+    },
+    {
+      "corpus": "zlib",
+      "source": "https://github.com/madler/zlib/releases/tag/v1.2.11",
+      "git_tip": "cacf7f1d4e3d44d871b605da3b647f07d718623f",
+      "complete_branch_commits": 419,
+      "exact_exported_tip": true,
+      "independent_git_fsck_strict": true,
+      "receipts": {
+        "import": {
+          "import": {
+            "algorithm": "sha1",
+            "branches": 1,
+            "excluded_local_refs": 72,
+            "head": "compat-holdout",
+            "ignored_refs": 0,
+            "mapped_objects": 4855,
+            "tags": 0,
+            "worktree_materialized": false
+          },
+          "schema": 1
+        },
+        "verify": {
+          "schema": 1,
+          "verification": {
+            "deep": true,
+            "active_branch": "compat-holdout",
+            "branches": 1,
+            "tags": 0,
+            "staged": 0,
+            "pending_worktree": null,
+            "pending_merge": null,
+            "retained_roots": 0,
+            "project_pins": 0,
+            "change_revisions": 0,
+            "objects": {
+              "commits": 419,
+              "trees": 1308,
+              "blobs": 3128,
+              "tags": 0
+            }
+          }
+        },
+        "export": {
+          "export": {
+            "algorithm": "sha1",
+            "branches": 1,
+            "head": "compat-holdout",
+            "objects": 4855,
+            "source_revision": "506f86cb7cc3811be92ad5f4e26ec45b69834096509db9a0a75d7bab8ab80a6d",
+            "tags": 0
+          },
+          "schema": 1
+        }
+      }
+    }
+  ],
+  "refused_histories": [
+    {
+      "corpus": "ripgrep full pinned master",
+      "git_tip": "3e85c6c148fdce38a99ceeb9d2780dc7b03b4a4f",
+      "complete_branch_commits": 2381,
+      "packed_git_objects": 14534,
+      "observed_header": "gpgsig",
+      "commits_with_reported_header": 982
+    },
+    {
+      "corpus": "libuv v1.0.0 branch at release commit",
+      "source": "https://github.com/libuv/libuv",
+      "git_tip": "feb2a9e6947d892f449b2770c4090f7d8c88381b",
+      "complete_branch_commits": 2998,
+      "packed_git_objects": 19928,
+      "observed_error": "Git commit has headers not represented by native commits"
+    }
+  ],
+  "ripgrep_refusal_after_diagnostic_change": {
+    "code": "GIT_EXCHANGE",
+    "message": "Git commit 3e85c6c148fdce38a99ceeb9d2780dc7b03b4a4f has headers not represented by native commits: signature metadata",
+    "schema": 1
+  }
+}

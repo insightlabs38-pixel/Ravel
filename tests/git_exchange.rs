@@ -757,3 +757,111 @@ fn git_comparison_keeps_both_maximal_bases_of_a_crisscross_merge() {
     assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
     assert_eq!(fs::read_dir(&scratch).unwrap().count(), 0);
 }
+
+#[test]
+fn unrepresentable_git_commit_names_the_object_and_only_bounded_header_categories() {
+    use std::{io::Write, process::Stdio};
+    if !external_git() {
+        eprintln!("Git executable unavailable: extra-header fixture was not exercised.");
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let from = source(temp.path(), "commit-metadata-boundary");
+    let parent = git(&from, &["rev-parse", "HEAD"]);
+    let tree = git(&from, &["rev-parse", "HEAD^{tree}"]);
+    let raw = format!(
+        "tree {tree}
+parent {parent}
+author Fixture <fixture@example.test> 1760000000 +0000
+committer Fixture <fixture@example.test> 1760000001 +0000
+encoding UTF-8
+gpgsig opaque-fixture-value
+x-private-fixture-field body-not-for-diagnostics
+
+Fixture
+"
+    );
+    let mut writer = Command::new("git")
+        .current_dir(&from)
+        .args(["hash-object", "-t", "commit", "-w", "--stdin"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    writer
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(raw.as_bytes())
+        .unwrap();
+    let written = writer.wait_with_output().unwrap();
+    assert!(written.status.success());
+    let id = String::from_utf8(written.stdout).unwrap();
+    let id = id.trim();
+    git(&from, &["branch", "supported-prefix", &parent]);
+    git(&from, &["update-ref", "refs/heads/main", id]);
+
+    let into = temp.path().join("must-stay-unpublished");
+    let error = ravel::git_exchange::import(&from, &into)
+        .expect_err("the unsupported metadata cannot be imported");
+    assert_eq!(error.kind(), std::io::ErrorKind::Unsupported);
+    let message = error.to_string();
+    for part in [id, "encoding", "signature metadata", "other extra metadata"] {
+        assert!(message.contains(part), "{message}");
+    }
+    for secret in [
+        "opaque-fixture-value",
+        "x-private-fixture-field",
+        "body-not-for-diagnostics",
+    ] {
+        assert!(!message.contains(secret), "{message}");
+    }
+    assert!(Repository::open(&into).is_err());
+    let prefix = cli(
+        temp.path(),
+        &[
+            "git",
+            "check",
+            from.to_str().unwrap(),
+            "--branch",
+            "supported-prefix",
+        ],
+    );
+    assert_eq!(prefix["check"]["exact_ref_roundtrip"], true);
+    assert_eq!(prefix["check"]["selection"]["head"], "supported-prefix");
+    assert_eq!(
+        git(&from, &["rev-parse", "refs/heads/supported-prefix"]),
+        parent
+    );
+}
+
+#[test]
+fn unrepresentable_git_tag_names_the_exact_unsupported_tag_object() {
+    if !external_git() {
+        eprintln!("Git executable unavailable: tag-object fixture was not exercised.");
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let from = source(temp.path(), "tag-metadata-boundary");
+    let blob = git(&from, &["rev-parse", "HEAD:blob"]);
+    git(
+        &from,
+        &[
+            "tag",
+            "-a",
+            "non-commit-target",
+            "-m",
+            "Opaque tag text",
+            &blob,
+        ],
+    );
+    let tag = git(&from, &["rev-parse", "refs/tags/non-commit-target"]);
+    let into = temp.path().join("must-stay-unpublished");
+    let error = ravel::git_exchange::import(&from, &into)
+        .expect_err("the unsupported tag target cannot be imported");
+    assert_eq!(error.kind(), std::io::ErrorKind::Unsupported);
+    let message = error.to_string();
+    assert!(message.contains(&tag) && message.contains("non-commit target"));
+    assert!(!message.contains("Opaque tag text"));
+    assert!(Repository::open(&into).is_err());
+}

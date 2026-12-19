@@ -636,12 +636,7 @@ impl ImportReader<'_, '_> {
             GitKind::Commit => {
                 let object = raw.try_into_commit().map_err(git_err)?;
                 let decoded = object.decode().map_err(git_err)?;
-                if decoded.encoding.is_some() || !decoded.extra_headers.is_empty() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::Unsupported,
-                        "Git commit has headers not represented by native commits",
-                    ));
-                }
+                check_git_commit_headers(object.id, &decoded)?;
                 let author = from_signature(decoded.author().map_err(git_err)?)?;
                 let committer = from_signature(decoded.committer().map_err(git_err)?)?;
                 let tree = decoded.tree();
@@ -704,12 +699,7 @@ impl ImportReader<'_, '_> {
             GitKind::Tag => {
                 let object = raw.try_into_tag().map_err(git_err)?;
                 let tag = object.decode().map_err(git_err)?;
-                if tag.target_kind != GitKind::Commit || tag.pgp_signature.is_some() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::Unsupported,
-                        "signed tags and non-commit tag targets are unsupported",
-                    ));
-                }
+                check_git_tag_target(object.id, tag.target_kind, tag.pgp_signature.is_some())?;
                 let git_target = GitId::from_hex(tag.target).map_err(git_err)?;
                 let native = Tag {
                     target_kind: Kind::Commit,
@@ -731,11 +721,48 @@ impl ImportReader<'_, '_> {
     }
 }
 
+fn check_git_commit_headers(id: GitId, decoded: &objs::CommitRef<'_>) -> io::Result<()> {
+    if decoded.encoding.is_none() && decoded.extra_headers.is_empty() {
+        return Ok(());
+    }
+    let mut categories = BTreeSet::new();
+    if decoded.encoding.is_some() {
+        categories.insert("encoding");
+    }
+    for (name, _) in &decoded.extra_headers {
+        let bytes: &[u8] = name.as_ref();
+        categories.insert(match bytes {
+            b"gpgsig" | b"gpgsig-sha256" => "signature metadata",
+            b"mergetag" => "embedded merge tag",
+            _ => "other extra metadata",
+        });
+    }
+    let categories = categories.into_iter().collect::<Vec<_>>().join(", ");
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        format!("Git commit {id} has headers not represented by native commits: {categories}"),
+    ))
+}
+
+fn check_git_tag_target(id: GitId, target: GitKind, has_signature: bool) -> io::Result<()> {
+    let reason = match (target != GitKind::Commit, has_signature) {
+        (true, true) => "signature metadata and a non-commit target",
+        (true, false) => "a non-commit target",
+        (false, true) => "signature metadata",
+        (false, false) => return Ok(()),
+    };
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        format!("Git tag object {id} has unsupported metadata: {reason}"),
+    ))
+}
+
 fn git_children(raw: gix::Object<'_>) -> io::Result<Vec<(GitId, GitKind)>> {
     match raw.kind {
         GitKind::Commit => {
             let value = raw.try_into_commit().map_err(git_err)?;
             let commit = value.decode().map_err(git_err)?;
+            check_git_commit_headers(value.id, &commit)?;
             let mut result = vec![(commit.tree(), GitKind::Tree)];
             result.extend(commit.parents().map(|id| (id, GitKind::Commit)));
             Ok(result)
@@ -763,9 +790,7 @@ fn git_children(raw: gix::Object<'_>) -> io::Result<Vec<(GitId, GitKind)>> {
         GitKind::Tag => {
             let value = raw.try_into_tag().map_err(git_err)?;
             let tag = value.decode().map_err(git_err)?;
-            if tag.target_kind != GitKind::Commit {
-                return Err(invalid("Git tag target must be a commit"));
-            }
+            check_git_tag_target(value.id, tag.target_kind, tag.pgp_signature.is_some())?;
             Ok(vec![(
                 GitId::from_hex(tag.target).map_err(git_err)?,
                 GitKind::Commit,
