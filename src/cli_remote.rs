@@ -10,6 +10,15 @@ pub(super) enum RemoteCommand {
     /// Use a verified, explicitly configured S3-compatible remote.
     #[cfg(feature = "s3")]
     S3(S3Args),
+    /// Probe an explicitly trusted ZeroS3 program, then use verified local S3 exchange.
+    #[cfg(feature = "s3")]
+    Zeros3 {
+        /// Local trusted ZeroS3 executable; Ravel invokes its documented probe.
+        #[arg(long)]
+        program: PathBuf,
+        #[command(flatten)]
+        remote: S3Args,
+    },
     Init {
         path: PathBuf,
     },
@@ -184,6 +193,11 @@ pub(super) fn run(cli: &crate::Cli, c: &RemoteCommand) -> io::Result<()> {
     let result = match c {
         #[cfg(feature = "s3")]
         RemoteCommand::S3(args) => s3(cli, args)?,
+        #[cfg(feature = "s3")]
+        RemoteCommand::Zeros3 { program, remote } => {
+            crate::cli_zeros3::probe(program, &remote.endpoint, &remote.region)?;
+            s3(cli, remote)?
+        }
         RemoteCommand::Init { path } => {
             let remote = LocalRemote::initialize(path)?;
             json!({"schema":1,"root":remote.root()})

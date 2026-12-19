@@ -396,3 +396,8 @@ a fresh 72 MiB Project push went from 589.44 to 522.23 ms median and
 42,172 to 34,070 KiB process peak RSS. The small-file control did not show
 a comparable memory saving. This does not change the wire format, transfer
 counts or order, or authorize a ref without the same complete proof.
+
+For a separately installed stock ZeroS3 provider on loopback,
+[Ravel's optional ZeroS3 command adapter](ZEROS3_COMMAND_ADAPTER.md)
+runs its documented probe and then uses the same native conditional
+S3 exchange. The standard provider requires no ZeroS3 dependency.

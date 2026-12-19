@@ -16,6 +16,8 @@ mod cli_replay;
 mod cli_signature;
 mod cli_snapshot;
 mod cli_workspace;
+#[cfg(feature = "s3")]
+mod cli_zeros3;
 
 use clap::{Args, CommandFactory, Parser, Subcommand};
 use clap_complete::{Generator, Shell};

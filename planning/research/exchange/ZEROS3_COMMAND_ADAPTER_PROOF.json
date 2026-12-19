@@ -1,0 +1,85 @@
+{
+  "provider_source": "2ac9caba60cc050a595cefef7b791aa718803c0e",
+  "provider_executable_sha256": "152fc213126539bb86f50ae45cd145c99806163baadb0f5770ab8c283011c589",
+  "adapter_trial_executable_sha256": "4d14447485d37633c1f3efe5a4cfa0ddb70ad71a6fd21115b0def9171d1959ae",
+  "generic_s3": {
+    "deep_payload_and_pin_checks": true,
+    "delta": {
+      "base": "2cba50e86cfb1a20072a22ced6d146647a15a6e5892ae51bf4749bd680fba32d",
+      "commit": "ab61b7a3360da4f10f6373dd7b868f57b1baed573f2fbf15ccb5c432711f0615",
+      "objects": 3,
+      "payload_bytes": 285,
+      "source_repository": "82a52495-22b0-4819-b83a-2de128737324"
+    },
+    "library_commit": "9179b4b949903e7b8af5546309fb113c48f671275ed117f57d9f216ab937cb5a",
+    "project": {
+      "object_bytes": 792,
+      "objects": 9,
+      "project": "bfafc204-4218-421f-841c-acdd37e0e8b2",
+      "repositories": 2,
+      "snapshot": "1752e178004fe57410e7a06a7314278b396e83ced61d5aa243cb580eec6cfbdb",
+      "snapshots": 1
+    },
+    "ravel": {
+      "arch": "x86_64",
+      "features": [
+        "backend",
+        "s3",
+        "signing"
+      ],
+      "os": "linux",
+      "revision": "b9904bf91e271ff87a66ac05cfb5cd4f0467b16b1dcde4d2664b7a820642915f",
+      "schema": 1,
+      "version": "0.1.0"
+    },
+    "repo": {
+      "base": null,
+      "commit": "ab61b7a3360da4f10f6373dd7b868f57b1baed573f2fbf15ccb5c432711f0615",
+      "objects": 6,
+      "payload_bytes": 537,
+      "source_repository": "82a52495-22b0-4819-b83a-2de128737324"
+    },
+    "stale_ref_refused": true,
+    "status": "qualified-small-native-exchange"
+  },
+  "explicit_command_adapter": {
+    "deep_payload_and_pin_checks": true,
+    "delta": {
+      "base": "ab3447d45accdb456d105bb5ef6edfddf226e60fd386d431fdf984b2c5d118b2",
+      "commit": "967fbdb4936ec50171253931889caa3d995eae3eaf8bea4cb19a15561b5d3cea",
+      "objects": 3,
+      "payload_bytes": 285,
+      "source_repository": "b027ac8a-ad4c-4c9e-a4fc-54bb0ab69d30"
+    },
+    "library_commit": "c9651e2b385cc35b9dd0197cb55d582b35c646ae6aee21bd22973d0e26dce4dc",
+    "project": {
+      "object_bytes": 792,
+      "objects": 9,
+      "project": "12f82380-3d07-42d0-9486-bf0ca417c0fc",
+      "repositories": 2,
+      "snapshot": "93d71d01ab08b073e11326a6b97b813b3dc9f7355d3a6eef560b45f17d5ba4d3",
+      "snapshots": 1
+    },
+    "ravel": {
+      "arch": "x86_64",
+      "features": [
+        "backend",
+        "s3",
+        "signing"
+      ],
+      "os": "linux",
+      "revision": null,
+      "schema": 1,
+      "version": "0.1.0"
+    },
+    "repo": {
+      "base": null,
+      "commit": "967fbdb4936ec50171253931889caa3d995eae3eaf8bea4cb19a15561b5d3cea",
+      "objects": 6,
+      "payload_bytes": 537,
+      "source_repository": "b027ac8a-ad4c-4c9e-a4fc-54bb0ab69d30"
+    },
+    "stale_ref_refused": true,
+    "status": "qualified-small-native-exchange"
+  }
+}
