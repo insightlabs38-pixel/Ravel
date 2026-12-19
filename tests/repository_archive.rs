@@ -51,6 +51,16 @@ fn named_repo_backup_preserves_exact_history_tags_and_scope_without_workspace_by
         .unwrap();
     repo.create_tag(&"feature/portable".parse().unwrap(), later, None)
         .unwrap();
+    #[cfg(feature = "signing")]
+    let signed_tag = {
+        let id = "archive/v1".parse().unwrap();
+        let (statement, _) = repo.tag_statement(&id).unwrap();
+        let seed = ed25519_dalek::SigningKey::from_bytes(&[5; 32]);
+        (
+            ravel::signing::sign(&seed, statement).unwrap(),
+            seed.verifying_key(),
+        )
+    };
     fs::write(source.join("staged"), b"not part of a published history").unwrap();
     repo.stage_files(vec!["staged".parse().unwrap()]).unwrap();
     fs::write(source.join("file"), b"dirty working file").unwrap();
@@ -115,6 +125,69 @@ fn named_repo_backup_preserves_exact_history_tags_and_scope_without_workspace_by
     assert_eq!(compact_repo.read_branch(&branch).unwrap(), Some(common));
     assert_eq!(compact_repo.tags().unwrap()[0].id, note.id);
     compact_repo.verify(true).unwrap();
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    {
+        let native_packed = root.join("recovered-blob-pack");
+        let receipt = cli(
+            root,
+            &[
+                "restore-refs",
+                packed.to_str().unwrap(),
+                "--into",
+                native_packed.to_str().unwrap(),
+                "--packed",
+            ],
+            true,
+        );
+        assert_eq!(receipt["archive"], encoded["archive"]);
+        assert_eq!(receipt["pack"]["entries"], 2);
+        assert_eq!(receipt["minimum_repository_schema"], 17);
+        let restored = Repository::open(&native_packed).unwrap();
+        assert_eq!(restored.info().id, id);
+        assert_ne!(restored.info().pool_id, old_pool);
+        assert_eq!(restored.info().default_branch, "main");
+        assert_eq!(restored.current_branch().unwrap(), side);
+        assert_eq!(restored.read_branch(&branch).unwrap(), Some(common));
+        assert_eq!(restored.read_branch(&side).unwrap(), Some(later));
+        let packed_tags = restored.tags().unwrap();
+        assert_eq!(packed_tags[0].id, note.id);
+        assert_eq!(
+            packed_tags[0].annotation.as_ref().unwrap().message,
+            b"exact annotation"
+        );
+        assert_eq!(packed_tags[1].target, later);
+        assert!(packed_tags[1].annotation.is_none());
+        #[cfg(feature = "signing")]
+        {
+            let (statement, _) = restored
+                .tag_statement(&"archive/v1".parse().unwrap())
+                .unwrap();
+            signed_tag.0.verify(&statement, &signed_tag.1).unwrap();
+        }
+        for contents in [b"base".as_slice(), b"feature content"] {
+            let id = ravel::object::blob_id(contents);
+            let hex = id.to_string();
+            let loose = native_packed
+                .join(".ravel/pool/objects")
+                .join(&hex[..2])
+                .join(&hex[2..]);
+            assert!(!loose.exists());
+            restored.pool().verify_blob(id).unwrap();
+        }
+        let old = root.join("archived-tag-bytes");
+        restored
+            .materialize(&Revision::Commit(common), &old)
+            .unwrap();
+        assert_eq!(fs::read(old.join("file")).unwrap(), b"base");
+        let next = root.join("archived-branch-bytes");
+        restored.materialize(&Revision::Current, &next).unwrap();
+        assert_eq!(fs::read(next.join("file")).unwrap(), b"feature content");
+        assert_eq!(restored.verify(true).unwrap().staged, 0);
+        let roundtrip = root.join("reexport-named-from-packed");
+        restored.archive_refs(&roundtrip).unwrap();
+        assert_eq!(fs::read(roundtrip).unwrap(), bytes);
+        assert!(ravel::repository_archive::restore_refs_packed(&packed, &native_packed).is_err());
+    }
     let wrong_kind = root.join("wrong-logical-archive-kind");
     assert!(ravel::bundle::restore(&packed, &wrong_kind).is_err());
     assert!(!wrong_kind.exists());
@@ -191,6 +264,12 @@ fn named_repo_backup_preserves_exact_history_tags_and_scope_without_workspace_by
         ],
         false,
     );
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    {
+        let broken_packed = root.join("packed-must-not-publish");
+        assert!(ravel::repository_archive::restore_refs_packed(&broken, &broken_packed).is_err());
+        assert!(!broken_packed.exists());
+    }
     assert!(Repository::open(&absent).is_err());
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     assert!(!absent.exists());

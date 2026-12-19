@@ -52,6 +52,9 @@ pub(super) enum BundleCommand {
         input: PathBuf,
         #[arg(long)]
         into: PathBuf,
+        /// Keep the exact restored branch and tag histories in a verified Blob pack.
+        #[arg(long)]
+        packed: bool,
     },
     /// Rehearse restoring every archived native ref in disposable scratch.
     VerifyRefs {
@@ -95,6 +98,33 @@ pub(super) fn run(cli: &crate::Cli, command: &BundleCommand) -> io::Result<()> {
             )
         };
     }
+    if let BundleCommand::RestoreRefs {
+        input,
+        into,
+        packed: true,
+    } = command
+    {
+        let receipt = ravel::repository_archive::restore_refs_packed(input, into)?;
+        let mut out = io::stdout().lock();
+        return if cli.json {
+            writeln!(
+                out,
+                "{}",
+                json!({
+                    "schema":1, "archive":receipt.archive, "pack":receipt.pack,
+                    "minimum_repository_schema":receipt.minimum_repository_schema,
+                })
+            )
+        } else {
+            writeln!(
+                out,
+                "Repository {}: restored {} named refs with {} checked packed Blobs.",
+                receipt.archive.repository,
+                receipt.archive.refs.len(),
+                receipt.pack.entries
+            )
+        };
+    }
     if let Some((receipt, verified)) = match command {
         BundleCommand::WriteRefs { into, compact } => {
             let repo = crate::repository_at(cli)?;
@@ -107,7 +137,7 @@ pub(super) fn run(cli: &crate::Cli, command: &BundleCommand) -> io::Result<()> {
                 false,
             ))
         }
-        BundleCommand::RestoreRefs { input, into } => {
+        BundleCommand::RestoreRefs { input, into, .. } => {
             Some((ravel::repository_archive::restore_refs(input, into)?, false))
         }
         BundleCommand::VerifyRefs { input, scratch } => Some((

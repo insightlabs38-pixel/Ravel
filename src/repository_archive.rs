@@ -56,6 +56,13 @@ pub struct RepositoryArchive {
     pub payload_bytes: u64,
 }
 
+#[derive(Debug, Serialize)]
+pub struct PackedRepositoryArchive {
+    pub archive: RepositoryArchive,
+    pub pack: crate::pool::PackAttachment,
+    pub minimum_repository_schema: u32,
+}
+
 impl RefKind {
     fn namespace(&self) -> &'static str {
         match self {
@@ -167,6 +174,15 @@ impl Header {
     }
 
     fn closure(&self, repo: &Repository) -> io::Result<BTreeMap<ObjectId, Kind>> {
+        // Emission or provisional ingestion verifies every Blob byte.
+        self.closure_checked(repo, |_| Ok(()))
+    }
+
+    fn closure_checked(
+        &self,
+        repo: &Repository,
+        check_blob: impl FnMut(ObjectId) -> io::Result<()>,
+    ) -> io::Result<BTreeMap<ObjectId, Kind>> {
         let roots = self.roots()?;
         for (row, &(kind, id)) in self.refs.iter().zip(&roots) {
             if row.kind != RefKind::Branch && tag_kind(repo, &row.name, id)? != kind {
@@ -183,7 +199,7 @@ impl Header {
                 }
                 Ok(())
             },
-            |_| Ok(()), // Emission or provisional ingestion verifies every Blob byte.
+            check_blob,
         )?;
         Ok(records)
     }
@@ -273,6 +289,29 @@ fn write_archive_body(
 }
 
 pub fn restore_refs(input: &Path, into: &Path) -> io::Result<RepositoryArchive> {
+    restore_refs_layout(input, into, false).map(|(archive, _)| archive)
+}
+
+pub fn restore_refs_packed(input: &Path, into: &Path) -> io::Result<PackedRepositoryArchive> {
+    if !cfg!(any(target_os = "linux", target_os = "macos", windows)) {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "packed restore requires atomic new-directory publication",
+        ));
+    }
+    let (archive, pack) = restore_refs_layout(input, into, true)?;
+    Ok(PackedRepositoryArchive {
+        archive,
+        pack: pack.ok_or_else(|| invalid("named-ref packed restore lost its receipt"))?,
+        minimum_repository_schema: bundle::PACKED_RESTORE_SCHEMA,
+    })
+}
+
+fn restore_refs_layout(
+    input: &Path,
+    into: &Path,
+    packed: bool,
+) -> io::Result<(RepositoryArchive, Option<crate::pool::PackAttachment>)> {
     let mut reader = HashReader::new(compact::Input::open(
         crate::io::open_regular_nofollow(input)?,
         COMPACT_LIMITS,
@@ -298,9 +337,26 @@ pub fn restore_refs(input: &Path, into: &Path) -> io::Result<RepositoryArchive> 
         into,
         |target| {
             let mut bytes = 0;
+            let mut attachment = None;
             Repository::initialize_bundle_restore(target, Some(header.repository), |repo| {
-                let actual =
-                    bundle::read_private_records(repo.pool(), count, &mut reader, &mut bytes)?;
+                let (actual, builder) = if packed {
+                    let stage = target
+                        .parent()
+                        .ok_or_else(|| invalid("missing named restore staging parent"))?;
+                    let (records, builder) = bundle::read_private_packed_records(
+                        repo,
+                        stage,
+                        count,
+                        &mut reader,
+                        &mut bytes,
+                    )?;
+                    (records, Some(builder))
+                } else {
+                    (
+                        bundle::read_private_records(repo.pool(), count, &mut reader, &mut bytes)?,
+                        None,
+                    )
+                };
                 let footer = read::<32>(&mut reader.source)?;
                 if reader.hash.finalize().as_bytes() != &footer
                     || reader.source.read(&mut [0])? != 0
@@ -309,14 +365,28 @@ pub fn restore_refs(input: &Path, into: &Path) -> io::Result<RepositoryArchive> 
                         "repository archive checksum mismatch or trailing bytes",
                     ));
                 }
-                if actual != header.closure(repo)? {
+                let expected = if let Some(builder) = builder {
+                    attachment = Some(bundle::attach_private_pack(repo, builder)?);
+                    bundle::restore_cut("packed-refs-before-verify");
+                    header.closure_checked(repo, |id| repo.pool().verify_blob(id))?
+                } else {
+                    header.closure(repo)?
+                };
+                if actual != expected {
                     return Err(invalid(
                         "archive records differ from the exact named-ref closure",
                     ));
                 }
-                install_refs(repo, &header)
+                if packed {
+                    bundle::fence_reader(repo)?;
+                }
+                install_refs(repo, &header)?;
+                if packed {
+                    bundle::restore_cut("packed-refs-before-ready");
+                }
+                Ok(())
             })?;
-            Ok(header.receipt(count, bytes))
+            Ok((header.receipt(count, bytes), attachment))
         },
         || {},
     )
@@ -409,4 +479,83 @@ fn read<const N: usize>(reader: &mut impl Read) -> io::Result<[u8; N]> {
 
 fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos", windows)))]
+mod packed_tests {
+    use super::*;
+    use crate::format::Identity;
+    use std::{fs, process::Command};
+
+    #[test]
+    fn packed_named_cut_child() {
+        let Some(input) = std::env::var_os("RAVEL_TEST_PACKED_REFS_INPUT") else {
+            return;
+        };
+        let output = std::env::var_os("RAVEL_TEST_PACKED_REFS_OUTPUT").unwrap();
+        restore_refs_packed(Path::new(&input), Path::new(&output)).unwrap();
+        panic!("expected named packed restore process cut");
+    }
+
+    #[test]
+    fn named_packed_restore_cut_never_exposes_a_partial_ref_set() {
+        let temporary = tempfile::tempdir().unwrap();
+        let source = temporary.path().join("source");
+        fs::create_dir(&source).unwrap();
+        let repo = Repository::initialize(&source).unwrap();
+        let main = "main".parse().unwrap();
+        let side = "review".parse().unwrap();
+        let who = Identity {
+            name: b"Named fixture".to_vec(),
+            email: b"named@example.test".to_vec(),
+            seconds: 7,
+            offset_minutes: 0,
+        };
+        fs::write(source.join("file"), b"base").unwrap();
+        repo.stage_files(vec!["file".parse().unwrap()]).unwrap();
+        let base = repo
+            .commit_staged(&main, who.clone(), b"base".to_vec())
+            .unwrap();
+        repo.compare_and_set_branch(&side, None, base).unwrap();
+        assert!(repo.switch_identical(&side).unwrap());
+        fs::write(source.join("file"), b"side contents").unwrap();
+        repo.stage_files(vec!["file".parse().unwrap()]).unwrap();
+        let tip = repo
+            .commit_staged(&side, who.clone(), b"side".to_vec())
+            .unwrap();
+        let tag_name = "release".parse().unwrap();
+        let tag = repo
+            .create_tag(&tag_name, base, Some((who, b"kept exact tag".to_vec())))
+            .unwrap();
+        let input = temporary.path().join("complete");
+        repo.archive_refs_compact(&input).unwrap();
+        let output = temporary.path().join("new-repo");
+        for boundary in [
+            "packed-refs-before-verify",
+            "packed-refs-before-ready",
+            "before-directory",
+        ] {
+            let result = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "repository_archive::packed_tests::packed_named_cut_child",
+                ])
+                .env("RAVEL_TEST_PACKED_REFS_INPUT", &input)
+                .env("RAVEL_TEST_PACKED_REFS_OUTPUT", &output)
+                .env("RAVEL_TEST_BUNDLE_CUT", boundary)
+                .output()
+                .unwrap();
+            assert_eq!(result.status.code(), Some(81), "{boundary}: {result:?}");
+            assert!(!output.exists());
+        }
+        let result = restore_refs_packed(&input, &output).unwrap();
+        assert_eq!(result.pack.entries, 2);
+        let fresh = Repository::open(&output).unwrap();
+        assert_eq!(fresh.info().id, repo.info().id);
+        assert_eq!(fresh.current_branch().unwrap(), side);
+        assert_eq!(fresh.read_branch(&main).unwrap(), Some(base));
+        assert_eq!(fresh.read_branch(&side).unwrap(), Some(tip));
+        assert_eq!(fresh.tags().unwrap()[0].id, tag.id);
+        fresh.verify(true).unwrap();
+    }
 }

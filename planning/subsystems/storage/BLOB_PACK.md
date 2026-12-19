@@ -206,3 +206,33 @@ exclusive nofollow create for the first writer and reopens the winner
 on AlreadyExists. All writers hold the same inode; exclusive cleanup
 is still refused while they are active. It never recreates a lock just
 because a normal existing-lease open fails with another error.
+
+`ravel bundle restore-refs NAMED_ARCHIVE --into NEW_DIRECTORY --packed`
+uses the same private streaming verifier for a full named-ref archive.
+It preserves the repository UUID, default and active branches, exact
+named branch and tag targets, and annotated tag objects. Original
+detached signatures can still be verified against their explicit
+trusted key. The worktree and staged index stay outside the archive.
+The v17 layout fence applies before the new repository becomes visible;
+ordinary named restore is still the default.
+
+The named-ref holdout combined a real 242-commit source history with an
+independent Git root. With the sender removed, all five selectors (three
+branches and two tags) materialized exact bytes and modes, and re-export
+matched the 2,172,330-byte input archive exactly in every run. Each
+receiver retained the same 3,225 logical objects.
+
+| ext4 metric | Loose | Packed |
+| --- | ---: | ---: |
+| Retained allocated bytes | 40,849,408 | 17,297,408 |
+| Retained inodes | 3,490 | 1,778 |
+| Sampled peak allocation | 40,853,504 B | 26,722,304 B |
+| Median wall time, four rotated runs | 2.18 s | 3.12 s |
+| Median CPU time | 1.05 s | 1.12 s |
+
+All four timed packed restores had higher wall time. The measured
+benefit is physical storage, not speed; this remains opt-in. Peak
+allocation was sampled in separate runs. See the
+[raw results](../../research/storage/PACKED_NAMED_EXT4.csv),
+[build pin](../../research/storage/PACKED_NAMED_EXT4.meta) and
+[reproducer](../../../scripts/named-packed-holdout.py).

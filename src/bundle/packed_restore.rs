@@ -5,6 +5,7 @@ use super::{
     BundleReceipt, closure_verified, finish_archive, header, invalid, publish,
     read_record_inventory, restore_cut, restore_new, write_bundle_record,
 };
+use crate::object::ObjectId;
 use crate::{
     blob_pack::StreamingPack,
     format::Kind,
@@ -13,9 +14,13 @@ use crate::{
 };
 use rusqlite::TransactionBehavior;
 use serde::Serialize;
-use std::{io, path::Path};
+use std::{
+    collections::BTreeMap,
+    io::{self, Read},
+    path::Path,
+};
 
-const PACKED_RESTORE_SCHEMA: u32 = 17;
+pub(crate) const PACKED_RESTORE_SCHEMA: u32 = 17;
 
 #[derive(Debug, Serialize)]
 pub struct PackedRestoreReceipt {
@@ -47,28 +52,10 @@ pub fn restore_packed(input: &Path, into: &Path) -> io::Result<PackedRestoreRece
             let mut total = 0;
             let mut packed = None;
             let repo = Repository::initialize_bundle_restore(target, None, |repo| {
-                let mut builder = StreamingPack::new(stage)?;
-                let records = repo.pool().populate_provisional(|population| {
-                    read_record_inventory(count, &mut reader, &mut total, |input, id, kind, len| {
-                        if kind == Kind::Blob {
-                            builder.push(input, id, len)
-                        } else {
-                            write_bundle_record(population, input, id, kind, len)
-                        }
-                    })
-                })?;
+                let (records, builder) =
+                    read_private_packed_records(repo, stage, count, &mut reader, &mut total)?;
                 finish_archive(reader)?;
-                let (input_pack, blob_count) = builder.finish()?;
-                let attached = repo.pool().attach_blob_pack(input_pack.path())?;
-                input_pack.close()?;
-                if !attached.new_pack
-                    || attached.entries != blob_count
-                    || attached.newly_registered != blob_count
-                {
-                    return Err(invalid(
-                        "packed restore catalog differs from the checked Blob set",
-                    ));
-                }
+                let attached = attach_private_pack(repo, builder)?;
                 restore_cut("packed-before-verify");
                 if closure_verified(repo, root)? != records {
                     return Err(invalid(
@@ -99,7 +86,45 @@ pub fn restore_packed(input: &Path, into: &Path) -> io::Result<PackedRestoreRece
     )
 }
 
-fn fence_reader(repo: &Repository) -> io::Result<()> {
+pub(crate) fn read_private_packed_records(
+    repo: &Repository,
+    stage: &Path,
+    count: usize,
+    input: &mut impl Read,
+    total: &mut u64,
+) -> io::Result<(BTreeMap<ObjectId, Kind>, StreamingPack)> {
+    let mut builder = StreamingPack::new(stage)?;
+    let records = repo.pool().populate_provisional(|population| {
+        read_record_inventory(count, input, total, |input, id, kind, len| {
+            if kind == Kind::Blob {
+                builder.push(input, id, len)
+            } else {
+                write_bundle_record(population, input, id, kind, len)
+            }
+        })
+    })?;
+    Ok((records, builder))
+}
+
+pub(crate) fn attach_private_pack(
+    repo: &Repository,
+    builder: StreamingPack,
+) -> io::Result<PackAttachment> {
+    let (input_pack, blob_count) = builder.finish()?;
+    let attached = repo.pool().attach_blob_pack(input_pack.path())?;
+    input_pack.close()?;
+    if !attached.new_pack
+        || attached.entries != blob_count
+        || attached.newly_registered != blob_count
+    {
+        return Err(invalid(
+            "packed restore catalog differs from the checked Blob set",
+        ));
+    }
+    Ok(attached)
+}
+
+pub(crate) fn fence_reader(repo: &Repository) -> io::Result<()> {
     let mut db = database(&repo.info().root.join(".ravel"), false)?;
     let tx = db
         .transaction_with_behavior(TransactionBehavior::Immediate)
