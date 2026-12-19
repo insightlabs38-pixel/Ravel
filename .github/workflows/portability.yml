@@ -35,6 +35,8 @@ on:
       - 'src/shared_pool.rs'
       - 'tests/shared_pool.rs'
       - 'tests/merge_portable.rs'
+      - 'src/pipeline/merge.rs'
+      - 'tests/pipeline.rs'
   workflow_dispatch:
 permissions:
   contents: read

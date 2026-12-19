@@ -1,4 +1,6 @@
 //! Strict declarative pipeline definitions, separate from execution authority.
+pub mod merge;
+
 use crate::{object::ObjectId, path::RepoPath, project_manifest::valid_name};
 use serde::{Deserialize, Serialize};
 use std::{

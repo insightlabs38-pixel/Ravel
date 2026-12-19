@@ -37,6 +37,16 @@ pub(super) enum PipelineCommand {
         #[arg(long, requires = "observed_from", value_name = "TASK=OUTPUT")]
         depfile: Vec<String>,
     },
+    /// Preview schema-aware three-way integration of a committed Ravel pipeline.
+    MergePlan {
+        path: RepoPath,
+        #[arg(long)]
+        base: Revision,
+        #[arg(long)]
+        ours: Revision,
+        #[arg(long)]
+        theirs: Revision,
+    },
     /// Locate an observed regression on one repository first-parent path.
     Bisect {
         #[arg(long)]
@@ -394,6 +404,37 @@ pub(super) fn run(cli: &crate::Cli, c: &PipelineCommand) -> io::Result<()> {
                     plan.pipeline,
                     plan.order.join(" -> ")
                 )
+            }
+        }
+        PipelineCommand::MergePlan {
+            path,
+            base,
+            ours,
+            theirs,
+        } => {
+            let Source::Native(repo) = Source::context(cli, false)? else {
+                return Err(bad("pipeline merge planning requires a native repository"));
+            };
+            let plan = repo.plan_pipeline_merge(base, ours, theirs, path)?;
+            let mut out = io::stdout().lock();
+            if cli.json {
+                return writeln!(out, "{}", json!({"schema":1,"merge":plan,"executed":false}));
+            }
+            if let Some(id) = plan.pipeline {
+                writeln!(
+                    out,
+                    "Clean pipeline plan: {id}; no resolution was recorded."
+                )
+            } else {
+                for row in plan.conflicts {
+                    writeln!(
+                        out,
+                        "{}: {}",
+                        row.subject,
+                        row.detail.as_deref().unwrap_or(row.reason)
+                    )?;
+                }
+                Ok(())
             }
         }
         PipelineCommand::Bisect {

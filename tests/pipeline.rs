@@ -639,3 +639,257 @@ fn repository_bisect_uses_exact_first_parent_runs_without_touching_workspace() {
         b"uncommitted workspace bytes"
     );
 }
+
+#[test]
+fn typed_pipeline_merge_combines_independent_tasks_and_checks_the_resulting_dag() {
+    use ravel::{
+        format::{Commit, MetadataObject, Mode, TreeEntry},
+        object::ObjectId,
+    };
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path();
+    let repo = Repository::initialize(root).unwrap();
+    let identity = Identity {
+        name: b"Build".to_vec(),
+        email: b"build@example.test".to_vec(),
+        seconds: 3,
+        offset_minutes: 0,
+    };
+    let make = |text: &str, parent: Option<ObjectId>| {
+        let blob = repo
+            .pool()
+            .put_blob(text.as_bytes(), text.len() as u64)
+            .unwrap();
+        let tree = repo
+            .pool()
+            .put_metadata(&MetadataObject::Tree(vec![TreeEntry {
+                mode: Mode::File,
+                name: b"pipeline.toml".to_vec(),
+                child: blob,
+            }]))
+            .unwrap();
+        repo.pool()
+            .put_metadata(&MetadataObject::Commit(Commit {
+                root: tree,
+                parents: parent.into_iter().collect(),
+                author: identity.clone(),
+                committer: identity.clone(),
+                message: b"fixture pipeline".to_vec(),
+            }))
+            .unwrap()
+    };
+    let build = "{name='build', argv=['cargo','build','--locked']}";
+    let test = "{name='test', argv=['cargo','test','--locked'], needs=['build']}";
+    let package =
+        "{name='package', argv=['bash','scripts/package-local.sh'], needs=['build','test']}";
+    let lint = "{name='lint', argv=['cargo','clippy']}";
+    let input = |items: &[&str]| format!("schema=1\nname='qualify'\ntasks=[{}]\n", items.join(","));
+    let original = input(&[build, test, package, lint]);
+    let base = make(&original, None);
+    let test_update =
+        "{name='test', argv=['cargo','test','--locked','--all-features'],needs=['build']}";
+    let pkg_update = "{name='package',argv=['bash','scripts/package-local.sh'],needs=['test','build'],timeout_seconds=900}";
+    let left = input(&[test_update, lint, build, package]);
+    let ours = make(&left, Some(base));
+    let theirs = make(&input(&[pkg_update, build, lint, test]), Some(base));
+    let competing = make(
+        &input(&[
+            build,
+            "{name='test',argv=['cargo','test','--release'],needs=['build']}",
+            package,
+            lint,
+        ]),
+        Some(base),
+    );
+    let unknown = make(
+        &original.replace("schema=1", "schema=1\nunknown=true"),
+        Some(base),
+    );
+    let cycle_left = make(
+        &input(&[
+            "{name='build',argv=['cargo','build','--locked'],needs=['lint']}",
+            test,
+            package,
+            lint,
+        ]),
+        Some(base),
+    );
+    let cycle_right = make(
+        &input(&[
+            build,
+            test,
+            package,
+            "{name='lint',argv=['cargo','clippy'],needs=['build']}",
+        ]),
+        Some(base),
+    );
+    let del = make(&input(&[build, test, package]), Some(base));
+    let edit = make(
+        &input(&[
+            build,
+            test,
+            package,
+            "{name='lint',argv=['cargo','clippy','--all-targets']}",
+        ]),
+        Some(base),
+    );
+    let alias_left = make(
+        &input(&[
+            build,
+            test,
+            package,
+            lint,
+            "{name='Docs',argv=['cargo','doc']}",
+        ]),
+        Some(base),
+    );
+    let alias_right = make(
+        &input(&[
+            build,
+            test,
+            package,
+            lint,
+            "{name='docs',argv=['cargo','doc']}",
+        ]),
+        Some(base),
+    );
+    let main = "main".parse().unwrap();
+    repo.compare_and_set_branch(&main, None, ours).unwrap();
+    let file = root.join("pipeline.toml");
+    let path = "pipeline.toml".parse().unwrap();
+    fs::write(&file, b"dirty introduction; never used for the plan").unwrap();
+    let history = repo.operations(100).unwrap().len();
+    let plan = |x, y| {
+        repo.plan_pipeline_merge(
+            &Revision::Commit(base),
+            &Revision::Commit(x),
+            &Revision::Commit(y),
+            &path,
+        )
+    };
+    let combined = Pipeline::parse(&input(&[build, test_update, pkg_update, lint])).unwrap();
+    assert_eq!(
+        repo.plan_merge(&Revision::Commit(theirs))
+            .unwrap()
+            .conflicts
+            .len(),
+        1,
+        "ordinary textual integration should still leave a conflict on the atomically formatted config"
+    );
+    let a = plan(ours, theirs).unwrap();
+    let b = plan(theirs, ours).unwrap();
+    assert_eq!(a.toml, b.toml);
+    assert!(a.conflicts.is_empty());
+    assert_eq!(a.pipeline, Some(combined.identity().unwrap().to_string()));
+    let report = Command::new(env!("CARGO_BIN_EXE_ravel"))
+        .arg("--json")
+        .arg("--at")
+        .arg(root)
+        .args([
+            "pipeline",
+            "merge-plan",
+            "pipeline.toml",
+            "--base",
+            &base.to_string(),
+            "--ours",
+            &ours.to_string(),
+            "--theirs",
+            &theirs.to_string(),
+        ])
+        .output()
+        .unwrap();
+    assert!(report.status.success(), "{report:?}");
+    let value: serde_json::Value = serde_json::from_slice(&report.stdout).unwrap();
+    assert_eq!(value["executed"], false);
+    assert_eq!(value["merge"]["pipeline"], a.pipeline.as_deref().unwrap());
+    assert_eq!(value["merge"]["toml"], combined.canonical().unwrap());
+    assert!(plan(ours, unknown).is_err());
+
+    for (x, y, subject, reason) in [
+        (ours, competing, "task.test", "overlapping_task"),
+        (del, edit, "task.lint", "delete_modify"),
+        (cycle_left, cycle_right, "pipeline", "invalid_combination"),
+        (alias_left, alias_right, "pipeline", "invalid_combination"),
+    ] {
+        let refused = plan(x, y).unwrap();
+        assert_eq!(refused.conflicts.len(), 1);
+        assert_eq!(refused.conflicts[0].subject, subject);
+        assert_eq!(refused.conflicts[0].reason, reason);
+        assert!(refused.toml.is_none());
+        assert!(refused.pipeline.is_none());
+    }
+    assert_eq!(
+        plan(cycle_left, cycle_right).unwrap().conflicts[0]
+            .detail
+            .as_deref(),
+        Some("pipeline dependency cycle")
+    );
+    assert_eq!(repo.read_branch(&main).unwrap(), Some(ours));
+    assert_eq!(repo.operations(100).unwrap().len(), history);
+    assert_eq!(
+        fs::read(&file).unwrap(),
+        b"dirty introduction; never used for the plan"
+    );
+
+    #[cfg(any(unix, windows))]
+    {
+        let merge = |args: &[&str]| {
+            Command::new(env!("CARGO_BIN_EXE_ravel"))
+                .arg("--json")
+                .arg("--at")
+                .arg(root)
+                .arg("merge")
+                .args(args)
+                .output()
+                .unwrap()
+        };
+        assert!(!merge(&[&competing.to_string()]).status.success());
+        assert!(
+            !merge(&["--resolve-pipeline", "pipeline.toml"])
+                .status
+                .success()
+        );
+        assert!(
+            repo.pending_merge().unwrap().unwrap().conflicts[0]
+                .custom
+                .is_none()
+        );
+        assert!(merge(&["--abort"]).status.success());
+        assert!(!merge(&[&theirs.to_string()]).status.success());
+        let result = merge(&["--resolve-pipeline", "pipeline.toml"]);
+        assert!(result.status.success(), "{result:?}");
+        assert!(
+            repo.pending_merge().unwrap().unwrap().conflicts[0]
+                .custom
+                .is_some()
+        );
+        let finish = [
+            "--continue",
+            "--message",
+            "Finalize deliberate pipeline merge",
+            "--author-name",
+            "Builder",
+            "--author-email",
+            "build@example.test",
+        ];
+        assert!(!merge(&finish).status.success());
+        assert_eq!(
+            fs::read(&file).unwrap(),
+            b"dirty introduction; never used for the plan"
+        );
+        fs::write(&file, left).unwrap();
+        let finished = merge(&finish);
+        assert!(finished.status.success(), "{finished:?}");
+        assert_eq!(
+            fs::read_to_string(&file).unwrap(),
+            combined.canonical().unwrap()
+        );
+        assert!(repo.pending_merge().unwrap().is_none());
+        let commit = repo.inspect_revision(&Revision::Current).unwrap().commit;
+        assert_eq!(commit.parents, vec![ours, theirs]);
+        assert!(
+            !root.join(".ravel/runtime").exists(),
+            "planning must not start a runner"
+        );
+    }
+}

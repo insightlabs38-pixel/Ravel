@@ -420,7 +420,7 @@ struct TagArgs {
 
 #[derive(Args)]
 #[group(skip)]
-#[command(group(clap::ArgGroup::new("merge_action").args(["target","pending","proceed","abort","ours","theirs","base","resolve_file","resolve_json"]).required(true).multiple(false)))]
+#[command(group(clap::ArgGroup::new("merge_action").args(["target","pending","proceed","abort","ours","theirs","base","resolve_file","resolve_json","resolve_pipeline"]).required(true).multiple(false)))]
 struct MergeArgs {
     target: Option<ravel::selector::Revision>,
     /// Inspect what would merge without creating a draft or publishing files.
@@ -447,6 +447,9 @@ struct MergeArgs {
     /// Record a clean structural JSON plan for an exact pending conflict path.
     #[arg(long, conflicts_with = "message")]
     resolve_json: Option<ravel::path::RepoPath>,
+    /// Record a clean typed pipeline merge for one exact pending conflict path.
+    #[arg(long, conflicts_with = "message")]
+    resolve_pipeline: Option<ravel::path::RepoPath>,
     /// Record an edited regular-file resolution without altering the worktree.
     #[arg(long = "resolve-file", requires = "using", conflicts_with = "message")]
     resolve_file: Option<ravel::path::RepoPath>,
@@ -1705,6 +1708,51 @@ fn merge_worktree(cli: &Cli, args: &MergeArgs, repo: &Repository) -> io::Result<
             cli,
             draft.operation,
             "recorded structural JSON resolution for",
+        );
+    }
+    if let Some(path) = &args.resolve_pipeline {
+        use ravel::selector::Revision;
+        let draft = draft
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no merge conflict draft"))?;
+        if !draft.conflicts.iter().any(|row| &row.conflict.path == path) {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "path is not in the merge draft",
+            ));
+        }
+        let plan = repo.plan_pipeline_merge(
+            &Revision::Commit(draft.base),
+            &Revision::Commit(draft.ours),
+            &Revision::Commit(draft.theirs),
+            path,
+        )?;
+        let Some(text) = plan.toml else {
+            let first = plan
+                .conflicts
+                .first()
+                .ok_or_else(|| io::Error::other("pipeline plan lost its conflict"))?;
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                format!(
+                    "{}: {}; no resolution was recorded",
+                    first.subject,
+                    first.detail.as_deref().unwrap_or(first.reason)
+                ),
+            ));
+        };
+        let executable = plan.mode == ravel::format::Mode::Executable as u8;
+        #[cfg(windows)]
+        if executable {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "Windows merge cannot install executable-mode conflict files",
+            ));
+        }
+        repo.choose_merge_file(draft.operation, path, text.as_bytes(), executable)?;
+        return merge_action(
+            cli,
+            draft.operation,
+            "recorded typed pipeline resolution for",
         );
     }
     if let Some(path) = &args.resolve_file {
