@@ -1155,11 +1155,12 @@ mod tests {
                 assert_eq!(encode(&value).unwrap(), body);
                 value
             }
-            Ok("direct") if body.len() >= super::TILED_CONTROL_MIN => {
+            Ok("direct") if body.len() >= crate::io::TILED_JSON_MIN => {
                 let value = serde_json::from_slice(&body).unwrap();
-                let mut sink = super::CanonicalBytes::new(&body);
+                let mut sink = crate::io::CanonicalBytes::new(&body);
                 let serialized = serde_json::to_writer(&mut sink, &value).map_err(io::Error::other);
-                sink.finish(serialized).unwrap();
+                sink.finish(serialized, "S3 control object is not canonical")
+                    .unwrap();
                 value
             }
             _ => decode(&body).unwrap(),

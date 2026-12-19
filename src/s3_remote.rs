@@ -1232,79 +1232,12 @@ fn safe_segment(s: &str) -> bool {
 fn encode<T: Serialize>(value: &T) -> io::Result<Vec<u8>> {
     serde_json::to_vec(value).map_err(io::Error::other)
 }
-const TILED_CONTROL_MIN: usize = 4 << 20;
-
 fn decode<T: Serialize + serde::de::DeserializeOwned>(bytes: &[u8]) -> io::Result<T> {
     let value = serde_json::from_slice(bytes).map_err(io::Error::other)?;
-    // Retain the small ref/marker path. A large descriptor otherwise
-    // transiently holds both its input and a full canonical duplicate.
-    if bytes.len() < TILED_CONTROL_MIN {
-        if encode(&value)? != bytes {
-            return Err(invalid("S3 control object is not canonical"));
-        }
-    } else {
-        compare_canonical_json(&value, bytes)?;
-    }
+    crate::io::require_canonical_json(&value, bytes, "S3 control object is not canonical")?;
     Ok(value)
 }
 
-fn compare_canonical_json(value: &impl Serialize, bytes: &[u8]) -> io::Result<()> {
-    use std::io::Write as _;
-    let mut comparison = CanonicalBytes::new(bytes);
-    let encoded = {
-        let mut output = io::BufWriter::with_capacity(32 << 10, &mut comparison);
-        serde_json::to_writer(&mut output, value)
-            .map_err(io::Error::other)
-            .and_then(|()| output.flush())
-    };
-    comparison.finish(encoded)
-}
-
-struct CanonicalBytes<'a> {
-    remaining: &'a [u8],
-    differed: bool,
-}
-
-impl<'a> CanonicalBytes<'a> {
-    fn new(bytes: &'a [u8]) -> Self {
-        Self {
-            remaining: bytes,
-            differed: false,
-        }
-    }
-
-    fn finish(self, encoded: io::Result<()>) -> io::Result<()> {
-        // Prefer the deterministic canonical error to the serializer's
-        // generic wrapped write error or a valid prefix followed by junk.
-        if self.differed {
-            return Err(invalid("S3 control object is not canonical"));
-        }
-        encoded?;
-        if !self.remaining.is_empty() {
-            return Err(invalid("S3 control object is not canonical"));
-        }
-        Ok(())
-    }
-}
-
-impl io::Write for CanonicalBytes<'_> {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        match self.remaining.strip_prefix(bytes) {
-            Some(rest) => {
-                self.remaining = rest;
-                Ok(bytes.len())
-            }
-            None => {
-                self.differed = true;
-                Err(invalid("S3 control object is not canonical"))
-            }
-        }
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
 fn expect_precondition(result: io::Result<()>) -> io::Result<()> {
     match result {
         Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(()),
@@ -1421,7 +1354,7 @@ mod tests {
 
     #[test]
     fn large_canonical_controls_keep_exact_json_encoding_requirements() {
-        let text = format!("{}\n\t猫", "a".repeat(TILED_CONTROL_MIN + 13));
+        let text = format!("{}\n\t猫", "a".repeat(crate::io::TILED_JSON_MIN + 13));
         let canonical = encode(&text).unwrap();
         assert_eq!(decode::<String>(&canonical).unwrap(), text);
         let mut trailing = canonical.clone();
@@ -1435,7 +1368,14 @@ mod tests {
         alternate.extend_from_slice(&canonical[2..]);
         assert_eq!(serde_json::from_slice::<String>(&alternate).unwrap(), text);
         assert!(decode::<String>(&alternate).is_err());
-        assert!(compare_canonical_json(&text, &canonical[..canonical.len() - 1]).is_err());
+        assert!(
+            crate::io::require_canonical_json(
+                &text,
+                &canonical[..canonical.len() - 1],
+                "S3 control object is not canonical"
+            )
+            .is_err()
+        );
         assert_eq!(decode::<String>(br#""small""#).unwrap(), "small");
     }
 

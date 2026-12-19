@@ -88,6 +88,8 @@
 
 - Native verification reuses checked Commit trees within one invocation when Project pins repeat. On the 384-pin real history, deep CPU **29.73→21.52 ms** in all eight repeat pairs; every pin and native object still checked. [Proof](research/storage/REPEATED_PIN_VERIFY.md).
 
+- Project archive readers compare wide canonical headers with bounded scratch. The 7.60 MB header repeat used **33.97→30.48 MiB** peak RSS in all eight matched full restores; refs and exact bytes remained verified. [Proof](research/exchange/PROJECT_CANONICAL_WIRE.md).
+
 ## Next
 
 - Continue original storage and portability work. No reclamation or public release is authorized. The 256 KiB S3 output-buffer prototype was held; optional warm packaging reproduced both known private archives byte-for-byte.

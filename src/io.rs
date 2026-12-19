@@ -113,3 +113,103 @@ pub(crate) fn move_directory_new(
         atomicwrites::move_atomic(from, to)
     }
 }
+
+pub(crate) const TILED_JSON_MIN: usize = 4 << 20;
+
+/// Require equality against the complete canonical serialization. For
+/// wide records, compare bounded tiles instead of retaining a full copy.
+pub(crate) fn require_canonical_json(
+    value: &impl serde::Serialize,
+    bytes: &[u8],
+    error: &'static str,
+) -> io::Result<()> {
+    let mismatch = || io::Error::new(io::ErrorKind::InvalidData, error);
+    if bytes.len() < TILED_JSON_MIN {
+        if serde_json::to_vec(value).map_err(io::Error::other)? != bytes {
+            return Err(mismatch());
+        }
+        return Ok(());
+    }
+    let mut comparison = CanonicalBytes::new(bytes);
+    let encoded = {
+        let mut output = io::BufWriter::with_capacity(32 << 10, &mut comparison);
+        serde_json::to_writer(&mut output, value)
+            .map_err(io::Error::other)
+            .and_then(|()| output.flush())
+    };
+    comparison.finish(encoded, error)
+}
+
+pub(crate) struct CanonicalBytes<'a> {
+    remaining: &'a [u8],
+    differed: bool,
+}
+
+impl<'a> CanonicalBytes<'a> {
+    pub(crate) fn new(bytes: &'a [u8]) -> Self {
+        Self {
+            remaining: bytes,
+            differed: false,
+        }
+    }
+
+    pub(crate) fn finish(self, encoded: io::Result<()>, error: &'static str) -> io::Result<()> {
+        let mismatch = || io::Error::new(io::ErrorKind::InvalidData, error);
+        if self.differed {
+            return Err(mismatch());
+        }
+        encoded?;
+        if !self.remaining.is_empty() {
+            return Err(mismatch());
+        }
+        Ok(())
+    }
+}
+
+impl Write for CanonicalBytes<'_> {
+    fn write(&mut self, value: &[u8]) -> io::Result<usize> {
+        match self.remaining.strip_prefix(value) {
+            Some(rest) => {
+                self.remaining = rest;
+                Ok(value.len())
+            }
+            None => {
+                self.differed = true;
+                Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "canonical bytes differ",
+                ))
+            }
+        }
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod canonical_wire_tests {
+    use super::*;
+
+    #[test]
+    fn tiled_json_comparison_refuses_noncanonical_bytes_in_each_region() {
+        let key = "canonical fixture";
+        let text = "x".repeat(4 << 20);
+        let encoded = serde_json::to_vec(&text).unwrap();
+        require_canonical_json(&text, &encoded, key).unwrap();
+        for offset in [1, 32 << 10, encoded.len() - 2] {
+            let mut other = encoded.clone();
+            other[offset] = b'y';
+            let error = require_canonical_json(&text, &other, key).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+            assert_eq!(error.to_string(), key);
+        }
+        assert!(require_canonical_json(&text, &encoded[..encoded.len() - 1], key).is_err());
+        let mut extra = encoded;
+        extra.push(b' ');
+        assert!(require_canonical_json(&text, &extra, key).is_err());
+        assert!(
+            require_canonical_json(&serde_json::json!({"name": 1}), b"{\"name\": 1}", key).is_err()
+        );
+    }
+}

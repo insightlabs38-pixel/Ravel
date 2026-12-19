@@ -578,9 +578,11 @@ fn checked_bank_header(data: &[u8], project: Uuid, snapshot: ObjectId) -> io::Re
         serde_json::from_slice(data).map_err(io::Error::other)?,
         false,
     )?;
-    if serde_json::to_vec(&selection.header()?).map_err(io::Error::other)? != data {
-        return Err(invalid("Project bank header is not canonical"));
-    }
+    crate::io::require_canonical_json(
+        &selection.header()?,
+        data,
+        "Project bank header is not canonical",
+    )?;
     let head = selection.head()?.id;
     if (selection.project, head) != (project, snapshot) {
         return Err(invalid(
@@ -1089,9 +1091,11 @@ fn restore_from(
     reader.read_exact(&mut data)?;
     let wire: Header = serde_json::from_slice(&data).map_err(io::Error::other)?;
     let input = Selection::parse(wire, reference.is_none())?;
-    if serde_json::to_vec(&input.header()?).map_err(io::Error::other)? != data {
-        return Err(invalid("Project bundle header is not canonical"));
-    }
+    crate::io::require_canonical_json(
+        &input.header()?,
+        &data,
+        "Project bundle header is not canonical",
+    )?;
     let expected = input.roots()?;
     let head = input.head()?;
     check_identity(input.project, head.id)?;
@@ -1787,5 +1791,123 @@ mod project_publication_directory_tests {
             .unwrap();
         assert_eq!(fs::read(checkout.join("app/payload")).unwrap(), b"app");
         assert_eq!(fs::read(checkout.join("dep/payload")).unwrap(), b"dep");
+    }
+}
+
+#[cfg(test)]
+mod wide_project_wire_holdout {
+    use super::*;
+    use crate::{format::Identity, project_manifest::Component, selector::Revision};
+
+    // One real imported component plus independent small native repositories.
+    // This constructs a valid archive fixture without running 27,648 separate
+    // per-Project retention transactions on a benchmark-only source.
+    #[test]
+    #[ignore = "generate an independently restorable wide canonical Project header"]
+    fn emit_wide_project_wire_fixture() {
+        let Some(root) = std::env::var_os("RAVEL_WIRE_FIXTURE_ROOT") else {
+            return;
+        };
+        let root = std::path::PathBuf::from(root);
+        let real = Repository::open(&std::path::PathBuf::from(
+            std::env::var_os("RAVEL_WIRE_SOURCE_REPO").unwrap(),
+        ))
+        .unwrap();
+        let mut model = Manifest {
+            schema: 1,
+            id: Uuid::new_v4(),
+            name: "wire-fixture".into(),
+            required_pipeline: None,
+            components: Vec::new(),
+        };
+        let mut pins = Vec::new();
+        let mut bindings = BTreeMap::new();
+        for n in 0..16u8 {
+            let name = format!("component-{n:02}");
+            let repo = if n == 0 {
+                Repository::open(&real.info().root).unwrap()
+            } else {
+                let dir = root.join(&name);
+                fs::create_dir(&dir).unwrap();
+                let repo = Repository::initialize(&dir).unwrap();
+                fs::write(dir.join("value"), [n; 64]).unwrap();
+                repo.stage_files(vec!["value".parse().unwrap()]).unwrap();
+                repo.commit_staged(
+                    &"main".parse().unwrap(),
+                    Identity {
+                        name: b"Wire fixture".to_vec(),
+                        email: b"fixture@example.test".to_vec(),
+                        seconds: 100,
+                        offset_minutes: 0,
+                    },
+                    b"fixed component payload".to_vec(),
+                )
+                .unwrap();
+                repo
+            };
+            let resolved = repo.inspect_revision(&Revision::Current).unwrap();
+            let id = Uuid::from_u128(u128::from(n) + 1);
+            let repository = repo.info().id;
+            model.components.push(Component {
+                id,
+                repository,
+                name: name.clone(),
+                mount: name,
+                role: "source".into(),
+                requires: if n == 0 {
+                    Vec::new()
+                } else {
+                    vec![Uuid::from_u128(1)]
+                },
+                pipeline: None,
+                deployment: None,
+            });
+            bindings.insert(id, (repository, repo.info().root.clone()));
+            pins.push(Pin {
+                component: id,
+                repository,
+                commit: resolved.id,
+                tree: resolved.commit.root,
+            });
+        }
+        model.normalize().unwrap();
+        let id = model.identity().unwrap();
+        let manifest = ManifestVersion {
+            id,
+            manifest: model,
+        };
+        let primary: BranchName = "main".parse().unwrap();
+        let mut parent = None;
+        let mut snapshots = Vec::new();
+        for target in [("small", 4), ("wide", 1728)] {
+            while snapshots.len() < target.1 {
+                let value =
+                    Snapshot::assemble(&manifest, parent.into_iter().collect(), pins.clone())
+                        .unwrap();
+                parent = Some(value.id);
+                snapshots.push(value);
+            }
+            let header = Selection {
+                project: manifest.manifest.id,
+                manifests: BTreeMap::from([(
+                    id,
+                    ManifestVersion {
+                        id,
+                        manifest: manifest.manifest.clone(),
+                    },
+                )]),
+                snapshots: snapshots.clone(),
+                refs: Some(NamedRefs {
+                    primary: primary.clone(),
+                    heads: vec![(primary.clone(), parent.unwrap())],
+                }),
+            };
+            let bytes = serde_json::to_vec(&header.header().unwrap()).unwrap();
+            assert_eq!(bytes.len() >= 4 << 20, target.0 == "wide");
+            let before = root.join(format!("{}.ravel", target.0));
+            let report = write_bundle(&header, &bindings, &before, false).unwrap();
+            assert_eq!(report.snapshots, target.1);
+            println!("retained {} header bytes {}", target.0, bytes.len());
+        }
     }
 }

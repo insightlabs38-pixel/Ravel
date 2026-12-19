@@ -146,9 +146,11 @@ fn scan(file: &mut File, catalog: bool) -> io::Result<Archive> {
         serde_json::from_slice(&bytes).map_err(io::Error::other)?,
         true,
     )?;
-    if serde_json::to_vec(&selection.header()?).map_err(io::Error::other)? != bytes {
-        return Err(invalid("noncanonical Project archive header"));
-    }
+    crate::io::require_canonical_json(
+        &selection.header()?,
+        &bytes,
+        "noncanonical Project archive header",
+    )?;
     drop(bytes);
     let project = selection.project;
     let repositories = selection.roots()?.into_keys().collect::<Vec<_>>();
