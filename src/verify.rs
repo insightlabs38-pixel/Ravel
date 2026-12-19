@@ -475,6 +475,7 @@ fn walk_in_pool_checked(
     let mut seen = HashSet::new();
     let mut work = 0;
     let mut count = VerifiedObjects::default();
+    let mut decoder = crate::pool::MetadataWalkDecoder::default();
     loop {
         while finishing
             .last()
@@ -519,7 +520,7 @@ fn walk_in_pool_checked(
             continue;
         }
         match pool
-            .get_metadata(id, kind)
+            .get_walk_metadata(id, kind, &mut decoder)
             .map_err(|err| with_object(err, kind, id))?
         {
             MetadataObject::Commit(commit) => {

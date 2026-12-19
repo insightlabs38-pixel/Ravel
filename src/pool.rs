@@ -421,6 +421,15 @@ impl LoosePool {
         read_metadata(&mut self.open_object(id)?, id, kind)
     }
 
+    pub(crate) fn get_walk_metadata(
+        &self,
+        id: ObjectId,
+        kind: Kind,
+        decoder: &mut MetadataWalkDecoder,
+    ) -> io::Result<MetadataObject> {
+        read_metadata_impl(&mut self.open_object(id)?, id, kind, Some(decoder))
+    }
+
     pub(crate) fn get_tag_or_commit(&self, id: ObjectId) -> io::Result<MetadataObject> {
         let mut file = self.open_object(id)?;
         let mut prefix = [0; 7];
@@ -684,6 +693,29 @@ fn verify_blob_body(
 }
 
 fn read_metadata(file: &mut File, id: ObjectId, kind: Kind) -> io::Result<MetadataObject> {
+    read_metadata_impl(file, id, kind, None)
+}
+
+/// Reuse only the codec context during a graph walk, never verified object
+/// bytes or an identity result. Keep one reusable decoder only for
+/// small independent records; wide frames use a fresh context.
+#[derive(Default)]
+pub(crate) struct MetadataWalkDecoder(Option<zstd::bulk::Decompressor<'static>>);
+
+const WALK_DECODER_PAYLOAD: u64 = 256 * 1024;
+
+fn metadata_decoder() -> io::Result<zstd::bulk::Decompressor<'static>> {
+    let mut decoder = zstd::bulk::Decompressor::new()?;
+    decoder.set_parameter(zstd::zstd_safe::DParameter::WindowLogMax(26))?;
+    Ok(decoder)
+}
+
+fn read_metadata_impl(
+    file: &mut File,
+    id: ObjectId,
+    kind: Kind,
+    walk: Option<&mut MetadataWalkDecoder>,
+) -> io::Result<MetadataObject> {
     if kind == Kind::Blob {
         return invalid("use the streaming Blob reader for blob content");
     }
@@ -698,9 +730,15 @@ fn read_metadata(file: &mut File, id: ObjectId, kind: Kind) -> io::Result<Metada
         if frame != data.len() {
             return invalid("trailing Zstd data");
         }
-        let mut decoder = zstd::bulk::Decompressor::new()?;
-        decoder.set_parameter(zstd::zstd_safe::DParameter::WindowLogMax(26))?;
-        decoder.decompress(&data, decoded as usize)?
+        if let Some(walk) = walk.filter(|_| decoded <= WALK_DECODER_PAYLOAD) {
+            let decoder = match &mut walk.0 {
+                Some(decoder) => decoder,
+                slot @ None => slot.insert(metadata_decoder()?),
+            };
+            decoder.decompress(&data, decoded as usize)?
+        } else {
+            metadata_decoder()?.decompress(&data, decoded as usize)?
+        }
     } else {
         data
     };
@@ -830,6 +868,66 @@ mod expected_publication_tests {
         assert_eq!(
             fs::read(damaged).unwrap(),
             b"deliberately damaged scratch fixture"
+        );
+    }
+
+    #[test]
+    fn metadata_walk_decoder_reads_exact_independent_frames() {
+        use crate::format::{Mode, TreeEntry};
+        let root = tempfile::tempdir().unwrap();
+        let pool = LoosePool::open(root.path()).unwrap();
+        let bytes = b"one exact Blob";
+        let blob = pool.put_blob(bytes.as_slice(), bytes.len() as u64).unwrap();
+        let trees: Vec<_> = [129, 20, 8192, 70, 0]
+            .into_iter()
+            .map(|n| {
+                let entries = (0..n)
+                    .map(|i| TreeEntry {
+                        name: format!("shared-very-long-name-{i:05}").into_bytes(),
+                        mode: Mode::File,
+                        child: blob,
+                    })
+                    .collect();
+                let tree = MetadataObject::Tree(entries);
+                let id = pool.put_metadata(&tree).unwrap();
+                (id, tree)
+            })
+            .collect();
+        let mut decoder = MetadataWalkDecoder::default();
+        let (id, stock) = &trees[0];
+        let path = pool.location(*id).1;
+        let original = fs::read(&path).unwrap();
+        assert_eq!(original[7], ZSTD);
+        assert_eq!(
+            pool.get_walk_metadata(*id, Kind::Tree, &mut decoder)
+                .unwrap(),
+            *stock
+        );
+        assert!(decoder.0.is_some());
+
+        for (id, tree) in &trees {
+            assert_eq!(
+                pool.get_walk_metadata(*id, Kind::Tree, &mut decoder)
+                    .unwrap(),
+                *tree
+            );
+        }
+        assert!(trees[2].1.canonical().unwrap().len() as u64 > WALK_DECODER_PAYLOAD);
+        // Substitute an independently valid frame for different canonical bytes.
+        // A warmed codec must not make that payload pass the requested identity.
+        fs::write(&path, fs::read(pool.location(trees[1].0).1).unwrap()).unwrap();
+        let damaged = pool
+            .get_walk_metadata(*id, Kind::Tree, &mut decoder)
+            .unwrap_err();
+        assert_eq!(
+            damaged.to_string(),
+            pool.get_metadata(*id, Kind::Tree).unwrap_err().to_string()
+        );
+        fs::write(&path, original).unwrap();
+        assert_eq!(
+            pool.get_walk_metadata(*id, Kind::Tree, &mut decoder)
+                .unwrap(),
+            *stock
         );
     }
 
