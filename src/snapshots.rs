@@ -78,7 +78,7 @@ impl Project {
         let mut c = self.connection()?;
         let tx = c.transaction().map_err(sql_error)?;
         let id = snapshot_selection_id(&tx, selector)?;
-        collect_exchange(&tx, [id])
+        collect_exchange::<true>(&tx, [id])
     }
 
     pub(crate) fn exchange_ref_selection(&self) -> io::Result<(ExchangeRefs, ExchangeSelection)> {
@@ -88,7 +88,7 @@ impl Project {
         if refs.is_empty() || refs.len() > MAX_EXCHANGE_REFS {
             return Err(invalid("Project ref archive requires 1–256 published refs"));
         }
-        let selection = collect_exchange(&tx, refs.iter().map(|(_, id)| *id))?;
+        let selection = collect_exchange::<true>(&tx, refs.iter().map(|(_, id)| *id))?;
         Ok((refs, selection))
     }
 
@@ -705,7 +705,7 @@ fn list_snapshot_refs(c: &Connection, limit: usize) -> io::Result<Vec<(BranchNam
     .collect()
 }
 
-fn collect_exchange(
+fn collect_exchange<const REUSE_MANIFEST: bool>(
     db: &Connection,
     heads: impl IntoIterator<Item = ObjectId>,
 ) -> io::Result<ExchangeSelection> {
@@ -730,26 +730,26 @@ fn collect_exchange(
             if seen.len() + path.len() > 4096 {
                 return Err(invalid("Project exchange exceeds 4096 Snapshots"));
             }
-            let current = read_snapshot(db, id)?.ok_or_else(|| {
+            let missing_row = || {
                 if history.len() == start {
                     missing("Project Snapshot does not exist")
                 } else {
                     invalid("Project exchange is missing a Snapshot ancestor")
                 }
-            })?;
+            };
+            let current = if REUSE_MANIFEST {
+                let raw = read_snapshot_row(db, id)?.ok_or_else(missing_row)?;
+                let manifest =
+                    portable_manifest(db, &mut manifests, raw.manifest, &mut manifest_bytes)?;
+                verify_snapshot_row(db, id, raw, manifest)?
+            } else {
+                let current = read_snapshot(db, id)?.ok_or_else(missing_row)?;
+                portable_manifest(db, &mut manifests, current.manifest, &mut manifest_bytes)?;
+                current
+            };
             pins += current.pins.len();
             if pins > 65_536 {
                 return Err(invalid("Project exchange exceeds 65536 pins"));
-            }
-            if let std::collections::btree_map::Entry::Vacant(entry) =
-                manifests.entry(current.manifest)
-            {
-                let manifest = load_manifest(db, current.manifest)?;
-                manifest_bytes += manifest.manifest.canonical_toml()?.len();
-                if manifest_bytes > 16 << 20 {
-                    return Err(invalid("Project exchange exceeds portable manifest budget"));
-                }
-                entry.insert(manifest);
             }
             next = current.parents.first().copied();
             history.push(current);
@@ -758,6 +758,26 @@ fn collect_exchange(
         seen.append(&mut path);
     }
     Ok((history, manifests, bindings(db)?))
+}
+
+fn portable_manifest<'a>(
+    db: &Connection,
+    manifests: &'a mut BTreeMap<ObjectId, ManifestVersion>,
+    id: ObjectId,
+    manifest_bytes: &mut usize,
+) -> io::Result<&'a ManifestVersion> {
+    use std::collections::btree_map::Entry;
+    match manifests.entry(id) {
+        Entry::Occupied(entry) => Ok(entry.into_mut()),
+        Entry::Vacant(entry) => {
+            let manifest = load_manifest(db, id)?;
+            *manifest_bytes += manifest.manifest.canonical_toml()?.len();
+            if *manifest_bytes > 16 << 20 {
+                return Err(invalid("Project exchange exceeds portable manifest budget"));
+            }
+            Ok(entry.insert(manifest))
+        }
+    }
 }
 
 fn resolve_snapshot(c: &Connection, value: &SnapshotSelector) -> io::Result<Snapshot> {
@@ -788,7 +808,14 @@ fn read_ref(c: &Connection, name: &BranchName) -> io::Result<Option<ObjectId>> {
     .transpose()
 }
 
-fn read_snapshot(c: &Connection, id: ObjectId) -> io::Result<Option<Snapshot>> {
+struct StoredSnapshot {
+    manifest: ObjectId,
+    parent: Option<ObjectId>,
+    content: ObjectId,
+    count: usize,
+}
+
+fn read_snapshot_row(c: &Connection, id: ObjectId) -> io::Result<Option<StoredSnapshot>> {
     if version(c)? < 2 {
         return Ok(None);
     }
@@ -810,21 +837,42 @@ fn read_snapshot(c: &Connection, id: ObjectId) -> io::Result<Option<Snapshot>> {
     let Some((manifest, parent, content, count)) = row else {
         return Ok(None);
     };
+    Ok(Some(StoredSnapshot {
+        manifest: oid(manifest)?,
+        parent: parent.map(oid).transpose()?,
+        content: oid(content)?,
+        count,
+    }))
+}
+
+fn verify_snapshot_row(
+    c: &Connection,
+    id: ObjectId,
+    row: StoredSnapshot,
+    manifest: &ManifestVersion,
+) -> io::Result<Snapshot> {
+    if manifest.id != row.manifest {
+        return Err(invalid("stored Snapshot manifest identity does not match"));
+    }
     let pins = read_pins(
         c,
         "SELECT component,repository,commit_id,tree_id FROM snapshot_pins WHERE snapshot=?1 ORDER BY component",
         &&id.0[..],
-        count,
+        row.count,
     )?;
-    let value = Snapshot::assemble(
-        &load_manifest(c, oid(manifest)?)?,
-        parent.map(oid).transpose()?.into_iter().collect(),
-        pins,
-    )?;
-    if value.id != id || value.content != oid(content)? {
+    let value = Snapshot::assemble(manifest, row.parent.into_iter().collect(), pins)?;
+    if value.id != id || value.content != row.content {
         return Err(invalid("stored Snapshot identity does not match"));
     }
-    Ok(Some(value))
+    Ok(value)
+}
+
+fn read_snapshot(c: &Connection, id: ObjectId) -> io::Result<Option<Snapshot>> {
+    let Some(row) = read_snapshot_row(c, id)? else {
+        return Ok(None);
+    };
+    let manifest = load_manifest(c, row.manifest)?;
+    Ok(Some(verify_snapshot_row(c, id, row, &manifest)?))
 }
 
 fn read_intent(c: &Connection, operation: Uuid) -> io::Result<Option<SnapshotIntent>> {
@@ -1079,6 +1127,132 @@ mod tests {
             .prepare_snapshot(&"main".parse().unwrap(), None, &BTreeMap::new())
             .unwrap();
         (project, app, lib, intent)
+    }
+
+    fn assert_exchange_identical(a: &ExchangeSelection, b: &ExchangeSelection) {
+        assert_eq!(a.0, b.0);
+        assert_eq!(a.2, b.2);
+        assert_eq!(
+            a.1.keys().collect::<Vec<_>>(),
+            b.1.keys().collect::<Vec<_>>()
+        );
+        for (id, value) in &a.1 {
+            assert_eq!(
+                value.manifest.canonical_toml().unwrap(),
+                b.1[id].manifest.canonical_toml().unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn archive_manifest_reuse_preserves_exact_snapshot_union_and_different_manifests() {
+        let t = tempfile::tempdir().unwrap();
+        let (project, _, _, pending) = fixture(t.path());
+        let main = "main".parse().unwrap();
+        let first = project.resume_snapshot(pending.operation).unwrap().id;
+        let next = project
+            .prepare_snapshot(&main, Some(first), &BTreeMap::new())
+            .unwrap();
+        let second = project.resume_snapshot(next.operation).unwrap().id;
+        let current = project.manifest().unwrap();
+        let mut modified = current.manifest;
+        modified.components[0].role = "reviewed".into();
+        project.apply_manifest(current.id, modified).unwrap();
+        let next = project
+            .prepare_snapshot(&main, Some(second), &BTreeMap::new())
+            .unwrap();
+        let third = project.resume_snapshot(next.operation).unwrap().id;
+        let c = project.connection().unwrap();
+        let stock = collect_exchange::<false>(&c, [second, third, first]).unwrap();
+        let reused = collect_exchange::<true>(&c, [second, third, first]).unwrap();
+        assert_exchange_identical(&stock, &reused);
+        assert_eq!(reused.0.len(), 3);
+        assert_eq!(reused.1.len(), 2);
+        // A known manifest does not make a mutated exact pin trustworthy.
+        c.execute(
+            "UPDATE snapshot_pins SET tree_id=?2 WHERE snapshot=?1",
+            params![&second.0[..], &[0xa5u8; 32][..]],
+        )
+        .unwrap();
+        assert!(collect_exchange::<false>(&c, [second, third]).is_err());
+        assert!(collect_exchange::<true>(&c, [second, third]).is_err());
+    }
+
+    #[test]
+    #[ignore = "native SQLite Project metadata timing"]
+    fn portable_manifest_read_comparison() {
+        use std::{hint::black_box, time::Instant};
+        let t = tempfile::tempdir().unwrap();
+        let path = t.path().join("project");
+        fs::create_dir(&path).unwrap();
+        let project = Project::initialize(&path, "manifest-benchmark").unwrap();
+        for n in 0..8 {
+            let name = format!("repo-{n}");
+            let repo = repository(t.path(), &name);
+            commit(&repo, name.as_bytes());
+            project
+                .add_component(
+                    &repo,
+                    ComponentSpec {
+                        name: name.clone(),
+                        mount: format!("systems/{name}"),
+                        role: "source".into(),
+                        requires: vec![],
+                    },
+                )
+                .unwrap();
+        }
+        let branch = "main".parse().unwrap();
+        let mut prior = None;
+        for unique in [false, true] {
+            let side = "bench".parse().unwrap();
+            let reference = if unique { &side } else { &branch };
+            if unique {
+                prior = None;
+            }
+            for n in 0..160 {
+                if unique {
+                    let current = project.manifest().unwrap();
+                    let mut modified = current.manifest;
+                    modified.components[0].role = format!("group-{n:03}");
+                    project.apply_manifest(current.id, modified).unwrap();
+                }
+                let staged = project
+                    .prepare_snapshot(reference, prior, &BTreeMap::new())
+                    .unwrap();
+                prior = Some(project.resume_snapshot(staged.operation).unwrap().id);
+            }
+            let head = prior.unwrap();
+            let c = project.connection().unwrap();
+            let expected = collect_exchange::<false>(&c, [head]).unwrap();
+            assert_eq!(expected.0.len(), 160);
+            assert_eq!(expected.1.len(), if unique { 160 } else { 1 });
+            for round in 0..6 {
+                let measure = |cached| {
+                    let started = Instant::now();
+                    let selected = black_box(if cached {
+                        collect_exchange::<true>(&c, [head])
+                    } else {
+                        collect_exchange::<false>(&c, [head])
+                    })
+                    .unwrap();
+                    let us = started.elapsed().as_micros();
+                    assert_exchange_identical(&selected, &expected);
+                    us
+                };
+                let (a, b) = if round % 2 == 0 {
+                    (measure(false), measure(true))
+                } else {
+                    let b = measure(true);
+                    (measure(false), b)
+                };
+                println!(
+                    "{unique},{round},{},{},{a},{b}",
+                    expected.0.len(),
+                    expected.1.len()
+                );
+            }
+        }
     }
 
     #[test]
