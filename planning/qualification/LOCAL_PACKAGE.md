@@ -18,6 +18,20 @@ script from that revision rather than expect an unstamped binary to qualify.
 
 ## Current private full build
 
+Exact Linux x86-64 source `38902e1677b7484a8ff7b4c14a4036fa6764699cda709c2c9d1beee52c1a3258`:
+9,836,858 bytes; SHA-256
+`b438771d75b86becabf872fb5c3ca63a080c8277c058ca87dead7ef199191a66`.
+The clean all-feature gate passed **454 tests, zero failed**, with
+57 dedicated provider or measurement ignores. Strict lint, formatting,
+the 1 MiB main-stack proof and the protected Project workflow passed.
+Running the suite serially on cleared scratch addressed an earlier ENOSPC
+from overlapping large fixtures without changing any assertion or coverage.
+The unpacked executable independently matched the 294-commit structural
+merge against Git, preserved all 35 real CMake preset rows in order,
+and passed the protected workflow. This is a private candidate, not a release.
+
+## Earlier private full build: 62cf38e
+
 Exact Linux x86-64 source `62cf38e2406edba7099e0b68a37cf13685d072e2d693e1eb643ea353b218c1e3`:
 9,797,564 bytes; SHA-256
 `635dd4916d2a769a0bde6fe03e76e51010af04186e8215a91b524a2b1cb61131`.
