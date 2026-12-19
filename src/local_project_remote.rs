@@ -300,6 +300,7 @@ impl LocalProjectStore {
                 component,
                 None,
                 stage,
+                false,
                 |id, kind| {
                     charge_object()?;
                     bank.get_metadata(id, kind)

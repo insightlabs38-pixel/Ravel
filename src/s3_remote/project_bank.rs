@@ -16,12 +16,54 @@ use std::{cell::Cell, collections::VecDeque};
 struct SparseBudget {
     objects: Cell<usize>,
     bytes: Cell<u64>,
+    logical_bytes: Cell<u64>,
 }
 
 impl SparseBudget {
     fn reserve(&self, amount: u64) -> io::Result<()> {
-        super::sparse::sparse_charge_object(&self.objects)?;
+        self.reserve_logical(amount)?;
         super::sparse::sparse_charge_bytes(&self.bytes, amount)
+    }
+
+    fn reserve_logical(&self, amount: u64) -> io::Result<()> {
+        super::sparse::sparse_charge_object(&self.objects)?;
+        super::sparse::sparse_charge_bytes(&self.logical_bytes, amount)
+    }
+}
+
+#[derive(Default)]
+struct WorkspaceDonors(BTreeMap<ObjectId, std::fs::File>);
+
+impl WorkspaceDonors {
+    const MIN_BYTES: u64 = 8 << 20;
+    const MAX_FILES: usize = 8;
+
+    fn copy(
+        &mut self,
+        id: ObjectId,
+        size: u64,
+        output: &mut std::fs::File,
+        budget: &SparseBudget,
+    ) -> io::Result<bool> {
+        use std::io::{Seek, SeekFrom};
+        let Some(file) = self.0.get_mut(&id) else {
+            return Ok(false);
+        };
+        budget.reserve_logical(size)?;
+        file.seek(SeekFrom::Start(0))?;
+        if crate::pool::copy_hashed(file, output, size)? != id {
+            return Err(invalid("verified private workspace donor payload changed"));
+        }
+        Ok(true)
+    }
+
+    fn retain(&mut self, id: ObjectId, size: u64, output: &std::fs::File) {
+        if size >= Self::MIN_BYTES && self.0.len() < Self::MAX_FILES {
+            // If retaining a descriptor is unavailable, the direct path remains valid.
+            if let Ok(file) = output.try_clone() {
+                self.0.insert(id, file);
+            }
+        }
     }
 }
 
@@ -750,7 +792,7 @@ impl S3Remote {
             select_banked_component(descriptor.header.as_bytes(), project, snapshot, name)?;
         let budget = SparseBudget::default();
         let result =
-            self.export_project_component(&descriptor, &budget, selected, Some(paths), into)?;
+            self.export_project_component(&descriptor, &budget, selected, Some(paths), into, None)?;
         Ok((result, budget.bytes.get(), descriptor_bytes))
     }
 
@@ -772,8 +814,18 @@ impl S3Remote {
         let selected =
             select_banked_workspace(descriptor.header.as_bytes(), project, snapshot, request)?;
         let budget = SparseBudget::default();
-        let export = export_banked_workspace(selected, into, |component, stage| {
-            self.export_project_component(&descriptor, &budget, component, None, stage)
+        let counters = &budget;
+        let mut donors = (cfg!(target_os = "linux") && selected.has_peer_mounts())
+            .then(WorkspaceDonors::default);
+        let export = export_banked_workspace(selected, into, move |component, stage| {
+            self.export_project_component(
+                &descriptor,
+                counters,
+                component,
+                None,
+                stage,
+                donors.as_mut(),
+            )
         })?;
         Ok((export, budget.bytes.get(), descriptor_bytes))
     }
@@ -785,6 +837,7 @@ impl S3Remote {
         selected: SelectedComponent,
         paths: Option<&[crate::path::RepoPath]>,
         into: &Path,
+        mut donors: Option<&mut WorkspaceDonors>,
     ) -> io::Result<ComponentPathExport> {
         use crate::object::blob_hasher;
         use std::io::Write;
@@ -806,6 +859,7 @@ impl S3Remote {
             selected,
             paths,
             into,
+            donors.is_some(),
             |id, kind| {
                 let row = descriptor.row(id, kind)?;
                 if row.bytes > bundle::MAX_METADATA {
@@ -820,6 +874,11 @@ impl S3Remote {
             },
             |id, output| {
                 let row = descriptor.row(id, Kind::Blob)?;
+                if let Some(cache) = donors.as_deref_mut() {
+                    if cache.copy(id, row.bytes, output, budget)? {
+                        return Ok(());
+                    }
+                }
                 if row.parts.is_empty() {
                     let key = self.transport.key(&format!("objects/{id}"))?;
                     if !self.transport.copy_export_blob(
@@ -831,7 +890,6 @@ impl S3Remote {
                     )? {
                         return Err(missing("selected Project export object is missing"));
                     }
-                    Ok(())
                 } else {
                     reserve(row.bytes)?;
                     let mut hasher = blob_hasher(row.bytes);
@@ -842,8 +900,11 @@ impl S3Remote {
                     if hasher.finalize().as_bytes() != &id.0 {
                         return Err(invalid("selected segmented Project Blob identity differs"));
                     }
-                    Ok(())
                 }
+                if let Some(cache) = donors.as_deref_mut() {
+                    cache.retain(id, row.bytes, output);
+                }
+                Ok(())
             },
         )
     }
@@ -1165,6 +1226,132 @@ impl<F: FnMut(Vec<u8>) -> io::Result<()>> io::Write for PartWriter<F> {
 mod tests {
     use super::*;
     use object_store::memory::InMemory;
+
+    #[test]
+    fn verified_workspace_donor_rejects_changed_bytes_before_publication() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("source");
+        let altered = temp.path().join("new");
+        let size = WorkspaceDonors::MIN_BYTES as usize;
+        let data = vec![42; size];
+        let id = blob_id(&data);
+        std::fs::write(&path, data).unwrap();
+        let source = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        let mut donors = WorkspaceDonors::default();
+        donors.retain(id, size as u64, &source);
+        let mut good = tempfile::tempfile().unwrap();
+        let budget = SparseBudget::default();
+        assert!(donors.copy(id, size as u64, &mut good, &budget).unwrap());
+        assert_eq!(budget.bytes.get(), 0);
+        assert_eq!(budget.logical_bytes.get(), size as u64);
+        assert_eq!(good.metadata().unwrap().len(), size as u64);
+
+        use std::io::{Seek, SeekFrom, Write};
+        let mut writer = source;
+        writer.seek(SeekFrom::Start(1)).unwrap();
+        writer.write_all(b"x").unwrap();
+        let mut output = std::fs::File::create(altered).unwrap();
+        assert!(donors.copy(id, size as u64, &mut output, &budget).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn project_workspace_reuses_an_exact_shared_large_blob_but_not_a_distinct_one() {
+        use crate::{format::Identity, project::ComponentSpec};
+        let root = tempfile::tempdir().unwrap();
+        let place = root.path().join("project");
+        std::fs::create_dir(&place).unwrap();
+        let project = Project::initialize(&place, "shared-export").unwrap();
+        let branch = "main".parse().unwrap();
+        let size = WorkspaceDonors::MIN_BYTES as usize + 17;
+        let bytes = vec![33; size];
+        let mut different = bytes.clone();
+        different[size - 3] ^= 1;
+        for (name, payload) in [("alpha", &bytes), ("beta", &bytes), ("gamma", &different)] {
+            let path = root.path().join(name);
+            std::fs::create_dir(&path).unwrap();
+            let repo = Repository::initialize(&path).unwrap();
+            std::fs::write(path.join("large"), payload).unwrap();
+            repo.stage_files(vec!["large".parse().unwrap()]).unwrap();
+            repo.commit_staged(
+                &branch,
+                Identity {
+                    name: b"Fixture".to_vec(),
+                    email: b"fixture@example.test".to_vec(),
+                    seconds: 1,
+                    offset_minutes: 0,
+                },
+                b"verified shared export fixture".to_vec(),
+            )
+            .unwrap();
+            project
+                .add_component(
+                    &repo,
+                    ComponentSpec {
+                        name: name.into(),
+                        mount: name.into(),
+                        role: "source".into(),
+                        requires: vec![],
+                    },
+                )
+                .unwrap();
+        }
+        let intent = project
+            .prepare_snapshot(&branch, None, &BTreeMap::new())
+            .unwrap();
+        let snapshot = project.resume_snapshot(intent.operation).unwrap();
+        let remote = S3Remote::create(Transport {
+            store: Box::new(InMemory::new()),
+            runtime: tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap(),
+            prefix: Key::parse("fixtures/shared-workspace-objects").unwrap(),
+        })
+        .unwrap();
+        remote
+            .push_project(&project, &SnapshotSelector::Id(snapshot.id), &branch, None)
+            .unwrap();
+        let materialize = |name: &str, components: &[&str]| {
+            let destination = root.path().join(name);
+            let picks = components
+                .iter()
+                .map(|name| (*name).into())
+                .collect::<Vec<_>>();
+            let (result, transferred, _) = remote
+                .export_project_workspace(
+                    project.info().id,
+                    &branch,
+                    &RemoteWorkspaceSelection {
+                        components: &picks,
+                        include_dependencies: false,
+                        expect_snapshot: Some(snapshot.id),
+                    },
+                    &destination,
+                )
+                .unwrap();
+            assert_eq!(result.components.len(), components.len());
+            for name in components {
+                let expected = if *name == "gamma" { &different } else { &bytes };
+                assert_eq!(
+                    &std::fs::read(destination.join(name).join("large")).unwrap(),
+                    expected
+                );
+            }
+            transferred
+        };
+        let one = materialize("one", &["alpha"]);
+        let equivalent = materialize("equivalent", &["beta"]);
+        let distinct = materialize("distinct", &["gamma"]);
+        let both = materialize("both", &["alpha", "beta"]);
+        let mixed = materialize("mixed", &["alpha", "gamma"]);
+        assert_eq!(one + equivalent - both, size as u64);
+        assert_eq!(one + distinct, mixed);
+    }
 
     #[test]
     fn large_raw_bank_record_requires_declared_length_presence_and_full_identity() {

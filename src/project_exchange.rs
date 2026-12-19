@@ -749,6 +749,13 @@ pub(crate) struct SelectedBankWorkspace {
     components: Vec<(String, SelectedComponent)>,
 }
 
+impl SelectedBankWorkspace {
+    #[cfg(feature = "s3")]
+    pub(crate) fn has_peer_mounts(&self) -> bool {
+        self.components.len() > 1
+    }
+}
+
 #[derive(Debug, Serialize)]
 pub struct RemoteWorkspaceExport {
     pub project: Uuid,
@@ -902,6 +909,8 @@ pub(crate) fn export_banked_workspace(
                 );
                 exported.push(RemoteWorkspaceExportComponent { mount, selection });
             }
+            // Release any private donor descriptors before publishing the directory.
+            drop(populate);
             #[cfg(unix)]
             {
                 let mut dirs: Vec<_> = mount_parents.into_iter().collect();
@@ -930,13 +939,14 @@ pub(crate) fn export_banked_component_paths(
     metadata: impl FnMut(ObjectId, Kind) -> io::Result<crate::format::MetadataObject>,
     blob: impl FnMut(ObjectId, &mut File) -> io::Result<()>,
 ) -> io::Result<ComponentPathExport> {
-    export_banked_component(selected, Some(paths), into, metadata, blob)
+    export_banked_component(selected, Some(paths), into, false, metadata, blob)
 }
 
 pub(crate) fn export_banked_component(
     selected: SelectedComponent,
     paths: Option<&[crate::path::RepoPath]>,
     into: &Path,
+    readable_tree: bool,
     mut metadata: impl FnMut(ObjectId, Kind) -> io::Result<crate::format::MetadataObject>,
     blob: impl FnMut(ObjectId, &mut File) -> io::Result<()>,
 ) -> io::Result<ComponentPathExport> {
@@ -969,6 +979,7 @@ pub(crate) fn export_banked_component(
                     selected.commit,
                     selected.tree,
                     stage,
+                    readable_tree,
                     |id| metadata(id, Kind::Tree),
                     blob,
                 )

@@ -1405,3 +1405,143 @@ fn large_raw_blob_streams_in_repository_and_project_receivers() {
     component.materialize(&Revision::Current, &files).unwrap();
     check_body(&files.join("raw"));
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires an isolated S3-compatible fixture bucket"]
+fn real_s3_workspace_reuses_verified_shared_large_payload_only() {
+    use ravel::{
+        project::{ComponentSpec, Project},
+        project_exchange::RemoteWorkspaceSelection,
+        snapshots::SnapshotSelector,
+    };
+    use std::{collections::BTreeMap, time::Instant};
+    let endpoint = std::env::var("RAVEL_S3_TEST_ENDPOINT").unwrap();
+    let bucket = std::env::var("RAVEL_S3_TEST_BUCKET").unwrap();
+    let prefix = format!("ravel-shared-working-export/{}", uuid::Uuid::new_v4());
+    let remote = S3Remote::initialize(&S3Config {
+        endpoint: &endpoint,
+        bucket: &bucket,
+        region: "us-east-1",
+        prefix: &prefix,
+    })
+    .unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    let root = scratch.path();
+    let home = root.join("project");
+    fs::create_dir(&home).unwrap();
+    let project = Project::initialize(&home, "shared-provider-export").unwrap();
+    let branch = "main".parse().unwrap();
+    let real = fs::read("/bin/bash").unwrap();
+    assert!(real.len() > 64 << 10);
+    let length = (8 << 20) + 17;
+    let shared = real
+        .iter()
+        .cycle()
+        .take(length)
+        .copied()
+        .collect::<Vec<_>>();
+    let mut distinct = shared.clone();
+    distinct[length / 2] ^= 1;
+    for (name, payload) in [("alpha", &shared), ("beta", &shared), ("gamma", &distinct)] {
+        let home = root.join(name);
+        fs::create_dir(&home).unwrap();
+        let repo = Repository::initialize(&home).unwrap();
+        fs::write(home.join("tool.bin"), payload).unwrap();
+        repo.stage_files(vec!["tool.bin".parse().unwrap()]).unwrap();
+        repo.commit_staged(
+            &branch,
+            Identity {
+                name: b"Fixture".to_vec(),
+                email: b"fixture@example.test".to_vec(),
+                seconds: 1,
+                offset_minutes: 0,
+            },
+            b"actual tool-byte workspace fixture".to_vec(),
+        )
+        .unwrap();
+        project
+            .add_component(
+                &repo,
+                ComponentSpec {
+                    name: name.into(),
+                    mount: name.into(),
+                    role: "source".into(),
+                    requires: vec![],
+                },
+            )
+            .unwrap();
+    }
+    let pending = project
+        .prepare_snapshot(&branch, None, &BTreeMap::new())
+        .unwrap();
+    let snapshot = project.resume_snapshot(pending.operation).unwrap();
+    remote
+        .push_project(&project, &SnapshotSelector::Id(snapshot.id), &branch, None)
+        .unwrap();
+
+    let mut measured = BTreeMap::new();
+    for (label, names) in [
+        ("alpha-only", vec!["alpha"]),
+        ("beta-only", vec!["beta"]),
+        ("gamma-only", vec!["gamma"]),
+        ("repeated", vec!["alpha", "beta"]),
+        ("distinct", vec!["alpha", "gamma"]),
+    ] {
+        let output = root.join(label);
+        let components = names
+            .iter()
+            .map(|name| (*name).to_owned())
+            .collect::<Vec<_>>();
+        let start = Instant::now();
+        let (result, bytes, descriptor) = remote
+            .export_project_workspace(
+                project.info().id,
+                &branch,
+                &RemoteWorkspaceSelection {
+                    components: &components,
+                    include_dependencies: false,
+                    expect_snapshot: Some(snapshot.id),
+                },
+                &output,
+            )
+            .unwrap();
+        assert_eq!(result.components.len(), names.len());
+        assert_eq!(result.snapshot, snapshot.id.to_string());
+        for name in names {
+            let expected = if name == "gamma" { &distinct } else { &shared };
+            assert_eq!(
+                &fs::read(output.join(name).join("tool.bin")).unwrap(),
+                expected
+            );
+        }
+        assert!(!output.join(".ravel").exists());
+        println!(
+            "staged-workspace,{label},{bytes},{descriptor},{}",
+            start.elapsed().as_millis()
+        );
+        measured.insert(label, bytes);
+    }
+    use std::{
+        io::{Seek, SeekFrom, Write},
+        os::unix::fs::MetadataExt,
+    };
+    let alpha = root.join("repeated/alpha/tool.bin");
+    let beta = root.join("repeated/beta/tool.bin");
+    assert_ne!(
+        fs::metadata(&alpha).unwrap().ino(),
+        fs::metadata(&beta).unwrap().ino()
+    );
+    let mut alpha_file = fs::OpenOptions::new().write(true).open(alpha).unwrap();
+    alpha_file.seek(SeekFrom::Start(5)).unwrap();
+    alpha_file.write_all(&[shared[5] ^ 1]).unwrap();
+    assert_eq!(fs::read(beta).unwrap(), shared);
+    assert_eq!(
+        measured["alpha-only"] + measured["beta-only"] - measured["repeated"],
+        length as u64
+    );
+    assert_eq!(
+        measured["alpha-only"] + measured["gamma-only"],
+        measured["distinct"]
+    );
+}

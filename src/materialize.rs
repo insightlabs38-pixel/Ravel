@@ -299,6 +299,7 @@ pub(crate) fn materialize_private_tree(
     commit: ObjectId,
     tree: ObjectId,
     private: &Path,
+    readable: bool,
     tree_reader: impl FnMut(ObjectId) -> io::Result<MetadataObject>,
     blob_writer: impl FnMut(ObjectId, &mut fs::File) -> io::Result<()>,
 ) -> io::Result<Materialized> {
@@ -308,7 +309,7 @@ pub(crate) fn materialize_private_tree(
         manifest,
         private,
         true,
-        MaterializeRoot::Private,
+        MaterializeRoot::PrivateTree { readable },
         blob_writer,
     )
 }
@@ -317,6 +318,7 @@ pub(crate) fn materialize_private_tree(
 enum MaterializeRoot {
     Create,
     Private,
+    PrivateTree { readable: bool },
     PendingRepository,
 }
 
@@ -331,6 +333,7 @@ fn write_materialized(
     if matches!(destination, MaterializeRoot::Create) {
         fs::create_dir(into)?;
     }
+    let readable = matches!(destination, MaterializeRoot::PrivateTree { readable: true });
     let root = Dir::open_ambient_dir(into, ambient_authority())?;
     let add_marker = !matches!(destination, MaterializeRoot::PendingRepository);
     if add_marker {
@@ -347,14 +350,20 @@ fn write_materialized(
         } else {
             open_parent(root.try_clone()?, parent)?
         };
-        install_materialized(&directory, name, entry, &mut blob_writer)?;
+        install_materialized(&directory, name, entry, readable, &mut blob_writer)?;
         if grouped {
             while entries
                 .peek()
                 .is_some_and(|(next, _)| entry_location(next).0 == parent)
             {
                 let (next, entry) = entries.next().expect("materialization entry was peeked");
-                install_materialized(&directory, entry_location(&next).1, entry, &mut blob_writer)?;
+                install_materialized(
+                    &directory,
+                    entry_location(&next).1,
+                    entry,
+                    readable,
+                    &mut blob_writer,
+                )?;
             }
         }
         // Keep the marker until the last consecutive parent group has been synced.
@@ -382,6 +391,7 @@ fn install_materialized(
     directory: &Dir,
     name: &str,
     entry: (Mode, ObjectId),
+    readable: bool,
     blob_writer: &mut impl FnMut(ObjectId, &mut fs::File) -> io::Result<()>,
 ) -> io::Result<()> {
     let (mode, id) = entry;
@@ -390,7 +400,13 @@ fn install_materialized(
     }
     let staged = format!(".ravel-materialize-{}", Uuid::new_v4());
     let mut file = directory
-        .open_with(&staged, OpenOptions::new().write(true).create_new(true))?
+        .open_with(
+            &staged,
+            OpenOptions::new()
+                .read(readable)
+                .write(true)
+                .create_new(true),
+        )?
         .into_std();
     let install = (|| {
         blob_writer(id, &mut file)?;

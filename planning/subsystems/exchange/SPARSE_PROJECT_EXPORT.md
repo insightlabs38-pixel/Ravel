@@ -78,3 +78,25 @@ asset subtree absent; including its dependency reproduced the exact
 A missing dependency and an actual process exit immediately before
 publication both left the destination absent. The same delivery then
 succeeded by exact retry. [Receipt](../../research/exchange/PROJECT_BANK_WORKSPACE_EXPORT.json).
+
+The [actual RustFS workspace test](https://github.com/insightlabs38-pixel/Ravel/actions/runs/50529054448/job/155911174508)
+checked both the small selection and the dependency-enabled view with
+its 64 MiB segmented file. These are provider-local tests, not WAN
+performance measurements.
+
+### Avoid fetching the same large working Blob twice
+
+During one Linux S3 export with multiple mounts, Ravel can retain up to
+eight private, already verified file descriptors for outputs of 8 MiB or
+more. A second reference to the same exact Blob reads and fully rechecks
+that donor to populate a distinct file instead of asking the provider
+again. Logical byte and object budgets still charge both appearances.
+The staging handles are closed before the workspace becomes visible.
+There is no cache between exports and no change to one-component
+exports, filesystem remotes or other platforms.
+
+The native fixture verifies that an 8,388,625-byte duplicate saves
+precisely one body fetch; the distinct pair sees the same transferred
+bytes as the separate exports. A mutated private donor fails validation
+before any workspace can be published. This is a transfer-byte
+optimization, not a general latency claim.
