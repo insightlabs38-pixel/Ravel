@@ -183,6 +183,9 @@ impl Repository {
                 return Err(path_conflict(path));
             }
         }
+        // Windows cannot remove the private directory while a checkout
+        // handle still owns it. Finish with file and directory handles closed.
+        drop(scratch);
         cut("before-commit", 0);
         finish_apply(self, &pending)?;
         cut("after-commit", 0);
@@ -226,7 +229,7 @@ impl Repository {
                 }
             }
         }
-        remove_empty_scratch(&metadata, &scratch, &key)
+        remove_empty_scratch(&metadata, scratch, &key)
     }
 
     fn clean_switch_locked(
@@ -260,7 +263,7 @@ impl Repository {
             }
             cut("cleanup", i);
         }
-        remove_empty_scratch(&metadata, &scratch, &key)?;
+        remove_empty_scratch(&metadata, scratch, &key)?;
         cut("cleaned-directory", 0);
         finish_cleanup(self, operation)
     }
@@ -562,11 +565,12 @@ fn windows_exact_path(
     Ok(())
 }
 
-fn remove_empty_scratch(metadata: &Dir, scratch: &Dir, key: &str) -> io::Result<()> {
+fn remove_empty_scratch(metadata: &Dir, scratch: Dir, key: &str) -> io::Result<()> {
     if scratch.entries()?.next().transpose()?.is_some() {
         return Err(invalid("unrecognized checkout files were retained"));
     }
-    sync_dir(scratch)?;
+    sync_dir(&scratch)?;
+    drop(scratch);
     metadata.remove_dir(key)?;
     sync_dir(metadata)
 }
@@ -1295,6 +1299,13 @@ mod windows_tests {
                 b"earlier exact bytes"
             );
             assert!(fresh.pending_switch().unwrap().is_none());
+            fresh.cleanup_completed_switch(operation).unwrap();
+            assert!(
+                !tmp.path()
+                    .join(".ravel")
+                    .join(format!("switch-{operation}"))
+                    .exists()
+            );
             fresh.verify(true).unwrap();
         }
     }
