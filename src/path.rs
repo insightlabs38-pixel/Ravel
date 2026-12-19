@@ -71,6 +71,12 @@ fn valid_part(part: &str) -> bool {
     true
 }
 
+impl std::borrow::Borrow<str> for RepoPath {
+    fn borrow(&self) -> &str {
+        self.as_str()
+    }
+}
+
 impl RepoPath {
     pub fn as_str(&self) -> &str {
         &self.0
