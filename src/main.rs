@@ -4,6 +4,7 @@ mod cli_change_set;
 mod cli_deployment;
 mod cli_pipeline;
 mod cli_project;
+mod cli_remote;
 mod cli_snapshot;
 mod cli_workspace;
 
@@ -151,6 +152,11 @@ enum Command {
     Project {
         #[command(subcommand)]
         command: cli_project::ProjectCommand,
+    },
+    /// Exchange native histories through an explicit filesystem location.
+    Remote {
+        #[command(subcommand)]
+        command: cli_remote::RemoteCommand,
     },
     /// Exchange a native commit and its complete closure.
     Bundle {
@@ -336,6 +342,7 @@ fn main() -> ExitCode {
         Command::Op { command } => operation(&cli, command),
         Command::Git { command } => git_exchange(&cli, command),
         Command::Bundle { command } => cli_bundle::run(&cli, command),
+        Command::Remote { command } => cli_remote::run(&cli, command),
         Command::Project { command } => cli_project::run(&cli, command),
         Command::Pipeline { command } => cli_pipeline::run(&cli, command),
         Command::Deploy { project, command } => cli_deployment::run(&cli, *project, command),
@@ -370,6 +377,7 @@ fn main() -> ExitCode {
         Command::Op { .. } => "OPERATION",
         Command::Git { .. } => "GIT_EXCHANGE",
         Command::Bundle { .. } => "BUNDLE",
+        Command::Remote { .. } => "LOCAL_REMOTE",
         Command::Project { .. } => "PROJECT",
         Command::Pipeline { .. } => "PIPELINE",
         Command::Deploy { .. } => "DEPLOY",

@@ -173,12 +173,45 @@ fn header(input: &Path) -> io::Result<Header> {
 }
 fn apply(
     repo: &Repository,
-    mut reader: HashReader<File>,
+    reader: HashReader<File>,
     source: Uuid,
     root: ObjectId,
     base: Option<ObjectId>,
     count: usize,
     branch: &crate::refs::BranchName,
+) -> io::Result<BundleReceipt> {
+    let receipt = ingest(repo, reader, source, root, base, count)?;
+    publish(repo, branch, None, root)?;
+    Ok(receipt)
+}
+
+pub(crate) fn import_objects(repo: &Repository, input: &Path) -> io::Result<BundleReceipt> {
+    let (reader, source, root, base, count) = header(input)?;
+    ingest(repo, reader, source, root, base, count)
+}
+
+pub(crate) fn publish(
+    repo: &Repository,
+    branch: &crate::refs::BranchName,
+    expected: Option<ObjectId>,
+    root: ObjectId,
+) -> io::Result<()> {
+    if repo.compare_and_set_branch(branch, expected, root)? != crate::refs::RefUpdate::Applied {
+        return Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "destination ref changed before verified publication",
+        ));
+    }
+    Ok(())
+}
+
+fn ingest(
+    repo: &Repository,
+    mut reader: HashReader<File>,
+    source: Uuid,
+    root: ObjectId,
+    base: Option<ObjectId>,
+    count: usize,
 ) -> io::Result<BundleReceipt> {
     let base_objects = match base {
         Some(id) => {
@@ -235,12 +268,6 @@ fn apply(
     needed.retain(|id, _| !base_objects.contains_key(id));
     if needed != received {
         return Err(invalid("bundle records differ from the exact new closure"));
-    }
-    if repo.compare_and_set_branch(branch, None, root)? != crate::refs::RefUpdate::Applied {
-        return Err(io::Error::new(
-            io::ErrorKind::WouldBlock,
-            "bundle destination ref already exists",
-        ));
     }
     Ok(BundleReceipt {
         commit: root.to_string(),

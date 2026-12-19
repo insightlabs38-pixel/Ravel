@@ -15,6 +15,7 @@ pub mod host_run;
 pub mod index;
 pub mod io;
 pub mod journal;
+pub mod local_remote;
 pub mod materialize;
 pub mod merge;
 #[cfg(unix)]
