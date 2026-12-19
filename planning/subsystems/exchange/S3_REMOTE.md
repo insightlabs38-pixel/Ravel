@@ -269,3 +269,19 @@ and [build digests](../../research/exchange/S3_PROJECT_DIRECT_STAGE_EXT4.meta).
 Reproduce with
 `python3 scripts/s3-project-direct-stage-holdout.py OLD NEW CORPUS SCRATCH`
 against the disposable provider.
+
+### Checked branch listing batches
+
+Listings keep sorted names and verify each fetched exact ref record.
+Multiple names are read in groups of at most eight, while the single-name
+path remains scalar. A ref that disappears after List is still skipped,
+and an invalid record still refuses the entire result. Listing is not an
+atomic cross-ref Snapshot and never changes ref or object state.
+
+Eight alternating round pairs on pinned RustFS 1.1.0 matched every sorted
+name and Commit ID. Median complete listing for 32 refs was **30.53→21.65 ms**
+and for 256 refs **217.96→117.01 ms** (7/8 pairs faster in both); one ref
+was essentially unchanged. The widest cohort includes a slower candidate
+outlier in the [raw readings](../../research/exchange/S3_REF_LIST_RUSTFS.csv).
+These are loopback results. With the disposable RustFS test variables set,
+reproduce with `cargo test --locked --features s3 --lib compare_branch_listing_widths -- --ignored --nocapture`.

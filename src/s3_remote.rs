@@ -588,8 +588,12 @@ impl S3Remote {
     }
 
     fn read_ref(&self, branch: &BranchName) -> io::Result<Option<RemoteRef>> {
+        self.transport.runtime.block_on(self.read_ref_async(branch))
+    }
+
+    async fn read_ref_async(&self, branch: &BranchName) -> io::Result<Option<RemoteRef>> {
         let key = self.transport.key(&format!("refs/{}", branch.as_str()))?;
-        let Some(raw) = self.transport.get(&key, MAX_CONTROL)? else {
+        let Some(raw) = self.transport.get_async(&key, MAX_CONTROL).await? else {
             return Ok(None);
         };
         let record: RefRecord = decode(&raw.bytes)?;
@@ -605,6 +609,10 @@ impl S3Remote {
     }
 
     pub fn branches(&self) -> io::Result<Vec<(BranchName, ObjectId)>> {
+        self.branches_with_width(TRANSFER_BATCH_OBJECTS)
+    }
+
+    fn branches_with_width(&self, width: usize) -> io::Result<Vec<(BranchName, ObjectId)>> {
         let prefix = self.transport.key("refs")?;
         let keys = self.transport.runtime.block_on(async {
             let mut rows = Vec::new();
@@ -624,10 +632,37 @@ impl S3Remote {
             rows.sort_unstable_by(|a, b| a.as_str().cmp(b.as_str()));
             Ok::<_, io::Error>(rows)
         })?;
-        let mut result = Vec::new();
-        for branch in keys {
-            if let Some(found) = self.read_ref(&branch)? {
-                result.push((branch, found.head));
+        self.resolve_listed_refs(keys, width)
+    }
+
+    fn resolve_listed_refs(
+        &self,
+        keys: Vec<BranchName>,
+        width: usize,
+    ) -> io::Result<Vec<(BranchName, ObjectId)>> {
+        if width == 1 || keys.len() < 2 {
+            let mut result = Vec::new();
+            for name in keys {
+                if let Some(observed) = self.read_ref(&name)? {
+                    result.push((name, observed.head));
+                }
+            }
+            return Ok(result);
+        }
+        let mut result = Vec::with_capacity(keys.len());
+        // Preserve sorted order and the existing deletion-during-listing
+        // policy. Invalid data in any listed ref still fails the whole result.
+        for chunk in keys.chunks(width) {
+            let read = self
+                .transport
+                .runtime
+                .block_on(futures_util::future::join_all(
+                    chunk.iter().map(|name| self.read_ref_async(name)),
+                ));
+            for (name, observed) in chunk.iter().zip(read) {
+                if let Some(found) = observed? {
+                    result.push((name.clone(), found.head));
+                }
             }
         }
         Ok(result)
@@ -1883,6 +1918,105 @@ mod tests {
         );
         let winner = remote.branches().unwrap()[0].1;
         assert!(winner == left || winner == right);
+    }
+
+    fn stored_branch_fixture(
+        remote: &S3Remote,
+        count: usize,
+        source: Uuid,
+        head: ObjectId,
+    ) -> Vec<(BranchName, ObjectId)> {
+        let mut expected = Vec::new();
+        for i in (0..count).rev() {
+            let name: BranchName = format!("branch-{i:04}").parse().unwrap();
+            let key = remote
+                .transport
+                .key(&format!("refs/{}", name.as_str()))
+                .unwrap();
+            let row = RefRecord {
+                generation: Uuid::new_v4(),
+                source,
+                head: head.to_string(),
+            };
+            remote
+                .transport
+                .put(&key, encode(&row).unwrap(), PutMode::Create)
+                .unwrap();
+            expected.push((name, head));
+        }
+        expected.reverse();
+        expected
+    }
+
+    #[test]
+    fn bounded_sorted_branch_listing_keeps_deleted_and_invalid_ref_semantics() {
+        let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let remote = S3Remote::create(transport(&objects)).unwrap();
+        let scope = tempfile::tempdir().unwrap();
+        let repo = new_repo(scope.path(), "source");
+        let head = commit(&repo, b"exact fixture body");
+        let mut expected = stored_branch_fixture(&remote, 23, repo.info().id, head);
+        assert_eq!(remote.branches().unwrap(), expected);
+        assert_eq!(remote.branches_with_width(1).unwrap(), expected);
+        let listed = expected.iter().map(|(branch, _)| branch.clone()).collect();
+        let removed = expected.remove(8).0;
+        let key = remote
+            .transport
+            .key(&format!("refs/{}", removed.as_str()))
+            .unwrap();
+        remote
+            .transport
+            .runtime
+            .block_on(remote.transport.store.delete(&key))
+            .unwrap();
+        assert_eq!(remote.resolve_listed_refs(listed, 8).unwrap(), expected);
+        remote
+            .transport
+            .put(&key, b"invalid ref fixture".to_vec(), PutMode::Create)
+            .unwrap();
+        assert!(remote.branches().is_err());
+        let validated = remote.branches_with_width(1).unwrap_err();
+        assert_eq!(
+            remote.branches().unwrap_err().to_string(),
+            validated.to_string()
+        );
+    }
+
+    #[test]
+    #[ignore = "timing against an isolated real S3 fixture"]
+    fn compare_branch_listing_widths() {
+        use std::time::Instant;
+        let endpoint = std::env::var("RAVEL_S3_TEST_ENDPOINT").unwrap();
+        let bucket = std::env::var("RAVEL_S3_TEST_BUCKET").unwrap();
+        let scope = tempfile::tempdir().unwrap();
+        let repo = new_repo(scope.path(), "native");
+        let head = commit(&repo, b"small actual immutable ref fixture");
+        for count in [1, 32, 256] {
+            let prefix = format!("ravel-ref-list/{}", Uuid::new_v4());
+            let remote = S3Remote::initialize(&S3Config {
+                endpoint: &endpoint,
+                bucket: &bucket,
+                region: "us-east-1",
+                prefix: &prefix,
+            })
+            .unwrap();
+            remote
+                .push(&repo, &Revision::Current, &"anchor".parse().unwrap(), None)
+                .unwrap();
+            let mut expected = stored_branch_fixture(&remote, count - 1, repo.info().id, head);
+            expected.insert(0, ("anchor".parse().unwrap(), head));
+            assert_eq!(remote.branches_with_width(1).unwrap(), expected);
+            assert_eq!(remote.branches().unwrap(), expected);
+            for round in 0..8 {
+                for width in if round % 2 == 0 { [1, 8] } else { [8, 1] } {
+                    let start = Instant::now();
+                    let receipt = remote.branches_with_width(width).unwrap();
+                    let ms = start.elapsed().as_secs_f64() * 1000.;
+                    assert_eq!(receipt, expected);
+                    println!("ref-list,{count},{round},{width},{ms:.5}");
+                }
+            }
+        }
     }
 
     #[test]
