@@ -136,7 +136,7 @@ impl Repository {
         for path in removed {
             edit.place(path.as_str(), Edit::Delete)?;
         }
-        match merge_tree(self, base, edit)? {
+        match merge_tree(self, base, edit, false)? {
             Some(id) => Ok(id),
             None => self.pool().put_metadata(&MetadataObject::Tree(Vec::new())),
         }
@@ -146,13 +146,28 @@ impl Repository {
         &self,
         files: &crate::transition::Files,
     ) -> io::Result<ObjectId> {
+        self.materialize_projection(files, false)
+    }
+
+    pub(crate) fn materialize_replayed_files(
+        &self,
+        files: &crate::transition::Files,
+    ) -> io::Result<ObjectId> {
+        self.materialize_projection(files, true)
+    }
+
+    fn materialize_projection(
+        &self,
+        files: &crate::transition::Files,
+        reuse_verified: bool,
+    ) -> io::Result<ObjectId> {
         let mut edit = TreeEdit::default();
         for (path, (mode, id)) in files {
             edit.place(path.as_str(), Edit::File(*mode, *id))?;
         }
-        match merge_tree(self, None, edit)? {
+        match merge_tree(self, None, edit, reuse_verified)? {
             Some(root) => Ok(root),
-            None => self.pool().put_metadata(&MetadataObject::Tree(Vec::new())),
+            None => store_tree(self, Vec::new(), reuse_verified),
         }
     }
 
@@ -176,6 +191,7 @@ fn merge_tree(
     repo: &Repository,
     existing: Option<ObjectId>,
     edit: TreeEdit,
+    reuse_verified: bool,
 ) -> io::Result<Option<ObjectId>> {
     let mut result = BTreeMap::new();
     if let Some(id) = existing {
@@ -210,7 +226,7 @@ fn merge_tree(
                     Some(_) => return invalid("staged directory would replace an existing file"),
                     None => None,
                 };
-                match merge_tree(repo, old_dir, inner)? {
+                match merge_tree(repo, old_dir, inner, reuse_verified)? {
                     Some(id) => (Mode::Directory, id),
                     None => {
                         result.remove(&name);
@@ -224,14 +240,27 @@ fn merge_tree(
     if result.is_empty() {
         return Ok(None);
     }
-    repo.pool()
-        .put_metadata(&MetadataObject::Tree(
-            result
-                .into_iter()
-                .map(|(name, (mode, child))| TreeEntry { name, mode, child })
-                .collect(),
-        ))
-        .map(Some)
+    store_tree(
+        repo,
+        result
+            .into_iter()
+            .map(|(name, (mode, child))| TreeEntry { name, mode, child })
+            .collect(),
+        reuse_verified,
+    )
+    .map(Some)
+}
+
+fn store_tree(
+    repo: &Repository,
+    entries: Vec<TreeEntry>,
+    reuse_verified: bool,
+) -> io::Result<ObjectId> {
+    if reuse_verified {
+        repo.pool().put_replayed_tree(entries)
+    } else {
+        repo.pool().put_metadata(&MetadataObject::Tree(entries))
+    }
 }
 
 fn invalid<T>(why: &'static str) -> io::Result<T> {

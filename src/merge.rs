@@ -293,7 +293,7 @@ impl Repository {
             )?;
         }
         self.pool().put_metadata(&MetadataObject::Commit(Commit {
-            root: self.materialize_files(&plan.files)?,
+            root: self.materialize_replayed_files(&plan.files)?,
             parents: plan.ours.into_iter().collect(),
             author: source.author,
             committer,

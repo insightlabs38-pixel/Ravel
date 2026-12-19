@@ -339,14 +339,50 @@ impl LoosePool {
         let kind = object.kind();
         let id = payload_id(kind, &payload);
         require_identity(expected, id)?;
+        self.store_metadata_payload(kind, id, &payload, publication)
+    }
+
+    /// A replay commonly rebuilds the same complete directory tree. Check
+    /// the existing object itself before omitting a redundant temp write,
+    /// preserving both live directory durability barriers.
+    pub(crate) fn put_replayed_tree(
+        &self,
+        entries: Vec<crate::format::TreeEntry>,
+    ) -> io::Result<ObjectId> {
+        let object = MetadataObject::Tree(entries);
+        let payload = object.canonical().map_err(format_error)?;
+        let kind = Kind::Tree;
+        let id = payload_id(kind, &payload);
+        match self.get_metadata(id, kind) {
+            Ok(existing) if existing == object => {
+                let (shard, _) = self.location(id);
+                sync_dir(&self.objects)?;
+                sync_dir(&shard)?;
+                Ok(id)
+            }
+            Ok(_) => invalid("existing replay tree differs from the requested exact tree"),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                self.store_metadata_payload(kind, id, &payload, &mut Publication::Immediate)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    fn store_metadata_payload(
+        &self,
+        kind: Kind,
+        id: ObjectId,
+        payload: &[u8],
+        publication: &mut Publication,
+    ) -> io::Result<ObjectId> {
         let compressed = if payload.len() >= 256 {
-            Some(zstd::bulk::compress(&payload, 3)?)
+            Some(zstd::bulk::compress(payload, 3)?)
         } else {
             None
         };
         let (codec, stored) = match compressed.as_deref() {
             Some(encoded) if encoded.len() < payload.len() => (ZSTD, encoded),
-            _ => (RAW, payload.as_slice()),
+            _ => (RAW, payload),
         };
         let mut staging = NamedTempFile::new_in(&self.objects)?;
         staging.write_all(&header(
@@ -715,6 +751,40 @@ fn require_identity(expected: Option<ObjectId>, actual: ObjectId) -> io::Result<
 #[cfg(test)]
 mod expected_publication_tests {
     use super::*;
+
+    #[test]
+    fn replayed_tree_reuses_only_verified_canonical_metadata() {
+        use crate::format::{Mode, TreeEntry};
+        let root = tempfile::tempdir().unwrap();
+        let pool = LoosePool::open(root.path()).unwrap();
+        let blob = pool.put_blob(b"body".as_slice(), 4).unwrap();
+        let entries = vec![TreeEntry {
+            name: b"old".to_vec(),
+            mode: Mode::File,
+            child: blob,
+        }];
+        let tree = MetadataObject::Tree(entries.clone());
+        let id = pool.put_metadata(&tree).unwrap();
+        assert_eq!(pool.put_replayed_tree(entries.clone()).unwrap(), id);
+        assert_eq!(pool.get_metadata(id, Kind::Tree).unwrap(), tree);
+
+        let mut other = entries.clone();
+        other[0].name = b"new".to_vec();
+        let new = pool.put_replayed_tree(other.clone()).unwrap();
+        assert_ne!(new, id);
+        assert_eq!(
+            pool.get_metadata(new, Kind::Tree).unwrap(),
+            MetadataObject::Tree(other)
+        );
+
+        let damaged = pool.location(id).1;
+        fs::write(&damaged, b"deliberately damaged scratch fixture").unwrap();
+        assert!(pool.put_replayed_tree(entries).is_err());
+        assert_eq!(
+            fs::read(damaged).unwrap(),
+            b"deliberately damaged scratch fixture"
+        );
+    }
 
     #[test]
     fn expected_copy_length_refuses_before_writing_and_preserves_valid_bytes() {

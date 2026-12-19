@@ -41,3 +41,22 @@ The Project integration test also proves an already-published Snapshot
 keeps its exact old component pin when its repository branch is rebased.
 
 [Rotated rows](ACTIVE_REBASE_PROOF_REUSE_EXT4.csv) and [binary IDs](ACTIVE_REBASE_PROOF_REUSE_EXT4.meta).
+
+### Reuse verified identical directory Trees without a temporary write
+
+Replay rebuilt and staged the same canonical Trees repeatedly. On an exact
+existing Tree, replay now opens and verifies the stored metadata and skips
+only the duplicate compression/staging write. Both existing live-directory
+durability barriers still run. Missing Trees use ordinary publication;
+stored corruption refuses rather than being overwritten. Ordinary commits
+and merge publication still use their existing writers.
+
+A fresh six-order rotation matched the first proof-reuse implementation
+against this change and Git. The 2-commit median native wall time fell
+561→256 ms (6/6) and CPU 405→231 ms (6/6). On 12 commits wall fell
+1,255→344 ms (6/6) and CPU 481→287 ms (5/6). Files, modes, and the independent
+tree digest matched in every trial. Absolute earlier medians differed with
+host load: compare only within this rotation. Git is still materially
+faster on the exact linear fixture.
+
+[Rotations](ACTIVE_REBASE_TREE_REUSE_EXT4.csv) and [exact binaries](ACTIVE_REBASE_TREE_REUSE_EXT4.meta).
