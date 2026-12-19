@@ -30,10 +30,15 @@ pub struct Artifact {
 }
 impl Artifact {
     pub(crate) fn validate_manifest(&self) -> io::Result<()> {
-        if self.id != identity(&self.entries)?.to_string() {
+        self.checked_identity().map(|_| ())
+    }
+
+    fn checked_identity(&self) -> io::Result<ObjectId> {
+        let id = identity(&self.entries)?;
+        if self.id != id.to_string() {
             return Err(invalid("artifact content identity mismatch"));
         }
-        Ok(())
+        Ok(id)
     }
 }
 
@@ -198,16 +203,27 @@ impl RunStore {
         if !schema(&c)? {
             return Ok(Vec::new());
         }
-        let mut q=c.prepare("SELECT p.task,a.manifest FROM artifact_provenance p JOIN artifacts a ON p.artifact=a.id
-            WHERE p.run=?1 ORDER BY p.task,p.attempt").map_err(crate::repository::sql_error)?;
+        let mut q = c
+            .prepare(
+                "SELECT p.task,p.artifact,a.manifest
+             FROM artifact_provenance p LEFT JOIN artifacts a ON p.artifact=a.id
+             WHERE p.run=?1 ORDER BY p.task,p.attempt",
+            )
+            .map_err(crate::repository::sql_error)?;
         let rows = q
-            .query_map([run.to_string()], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            .query_map([run.to_string()], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Vec<u8>>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                ))
             })
             .map_err(crate::repository::sql_error)?;
         rows.map(|row| {
-            let (task, text) = row.map_err(crate::repository::sql_error)?;
-            Ok((task, decode(&text)?))
+            let (task, raw, text) = row.map_err(crate::repository::sql_error)?;
+            let text =
+                text.ok_or_else(|| invalid("artifact provenance is missing its manifest"))?;
+            Ok((task, decode_record(artifact_key(raw)?, &text)?))
         })
         .collect()
     }
@@ -225,11 +241,7 @@ impl RunStore {
             .optional()
             .map_err(crate::repository::sql_error)?
             .ok_or_else(missing)?;
-        let value = decode(&text)?;
-        if value.id != id.to_string() {
-            return Err(invalid("artifact record key does not match manifest"));
-        }
-        Ok(value)
+        decode_record(id, &text)
     }
     /// Read one bounded output with its exact manifest and native content identity.
     #[cfg(unix)]
@@ -248,11 +260,7 @@ impl RunStore {
              WHERE p.run=?1 AND p.task=?2 AND p.attempt=1 AND t.state='succeeded' AND t.exit_code=0",
             params![run.to_string(), task], |row| Ok((row.get(0)?, row.get(1)?)),
         ).optional().map_err(crate::repository::sql_error)?.ok_or_else(missing)?;
-        let manifest = decode(&manifest)?;
-        let exact: ObjectId = manifest.id.parse().map_err(io::Error::other)?;
-        if raw.as_slice() != exact.0 {
-            return Err(invalid("dependency record key differs from its manifest"));
-        }
+        let manifest = decode_record(artifact_key(raw)?, &manifest)?;
         let entry = manifest
             .entries
             .iter()
@@ -513,13 +521,23 @@ fn schema(c: &rusqlite::Connection) -> io::Result<bool> {
     )
     .map_err(crate::repository::sql_error)
 }
-fn decode(text: &str) -> io::Result<Artifact> {
+fn artifact_key(bytes: Vec<u8>) -> io::Result<ObjectId> {
+    Ok(ObjectId(
+        bytes
+            .try_into()
+            .map_err(|_| invalid("invalid artifact record key"))?,
+    ))
+}
+
+fn decode_record(key: ObjectId, text: &str) -> io::Result<Artifact> {
     if text.len() > 1 << 20 {
         return Err(invalid("artifact manifest exceeds byte budget"));
     }
-    let v: Artifact = serde_json::from_str(text).map_err(io::Error::other)?;
-    v.validate_manifest()?;
-    Ok(v)
+    let value: Artifact = serde_json::from_str(text).map_err(io::Error::other)?;
+    if value.checked_identity()? != key {
+        return Err(invalid("artifact record key does not match manifest"));
+    }
+    Ok(value)
 }
 pub(crate) fn identity(entries: &[ArtifactEntry]) -> io::Result<ObjectId> {
     if entries.is_empty() || entries.len() > 128 {
@@ -787,5 +805,34 @@ mod atomic_artifact_tests {
         assert_eq!(fs::read(twin).unwrap(), b"same payload");
         assert_eq!(store.verify_artifact(id).unwrap(), artifact);
         assert!(store.materialize_artifact(id, &export).is_err());
+    }
+}
+
+#[cfg(test)]
+mod recorded_identity_tests {
+    use super::*;
+
+    #[test]
+    fn valid_manifest_requires_matching_record_key() {
+        let entries = vec![ArtifactEntry {
+            path: "result".into(),
+            bytes: 6,
+            mode: Mode::File as u8,
+            blob: crate::object::blob_id(b"result").to_string(),
+        }];
+        let key = identity(&entries).unwrap();
+        let artifact = Artifact {
+            id: key.to_string(),
+            entries,
+        };
+        let text = serde_json::to_string(&artifact).unwrap();
+        assert_eq!(decode_record(key, &text).unwrap(), artifact);
+        let wrong = crate::object::blob_id(b"unrelated output");
+        assert_ne!(wrong, key);
+        assert_eq!(
+            decode_record(wrong, &text).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert!(artifact_key(vec![0; 31]).is_err());
     }
 }

@@ -35,3 +35,9 @@ Reproduce with `python3 scripts/atomic-artifact-export-holdout.py BASE CANDIDATE
 Stock private revision `5e730c9`, executable
 `bbb0dd3c22aece12bf647b9f1d0296846adf9c3621e9683816f49daa22f766c0`;
 trial `ce1f2c056529bfeb5ebdebbfa4a72510d153a2d2e8703364096de6ed02b438a0`.
+
+Run output listings, exact single-artifact reads and dependency reads
+now share the record-key check. A manifest must match both its own
+canonical identity and the recorded output key. An inconsistent or
+missing manifest is a data error rather than a silently omitted output.
+The storage format and valid artifact IDs are unchanged.
