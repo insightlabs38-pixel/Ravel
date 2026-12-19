@@ -25,3 +25,7 @@ ravel pack extract objects.ravelpack BLOB_ID --into new-file
 ```
 
 Use `--recover-index` with verify or extract to scan complete records without trusting a missing or damaged footer. Old files are not overwritten. A failed extraction never publishes its provisional bytes.
+
+### Actual Ravel source-history holdout
+
+`bash scripts/pack-holdout.sh` reconstructs three exact Ravel source and test trees from Git and deduplicates all 285 files by logical Blob ID. In the ext4 run, the 162 distinct Blobs occupied 2,572,288 bytes loose and 1,732,608 bytes packed, a 32.6% physical reduction despite a 0.53% increase in apparent bytes. Six interleaved warm, full-verification sweeps fell from 2.83–3.25 ms to 1.89–2.12 ms. Full arbitrary data, very large Blob packs and cold I/O are not represented. Raw evidence is in BLOB_PACK_RAVEL_EXT4.csv.

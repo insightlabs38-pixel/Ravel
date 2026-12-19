@@ -275,3 +275,109 @@ fn cli_pack_extract_never_publishes_bad_or_overlapping_output() {
     assert!(!dest.exists());
     repo.pool().verify_blob(id.parse().unwrap()).unwrap();
 }
+
+#[cfg(unix)]
+#[test]
+#[ignore = "physical holdout; set RAVEL_PACK_BENCH_DIR and RAVEL_PACK_CORPUS_DIR"]
+fn actual_history_holdout() {
+    use std::{collections::BTreeSet, os::unix::fs::MetadataExt, path::Path, time::Instant};
+    fn contents(root: &Path) -> Vec<std::path::PathBuf> {
+        let mut todo = vec![root.to_owned()];
+        let mut files = Vec::new();
+        while let Some(path) = todo.pop() {
+            let kind = fs::symlink_metadata(&path).unwrap().file_type();
+            if kind.is_dir() {
+                todo.extend(
+                    fs::read_dir(path)
+                        .unwrap()
+                        .map(|entry| entry.unwrap().path()),
+                );
+            } else if kind.is_file() {
+                files.push(path);
+            }
+        }
+        files.sort_unstable();
+        files
+    }
+    let parent = std::env::var_os("RAVEL_PACK_BENCH_DIR").expect("explicit benchmark directory");
+    let corpus = std::env::var_os("RAVEL_PACK_CORPUS_DIR").expect("explicit corpus directory");
+    let inputs = contents(Path::new(&corpus));
+    assert!(!inputs.is_empty());
+    let tmp = tempfile::tempdir_in(parent).unwrap();
+    let store = tmp.path().join("loose");
+    fs::create_dir(&store).unwrap();
+    fs::create_dir(store.join("objects")).unwrap();
+    let pool = LoosePool::open(&store).unwrap();
+    let mut ids = BTreeSet::new();
+    for input in &inputs {
+        let size = fs::metadata(input).unwrap().len();
+        let bytes = fs::File::open(input).unwrap();
+        ids.insert(pool.put_blob(bytes, size).unwrap());
+    }
+    let ids: Vec<_> = ids.into_iter().collect();
+    let path = tmp.path().join("holdout.pack");
+    BlobPack::write(&pool, ids.clone(), &path).unwrap();
+    let mut file_count = 0;
+    let mut bytes = 0;
+    let mut allocated = 0;
+    let mut todo = vec![store];
+    while let Some(path) = todo.pop() {
+        let metadata = fs::metadata(&path).unwrap();
+        allocated += metadata.blocks() * 512;
+        if metadata.is_dir() {
+            todo.extend(
+                fs::read_dir(&path)
+                    .unwrap()
+                    .map(|entry| entry.unwrap().path()),
+            );
+        } else {
+            file_count += 1;
+            bytes += metadata.len();
+        }
+    }
+    assert_eq!(file_count, ids.len());
+    let meta = fs::metadata(&path).unwrap();
+    let mut packed = BlobPack::open(&path).unwrap();
+    let mut times = Vec::new();
+    let mut shuffled = ids.clone();
+    for r in 0..6 {
+        let loose = || {
+            let start = Instant::now();
+            for id in &shuffled {
+                pool.verify_blob(*id).unwrap();
+            }
+            start.elapsed().as_nanos()
+        };
+        let mut pack = || {
+            let start = Instant::now();
+            for id in &shuffled {
+                packed.copy_blob(*id, std::io::sink()).unwrap();
+            }
+            start.elapsed().as_nanos()
+        };
+        let measurements = if r % 2 == 0 {
+            (loose(), pack())
+        } else {
+            let fast = pack();
+            (loose(), fast)
+        };
+        times.push(measurements);
+        let rotate = shuffled.len() / 2 + 1;
+        if rotate < shuffled.len() {
+            shuffled.rotate_left(rotate);
+        }
+        shuffled.reverse();
+    }
+    println!(
+        "input_files,objects,loose_bytes,pack_bytes,loose_allocated,pack_allocated,round,loose_verify_ns,pack_verify_ns"
+    );
+    for (round, (loose, pack)) in times.iter().enumerate() {
+        println!(
+            "{},{},{bytes},{},{allocated},{},{round},{loose},{pack}",
+            inputs.len(),
+            ids.len(),
+            meta.len(),
+            meta.blocks() * 512
+        );
+    }
+}
