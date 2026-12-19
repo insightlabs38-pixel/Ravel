@@ -11,3 +11,7 @@ The component retention receipts are append-only. Aborting an unpublished propos
 `ravel project snapshot prepare-revert ANCESTOR --ref main --expect CURRENT_SNAPSHOT` prepares a **new** descendant of the expected current tip with the exact published ancestor's pins. It records the ancestor in the local operation receipt and never edits component branches, indexes, or working files. Both snapshots must use the current exact Project manifest; a stale tip, different composition, or unrelated history refuses before preparation.
 
 Inspect the intent with `project snapshot pending OPERATION`, then complete it with the ordinary `project snapshot resume OPERATION`. A protected Project still needs a fresh full Run of that exact proposal, followed by its normal attestation. The ancestor's earlier successful Run does not qualify even when effective content is identical.
+
+## Independent Snapshot refs
+
+Use `ravel project snapshot refs` to list published pointers and `ravel project snapshot fork REVIEW --from EXISTING` to start a new line at an exact published Snapshot. It does not create another Snapshot, rerun CI, or edit a component. Existing names are never overwritten. A later advance of the fork is an ordinary proposal with independent expected-ref and validation checks.

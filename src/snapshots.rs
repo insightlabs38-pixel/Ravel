@@ -174,6 +174,57 @@ impl Project {
         read_ref(&self.connection()?, name)
     }
 
+    pub fn snapshot_refs(&self, limit: usize) -> io::Result<Vec<(BranchName, ObjectId)>> {
+        if limit > 1000 {
+            return Err(invalid("Snapshot ref listing limit cannot exceed 1000"));
+        }
+        let c = self.connection()?;
+        if version(&c)? < 2 {
+            return Ok(Vec::new());
+        }
+        let mut query = c
+            .prepare("SELECT name,id FROM snapshot_refs ORDER BY name LIMIT ?1")
+            .map_err(sql_error)?;
+        let rows = query
+            .query_map([limit], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
+            })
+            .map_err(sql_error)?;
+        rows.map(|row| {
+            let (name, id) = row.map_err(sql_error)?;
+            Ok((name.parse().map_err(io::Error::other)?, oid(id)?))
+        })
+        .collect()
+    }
+
+    /// Create an independent ref to an already published Snapshot, without republishing it.
+    pub fn fork_snapshot(
+        &self,
+        name: &BranchName,
+        from: &SnapshotSelector,
+    ) -> io::Result<ObjectId> {
+        let mut c = self.connection()?;
+        let tx = c
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sql_error)?;
+        let selected = resolve_snapshot(&tx, from)?;
+        if tx
+            .execute(
+                "INSERT INTO snapshot_refs(name,id) VALUES(?1,?2) ON CONFLICT(name) DO NOTHING",
+                params![name.as_str(), &selected.id.0[..]],
+            )
+            .map_err(sql_error)?
+            != 1
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "Project Snapshot ref already exists",
+            ));
+        }
+        tx.commit().map_err(sql_error)?;
+        Ok(selected.id)
+    }
+
     pub fn resolve_snapshot(&self, value: &SnapshotSelector) -> io::Result<Snapshot> {
         let mut c = self.connection()?;
         let tx = c.transaction().map_err(sql_error)?;

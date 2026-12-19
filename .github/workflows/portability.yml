@@ -1,3 +1,4 @@
+# Qualification point: exact non-destructive Project Snapshot revert and fork refs.
 # Qualification point: shared portable replay receipt types and migration.
 # Qualification point: v15 exact resolved replay and repository schema readers.
 # Qualification point: guarded Run startup, exact retry and static header limits.

@@ -45,6 +45,17 @@ pub(super) enum SnapshotCommand {
         #[arg(default_value = "main")]
         selector: SnapshotSelector,
     },
+    /// Create a new ref pointing to an already published Snapshot.
+    Fork {
+        name: BranchName,
+        #[arg(long)]
+        from: SnapshotSelector,
+    },
+    /// List the Project's published Snapshot refs.
+    Refs {
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+    },
     /// List recently published Snapshots.
     List {
         #[arg(long, default_value_t = 20)]
@@ -185,6 +196,37 @@ pub(super) fn run(
         }
         SnapshotCommand::Show { selector } => {
             show_published(cli, out, &project.resolve_snapshot(selector)?, None)
+        }
+        SnapshotCommand::Fork { name, from } => {
+            let id = project.fork_snapshot(name, from)?;
+            if cli.json {
+                writeln!(
+                    out,
+                    "{}",
+                    json!({"schema":1,"reference":name.as_str(),"snapshot":id.to_string()})
+                )
+            } else {
+                writeln!(out, "Created Project ref {} at {id}", name.as_str())
+            }
+        }
+        SnapshotCommand::Refs { limit } => {
+            let rows = project.snapshot_refs(*limit)?;
+            if cli.json {
+                let refs: Vec<_> = rows
+                    .iter()
+                    .map(|(name, id)| {
+                        json!({
+                            "reference":name.as_str(), "snapshot":id.to_string(),
+                        })
+                    })
+                    .collect();
+                writeln!(out, "{}", json!({"schema":1,"refs":refs}))
+            } else {
+                for (name, id) in rows {
+                    writeln!(out, "{}  {id}", name.as_str())?;
+                }
+                Ok(())
+            }
         }
         SnapshotCommand::Pending {
             operation: Some(id),

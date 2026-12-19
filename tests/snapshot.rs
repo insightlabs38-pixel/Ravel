@@ -179,6 +179,117 @@ fn project_revert_prepares_exact_ancestor_pins_without_moving_component_branches
 }
 
 #[test]
+fn project_snapshot_refs_fork_exact_history_and_diverge_without_overwriting() {
+    use std::{collections::BTreeMap, sync::Barrier};
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path();
+    let app = Repository::initialize(&directory(root, "app")).unwrap();
+    native(&app, b"base");
+    let path = directory(root, "project");
+    let project = Project::initialize(&path, "forks").unwrap();
+    add(&project, &app, "app");
+    assert_eq!(
+        cli(&path, &["project", "snapshot", "refs"])["refs"],
+        serde_json::json!([])
+    );
+    let first = cli(&path, &["project", "snapshot", "create"]);
+    let first = first["snapshot"]["id"].as_str().unwrap();
+    native(&app, b"main line");
+    let current = cli(&path, &["project", "snapshot", "create", "--pin", "app=@"]);
+    let current = current["snapshot"]["id"].as_str().unwrap();
+    let fork = cli(
+        &path,
+        &["project", "snapshot", "fork", "review", "--from", first],
+    );
+    assert_eq!(fork["reference"], "review");
+    assert_eq!(fork["snapshot"], first);
+    assert_eq!(
+        project.snapshots(10).unwrap().len(),
+        2,
+        "fork republished a Snapshot"
+    );
+    let refs = cli(&path, &["project", "snapshot", "refs"]);
+    assert_eq!(
+        refs["refs"],
+        serde_json::json!([
+            {"reference":"main","snapshot":current}, {"reference":"review","snapshot":first}
+        ])
+    );
+
+    let ready = Barrier::new(3);
+    let outcomes = std::thread::scope(|scope| {
+        let a = scope.spawn(|| {
+            ready.wait();
+            project.fork_snapshot(&"raced".parse().unwrap(), &first.parse().unwrap())
+        });
+        let b = scope.spawn(|| {
+            ready.wait();
+            project.fork_snapshot(&"raced".parse().unwrap(), &current.parse().unwrap())
+        });
+        ready.wait();
+        [a.join().unwrap(), b.join().unwrap()]
+    });
+    let won = outcomes
+        .iter()
+        .find_map(|result| result.as_ref().ok())
+        .unwrap();
+    assert_eq!(
+        project.snapshot_ref(&"raced".parse().unwrap()).unwrap(),
+        Some(*won)
+    );
+    assert_eq!(outcomes.iter().filter(|r| r.is_err()).count(), 1);
+    assert_eq!(
+        outcomes
+            .iter()
+            .find_map(|r| r.as_ref().err())
+            .unwrap()
+            .kind(),
+        std::io::ErrorKind::AlreadyExists
+    );
+    assert_eq!(project.snapshots(10).unwrap().len(), 2);
+
+    let pending_name = "prepared-elsewhere".parse().unwrap();
+    let pending = project
+        .prepare_snapshot(&pending_name, None, &BTreeMap::new())
+        .unwrap();
+    project
+        .fork_snapshot(&pending_name, &first.parse().unwrap())
+        .unwrap();
+    assert!(project.resume_snapshot(pending.operation).is_err());
+    assert_eq!(
+        project.snapshot_ref(&pending_name).unwrap(),
+        Some(first.parse().unwrap())
+    );
+
+    let review_tip = native(&app, b"third independent view");
+    let review = project
+        .prepare_snapshot(
+            &"review".parse().unwrap(),
+            Some(first.parse().unwrap()),
+            &BTreeMap::from([("app".into(), Revision::Commit(review_tip))]),
+        )
+        .unwrap();
+    let review = project.resume_snapshot(review.operation).unwrap();
+    assert_eq!(review.parents, [first.parse().unwrap()]);
+    assert_eq!(review.pins[0].commit, review_tip);
+    assert_eq!(
+        project.snapshot_ref(&"main".parse().unwrap()).unwrap(),
+        Some(current.parse().unwrap())
+    );
+    assert_eq!(
+        project.snapshot_ref(&"review".parse().unwrap()).unwrap(),
+        Some(review.id)
+    );
+    assert_eq!(
+        cli(&path, &["project", "snapshot", "refs", "--limit", "1"])["refs"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[test]
 fn cli_snapshot_keeps_unchanged_components_pinned_and_separates_content_from_history() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
