@@ -36,4 +36,5 @@ print(paths[0])'
 )"
 # Print the original gate location in the log without assuming every host uses ./target.
 printf 'Core test target: %s\n' "$target"
+bash scripts/qualify-cli-stack.sh "$binary"
 bash scripts/dogfood.sh "$binary"

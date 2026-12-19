@@ -39,8 +39,20 @@ struct Cli {
     command: Command,
 }
 
+// Keep CLI names flat while avoiding one giant stack frame in Clap's
+// debug-mode command builder, particularly on the 1 MiB Windows main stack.
 #[derive(Subcommand)]
 enum Command {
+    #[command(flatten)]
+    Local(LocalCommand),
+    #[command(flatten)]
+    Product(ProductCommand),
+    #[command(flatten)]
+    Exchange(ExchangeCommand),
+}
+
+#[derive(Subcommand)]
+enum LocalCommand {
     /// Find the nearest repository and project roots independently.
     Root,
     /// Verify reachable repository metadata and Blob envelopes or bytes.
@@ -184,6 +196,10 @@ enum Command {
         #[arg(long = "path")]
         paths: Vec<ravel::path::RepoPath>,
     },
+}
+
+#[derive(Subcommand)]
+enum ProductCommand {
     /// Manage stable logical Changes independently of the staged index.
     Change {
         #[command(subcommand)]
@@ -231,6 +247,10 @@ enum Command {
         #[command(subcommand)]
         command: cli_project::ProjectCommand,
     },
+}
+
+#[derive(Subcommand)]
+enum ExchangeCommand {
     /// Exchange native histories through an explicit filesystem location.
     Remote {
         #[command(subcommand)]
@@ -424,30 +444,31 @@ struct SwitchArgs {
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let result = match &cli.command {
-        Command::Root => print_roots(&cli),
-        Command::Init { pool } => init(&cli, pool.as_deref()),
-        Command::Pool { command } => cli_pool::run(&cli, command),
-        Command::Pack { command } => cli_pack::run(&cli, command),
-        Command::Verify { deep } | Command::Doctor { deep } => verify(&cli, *deep),
-        Command::Add { paths } => add(&cli, paths.clone()),
-        Command::Rm { cached, paths } => rm(&cli, *cached, paths.clone()),
-        Command::Unstage { paths } => unstage(&cli, paths.clone()),
-        Command::Commit {
+        Command::Local(LocalCommand::Root) => print_roots(&cli),
+        Command::Local(LocalCommand::Init { pool }) => init(&cli, pool.as_deref()),
+        Command::Local(LocalCommand::Pool { command }) => cli_pool::run(&cli, command),
+        Command::Local(LocalCommand::Pack { command }) => cli_pack::run(&cli, command),
+        Command::Local(LocalCommand::Verify { deep })
+        | Command::Local(LocalCommand::Doctor { deep }) => verify(&cli, *deep),
+        Command::Local(LocalCommand::Add { paths }) => add(&cli, paths.clone()),
+        Command::Local(LocalCommand::Rm { cached, paths }) => rm(&cli, *cached, paths.clone()),
+        Command::Local(LocalCommand::Unstage { paths }) => unstage(&cli, paths.clone()),
+        Command::Local(LocalCommand::Commit {
             message,
             author_name,
             author_email,
-        } => commit(
+        }) => commit(
             &cli,
             message,
             author_name.as_deref(),
             author_email.as_deref(),
         ),
-        Command::Log {
+        Command::Local(LocalCommand::Log {
             limit,
             from,
             path,
             all_parents,
-        } => log(
+        }) => log(
             &cli,
             ravel::graph::HistoryQuery {
                 start: from.as_ref(),
@@ -456,98 +477,118 @@ fn main() -> ExitCode {
                 limit: *limit,
             },
         ),
-        Command::MergeBase { left, right } => merge_base(&cli, left, right),
-        Command::Merge(args) => merge(&cli, args),
-        Command::CherryPick(args) => cli_replay::run(&cli, args),
-        Command::ReplayStack(args) => cli_replay::run_stack(&cli, args),
-        Command::CherryPickPlan { source, mainline } => cherry_pick_plan(&cli, source, *mainline),
-        Command::Op { command } => operation(&cli, command),
-        Command::Git { command } => git_exchange(&cli, command),
-        Command::Bundle { command } => cli_bundle::run(&cli, command),
-        Command::Remote { command } => cli_remote::run(&cli, command),
+        Command::Exchange(ExchangeCommand::MergeBase { left, right }) => {
+            merge_base(&cli, left, right)
+        }
+        Command::Exchange(ExchangeCommand::Merge(args)) => merge(&cli, args),
+        Command::Exchange(ExchangeCommand::CherryPick(args)) => cli_replay::run(&cli, args),
+        Command::Exchange(ExchangeCommand::ReplayStack(args)) => cli_replay::run_stack(&cli, args),
+        Command::Exchange(ExchangeCommand::CherryPickPlan { source, mainline }) => {
+            cherry_pick_plan(&cli, source, *mainline)
+        }
+        Command::Exchange(ExchangeCommand::Op { command }) => operation(&cli, command),
+        Command::Exchange(ExchangeCommand::Git { command }) => git_exchange(&cli, command),
+        Command::Exchange(ExchangeCommand::Bundle { command }) => cli_bundle::run(&cli, command),
+        Command::Exchange(ExchangeCommand::Remote { command }) => cli_remote::run(&cli, command),
         #[cfg(feature = "signing")]
-        Command::Signature { command } => cli_signature::run(&cli, command),
-        Command::Query { expression, limit } => query_history(&cli, expression, *limit),
-        Command::Project { command } => cli_project::run(&cli, command),
+        Command::Product(ProductCommand::Signature { command }) => {
+            cli_signature::run(&cli, command)
+        }
+        Command::Product(ProductCommand::Query { expression, limit }) => {
+            query_history(&cli, expression, *limit)
+        }
+        Command::Product(ProductCommand::Project { command }) => cli_project::run(&cli, command),
         #[cfg(feature = "backend")]
-        Command::Backend { project, command } => cli_backend::run(&cli, *project, command),
-        Command::Dev { command } => cli_dev::run(&cli, command),
-        Command::Pipeline { command } => cli_pipeline::run(&cli, command),
-        Command::Deploy { project, command } => cli_deployment::run(&cli, *project, command),
-        Command::Change { command } => cli_change::run(&cli, command),
-        Command::Materialize {
+        Command::Product(ProductCommand::Backend { project, command }) => {
+            cli_backend::run(&cli, *project, command)
+        }
+        Command::Product(ProductCommand::Dev { command }) => cli_dev::run(&cli, command),
+        Command::Product(ProductCommand::Pipeline { command }) => cli_pipeline::run(&cli, command),
+        Command::Product(ProductCommand::Deploy { project, command }) => {
+            cli_deployment::run(&cli, *project, command)
+        }
+        Command::Product(ProductCommand::Change { command }) => cli_change::run(&cli, command),
+        Command::Local(LocalCommand::Materialize {
             revision,
             into,
             paths,
-        } => materialize(&cli, revision, into, paths),
-        Command::Reflog { branch, limit } => reflog(&cli, branch.as_ref(), *limit),
-        Command::Tag(args) => tag(&cli, args),
-        Command::Show { revision, stat } => show(&cli, revision, *stat),
-        Command::Diff {
+        }) => materialize(&cli, revision, into, paths),
+        Command::Exchange(ExchangeCommand::Reflog { branch, limit }) => {
+            reflog(&cli, branch.as_ref(), *limit)
+        }
+        Command::Local(LocalCommand::Tag(args)) => tag(&cli, args),
+        Command::Local(LocalCommand::Show { revision, stat }) => show(&cli, revision, *stat),
+        Command::Local(LocalCommand::Diff {
             staged,
             from,
             to,
             stat,
-        } => diff(&cli, *staged, from.as_ref().zip(to.as_ref()), *stat),
-        Command::DiffJson { path, from, to } => diff_json(&cli, path, from, to),
-        Command::MergeJsonPlan {
+        }) => diff(&cli, *staged, from.as_ref().zip(to.as_ref()), *stat),
+        Command::Local(LocalCommand::DiffJson { path, from, to }) => {
+            diff_json(&cli, path, from, to)
+        }
+        Command::Local(LocalCommand::MergeJsonPlan {
             path,
             base,
             ours,
             theirs,
-        } => merge_json_plan(&cli, path, base, ours, theirs),
-        Command::Branch { name, from } => branch(&cli, name.as_ref(), from.as_ref()),
-        Command::BranchRename { old, new, expect } => rename_branch(&cli, old, new, *expect),
-        Command::Switch(args) => switch(&cli, args),
-        Command::Restore { path, from } => restore(&cli, path, from.as_ref()),
-        Command::Status {
+        }) => merge_json_plan(&cli, path, base, ours, theirs),
+        Command::Local(LocalCommand::Branch { name, from }) => {
+            branch(&cli, name.as_ref(), from.as_ref())
+        }
+        Command::Local(LocalCommand::BranchRename { old, new, expect }) => {
+            rename_branch(&cli, old, new, *expect)
+        }
+        Command::Local(LocalCommand::Switch(args)) => switch(&cli, args),
+        Command::Local(LocalCommand::Restore { path, from }) => restore(&cli, path, from.as_ref()),
+        Command::Local(LocalCommand::Status {
             tracked_only,
             ignored,
-        } => status(&cli, *tracked_only, *ignored),
+        }) => status(&cli, *tracked_only, *ignored),
     };
     let code = match cli.command {
-        Command::Root => "ROOT_DISCOVERY",
-        Command::Init { .. } => "REPOSITORY_INIT",
-        Command::Pool { .. } => "SHARED_POOL",
-        Command::Pack { .. } => "BLOB_PACK",
-        Command::Verify { .. } => "VERIFY",
-        Command::Doctor { .. } => "DOCTOR",
-        Command::Add { .. } => "INDEX_ADD",
-        Command::Rm { .. } => "INDEX_REMOVE",
-        Command::Unstage { .. } => "INDEX_UNSTAGE",
-        Command::Commit { .. } => "COMMIT",
-        Command::Log { .. } => "LOG",
-        Command::MergeBase { .. } => "MERGE_BASE",
-        Command::Merge(_) => "MERGE",
-        Command::CherryPick(_) => "CHERRY_PICK",
-        Command::ReplayStack(_) => "REPLAY_STACK",
-        Command::CherryPickPlan { .. } => "CHERRY_PICK_PLAN",
-        Command::Op { .. } => "OPERATION",
-        Command::Git { .. } => "GIT_EXCHANGE",
-        Command::Bundle { .. } => "BUNDLE",
-        Command::Remote { .. } => "LOCAL_REMOTE",
-        Command::Project { .. } => "PROJECT",
-        Command::Query { .. } => "HISTORY_QUERY",
+        Command::Local(LocalCommand::Root) => "ROOT_DISCOVERY",
+        Command::Local(LocalCommand::Init { .. }) => "REPOSITORY_INIT",
+        Command::Local(LocalCommand::Pool { .. }) => "SHARED_POOL",
+        Command::Local(LocalCommand::Pack { .. }) => "BLOB_PACK",
+        Command::Local(LocalCommand::Verify { .. }) => "VERIFY",
+        Command::Local(LocalCommand::Doctor { .. }) => "DOCTOR",
+        Command::Local(LocalCommand::Add { .. }) => "INDEX_ADD",
+        Command::Local(LocalCommand::Rm { .. }) => "INDEX_REMOVE",
+        Command::Local(LocalCommand::Unstage { .. }) => "INDEX_UNSTAGE",
+        Command::Local(LocalCommand::Commit { .. }) => "COMMIT",
+        Command::Local(LocalCommand::Log { .. }) => "LOG",
+        Command::Exchange(ExchangeCommand::MergeBase { .. }) => "MERGE_BASE",
+        Command::Exchange(ExchangeCommand::Merge(_)) => "MERGE",
+        Command::Exchange(ExchangeCommand::CherryPick(_)) => "CHERRY_PICK",
+        Command::Exchange(ExchangeCommand::ReplayStack(_)) => "REPLAY_STACK",
+        Command::Exchange(ExchangeCommand::CherryPickPlan { .. }) => "CHERRY_PICK_PLAN",
+        Command::Exchange(ExchangeCommand::Op { .. }) => "OPERATION",
+        Command::Exchange(ExchangeCommand::Git { .. }) => "GIT_EXCHANGE",
+        Command::Exchange(ExchangeCommand::Bundle { .. }) => "BUNDLE",
+        Command::Exchange(ExchangeCommand::Remote { .. }) => "LOCAL_REMOTE",
+        Command::Product(ProductCommand::Project { .. }) => "PROJECT",
+        Command::Product(ProductCommand::Query { .. }) => "HISTORY_QUERY",
         #[cfg(feature = "signing")]
-        Command::Signature { .. } => "SIGNATURE",
-        Command::Pipeline { .. } => "PIPELINE",
+        Command::Product(ProductCommand::Signature { .. }) => "SIGNATURE",
+        Command::Product(ProductCommand::Pipeline { .. }) => "PIPELINE",
         #[cfg(feature = "backend")]
-        Command::Backend { .. } => "BACKEND",
-        Command::Dev { .. } => "DEV",
-        Command::Deploy { .. } => "DEPLOY",
-        Command::Change { .. } => "CHANGE",
-        Command::Materialize { .. } => "MATERIALIZE",
-        Command::Reflog { .. } => "REFLOG",
-        Command::Show { .. } => "SHOW",
-        Command::Tag(_) => "TAG",
-        Command::Diff { .. } => "DIFF",
-        Command::DiffJson { .. } => "DIFF_JSON",
-        Command::MergeJsonPlan { .. } => "MERGE_JSON_PLAN",
-        Command::Branch { .. } => "BRANCH",
-        Command::BranchRename { .. } => "BRANCH_RENAME",
-        Command::Switch(_) => "SWITCH",
-        Command::Restore { .. } => "RESTORE",
-        Command::Status { .. } => "STATUS",
+        Command::Product(ProductCommand::Backend { .. }) => "BACKEND",
+        Command::Product(ProductCommand::Dev { .. }) => "DEV",
+        Command::Product(ProductCommand::Deploy { .. }) => "DEPLOY",
+        Command::Product(ProductCommand::Change { .. }) => "CHANGE",
+        Command::Local(LocalCommand::Materialize { .. }) => "MATERIALIZE",
+        Command::Exchange(ExchangeCommand::Reflog { .. }) => "REFLOG",
+        Command::Local(LocalCommand::Show { .. }) => "SHOW",
+        Command::Local(LocalCommand::Tag(_)) => "TAG",
+        Command::Local(LocalCommand::Diff { .. }) => "DIFF",
+        Command::Local(LocalCommand::DiffJson { .. }) => "DIFF_JSON",
+        Command::Local(LocalCommand::MergeJsonPlan { .. }) => "MERGE_JSON_PLAN",
+        Command::Local(LocalCommand::Branch { .. }) => "BRANCH",
+        Command::Local(LocalCommand::BranchRename { .. }) => "BRANCH_RENAME",
+        Command::Local(LocalCommand::Switch(_)) => "SWITCH",
+        Command::Local(LocalCommand::Restore { .. }) => "RESTORE",
+        Command::Local(LocalCommand::Status { .. }) => "STATUS",
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,

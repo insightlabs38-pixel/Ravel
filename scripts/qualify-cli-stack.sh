@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+# Debug Clap builds must fit a 1 MiB main stack without linker flags.
+set -euo pipefail
+binary="$(python3 -c 'import pathlib,sys;print(pathlib.Path(sys.argv[1]).resolve(strict=True))' "${1:?expected native Ravel binary}")"
+[[ "$(uname -s)" == Linux ]] || exit 0
+ulimit -c 0
+ulimit -s 1024
+"$binary" --version >/dev/null
+"$binary" pack verify --help >/dev/null
+"$binary" project snapshot diff --help >/dev/null
+"$binary" project workspace materialize --help >/dev/null
+"$binary" pipeline run --help >/dev/null
+"$binary" dev status --help >/dev/null
+"$binary" git import --help >/dev/null
+root="$(mktemp -d)"
+trap 'rm -rf "$root"' EXIT
+mkdir "$root/repo"
+"$binary" --at "$root/repo" init >/dev/null
+printf '%s\n' 'small exact packed record' > "$root/repo/source"
+"$binary" --at "$root/repo" add source >/dev/null
+"$binary" --at "$root/repo" commit -m 'small stack fixture' --author-name Fixture --author-email fixture@example.test >/dev/null
+"$binary" --at "$root/repo" pack from-revision --compact --into "$root/compact.pack" >/dev/null
+"$binary" pack verify "$root/compact.pack" >/dev/null
+printf '%s\n' 'Help, native commit, and compact pack verification fit a 1 MiB main stack.'
