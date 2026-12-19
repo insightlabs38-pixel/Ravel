@@ -42,6 +42,7 @@ pub mod pipeline;
 pub mod pool;
 pub mod preview;
 pub mod project;
+pub mod project_bisect;
 pub mod project_exchange;
 pub mod project_history;
 pub mod project_manifest;

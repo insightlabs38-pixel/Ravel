@@ -1,3 +1,4 @@
+# Qualification point: coherent Project static rollout, CI bisect, and explicit pack CLI.
 # Qualification point: Project doctor, Snapshot release plans, and raw Blob packs.
 # Qualification point: shared pools and bounded duplicate-object staging.
 # Qualification point: portable Project Snapshot archives and restore.

@@ -879,3 +879,113 @@ fn coherent_project_rollout_restarts_preserves_all_mounts_and_rolls_back() {
     assert_eq!(body("web"), "web:generation-one");
     drop(running);
 }
+
+#[cfg(unix)]
+#[test]
+fn project_bisect_selects_exact_multirepo_probe_and_preserves_flaky_evidence() {
+    let tmp = tempfile::tempdir().unwrap();
+    let app = Repository::initialize(&directory(tmp.path(), "app")).unwrap();
+    let dep = Repository::initialize(&directory(tmp.path(), "dep")).unwrap();
+    let switch = tmp.path().join("fixture-flake");
+    let config = format!(
+        "schema=1\nname='regression'\n[[tasks]]\nname='check'\nargv=['/bin/sh','-c','test -f \"$TEST_OVERRIDE\" || grep -qx good app/f']\ninputs=['app/f']\n[tasks.environment]\nTEST_OVERRIDE={:?}\n",
+        switch.to_str().unwrap()
+    );
+    fs::write(app.info().root.join("pipeline.toml"), config).unwrap();
+    app.stage_files(vec!["pipeline.toml".parse().unwrap()])
+        .unwrap();
+    native(&app, b"good\n");
+    native(&dep, b"dependency v1");
+    let dir = directory(tmp.path(), "project");
+    let project = Project::initialize(&dir, "regression").unwrap();
+    add(&project, &app, "app");
+    add(&project, &dep, "dep");
+    let components = cli(&dir, &["project", "component", "list"]);
+    let app_component = project
+        .manifest()
+        .unwrap()
+        .manifest
+        .components
+        .into_iter()
+        .find(|p| p.name == "app")
+        .unwrap()
+        .id
+        .to_string();
+    assert!(!components.is_null());
+    let create = |pin: Option<&str>| {
+        let mut args = vec!["project", "snapshot", "create"];
+        if let Some(pin) = pin {
+            args.extend(["--pin", pin]);
+        }
+        cli(&dir, &args)["snapshot"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let first = create(None);
+    native(&dep, b"dependency v2");
+    let second = create(Some("dep=@"));
+    native(&app, b"regression\n");
+    let third = create(Some("app=@"));
+    native(&dep, b"dependency v3");
+    let fourth = create(Some("dep=@"));
+    let run = |snapshot: &str, focus: Option<&str>, success: bool| {
+        let mut args = vec![
+            "pipeline",
+            "run",
+            "pipeline.toml",
+            "--snapshot",
+            snapshot,
+            "--component",
+            "app",
+            "--trusted-host",
+        ];
+        if let Some(base) = focus {
+            args.extend(["--focus-from", base]);
+        }
+        let out = Command::new(env!("CARGO_BIN_EXE_ravel"))
+            .arg("--json")
+            .arg("--at")
+            .arg(&dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.success(), success, "{out:?}");
+        let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        json["run"]["id"].as_str().unwrap().to_owned()
+    };
+    let good = run(&first, None, true);
+    let bad = run(&fourth, None, false);
+    let report = |cases: &[&str]| {
+        let mut args = vec![
+            "project", "bisect", "--good", &first, "--bad", &fourth, "--task", "check",
+        ];
+        for id in cases {
+            args.extend(["--run", id]);
+        }
+        cli(&dir, &args)["bisect"].clone()
+    };
+    let pending = report(&[&good, &bad]);
+    assert_eq!(pending["status"], "probe_needed");
+    assert_eq!(pending["next"], second);
+    let focused = run(&second, Some(&first), true);
+    let pending = report(&[&good, &bad, &focused]);
+    assert_eq!(pending["status"], "probe_needed");
+    assert_eq!(pending["next"], third);
+    assert_eq!(pending["observations"][1]["inconclusive"][0], focused);
+    let middle_good = run(&second, None, true);
+    let first_bad = run(&third, None, false);
+    let result = report(&[&good, &bad, &middle_good, &first_bad]);
+    assert_eq!(result["status"], "adjacent_observed_boundary");
+    assert_eq!(result["latest_good"], second);
+    assert_eq!(result["earliest_bad"], third);
+    assert_eq!(
+        result["changed_components"],
+        serde_json::json!([app_component])
+    );
+    fs::write(switch, b"alternate local condition").unwrap();
+    let passed_again = run(&third, None, true);
+    let flaky = report(&[&good, &bad, &middle_good, &first_bad, &passed_again]);
+    assert_eq!(flaky["status"], "flaky");
+    assert!(flaky["next"].is_null());
+}

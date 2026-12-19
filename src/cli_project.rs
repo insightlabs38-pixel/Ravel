@@ -51,6 +51,17 @@ pub(super) enum ProjectCommand {
         #[command(subcommand)]
         command: crate::cli_snapshot::SnapshotCommand,
     },
+    /// Find a Project regression boundary from explicit exact Run evidence without executing code.
+    Bisect {
+        #[arg(long)]
+        good: ravel::snapshots::SnapshotSelector,
+        #[arg(long)]
+        bad: ravel::snapshots::SnapshotSelector,
+        #[arg(long)]
+        task: String,
+        #[arg(long = "run", required = true)]
+        runs: Vec<uuid::Uuid>,
+    },
     /// Verify one published Snapshot ancestry, its bindings and exact native retention.
     Doctor {
         #[arg(default_value = "main")]
@@ -182,6 +193,33 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
     match command {
         ProjectCommand::Init { .. } | ProjectCommand::Restore { .. } => {
             Err(invalid("expected an existing Project"))
+        }
+        ProjectCommand::Bisect {
+            good,
+            bad,
+            task,
+            runs,
+        } => {
+            let report = project.bisect_evidence(good, bad, task, runs)?;
+            if cli.json {
+                writeln!(out, "{}", json!({"schema":1,"bisect":report}))
+            } else {
+                writeln!(
+                    out,
+                    "Project bisect: {} ({} Snapshots)",
+                    report.status, report.snapshots
+                )?;
+                if let Some(next) = report.next {
+                    writeln!(out, "Next Snapshot to test: {next}")?;
+                }
+                if let (Some(good), Some(bad)) = (report.latest_good, report.earliest_bad) {
+                    writeln!(
+                        out,
+                        "Latest observed pass: {good}; earliest observed failure: {bad}"
+                    )?;
+                }
+                Ok(())
+            }
         }
         ProjectCommand::Doctor { snapshot, deep } => {
             let report = project.verify_snapshot(snapshot, *deep)?;
