@@ -76,6 +76,7 @@ impl RunStore {
             artifact.id.parse().map_err(io::Error::other)?,
             run,
             task,
+            false,
         )
     }
     pub fn rollback(&self, name: &str, expected: Uuid, target: Uuid) -> io::Result<Generation> {
@@ -87,6 +88,7 @@ impl RunStore {
             old.artifact.parse().map_err(io::Error::other)?,
             old.run,
             &old.task,
+            true,
         )
     }
     fn activate(
@@ -96,6 +98,7 @@ impl RunStore {
         artifact: ObjectId,
         run: Uuid,
         task: &str,
+        disarm_follow: bool,
     ) -> io::Result<Generation> {
         let verified = StaticSite::load(self, artifact)?;
         if !verified.has_index() {
@@ -111,6 +114,11 @@ impl RunStore {
                 io::ErrorKind::WouldBlock,
                 "deployment desired generation changed",
             ));
+        }
+        if disarm_follow {
+            // A manual rollback and removal of its automatic rule must
+            // become visible together, including to older supervisors.
+            crate::deployment_follow::remove_follow(&tx, &current.name)?;
         }
         let id = Uuid::new_v4();
         tx.execute(

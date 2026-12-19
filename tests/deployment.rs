@@ -163,6 +163,81 @@ fn supervisor_keeps_stable_address_across_promotion_and_rollback() {
         store.deployment_follow("demo").unwrap().unwrap().last_run,
         Some(repeated.id)
     );
+    // A queued success and a manual rollback may race. If the refresh wins
+    // first, the stale rollback must refuse; a successful rollback wins durably.
+    let four = build(b"<h1>queued before rollback</h1>");
+    let go = std::sync::Barrier::new(3);
+    let (refreshed, rolled) = thread::scope(|scope| {
+        let refresher = scope.spawn(|| {
+            go.wait();
+            store.refresh_deployment("demo")
+        });
+        let roller = scope.spawn(|| {
+            go.wait();
+            store.rollback("demo", promoted, g1.id)
+        });
+        go.wait();
+        (refresher.join().unwrap().unwrap(), roller.join().unwrap())
+    });
+    let manual = match rolled {
+        Ok(generation) => generation,
+        Err(error) => {
+            assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
+            let current = refreshed.desired.unwrap();
+            assert_ne!(current, promoted);
+            assert_eq!(
+                store.deployment_follow("demo").unwrap().unwrap().last_run,
+                Some(four)
+            );
+            store.rollback("demo", current, g1.id).unwrap()
+        }
+    };
+    assert!(store.deployment_follow("demo").unwrap().is_none());
+    assert_eq!(
+        store.refresh_deployment("demo").unwrap().desired,
+        Some(manual.id)
+    );
+    let five = build(b"<h1>queued while unfollowed</h1>");
+    assert_eq!(
+        store.refresh_deployment("demo").unwrap().desired,
+        Some(manual.id)
+    );
+    assert!(
+        store
+            .follow_deployment_at("demo", Some(promoted), pipeline, "web")
+            .is_err()
+    );
+    assert!(store.deployment_follow("demo").unwrap().is_none());
+    let reopened = RunStore::open(&root.join(".ravel"), false).unwrap();
+    let listener = reopened.bind_deployment("demo").unwrap();
+    let server = thread::spawn(move || reopened.supervise("demo", listener, Some(1)).unwrap());
+    assert!(get(address).ends_with("<h1>first</h1>"));
+    server.join().unwrap();
+    store
+        .follow_deployment_at("demo", Some(manual.id), pipeline, "web")
+        .unwrap();
+    assert_eq!(
+        store.refresh_deployment("demo").unwrap().desired,
+        Some(manual.id)
+    );
+    assert!(
+        store
+            .deployment_follow("demo")
+            .unwrap()
+            .unwrap()
+            .last_run
+            .is_none()
+    );
+    let six = build(b"<h1>new success after rearm</h1>");
+    assert_ne!(six, five);
+    assert_ne!(
+        store.refresh_deployment("demo").unwrap().desired,
+        Some(manual.id)
+    );
+    assert_eq!(
+        store.deployment_follow("demo").unwrap().unwrap().last_run,
+        Some(six)
+    );
     assert!(store.unfollow_deployment("demo").unwrap());
 }
 

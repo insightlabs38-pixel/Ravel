@@ -23,14 +23,32 @@ impl RunStore {
         pipeline: ObjectId,
         task: &str,
     ) -> io::Result<Follow> {
+        let expected = self.deployment(name)?.desired;
+        self.follow_deployment_at(name, expected, pipeline, task)
+    }
+
+    pub fn follow_deployment_at(
+        &self,
+        name: &str,
+        expected: Option<Uuid>,
+        pipeline: ObjectId,
+        task: &str,
+    ) -> io::Result<Follow> {
         if !crate::project_manifest::valid_name(task) {
             return Err(invalid("invalid task name"));
         }
-        let name = self.deployment(name)?.name;
         let mut c = self.connection()?;
         let tx = c
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql_error)?;
+        let current = crate::deployment::read(&tx, name)?;
+        if current.desired != expected {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "deployment desired generation changed before follow",
+            ));
+        }
+        let name = current.name;
         ensure_run_sequence(&tx)?;
         tx.execute_batch("CREATE TABLE IF NOT EXISTS deployment_follows(
             name TEXT PRIMARY KEY REFERENCES deployments(name),pipeline BLOB NOT NULL CHECK(length(pipeline)=32),task TEXT NOT NULL,
@@ -46,9 +64,9 @@ impl RunStore {
         tx.execute("INSERT INTO deployment_follows VALUES(?1,?2,?3,?4,NULL,NULL)
             ON CONFLICT(name) DO UPDATE SET pipeline=excluded.pipeline,task=excluded.task,cursor=excluded.cursor,last_run=NULL,problem=NULL",
             params![name,&pipeline.0[..],task,high]).map_err(sql_error)?;
+        let persisted = rule(&tx, &name)?.ok_or_else(|| invalid("follow rule did not persist"))?;
         tx.commit().map_err(sql_error)?;
-        self.deployment_follow(&name)?
-            .ok_or_else(|| invalid("follow rule did not persist"))
+        Ok(persisted)
     }
     pub fn deployment_follow(&self, name: &str) -> io::Result<Option<Follow>> {
         let canonical = self.deployment(name)?.name;
@@ -57,15 +75,7 @@ impl RunStore {
     }
     pub fn unfollow_deployment(&self, name: &str) -> io::Result<bool> {
         let canonical = self.deployment(name)?.name;
-        let c = self.connection()?;
-        if rule(&c, &canonical)?.is_none() {
-            return Ok(false);
-        }
-        Ok(
-            c.execute("DELETE FROM deployment_follows WHERE name=?1", [canonical])
-                .map_err(sql_error)?
-                == 1,
-        )
+        remove_follow(&self.connection()?, &canonical)
     }
 
     pub fn refresh_deployment(&self, name: &str) -> io::Result<Deployment> {
@@ -183,15 +193,28 @@ impl RunStore {
 pub(crate) fn ensure_run_sequence(c: &Connection) -> io::Result<()> {
     c.execute_batch("CREATE TABLE IF NOT EXISTS ordered_runs(sequence INTEGER PRIMARY KEY,run TEXT NOT NULL UNIQUE REFERENCES runs(id)) STRICT;").map_err(sql_error)
 }
+fn has_follow_table(c: &Connection) -> io::Result<bool> {
+    c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='deployment_follows')",
+        [],
+        |r| r.get(0),
+    )
+    .map_err(sql_error)
+}
+
+pub(crate) fn remove_follow(c: &Connection, name: &str) -> io::Result<bool> {
+    if !has_follow_table(c)? {
+        return Ok(false);
+    }
+    Ok(
+        c.execute("DELETE FROM deployment_follows WHERE name=?1", [name])
+            .map_err(sql_error)?
+            == 1,
+    )
+}
+
 fn rule(c: &Connection, name: &str) -> io::Result<Option<Follow>> {
-    let exists: bool = c
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='deployment_follows')",
-            [],
-            |r| r.get(0),
-        )
-        .map_err(sql_error)?;
-    if !exists {
+    if !has_follow_table(c)? {
         return Ok(None);
     }
     c.query_row(

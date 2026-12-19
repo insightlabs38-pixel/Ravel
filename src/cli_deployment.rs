@@ -22,7 +22,7 @@ pub(super) enum DeployCommand {
         #[arg(long)]
         expect: Option<Uuid>,
     },
-    /// Select a prior verified generation without deleting history.
+    /// Select a prior verified generation and stop any active follow rule.
     Rollback {
         name: String,
         #[arg(long)]
@@ -37,6 +37,9 @@ pub(super) enum DeployCommand {
         pipeline: ravel::object::ObjectId,
         #[arg(long)]
         task: String,
+        /// Refuse to arm if a different generation is currently desired.
+        #[arg(long)]
+        expect: Option<Uuid>,
     },
     /// Stop automatic promotion without changing desired source.
     Unfollow { name: String },
@@ -78,7 +81,11 @@ pub(super) fn run(cli: &crate::Cli, project: bool, cmd: &DeployCommand) -> io::R
             name,
             pipeline,
             task,
-        } => json!({"schema":1,"follow":store.follow_deployment(name,*pipeline,task)?}),
+            expect,
+        } => {
+            let expected = expect.or(store.deployment(name)?.desired);
+            json!({"schema":1,"follow":store.follow_deployment_at(name,expected,*pipeline,task)?})
+        }
         DeployCommand::Unfollow { name } => {
             json!({"schema":1,"unfollowed":store.unfollow_deployment(name)?})
         }
