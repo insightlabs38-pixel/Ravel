@@ -124,12 +124,7 @@ impl LocalRemote {
         let native = scratch.path().join("native");
         self.store.write_bundle(&Revision::Commit(tip), &path)?;
         let receipt = bundle::restore(&path, &native)?;
-        // Materialize into a new destination first; an imported native repo is
-        // only discoverable after its ready metadata is moved into place.
-        Repository::open(&native)?.materialize(&Revision::Commit(tip), into)?;
-        fs::rename(native.join(".ravel"), into.join(".ravel"))?;
-        #[cfg(unix)]
-        fs::File::open(into)?.sync_all()?;
+        materialize_verified_clone(&Repository::open(&native)?, tip, into)?;
         Ok(receipt)
     }
     #[cfg(unix)]
@@ -163,6 +158,19 @@ impl LocalRemote {
             .read_branch(branch)?
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "remote branch does not exist"))
     }
+}
+pub(crate) fn materialize_verified_clone(
+    repo: &Repository,
+    tip: ObjectId,
+    into: &Path,
+) -> io::Result<()> {
+    // A clone is discoverable only after verified bytes have been written
+    // to a new destination and the already-ready metadata is moved in.
+    repo.materialize(&Revision::Commit(tip), into)?;
+    fs::rename(repo.info().root.join(".ravel"), into.join(".ravel"))?;
+    #[cfg(unix)]
+    fs::File::open(into)?.sync_all()?;
+    Ok(())
 }
 fn invalid(s: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, s)

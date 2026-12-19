@@ -1,0 +1,33 @@
+name: S3 qualification
+on:
+  push:
+    branches: [develop, main]
+    paths:
+      - '.github/workflows/s3.yml'
+      - 'Cargo.lock'
+      - 'Cargo.toml'
+      - 'scripts/qualify-s3.sh'
+      - 'src/s3_remote.rs'
+      - 'src/cli_remote.rs'
+      - 'src/local_remote.rs'
+      - 'src/bundle.rs'
+      - 'tests/s3_provider.rs'
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  GIT_DEFAULT_HASH: sha256
+jobs:
+  rustfs:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - run: rustup toolchain install 1.85.1 --profile minimal
+      - run: cargo +1.85.1 test --locked --features s3 --lib s3_remote
+      - run: bash scripts/qualify-s3.sh
+        env:
+          RUSTUP_TOOLCHAIN: 1.85.1

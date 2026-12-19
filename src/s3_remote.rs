@@ -1,0 +1,873 @@
+//! Optional S3 transport for native repository refs and verified objects.
+//! The underlying S3 client supplies authentication and conditional requests.
+use crate::{
+    bundle::{self, BundleReceipt},
+    format::{Kind, MetadataObject, Mode},
+    object::ObjectId,
+    refs::BranchName,
+    repository::Repository,
+    selector::Revision,
+};
+use futures_util::StreamExt;
+use object_store::{
+    ClientOptions, ObjectStore, PutMode, PutOptions, RetryConfig, UpdateVersion,
+    aws::{AmazonS3Builder, S3ConditionalPut},
+    path::Path as Key,
+};
+use serde::{Deserialize, Serialize};
+use std::{collections::BTreeMap, fs, io, path::Path, time::Duration};
+use uuid::Uuid;
+
+const MAX_OBJECT: usize = 64 << 20;
+const MAX_TOTAL: u64 = 2 << 30;
+const MAX_COUNT: usize = 1_000_000;
+const MAX_CONTROL: usize = 4096;
+
+pub struct S3Config<'a> {
+    pub endpoint: &'a str,
+    pub region: &'a str,
+    pub bucket: &'a str,
+    pub prefix: &'a str,
+}
+
+pub struct S3Remote {
+    transport: Transport,
+    id: Uuid,
+}
+
+struct Transport {
+    store: Box<dyn ObjectStore>,
+    runtime: tokio::runtime::Runtime,
+    prefix: Key,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct RemoteMarker {
+    schema: u8,
+    remote: Uuid,
+}
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct RefRecord {
+    generation: Uuid,
+    source: Uuid,
+    head: String,
+}
+struct RemoteRef {
+    record: RefRecord,
+    head: ObjectId,
+    version: UpdateVersion,
+}
+struct ObjectData {
+    bytes: Vec<u8>,
+    version: UpdateVersion,
+}
+
+impl Transport {
+    fn s3(config: &S3Config<'_>) -> io::Result<Self> {
+        let url =
+            url::Url::parse(config.endpoint).map_err(|_| invalid("invalid S3 endpoint URL"))?;
+        let localhost = match url.host() {
+            Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+            Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+            Some(url::Host::Domain(domain)) => domain == "localhost",
+            None => false,
+        };
+        if (url.scheme() != "https" && !(url.scheme() == "http" && localhost))
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.query().is_some()
+            || url.fragment().is_some()
+            || url.path() != "/"
+        {
+            return Err(invalid(
+                "S3 endpoint must be HTTPS (HTTP only on loopback), with no credentials, path or query",
+            ));
+        }
+        if config.region.is_empty()
+            || config.region.len() > 64
+            || !safe_segment(config.region)
+            || !(3..=63).contains(&config.bucket.len())
+            || !config
+                .bucket
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+            || !config.bucket.as_bytes()[0].is_ascii_alphanumeric()
+            || !config.bucket.as_bytes()[config.bucket.len() - 1].is_ascii_alphanumeric()
+        {
+            return Err(invalid("invalid explicit S3 region or bucket name"));
+        }
+        if config.prefix.is_empty()
+            || config.prefix.len() > 256
+            || config
+                .prefix
+                .split('/')
+                .any(|segment| !safe_segment(segment))
+        {
+            return Err(invalid(
+                "S3 remote requires a nonempty portable namespace prefix",
+            ));
+        }
+        let access = std::env::var("AWS_ACCESS_KEY_ID")
+            .map_err(|_| invalid("set AWS_ACCESS_KEY_ID for this S3 endpoint"))?;
+        let secret = std::env::var("AWS_SECRET_ACCESS_KEY")
+            .map_err(|_| invalid("set AWS_SECRET_ACCESS_KEY for this S3 endpoint"))?;
+        if access.is_empty() || secret.is_empty() {
+            return Err(invalid("S3 credential environment values cannot be empty"));
+        }
+        let mut builder = AmazonS3Builder::new()
+            .with_bucket_name(config.bucket)
+            .with_region(config.region)
+            .with_endpoint(url.as_str().trim_end_matches('/'))
+            .with_access_key_id(access)
+            .with_secret_access_key(secret)
+            .with_virtual_hosted_style_request(false)
+            .with_client_options(
+                ClientOptions::new()
+                    .with_allow_http(url.scheme() == "http")
+                    .with_connect_timeout(Duration::from_secs(5))
+                    .with_timeout(Duration::from_secs(30)),
+            )
+            .with_retry(RetryConfig {
+                max_retries: 2,
+                retry_timeout: Duration::from_secs(45),
+                ..Default::default()
+            })
+            .with_conditional_put(S3ConditionalPut::ETagMatch);
+        if let Ok(token) = std::env::var("AWS_SESSION_TOKEN") {
+            if !token.is_empty() {
+                builder = builder.with_token(token);
+            }
+        }
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let store = runtime.enter();
+        let built = builder.build().map_err(provider)?;
+        drop(store);
+        Ok(Self {
+            store: Box::new(built),
+            runtime,
+            prefix: Key::parse(config.prefix).map_err(io::Error::other)?,
+        })
+    }
+
+    fn key(&self, suffix: &str) -> io::Result<Key> {
+        Key::parse(format!("{}/{suffix}", self.prefix)).map_err(io::Error::other)
+    }
+
+    fn get(&self, key: &Key, limit: usize) -> io::Result<Option<ObjectData>> {
+        self.runtime.block_on(async {
+            let response = match self.store.get(key).await {
+                Ok(r) => r,
+                Err(object_store::Error::NotFound { .. }) => return Ok(None),
+                Err(error) => return Err(provider(error)),
+            };
+            if response.meta.size > limit as u64 {
+                return Err(invalid("S3 response exceeds its transfer limit"));
+            }
+            let size = response.meta.size as usize;
+            let version = UpdateVersion {
+                e_tag: response.meta.e_tag.clone(),
+                version: response.meta.version.clone(),
+            };
+            let mut bytes = Vec::with_capacity(size);
+            let mut stream = response.into_stream();
+            while let Some(chunk) = stream.next().await {
+                let chunk = chunk.map_err(provider)?;
+                if chunk.len() > size.saturating_sub(bytes.len()) {
+                    return Err(invalid("S3 response exceeds its declared byte length"));
+                }
+                bytes.extend_from_slice(&chunk);
+            }
+            if bytes.len() != size {
+                return Err(invalid("S3 response is shorter than declared"));
+            }
+            Ok(Some(ObjectData { bytes, version }))
+        })
+    }
+
+    fn put(&self, key: &Key, value: Vec<u8>, mode: PutMode) -> io::Result<()> {
+        self.runtime
+            .block_on(self.store.put_opts(
+                key,
+                value.into(),
+                PutOptions {
+                    mode,
+                    ..Default::default()
+                },
+            ))
+            .map(|_| ())
+            .map_err(provider)
+    }
+
+    fn require_conditional_puts(&self) -> io::Result<()> {
+        // Each probe owns its fresh key. Both guards are checked against real
+        // reads, so a provider that ignores conditional headers cannot qualify.
+        let key = self.key(&format!("probes/{}", Uuid::new_v4()))?;
+        self.put(&key, b"ravel-conditional-v1".to_vec(), PutMode::Create)?;
+        let result = (|| {
+            let initial = self
+                .get(&key, MAX_CONTROL)?
+                .ok_or_else(|| invalid("S3 conditional probe was not visible"))?;
+            if initial.bytes != b"ravel-conditional-v1" || initial.version.e_tag.is_none() {
+                return Err(invalid("S3 conditional probe lacks a readable ETag"));
+            }
+            expect_precondition(self.put(&key, b"should-not-overwrite".to_vec(), PutMode::Create))?;
+            self.put(
+                &key,
+                b"ravel-conditional-v2".to_vec(),
+                PutMode::Update(initial.version.clone()),
+            )?;
+            expect_precondition(self.put(
+                &key,
+                b"stale-writer".to_vec(),
+                PutMode::Update(initial.version),
+            ))?;
+            let updated = self
+                .get(&key, MAX_CONTROL)?
+                .ok_or_else(|| invalid("S3 updated probe was not visible"))?;
+            if updated.bytes != b"ravel-conditional-v2" {
+                return Err(invalid("S3 conditional probe contents were not preserved"));
+            }
+            Ok(())
+        })();
+        // Always use a new namespace key. Do not require bucket-wide Delete
+        // permission to publish refs: retain this tiny probe if deletion fails.
+        let _ = self.runtime.block_on(self.store.delete(&key));
+        result
+    }
+}
+
+impl S3Remote {
+    pub fn initialize(config: &S3Config<'_>) -> io::Result<Self> {
+        Self::create(Transport::s3(config)?)
+    }
+    pub fn open(config: &S3Config<'_>) -> io::Result<Self> {
+        Self::connect(Transport::s3(config)?)
+    }
+    fn create(transport: Transport) -> io::Result<Self> {
+        transport.require_conditional_puts()?;
+        let id = Uuid::new_v4();
+        let key = transport.key("remote.json")?;
+        transport.put(
+            &key,
+            encode(&RemoteMarker {
+                schema: 1,
+                remote: id,
+            })?,
+            PutMode::Create,
+        )?;
+        Ok(Self { transport, id })
+    }
+    fn connect(transport: Transport) -> io::Result<Self> {
+        let key = transport.key("remote.json")?;
+        let raw = transport
+            .get(&key, MAX_CONTROL)?
+            .ok_or_else(|| missing("S3 prefix has no Ravel remote"))?;
+        let marker: RemoteMarker = decode(&raw.bytes)?;
+        if marker.schema != 1 || marker.remote.is_nil() {
+            return Err(invalid("unsupported S3 remote marker"));
+        }
+        Ok(Self {
+            transport,
+            id: marker.remote,
+        })
+    }
+    pub fn id(&self) -> Uuid {
+        self.id
+    }
+
+    fn read_ref(&self, branch: &BranchName) -> io::Result<Option<RemoteRef>> {
+        let key = self.transport.key(&format!("refs/{}", branch.as_str()))?;
+        let Some(raw) = self.transport.get(&key, MAX_CONTROL)? else {
+            return Ok(None);
+        };
+        let record: RefRecord = decode(&raw.bytes)?;
+        let head = record.head.parse().map_err(io::Error::other)?;
+        if record.generation.is_nil() || record.source.is_nil() {
+            return Err(invalid("S3 ref has invalid provenance"));
+        }
+        Ok(Some(RemoteRef {
+            record,
+            head,
+            version: raw.version,
+        }))
+    }
+
+    pub fn branches(&self) -> io::Result<Vec<(BranchName, ObjectId)>> {
+        let prefix = self.transport.key("refs")?;
+        let keys = self.transport.runtime.block_on(async {
+            let mut rows = Vec::new();
+            let mut stream = self.transport.store.list(Some(&prefix));
+            while let Some(item) = stream.next().await {
+                if rows.len() == 1024 {
+                    return Err(invalid("S3 remote exceeds branch listing limit"));
+                }
+                let key = item.map_err(provider)?.location;
+                let name = key
+                    .as_ref()
+                    .strip_prefix(prefix.as_ref())
+                    .and_then(|v| v.strip_prefix('/'))
+                    .ok_or_else(|| invalid("S3 listed ref outside its namespace"))?;
+                rows.push(name.parse::<BranchName>().map_err(io::Error::other)?);
+            }
+            rows.sort_unstable_by(|a, b| a.as_str().cmp(b.as_str()));
+            Ok::<_, io::Error>(rows)
+        })?;
+        let mut result = Vec::new();
+        for branch in keys {
+            if let Some(found) = self.read_ref(&branch)? {
+                result.push((branch, found.head));
+            }
+        }
+        Ok(result)
+    }
+
+    pub fn push(
+        &self,
+        repo: &Repository,
+        revision: &Revision,
+        branch: &BranchName,
+        expected: Option<ObjectId>,
+    ) -> io::Result<BundleReceipt> {
+        self.push_with(repo, revision, branch, expected, || {})
+    }
+    fn push_with(
+        &self,
+        repo: &Repository,
+        revision: &Revision,
+        branch: &BranchName,
+        expected: Option<ObjectId>,
+        before_publish: impl FnOnce(),
+    ) -> io::Result<BundleReceipt> {
+        let old = self.read_ref(branch)?;
+        if old.as_ref().map(|r| r.head) != expected {
+            return Err(stale("S3 ref does not match the expected head"));
+        }
+        let head = repo.inspect_revision(revision)?.id;
+        if let Some(base) = expected {
+            if base != head && repo.commit_merge_bases(base, head)?.as_slice() != [base] {
+                return Err(stale(
+                    "S3 push requires a fast-forward of the exact expected head",
+                ));
+            }
+        }
+        let mode = match old {
+            Some(old) => {
+                if old.version.e_tag.is_none() {
+                    return Err(invalid("S3 ref lacks an ETag for compare-and-swap"));
+                }
+                PutMode::Update(old.version)
+            }
+            None => PutMode::Create,
+        };
+        if expected != Some(head) {
+            self.transport.require_conditional_puts()?;
+        }
+        let closure = bundle::closure_many(repo, &[head])?;
+        let mut bytes = 0;
+        let mut transferred = 0;
+        let mut transferred_bytes = 0;
+        for (&id, &kind) in &closure {
+            let local = encode_object(repo, id, kind)?;
+            budget(&mut bytes, local.len())?;
+            let key = self.transport.key(&format!("objects/{id}"))?;
+            let existing = self.transport.get(&key, MAX_OBJECT)?;
+            match existing {
+                Some(data) if data.bytes == local => {}
+                Some(_) => {
+                    return Err(invalid(
+                        "existing S3 immutable object does not match the local content identity",
+                    ));
+                }
+                None if expected == Some(head) => {
+                    return Err(invalid("S3 head references a missing object"));
+                }
+                None => {
+                    let write = self.transport.put(&key, local.clone(), PutMode::Create);
+                    match write {
+                        Ok(()) => {
+                            transferred += 1;
+                            transferred_bytes += local.len() as u64;
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                        Err(e) => return Err(e),
+                    }
+                    let uploaded = self
+                        .transport
+                        .get(&key, MAX_OBJECT)?
+                        .ok_or_else(|| invalid("S3 immutable object could not be confirmed"))?;
+                    if uploaded.bytes != local {
+                        return Err(invalid("S3 immutable object did not round-trip exactly"));
+                    }
+                }
+            }
+        }
+        if expected != Some(head) {
+            let key = self.transport.key(&format!("refs/{}", branch.as_str()))?;
+            let record = RefRecord {
+                head: head.to_string(),
+                source: repo.info().id,
+                generation: Uuid::new_v4(),
+            };
+            before_publish();
+            self.transport.put(&key, encode(&record)?, mode)?;
+        }
+        Ok(receipt(
+            repo.info().id,
+            head,
+            expected,
+            transferred,
+            transferred_bytes,
+        ))
+    }
+
+    pub fn fetch(
+        &self,
+        branch: &BranchName,
+        repo: &Repository,
+        into: &BranchName,
+        base: Option<ObjectId>,
+    ) -> io::Result<BundleReceipt> {
+        if repo.current_branch()? == *into || repo.read_branch(into)?.is_some() {
+            return Err(invalid("S3 fetch requires a new inactive branch"));
+        }
+        let tip = self.tip(branch)?;
+        let downloaded = self.materialize_objects(&tip, repo, base)?;
+        bundle::publish(repo, into, None, tip.head)?;
+        Ok(downloaded)
+    }
+    pub fn clone_to(&self, branch: &BranchName, into: &Path) -> io::Result<BundleReceipt> {
+        let tip = self.tip(branch)?;
+        let parent = into
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let scratch = tempfile::tempdir_in(parent)?;
+        let native = scratch.path().join("native");
+        fs::create_dir(&native)?;
+        let repo = Repository::initialize(&native)?;
+        let downloaded = self.materialize_objects(&tip, &repo, None)?;
+        bundle::publish(
+            &repo,
+            &"main".parse().map_err(io::Error::other)?,
+            None,
+            tip.head,
+        )?;
+        crate::local_remote::materialize_verified_clone(&repo, tip.head, into)?;
+        Ok(downloaded)
+    }
+    #[cfg(unix)]
+    pub fn pull_fast_forward(
+        &self,
+        branch: &BranchName,
+        repo: &Repository,
+    ) -> io::Result<ObjectId> {
+        let tip = self.tip(branch)?;
+        let active = repo.current_branch()?;
+        let base = repo.read_branch(&active)?;
+        self.materialize_objects(&tip, repo, base)?;
+        if base != Some(tip.head) {
+            let intent = repo.record_advance_intent(&active, base, tip.head)?;
+            repo.apply_pending_switch(intent)?;
+        }
+        Ok(tip.head)
+    }
+    fn tip(&self, branch: &BranchName) -> io::Result<RemoteRef> {
+        self.read_ref(branch)?
+            .ok_or_else(|| missing("S3 remote branch does not exist"))
+    }
+
+    fn materialize_objects(
+        &self,
+        tip: &RemoteRef,
+        repo: &Repository,
+        base: Option<ObjectId>,
+    ) -> io::Result<BundleReceipt> {
+        // Local base closure is independently verified before treating it as
+        // already present. All downloaded bytes are checked by native identity.
+        let before = if let Some(id) = base {
+            repo.verify_commit_closure(id)?;
+            bundle::closure_many(repo, &[id])?
+        } else {
+            BTreeMap::new()
+        };
+        let mut pending = vec![(tip.head, Kind::Commit)];
+        let mut received = BTreeMap::new();
+        let mut bytes = 0;
+        while let Some((id, kind)) = pending.pop() {
+            if let Some(previous) = before.get(&id).or_else(|| received.get(&id)) {
+                if *previous != kind {
+                    return Err(invalid("S3 graph uses one object as multiple kinds"));
+                }
+                continue;
+            }
+            if received.len() >= MAX_COUNT || pending.len() >= MAX_COUNT {
+                return Err(invalid("S3 object graph exceeds validation limits"));
+            }
+            let key = self.transport.key(&format!("objects/{id}"))?;
+            let fetched = self
+                .transport
+                .get(&key, MAX_OBJECT)?
+                .ok_or_else(|| missing("S3 remote object is missing"))?;
+            budget(&mut bytes, fetched.bytes.len())?;
+            let data = fetched.bytes;
+            let stored = if kind == Kind::Blob {
+                repo.pool().put_blob(data.as_slice(), data.len() as u64)?
+            } else {
+                let object = MetadataObject::decode(kind, &data).map_err(io::Error::other)?;
+                if object.canonical().map_err(io::Error::other)? != data {
+                    return Err(invalid("S3 metadata bytes are not canonical"));
+                }
+                let stored = repo.pool().put_metadata(&object)?;
+                if stored != id {
+                    return Err(invalid(
+                        "S3 metadata does not match the declared object identity",
+                    ));
+                }
+                match object {
+                    MetadataObject::Commit(c) => {
+                        pending.push((c.root, Kind::Tree));
+                        pending.extend(c.parents.into_iter().map(|id| (id, Kind::Commit)));
+                    }
+                    MetadataObject::Tree(entries) => pending.extend(entries.into_iter().map(|e| {
+                        (
+                            e.child,
+                            if e.mode == Mode::Directory {
+                                Kind::Tree
+                            } else {
+                                Kind::Blob
+                            },
+                        )
+                    })),
+                    MetadataObject::Tag(_) => {
+                        return Err(invalid("S3 commit closure unexpectedly contains a tag"));
+                    }
+                }
+                stored
+            };
+            if stored != id {
+                return Err(invalid(
+                    "S3 object bytes do not match the declared identity",
+                ));
+            }
+            received.insert(id, kind);
+        }
+        if let Some(base) = base {
+            if base != tip.head && repo.commit_merge_bases(base, tip.head)?.as_slice() != [base] {
+                return Err(stale(
+                    "S3 transfer target is not a fast-forward of the expected base",
+                ));
+            }
+        }
+        let mut closure = bundle::closure_many(repo, &[tip.head])?;
+        closure.retain(|id, _| !before.contains_key(id));
+        if received != closure {
+            return Err(invalid("S3 transfer did not retrieve the exact closure"));
+        }
+        Ok(receipt(
+            tip.record.source,
+            tip.head,
+            base,
+            received.len(),
+            bytes,
+        ))
+    }
+}
+
+fn encode_object(repo: &Repository, id: ObjectId, kind: Kind) -> io::Result<Vec<u8>> {
+    if kind == Kind::Blob {
+        let len = repo.pool().blob_length(id)?;
+        if len > MAX_OBJECT as u64 {
+            return Err(invalid("S3 single-object profile is limited to 64 MiB"));
+        }
+        let mut bytes = Vec::with_capacity(len as usize);
+        repo.pool().copy_blob(id, &mut bytes)?;
+        Ok(bytes)
+    } else {
+        let bytes = repo
+            .pool()
+            .get_metadata(id, kind)?
+            .canonical()
+            .map_err(io::Error::other)?;
+        if bytes.len() > MAX_OBJECT {
+            return Err(invalid("S3 metadata exceeds its byte limit"));
+        }
+        Ok(bytes)
+    }
+}
+fn receipt(
+    source_repository: Uuid,
+    head: ObjectId,
+    base: Option<ObjectId>,
+    objects: usize,
+    payload_bytes: u64,
+) -> BundleReceipt {
+    BundleReceipt {
+        source_repository,
+        commit: head.to_string(),
+        base: base.map(|id| id.to_string()),
+        objects,
+        payload_bytes,
+    }
+}
+fn budget(total: &mut u64, len: usize) -> io::Result<()> {
+    *total = total
+        .checked_add(len as u64)
+        .filter(|n| *n <= MAX_TOTAL)
+        .ok_or_else(|| invalid("S3 transfer exceeds total byte limit"))?;
+    Ok(())
+}
+fn safe_segment(s: &str) -> bool {
+    !s.is_empty()
+        && s != "."
+        && s != ".."
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+}
+fn encode<T: Serialize>(value: &T) -> io::Result<Vec<u8>> {
+    serde_json::to_vec(value).map_err(io::Error::other)
+}
+fn decode<T: Serialize + serde::de::DeserializeOwned>(bytes: &[u8]) -> io::Result<T> {
+    let value = serde_json::from_slice(bytes).map_err(io::Error::other)?;
+    if encode(&value)? != bytes {
+        return Err(invalid("S3 control object is not canonical"));
+    }
+    Ok(value)
+}
+fn expect_precondition(result: io::Result<()>) -> io::Result<()> {
+    match result {
+        Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(()),
+        Err(e) => Err(e),
+        Ok(()) => Err(invalid(
+            "S3 endpoint ignored a conditional write; ref writes refused",
+        )),
+    }
+}
+fn provider(error: object_store::Error) -> io::Error {
+    // Provider errors can contain URLs and headers. Do not print secrets.
+    match error {
+        object_store::Error::AlreadyExists { .. } | object_store::Error::Precondition { .. } => {
+            stale("S3 precondition failed; no unconditional retry")
+        }
+        object_store::Error::NotFound { .. } => missing("S3 object was not found"),
+        object_store::Error::PermissionDenied { .. }
+        | object_store::Error::Unauthenticated { .. } => io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "S3 authentication or permissions were refused",
+        ),
+        _ => io::Error::other(
+            "S3 provider request failed; check endpoint, credentials and conditional-write support",
+        ),
+    }
+}
+fn invalid(s: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, s)
+}
+fn missing(s: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::NotFound, s)
+}
+fn stale(s: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::WouldBlock, s)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use object_store::memory::InMemory;
+    use std::sync::{Arc, mpsc};
+
+    fn transport(shared: &Arc<dyn ObjectStore>) -> Transport {
+        Transport {
+            store: Box::new(shared.clone()),
+            runtime: tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap(),
+            prefix: Key::parse("fixtures/repo").unwrap(),
+        }
+    }
+
+    fn new_repo(root: &Path, name: &str) -> Repository {
+        let path = root.join(name);
+        fs::create_dir(&path).unwrap();
+        Repository::initialize(&path).unwrap()
+    }
+    fn commit(repo: &Repository, bytes: &[u8]) -> ObjectId {
+        fs::write(repo.info().root.join("note"), bytes).unwrap();
+        repo.stage_files(vec!["note".parse().unwrap()]).unwrap();
+        repo.commit_staged(
+            &"main".parse().unwrap(),
+            crate::format::Identity {
+                name: b"A".to_vec(),
+                email: b"a@example.test".to_vec(),
+                seconds: 1,
+                offset_minutes: 0,
+            },
+            bytes.to_vec(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn s3_object_store_transfers_exact_incremental_closure_and_never_publishes_corrupt_bytes() {
+        let t = tempfile::tempdir().unwrap();
+        let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let first = S3Remote::create(transport(&objects)).unwrap();
+        let remote = S3Remote::connect(transport(&objects)).unwrap();
+        assert_eq!(first.id(), remote.id());
+        let source = new_repo(t.path(), "source");
+        let branch: BranchName = "main".parse().unwrap();
+        let base = commit(&source, b"base");
+        let pushed = remote
+            .push(&source, &Revision::Current, &branch, None)
+            .unwrap();
+        assert_eq!(pushed.objects, 3);
+        assert_eq!(remote.branches().unwrap(), [(branch.clone(), base)]);
+        let cloned = t.path().join("clone");
+        remote.clone_to(&branch, &cloned).unwrap();
+        let repo = Repository::open(&cloned).unwrap();
+        assert_eq!(fs::read(cloned.join("note")).unwrap(), b"base");
+        let next = commit(&source, b"after");
+        assert!(
+            remote
+                .push(&source, &Revision::Current, &branch, None)
+                .is_err()
+        );
+        assert_eq!(
+            remote
+                .push(&source, &Revision::Current, &branch, Some(base))
+                .unwrap()
+                .objects,
+            3
+        );
+        let got = remote
+            .fetch(&branch, &repo, &"tracking".parse().unwrap(), Some(base))
+            .unwrap();
+        assert_eq!(got.objects, 3);
+        assert_eq!(
+            repo.read_branch(&"tracking".parse().unwrap()).unwrap(),
+            Some(next)
+        );
+        assert_eq!(repo.read_branch(&branch).unwrap(), Some(base));
+        assert_eq!(fs::read(cloned.join("note")).unwrap(), b"base");
+        #[cfg(unix)]
+        {
+            fs::write(cloned.join("note"), b"dirty").unwrap();
+            assert!(remote.pull_fast_forward(&branch, &repo).is_err());
+            assert_eq!(fs::read(cloned.join("note")).unwrap(), b"dirty");
+            fs::write(cloned.join("note"), b"base").unwrap();
+            assert_eq!(remote.pull_fast_forward(&branch, &repo).unwrap(), next);
+            assert_eq!(fs::read(cloned.join("note")).unwrap(), b"after");
+        }
+        let blob = crate::object::blob_id(b"after");
+        let key = remote.transport.key(&format!("objects/{blob}")).unwrap();
+        remote
+            .transport
+            .put(&key, b"corrupt".to_vec(), PutMode::Overwrite)
+            .unwrap();
+        let victim = new_repo(t.path(), "verified-only");
+        assert!(
+            remote
+                .fetch(&branch, &victim, &"rejected".parse().unwrap(), None)
+                .is_err()
+        );
+        assert!(
+            victim
+                .read_branch(&"rejected".parse().unwrap())
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            remote
+                .push(&source, &Revision::Commit(next), &branch, Some(next))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn interrupted_s3_publish_reuses_verified_objects_without_moving_the_old_head() {
+        let t = tempfile::tempdir().unwrap();
+        let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let remote = S3Remote::create(transport(&objects)).unwrap();
+        let source = new_repo(t.path(), "source");
+        let branch: BranchName = "main".parse().unwrap();
+        let base = commit(&source, b"old");
+        remote
+            .push(&source, &Revision::Current, &branch, None)
+            .unwrap();
+        let head = commit(&source, b"new");
+        let interrupted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            remote.push_with(&source, &Revision::Current, &branch, Some(base), || {
+                panic!("cut after object transfer")
+            })
+        }));
+        assert!(interrupted.is_err());
+        assert_eq!(remote.branches().unwrap(), [(branch.clone(), base)]);
+        let retry = remote
+            .push(&source, &Revision::Current, &branch, Some(base))
+            .unwrap();
+        assert_eq!(retry.objects, 0);
+        assert_eq!(retry.payload_bytes, 0);
+        assert_eq!(remote.branches().unwrap(), [(branch, head)]);
+    }
+
+    #[test]
+    fn competing_s3_writers_observing_one_version_cannot_both_publish() {
+        let t = tempfile::tempdir().unwrap();
+        let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let remote = S3Remote::create(transport(&objects)).unwrap();
+        let branch: BranchName = "main".parse().unwrap();
+        let source = new_repo(t.path(), "source");
+        let base = commit(&source, b"before");
+        remote
+            .push(&source, &Revision::Current, &branch, None)
+            .unwrap();
+        let copies = [t.path().join("left"), t.path().join("right")];
+        for p in &copies {
+            remote.clone_to(&branch, p).unwrap();
+        }
+        let forks = copies
+            .iter()
+            .map(|p| Repository::open(p).unwrap())
+            .collect::<Vec<_>>();
+        let left = commit(&forks[0], b"left");
+        let right = commit(&forks[1], b"right");
+        let (left_tx, right_rx) = mpsc::channel();
+        let (right_tx, left_rx) = mpsc::channel();
+        let results = std::thread::scope(|scope| {
+            let jobs = forks
+                .iter()
+                .zip([(left_tx, left_rx), (right_tx, right_rx)])
+                .map(|(repo, (tx, rx))| {
+                    let writer = S3Remote::connect(transport(&objects)).unwrap();
+                    let branch = &branch;
+                    scope.spawn(move || {
+                        writer.push_with(repo, &Revision::Current, branch, Some(base), || {
+                            tx.send(()).unwrap();
+                            rx.recv_timeout(Duration::from_secs(5))
+                                .expect("both writers reached the remote CAS");
+                        })
+                    })
+                })
+                .collect::<Vec<_>>();
+            jobs.into_iter()
+                .map(|j| j.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 1);
+        assert_eq!(
+            results
+                .into_iter()
+                .filter_map(Result::err)
+                .next()
+                .unwrap()
+                .kind(),
+            io::ErrorKind::WouldBlock
+        );
+        let winner = remote.branches().unwrap()[0].1;
+        assert!(winner == left || winner == right);
+    }
+}

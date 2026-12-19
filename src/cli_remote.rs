@@ -7,6 +7,9 @@ use std::{
 };
 #[derive(Subcommand)]
 pub(super) enum RemoteCommand {
+    /// Use a verified, explicitly configured S3-compatible remote.
+    #[cfg(feature = "s3")]
+    S3(S3Args),
     Init {
         path: PathBuf,
     },
@@ -50,6 +53,8 @@ pub(super) enum RemoteCommand {
 }
 pub(super) fn run(cli: &crate::Cli, c: &RemoteCommand) -> io::Result<()> {
     let result = match c {
+        #[cfg(feature = "s3")]
+        RemoteCommand::S3(args) => s3(cli, args)?,
         RemoteCommand::Init { path } => {
             let remote = LocalRemote::initialize(path)?;
             json!({"schema":1,"root":remote.root()})
@@ -118,6 +123,8 @@ pub(super) fn run(cli: &crate::Cli, c: &RemoteCommand) -> io::Result<()> {
         Ok(())
     } else if let Some(commit) = result["commit"].as_str() {
         writeln!(out, "Active commit {commit}")
+    } else if let Some(id) = result["s3_remote"].as_str() {
+        writeln!(out, "Initialized S3 remote {id}")
     } else {
         writeln!(
             out,
@@ -125,4 +132,108 @@ pub(super) fn run(cli: &crate::Cli, c: &RemoteCommand) -> io::Result<()> {
             result["root"].as_str().unwrap_or_default()
         )
     }
+}
+
+#[cfg(feature = "s3")]
+#[derive(clap::Args)]
+pub(super) struct S3Args {
+    #[arg(long)]
+    endpoint: String,
+    #[arg(long, default_value = "us-east-1")]
+    region: String,
+    #[arg(long)]
+    bucket: String,
+    #[arg(long)]
+    prefix: String,
+    #[command(subcommand)]
+    command: S3Command,
+}
+
+#[cfg(feature = "s3")]
+#[derive(Subcommand)]
+enum S3Command {
+    /// Exercise both conditional write guards, then initialize a new prefix.
+    Init,
+    List,
+    /// Upload the exact verified closure before advancing the expected remote head.
+    Push {
+        #[arg(long, default_value = "@")]
+        from: Revision,
+        #[arg(long, default_value = "main")]
+        branch: BranchName,
+        #[arg(long)]
+        expect: Option<ObjectId>,
+    },
+    /// Receive exact immutable objects on a new inactive branch.
+    Fetch {
+        #[arg(long, default_value = "main")]
+        branch: BranchName,
+        #[arg(long)]
+        into: BranchName,
+        #[arg(long)]
+        base: Option<ObjectId>,
+    },
+    Clone {
+        #[arg(long, default_value = "main")]
+        branch: BranchName,
+        #[arg(long)]
+        into: PathBuf,
+    },
+    Pull {
+        #[arg(long, default_value = "main")]
+        branch: BranchName,
+    },
+}
+
+#[cfg(feature = "s3")]
+fn s3(cli: &crate::Cli, args: &S3Args) -> io::Result<serde_json::Value> {
+    use ravel::s3_remote::{S3Config, S3Remote};
+    let config = S3Config {
+        endpoint: &args.endpoint,
+        region: &args.region,
+        bucket: &args.bucket,
+        prefix: &args.prefix,
+    };
+    if matches!(args.command, S3Command::Init) {
+        return Ok(json!({"schema":1, "s3_remote": S3Remote::initialize(&config)?.id()}));
+    }
+    let remote = S3Remote::open(&config)?;
+    Ok(match &args.command {
+        S3Command::Init => unreachable!(),
+        S3Command::List => {
+            let rows: Vec<_> = remote
+                .branches()?
+                .into_iter()
+                .map(|(branch, head)| json!({"branch":branch.as_str(),"head":head.to_string()}))
+                .collect();
+            json!({"schema":1, "branches": rows})
+        }
+        S3Command::Push {
+            from,
+            branch,
+            expect,
+        } => {
+            json!({"schema":1, "transfer":remote.push(&crate::repository_at(cli)?,from,branch,*expect)?})
+        }
+        S3Command::Fetch { branch, into, base } => {
+            json!({"schema":1, "transfer":remote.fetch(branch,&crate::repository_at(cli)?,into,*base)?})
+        }
+        S3Command::Clone { branch, into } => {
+            json!({"schema":1, "transfer":remote.clone_to(branch,into)?})
+        }
+        S3Command::Pull { branch } => {
+            #[cfg(unix)]
+            {
+                json!({"schema":1, "commit":remote.pull_fast_forward(branch,&crate::repository_at(cli)?)?.to_string()})
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = branch;
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "S3 worktree pull is not qualified on this platform",
+                ));
+            }
+        }
+    })
 }

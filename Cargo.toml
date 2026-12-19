@@ -9,7 +9,15 @@ edition = "2024"
 rust-version = "1.85"
 publish = false
 
+[features]
+s3 = ["dep:object_store", "dep:tokio", "dep:futures-util", "dep:url"]
+
 [dependencies]
+object_store = { version = "=0.12.4", default-features = false, features = ["aws"], optional = true }
+tokio = { version = "=1.47.1", features = ["rt", "net", "time"], optional = true }
+futures-util = { version = "0.3", default-features = false, features = ["std"], optional = true }
+url = { version = "2.5", optional = true }
+
 blake3 = "=1.6.1"
 cap-fs-ext = "=3.4.6"
 cap-std = "=3.4.6"

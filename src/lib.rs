@@ -38,6 +38,8 @@ pub mod refs;
 pub mod repository;
 pub mod restore;
 pub mod run_store;
+#[cfg(feature = "s3")]
+pub mod s3_remote;
 pub mod selector;
 pub mod snapshot_identity;
 pub mod snapshots;
