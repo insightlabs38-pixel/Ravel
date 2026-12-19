@@ -17,6 +17,8 @@ use std::{
 };
 use uuid::Uuid;
 
+mod compact;
+
 const MAGIC: &[u8] = b"RAVEL-BUNDLE\x01";
 const MAX_COUNT: usize = 1_000_000;
 pub(crate) const MAX_BYTES: u64 = 2 << 30;
@@ -42,6 +44,26 @@ impl Repository {
         base: Option<&Revision>,
         into: &Path,
     ) -> io::Result<BundleReceipt> {
+        self.write_bundle_packed(revision, base, into, false)
+    }
+
+    /// Write a full or incremental native bundle in one bounded Zstd frame.
+    pub fn write_compact_bundle_from(
+        &self,
+        revision: &Revision,
+        base: Option<&Revision>,
+        into: &Path,
+    ) -> io::Result<BundleReceipt> {
+        self.write_bundle_packed(revision, base, into, true)
+    }
+
+    fn write_bundle_packed(
+        &self,
+        revision: &Revision,
+        base: Option<&Revision>,
+        into: &Path,
+        compact: bool,
+    ) -> io::Result<BundleReceipt> {
         let root = self.inspect_revision(revision)?.id;
         let mut objects = if base.is_none() {
             closure_for_full_emission(self, &[root])?
@@ -66,22 +88,15 @@ impl Repository {
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
         let mut staging = tempfile::NamedTempFile::new_in(parent)?;
-        let mut output = HashWriter::new(staging.as_file_mut());
-        output.write_all(if base.is_some() {
-            b"RAVEL-BUNDLE\x02"
+        let total = if compact {
+            let mut output = compact::start(staging.as_file_mut())?;
+            let total = write_logical_bundle(self, root, base, &objects, &mut output)?;
+            output.finish()?;
+            compact::check_stored(staging.as_file())?;
+            total
         } else {
-            MAGIC
-        })?;
-        output.write_all(self.info().id.as_bytes())?;
-        output.write_all(&root.0)?;
-        if let Some(id) = base {
-            output.write_all(&id.0)?;
-        }
-        output.write_all(&(objects.len() as u32).to_le_bytes())?;
-        let mut total = 0u64;
-        write_records(self, &objects, &mut output, &mut total)?;
-        let checksum = output.hash.finalize();
-        staging.as_file_mut().write_all(checksum.as_bytes())?;
+            write_logical_bundle(self, root, base, &objects, staging.as_file_mut())?
+        };
         staging.as_file().sync_all()?;
         staging.persist_noclobber(into).map_err(|e| e.error)?;
         #[cfg(unix)]
@@ -94,6 +109,32 @@ impl Repository {
             payload_bytes: total,
         })
     }
+}
+
+fn write_logical_bundle(
+    repo: &Repository,
+    root: ObjectId,
+    base: Option<ObjectId>,
+    objects: &BTreeMap<ObjectId, Kind>,
+    sink: &mut impl Write,
+) -> io::Result<u64> {
+    let mut output = HashWriter::new(sink);
+    output.write_all(if base.is_some() {
+        b"RAVEL-BUNDLE\x02"
+    } else {
+        MAGIC
+    })?;
+    output.write_all(repo.info().id.as_bytes())?;
+    output.write_all(&root.0)?;
+    if let Some(id) = base {
+        output.write_all(&id.0)?;
+    }
+    output.write_all(&(objects.len() as u32).to_le_bytes())?;
+    let mut total = 0;
+    write_records(repo, objects, &mut output, &mut total)?;
+    let checksum = output.hash.finalize();
+    output.target.write_all(checksum.as_bytes())?;
+    Ok(total)
 }
 
 pub fn restore(input: &Path, into: &Path) -> io::Result<BundleReceipt> {
@@ -196,9 +237,17 @@ impl Repository {
         apply(self, reader, source, root, base, count, branch)
     }
 }
-type Header = (HashReader<File>, Uuid, ObjectId, Option<ObjectId>, usize);
+type Header = (
+    HashReader<compact::Input>,
+    Uuid,
+    ObjectId,
+    Option<ObjectId>,
+    usize,
+);
 fn header(input: &Path) -> io::Result<Header> {
-    let mut reader = HashReader::new(crate::io::open_regular_nofollow(input)?);
+    let mut reader = HashReader::new(compact::Input::open(crate::io::open_regular_nofollow(
+        input,
+    )?)?);
     let mut magic = vec![0; MAGIC.len()];
     reader.read_exact(&mut magic)?;
     let incremental = magic == b"RAVEL-BUNDLE\x02";
@@ -223,7 +272,7 @@ fn header(input: &Path) -> io::Result<Header> {
 }
 fn apply(
     repo: &Repository,
-    reader: HashReader<File>,
+    reader: HashReader<compact::Input>,
     source: Uuid,
     root: ObjectId,
     base: Option<ObjectId>,
@@ -435,7 +484,7 @@ pub(crate) fn publish(
 
 fn ingest(
     repo: &Repository,
-    mut reader: HashReader<File>,
+    mut reader: HashReader<compact::Input>,
     source: Uuid,
     root: ObjectId,
     base: Option<ObjectId>,
@@ -1144,5 +1193,146 @@ mod parallel_clone_tests {
             incomplete.read_branch(&"main".parse().unwrap()).unwrap(),
             None
         );
+    }
+}
+
+#[cfg(test)]
+mod compact_bundle_tests {
+    use super::*;
+    use crate::format::Identity;
+
+    fn fixture(root: &Path) -> (Repository, crate::refs::BranchName, Identity) {
+        let from = root.join("source");
+        fs::create_dir(&from).unwrap();
+        let repo = Repository::initialize(&from).unwrap();
+        let main = "main".parse().unwrap();
+        let author = Identity {
+            name: b"Fixture".to_vec(),
+            email: b"fixture@example.test".to_vec(),
+            seconds: 1,
+            offset_minutes: 0,
+        };
+        (repo, main, author)
+    }
+
+    #[test]
+    fn compact_bundle_wraps_the_exact_native_stream_and_restores_a_thin_chain() {
+        let t = tempfile::tempdir().unwrap();
+        let (repo, branch, author) = fixture(t.path());
+        let file = repo.info().root.join("data");
+        fs::write(&file, vec![b'q'; 1 << 20]).unwrap();
+        repo.stage_files(vec!["data".parse().unwrap()]).unwrap();
+        let old = Revision::Commit(
+            repo.commit_staged(&branch, author.clone(), b"base".to_vec())
+                .unwrap(),
+        );
+        let raw = t.path().join("raw");
+        let compact = t.path().join("compact");
+        let again = t.path().join("same");
+        let full = repo.write_bundle(&old, &raw).unwrap();
+        let wrapped = repo
+            .write_compact_bundle_from(&old, None, &compact)
+            .unwrap();
+        repo.write_compact_bundle_from(&old, None, &again).unwrap();
+        assert_eq!(fs::read(&compact).unwrap(), fs::read(&again).unwrap());
+        assert_eq!(
+            serde_json::to_value(&wrapped).unwrap(),
+            serde_json::to_value(&full).unwrap()
+        );
+        assert!(fs::metadata(&compact).unwrap().len() < fs::metadata(&raw).unwrap().len() / 10);
+        let mut decoded = Vec::new();
+        compact::Input::open(File::open(&compact).unwrap())
+            .unwrap()
+            .read_to_end(&mut decoded)
+            .unwrap();
+        assert!(decoded == fs::read(&raw).unwrap());
+        assert!(
+            repo.write_compact_bundle_from(&old, None, &compact)
+                .is_err()
+        );
+
+        fs::write(file, b"increment retained separately").unwrap();
+        repo.stage_files(vec!["data".parse().unwrap()]).unwrap();
+        let head = repo
+            .commit_staged(&branch, author, b"increment".to_vec())
+            .unwrap();
+        let thin = t.path().join("thin");
+        let thin_raw = t.path().join("thin-raw");
+        let receipt = repo
+            .write_compact_bundle_from(&Revision::Commit(head), Some(&old), &thin)
+            .unwrap();
+        let normal = repo
+            .write_bundle_from(&Revision::Commit(head), Some(&old), &thin_raw)
+            .unwrap();
+        assert_eq!(
+            serde_json::to_value(&receipt).unwrap(),
+            serde_json::to_value(&normal).unwrap()
+        );
+        let restored = t.path().join("restored");
+        restore(&compact, &restored).unwrap();
+        let receiver = Repository::open(&restored).unwrap();
+        let tracking = "tracking".parse().unwrap();
+        assert_eq!(
+            receiver
+                .receive_bundle(&thin, &tracking, None)
+                .unwrap()
+                .commit,
+            head.to_string()
+        );
+        assert_eq!(receiver.read_branch(&tracking).unwrap(), Some(head));
+        assert_ne!(receiver.read_branch(&branch).unwrap(), Some(head));
+        let proof =
+            crate::backup_verify::verify_repository_chain(&compact, &[&thin], None).unwrap();
+        assert_eq!(proof.increments[0].commit, head.to_string());
+        receiver.verify(true).unwrap();
+    }
+
+    #[test]
+    fn compact_bundle_refuses_outer_and_inner_damage_before_publication() {
+        let t = tempfile::tempdir().unwrap();
+        let (repo, branch, author) = fixture(t.path());
+        fs::write(repo.info().root.join("data"), b"verified payload").unwrap();
+        repo.stage_files(vec!["data".parse().unwrap()]).unwrap();
+        repo.commit_staged(&branch, author, b"exact".to_vec())
+            .unwrap();
+        let valid = t.path().join("valid");
+        let raw = t.path().join("raw");
+        repo.write_compact_bundle_from(&Revision::Current, None, &valid)
+            .unwrap();
+        repo.write_bundle(&Revision::Current, &raw).unwrap();
+        let compact_bytes = fs::read(valid).unwrap();
+        let second_frame = zstd::stream::encode_all(&b""[..], 3).unwrap();
+        let mut outer_extra = compact_bytes.clone();
+        outer_extra.extend_from_slice(b"trailing outside frame");
+        let mut two_frames = compact_bytes.clone();
+        two_frames.extend_from_slice(&second_frame);
+        let mut inner_bad = fs::read(raw).unwrap();
+        *inner_bad.last_mut().unwrap() ^= 1;
+        let inner = t.path().join("invalid-inner");
+        let mut file = File::create(&inner).unwrap();
+        let mut encoder = compact::start(&mut file).unwrap();
+        encoder.write_all(&inner_bad).unwrap();
+        encoder.finish().unwrap();
+        drop(file);
+        let mut checksum = compact_bytes.clone();
+        *checksum.last_mut().unwrap() ^= 1;
+        for (name, bytes) in [
+            (
+                "outer-truncated",
+                compact_bytes[..compact_bytes.len() - 1].to_vec(),
+            ),
+            ("outer-extra", outer_extra),
+            ("second-frame", two_frames),
+            ("bad-inner", fs::read(inner).unwrap()),
+            ("outer-checksum", checksum),
+        ] {
+            let archive = t.path().join(name);
+            fs::write(&archive, bytes).unwrap();
+            let destination = t.path().join(format!("{name}-destination"));
+            assert!(restore(&archive, &destination).is_err(), "{name}");
+            assert!(Repository::open(&destination).is_err());
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+            assert!(!destination.exists(), "{name}");
+        }
     }
 }

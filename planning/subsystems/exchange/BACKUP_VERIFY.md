@@ -25,3 +25,33 @@ selected Project-component repository recovery. It is performed after
 verification and native ready-state preparation, not during ingest.
 The complete multi-repository Project restore retains its separate
 binding-publication protocol.
+
+### Compact single-revision native bundles
+
+Use `ravel bundle write --compact --into BACKUP`; `--base REV` also
+supports exact increments. The default writer remains byte-identical raw
+native bundle. Compact stores the same native stream in one bounded Zstd
+frame with a distinct outer marker. Ravel restore, receive and backup
+verification detect it automatically; a chain may mix raw and compact
+files. Older readers refuse the new outer marker instead of publishing a
+partial restore. The ordinary inner checksum, canonical framed records,
+source, exact base, and complete verified graph still govern publication.
+Both the encoded and decoded streams are bounded, and an extra frame,
+trailing encoded data, truncation or inner corruption is rejected.
+
+Six alternating ext4 pairs used the actual 242-commit history and a
+separate incompressible 16 MiB fixture. The real archive held 3,221 objects
+and fell from 31,673,215 to 2,178,486 bytes (93.1% smaller). Median write
+was 165 → 184 ms and write CPU 147 → 180 ms. Real restore wall time varied
+with the filesystem; this is a storage win, not a general restore-speed
+claim. On incompressible input, allocated bytes were identical and
+compact writing cost more CPU (21 → 48 ms). Use raw for data already
+compressed or opaque. Every restore kept the same exact receipt and
+passed independent deep verification; raw bytes also matched the
+previous qualified writer on the same native source.
+
+[Raw pairs](../../research/exchange/COMPACT_BUNDLE_RESULTS.csv).
+Use `scripts/compact-bundle-holdout.py NEW_RAVEL RAW_BASELINE GIT_ROOT SOURCE_PIN EXT4_SCRATCH`
+with source `b2e5797f6ebdac9998c35459681d4671c3276e8465bbc37a7386a55e833a7428`.
+The measured optimized candidate SHA-256 was
+`2e200f210ea2d70e81f20b3ac2e1aa18d88334a59b69f2e9254959331a1457ec`.

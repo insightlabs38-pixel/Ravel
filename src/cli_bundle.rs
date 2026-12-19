@@ -15,6 +15,9 @@ pub(super) enum BundleCommand {
         into: PathBuf,
         #[arg(long)]
         base: Option<Revision>,
+        /// Wrap the verified native bundle in one bounded compressed frame.
+        #[arg(long)]
+        compact: bool,
     },
     /// Receive verified objects on a new inactive branch.
     Receive {
@@ -132,7 +135,15 @@ pub(super) fn run(cli: &crate::Cli, command: &BundleCommand) -> io::Result<()> {
             revision,
             into,
             base,
-        } => crate::repository_at(cli)?.write_bundle_from(revision, base.as_ref(), into)?,
+            compact,
+        } => {
+            let repo = crate::repository_at(cli)?;
+            if *compact {
+                repo.write_compact_bundle_from(revision, base.as_ref(), into)?
+            } else {
+                repo.write_bundle_from(revision, base.as_ref(), into)?
+            }
+        }
         BundleCommand::Receive {
             input,
             branch,
