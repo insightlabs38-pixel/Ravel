@@ -18,6 +18,17 @@ script from that revision rather than expect an unstamped binary to qualify.
 
 ## Current private full build
 
+Exact Linux x86-64 source `295de284157f513991d98ec2f93b4e9af6593f63d263a65849caa57b26c41293`: 9,976,655 bytes; SHA-256
+`4048b3e547a6df0bef02a4b838944260f714426b0909767022152e88de3901a9`. The combined all-feature gate passed **484 tests,
+zero failed**, with 64 dedicated ignores. Strict lint, formatting,
+the 1 MiB stack, protected CI, watch, coherent rollout, and exact thin
+restore passed. The unpacked CLI independently proved dependency-aware
+plain Project export, damaged-chain diagnostics and intact retry,
+managed Change query anchors, and equal exact Project bisect receipts
+across 8 and 320 published Snapshots. The package is private, not a release.
+
+## Earlier private full build: 5684fc7
+
 Exact Linux x86-64 source `5684fc79a5e26b8875ccec2c800d527be3de0b01b22617342b161945aa788167`:
 9,944,719 bytes; SHA-256
 `3cc0ddf1ab398b5a6391080a4f65a4a61d51742747915880e7f3bbfe290e03ff`.

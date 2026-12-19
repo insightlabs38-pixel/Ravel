@@ -10,11 +10,11 @@ README, install/command guides and demo belong to the release phase.
 
 ## Current checkpoint
 
-- **Known-good package: `5684fc7`.** Full Linux: 477 passed, zero failed and
-  63 dedicated ignores; strict lint, 1 MiB stack and protected Project workflow.
-  Unpacked discovery and guarded full restore passed independently.
+- **Known-good package: `295de28`.** Full Linux: 484 passed, zero failed and
+  64 dedicated ignores; strict lint, 1 MiB stack and protected Project workflow.
+  Four separate CLI proofs passed against the unpacked binary.
   [Exact digest and earlier builds](qualification/LOCAL_PACKAGE.md).
-- **After that package:** verified local/S3 plain Project workspace export
+- **Remote workspace:** verified local/S3 plain Project workspace export
   materializes selected exact pins with optional dependencies; the
   [native matrix](https://github.com/insightlabs38-pixel/Ravel/actions/runs/50529054434)
   passed. Linux S3 export can reuse a staged large verified Blob without
@@ -32,9 +32,8 @@ README, install/command guides and demo belong to the release phase.
 
 ## Next
 
-Finish the R45 Project bisect exact-boundary proof, then freeze one combined
-candidate for the full gate and independent unpacked workspace/backup checks.
-Continue original storage lifecycle, portability and backup work without
+The exact R45 Project bisect freezes named endpoints while verifying every
+Run; managed Changes can be selected in native history queries. Continue original storage lifecycle, portability and backup work without
 starting stretch batches. H60: reassess candidate, real platforms/providers
 and defects. H66: aim for verified clean deliverables and accurate judging docs.
 
