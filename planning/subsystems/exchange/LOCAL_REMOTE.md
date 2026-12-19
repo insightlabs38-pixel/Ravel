@@ -35,3 +35,21 @@ Four alternating optimized runs per family on ext4, with exact receipts and inde
 | Disjoint 36 MiB, 2 MiB edit | 82→33 ms | 77.68→40.04 MB | 81→93 ms |
 
 The updates copied 2,350 and 2,097,454 native payload bytes, respectively, and verified the retained records instead of writing their payloads again. All eight updates improved. The disjoint initial push has no deduplication and regressed, and clone timing varied in that control. Reproduce with `python3 scripts/project-remote-holdout.py ARCHIVE_BIN OBJECT_BANK_BIN EXT4_SCRATCH`; see [raw paired receipts](../../research/exchange/PROJECT_REMOTE_OBJECT_BANK_RESULTS.csv).
+
+
+### Recover just one published Project component
+
+`ravel remote project-clone-component REMOTE --project UUID --branch PUBLISHED
+--component NAME --into NEW_REPOSITORY` pins one named Project Snapshot and
+copies only the selected repository's Commit closure into a fresh native
+repository. The result keeps the component repository UUID, exact pinned
+Commit and tree, and reports declared sibling dependencies without fetching
+them. It sets a single `main` ref and leaves the working files unmaterialized.
+This is not a partially valid Project clone and does not move any remote ref.
+
+The filesystem remote must have the verified object-bank representation.
+Republish the same exact Snapshot if an old archive-only ref needs migration.
+In the offline fixture, full Project restore refused after a 4 MiB sibling
+payload went missing, but application-only recovery verified both application
+commits and copied under 4 KiB. Removing a needed application Blob correctly
+prevented publishing a usable destination.

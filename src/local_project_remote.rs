@@ -6,7 +6,8 @@ use crate::{
     pool::{LoosePool, copy_hashed},
     project::Project,
     project_exchange::{
-        MAX_HEADER, ProjectExchangeReceipt, restore_bound_project_bank, restore_bound_snapshot_file,
+        ComponentProjection, MAX_HEADER, ProjectExchangeReceipt, restore_banked_component,
+        restore_bound_project_bank, restore_bound_snapshot_file,
     },
     refs::BranchName,
     repository::{database, sql_error},
@@ -216,6 +217,35 @@ impl LocalProjectStore {
                 )
             }
         }
+    }
+
+    pub(crate) fn clone_component(
+        &self,
+        project: Uuid,
+        branch: &BranchName,
+        name: &str,
+        into: &Path,
+    ) -> io::Result<ComponentProjection> {
+        let db = self.read_connection()?;
+        let head = read_head(&db, project, branch)?
+            .ok_or_else(|| missing("filesystem Project ref does not exist"))?;
+        if head.storage != Storage::ObjectBank {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "component clone requires an object-bank ref; republish the exact Snapshot to migrate its legacy archive",
+            ));
+        }
+        let headers = self.root.join("object-headers");
+        require_directory(&headers)?;
+        let header = read_header(&headers.join(head.archive.to_string()), head.archive)?;
+        restore_banked_component(
+            &header,
+            &self.bank(false)?,
+            project,
+            head.snapshot,
+            name,
+            into,
+        )
     }
 
     fn bank(&self, create: bool) -> io::Result<LoosePool> {
@@ -520,6 +550,89 @@ mod tests {
             .prepare_snapshot(branch, expected, &overrides)
             .unwrap();
         project.resume_snapshot(pending.operation).unwrap().id
+    }
+
+    #[test]
+    fn selected_component_restores_exact_ancestry_without_sibling_payloads() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let (project, app, lib) = fixture(root);
+        let old_app = app.inspect_revision(&Revision::Current).unwrap().id;
+        let unrelated = vec![173u8; 4 << 20];
+        commit(&lib, &unrelated);
+        let main = "main".parse().unwrap();
+        let original = snapshot(&project, &main, None, false);
+        commit(&app, b"current application");
+        let selected = snapshot(&project, &main, Some(original), true);
+        let exact = app.inspect_revision(&Revision::Current).unwrap();
+        let app_id = app.info().id;
+        let project_id = project.info().id;
+        let remote_path = root.join("remote");
+        let remote = LocalRemote::initialize(&remote_path).unwrap();
+        let full = remote
+            .push_project(&project, &SnapshotSelector::Id(selected), &main, None)
+            .unwrap();
+        assert!(full.object_bytes > unrelated.len() as u64);
+        let unknown = root.join("no-component");
+        assert!(
+            remote
+                .clone_project_component(project_id, &main, "absent", &unknown)
+                .is_err()
+        );
+        assert!(!unknown.exists());
+        for repo in [&app, &lib] {
+            let name = repo.info().root.file_name().unwrap().to_string_lossy();
+            fs::rename(&repo.info().root, root.join(format!("offline-{name}"))).unwrap();
+        }
+        let bank = remote_path.join(STORE).join("object-bank/objects");
+        let locate = |body: &[u8]| {
+            let id = blob_id(body).to_string();
+            bank.join(&id[..2]).join(&id[2..])
+        };
+        // Deliberate missing unrelated data in a disposable store does not
+        // prevent read-only recovery of a different exact component.
+        fs::remove_file(locate(&unrelated)).unwrap();
+        assert!(
+            remote
+                .clone_project(project_id, &main, &root.join("full-fails"), &main)
+                .is_err()
+        );
+        let into = root.join("component-only");
+        let receipt = remote
+            .clone_project_component(project_id, &main, "app", &into)
+            .unwrap();
+        assert_eq!(receipt.snapshot, selected.to_string());
+        assert_eq!(receipt.repository, app_id);
+        assert_eq!(receipt.commit, exact.id.to_string());
+        assert_eq!(receipt.tree, exact.commit.root.to_string());
+        assert!(receipt.object_bytes < 4096, "{receipt:?}");
+        let native = Repository::open(&into).unwrap();
+        assert_eq!(native.info().id, app_id);
+        assert_eq!(native.read_branch(&main).unwrap(), Some(exact.id));
+        assert_eq!(
+            native
+                .inspect_revision(&Revision::Commit(old_app))
+                .unwrap()
+                .id,
+            old_app
+        );
+        assert_eq!(native.verify(true).unwrap().objects.commits, 2);
+        let work = root.join("component-files");
+        native.materialize(&Revision::Current, &work).unwrap();
+        assert_eq!(fs::read(work.join("f")).unwrap(), b"current application");
+
+        fs::remove_file(locate(b"current application")).unwrap();
+        let damaged = root.join("corrupt-component");
+        assert!(
+            remote
+                .clone_project_component(project_id, &main, "app", &damaged)
+                .is_err()
+        );
+        assert!(Repository::open(&damaged).is_err());
+        assert_eq!(
+            remote.project_refs(project_id).unwrap()[0].snapshot,
+            selected.to_string()
+        );
     }
 
     #[test]

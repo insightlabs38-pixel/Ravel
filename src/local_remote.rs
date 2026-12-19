@@ -179,6 +179,18 @@ impl LocalRemote {
         LocalProjectStore::open(&self.root).push(project, from, branch, expected)
     }
 
+    /// Restore one exact published component as a standalone native repository.
+    pub fn clone_project_component(
+        &self,
+        project: uuid::Uuid,
+        branch: &BranchName,
+        name: &str,
+        into: &Path,
+    ) -> io::Result<crate::project_exchange::ComponentProjection> {
+        crate::local_project_remote::LocalProjectStore::open(&self.root)
+            .clone_component(project, branch, name, into)
+    }
+
     pub fn clone_project(
         &self,
         project: uuid::Uuid,

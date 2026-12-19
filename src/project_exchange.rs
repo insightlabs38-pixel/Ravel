@@ -545,6 +545,143 @@ pub(crate) fn verify_project_bank_header(
     checked_bank_header(data, project, snapshot).map(|_| ())
 }
 
+/// Exact standalone projection of a component at one published Snapshot.
+#[derive(Debug, serde::Serialize)]
+pub struct ComponentProjection {
+    pub project: Uuid,
+    pub snapshot: String,
+    pub component: Uuid,
+    pub name: String,
+    pub repository: Uuid,
+    pub commit: String,
+    pub tree: String,
+    pub requires: Vec<String>,
+    pub objects: usize,
+    pub object_bytes: u64,
+}
+
+struct SelectedComponent {
+    project: Uuid,
+    snapshot: ObjectId,
+    component: Uuid,
+    name: String,
+    repository: Uuid,
+    commit: ObjectId,
+    tree: ObjectId,
+    requires: Vec<String>,
+}
+
+fn select_banked_component(
+    header: &[u8],
+    project: Uuid,
+    snapshot: ObjectId,
+    name: &str,
+) -> io::Result<SelectedComponent> {
+    let input = checked_bank_header(header, project, snapshot)?;
+    let head = input.head()?;
+    let manifest = input
+        .manifests
+        .get(&head.manifest)
+        .ok_or_else(|| invalid("Project bank lacks its current manifest"))?;
+    let component = manifest
+        .manifest
+        .components
+        .iter()
+        .find(|row| row.name == name)
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                "selected component is absent from this Snapshot",
+            )
+        })?;
+    let pin = head
+        .pins
+        .iter()
+        .find(|row| row.component == component.id)
+        .ok_or_else(|| invalid("selected component lacks an exact Snapshot pin"))?;
+    if pin.repository != component.repository {
+        return Err(invalid(
+            "selected component repository disagrees with its Snapshot pin",
+        ));
+    }
+    let requires = component
+        .requires
+        .iter()
+        .map(|dependency| {
+            manifest
+                .manifest
+                .components
+                .iter()
+                .find(|row| &row.id == dependency)
+                .map(|row| row.name.clone())
+                .ok_or_else(|| invalid("selected component requires an absent manifest component"))
+        })
+        .collect::<io::Result<Vec<_>>>()?;
+    Ok(SelectedComponent {
+        project,
+        snapshot,
+        component: component.id,
+        name: component.name.clone(),
+        repository: pin.repository,
+        commit: pin.commit,
+        tree: pin.tree,
+        requires,
+    })
+}
+
+pub(crate) fn restore_banked_component(
+    header: &[u8],
+    bank: &crate::pool::LoosePool,
+    project: Uuid,
+    snapshot: ObjectId,
+    name: &str,
+    into: &Path,
+) -> io::Result<ComponentProjection> {
+    let selected = select_banked_component(header, project, snapshot, name)?;
+    let records = bundle::inventory_from_pool_for_emission(bank, &[selected.commit])?;
+    let mut bytes = 0;
+    bundle::restore_new(
+        into,
+        |target| {
+            Repository::initialize_bundle_restore(target, Some(selected.repository), |repo| {
+                repo.pool().populate_provisional(|population| {
+                    for (&id, &kind) in &records {
+                        copy_bank_record(bank, population, id, kind, &mut bytes)?;
+                    }
+                    Ok(())
+                })?;
+                if load_commit(repo, selected.commit)?.root != selected.tree
+                    || bundle::closure_many(repo, &[selected.commit])? != records
+                {
+                    return Err(invalid(
+                        "remote component restore differs from its exact pinned closure",
+                    ));
+                }
+                bundle::publish(
+                    repo,
+                    &"main".parse().map_err(io::Error::other)?,
+                    None,
+                    selected.commit,
+                )
+            })?;
+            Ok(())
+        },
+        || {},
+    )?;
+    Ok(ComponentProjection {
+        project: selected.project,
+        snapshot: selected.snapshot.to_string(),
+        component: selected.component,
+        name: selected.name,
+        repository: selected.repository,
+        commit: selected.commit.to_string(),
+        tree: selected.tree.to_string(),
+        requires: selected.requires,
+        objects: records.len(),
+        object_bytes: bytes,
+    })
+}
+
 pub(crate) fn restore_project_bank_checked(
     data: &[u8],
     bank: &crate::pool::LoosePool,

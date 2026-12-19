@@ -38,6 +38,18 @@ pub(super) enum RemoteCommand {
         #[arg(long, default_value = "main")]
         reference: BranchName,
     },
+    /// Restore one exact published component without transferring its siblings.
+    ProjectCloneComponent {
+        path: PathBuf,
+        #[arg(long)]
+        project: uuid::Uuid,
+        #[arg(long, default_value = "main")]
+        branch: BranchName,
+        #[arg(long)]
+        component: String,
+        #[arg(long)]
+        into: PathBuf,
+    },
     /// List the named refs for one Project on a filesystem remote.
     ProjectRefs {
         path: PathBuf,
@@ -117,6 +129,15 @@ pub(super) fn run(cli: &crate::Cli, c: &RemoteCommand) -> io::Result<()> {
             reference,
         } => {
             json!({"schema":1,"project_transfer":LocalRemote::open(path)?.clone_project(*project,branch,into,reference)?})
+        }
+        RemoteCommand::ProjectCloneComponent {
+            path,
+            project,
+            branch,
+            component,
+            into,
+        } => {
+            json!({"schema":1,"projection":LocalRemote::open(path)?.clone_project_component(*project,branch,component,into)?})
         }
         RemoteCommand::ProjectRefs { path, project } => {
             json!({"schema":1,"project_refs":LocalRemote::open(path)?.project_refs(*project)?})
