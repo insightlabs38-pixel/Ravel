@@ -1,0 +1,899 @@
+//! Independently writable component checkouts pinned to a published Snapshot.
+//! The Project catalogue and the new filesystem root are explicitly reconciled.
+use crate::{
+    project::Project,
+    project_workspace::WorkspaceView,
+    repository::{Repository, sql_error},
+    snapshot_identity::Snapshot,
+};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::BTreeMap,
+    fs::{self, File},
+    io,
+    path::{Path, PathBuf},
+};
+use uuid::Uuid;
+
+const META: &str = ".ravel-workspace";
+const CLAIM: &str = "claim.json";
+const READY: &str = "READY";
+
+#[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WorkspaceClaim {
+    project: Uuid,
+    operation: Uuid,
+    name: String,
+    snapshot: String,
+    members: BTreeMap<String, Uuid>,
+}
+
+#[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReadyMembers {
+    pools: BTreeMap<String, Uuid>,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[derive(Debug, Serialize)]
+pub struct WritableWorkspace {
+    pub id: Uuid,
+    pub name: String,
+    pub snapshot: String,
+    pub root: PathBuf,
+    pub components: BTreeMap<String, PathBuf>,
+}
+
+pub(crate) fn pending_name(db: &Connection, name: &str) -> io::Result<bool> {
+    if !table_exists(db, "project_workspace_provisions")? {
+        return Ok(false);
+    }
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM project_workspace_provisions WHERE name=?1)",
+        [name],
+        |row| row.get(0),
+    )
+    .map_err(sql_error)
+}
+
+pub(crate) fn registered_root(db: &Connection, id: Uuid) -> io::Result<Option<PathBuf>> {
+    if !table_exists(db, "project_workspace_roots")? {
+        return Ok(None);
+    }
+    db.query_row(
+        "SELECT root FROM project_workspace_roots WHERE id=?1",
+        [id.to_string()],
+        |row| row.get::<_, String>(0),
+    )
+    .optional()
+    .map_err(sql_error)
+    .map(|p| p.map(PathBuf::from))
+}
+
+pub(crate) struct WritableBindings {
+    root: PathBuf,
+    claim: WorkspaceClaim,
+    ready: ReadyMembers,
+}
+
+impl WritableBindings {
+    pub(crate) fn open(
+        project: &Project,
+        view: &WorkspaceView,
+        snapshot: &Snapshot,
+        root: PathBuf,
+    ) -> io::Result<Self> {
+        let claim = claim_for(project, view.id, &view.name, snapshot)?;
+        let ready = inspect_root(&root, &claim)?;
+        Ok(Self { root, claim, ready })
+    }
+
+    pub(crate) fn repository(&self, name: &str, expected: Uuid) -> io::Result<Repository> {
+        if self.claim.members.get(name) != Some(&expected) {
+            return Err(invalid(
+                "workspace component binding differs from its pinned Project",
+            ));
+        }
+        let member = self.root.join(name);
+        ordinary_directory(&member)?;
+        let repo = Repository::open(&member)?;
+        if repo.info().id != expected || self.ready.pools.get(name) != Some(&repo.info().pool_id) {
+            return Err(invalid(
+                "writable workspace component identity or pool changed",
+            ));
+        }
+        Ok(repo)
+    }
+}
+
+fn claim_for(
+    project: &Project,
+    operation: Uuid,
+    name: &str,
+    snapshot: &Snapshot,
+) -> io::Result<WorkspaceClaim> {
+    let manifest = project.snapshot_manifest(snapshot.manifest)?.manifest;
+    let by_id: BTreeMap<_, _> = manifest.components.iter().map(|c| (c.id, c)).collect();
+    let mut members = BTreeMap::new();
+    for pin in &snapshot.pins {
+        let component = by_id
+            .get(&pin.component)
+            .ok_or_else(|| invalid("workspace pin has no manifest component"))?;
+        if !crate::project_manifest::valid_name(&component.name)
+            || component.repository != pin.repository
+            || members
+                .insert(component.name.clone(), pin.repository)
+                .is_some()
+        {
+            return Err(invalid("workspace component binding is not canonical"));
+        }
+    }
+    Ok(WorkspaceClaim {
+        project: project.info().id,
+        operation,
+        name: name.to_owned(),
+        snapshot: snapshot.id.to_string(),
+        members,
+    })
+}
+
+fn inspect_claim(root: &Path, expected: &WorkspaceClaim) -> io::Result<()> {
+    ordinary_directory(root)?;
+    ordinary_directory(&root.join(META))?;
+    let claim: WorkspaceClaim = read_record(&root.join(META).join(CLAIM))?;
+    if claim != *expected {
+        return Err(invalid(
+            "workspace root is owned by a different provisioning claim",
+        ));
+    }
+    Ok(())
+}
+
+fn inspect_root(root: &Path, expected: &WorkspaceClaim) -> io::Result<ReadyMembers> {
+    inspect_claim(root, expected)?;
+    let ready: ReadyMembers = read_record(&root.join(META).join(READY))?;
+    if ready.pools.keys().ne(expected.members.keys()) || ready.pools.values().any(Uuid::is_nil) {
+        return Err(invalid(
+            "workspace readiness marker does not cover the exact component set",
+        ));
+    }
+    Ok(ready)
+}
+
+fn read_record<T: serde::de::DeserializeOwned>(path: &Path) -> io::Result<T> {
+    if !fs::symlink_metadata(path)?.is_file() {
+        return Err(invalid(
+            "workspace administrative entry is not an ordinary file",
+        ));
+    }
+    serde_json::from_slice(&crate::io::read_bounded(File::open(path)?, 1 << 20)?)
+        .map_err(io::Error::other)
+}
+
+fn ordinary_directory(path: &Path) -> io::Result<()> {
+    if !fs::symlink_metadata(path)?.is_dir() {
+        return Err(invalid(
+            "writable workspace path is not an ordinary directory",
+        ));
+    }
+    Ok(())
+}
+
+fn table_exists(db: &Connection, name: &str) -> io::Result<bool> {
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?1)",
+        [name],
+        |row| row.get(0),
+    )
+    .map_err(sql_error)
+}
+
+fn invalid(message: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod provision {
+    use super::*;
+    use crate::{
+        bundle,
+        local_remote::materialize_verified_clone,
+        object::ObjectId,
+        project::bindings,
+        refs::BranchName,
+        snapshot_identity::Pin,
+        snapshots::{SnapshotSelector, bound_repository},
+    };
+    use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt};
+    use cap_std::{
+        ambient_authority,
+        fs::{Dir, OpenOptions, OpenOptionsExt},
+    };
+    use rusqlite::TransactionBehavior;
+
+    struct Intent {
+        id: Uuid,
+        name: String,
+        snapshot: ObjectId,
+        root: PathBuf,
+    }
+
+    impl Project {
+        /// Reserve a name and provision a fresh independent checkout for each pinned component.
+        pub fn provision_workspace(
+            &self,
+            name: &str,
+            source: &SnapshotSelector,
+            into: &Path,
+        ) -> io::Result<WritableWorkspace> {
+            let snapshot = self.resolve_snapshot(source)?;
+            let root = translate_destination(into)?;
+            if root.starts_with(&self.info().root) {
+                return Err(invalid(
+                    "writable workspace must not be inside its owning Project",
+                ));
+            }
+            let locations = bindings(&self.connection()?)?;
+            for pin in &snapshot.pins {
+                let repo = bound_repository(&locations, pin.component, pin.repository)?;
+                if root.starts_with(&repo.info().root) {
+                    return Err(invalid(
+                        "writable workspace must not be inside a bound source repository",
+                    ));
+                }
+            }
+            self.reserve_workspace(name, snapshot.id, &root)?;
+            self.resume_workspace(name)
+        }
+
+        pub fn resume_workspace(&self, name: &str) -> io::Result<WritableWorkspace> {
+            self.resume_workspace_with(name, |_, _| {})
+        }
+
+        pub(super) fn reserve_workspace(
+            &self,
+            name: &str,
+            snapshot: ObjectId,
+            root: &Path,
+        ) -> io::Result<()> {
+            if !crate::project_manifest::valid_name(name) {
+                return Err(invalid("invalid writable workspace name"));
+            }
+            let path = root
+                .to_str()
+                .ok_or_else(|| invalid("workspace destination must be valid UTF-8"))?;
+            let mut db = self.connection()?;
+            let tx = db
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(sql_error)?;
+            crate::project_workspace::ensure_schema(&tx)?;
+            ensure_schema(&tx)?;
+            if let Some(intent) = read_intent(&tx, name)? {
+                if intent.snapshot == snapshot && intent.root == root {
+                    return Ok(());
+                }
+                return Err(conflict(
+                    "workspace name already has a different provisioning claim",
+                ));
+            }
+            match crate::project_workspace::read_view(&tx, Some(name)) {
+                Ok(view) => {
+                    if view.snapshot == snapshot
+                        && registered_root(&tx, view.id)?.as_deref() == Some(root)
+                    {
+                        return Ok(());
+                    }
+                    return Err(conflict("workspace name is already registered"));
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+                Err(error) => return Err(error),
+            }
+            match fs::symlink_metadata(root) {
+                Ok(_) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::AlreadyExists,
+                        "workspace destination already exists",
+                    ));
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+                Err(error) => return Err(error),
+            }
+            if tx.execute(
+                "INSERT INTO project_workspace_provisions(id,name,snapshot,root) VALUES(?1,?2,?3,?4)
+                 ON CONFLICT DO NOTHING",
+                params![Uuid::new_v4().to_string(), name, &snapshot.0[..], path],
+            ).map_err(sql_error)? != 1 {
+                return Err(conflict("workspace destination is already reserved"));
+            }
+            tx.commit().map_err(sql_error)
+        }
+
+        pub(super) fn resume_workspace_with(
+            &self,
+            name: &str,
+            mut cut: impl FnMut(&str, usize),
+        ) -> io::Result<WritableWorkspace> {
+            let mut db = self.connection()?;
+            if !table_exists(&db, "project_workspace_provisions")? {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "no writable workspace provisioning claim",
+                ));
+            }
+            let Some(intent) = read_intent(&db, name)? else {
+                let view = crate::project_workspace::read_view(&db, Some(name))?;
+                let root = registered_root(&db, view.id)?
+                    .ok_or_else(|| invalid("workspace is a view, not a writable checkout"))?;
+                let snapshot = self.resolve_snapshot(&SnapshotSelector::Id(view.snapshot))?;
+                let claim = claim_for(self, view.id, &view.name, &snapshot)?;
+                inspect_root(&root, &claim)?;
+                return Ok(receipt(&claim, root));
+            };
+            let meta = self.info().root.join(crate::project::METADATA);
+            let lock_dir = Dir::open_ambient_dir(&meta, ambient_authority())?;
+            let mut options = OpenOptions::new();
+            options
+                .read(true)
+                .write(true)
+                .create(true)
+                .follow(FollowSymlinks::No)
+                .custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32);
+            let owner = lock_dir
+                .open_with(format!("workspace-{}.lock", intent.id), &options)?
+                .into_std();
+            if !owner.metadata()?.is_file() {
+                return Err(invalid("workspace owner lock is not a regular file"));
+            }
+            fs2::FileExt::try_lock_exclusive(&owner)?;
+            let current = read_intent(&db, name)?
+                .ok_or_else(|| conflict("workspace claim was completed concurrently"))?;
+            if (current.id, current.snapshot, &current.root)
+                != (intent.id, intent.snapshot, &intent.root)
+            {
+                return Err(conflict("workspace claim changed before provisioning"));
+            }
+            let snapshot = self.resolve_snapshot(&SnapshotSelector::Id(intent.snapshot))?;
+            let claim = claim_for(self, intent.id, &intent.name, &snapshot)?;
+            let parent = intent
+                .root
+                .parent()
+                .ok_or_else(|| invalid("workspace has no destination parent"))?;
+            let stage = parent.join(format!(".ravel-workspace-{}", intent.id));
+            match fs::symlink_metadata(&intent.root) {
+                Ok(_) => {
+                    inspect_root(&intent.root, &claim)?;
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    provision_stage(self, &stage, &claim, &snapshot, &mut cut)?;
+                    cut("before-root", 0);
+                    rename_new(&stage, &intent.root)?;
+                    flush(parent)?;
+                    cut("after-root", 0);
+                }
+                Err(error) => return Err(error),
+            }
+
+            let physical = inspect_root(&intent.root, &claim)?;
+            let verified = WritableBindings {
+                root: intent.root.clone(),
+                claim: claim.clone(),
+                ready: physical,
+            };
+            for (name, id) in &claim.members {
+                verified.repository(name, *id)?;
+            }
+            let tx = db
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(sql_error)?;
+            let current =
+                read_intent(&tx, name)?.ok_or_else(|| conflict("workspace claim disappeared"))?;
+            if (current.id, current.snapshot, &current.root)
+                != (intent.id, intent.snapshot, &intent.root)
+            {
+                return Err(conflict("workspace claim changed before registration"));
+            }
+            tx.execute(
+                "INSERT INTO project_workspaces(id,name,snapshot) VALUES(?1,?2,?3)",
+                params![intent.id.to_string(), intent.name, &intent.snapshot.0[..]],
+            )
+            .map_err(sql_error)?;
+            tx.execute(
+                "INSERT INTO project_workspace_roots(id,root) VALUES(?1,?2)",
+                params![
+                    intent.id.to_string(),
+                    intent
+                        .root
+                        .to_str()
+                        .ok_or_else(|| invalid("invalid workspace root"))?
+                ],
+            )
+            .map_err(sql_error)?;
+            tx.execute(
+                "DELETE FROM project_workspace_provisions WHERE id=?1",
+                [intent.id.to_string()],
+            )
+            .map_err(sql_error)?;
+            tx.commit().map_err(sql_error)?;
+            Ok(receipt(&claim, intent.root))
+        }
+    }
+
+    fn provision_stage(
+        project: &Project,
+        stage: &Path,
+        claim: &WorkspaceClaim,
+        snapshot: &Snapshot,
+        cut: &mut impl FnMut(&str, usize),
+    ) -> io::Result<()> {
+        match fs::symlink_metadata(stage) {
+            Ok(_) => inspect_claim(stage, claim)?,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                let parent = stage
+                    .parent()
+                    .ok_or_else(|| invalid("workspace staging parent missing"))?;
+                let temp = tempfile::Builder::new()
+                    .prefix(".ravel-stage-seed-")
+                    .tempdir_in(parent)?;
+                let dir = temp.path().join("workspace");
+                fs::create_dir(&dir)?;
+                fs::create_dir(dir.join(META))?;
+                crate::io::publish_new(
+                    &dir.join(META).join(CLAIM),
+                    &serde_json::to_vec(claim).map_err(io::Error::other)?,
+                )?;
+                flush(&dir)?;
+                rename_new(&dir, stage)?;
+                flush(parent)?;
+            }
+            Err(error) => return Err(error),
+        }
+        match fs::symlink_metadata(stage.join(META).join(READY)) {
+            Ok(_) => {
+                let ready = inspect_root(stage, claim)?;
+                let bound = WritableBindings {
+                    root: stage.to_path_buf(),
+                    claim: claim.clone(),
+                    ready,
+                };
+                let manifest = project.snapshot_manifest(snapshot.manifest)?.manifest;
+                let by_id: BTreeMap<_, _> = manifest.components.iter().map(|c| (c.id, c)).collect();
+                for pin in &snapshot.pins {
+                    let component = by_id
+                        .get(&pin.component)
+                        .ok_or_else(|| invalid("workspace component lookup failed"))?;
+                    let repo = bound.repository(&component.name, pin.repository)?;
+                    verify_staged(&repo, pin)?;
+                }
+                return Ok(());
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+            Err(error) => return Err(error),
+        }
+        let local = bindings(&project.connection()?)?;
+        let manifest = project.snapshot_manifest(snapshot.manifest)?.manifest;
+        let by_id: BTreeMap<_, _> = manifest.components.iter().map(|c| (c.id, c)).collect();
+        let mut ready = ReadyMembers {
+            pools: BTreeMap::new(),
+        };
+        for (i, pin) in snapshot.pins.iter().enumerate() {
+            let component = by_id
+                .get(&pin.component)
+                .ok_or_else(|| invalid("workspace component lookup failed"))?;
+            let target = stage.join(&component.name);
+            match fs::symlink_metadata(&target) {
+                Ok(_) => ordinary_directory(&target)?,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    let original = bound_repository(&local, pin.component, pin.repository)?;
+                    provision_member(&original, pin, stage, &target)?;
+                }
+                Err(error) => return Err(error),
+            }
+            let staged = Repository::open(&target)?;
+            verify_staged(&staged, pin)?;
+            ready
+                .pools
+                .insert(component.name.clone(), staged.info().pool_id);
+            cut("after-member", i);
+        }
+        crate::io::publish_new(
+            &stage.join(META).join(READY),
+            &serde_json::to_vec(&ready).map_err(io::Error::other)?,
+        )?;
+        flush(stage)
+    }
+
+    fn verify_staged(repo: &Repository, pin: &Pin) -> io::Result<()> {
+        let main = "main".parse().map_err(io::Error::other)?;
+        if repo.info().id != pin.repository
+            || repo.read_branch(&main)? != Some(pin.commit)
+            || repo.current_branch()? != main
+            || !repo.status(&main, true)?.is_empty()
+        {
+            return Err(invalid(
+                "staged workspace component differs from its exact clean pin",
+            ));
+        }
+        repo.verify_commit_closure(pin.commit)
+    }
+
+    fn provision_member(
+        source: &Repository,
+        pin: &Pin,
+        stage: &Path,
+        target: &Path,
+    ) -> io::Result<()> {
+        let scratch = tempfile::Builder::new()
+            .prefix("member-")
+            .tempdir_in(stage.join(META))?;
+        let native = scratch.path().join("native");
+        fs::create_dir(&native)?;
+        let main: BranchName = "main".parse().map_err(io::Error::other)?;
+        let staged = Repository::initialize_restored(&native, pin.repository, |repo| {
+            bundle::copy_provisional_clone_objects(source, repo, pin.commit)?;
+            bundle::publish(repo, &main, None, pin.commit)
+        })?;
+        let root = scratch.path().join("checkout");
+        materialize_verified_clone(&staged, pin.commit, &root)?;
+        rename_new(&root, target)?;
+        flush(stage)
+    }
+
+    fn ensure_schema(db: &Connection) -> io::Result<()> {
+        db.execute_batch(
+            "CREATE TABLE IF NOT EXISTS project_workspace_provisions(
+                id TEXT PRIMARY KEY, name TEXT NOT NULL COLLATE NOCASE UNIQUE,
+                snapshot BLOB NOT NULL REFERENCES snapshots(id), root TEXT NOT NULL UNIQUE
+            ) WITHOUT ROWID, STRICT;
+            CREATE TABLE IF NOT EXISTS project_workspace_roots(
+                id TEXT PRIMARY KEY REFERENCES project_workspaces(id) ON DELETE CASCADE,
+                root TEXT NOT NULL UNIQUE
+            ) WITHOUT ROWID, STRICT;",
+        )
+        .map_err(sql_error)
+    }
+
+    fn read_intent(db: &Connection, name: &str) -> io::Result<Option<Intent>> {
+        db.query_row(
+            "SELECT id,name,snapshot,root FROM project_workspace_provisions WHERE name=?1",
+            [name],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Vec<u8>>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(sql_error)?
+        .map(|(id, name, snapshot, root)| {
+            Ok(Intent {
+                id: id.parse().map_err(io::Error::other)?,
+                name,
+                snapshot: ObjectId(
+                    snapshot
+                        .try_into()
+                        .map_err(|_| invalid("invalid workspace intent snapshot"))?,
+                ),
+                root: PathBuf::from(root),
+            })
+        })
+        .transpose()
+    }
+
+    fn receipt(claim: &WorkspaceClaim, root: PathBuf) -> WritableWorkspace {
+        WritableWorkspace {
+            id: claim.operation,
+            name: claim.name.clone(),
+            snapshot: claim.snapshot.clone(),
+            components: claim
+                .members
+                .keys()
+                .map(|name| (name.clone(), root.join(name)))
+                .collect(),
+            root,
+        }
+    }
+
+    fn translate_destination(path: &Path) -> io::Result<PathBuf> {
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let base = path
+            .file_name()
+            .ok_or_else(|| invalid("writable workspace requires a new directory name"))?;
+        Ok(fs::canonicalize(parent)?.join(base))
+    }
+
+    fn flush(path: &Path) -> io::Result<()> {
+        File::open(path)?.sync_all()
+    }
+
+    fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
+        rustix::fs::renameat_with(
+            rustix::fs::CWD,
+            from,
+            rustix::fs::CWD,
+            to,
+            rustix::fs::RenameFlags::NOREPLACE,
+        )?;
+        Ok(())
+    }
+
+    fn conflict(message: &'static str) -> io::Error {
+        io::Error::new(io::ErrorKind::WouldBlock, message)
+    }
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod tests {
+    use super::*;
+    use crate::{
+        format::Identity, project::ComponentSpec, refs::BranchName, snapshots::SnapshotSelector,
+    };
+    use std::process::Command;
+
+    struct Fixture {
+        temp: tempfile::TempDir,
+        project: Project,
+        app: Repository,
+        lib: Repository,
+        snapshot: Snapshot,
+    }
+
+    fn directory(root: &Path, name: &str) -> PathBuf {
+        let path = root.join(name);
+        fs::create_dir(&path).unwrap();
+        path
+    }
+
+    fn commit(repo: &Repository, bytes: &[u8]) -> crate::object::ObjectId {
+        fs::write(repo.info().root.join("file"), bytes).unwrap();
+        repo.stage_files(vec!["file".parse().unwrap()]).unwrap();
+        repo.commit_staged(
+            &"main".parse().unwrap(),
+            Identity {
+                name: b"Fixture".to_vec(),
+                email: b"fixture@example.test".to_vec(),
+                seconds: 1984,
+                offset_minutes: 0,
+            },
+            b"writable workspace fixture".to_vec(),
+        )
+        .unwrap()
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let temp = tempfile::tempdir().unwrap();
+            let app = Repository::initialize(&directory(temp.path(), "source-app")).unwrap();
+            let lib = Repository::initialize(&directory(temp.path(), "source-lib")).unwrap();
+            let project =
+                Project::initialize(&directory(temp.path(), "project"), "workspace").unwrap();
+            for (name, mount, repo, bytes) in [
+                ("app", "extension/app", &app, b"pinned app".as_slice()),
+                (
+                    "lib",
+                    "dependencies/lib",
+                    &lib,
+                    b"pinned library".as_slice(),
+                ),
+            ] {
+                commit(repo, bytes);
+                project
+                    .add_component(
+                        repo,
+                        ComponentSpec {
+                            name: name.to_owned(),
+                            mount: mount.to_owned(),
+                            role: "source".to_owned(),
+                            requires: vec![],
+                        },
+                    )
+                    .unwrap();
+            }
+            let pending = project
+                .prepare_snapshot(&"main".parse().unwrap(), None, &BTreeMap::new())
+                .unwrap();
+            let snapshot = project.resume_snapshot(pending.operation).unwrap();
+            Self {
+                temp,
+                project,
+                app,
+                lib,
+                snapshot,
+            }
+        }
+        fn provision(&self, name: &str) -> WritableWorkspace {
+            self.project
+                .provision_workspace(
+                    name,
+                    &SnapshotSelector::Id(self.snapshot.id),
+                    &self.temp.path().join(name),
+                )
+                .unwrap()
+        }
+    }
+
+    #[test]
+    fn provisioned_independent_native_workspaces_never_move_original_or_peer_refs() {
+        let f = Fixture::new();
+        let left = f.provision("alpha");
+        let right = f.provision("beta");
+        let main: BranchName = "main".parse().unwrap();
+        let main_pin = f.app.read_branch(&main).unwrap();
+        let app_left = Repository::open(&left.components["app"]).unwrap();
+        let app_right = Repository::open(&right.components["app"]).unwrap();
+        assert_eq!(app_left.info().id, f.app.info().id);
+        assert_eq!(app_right.info().id, f.app.info().id);
+        assert_ne!(app_left.info().pool_id, app_right.info().pool_id);
+        assert_ne!(app_left.info().pool_id, f.app.info().pool_id);
+        assert_eq!(app_right.read_branch(&main).unwrap(), main_pin);
+        let left_tip = commit(&app_left, b"the independent left commit");
+        fs::write(app_left.info().root.join("file"), b"left-only dirty bytes").unwrap();
+        assert_eq!(f.app.read_branch(&main).unwrap(), main_pin);
+        assert_eq!(app_right.read_branch(&main).unwrap(), main_pin);
+        assert_eq!(
+            fs::read(app_right.info().root.join("file")).unwrap(),
+            b"pinned app"
+        );
+        assert_eq!(
+            fs::read(f.lib.info().root.join("file")).unwrap(),
+            b"pinned library"
+        );
+        assert_eq!(
+            fs::read(right.components["lib"].join("file")).unwrap(),
+            b"pinned library"
+        );
+        let a = f.project.workspace(Some("alpha")).unwrap();
+        let b = f.project.workspace(Some("beta")).unwrap();
+        let status = f.project.workspace_view_status(&a).unwrap();
+        let local = status.iter().find(|c| c.name == "app").unwrap();
+        assert_eq!(local.head.as_deref(), Some(left_tip.to_string().as_str()));
+        assert_eq!(local.checkout.as_ref(), Some(&left.components["app"]));
+        assert!(!local.paths.is_empty());
+        assert!(
+            f.project
+                .workspace_view_status(&b)
+                .unwrap()
+                .iter()
+                .all(|c| c.paths.is_empty())
+        );
+        assert!(
+            f.project
+                .repin_workspace("alpha", f.snapshot.id, &SnapshotSelector::Id(f.snapshot.id))
+                .is_err()
+        );
+        f.project.close_workspace("alpha").unwrap();
+        assert!(f.project.workspace(Some("alpha")).is_err());
+        assert_eq!(
+            fs::read(left.components["app"].join("file")).unwrap(),
+            b"left-only dirty bytes"
+        );
+        assert_eq!(app_left.read_branch(&main).unwrap(), Some(left_tip));
+        app_left.verify(true).unwrap();
+        app_right.verify(true).unwrap();
+    }
+
+    #[test]
+    fn local_writable_workspace_cut_child() {
+        let Some(root) = std::env::var_os("RAVEL_WORKSPACE_CUT_PROJECT") else {
+            return;
+        };
+        let boundary = std::env::var("RAVEL_WORKSPACE_CUT_PHASE").unwrap();
+        let project = Project::open(Path::new(&root)).unwrap();
+        project
+            .resume_workspace_with("cut", |phase, n| {
+                if boundary == phase && n == 0 {
+                    std::process::exit(91);
+                }
+            })
+            .unwrap();
+        panic!("workspace provisioning cut did not occur");
+    }
+
+    #[test]
+    fn interrupted_workspace_reuses_private_members_and_preserves_published_local_edits() {
+        for boundary in ["after-member", "after-root"] {
+            let f = Fixture::new();
+            let into = f.temp.path().join("new-worktrees");
+            f.project
+                .reserve_workspace("cut", f.snapshot.id, &into)
+                .unwrap();
+            let out = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "project_writable_workspace::tests::local_writable_workspace_cut_child",
+                ])
+                .env("RAVEL_WORKSPACE_CUT_PROJECT", &f.project.info().root)
+                .env("RAVEL_WORKSPACE_CUT_PHASE", boundary)
+                .status()
+                .unwrap();
+            assert_eq!(out.code(), Some(91), "{boundary}");
+            assert!(f.project.workspace(Some("cut")).is_err());
+            assert!(
+                f.project
+                    .create_workspace("cut", &SnapshotSelector::Id(f.snapshot.id))
+                    .is_err()
+            );
+            let found_pool = if boundary == "after-member" {
+                assert!(!into.exists());
+                let stage = fs::read_dir(f.temp.path())
+                    .unwrap()
+                    .map(Result::unwrap)
+                    .find(|e| {
+                        e.file_name()
+                            .to_string_lossy()
+                            .starts_with(".ravel-workspace-")
+                    })
+                    .unwrap();
+                let name = ["app", "lib"]
+                    .into_iter()
+                    .find(|name| stage.path().join(name).exists())
+                    .unwrap();
+                let pool = Repository::open(&stage.path().join(name))
+                    .unwrap()
+                    .info()
+                    .pool_id;
+                Some((name, pool))
+            } else {
+                assert!(into.join(META).join(READY).is_file());
+                fs::write(
+                    into.join("app/file"),
+                    b"user edits after checkout publication",
+                )
+                .unwrap();
+                None
+            };
+            let result = f.project.resume_workspace("cut").unwrap();
+            assert_eq!(result.snapshot, f.snapshot.id.to_string());
+            if let Some((name, pool)) = found_pool {
+                assert_eq!(
+                    Repository::open(&result.components[name])
+                        .unwrap()
+                        .info()
+                        .pool_id,
+                    pool
+                );
+            } else {
+                assert_eq!(
+                    fs::read(result.components["app"].join("file")).unwrap(),
+                    b"user edits after checkout publication"
+                );
+            }
+            let same = f.project.resume_workspace("cut").unwrap();
+            assert_eq!(same.id, result.id);
+            assert_eq!(same.root, into);
+        }
+    }
+
+    #[test]
+    fn a_competing_workspace_destination_is_not_replaced() {
+        let f = Fixture::new();
+        let into = f.temp.path().join("occupied");
+        f.project
+            .reserve_workspace("racing", f.snapshot.id, &into)
+            .unwrap();
+        let error = f
+            .project
+            .resume_workspace_with("racing", |phase, _| {
+                if phase == "before-root" {
+                    fs::create_dir(&into).unwrap();
+                    fs::write(into.join("keep"), b"competing owner bytes").unwrap();
+                }
+            })
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(
+            fs::read(into.join("keep")).unwrap(),
+            b"competing owner bytes"
+        );
+        assert!(f.project.workspace(Some("racing")).is_err());
+        assert!(f.project.resume_workspace("racing").is_err());
+        assert!(!into.join(META).exists());
+    }
+}

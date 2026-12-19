@@ -19,6 +19,9 @@ use std::{
 };
 use uuid::Uuid;
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use crate::project_writable_workspace::WritableWorkspace;
+
 #[derive(Debug)]
 pub struct WorkspaceView {
     pub id: Uuid,
@@ -34,6 +37,8 @@ pub struct WorkspaceComponent {
     pub head: Option<String>,
     pub paths: Vec<PathStatus>,
     pub issue: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub checkout: Option<std::path::PathBuf>,
 }
 #[derive(Debug, Serialize)]
 pub struct ProjectMaterialization {
@@ -71,6 +76,12 @@ impl Project {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql_error)?;
         ensure_schema(&tx)?;
+        if crate::project_writable_workspace::pending_name(&tx, name)? {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "workspace name is reserved for a writable checkout",
+            ));
+        }
         let id = Uuid::new_v4();
         if tx
             .execute(
@@ -142,6 +153,11 @@ impl Project {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql_error)?;
         let mut view = read_view(&tx, Some(name))?;
+        if crate::project_writable_workspace::registered_root(&tx, view.id)?.is_some() {
+            return Err(invalid(
+                "an independent writable workspace cannot be repinned in place",
+            ));
+        }
         if tx
             .execute(
                 "UPDATE project_workspaces SET snapshot=?1 WHERE id=?2 AND snapshot=?3",
@@ -177,7 +193,32 @@ impl Project {
         .map_err(sql_error)?;
         tx.commit().map_err(sql_error)
     }
+    pub fn workspace_view_status(
+        &self,
+        view: &WorkspaceView,
+    ) -> io::Result<Vec<WorkspaceComponent>> {
+        let snapshot = self.resolve_snapshot(&SnapshotSelector::Id(view.snapshot))?;
+        let root =
+            crate::project_writable_workspace::registered_root(&self.connection()?, view.id)?;
+        let physical = root
+            .map(|root| {
+                crate::project_writable_workspace::WritableBindings::open(
+                    self, view, &snapshot, root,
+                )
+            })
+            .transpose()?;
+        self.workspace_status_with(&snapshot, physical.as_ref())
+    }
+
     pub fn workspace_status(&self, snapshot: &Snapshot) -> io::Result<Vec<WorkspaceComponent>> {
+        self.workspace_status_with(snapshot, None)
+    }
+
+    fn workspace_status_with(
+        &self,
+        snapshot: &Snapshot,
+        physical: Option<&crate::project_writable_workspace::WritableBindings>,
+    ) -> io::Result<Vec<WorkspaceComponent>> {
         let manifest = self.snapshot_manifest(snapshot.manifest)?.manifest;
         let local = bindings(&self.connection()?)?;
         let mut result = Vec::new();
@@ -194,9 +235,16 @@ impl Project {
                 head: None,
                 paths: Vec::new(),
                 issue: None,
+                checkout: None,
             };
             let state = (|| {
-                let repo = bound_repository(&local, pin.component, pin.repository)?;
+                let repo = if let Some(physical) = physical {
+                    let repo = physical.repository(&c.name, pin.repository)?;
+                    row.checkout = Some(repo.info().root.clone());
+                    repo
+                } else {
+                    bound_repository(&local, pin.component, pin.repository)?
+                };
                 let (head, paths) = repo.observe_workspace(true)?;
                 row.head = head.map(|id| id.to_string());
                 row.paths = paths;
@@ -367,7 +415,7 @@ impl Project {
         })
     }
 }
-fn read_view(c: &Connection, name: Option<&str>) -> io::Result<WorkspaceView> {
+pub(crate) fn read_view(c: &Connection, name: Option<&str>) -> io::Result<WorkspaceView> {
     if version(c)? < 4 {
         return Err(missing("Project workspace does not exist"));
     }
@@ -399,7 +447,7 @@ fn read_view(c: &Connection, name: Option<&str>) -> io::Result<WorkspaceView> {
         active,
     })
 }
-fn ensure_schema(c: &Connection) -> io::Result<()> {
+pub(crate) fn ensure_schema(c: &Connection) -> io::Result<()> {
     if version(c)? < 4 {
         // Do not skip version three: linked Change Sets rely on that schema.
         crate::change_sets::create_schema(c)?;

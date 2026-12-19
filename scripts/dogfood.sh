@@ -208,6 +208,17 @@ if "$binary" --at "$project" remote project-push "$home/project-remote" --from "
     exit 1
 fi
 test "$("$binary" --json remote project-refs "$home/project-remote" --project "$project_id" | json_path project_refs.0.snapshot)" = "$snapshot"
+case "$(uname -s)" in
+    Linux|Darwin)
+        "$binary" --at "$project" project workspace provision review --from "$snapshot" --into "$home/local-review" >/dev/null
+        cat "$home/local-review/app/page" "$home/local-review/assets/footer" >"$home/review-bytes"
+        cmp "$home/expected" "$home/review-bytes"
+        printf '%s\n' 'isolated review edit' >"$home/local-review/app/page"
+        review_status="$("$binary" --json --at "$project" project workspace status review)"
+        [[ "$(json_path components.0.checkout <<<"$review_status")" == */local-review/app ]]
+        test "$(json_path components.0.paths.0.path <<<"$review_status")" = page
+        ;;
+esac
 "$binary" --at "$project" project bundle-delta-live "$home/base.ravel" --into "$home/target.delta" >/dev/null
 test ! -e "$home/target.ravel"
 "$binary" --at "$project" project bundle-refs --into "$home/target.ravel" >/dev/null

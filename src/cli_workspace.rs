@@ -32,6 +32,20 @@ pub(super) enum WorkspaceCommand {
     Close {
         name: String,
     },
+    /// Provision independent writable component checkouts of one published Snapshot.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    Provision {
+        name: String,
+        #[arg(long)]
+        from: SnapshotSelector,
+        #[arg(long)]
+        into: PathBuf,
+    },
+    /// Resume a writable checkout provisioning claim without touching source checkouts.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    ResumeProvision {
+        name: String,
+    },
     /// Write exact pinned component trees into a fresh directory.
     Materialize {
         name: Option<String>,
@@ -50,6 +64,12 @@ pub(super) fn run(
     out: &mut impl Write,
 ) -> io::Result<()> {
     match c {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        WorkspaceCommand::Provision { name, from, into } => {
+            writable(cli, out, p.provision_workspace(name, from, into)?)
+        }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        WorkspaceCommand::ResumeProvision { name } => writable(cli, out, p.resume_workspace(name)?),
         WorkspaceCommand::Create { name, from } => one(cli, out, &p.create_workspace(name, from)?),
         WorkspaceCommand::Open { name } => one(cli, out, &p.select_workspace(name)?),
         WorkspaceCommand::Repin { name, expect, from } => {
@@ -83,8 +103,7 @@ pub(super) fn run(
         }
         WorkspaceCommand::Status { name } => {
             let v = p.workspace(name.as_deref())?;
-            let s = p.resolve_snapshot(&SnapshotSelector::Id(v.snapshot))?;
-            let status = p.workspace_status(&s)?;
+            let status = p.workspace_view_status(&v)?;
             if cli.json {
                 writeln!(
                     out,
@@ -96,10 +115,13 @@ pub(super) fn run(
                 for r in status {
                     writeln!(
                         out,
-                        "{}: {} tracked changes; pinned {}{}",
+                        "{}: {} tracked changes; pinned {}{}{}",
                         r.name,
                         r.paths.len(),
                         r.pinned,
+                        r.checkout
+                            .map(|p| format!("; checkout {}", p.display()))
+                            .unwrap_or_default(),
                         r.issue
                             .map(|e| format!(" ({})", e.escape_debug()))
                             .unwrap_or_default()
@@ -147,6 +169,28 @@ pub(super) fn run(
         }
     }
 }
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn writable(
+    cli: &crate::Cli,
+    out: &mut impl Write,
+    workspace: ravel::project_workspace::WritableWorkspace,
+) -> io::Result<()> {
+    if cli.json {
+        writeln!(out, "{}", json!({"schema":1,"workspace":workspace}))
+    } else {
+        writeln!(
+            out,
+            "Provisioned {} independent checkouts in {}.",
+            workspace.components.len(),
+            workspace.root.display()
+        )?;
+        for (name, path) in workspace.components {
+            writeln!(out, "  {} {}", name, path.display())?;
+        }
+        Ok(())
+    }
+}
+
 fn row(v: &WorkspaceView) -> serde_json::Value {
     json!({"id":v.id,"name":v.name,"snapshot":v.snapshot.to_string(),"active":v.active})
 }
