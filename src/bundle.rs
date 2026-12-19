@@ -148,27 +148,21 @@ pub(crate) fn restore_new<T>(
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     let staging = tempfile::tempdir_in(parent)?;
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     let root_path = staging.path().join("repository");
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     let target = root_path.as_path();
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     let target = into;
     fs::create_dir(target)?;
     let receipt = build(target)?;
     before_publish();
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     {
         restore_cut("before-directory");
-        rustix::fs::renameat_with(
-            rustix::fs::CWD,
-            target,
-            rustix::fs::CWD,
-            into,
-            rustix::fs::RenameFlags::NOREPLACE,
-        )?;
+        crate::io::move_directory_new(target, into)?;
         staging.close()?;
     }
     #[cfg(unix)]
@@ -1039,14 +1033,14 @@ mod restore_publication_tests {
             assert!(Repository::open(&dest).is_err());
         };
         cut("before-ready");
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         {
             assert!(!dest.exists());
             cut("before-directory");
             assert!(!dest.exists());
             assert_eq!(restore(&archive, &dest).unwrap().commit, exact.to_string());
         }
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
         {
             assert!(Repository::initialize(&dest).is_err());
             let retry = root.join("retry-destination");
@@ -1054,7 +1048,7 @@ mod restore_publication_tests {
         }
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     #[test]
     fn a_late_directory_claim_never_gets_replaced_by_bundle_restore() {
         let temp = tempfile::tempdir().unwrap();
@@ -1069,7 +1063,13 @@ mod restore_publication_tests {
                 }
             })
             .unwrap_err();
-            assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+            assert!(
+                matches!(
+                    error.kind(),
+                    io::ErrorKind::AlreadyExists | io::ErrorKind::PermissionDenied
+                ),
+                "{error}"
+            );
             if occupied {
                 assert_eq!(fs::read(into.join("owner")).unwrap(), b"do not replace");
             } else {

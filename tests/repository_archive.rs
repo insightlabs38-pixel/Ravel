@@ -139,8 +139,8 @@ fn named_repo_backup_preserves_exact_history_tags_and_scope_without_workspace_by
         false,
     );
     assert!(Repository::open(&absent).is_err());
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     assert!(!absent.exists());
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     assert!(Repository::initialize(&absent).is_err());
 }

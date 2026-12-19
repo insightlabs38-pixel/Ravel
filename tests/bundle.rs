@@ -94,9 +94,9 @@ fn native_bundle_is_exact_deterministic_and_fails_closed_on_bad_input() {
         assert!(fs::read_dir(&scratch).unwrap().next().is_none());
         assert!(ravel::bundle::restore(&bad_input, &output).is_err());
         assert!(Repository::open(&output).is_err());
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         assert!(!output.exists());
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
         assert!(Repository::initialize(&output).is_err());
     }
 }

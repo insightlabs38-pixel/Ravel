@@ -1108,13 +1108,13 @@ fn export_refs_with(
 
     // A same-filesystem exclusive rename makes the finished archive visible
     // at once, without replacing even an empty competing directory.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     let staging = tempfile::Builder::new()
         .prefix(".ravel-git-export-")
         .tempdir_in(parent)?;
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     let bare = staging.path().join("bare");
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     let bare = into.to_path_buf();
 
     fs::create_dir(&bare)?;
@@ -1213,15 +1213,9 @@ fn export_refs_with(
     fs::remove_file(marker)?;
     #[cfg(unix)]
     fs::File::open(&bare)?.sync_all()?;
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    rustix::fs::renameat_with(
-        rustix::fs::CWD,
-        &bare,
-        rustix::fs::CWD,
-        into,
-        rustix::fs::RenameFlags::NOREPLACE,
-    )?;
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    crate::io::move_directory_new(&bare, into)?;
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     staging.close()?;
     #[cfg(unix)]
     fs::File::open(parent)?.sync_all()?;
@@ -1750,7 +1744,7 @@ mod export_publication_tests {
             .unwrap();
         assert_eq!(cut.code(), Some(83));
 
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         let leftover = {
             assert!(!output.exists());
             let stage = fs::read_dir(tmp.path())
@@ -1765,7 +1759,7 @@ mod export_publication_tests {
                 .unwrap();
             stage.path().join("bare")
         };
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
         let leftover = output.clone();
         assert!(leftover.join(EXPORT_INCOMPLETE).is_file());
         // The Git refs are already present in the interruption fixture.
@@ -1776,9 +1770,9 @@ mod export_publication_tests {
         assert_eq!(error.kind(), io::ErrorKind::Unsupported);
         assert!(!not_opened.exists());
 
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         let retry = output;
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
         let retry = tmp.path().join("retry.git");
         export_with_options(
             &repo,
@@ -1800,7 +1794,7 @@ mod export_publication_tests {
         reopened.verify(true).unwrap();
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     #[test]
     fn atomic_git_publish_does_not_replace_a_racing_empty_directory() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1819,7 +1813,13 @@ mod export_publication_tests {
             },
         )
         .unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert!(
+            matches!(
+                error.kind(),
+                io::ErrorKind::AlreadyExists | io::ErrorKind::PermissionDenied
+            ),
+            "{error}"
+        );
         assert_eq!(fs::read_dir(&output).unwrap().count(), 0);
         assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 2);
     }
