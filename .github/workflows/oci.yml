@@ -7,6 +7,8 @@ on:
       - 'src/oci.rs'
       - 'src/host_run.rs'
       - 'src/oci_cache.rs'
+      - 'src/project_projection.rs'
+      - 'src/materialize.rs'
       - 'src/signing.rs'
       - 'src/cli_pipeline.rs'
       - 'src/pipeline.rs'

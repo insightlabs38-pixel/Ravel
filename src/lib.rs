@@ -53,6 +53,8 @@ pub mod project_follow;
 pub mod project_history;
 pub mod project_manifest;
 mod project_pin;
+#[cfg(unix)]
+mod project_projection;
 pub mod project_release;
 pub mod project_rollout;
 pub mod project_verify;

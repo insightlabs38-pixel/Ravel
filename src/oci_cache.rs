@@ -5,6 +5,7 @@ use crate::{
     object::ObjectId,
     oci::Docker,
     pipeline::{PipelinePlan, Task},
+    project::Project,
     repository::{Repository, sql_error},
     run_store::{RunReceipt, RunScope, RunStore, projected_scope},
 };
@@ -73,17 +74,31 @@ impl RunStore {
         plan: &PipelinePlan,
         repo: &Repository,
     ) -> io::Result<RunReceipt> {
-        let task = cacheable_docker_task(plan)?;
-        if task.inputs.is_empty() {
-            return Err(invalid("scoped Docker cache requires declared input paths"));
-        }
-        let paths = task
-            .inputs
-            .iter()
-            .map(|p| p.parse().map_err(io::Error::other))
-            .collect::<io::Result<Vec<_>>>()?;
+        let paths = projected_paths(plan)?;
         let proof = repo.scoped_inputs(plan.history, &paths)?;
-        let projected = proof.identity;
+        self.run_cached_projection(plan, proof.identity, |into| {
+            repo.materialize_scoped_inputs(proof, into).map(|_| ())
+        })
+    }
+
+    pub fn run_cached_projected_project_docker(
+        &self,
+        plan: &PipelinePlan,
+        project: &Project,
+    ) -> io::Result<RunReceipt> {
+        let proof = project.scoped_project_inputs(plan.history, &projected_paths(plan)?)?;
+        self.run_cached_projection(plan, proof.identity, |into| {
+            project.materialize_scoped_project_inputs(proof, into)
+        })
+    }
+
+    fn run_cached_projection(
+        &self,
+        plan: &PipelinePlan,
+        projected: ObjectId,
+        materialize: impl FnOnce(&Path) -> io::Result<()>,
+    ) -> io::Result<RunReceipt> {
+        let task = cacheable_docker_task(plan)?;
         let kind = CacheKind::ProjectedDocker(projected);
         let probe = tempfile::tempdir_in(self.root())?;
         let docker = Docker::local(probe.path())?;
@@ -95,9 +110,7 @@ impl RunStore {
                 return self.replay_verified(plan, kind, key, producer, artifact);
             }
         }
-        let receipt = self.run_projected_docker(plan, projected, |into| {
-            repo.materialize_scoped_inputs(proof, into).map(|_| ())
-        })?;
+        let receipt = self.run_projected_docker(plan, projected, materialize)?;
         self.remember_verified(&c, kind, key, &task.name, &receipt)?;
         Ok(receipt)
     }
@@ -249,6 +262,17 @@ fn cacheable_docker_task(plan: &PipelinePlan) -> io::Result<&Task> {
         ));
     }
     Ok(task)
+}
+
+fn projected_paths(plan: &PipelinePlan) -> io::Result<Vec<crate::path::RepoPath>> {
+    let task = cacheable_docker_task(plan)?;
+    if task.inputs.is_empty() {
+        return Err(invalid("scoped Docker cache requires declared input paths"));
+    }
+    task.inputs
+        .iter()
+        .map(|p| p.parse().map_err(io::Error::other))
+        .collect()
 }
 
 fn host_action_key(plan: &PipelinePlan, scope: &str) -> io::Result<ObjectId> {

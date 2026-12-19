@@ -44,6 +44,8 @@ struct Manifest {
     entries: BTreeMap<RepoPath, (Mode, ObjectId)>,
     files: usize,
     directories: usize,
+    #[cfg(unix)]
+    path_weight: usize,
 }
 
 #[cfg(unix)]
@@ -52,7 +54,15 @@ pub(crate) struct ScopedInputs {
     repository: Uuid,
     root: PathBuf,
     pub(crate) commit: ObjectId,
+    pub(crate) tree: ObjectId,
     manifest: Manifest,
+}
+
+#[cfg(unix)]
+impl ScopedInputs {
+    pub(crate) fn path_weight(&self) -> usize {
+        self.manifest.path_weight
+    }
 }
 
 impl Repository {
@@ -86,12 +96,32 @@ impl Repository {
         commit: ObjectId,
         paths: &[RepoPath],
     ) -> io::Result<ScopedInputs> {
+        self.scoped_inputs_for_mount(commit, paths, false)
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn scoped_inputs_for_mount(
+        &self,
+        commit: ObjectId,
+        paths: &[RepoPath],
+        whole: bool,
+    ) -> io::Result<ScopedInputs> {
         let tree = self
             .inspect_revision(&Revision::Commit(commit))?
             .commit
             .root;
-        let selection = selected_paths(paths)?;
-        let manifest = Manifest::collect(self, tree, Some(&selection))?;
+        let selection = if whole {
+            None
+        } else {
+            Some(selected_paths(paths)?)
+        };
+        let manifest = Manifest::collect(self, tree, selection.as_ref())?;
+        if whole && paths.iter().any(|p| !manifest.entries.contains_key(p)) {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "a declared input path does not exist in the selected mount",
+            ));
+        }
         let mut h = blake3::Hasher::new();
         h.update(b"RAVEL\0PIPELINE-SCOPED-NATIVE-INPUTS\0v1\0");
         h.update(&(manifest.entries.len() as u64).to_le_bytes());
@@ -108,6 +138,7 @@ impl Repository {
             repository: self.info().id,
             root: self.info().root.clone(),
             commit,
+            tree,
             manifest,
         })
     }
@@ -370,6 +401,8 @@ impl Manifest {
             entries,
             files,
             directories,
+            #[cfg(unix)]
+            path_weight: retained,
         })
     }
 }

@@ -221,6 +221,136 @@ fn projected_docker_cache_excludes_omitted_files_and_misses_on_selected_edits() 
 
 #[test]
 #[ignore = "requires local Docker and a preloaded trusted digest"]
+fn project_scoped_docker_cache_uses_a_published_mount_without_opening_omitted_components() {
+    use ravel::{
+        project::{ComponentSpec, Project},
+        selector::Revision,
+    };
+    use std::collections::BTreeMap;
+    let app_fixture = fixture(
+        "project-scope",
+        "['/bin/sh','-ec','test ! -e deps; test ! -e apps/site/pipeline.toml; cp apps/site/input output']",
+        "inputs=['apps/site/input']\noutputs=['output']\ndeterministic_cache=true\n",
+    );
+    let workspace = tempfile::tempdir().unwrap();
+    let lib_path = workspace.path().join("library");
+    let project_path = workspace.path().join("project");
+    for p in [&lib_path, &project_path] {
+        fs::create_dir(p).unwrap();
+    }
+    let app = Repository::open(app_fixture.path()).unwrap();
+    let lib = Repository::initialize(&lib_path).unwrap();
+    let project = Project::initialize(&project_path, "projection").unwrap();
+    let main = "main".parse().unwrap();
+    let capture = |repo: &Repository, text: &[u8]| {
+        fs::write(repo.info().root.join("input"), text).unwrap();
+        repo.stage_files(vec!["input".parse().unwrap()]).unwrap();
+        repo.commit_staged(
+            &main,
+            Identity {
+                name: b"A".to_vec(),
+                email: b"a@example.test".to_vec(),
+                seconds: 1,
+                offset_minutes: 0,
+            },
+            text.to_vec(),
+        )
+        .unwrap();
+    };
+    capture(&lib, b"omitted one");
+    for (name, mount, repo) in [("app", "apps/site", &app), ("lib", "deps/lib", &lib)] {
+        project
+            .add_component(
+                repo,
+                ComponentSpec {
+                    name: name.into(),
+                    mount: mount.into(),
+                    role: "source".into(),
+                    requires: vec![],
+                },
+            )
+            .unwrap();
+    }
+    let advance = |expected, pins| {
+        let intent = project.prepare_snapshot(&main, expected, &pins).unwrap();
+        project.resume_snapshot(intent.operation).unwrap().id
+    };
+    let original = advance(None, BTreeMap::new());
+    capture(&lib, b"omitted two");
+    let omitted = advance(
+        Some(original),
+        BTreeMap::from([("lib".into(), Revision::Current)]),
+    );
+    capture(&app, b"new selected payload");
+    let selected = advance(
+        Some(omitted),
+        BTreeMap::from([("app".into(), Revision::Current)]),
+    );
+    fs::rename(lib_path, workspace.path().join("unavailable-lib")).unwrap();
+    let run = |snapshot: ravel::object::ObjectId| {
+        let result = cli(&project_path)
+            .args([
+                "run",
+                "pipeline.toml",
+                "--snapshot",
+                &snapshot.to_string(),
+                "--component",
+                "app",
+                "--docker",
+                "--reuse-scoped",
+            ])
+            .output()
+            .unwrap();
+        let body = json(&result);
+        assert!(result.status.success(), "{body}");
+        assert_eq!(body["run"]["full_coverage"], false);
+        body["run"].clone()
+    };
+    let cold = run(original);
+    let cold_id = cold["id"].as_str().unwrap().parse::<Uuid>().unwrap();
+    let release = ravel::project_release::ReleaseSpec::parse(
+        "schema=1\nmigration='none'\n[[services]]\nname='site'\ntask='project-scope'\n",
+    )
+    .unwrap();
+    assert!(
+        project
+            .release_plan(
+                &ravel::snapshots::SnapshotSelector::Id(original),
+                cold_id,
+                &release
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("successful full Run")
+    );
+    #[cfg(feature = "signing")]
+    {
+        let runtime =
+            ravel::run_store::RunStore::open(&project_path.join(".ravel-project"), false).unwrap();
+        let (statement, evidence) = runtime
+            .output_statement(project.info().id, cold_id, "project-scope")
+            .unwrap();
+        assert_eq!(
+            evidence.projected_inputs.as_deref(),
+            cold["projected_inputs"].as_str()
+        );
+        assert!(!evidence.full_coverage);
+        let key = ed25519_dalek::SigningKey::from_bytes(&[37; 32]);
+        let envelope = ravel::signing::sign(&key, statement.clone()).unwrap();
+        envelope.verify(&statement, &key.verifying_key()).unwrap();
+    }
+    let reused = run(omitted);
+    assert_eq!(reused["cache_of"], cold["id"]);
+    assert_ne!(reused["content"], cold["content"]);
+    assert_eq!(reused["projected_inputs"], cold["projected_inputs"]);
+    let miss = run(selected);
+    assert!(miss.get("cache_of").is_none());
+    assert_ne!(miss["projected_inputs"], reused["projected_inputs"]);
+    assert_removed(&name(&miss));
+}
+
+#[test]
+#[ignore = "requires local Docker and a preloaded trusted digest"]
 fn container_nonzero_and_deadline_record_failure_and_remove_container() {
     for (command, extra, reason, exit) in [
         ("['/bin/sh','-c','exit 7']", "", "command failed", Some(7)),

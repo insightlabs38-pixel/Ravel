@@ -40,8 +40,8 @@ pub(super) enum PipelineCommand {
         /// Reuse verified outputs only for an explicitly deterministic single OCI task.
         #[arg(long, requires = "docker", conflicts_with_all = ["focus_from", "proposal"])]
         reuse: bool,
-        /// Run a deterministic native OCI task with only its declared inputs mounted.
-        #[arg(long = "reuse-scoped", requires = "docker", conflicts_with_all = ["reuse", "focus_from", "proposal", "retry_of", "snapshot"])]
+        /// Run a deterministic OCI task with only its declared inputs mounted.
+        #[arg(long = "reuse-scoped", requires = "docker", conflicts_with_all = ["reuse", "focus_from", "proposal", "retry_of"])]
         reuse_scoped: bool,
         /// Reuse verified outputs under a local operator's explicit toolchain scope, not as validation.
         #[arg(long, requires = "trusted_host", conflicts_with_all = ["focus_from", "proposal", "retry_of"])]
@@ -240,8 +240,8 @@ impl Source {
                 ReuseRequest::Docker => store.run_cached_docker(plan, materialize),
                 ReuseRequest::ProjectedDocker => match self {
                     Self::Native(repo) => store.run_cached_projected_docker(plan, repo),
-                    Self::Project(_) => {
-                        Err(bad("scoped OCI cache is currently native-repository only"))
+                    Self::Project(project) => {
+                        store.run_cached_projected_project_docker(plan, project)
                     }
                 },
                 ReuseRequest::Host(scope) => store.run_cached_host(plan, scope, materialize),
