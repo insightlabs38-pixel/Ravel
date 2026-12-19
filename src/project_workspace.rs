@@ -1,11 +1,11 @@
 //! A named Project workspace coordinates independently managed component
 //! working copies. Selecting a view never switches a repository branch.
 use crate::{
+    materialize::VerifiedExport,
     object::ObjectId,
     project::{Project, bindings},
     project_manifest::Component,
     repository::{Repository, sql_error},
-    selector::Revision,
     snapshot_identity::Snapshot,
     snapshots::{SnapshotSelector, bound_repository},
     status::PathStatus,
@@ -321,7 +321,7 @@ impl Project {
     ) -> io::Result<ProjectMaterialization> {
         let manifest = self.snapshot_manifest(snapshot.manifest)?.manifest;
         let local = bindings(&self.connection()?)?;
-        let mut ready: Vec<(Component, Repository, ObjectId)> = Vec::new();
+        let mut ready: Vec<(Component, Repository, VerifiedExport)> = Vec::new();
         for pin in &snapshot.pins {
             if chosen.is_some_and(|components| !components.contains(&pin.component)) {
                 continue;
@@ -332,23 +332,15 @@ impl Project {
                 .find(|c| c.id == pin.component)
                 .ok_or_else(|| invalid("missing Snapshot component"))?;
             let repo = bound_repository(&local, pin.component, pin.repository)?;
-            if repo
-                .inspect_revision(&Revision::Commit(pin.commit))?
-                .commit
-                .root
-                != pin.tree
-            {
-                return Err(invalid("Snapshot component tree changed"));
-            }
-            repo.verify_commit_closure(pin.commit)?;
-            ready.push((component.clone(), repo, pin.commit));
+            let verified = repo.verify_export_pin(pin.commit, pin.tree)?;
+            ready.push((component.clone(), repo, verified));
         }
         fs::create_dir(into)?;
         let marker = into.join(".ravel-project");
         crate::io::publish_new(&marker, b"Ravel Project materialization in progress.\n")?;
         let mut files = 0usize;
         let components = ready.len();
-        for (component, repo, commit) in ready {
+        for (component, repo, verified) in ready {
             let mount = into.join(&component.mount);
             let cap = cap_std::fs::Dir::open_ambient_dir(into, cap_std::ambient_authority())?;
             if let Some((prefix, _)) = component.mount.rsplit_once('/') {
@@ -362,7 +354,7 @@ impl Project {
                     parent = crate::restore::open_directory(parent, part)?;
                 }
             }
-            files += repo.materialize(&Revision::Commit(commit), &mount)?.files;
+            files += repo.materialize_verified(&verified, &mount)?.files;
         }
         fs::remove_file(marker)?;
         #[cfg(unix)]

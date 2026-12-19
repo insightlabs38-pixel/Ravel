@@ -17,7 +17,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
     fs,
     io::{self, Write},
-    path::Path,
+    path::{Path, PathBuf},
 };
 use uuid::Uuid;
 
@@ -30,6 +30,14 @@ pub struct Materialized {
     pub commit: String,
     pub files: usize,
     pub directories: usize,
+}
+
+/// Proof of the exact native source checked in Project-wide preflight.
+pub(crate) struct VerifiedExport {
+    repository: Uuid,
+    root: PathBuf,
+    commit: ObjectId,
+    tree: ObjectId,
 }
 
 struct Manifest {
@@ -49,7 +57,7 @@ impl Repository {
         into: &Path,
         grouped: bool,
     ) -> io::Result<Materialized> {
-        self.materialize_selected(revision, into, grouped, None)
+        self.materialize_selected(revision, into, grouped, None, None)
     }
 
     /// Export exact native paths into a fresh, non-authoritative directory.
@@ -68,7 +76,46 @@ impl Repository {
         if selection.len() != paths.len() {
             return Err(invalid("sparse materialization repeats a selected path"));
         }
-        self.materialize_selected(revision, into, true, Some(&selection))
+        self.materialize_selected(revision, into, true, Some(&selection), None)
+    }
+
+    pub(crate) fn verify_export_pin(
+        &self,
+        commit: ObjectId,
+        tree: ObjectId,
+    ) -> io::Result<VerifiedExport> {
+        if self
+            .inspect_revision(&Revision::Commit(commit))?
+            .commit
+            .root
+            != tree
+        {
+            return Err(invalid("Snapshot component tree changed"));
+        }
+        self.verify_commit_closure(commit)?;
+        Ok(VerifiedExport {
+            repository: self.info().id,
+            root: self.info().root.clone(),
+            commit,
+            tree,
+        })
+    }
+
+    pub(crate) fn materialize_verified(
+        &self,
+        verified: &VerifiedExport,
+        into: &Path,
+    ) -> io::Result<Materialized> {
+        if self.info().id != verified.repository || self.info().root != verified.root {
+            return Err(invalid("verified export belongs to a different binding"));
+        }
+        self.materialize_selected(
+            &Revision::Commit(verified.commit),
+            into,
+            true,
+            None,
+            Some(verified.tree),
+        )
     }
 
     fn materialize_selected(
@@ -77,17 +124,24 @@ impl Repository {
         into: &Path,
         grouped: bool,
         selection: Option<&BTreeSet<String>>,
+        verified_tree: Option<ObjectId>,
     ) -> io::Result<Materialized> {
         let found = self.inspect_revision(revision)?;
         let manifest = Manifest::collect(self, found.commit.root, selection)?;
-        // Verify every distinct payload before creating a destination. Recheck
-        // on copy so an unexpected pool change still cannot publish bad bytes.
-        let mut verified = HashSet::new();
-        for &(mode, id) in manifest.entries.values() {
-            if mode != Mode::Directory && verified.insert(id) {
-                self.pool().verify_blob(id)?;
+        if let Some(tree) = verified_tree {
+            if tree != found.commit.root {
+                return Err(invalid("preverified export does not identify this tree"));
+            }
+        } else {
+            // Standalone exports have not had Project-wide deep preflight.
+            let mut verified = HashSet::new();
+            for &(mode, id) in manifest.entries.values() {
+                if mode != Mode::Directory && verified.insert(id) {
+                    self.pool().verify_blob(id)?;
+                }
             }
         }
+        // Each copy independently verifies its payload before installing it.
         fs::create_dir(into)?;
         let root = Dir::open_ambient_dir(into, ambient_authority())?;
         let mut flag = root.open_with(MARKER, OpenOptions::new().write(true).create_new(true))?;
@@ -467,6 +521,111 @@ mod directory_sync_tests {
                 }
                 println!("{round},{grouped},{},{duration}", receipt.files);
                 fs::remove_dir_all(into).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn preverified_copy_rechecks_payload_and_never_exposes_changed_bytes() {
+        let fixture = tempfile::tempdir().unwrap();
+        let source = fixture.path().join("source");
+        fs::create_dir(&source).unwrap();
+        let (repo, commit) = build(&source, 1);
+        let tree = repo
+            .inspect_revision(&Revision::Commit(commit))
+            .unwrap()
+            .commit
+            .root;
+        let token = repo.verify_export_pin(commit, tree).unwrap();
+        let blob = crate::object::blob_id(b"exact durable payload").to_string();
+        let record = source
+            .join(".ravel/pool/objects")
+            .join(&blob[..2])
+            .join(&blob[2..]);
+        let mut bad = fs::read(&record).unwrap();
+        *bad.last_mut().unwrap() ^= 1;
+        fs::write(record, bad).unwrap();
+        let output = fixture.path().join("output");
+        assert!(repo.materialize_verified(&token, &output).is_err());
+        assert!(output.join(MARKER).exists());
+        assert!(!output.join("nested/file-0000").exists());
+        assert!(!output.join("z").exists());
+        let standalone = fixture.path().join("standalone");
+        assert!(
+            repo.materialize(&Revision::Commit(commit), &standalone)
+                .is_err()
+        );
+        assert!(!standalone.exists());
+    }
+
+    #[test]
+    #[ignore = "physical Project export timing; set RAVEL_MATERIALIZE_BENCH_DIR"]
+    fn compare_preverified_project_copy() {
+        let parent = std::env::var_os("RAVEL_MATERIALIZE_BENCH_DIR").expect("explicit filesystem");
+        let fixture = tempfile::tempdir_in(parent).unwrap();
+        let src = fixture.path().join("repo");
+        fs::create_dir(&src).unwrap();
+        let repo = Repository::initialize(&src).unwrap();
+        let mut entries = Vec::new();
+        for n in 0u8..16 {
+            let mut data = vec![0x49; 2 << 20];
+            data[0] = n;
+            let child = repo
+                .pool()
+                .put_blob(data.as_slice(), data.len() as u64)
+                .unwrap();
+            entries.push(TreeEntry {
+                name: format!("part-{n:02}").into_bytes(),
+                mode: Mode::File,
+                child,
+            });
+        }
+        let tree = repo
+            .pool()
+            .put_metadata(&MetadataObject::Tree(entries))
+            .unwrap();
+        let who = Identity {
+            name: b"Fixture".to_vec(),
+            email: b"fixture@example.test".to_vec(),
+            seconds: 1,
+            offset_minutes: 0,
+        };
+        let commit = repo
+            .pool()
+            .put_metadata(&MetadataObject::Commit(Commit {
+                root: tree,
+                parents: Vec::new(),
+                author: who.clone(),
+                committer: who,
+                message: b"payloads".to_vec(),
+            }))
+            .unwrap();
+        println!("round,preflight_token,files,bytes,micros");
+        for round in 0..3 {
+            for use_token in if round % 2 == 0 {
+                [false, true]
+            } else {
+                [true, false]
+            } {
+                let dest = fixture.path().join(format!("out-{round}-{use_token}"));
+                let start = Instant::now();
+                let token = repo.verify_export_pin(commit, tree).unwrap();
+                let report = if use_token {
+                    repo.materialize_verified(&token, &dest)
+                } else {
+                    repo.materialize(&Revision::Commit(commit), &dest)
+                }
+                .unwrap();
+                let elapsed = start.elapsed().as_micros();
+                assert_eq!(report.files, 16);
+                for n in 0u8..16 {
+                    let output = fs::read(dest.join(format!("part-{n:02}"))).unwrap();
+                    assert_eq!(output.len(), 2 << 20);
+                    assert_eq!(output[0], n);
+                    assert!(output[1..].iter().all(|x| *x == 0x49));
+                }
+                println!("{round},{use_token},16,33554432,{elapsed}");
+                fs::remove_dir_all(dest).unwrap();
             }
         }
     }
