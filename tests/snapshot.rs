@@ -321,3 +321,131 @@ fn project_bundle_restores_exact_snapshot_ancestry_from_independent_storage() {
         Some(second_id.parse().unwrap())
     );
 }
+
+#[test]
+fn project_history_distinguishes_exact_pins_from_content_and_composed_paths() {
+    use ravel::project_history::ProjectHistoryFilter;
+
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path();
+    let app_dir = directory(root, "app-source");
+    let lib_dir = directory(root, "lib-source");
+    let app = Repository::initialize(&app_dir).unwrap();
+    let lib = Repository::initialize(&lib_dir).unwrap();
+    let a0 = native(&app, b"same content");
+    native(&lib, b"immutable library");
+    let dir = directory(root, "project");
+    let project = Project::initialize(&dir, "history").unwrap();
+    add(&project, &app, "app");
+    add(&project, &lib, "lib");
+    let one = cli(&dir, &["project", "snapshot", "create"])["snapshot"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let mut a1 = app.inspect_revision(&Revision::Commit(a0)).unwrap().commit;
+    a1.parents = vec![a0];
+    a1.message = b"new history, same tree".to_vec();
+    let a1 = app
+        .pool()
+        .put_metadata(&MetadataObject::Commit(a1))
+        .unwrap();
+    let two = cli(
+        &dir,
+        &[
+            "project",
+            "snapshot",
+            "create",
+            "--pin",
+            &format!("app={a1}"),
+        ],
+    )["snapshot"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_ne!(two, one);
+    fs::write(lib_dir.join("f"), b"uncommitted").unwrap();
+    project.remove_component("lib").unwrap();
+    let three = cli(&dir, &["project", "snapshot", "create"])["snapshot"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let result = cli(
+        &dir,
+        &[
+            "project",
+            "snapshot",
+            "history",
+            "main",
+            "--component",
+            "app",
+            "--since",
+            &one,
+        ],
+    );
+    assert_eq!(result["history"]["total"], 1);
+    assert_eq!(result["history"]["rows"][0]["snapshot"], two);
+
+    let content = cli(
+        &dir,
+        &[
+            "project",
+            "snapshot",
+            "history",
+            "main",
+            "--component",
+            "app",
+            "--content",
+            "--since",
+            &one,
+        ],
+    );
+    assert_eq!(content["history"]["total"], 0);
+
+    let paths = cli(
+        &dir,
+        &["project", "snapshot", "history", "main", "--path", "lib/f"],
+    );
+    assert_eq!(paths["history"]["total"], 2);
+    assert_eq!(paths["history"]["rows"][0]["snapshot"], three);
+    assert_eq!(paths["history"]["rows"][1]["snapshot"], one);
+
+    let effective = cli(
+        &dir,
+        &[
+            "project",
+            "snapshot",
+            "history",
+            "--content",
+            "--limit",
+            "1",
+        ],
+    );
+    assert_eq!(effective["history"]["total"], 2);
+    assert_eq!(effective["history"]["rows"].as_array().unwrap().len(), 1);
+    assert_eq!(effective["history"]["rows"][0]["snapshot"], three);
+
+    fs::rename(&lib_dir, root.join("lib-away")).unwrap();
+    assert!(
+        project
+            .query_snapshot_history(
+                &"main".parse().unwrap(),
+                None,
+                ProjectHistoryFilter::Path(&"lib/f".parse().unwrap()),
+                10
+            )
+            .is_err()
+    );
+    let pins = project
+        .query_snapshot_history(
+            &"main".parse().unwrap(),
+            None,
+            ProjectHistoryFilter::Component {
+                selector: "lib",
+                content_only: false,
+            },
+            10,
+        )
+        .unwrap();
+    assert_eq!(pins.total, 2); // metadata-only history does not require a live working copy
+}

@@ -42,6 +42,21 @@ pub(super) enum SnapshotCommand {
         #[arg(long, default_value_t = 20)]
         limit: usize,
     },
+    /// Query one published ancestry with optional exact component or path filters.
+    History {
+        #[arg(default_value = "main")]
+        target: SnapshotSelector,
+        #[arg(long)]
+        since: Option<SnapshotSelector>,
+        #[arg(long, conflicts_with = "path")]
+        component: Option<String>,
+        #[arg(long, conflicts_with = "content")]
+        path: Option<ravel::path::RepoPath>,
+        #[arg(long)]
+        content: bool,
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+    },
     /// Compare exact histories, pins and effective content identities.
     Compare {
         left: SnapshotSelector,
@@ -68,6 +83,42 @@ pub(super) fn run(
     out: &mut impl Write,
 ) -> io::Result<()> {
     match command {
+        SnapshotCommand::History {
+            target,
+            since,
+            component,
+            path,
+            content,
+            limit,
+        } => {
+            use ravel::project_history::ProjectHistoryFilter;
+            let filter = match (component, path, content) {
+                (Some(selector), _, _) => ProjectHistoryFilter::Component {
+                    selector,
+                    content_only: *content,
+                },
+                (_, Some(path), _) => ProjectHistoryFilter::Path(path),
+                (_, _, true) => ProjectHistoryFilter::EffectiveContent,
+                _ => ProjectHistoryFilter::All,
+            };
+            let result = project.query_snapshot_history(target, since.as_ref(), filter, *limit)?;
+            if cli.json {
+                writeln!(out, "{}", json!({"schema":1,"history":result}))
+            } else {
+                for row in &result.rows {
+                    writeln!(out, "{}  {}", row.snapshot, row.reason)?;
+                }
+                if result.rows.len() < result.total {
+                    writeln!(
+                        out,
+                        "Showing {} of {} matching Snapshots",
+                        result.rows.len(),
+                        result.total
+                    )?;
+                }
+                Ok(())
+            }
+        }
         SnapshotCommand::Prepare(args) | SnapshotCommand::Create(args) => {
             let base = args.expect.or(project.snapshot_ref(&args.reference)?);
             let pins = parse_overrides(&args.pin)?;
