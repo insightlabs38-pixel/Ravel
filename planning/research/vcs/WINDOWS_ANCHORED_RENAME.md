@@ -46,3 +46,10 @@ an ambient path or authority to change the unsafe-code policy. The
 next proof must hold or reject a rebound target parent, verify a source
 acquired with no-follow anchored semantics, exercise open children,
 and drive the actual journal's dirty-file and process-exit cases.
+
+A second standalone native probe opens the source relative to an
+already-open parent, rejects nonordinary directories without following
+a junction, and records the outcome with a held child or a moved target
+parent. It uses only new disposable fixtures. Run
+`python scripts/windows-native-rename-binding-probe.py` on Windows.
+The small hosted lane does not replace the normal journal qualification.

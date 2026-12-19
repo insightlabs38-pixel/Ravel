@@ -1,0 +1,20 @@
+name: Native Windows rename binding probe
+on:
+  push:
+    branches: [develop, main]
+    paths:
+      - 'scripts/windows-native-rename-binding-probe.py'
+      - '.github/workflows/windows-native-rename-probe.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check bounded source and target handles in disposable fixtures
+        run: python scripts/windows-native-rename-binding-probe.py
