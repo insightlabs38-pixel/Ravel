@@ -10,9 +10,12 @@ rust-version = "1.85"
 publish = false
 
 [features]
+backend = ["dep:tiny_http", "dep:reqwest"]
 s3 = ["dep:object_store", "dep:tokio", "dep:futures-util", "dep:url"]
 
 [dependencies]
+tiny_http = { version = "=0.12.0", optional = true }
+reqwest = { version = "=0.12.28", default-features = false, features = ["blocking"], optional = true }
 object_store = { version = "=0.12.4", default-features = false, features = ["aws"], optional = true }
 tokio = { version = "=1.47.1", features = ["rt", "net", "time"], optional = true }
 futures-util = { version = "0.3", default-features = false, features = ["std"], optional = true }

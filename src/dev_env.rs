@@ -511,7 +511,10 @@ fn require_service(state: &State, name: &str) -> io::Result<()> {
     Ok(())
 }
 
-fn capture(cmd: &mut Command, timeout: Duration) -> io::Result<(ExitStatus, Vec<u8>, Vec<u8>)> {
+pub(crate) fn capture(
+    cmd: &mut Command,
+    timeout: Duration,
+) -> io::Result<(ExitStatus, Vec<u8>, Vec<u8>)> {
     let child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

@@ -1,3 +1,5 @@
+#[cfg(feature = "backend")]
+mod cli_backend;
 mod cli_bundle;
 mod cli_change;
 mod cli_change_set;
@@ -153,6 +155,14 @@ enum Command {
         project: bool,
         #[command(subcommand)]
         command: cli_deployment::DeployCommand,
+    },
+    /// Publish and supervise a verified local artifact-backed service.
+    #[cfg(feature = "backend")]
+    Backend {
+        #[arg(long, global = true)]
+        project: bool,
+        #[command(subcommand)]
+        command: cli_backend::BackendCommand,
     },
     /// Manage explicitly trusted multi-service development environments.
     Dev {
@@ -361,6 +371,8 @@ fn main() -> ExitCode {
         Command::Bundle { command } => cli_bundle::run(&cli, command),
         Command::Remote { command } => cli_remote::run(&cli, command),
         Command::Project { command } => cli_project::run(&cli, command),
+        #[cfg(feature = "backend")]
+        Command::Backend { project, command } => cli_backend::run(&cli, *project, command),
         Command::Dev { command } => cli_dev::run(&cli, command),
         Command::Pipeline { command } => cli_pipeline::run(&cli, command),
         Command::Deploy { project, command } => cli_deployment::run(&cli, *project, command),
@@ -399,6 +411,8 @@ fn main() -> ExitCode {
         Command::Remote { .. } => "LOCAL_REMOTE",
         Command::Project { .. } => "PROJECT",
         Command::Pipeline { .. } => "PIPELINE",
+        #[cfg(feature = "backend")]
+        Command::Backend { .. } => "BACKEND",
         Command::Dev { .. } => "DEV",
         Command::Deploy { .. } => "DEPLOY",
         Command::Change { .. } => "CHANGE",

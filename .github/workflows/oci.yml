@@ -13,6 +13,10 @@ on:
       - 'src/dev_spec.rs'
       - 'src/cli_dev.rs'
       - 'tests/dev_environment.rs'
+      - 'tests/backend_service.rs'
+      - 'src/backend_config.rs'
+      - 'src/backend_runtime.rs'
+      - 'src/cli_backend.rs'
   workflow_dispatch:
 permissions:
   contents: read
@@ -34,3 +38,4 @@ jobs:
       - run: cargo +1.85.1 test --locked --test oci_runtime -- --ignored
       - run: docker compose version
       - run: cargo +1.85.1 test --locked --test dev_environment -- --ignored
+      - run: cargo +1.85.1 test --locked --features backend --test backend_service -- --ignored

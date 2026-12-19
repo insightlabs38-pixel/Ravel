@@ -1,0 +1,281 @@
+#![cfg(all(unix, feature = "backend"))]
+use ravel::{
+    backend_config::{BackendGeneration, BackendSpec, BackendState},
+    format::Identity,
+    repository::Repository,
+    run_store::RunStore,
+    selector::Revision,
+};
+use std::{
+    fs,
+    net::{Ipv4Addr, TcpListener},
+    path::Path,
+    thread,
+    time::{Duration, Instant},
+};
+use uuid::Uuid;
+
+fn profile(image: &str, cmd: &str) -> BackendSpec {
+    BackendSpec::parse(&format!(
+        "schema=1\nimage='{image}'\ncontainer_port=8080\nhealth='/'\nargv={cmd}\n"
+    ))
+    .unwrap()
+}
+fn build(repo: &Repository, store: &RunStore, body: &str) -> Uuid {
+    let root = &repo.info().root;
+    fs::write(root.join("site"), body).unwrap();
+    fs::write(root.join("pipeline.toml"),"schema=1\nname='site'\n[[tasks]]\nname='web'\nargv=['cp','site','index.html']\noutputs=['index.html']\n").unwrap();
+    repo.stage_files(vec![
+        "site".parse().unwrap(),
+        "pipeline.toml".parse().unwrap(),
+    ])
+    .unwrap();
+    let head = repo
+        .commit_staged(
+            &"main".parse().unwrap(),
+            Identity {
+                name: b"A".to_vec(),
+                email: b"a@example.test".to_vec(),
+                seconds: 1,
+                offset_minutes: 0,
+            },
+            body.as_bytes().to_vec(),
+        )
+        .unwrap();
+    let plan = repo
+        .pipeline_plan(&Revision::Commit(head), &"pipeline.toml".parse().unwrap())
+        .unwrap();
+    let run = store
+        .run_trusted_host(&plan, |into| {
+            repo.materialize(&Revision::Commit(head), into).map(|_| ())
+        })
+        .unwrap();
+    assert_eq!(run.state, "succeeded");
+    run.id
+}
+fn port() -> u16 {
+    TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+#[test]
+fn backend_promotion_retains_exact_provenance_and_enforces_expected_generation() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path();
+    let repo = Repository::initialize(root).unwrap();
+    let store = RunStore::open(&root.join(".ravel"), true).unwrap();
+    store.create_backend("web", port()).unwrap();
+    let image = format!("busybox@sha256:{}", "a".repeat(64));
+    let spec = profile(&image, "['/bin/sleep','15']");
+    let first = build(&repo, &store, "one");
+    let a = store
+        .publish_backend("web", None, first, "web", &spec)
+        .unwrap();
+    assert_eq!(a.source, store.receipt(first).unwrap().history);
+    assert!(
+        store
+            .publish_backend("web", None, first, "web", &spec)
+            .is_err()
+    );
+    let next = build(&repo, &store, "two");
+    let b = store
+        .publish_backend("web", Some(a.id), next, "web", &spec)
+        .unwrap();
+    assert_ne!(a.artifact, b.artifact);
+    assert_ne!(a.runtime, b.runtime);
+    let rollback = store.select_backend("web", Some(b.id), Some(a.id)).unwrap();
+    assert_eq!(rollback.desired, Some(a.id));
+    assert_eq!(rollback.serving, None);
+    store.create_backend("other", port()).unwrap();
+    assert!(store.select_backend("other", None, Some(a.id)).is_err());
+    assert!(
+        BackendSpec::parse(
+            "schema=1\nimage='busybox:latest'\ncontainer_port=8080\nhealth='/'\nargv=['true']\n"
+        )
+        .is_err()
+    );
+}
+
+#[cfg(target_os = "linux")]
+mod hosted {
+    use super::*;
+    use std::{
+        io::{Read, Write},
+        net::{SocketAddr, TcpStream},
+        process::{Child, Command, Stdio},
+    };
+    struct Supervisor {
+        child: Child,
+        owner: Uuid,
+    }
+    impl Supervisor {
+        fn start(root: &Path, owner: Uuid, number: usize) -> Self {
+            let child = Command::new(env!("CARGO_BIN_EXE_ravel"))
+                .arg("--at")
+                .arg(root)
+                .args([
+                    "backend",
+                    "serve",
+                    "web",
+                    "--trusted-docker",
+                    "--requests",
+                    &number.to_string(),
+                ])
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap();
+            Self { child, owner }
+        }
+        fn finished(&mut self) {
+            let deadline = Instant::now() + Duration::from_secs(7);
+            loop {
+                if let Some(status) = self.child.try_wait().unwrap() {
+                    assert!(status.success());
+                    return;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "supervisor failed to stop at request limit"
+                );
+                thread::sleep(Duration::from_millis(50));
+            }
+        }
+    }
+    impl Drop for Supervisor {
+        fn drop(&mut self) {
+            if self.child.try_wait().ok().flatten().is_none() {
+                self.child.kill().ok();
+                self.child.wait().ok();
+            }
+            let label = format!("label=org.ravel.backend={}", self.owner);
+            if let Ok(out) = Command::new("docker")
+                .args(["container", "ls", "-aq", "--filter", &label])
+                .output()
+            {
+                for id in String::from_utf8_lossy(&out.stdout).lines() {
+                    if id.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        let _ = Command::new("docker")
+                            .args(["container", "rm", "-fv", id])
+                            .output();
+                    }
+                }
+            }
+        }
+    }
+    fn until(store: &RunStore, predicate: impl Fn(&BackendState) -> bool) -> BackendState {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let state = store.backend("web").unwrap();
+            if predicate(&state) {
+                return state;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "backend did not reconcile: {state:?}"
+            );
+            thread::sleep(Duration::from_millis(40));
+        }
+    }
+    fn body(port: u16) -> String {
+        let addr: SocketAddr = (Ipv4Addr::LOCALHOST, port).into();
+        for _ in 0..20 {
+            if let Ok(mut conn) = TcpStream::connect_timeout(&addr, Duration::from_secs(2)) {
+                conn.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
+                write!(
+                    conn,
+                    "GET / HTTP/1.0\r\nHost: localhost:{port}\r\nConnection: close\r\n\r\n"
+                )
+                .unwrap();
+                let mut data = String::new();
+                conn.read_to_string(&mut data).unwrap();
+                assert!(
+                    data.starts_with("HTTP/1.0 200") || data.starts_with("HTTP/1.1 200"),
+                    "{data}"
+                );
+                return data.split_once("\r\n\r\n").unwrap().1.to_owned();
+            }
+            thread::sleep(Duration::from_millis(40));
+        }
+        panic!("could not connect to stable local listener");
+    }
+    fn assert_head(port: u16, size: usize) {
+        let address: SocketAddr = (Ipv4Addr::LOCALHOST, port).into();
+        let mut stream = TcpStream::connect_timeout(&address, Duration::from_secs(2)).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(4)))
+            .unwrap();
+        write!(
+            stream,
+            "HEAD / HTTP/1.0\r\nHost: localhost:{port}\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).unwrap();
+        let (headers, body) = response.split_once("\r\n\r\n").unwrap();
+        assert!(
+            headers.starts_with("HTTP/1.0 200") || headers.starts_with("HTTP/1.1 200"),
+            "{headers}"
+        );
+        assert!(
+            headers
+                .lines()
+                .any(|header| header.eq_ignore_ascii_case(&format!("content-length: {size}"))),
+            "{headers}"
+        );
+        assert!(body.is_empty());
+    }
+
+    #[test]
+    #[ignore = "requires a preloaded Docker fixture"]
+    fn backend_keeps_last_healthy_listener_during_failure_and_rolls_back() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path();
+        let repo = Repository::initialize(root).unwrap();
+        let store = RunStore::open(&root.join(".ravel"), true).unwrap();
+        let fixed = port();
+        let state = store.create_backend("web", fixed).unwrap();
+        let image = std::env::var("RAVEL_OCI_TEST_IMAGE").unwrap();
+        let good = profile(&image, "['/bin/httpd','-f','-p','8080','-h','/artifact']");
+        let bad = profile(&image, "['/bin/false']");
+        let a = build(&repo, &store, "alpha");
+        let b = build(&repo, &store, "beta");
+        let publish = |prior: Option<Uuid>, run: Uuid, spec: &BackendSpec| -> BackendGeneration {
+            store
+                .publish_backend("web", prior, run, "web", spec)
+                .unwrap()
+        };
+        let first = publish(None, a, &good);
+        let mut runner = Supervisor::start(root, state.id, 5);
+        until(&store, |state| state.serving == Some(first.id));
+        assert_eq!(body(fixed), "alpha");
+        assert_head(fixed, 5);
+
+        let rejected = publish(Some(first.id), b, &bad);
+        until(&store, |state| {
+            state.desired == Some(rejected.id) && state.problem.is_some()
+        });
+        assert_eq!(store.backend("web").unwrap().serving, Some(first.id));
+        assert_eq!(body(fixed), "alpha");
+
+        let second = publish(Some(rejected.id), b, &good);
+        until(&store, |state| state.serving == Some(second.id));
+        assert_eq!(body(fixed), "beta");
+
+        store
+            .select_backend("web", Some(second.id), Some(first.id))
+            .unwrap();
+        until(&store, |state| state.serving == Some(first.id));
+        assert_eq!(body(fixed), "alpha");
+        runner.finished();
+
+        let mut restarted = Supervisor::start(root, state.id, 1);
+        until(&store, |state| state.serving == Some(first.id));
+        assert_eq!(body(fixed), "alpha");
+        restarted.finished();
+        store.select_backend("web", Some(first.id), None).unwrap();
+        assert_eq!(store.backend("web").unwrap().desired, None);
+    }
+}
