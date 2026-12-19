@@ -17,6 +17,8 @@ use zeroize::Zeroizing;
 
 mod output_capsule;
 mod trust;
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+pub use output_capsule::restore_output_capsule;
 pub use output_capsule::{CapsuleTrust, OutputCapsule, OutputSelection, verify_output_capsule};
 pub use trust::TrustPolicy;
 

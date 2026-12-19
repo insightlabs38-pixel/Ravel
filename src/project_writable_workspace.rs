@@ -564,7 +564,7 @@ mod provision {
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {
                     provision_stage(self, &stage, &claim, &snapshot, &mut cut)?;
                     cut("before-root", 0);
-                    rename_new(&stage, &intent.root)?;
+                    crate::io::move_directory_new(&stage, &intent.root)?;
                     flush(parent)?;
                     cut("after-root", 0);
                 }
@@ -638,7 +638,7 @@ mod provision {
                     &serde_json::to_vec(claim).map_err(io::Error::other)?,
                 )?;
                 flush(&dir)?;
-                rename_new(&dir, stage)?;
+                crate::io::move_directory_new(&dir, stage)?;
                 flush(parent)?;
             }
             Err(error) => return Err(error),
@@ -736,7 +736,7 @@ mod provision {
         })?;
         let root = scratch.path().join("checkout");
         materialize_verified_clone(&staged, pin.commit, &root)?;
-        rename_new(&root, target)?;
+        crate::io::move_directory_new(&root, target)?;
         flush(stage)
     }
 
@@ -838,30 +838,6 @@ mod provision {
     #[cfg(windows)]
     fn flush(_path: &Path) -> io::Result<()> {
         Ok(())
-    }
-
-    #[cfg(unix)]
-    fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
-        rustix::fs::renameat_with(
-            rustix::fs::CWD,
-            from,
-            rustix::fs::CWD,
-            to,
-            rustix::fs::RenameFlags::NOREPLACE,
-        )?;
-        Ok(())
-    }
-
-    #[cfg(windows)]
-    fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
-        use std::os::windows::ffi::OsStrExt;
-        if [from, to]
-            .iter()
-            .any(|path| path.as_os_str().encode_wide().any(|word| word == 0))
-        {
-            return Err(invalid("workspace move path contains NUL"));
-        }
-        atomicwrites::move_atomic(from, to)
     }
 
     fn conflict(message: &'static str) -> io::Error {

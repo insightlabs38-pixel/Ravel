@@ -230,7 +230,7 @@ fn equal_artifact_bytes_do_not_make_distinct_run_provenance_interchangeable() {
     let t = tempfile::tempdir().unwrap();
     let repo = Repository::initialize(t.path()).unwrap();
     fs::write(t.path().join("pipeline.toml"),
-        "schema=1\nname='fixture'\n[[tasks]]\nname='build'\nargv=['cp','source','index.html']\noutputs=['index.html']\n").unwrap();
+        "schema=1\nname='fixture'\n[[tasks]]\nname='build'\nargv=['/bin/sh','-c','mkdir nested; cp source index.html; cp source nested/data; : > nested/empty']\noutputs=['index.html','nested/data','nested/empty']\n").unwrap();
     fs::write(t.path().join("source"), "same artifact").unwrap();
     repo.stage_files(vec![
         "pipeline.toml".parse().unwrap(),
@@ -376,8 +376,9 @@ fn equal_artifact_bytes_do_not_make_distinct_run_provenance_interchangeable() {
     };
     let capsule = package(&file);
     assert!(capsule.status.success(), "{capsule:?}");
-    let check = |input: &std::path::Path, run: Uuid, scope: Uuid| {
-        Command::new(env!("CARGO_BIN_EXE_ravel"))
+    let check_command = |input: &std::path::Path, run: Uuid, scope: Uuid| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_ravel"));
+        command
             .current_dir(&inspector)
             .args(["--json", "signature", "check-output-capsule"])
             .arg(input)
@@ -386,9 +387,11 @@ fn equal_artifact_bytes_do_not_make_distinct_run_provenance_interchangeable() {
             .arg("--run")
             .arg(run.to_string())
             .args(["--task", "build", "--public"])
-            .arg(&public)
-            .output()
-            .unwrap()
+            .arg(&public);
+        command
+    };
+    let check = |input: &std::path::Path, run: Uuid, scope: Uuid| {
+        check_command(input, run, scope).output().unwrap()
     };
     let expected_scope = repo.info().id;
     let verified = check(&file, one.id, expected_scope);
@@ -475,6 +478,55 @@ fn equal_artifact_bytes_do_not_make_distinct_run_provenance_interchangeable() {
     )
     .unwrap();
     assert!(check(&file, one.id, expected_scope).status.success());
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        let into = inspector.join("restored");
+        let restored = check_command(&file, one.id, expected_scope)
+            .arg("--into")
+            .arg(&into)
+            .output()
+            .unwrap();
+        assert!(restored.status.success(), "{restored:?}");
+        let receipt: serde_json::Value = serde_json::from_slice(&restored.stdout).unwrap();
+        assert_eq!(receipt["extracted"], true);
+        assert_eq!(receipt["capsule"]["files"], 3);
+        assert_eq!(fs::read(into.join("index.html")).unwrap(), b"same artifact");
+        assert_eq!(
+            fs::read(into.join("nested/data")).unwrap(),
+            b"same artifact"
+        );
+        assert_eq!(fs::read(into.join("nested/empty")).unwrap().len(), 0);
+        assert!(
+            !check_command(&file, one.id, expected_scope)
+                .arg("--into")
+                .arg(&into)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        assert_eq!(fs::read(into.join("index.html")).unwrap(), b"same artifact");
+        for (damaged, run, scope) in [
+            (&corrupt, one.id, expected_scope),
+            (&trailing, one.id, expected_scope),
+            (&file, two.id, expected_scope),
+            (&file, one.id, Uuid::new_v4()),
+        ] {
+            let denied = inspector.join("must-not-appear");
+            assert!(
+                !check_command(damaged, run, scope)
+                    .arg("--into")
+                    .arg(&denied)
+                    .output()
+                    .unwrap()
+                    .status
+                    .success()
+            );
+            assert!(!denied.exists());
+        }
+        assert_eq!(fs::read_dir(&inspector).unwrap().count(), 1);
+    }
 }
 
 #[cfg(unix)]

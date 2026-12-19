@@ -15,6 +15,7 @@ on:
       - 'tests/bundle.rs'
       - 'src/project_writable_workspace.rs'
       - 'src/snapshots.rs'
+      - 'src/signing/output_capsule.rs'
       - 'src/checkout.rs'
       - 'tests/checkout_portable.rs'
       - 'src/merge.rs'
@@ -53,3 +54,6 @@ jobs:
         run: docker version --format '{{.Server.Version}}'
       - run: rustup toolchain install 1.85.1 --profile minimal
       - run: cargo +1.85.1 test --locked --workspace
+      - name: Verify native Windows offline signed output restore
+        if: matrix.platform == 'windows-2022'
+        run: cargo +1.85.1 test --locked --features signing --lib portable_signed_capsule_restores_without_runtime_store

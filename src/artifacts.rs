@@ -422,7 +422,7 @@ fn decode(text: &str) -> io::Result<Artifact> {
     v.validate_manifest()?;
     Ok(v)
 }
-fn identity(entries: &[ArtifactEntry]) -> io::Result<ObjectId> {
+pub(crate) fn identity(entries: &[ArtifactEntry]) -> io::Result<ObjectId> {
     if entries.is_empty() || entries.len() > 128 {
         return Err(invalid("artifact entry count invalid"));
     }

@@ -164,7 +164,7 @@ pub(super) enum SignatureCommand {
         #[arg(long)]
         into: PathBuf,
     },
-    /// Verify a signed output capsule without opening a repository or extracting files.
+    /// Verify a signed output capsule offline, optionally restoring its exact files.
     CheckOutputCapsule {
         input: PathBuf,
         #[arg(long)]
@@ -175,6 +175,9 @@ pub(super) enum SignatureCommand {
         task: String,
         #[command(flatten)]
         key: KeyChoice,
+        /// Restore verified files to this new directory. An existing path is never replaced.
+        #[arg(long)]
+        into: Option<PathBuf>,
     },
     /// Sign an exact retained deployment generation and its verified producer.
     SignDeployment {
@@ -336,31 +339,51 @@ pub(super) fn run(cli: &crate::Cli, command: &SignatureCommand) -> io::Result<()
             run,
             task,
             key,
+            into,
         } => {
             let selection = signing::OutputSelection {
                 scope: *scope,
                 run: *run,
                 task,
             };
-            let capsule = if let Some(path) = &key.trust {
-                signing::verify_output_capsule(
-                    input,
-                    selection,
-                    signing::CapsuleTrust::Policy(&signing::TrustPolicy::read(path)?),
-                )?
-            } else if let Some(path) = &key.public {
-                signing::verify_output_capsule(
-                    input,
-                    selection,
-                    signing::CapsuleTrust::Key(&signing::read_public(path)?),
-                )?
-            } else {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "select a public key or trust policy",
-                ));
+            let policy = key
+                .trust
+                .as_ref()
+                .map(|path| signing::TrustPolicy::read(path))
+                .transpose()?;
+            let public = key
+                .public
+                .as_ref()
+                .map(|path| signing::read_public(path))
+                .transpose()?;
+            let trust = match (&policy, &public) {
+                (Some(policy), None) => signing::CapsuleTrust::Policy(policy),
+                (None, Some(public)) => signing::CapsuleTrust::Key(public),
+                _ => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "select one public key or trust policy",
+                    ));
+                }
             };
-            json!({"schema":1,"verified":true,"capsule":capsule,"extracted":false})
+            let capsule = match into {
+                None => signing::verify_output_capsule(input, selection, trust)?,
+                Some(path) => {
+                    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+                    {
+                        signing::restore_output_capsule(input, selection, trust, path)?
+                    }
+                    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+                    {
+                        let _ = (path, trust);
+                        return Err(io::Error::new(
+                            io::ErrorKind::Unsupported,
+                            "no-replace capsule restoration is not supported on this platform",
+                        ));
+                    }
+                }
+            };
+            json!({"schema":1,"verified":true,"capsule":capsule,"extracted":into.is_some()})
         }
         SignatureCommand::SignDeployment {
             name,

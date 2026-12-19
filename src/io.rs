@@ -79,3 +79,37 @@ pub(crate) fn open_regular_nofollow(path: &Path) -> io::Result<std::fs::File> {
     }
     Ok(file)
 }
+
+/// Publish a fully prepared directory on the same filesystem, without
+/// replacing an existing entry. Callers own preparation and durability.
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+pub(crate) fn move_directory_new(
+    from: &std::path::Path,
+    to: &std::path::Path,
+) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        rustix::fs::renameat_with(
+            rustix::fs::CWD,
+            from,
+            rustix::fs::CWD,
+            to,
+            rustix::fs::RenameFlags::NOREPLACE,
+        )?;
+        Ok(())
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        if [from, to]
+            .iter()
+            .any(|path| path.as_os_str().encode_wide().any(|word| word == 0))
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "directory move path contains NUL",
+            ));
+        }
+        atomicwrites::move_atomic(from, to)
+    }
+}

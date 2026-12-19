@@ -72,7 +72,16 @@ if any source byte fails verification.
 `ravel signature check-output-capsule FILE --scope REPOSITORY_OR_PROJECT_UUID
 --run RUN --task TASK --public PUB` verifies the signature, exact selection,
 complete artifact manifest, and every streamed payload. Substitute `--trust TRUST.toml`
-for a local scoped trust policy. Verification does not unpack or execute anything,
+for a local scoped trust policy. By default verification does not unpack or execute anything,
 open the original repository, or change a ref. This says the chosen signer attested
 to the recorded Run and output, including its coverage status; it does not recreate
 the original environment or make a cached or scoped Run suitable for release.
+
+Pass `--into NEW_DIRECTORY` to restore only these verified artifact files, without
+the original repository or runtime database. The manifest and selected signer are
+checked first. Files stream into private staging, with exact hashes, modes, and
+end-of-file checks before a same-filesystem no-replace directory publication. A
+damaged or trailing body, wrong scope/Run, or occupied destination leaves no new
+usable directory. The command does not start or install any executable. Follow the
+platform's ordinary mode support; Windows regular-file output is separate from
+Unix executable-bit restoration.
