@@ -94,6 +94,13 @@ enum FetchedBody {
     Segmented,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum ObjectReadMode {
+    Buffered,
+    Repository,
+    Project,
+}
+
 struct BlockingRead<F>(F);
 impl<F: FnMut(&mut [u8]) -> io::Result<usize>> io::Read for BlockingRead<F> {
     fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
@@ -276,31 +283,24 @@ impl Transport {
         Ok(ObjectData { bytes, version })
     }
 
-    /// Verify an entire raw body in the native provisional writer instead of
-    /// buffering a second full copy in transport memory.
-    fn install_raw_blob(
-        &self,
-        repo: &Repository,
-        id: ObjectId,
-        response: GetResult,
-        bytes: &mut u64,
-    ) -> io::Result<()> {
+    /// Return an exact full raw stream without allocating a second body.
+    /// The caller's native provisional writer has the only authority to
+    /// publish, after checking the complete typed identity and EOF.
+    fn raw_blob_reader(&self, response: GetResult) -> io::Result<(u64, impl io::Read + '_)> {
         let declared = response.meta.size;
         if declared > MAX_OBJECT as u64 || response.range != (0..declared) {
             return Err(invalid(
                 "S3 Blob response differs from its full expected length",
             ));
         }
-        budget(bytes, declared)?;
         let mut stream = response.into_stream();
-        let reader = checked_remote_reader(declared, || {
+        let reader = checked_remote_reader(declared, move || {
             self.runtime
                 .block_on(stream.next())
                 .transpose()
                 .map_err(provider)
         });
-        repo.pool().put_blob_expected(reader, declared, id)?;
-        Ok(())
+        Ok((declared, reader))
     }
 
     /// Copy an ordinary Blob into an unpublished export file. This has no
@@ -420,19 +420,24 @@ impl Transport {
         size_check: impl Fn(ObjectId, u64) -> io::Result<()>,
         mut install: impl FnMut(ObjectId, Kind, Vec<u8>) -> io::Result<()>,
     ) -> io::Result<()> {
-        self.fetch_objects_inner(requests, size_check, false, |id, kind, data| match data {
-            FetchedBody::Buffered(bytes) => install(id, kind, bytes),
-            _ => Err(invalid(
-                "non-repository S3 request returned an unsupported body",
-            )),
-        })
+        self.fetch_objects_inner(
+            requests,
+            size_check,
+            ObjectReadMode::Buffered,
+            |id, kind, data| match data {
+                FetchedBody::Buffered(bytes) => install(id, kind, bytes),
+                _ => Err(invalid(
+                    "non-repository S3 request returned an unsupported body",
+                )),
+            },
+        )
     }
 
     fn fetch_objects_inner(
         &self,
         requests: Vec<(ObjectId, Kind, Key)>,
         size_check: impl Fn(ObjectId, u64) -> io::Result<()>,
-        segmented: bool,
+        mode: ObjectReadMode,
         mut install: impl FnMut(ObjectId, Kind, FetchedBody) -> io::Result<()>,
     ) -> io::Result<()> {
         let size_check = &size_check;
@@ -441,7 +446,7 @@ impl Transport {
                 .block_on(futures_util::future::join_all(requests.into_iter().map(
                     |(id, kind, key)| async move {
                         let Some(response) = self.start_get(&key).await? else {
-                            if segmented && kind == Kind::Blob {
+                            if mode == ObjectReadMode::Repository && kind == Kind::Blob {
                                 return Ok((id, kind, None));
                             }
                             return Err(missing("S3 remote object is missing"));
@@ -483,7 +488,8 @@ impl Transport {
                 continue;
             };
             let size = response.meta.size as usize;
-            if segmented && kind == Kind::Blob && size > TRANSFER_BATCH_BYTES {
+            if mode != ObjectReadMode::Buffered && kind == Kind::Blob && size > TRANSFER_BATCH_BYTES
+            {
                 if !batch.is_empty() {
                     flush(std::mem::take(&mut batch), &mut install)?;
                     bytes = 0;
@@ -1001,13 +1007,14 @@ impl S3Remote {
             self.transport.fetch_objects_inner(
                 requests,
                 |_, _| Ok(()),
-                true,
+                ObjectReadMode::Repository,
                 |id, kind, data| {
                     let data = match data {
                         FetchedBody::Buffered(data) => data,
                         FetchedBody::RawStream(response) => {
-                            self.transport
-                                .install_raw_blob(repo, id, *response, &mut bytes)?;
+                            let (size, reader) = self.transport.raw_blob_reader(*response)?;
+                            budget(&mut bytes, size)?;
+                            repo.pool().put_blob_expected(reader, size, id)?;
                             received.insert(id, kind);
                             return Ok(());
                         }

@@ -918,14 +918,25 @@ impl S3Remote {
                 lengths.insert(id, row.bytes);
                 batch.push((id, kind, self.transport.key(&format!("objects/{id}"))?));
             }
-            self.transport.fetch_objects_checked(
+            self.transport.fetch_objects_inner(
                 batch,
                 |id, size| exact_size(&lengths, id, size),
+                ObjectReadMode::Project,
                 |id, kind, data| {
-                    let stored = if kind == Kind::Blob {
-                        population.put_blob(data.as_slice(), data.len() as u64, id)?
-                    } else {
-                        population.put_metadata(&checked_metadata(kind, &data)?, id)?
+                    let stored = match data {
+                        FetchedBody::Buffered(data) if kind == Kind::Blob => {
+                            population.put_blob(data.as_slice(), data.len() as u64, id)?
+                        }
+                        FetchedBody::Buffered(data) => {
+                            population.put_metadata(&checked_metadata(kind, &data)?, id)?
+                        }
+                        FetchedBody::RawStream(response) => {
+                            let (size, reader) = self.transport.raw_blob_reader(*response)?;
+                            population.put_blob(reader, size, id)?
+                        }
+                        FetchedBody::Segmented => {
+                            return Err(invalid("Project raw record has no body"));
+                        }
                     };
                     if stored != id {
                         return Err(invalid(
@@ -1048,6 +1059,73 @@ impl<F: FnMut(Vec<u8>) -> io::Result<()>> io::Write for PartWriter<F> {
 mod tests {
     use super::*;
     use object_store::memory::InMemory;
+
+    #[test]
+    fn large_raw_bank_record_requires_declared_length_presence_and_full_identity() {
+        let remote = S3Remote {
+            transport: Transport {
+                store: Box::new(InMemory::new()),
+                runtime: tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap(),
+                prefix: Key::parse("exact-project-raw-fixture").unwrap(),
+            },
+            id: Uuid::new_v4(),
+        };
+        let root = tempfile::tempdir().unwrap();
+        let pool = crate::pool::LoosePool::open(root.path()).unwrap();
+        let mut body = vec![33; TRANSFER_BATCH_BYTES + 17];
+        let id = blob_id(&body);
+        let exact = BankRecord {
+            id: id.to_string(),
+            kind: Kind::Blob as u8,
+            bytes: body.len() as u64,
+            etag: None,
+            version: None,
+            parts: Vec::new(),
+        };
+        let install = |row| {
+            pool.populate_provisional(|writer| {
+                remote.install_bank_rows(writer, std::iter::once(row), None)
+            })
+        };
+        assert!(install(&exact).is_err());
+        assert!(!pool.contains_record(id).unwrap());
+        let key = remote.transport.key(&format!("objects/{id}")).unwrap();
+        let last = body.len() - 1;
+        body[last] = 99;
+        remote
+            .transport
+            .put(&key, body.clone(), PutMode::Create)
+            .unwrap();
+        let false_size = BankRecord {
+            bytes: exact.bytes - 1,
+            ..exact.clone()
+        };
+        assert!(
+            install(&false_size)
+                .unwrap_err()
+                .to_string()
+                .contains("size differs from descriptor")
+        );
+        assert!(
+            install(&exact)
+                .unwrap_err()
+                .to_string()
+                .contains("declared identity")
+        );
+        assert!(!pool.contains_record(id).unwrap());
+        remote
+            .transport
+            .runtime
+            .block_on(remote.transport.store.delete(&key))
+            .unwrap();
+        body[last] = 33;
+        remote.transport.put(&key, body, PutMode::Create).unwrap();
+        install(&exact).unwrap();
+        pool.verify_blob(id).unwrap();
+    }
 
     #[test]
     #[ignore = "requires one canonical S3 descriptor fixture on disk"]

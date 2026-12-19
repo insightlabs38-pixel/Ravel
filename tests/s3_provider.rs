@@ -1081,8 +1081,15 @@ fn segmented_standalone_blob_transfers_only_one_edited_part_on_real_provider() {
 
 #[test]
 #[ignore = "requires an isolated S3-compatible fixture bucket"]
-fn large_raw_repository_blob_streams_into_exact_clone_and_inactive_fetch() {
-    use std::io::{Read, Write};
+fn large_raw_blob_streams_in_repository_and_project_receivers() {
+    use ravel::{
+        project::{ComponentSpec, Project},
+        snapshots::SnapshotSelector,
+    };
+    use std::{
+        collections::BTreeMap,
+        io::{Read, Write},
+    };
     let endpoint = std::env::var("RAVEL_S3_TEST_ENDPOINT").unwrap();
     let bucket = std::env::var("RAVEL_S3_TEST_BUCKET").unwrap();
     let prefix = format!("ravel-raw-clone/{}", uuid::Uuid::new_v4());
@@ -1135,6 +1142,29 @@ fn large_raw_repository_blob_streams_into_exact_clone_and_inactive_fetch() {
         .unwrap();
     assert_eq!(counts.objects, 3);
     assert!((SIZE..SIZE + 4096).contains(&counts.payload_bytes));
+    let model = temp.path().join("model");
+    fs::create_dir(&model).unwrap();
+    let project = Project::initialize(&model, "project-stdio").unwrap();
+    project
+        .add_component(
+            &repo,
+            ComponentSpec {
+                name: "asset".into(),
+                mount: "assets".into(),
+                role: "source".into(),
+                requires: vec![],
+            },
+        )
+        .unwrap();
+    let intent = project
+        .prepare_snapshot(&branch, None, &BTreeMap::new())
+        .unwrap();
+    let snapshot = project.resume_snapshot(intent.operation).unwrap().id;
+    let project_id = project.info().id;
+    remote
+        .push_project(&project, &SnapshotSelector::Id(snapshot), &branch, None)
+        .unwrap();
+    drop(project);
     drop(repo);
     fs::rename(&source, temp.path().join("independent")).unwrap();
 
@@ -1142,17 +1172,20 @@ fn large_raw_repository_blob_streams_into_exact_clone_and_inactive_fetch() {
     let loaded = remote.clone_to(&branch, &latest).unwrap();
     assert_eq!(loaded.commit, next.to_string());
     assert!((SIZE..SIZE + 4096).contains(&loaded.payload_bytes));
-    let mut file = fs::File::open(latest.join("raw")).unwrap();
-    assert_eq!(file.metadata().unwrap().len(), SIZE);
-    let mut checked = blake3::Hasher::new();
-    loop {
-        let n = file.read(&mut body).unwrap();
-        if n == 0 {
-            break;
+    let mut check_body = |path: &std::path::Path| {
+        let mut file = fs::File::open(path).unwrap();
+        assert_eq!(file.metadata().unwrap().len(), SIZE);
+        let mut checked = blake3::Hasher::new();
+        loop {
+            let n = file.read(&mut body).unwrap();
+            if n == 0 {
+                break;
+            }
+            checked.update(&body[..n]);
         }
-        checked.update(&body[..n]);
-    }
-    assert_eq!(checked.finalize(), expected.finalize());
+        assert_eq!(checked.finalize(), expected.finalize());
+    };
+    check_body(&latest.join("raw"));
     Repository::open(&latest).unwrap().verify(true).unwrap();
     let prior = Repository::open(&old).unwrap();
     let incoming = "incoming".parse().unwrap();
@@ -1165,4 +1198,26 @@ fn large_raw_repository_blob_streams_into_exact_clone_and_inactive_fetch() {
     assert_eq!(prior.read_branch(&incoming).unwrap(), Some(next));
     assert!(!old.join("raw").exists());
     prior.verify(true).unwrap();
+
+    let whole = temp.path().join("whole");
+    let restored = remote
+        .clone_project(project_id, &branch, &whole, &branch)
+        .unwrap();
+    assert_eq!(restored.snapshot, snapshot.to_string());
+    let extracted = temp.path().join("project-files");
+    Project::open(&whole)
+        .unwrap()
+        .materialize_snapshot(&SnapshotSelector::Id(snapshot), &extracted)
+        .unwrap();
+    check_body(&extracted.join("assets/raw"));
+    let selected = temp.path().join("selected");
+    let component = remote
+        .clone_project_component(project_id, &branch, "asset", &selected)
+        .unwrap();
+    assert_eq!(component.commit, next.to_string());
+    let files = temp.path().join("selected-files");
+    let component = Repository::open(&selected).unwrap();
+    component.verify(true).unwrap();
+    component.materialize(&Revision::Current, &files).unwrap();
+    check_body(&files.join("raw"));
 }

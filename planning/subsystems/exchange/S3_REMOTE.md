@@ -197,8 +197,8 @@ the existing 64 MiB raw limit), the native writer now streams the full
 response into provisional object storage. The transport no longer also
 buffers the complete body. It still checks declared full range, transfer
 budget, EOF and the native whole-object identity; a present bad raw
-response never falls back to segmented parts. Smaller batched responses,
-Project transfers and the segmented resume path are unchanged.
+response never falls back to segmented parts. Smaller batched responses
+and the segmented resume path are unchanged.
 
 Six alternating Linux/ext4 pairs per fixture on pinned RustFS 1.1.0
 matched every logical receipt, independently hashed the entire resulting
@@ -215,3 +215,29 @@ loopback measurements, not WAN throughput or physical write claims.
 [exact build/corpus digests](../../research/exchange/S3_RAW_CLONE_EXT4.meta).
 Reproduce with `python3 scripts/s3-raw-clone-memory-holdout.py OLD NEW CORPUS SCRATCH`
 against the disposable RustFS endpoint configured by the existing provider tests.
+
+### Large raw records in Project bank receivers
+
+Full Project and selected-component restoration share the bounded raw
+body path. The exact Project descriptor still determines type and declared
+length; a missing raw record refuses without trying a segmented substitute.
+The private pool receives a record only after its full native identity
+verifies, and exact repository/Project closure guards still precede
+directory publication. The 16 MiB batch boundary remains unchanged.
+
+A pinned RustFS 1.1.0 real fixture verified full Project and selected
+component restores in addition to standalone clone and inactive fetch.
+In six paired ext4 repeats per scope, a 63 MiB raw body used median
+**77.70 → 16.67 MiB** peak process RSS for full Project restore and
+**79.71 → 16.91 MiB** for component restore. Whole-Project wall time was
+mixed (379 → 361 ms, 3/6 lower); selected component wall was **269 → 195 ms**
+(5/6). Both scopes also reduced peak memory on the 19.60 MB asset.
+All output digests, logical receipts and independent deep/materialization
+checks agreed. Small ordinary bodies still use bounded parallel buffering.
+No claim about WAN speed is made.
+
+[Raw paired measurements](../../research/exchange/S3_RAW_PROJECT_EXT4.csv)
+and [build and corpus digests](../../research/exchange/S3_RAW_PROJECT_EXT4.meta).
+Reproduce with
+`python3 scripts/s3-raw-project-memory-holdout.py OLD NEW CORPUS SCRATCH`
+against the pinned disposable RustFS fixture.
