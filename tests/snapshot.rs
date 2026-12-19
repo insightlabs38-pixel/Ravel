@@ -897,16 +897,33 @@ outputs=['index.html']
             "--run",
             run,
         ];
-        refuse(
-            &promote,
-            "every backend rollout service needs a backend definition",
+        let mixed = cli(&dir, &promote);
+        assert_eq!(mixed["generation"]["release"], replanned["plan"]["id"]);
+        assert!(mixed["generation"]["previous"].is_null());
+        let mixed_id = &mixed["generation"]["id"];
+        let staged = cli(&dir, &["project", "rollout", "status", "runtime"]);
+        assert_eq!(&staged["rollout"]["desired"], mixed_id);
+        assert!(staged["rollout"]["serving"].is_null());
+
+        let mut replace = promote.to_vec();
+        replace.extend(["--expect", mixed_id.as_str().unwrap()]);
+        fs::write(&service_spec, format!("{header}{api}{web}")).unwrap();
+        refuse(&replace, "requires at least one backend service");
+        assert_eq!(
+            &cli(&dir, &["project", "rollout", "status", "runtime"])["rollout"]["desired"],
+            mixed_id
         );
         fs::write(
             &service_spec,
             format!("{header}{api}{backend}{web}{changed}"),
         )
         .unwrap();
-        let assigned = cli(&dir, &promote);
+        let all_backend = cli(&dir, &args);
+        refuse(&promote, "desired generation changed");
+        let assigned = cli(&dir, &replace);
+        assert_eq!(assigned["generation"]["release"], all_backend["plan"]["id"]);
+        assert_eq!(&assigned["generation"]["previous"], mixed_id);
+        assert_ne!(&assigned["generation"]["id"], mixed_id);
         let accepted = cli(&dir, &["project", "rollout", "status", "runtime"]);
         assert_eq!(accepted["rollout"]["desired"], assigned["generation"]["id"]);
         assert!(accepted["rollout"]["serving"].is_null());
