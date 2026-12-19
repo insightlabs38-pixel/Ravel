@@ -603,3 +603,144 @@ fn segmented_project_blob_round_trips_and_reuses_unmodified_parts_on_real_provid
         assert_eq!(file.read(&mut [0]).unwrap(), 0);
     }
 }
+
+#[test]
+#[ignore = "requires an isolated S3-compatible fixture bucket"]
+fn real_s3_component_projection_recovers_selected_small_or_segmented_repo() {
+    use ravel::{
+        project::{ComponentSpec, Project},
+        snapshots::SnapshotSelector,
+    };
+    use std::{
+        collections::BTreeMap,
+        io::{Read, Write},
+        time::Instant,
+    };
+    let endpoint = std::env::var("RAVEL_S3_TEST_ENDPOINT").unwrap();
+    let bucket = std::env::var("RAVEL_S3_TEST_BUCKET").unwrap();
+    let prefix = format!("ravel-project-component/{}", uuid::Uuid::new_v4());
+    let remote = S3Remote::initialize(&S3Config {
+        endpoint: &endpoint,
+        bucket: &bucket,
+        region: "us-east-1",
+        prefix: &prefix,
+    })
+    .unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let init = |name: &str| {
+        let root = temp.path().join(name);
+        fs::create_dir(&root).unwrap();
+        root
+    };
+    let source = init("project");
+    let project = Project::initialize(&source, "component-export").unwrap();
+    let app = Repository::initialize(&init("app")).unwrap();
+    let assets = Repository::initialize(&init("assets")).unwrap();
+    let branch = "main".parse().unwrap();
+    let commit = |repo: &Repository, path: &str, msg: &[u8]| {
+        repo.stage_files(vec![path.parse().unwrap()]).unwrap();
+        repo.commit_staged(
+            &branch,
+            Identity {
+                name: b"Fixture".to_vec(),
+                email: b"fixture@example.test".to_vec(),
+                seconds: 2,
+                offset_minutes: 0,
+            },
+            msg.to_vec(),
+        )
+        .unwrap()
+    };
+    let path = app.info().root.join("app");
+    fs::write(&path, b"historical app").unwrap();
+    let older = commit(&app, "app", b"first");
+    fs::write(&path, b"published app").unwrap();
+    let latest = commit(&app, "app", b"current");
+    let mut big = fs::File::create(assets.info().root.join("large")).unwrap();
+    const PART: usize = 8 << 20;
+    for group in 0..8u8 {
+        big.write_all(&vec![group; PART]).unwrap();
+    }
+    big.write_all(b"last incomplete part").unwrap();
+    drop(big);
+    let asset_tip = commit(&assets, "large", b"segmented");
+    for (repo, name) in [(&app, "app"), (&assets, "assets")] {
+        project
+            .add_component(
+                repo,
+                ComponentSpec {
+                    name: name.into(),
+                    mount: name.into(),
+                    role: "source".into(),
+                    requires: vec![],
+                },
+            )
+            .unwrap();
+    }
+    let intent = project
+        .prepare_snapshot(&branch, None, &BTreeMap::new())
+        .unwrap();
+    let snapshot = project.resume_snapshot(intent.operation).unwrap();
+    let whole = remote
+        .push_project(&project, &SnapshotSelector::Id(snapshot.id), &branch, None)
+        .unwrap();
+    assert!(whole.object_bytes > (64 << 20));
+    for (i, repo) in [&app, &assets].into_iter().enumerate() {
+        fs::rename(&repo.info().root, temp.path().join(format!("offline-{i}"))).unwrap();
+    }
+
+    let began = Instant::now();
+    let app_out = temp.path().join("application-only");
+    let projected = remote
+        .clone_project_component(project.info().id, &branch, "app", &app_out)
+        .unwrap();
+    let app_ms = began.elapsed().as_millis();
+    assert_eq!(projected.commit, latest.to_string());
+    assert_eq!(projected.snapshot, snapshot.id.to_string());
+    assert_eq!(projected.repository, app.info().id);
+    assert!(projected.object_bytes < 4096);
+    let app_repo = Repository::open(&app_out).unwrap();
+    assert_eq!(
+        app_repo
+            .inspect_revision(&Revision::Commit(older))
+            .unwrap()
+            .id,
+        older
+    );
+    assert_eq!(app_repo.verify(true).unwrap().objects.commits, 2);
+    let app_files = temp.path().join("app-files");
+    app_repo
+        .materialize(&Revision::Current, &app_files)
+        .unwrap();
+    assert_eq!(fs::read(app_files.join("app")).unwrap(), b"published app");
+    assert!(!app_files.join("large").exists());
+
+    let began = Instant::now();
+    let assets_out = temp.path().join("assets-only");
+    let projected_asset = remote
+        .clone_project_component(project.info().id, &branch, "assets", &assets_out)
+        .unwrap();
+    let assets_ms = began.elapsed().as_millis();
+    assert_eq!(projected_asset.commit, asset_tip.to_string());
+    assert_eq!(projected_asset.repository, assets.info().id);
+    let asset_repo = Repository::open(&assets_out).unwrap();
+    assert_eq!(asset_repo.verify(true).unwrap().objects.commits, 1);
+    let asset_files = temp.path().join("asset-files");
+    asset_repo
+        .materialize(&Revision::Current, &asset_files)
+        .unwrap();
+    let mut file = fs::File::open(asset_files.join("large")).unwrap();
+    let mut body = vec![0; PART];
+    for group in 0..8u8 {
+        file.read_exact(&mut body).unwrap();
+        assert!(body.iter().all(|&v| v == group));
+    }
+    body.clear();
+    file.read_to_end(&mut body).unwrap();
+    assert_eq!(body, b"last incomplete part");
+    assert!(!asset_files.join("app").exists());
+    println!(
+        "S3 projected exact native closure: app {} bytes/{app_ms} ms, assets {} bytes/{assets_ms} ms, whole {} bytes",
+        projected.object_bytes, projected_asset.object_bytes, whole.object_bytes
+    );
+}

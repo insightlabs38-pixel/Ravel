@@ -560,7 +560,7 @@ pub struct ComponentProjection {
     pub object_bytes: u64,
 }
 
-struct SelectedComponent {
+pub(crate) struct SelectedComponent {
     project: Uuid,
     snapshot: ObjectId,
     component: Uuid,
@@ -571,7 +571,7 @@ struct SelectedComponent {
     requires: Vec<String>,
 }
 
-fn select_banked_component(
+pub(crate) fn select_banked_component(
     header: &[u8],
     project: Uuid,
     snapshot: ObjectId,
@@ -639,17 +639,29 @@ pub(crate) fn restore_banked_component(
 ) -> io::Result<ComponentProjection> {
     let selected = select_banked_component(header, project, snapshot, name)?;
     let records = bundle::inventory_from_pool_for_emission(bank, &[selected.commit])?;
-    let mut bytes = 0;
+    restore_component_projection(selected, into, |repo, _| {
+        let mut bytes = 0;
+        repo.pool().populate_provisional(|population| {
+            for (&id, &kind) in &records {
+                copy_bank_record(bank, population, id, kind, &mut bytes)?;
+            }
+            Ok(())
+        })?;
+        Ok((records, bytes))
+    })
+}
+
+pub(crate) fn restore_component_projection(
+    selected: SelectedComponent,
+    into: &Path,
+    fill: impl FnOnce(&Repository, ObjectId) -> io::Result<(BTreeMap<ObjectId, Kind>, u64)>,
+) -> io::Result<ComponentProjection> {
+    let mut receipt = None;
     bundle::restore_new(
         into,
         |target| {
             Repository::initialize_bundle_restore(target, Some(selected.repository), |repo| {
-                repo.pool().populate_provisional(|population| {
-                    for (&id, &kind) in &records {
-                        copy_bank_record(bank, population, id, kind, &mut bytes)?;
-                    }
-                    Ok(())
-                })?;
+                let (records, bytes) = fill(repo, selected.commit)?;
                 if load_commit(repo, selected.commit)?.root != selected.tree
                     || bundle::closure_many(repo, &[selected.commit])? != records
                 {
@@ -662,12 +674,16 @@ pub(crate) fn restore_banked_component(
                     &"main".parse().map_err(io::Error::other)?,
                     None,
                     selected.commit,
-                )
+                )?;
+                receipt = Some((records.len(), bytes));
+                Ok(())
             })?;
             Ok(())
         },
         || {},
     )?;
+    let (objects, object_bytes) =
+        receipt.ok_or_else(|| invalid("component restore lost its receipt"))?;
     Ok(ComponentProjection {
         project: selected.project,
         snapshot: selected.snapshot.to_string(),
@@ -677,8 +693,8 @@ pub(crate) fn restore_banked_component(
         commit: selected.commit.to_string(),
         tree: selected.tree.to_string(),
         requires: selected.requires,
-        objects: records.len(),
-        object_bytes: bytes,
+        objects,
+        object_bytes,
     })
 }
 

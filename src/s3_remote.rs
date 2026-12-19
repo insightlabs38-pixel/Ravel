@@ -276,8 +276,18 @@ impl Transport {
     fn fetch_objects(
         &self,
         requests: Vec<(ObjectId, Kind, Key)>,
+        install: impl FnMut(ObjectId, Kind, Vec<u8>) -> io::Result<()>,
+    ) -> io::Result<()> {
+        self.fetch_objects_checked(requests, |_, _| Ok(()), install)
+    }
+
+    fn fetch_objects_checked(
+        &self,
+        requests: Vec<(ObjectId, Kind, Key)>,
+        size_check: impl Fn(ObjectId, u64) -> io::Result<()>,
         mut install: impl FnMut(ObjectId, Kind, Vec<u8>) -> io::Result<()>,
     ) -> io::Result<()> {
+        let size_check = &size_check;
         let responses =
             self.runtime
                 .block_on(futures_util::future::join_all(requests.into_iter().map(
@@ -289,6 +299,7 @@ impl Transport {
                         if response.meta.size > MAX_OBJECT as u64 {
                             return Err(invalid("S3 response exceeds its transfer limit"));
                         }
+                        size_check(id, response.meta.size)?;
                         Ok::<_, io::Error>((id, kind, response))
                     },
                 )));
@@ -1251,6 +1262,48 @@ mod tests {
         // actual bytes instead of silently applying the stale witness.
         let resumed = resumed.object_transfer.unwrap();
         assert!(resumed.provider_object_read_bytes >= retained.len() as u64);
+
+        // Removing a unique sibling Tree must not force a full Project walk.
+        // Selecting that sibling and restoring the whole Project still fail closed.
+        let alpha_tip = a.inspect_revision(&Revision::Current).unwrap();
+        let unique = remote
+            .transport
+            .key(&format!("objects/{}", alpha_tip.commit.root))
+            .unwrap();
+        remote
+            .transport
+            .runtime
+            .block_on(store.delete(&unique))
+            .unwrap();
+        let selected = t.path().join("projected-beta");
+        let receipt = remote
+            .clone_project_component(project.info().id, &branch, "beta", &selected)
+            .unwrap();
+        assert_eq!(receipt.snapshot, third.id.to_string());
+        assert_eq!(receipt.repository, b.info().id);
+        assert_eq!(
+            Repository::open(&selected)
+                .unwrap()
+                .verify(true)
+                .unwrap()
+                .objects
+                .commits,
+            1
+        );
+        let rejected = t.path().join("projected-alpha");
+        assert!(
+            remote
+                .clone_project_component(project.info().id, &branch, "alpha", &rejected)
+                .is_err()
+        );
+        assert!(!rejected.exists());
+        let rejected = t.path().join("incomplete-project");
+        assert!(
+            remote
+                .clone_project(project.info().id, &branch, &rejected, &branch)
+                .is_err()
+        );
+        assert!(!rejected.exists());
     }
 
     #[test]

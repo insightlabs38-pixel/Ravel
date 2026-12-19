@@ -1,8 +1,10 @@
 //! Versioned content-addressed Project S3 transfer without an archive-sized object.
 use super::*;
 use crate::project_exchange::{
-    ProjectObjectTransfer, restore_project_bank_checked, verify_project_bank_header,
+    ComponentProjection, ProjectObjectTransfer, restore_component_projection,
+    restore_project_bank_checked, select_banked_component, verify_project_bank_header,
 };
+use std::collections::VecDeque;
 
 const MAX_BANK_OBJECTS: usize = 131_072;
 const MAX_WITNESS: usize = 1024;
@@ -627,6 +629,185 @@ impl S3Remote {
         Ok(descriptor)
     }
 
+    /// Clone precisely one native repository pin of a published Project.
+    pub fn clone_project_component(
+        &self,
+        project: Uuid,
+        reference: &BranchName,
+        name: &str,
+        into: &Path,
+    ) -> io::Result<ComponentProjection> {
+        let (head, _) = self
+            .read_project_ref(project, reference)?
+            .ok_or_else(|| missing("S3 Project ref does not exist"))?;
+        let snapshot = head.snapshot.parse().map_err(io::Error::other)?;
+        let bank = head.bank.ok_or_else(|| io::Error::new(
+            io::ErrorKind::Unsupported,
+            "component clone requires an object-bank ref; republish the exact Snapshot to migrate its legacy archive",
+        ))?.parse().map_err(io::Error::other)?;
+        let descriptor = self.read_bank_descriptor(bank, project, snapshot)?;
+        let selected =
+            select_banked_component(descriptor.header.as_bytes(), project, snapshot, name)?;
+        let rows: BTreeMap<_, _> = descriptor
+            .records
+            .iter()
+            .map(|row| Ok((row.id.parse::<ObjectId>().map_err(io::Error::other)?, row)))
+            .collect::<io::Result<_>>()?;
+        restore_component_projection(selected, into, |repo, commit| {
+            repo.pool().populate_provisional(|population| {
+                self.fetch_component_metadata(population, &rows, commit)?;
+                let inventory =
+                    crate::bundle::inventory_from_pool_for_emission(repo.pool(), &[commit])?;
+                let mut blobs = Vec::new();
+                let mut bytes = 0;
+                for (&id, &kind) in &inventory {
+                    let row = find_row(&rows, id, kind)?;
+                    budget(&mut bytes, row.bytes as usize)?;
+                    if kind == Kind::Blob {
+                        blobs.push(row);
+                    }
+                }
+                self.install_bank_rows(population, &repo.info().root, blobs.into_iter())?;
+                Ok((inventory, bytes))
+            })
+        })
+    }
+
+    fn fetch_component_metadata(
+        &self,
+        population: &mut crate::pool::RecordPopulation<'_>,
+        rows: &BTreeMap<ObjectId, &BankRecord>,
+        root: ObjectId,
+    ) -> io::Result<()> {
+        const MAX_EDGES: usize = 1_000_000;
+        let mut queue = VecDeque::from([(root, Kind::Commit)]);
+        let mut typed = BTreeMap::from([(root, Kind::Commit)]);
+        let mut edges = 0;
+        while !queue.is_empty() {
+            let mut requests = Vec::new();
+            let mut lengths = BTreeMap::new();
+            for _ in 0..TRANSFER_BATCH_OBJECTS {
+                let Some((id, kind)) = queue.pop_front() else {
+                    break;
+                };
+                let row = find_row(rows, id, kind)?;
+                if row.bytes > crate::bundle::MAX_METADATA {
+                    return Err(invalid("Project metadata exceeds decoded limit"));
+                }
+                lengths.insert(id, row.bytes);
+                requests.push((id, kind, self.transport.key(&format!("objects/{id}"))?));
+            }
+            self.transport.fetch_objects_checked(
+                requests,
+                |id, size| exact_size(&lengths, id, size),
+                |id, kind, data| {
+                    let object = checked_metadata(kind, &data)?;
+                    if population.put_metadata(&object, id)? != id {
+                        return Err(invalid(
+                            "component metadata differs from its declared identity",
+                        ));
+                    }
+                    let mut include = |id, kind| -> io::Result<()> {
+                        if edges == MAX_EDGES {
+                            return Err(invalid("remote component exceeds the graph edge limit"));
+                        }
+                        edges += 1;
+                        find_row(rows, id, kind)?;
+                        if let Some(prior) = typed.get(&id) {
+                            if *prior != kind {
+                                return Err(invalid(
+                                    "remote component refers to one object with different kinds",
+                                ));
+                            }
+                        } else {
+                            typed.insert(id, kind);
+                            if kind != Kind::Blob {
+                                queue.push_back((id, kind));
+                            }
+                        }
+                        Ok(())
+                    };
+                    match object {
+                        MetadataObject::Commit(commit) => {
+                            include(commit.root, Kind::Tree)?;
+                            for parent in commit.parents {
+                                include(parent, Kind::Commit)?;
+                            }
+                        }
+                        MetadataObject::Tree(items) => {
+                            for entry in items {
+                                include(
+                                    entry.child,
+                                    if entry.mode == Mode::Directory {
+                                        Kind::Tree
+                                    } else {
+                                        Kind::Blob
+                                    },
+                                )?;
+                            }
+                        }
+                        MetadataObject::Tag(_) => {
+                            return Err(invalid("unexpected tag in native component ancestry"));
+                        }
+                    }
+                    Ok(())
+                },
+            )?;
+        }
+        Ok(())
+    }
+
+    fn install_bank_rows<'a>(
+        &self,
+        population: &mut crate::pool::RecordPopulation<'_>,
+        destination_volume: &Path,
+        rows: impl Iterator<Item = &'a BankRecord>,
+    ) -> io::Result<()> {
+        let mut expected = rows.peekable();
+        while let Some(row) = expected.peek() {
+            if !row.parts.is_empty() {
+                let row = expected.next().expect("peeked row");
+                let id = row.id.parse().map_err(io::Error::other)?;
+                let mut file = tempfile::tempfile_in(destination_volume)?;
+                self.restore_segmented_blob(row, &mut file)?;
+                io::Seek::rewind(&mut file)?;
+                if population.put_blob(file, row.bytes, id)? != id {
+                    return Err(invalid("segmented Blob has incorrect logical identity"));
+                }
+                continue;
+            }
+            let mut lengths = BTreeMap::new();
+            let mut batch = Vec::new();
+            while batch.len() < TRANSFER_BATCH_OBJECTS {
+                let Some(row) = expected.next_if(|row| row.parts.is_empty()) else {
+                    break;
+                };
+                let id = row.id.parse::<ObjectId>().map_err(io::Error::other)?;
+                let kind = Kind::try_from(row.kind).map_err(io::Error::other)?;
+                lengths.insert(id, row.bytes);
+                batch.push((id, kind, self.transport.key(&format!("objects/{id}"))?));
+            }
+            self.transport.fetch_objects_checked(
+                batch,
+                |id, size| exact_size(&lengths, id, size),
+                |id, kind, data| {
+                    let stored = if kind == Kind::Blob {
+                        population.put_blob(data.as_slice(), data.len() as u64, id)?
+                    } else {
+                        population.put_metadata(&checked_metadata(kind, &data)?, id)?
+                    };
+                    if stored != id {
+                        return Err(invalid(
+                            "restored Project object has incorrect logical identity",
+                        ));
+                    }
+                    Ok(())
+                },
+            )?;
+        }
+        Ok(())
+    }
+
     pub(super) fn restore_project_object_bank(
         &self,
         bank: ObjectId,
@@ -654,54 +835,7 @@ impl S3Remote {
         let temporary = tempfile::tempdir_in(parent)?;
         let staged = crate::pool::LoosePool::open(temporary.path())?;
         staged.populate_provisional(|population| {
-            let mut expected = descriptor.records.iter().peekable();
-            while let Some(row) = expected.peek() {
-                if !row.parts.is_empty() {
-                    let row = expected.next().expect("peeked row");
-                    let id = row.id.parse().map_err(io::Error::other)?;
-                    let mut file = tempfile::tempfile_in(temporary.path())?;
-                    self.restore_segmented_blob(row, &mut file)?;
-                    io::Seek::rewind(&mut file)?;
-                    if population.put_blob(file, row.bytes, id)? != id {
-                        return Err(invalid("segmented Blob has incorrect logical identity"));
-                    }
-                    continue;
-                }
-                let mut lengths = BTreeMap::new();
-                let mut batch = Vec::new();
-                while batch.len() < TRANSFER_BATCH_OBJECTS {
-                    let Some(row) = expected.next_if(|row| row.parts.is_empty()) else {
-                        break;
-                    };
-                    let id = row.id.parse::<ObjectId>().map_err(io::Error::other)?;
-                    let kind = Kind::try_from(row.kind).map_err(io::Error::other)?;
-                    lengths.insert(id, row.bytes);
-                    batch.push((id, kind, self.transport.key(&format!("objects/{id}"))?));
-                }
-                self.transport.fetch_objects(batch, |id, kind, data| {
-                    let actual = data.len() as u64;
-                    if lengths.get(&id).copied() != Some(actual) {
-                        return Err(invalid("S3 Project object size differs from descriptor"));
-                    }
-                    let stored = if kind == Kind::Blob {
-                        population.put_blob(data.as_slice(), actual, id)?
-                    } else {
-                        let object =
-                            MetadataObject::decode(kind, &data).map_err(io::Error::other)?;
-                        if object.canonical().map_err(io::Error::other)? != data {
-                            return Err(invalid("S3 Project metadata is not canonical"));
-                        }
-                        population.put_metadata(&object, id)?
-                    };
-                    if stored != id {
-                        return Err(invalid(
-                            "restored Project object has incorrect logical identity",
-                        ));
-                    }
-                    Ok(())
-                })?;
-            }
-            Ok(())
+            self.install_bank_rows(population, temporary.path(), descriptor.records.iter())
         })?;
         restore_project_bank_checked(
             descriptor.header.as_bytes(),
@@ -713,6 +847,30 @@ impl S3Remote {
             Some(&expected),
         )
     }
+}
+
+fn find_row<'a>(
+    rows: &BTreeMap<ObjectId, &'a BankRecord>,
+    id: ObjectId,
+    kind: Kind,
+) -> io::Result<&'a BankRecord> {
+    rows.get(&id)
+        .copied()
+        .filter(|row| row.kind == kind as u8)
+        .ok_or_else(|| invalid("S3 Project descriptor omits or misstates a selected object"))
+}
+fn exact_size(lengths: &BTreeMap<ObjectId, u64>, id: ObjectId, actual: u64) -> io::Result<()> {
+    if lengths.get(&id).copied() != Some(actual) {
+        return Err(invalid("S3 Project object size differs from descriptor"));
+    }
+    Ok(())
+}
+fn checked_metadata(kind: Kind, data: &[u8]) -> io::Result<MetadataObject> {
+    let object = MetadataObject::decode(kind, data).map_err(io::Error::other)?;
+    if object.canonical().map_err(io::Error::other)? != data {
+        return Err(invalid("S3 Project metadata is not canonical"));
+    }
+    Ok(object)
 }
 
 struct PartWriter<F> {

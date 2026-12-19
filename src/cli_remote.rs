@@ -265,6 +265,17 @@ enum S3Command {
         #[arg(long, default_value = "main")]
         reference: BranchName,
     },
+    /// Restore one exact Project component without fetching sibling objects.
+    ProjectCloneComponent {
+        #[arg(long)]
+        project: uuid::Uuid,
+        #[arg(long, default_value = "main")]
+        branch: BranchName,
+        #[arg(long)]
+        component: String,
+        #[arg(long)]
+        into: PathBuf,
+    },
     List,
     /// Upload the exact verified closure before advancing the expected remote head.
     Push {
@@ -331,6 +342,14 @@ fn s3(cli: &crate::Cli, args: &S3Args) -> io::Result<serde_json::Value> {
             reference,
         } => {
             json!({"schema":1,"project_transfer":remote.clone_project(*project,branch,into,reference)?})
+        }
+        S3Command::ProjectCloneComponent {
+            project,
+            branch,
+            component,
+            into,
+        } => {
+            json!({"schema":1,"projection":remote.clone_project_component(*project,branch,component,into)?})
         }
         S3Command::List => {
             let rows: Vec<_> = remote
