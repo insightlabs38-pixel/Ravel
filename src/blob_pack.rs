@@ -50,6 +50,7 @@ pub struct BlobPack {
     file: BufReader<File>,
     entries: Vec<Entry>,
     data_end: u64,
+    payload: Vec<u8>,
 }
 
 impl BlobPack {
@@ -172,6 +173,7 @@ impl BlobPack {
             file,
             entries,
             data_end,
+            payload: Vec::new(),
         })
     }
 
@@ -188,6 +190,7 @@ impl BlobPack {
             return invalid("Blob pack records are truncated");
         }
         let mut entries = Vec::<Entry>::with_capacity(count);
+        let mut payload = Vec::new();
         let mut offset = PREFIX;
         for _ in 0..count {
             let id = ObjectId(read(&mut file)?);
@@ -196,7 +199,7 @@ impl BlobPack {
             }
             let len = u64::from_le_bytes(read(&mut file)?);
             let end = record_end(offset, len)?;
-            copy_checked(&mut file, id, len, &mut io::sink())?;
+            copy_checked_reusing(&mut file, id, len, &mut io::sink(), &mut payload)?;
             entries.push(Entry { id, offset });
             offset = end;
         }
@@ -204,6 +207,7 @@ impl BlobPack {
             file,
             entries,
             data_end: offset,
+            payload,
         })
     }
 
@@ -245,7 +249,7 @@ impl BlobPack {
             } else {
                 self.open_entry(index)?
             };
-            copy_checked(&mut self.file, id, len, &mut io::sink())?;
+            copy_checked_reusing(&mut self.file, id, len, &mut io::sink(), &mut self.payload)?;
         }
         Ok(())
     }
@@ -331,7 +335,7 @@ impl BlobPack {
                     .ok_or_else(|| {
                         io::Error::other("selected Blob recovery payload exceeds 16 GiB")
                     })?;
-                copy_checked(&mut pack.file, id, len, &mut io::sink())?;
+                copy_checked_reusing(&mut pack.file, id, len, &mut io::sink(), &mut pack.payload)?;
                 if !missing.remove(&id) {
                     return invalid("Blob recovery plan selected one object more than once");
                 }
@@ -376,7 +380,7 @@ impl BlobPack {
 
     fn read_entry(&mut self, index: usize, output: &mut impl Write) -> io::Result<()> {
         let (id, len) = self.open_entry(index)?;
-        copy_checked(&mut self.file, id, len, output)
+        copy_checked_reusing(&mut self.file, id, len, output, &mut self.payload)
     }
 
     fn follow_entry(
@@ -460,14 +464,47 @@ fn read_header(file: &mut impl Read, limit: usize) -> io::Result<usize> {
     Ok(count)
 }
 
+fn copy_checked_reusing(
+    input: &mut impl Read,
+    id: ObjectId,
+    len: u64,
+    output: &mut impl Write,
+    buffer: &mut Vec<u8>,
+) -> io::Result<()> {
+    let size = if len >= 128 << 10 {
+        256 << 10
+    } else if len >= 32 << 10 {
+        64 << 10
+    } else {
+        16 << 10
+    };
+    if buffer.len() < size {
+        buffer
+            .try_reserve_exact(size - buffer.len())
+            .map_err(io::Error::other)?;
+        buffer.resize(size, 0);
+    }
+    copy_checked_with(input, id, len, output, &mut buffer[..size])
+}
+
+#[cfg(test)]
 fn copy_checked(
+    input: &mut impl Read,
+    id: ObjectId,
+    len: u64,
+    output: &mut impl Write,
+) -> io::Result<()> {
+    copy_checked_with(input, id, len, output, &mut [0; 16 << 10])
+}
+
+fn copy_checked_with(
     input: &mut impl Read,
     id: ObjectId,
     mut len: u64,
     output: &mut impl Write,
+    buf: &mut [u8],
 ) -> io::Result<()> {
     let mut h = blob_hasher(len);
-    let mut buf = [0; 16 << 10];
     while len > 0 {
         let n = len.min(buf.len() as u64) as usize;
         input.read_exact(&mut buf[..n])?;
@@ -700,6 +737,93 @@ mod scan_tests {
                     (a, b, c, d)
                 };
                 println!("{count},{bytes},{n},{a},{b},{c},{d}");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod raw_buffer_holdout {
+    use super::*;
+    use std::time::Instant;
+
+    #[test]
+    #[ignore = "physical v1 pack payload buffer A/B"]
+    fn raw_payload_buffer_comparison() {
+        let parent = std::env::var_os("RAVEL_RAW_PACK_BENCH_DIR").expect("physical benchmark root");
+        let root = tempfile::tempdir_in(parent).unwrap();
+        let dir = root.path().join("loose");
+        std::fs::create_dir(&dir).unwrap();
+        let pool = LoosePool::open(&dir).unwrap();
+        println!("fixture,records,payload_bytes,min_len,buffer_kib,round,stock_us,reused_us");
+        for (name, records, common, large) in [
+            ("tiny", 4096, 256, 256),
+            ("medium", 256, 32768, 32768),
+            ("large", 12, 8 << 20, 8 << 20),
+            ("mixed", 256, 1024, 2 << 20),
+        ] {
+            let mut ids = Vec::with_capacity(records);
+            let mut state = 23953u64;
+            let mut total = 0;
+            for n in 0..records {
+                let size = if n % 16 == 0 { large } else { common };
+                let mut bytes = vec![0u8; size + n % 17];
+                for word in bytes.chunks_mut(8) {
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
+                    word.copy_from_slice(&state.to_le_bytes()[..word.len()]);
+                }
+                ids.push(pool.put_blob(bytes.as_slice(), bytes.len() as u64).unwrap());
+                total += bytes.len();
+            }
+            let file = root.path().join(format!("{name}.pack"));
+            BlobPack::write(&pool, ids, &file).unwrap();
+            let mut reader = BlobPack::open(&file).unwrap();
+            let order: Vec<_> = (0..records).map(|n| n * 83 % records).collect();
+            for kib in [0, 16, 64, 256, 1024] {
+                let mut scratch = vec![0u8; kib << 10];
+                let mut measure = |candidate| {
+                    let started = Instant::now();
+                    // Match all pack open/entry bounds and hash checks; choose
+                    // only the payload buffer in this control.
+                    for &index in &order {
+                        let (id, len) = reader.open_entry(index).unwrap();
+                        if candidate && kib == 0 {
+                            copy_checked_reusing(
+                                &mut reader.file,
+                                id,
+                                len,
+                                &mut io::sink(),
+                                &mut scratch,
+                            )
+                            .unwrap();
+                        } else if candidate {
+                            copy_checked_with(
+                                &mut reader.file,
+                                id,
+                                len,
+                                &mut io::sink(),
+                                &mut scratch,
+                            )
+                            .unwrap();
+                        } else {
+                            copy_checked(&mut reader.file, id, len, &mut io::sink()).unwrap();
+                        }
+                    }
+                    started.elapsed().as_micros()
+                };
+                measure(false);
+                measure(true);
+                for round in 0..8 {
+                    let (old, new) = if round % 2 == 0 {
+                        (measure(false), measure(true))
+                    } else {
+                        let new = measure(true);
+                        (measure(false), new)
+                    };
+                    println!("{name},{records},{total},{common},{kib},{round},{old},{new}");
+                }
             }
         }
     }
