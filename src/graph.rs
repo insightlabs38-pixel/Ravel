@@ -172,18 +172,53 @@ impl Repository {
         let mut edges = 0;
         let first = reachable(self, left, &mut graph, &mut edges)?;
         let second = reachable(self, right, &mut graph, &mut edges)?;
-        let mut shared: HashSet<_> = first.intersection(&second).copied().collect();
-        // The shared set is ancestor-closed. Marking direct parents of all
-        // its members suffices to remove every non-maximal common ancestor.
-        let covered: HashSet<_> = shared
-            .iter()
-            .flat_map(|id| graph[id].iter().copied())
-            .collect();
-        shared.retain(|id| !covered.contains(id));
-        let mut result: Vec<_> = shared.into_iter().collect();
-        result.sort_unstable();
-        Ok(result)
+        Ok(maximal_shared(&first, &second, &graph))
     }
+}
+
+pub(crate) struct HistoryComparison {
+    pub(crate) left_only: usize,
+    pub(crate) right_only: usize,
+    pub(crate) bases: Vec<ObjectId>,
+}
+
+pub(crate) fn compare_independent_histories(
+    left_repo: &Repository,
+    left: ObjectId,
+    right_repo: &Repository,
+    right: ObjectId,
+) -> io::Result<HistoryComparison> {
+    let mut left_graph = HashMap::new();
+    let mut right_graph = HashMap::new();
+    let mut edges = 0;
+    // Each owner must independently verify every visited Commit. Using one
+    // graph cache would let one healthy copy mask the other's corruption.
+    let first = reachable(left_repo, left, &mut left_graph, &mut edges)?;
+    let second = reachable(right_repo, right, &mut right_graph, &mut edges)?;
+    let shared = first.intersection(&second).count();
+    Ok(HistoryComparison {
+        left_only: first.len() - shared,
+        right_only: second.len() - shared,
+        bases: maximal_shared(&first, &second, &left_graph),
+    })
+}
+
+fn maximal_shared(
+    first: &HashSet<ObjectId>,
+    second: &HashSet<ObjectId>,
+    graph: &HashMap<ObjectId, Vec<ObjectId>>,
+) -> Vec<ObjectId> {
+    let mut shared: HashSet<_> = first.intersection(second).copied().collect();
+    // The shared set is ancestor-closed. Marking direct parents of all
+    // its members suffices to remove every non-maximal common ancestor.
+    let covered: HashSet<_> = shared
+        .iter()
+        .flat_map(|id| graph[id].iter().copied())
+        .collect();
+    shared.retain(|id| !covered.contains(id));
+    let mut result: Vec<_> = shared.into_iter().collect();
+    result.sort_unstable();
+    result
 }
 
 type Entry = Option<(crate::format::Mode, ObjectId)>;

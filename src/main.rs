@@ -326,6 +326,16 @@ enum GitCommand {
         #[arg(long)]
         scratch: Option<PathBuf>,
     },
+    /// Compare a local Git branch to one native revision without moving either ref.
+    Compare {
+        source: PathBuf,
+        #[arg(long)]
+        branch: ravel::refs::BranchName,
+        #[arg(long)]
+        against: ravel::selector::Revision,
+        #[arg(long)]
+        scratch: Option<PathBuf>,
+    },
     /// Export native branches and tags, or one exact revision, to a new bare Git repository.
     Export {
         #[arg(long)]
@@ -1101,6 +1111,38 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
                     "Verified Git round trip: {} branches and {} tags (HEAD {}). No repository retained.",
                     report.selection.branches, report.selection.tags, report.selection.head
                 )
+            }
+        }
+        GitCommand::Compare {
+            source,
+            branch,
+            against,
+            scratch,
+        } => {
+            let report = git_exchange::compare_branch(
+                &repository_at(cli)?,
+                against,
+                source,
+                branch,
+                scratch.as_deref(),
+            )?;
+            if cli.json {
+                writeln!(out, "{}", json!({"schema":1,"compare":report}))
+            } else {
+                writeln!(
+                    out,
+                    "Git {} {} vs native {}: {} ({} native-only, {} Git-only).",
+                    report.git_branch,
+                    report.git_tip,
+                    report.native_tip,
+                    report.relation.description(),
+                    report.native_only,
+                    report.git_only
+                )?;
+                if !report.merge_bases.is_empty() {
+                    writeln!(out, "Native merge bases: {}", report.merge_bases.join(", "))?;
+                }
+                Ok(())
             }
         }
         GitCommand::Export { into, from, branch } => {

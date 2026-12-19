@@ -437,3 +437,250 @@ fn explicit_git_branch_excludes_incompatible_side_history_and_verifies_offline()
         b"dirty source is not imported"
     );
 }
+
+#[test]
+fn local_git_comparison_reports_exact_ancestry_without_moving_either_side() {
+    if !external_git() {
+        eprintln!("Git executable unavailable: independent comparison was not exercised.");
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let from = source(temp.path(), "upstream");
+    let base = git(&from, &["rev-parse", "HEAD"]);
+    let native = temp.path().join("native");
+    ravel::git_exchange::import(&from, &native).unwrap();
+    let repo = Repository::open(&native).unwrap();
+    let main: ravel::refs::BranchName = "main".parse().unwrap();
+    let native_base = repo.read_branch(&main).unwrap().unwrap();
+    let scratch = temp.path().join("comparison-scratch");
+    fs::create_dir(&scratch).unwrap();
+    let relate = |git_source: &Path, against: &str| {
+        let result = cli(
+            &native,
+            &[
+                "git",
+                "compare",
+                git_source.to_str().unwrap(),
+                "--branch",
+                "main",
+                "--against",
+                against,
+                "--scratch",
+                scratch.to_str().unwrap(),
+            ],
+        );
+        assert_eq!(fs::read_dir(&scratch).unwrap().count(), 0);
+        result["compare"].clone()
+    };
+    let report = relate(&from, "main");
+    assert_eq!(report["relation"], "equal");
+    assert_eq!(report["git_tip"], base);
+    assert_eq!(report["native_tip"], native_base.to_string());
+    assert_eq!(report["translated_git_tip"], native_base.to_string());
+    assert_eq!(report["native_only"], 0);
+    assert_eq!(report["git_only"], 0);
+    assert_eq!(
+        report["merge_bases"],
+        serde_json::json!([native_base.to_string()])
+    );
+
+    fs::write(from.join("remote-only"), b"exact upstream revision").unwrap();
+    git(&from, &["add", "."]);
+    git(&from, &["commit", "-m", "upstream advance"]);
+    let git_tip = git(&from, &["rev-parse", "HEAD"]);
+    let report = relate(&from, "main");
+    assert_eq!(report["relation"], "git_ahead");
+    assert_eq!(report["git_tip"], git_tip);
+    assert_eq!(report["native_only"], 0);
+    assert_eq!(report["git_only"], 1);
+
+    fs::write(native.join("local-only"), b"exact native revision").unwrap();
+    repo.stage_files(vec!["local-only".parse().unwrap()])
+        .unwrap();
+    let native_tip = repo
+        .commit_staged(
+            &main,
+            ravel::format::Identity {
+                name: b"Fixture".to_vec(),
+                email: b"fixture@example.test".to_vec(),
+                seconds: 123_456,
+                offset_minutes: 0,
+            },
+            b"native advance".to_vec(),
+        )
+        .unwrap();
+    git(&from, &["branch", "baseline", &base]);
+    let expected_git_refs = git(&from, &["show-ref"]);
+    fs::write(native.join("local-only"), b"dirty working bytes").unwrap();
+    fs::write(from.join("remote-only"), b"dirty Git working bytes").unwrap();
+    fs::write(native.join("next"), b"staged and not part of comparison").unwrap();
+    repo.stage_files(vec!["next".parse().unwrap()]).unwrap();
+    let staged = repo.status(&main, false).unwrap();
+
+    let report = relate(&from, "main");
+    assert_eq!(report["relation"], "diverged");
+    assert_eq!(report["native_tip"], native_tip.to_string());
+    assert_eq!(report["native_only"], 1);
+    assert_eq!(report["git_only"], 1);
+    assert_eq!(
+        report["merge_bases"],
+        serde_json::json!([native_base.to_string()])
+    );
+
+    let reverse = temp.path().join("native-tip.git");
+    ravel::git_exchange::export(&repo, &reverse).unwrap();
+    assert_eq!(relate(&reverse, "main")["relation"], "equal");
+    let earlier = Command::new(env!("CARGO_BIN_EXE_ravel"))
+        .args([
+            "--at",
+            native.to_str().unwrap(),
+            "--json",
+            "git",
+            "compare",
+            from.to_str().unwrap(),
+            "--branch",
+            "baseline",
+            "--against",
+            "main",
+            "--scratch",
+            scratch.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        earlier.status.success(),
+        "{}",
+        String::from_utf8_lossy(&earlier.stderr)
+    );
+    let earlier: serde_json::Value = serde_json::from_slice(&earlier.stdout).unwrap();
+    assert_eq!(earlier["compare"]["relation"], "native_ahead");
+    assert_eq!(earlier["compare"]["git_only"], 0);
+    assert_eq!(earlier["compare"]["native_only"], 1);
+
+    let unrelated = source(temp.path(), "unrelated");
+    fs::write(unrelated.join("other-root"), b"change the root identity").unwrap();
+    git(&unrelated, &["add", "."]);
+    git(
+        &unrelated,
+        &["commit", "--amend", "-m", "an independent root"],
+    );
+    let report = relate(&unrelated, "main");
+    assert_eq!(report["relation"], "unrelated");
+    assert_eq!(report["merge_bases"], serde_json::json!([]));
+    assert_eq!(report["native_only"], 2);
+    assert_eq!(report["git_only"], 1);
+    assert_eq!(git(&from, &["show-ref"]), expected_git_refs);
+    assert_eq!(repo.read_branch(&main).unwrap(), Some(native_tip));
+    assert_eq!(
+        serde_json::to_value(repo.status(&main, false).unwrap()).unwrap(),
+        serde_json::to_value(staged).unwrap(),
+    );
+    assert_eq!(
+        fs::read(native.join("local-only")).unwrap(),
+        b"dirty working bytes"
+    );
+    assert_eq!(
+        fs::read(from.join("remote-only")).unwrap(),
+        b"dirty Git working bytes"
+    );
+
+    // A good independently translated copy of the same base must not hide a
+    // damaged local Commit. Ref inspection still sees the intact descendant.
+    let hex = native_base.to_string();
+    let local_meta = native
+        .join(".ravel/pool/objects")
+        .join(&hex[..2])
+        .join(&hex[2..]);
+    assert!(local_meta.is_file());
+    fs::write(local_meta, b"injected local object damage").unwrap();
+    let err = ravel::git_exchange::compare_branch(
+        &repo,
+        &"main".parse().unwrap(),
+        &from,
+        &main,
+        Some(&scratch),
+    )
+    .unwrap_err();
+    assert!(matches!(
+        err.kind(),
+        std::io::ErrorKind::InvalidData | std::io::ErrorKind::UnexpectedEof
+    ));
+    assert_eq!(fs::read_dir(&scratch).unwrap().count(), 0);
+    assert_eq!(repo.read_branch(&main).unwrap(), Some(native_tip));
+}
+
+#[test]
+fn git_comparison_keeps_both_maximal_bases_of_a_crisscross_merge() {
+    if !external_git() {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let from = source(temp.path(), "crisscross");
+    let root = git(&from, &["rev-parse", "HEAD"]);
+    let tree = git(&from, &["rev-parse", "HEAD^{tree}"]);
+    let a = git(&from, &["commit-tree", &tree, "-p", &root, "-m", "fork a"]);
+    let b = git(&from, &["commit-tree", &tree, "-p", &root, "-m", "fork b"]);
+    let left = git(
+        &from,
+        &[
+            "commit-tree",
+            &tree,
+            "-p",
+            &a,
+            "-p",
+            &b,
+            "-m",
+            "merge a then b",
+        ],
+    );
+    let right = git(
+        &from,
+        &[
+            "commit-tree",
+            &tree,
+            "-p",
+            &b,
+            "-p",
+            &a,
+            "-m",
+            "merge b then a",
+        ],
+    );
+    git(&from, &["update-ref", "refs/heads/main", &left]);
+    git(&from, &["update-ref", "refs/heads/other", &right]);
+    let native = temp.path().join("native");
+    let main = "main".parse().unwrap();
+    ravel::git_exchange::import_branch(&from, &native, &main).unwrap();
+    let repo = Repository::open(&native).unwrap();
+    let git_bases = git(&from, &["merge-base", "--all", &left, &right]);
+    let mut expected: Vec<_> = git_bases
+        .lines()
+        .map(|id| {
+            ravel::git_exchange::mapped_object(&repo, id)
+                .unwrap()
+                .unwrap()
+                .0
+                .to_string()
+        })
+        .collect();
+    assert_eq!(expected.len(), 2);
+    expected.sort_unstable();
+    let other = "other".parse().unwrap();
+    let against = "main".parse().unwrap();
+    let result = ravel::git_exchange::compare_branch(&repo, &against, &from, &other, None).unwrap();
+    assert_eq!(
+        result.relation,
+        ravel::git_exchange::GitHistoryRelation::Diverged
+    );
+    assert_eq!(result.git_tip, right);
+    assert_eq!((result.native_only, result.git_only), (1, 1));
+    assert_eq!(result.merge_bases, expected);
+    let scratch = temp.path().join("scratch");
+    fs::create_dir(&scratch).unwrap();
+    let missing = "missing".parse().unwrap();
+    let error =
+        ravel::git_exchange::compare_branch(&repo, &against, &from, &missing, Some(&scratch))
+            .unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+    assert_eq!(fs::read_dir(&scratch).unwrap().count(), 0);
+}

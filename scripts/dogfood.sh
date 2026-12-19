@@ -87,6 +87,7 @@ printf '%s\n' '<h1>uncommitted working edit</h1>' > "$app/page"
 "$binary" pack verify "$home/app-archive.pack" >/dev/null
 "$binary" --at "$app" git export --from "$app_base" --branch handoff --into "$home/handoff.git" >/dev/null
 test "$("$binary" --json git check "$home/handoff.git" --branch handoff --scratch "$home" | json_path check.exact_ref_roundtrip)" = True
+test "$("$binary" --json --at "$app" git compare "$home/handoff.git" --branch handoff --against "$app_base" --scratch "$home" | json_path compare.relation)" = equal
 "$binary" git import "$home/handoff.git" --branch handoff --into "$home/handoff-native" >/dev/null
 "$binary" --at "$home/handoff-native" verify --deep >/dev/null
 blame="$("$binary" --json --at "$home/handoff-native" blame page)"

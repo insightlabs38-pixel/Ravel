@@ -61,6 +61,40 @@ pub struct GitCheck {
     pub verified_native_objects: crate::verify::VerifiedObjects,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GitHistoryRelation {
+    Equal,
+    NativeAhead,
+    GitAhead,
+    Diverged,
+    Unrelated,
+}
+
+impl GitHistoryRelation {
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::Equal => "equal",
+            Self::NativeAhead => "native is ahead",
+            Self::GitAhead => "Git is ahead",
+            Self::Diverged => "diverged",
+            Self::Unrelated => "no shared history",
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct GitComparison {
+    pub relation: GitHistoryRelation,
+    pub git_branch: String,
+    pub git_tip: String,
+    pub translated_git_tip: String,
+    pub native_tip: String,
+    pub native_only: usize,
+    pub git_only: usize,
+    pub merge_bases: Vec<String>,
+}
+
 fn is_zero(total: &usize) -> bool {
     *total == 0
 }
@@ -188,6 +222,57 @@ pub fn check_roundtrip(
     scratch: Option<&Path>,
 ) -> io::Result<GitCheck> {
     check_limited(source, branch, scratch, DISPOSABLE_CHECK)
+}
+
+/// Compare immutable ancestry only. A selected Git migration is translated
+/// under disposable limits; it never writes the native pool or either ref.
+pub fn compare_branch(
+    native: &Repository,
+    against: &Revision,
+    source: &Path,
+    branch: &BranchName,
+    scratch: Option<&Path>,
+) -> io::Result<GitComparison> {
+    let native_tip = native.inspect_revision(against)?.id;
+    let temp = match scratch {
+        Some(path) => tempfile::tempdir_in(path)?,
+        None => tempfile::tempdir()?,
+    };
+    let restored = temp.path().join("native");
+    let (_, refs) = import_selection(source, &restored, Some(branch), DISPOSABLE_CHECK)?;
+    let imported = Repository::open(&restored)?;
+    let translated = imported
+        .read_branch(branch)?
+        .ok_or_else(|| invalid("comparison Git branch was not translated"))?;
+    let git_tip = refs
+        .branch
+        .get(branch.as_str())
+        .ok_or_else(|| invalid("comparison Git branch was not selected"))?;
+    let comparison =
+        crate::graph::compare_independent_histories(native, native_tip, &imported, translated)?;
+    let relation = match (comparison.left_only, comparison.right_only) {
+        (0, 0) => GitHistoryRelation::Equal,
+        (_, 0) => GitHistoryRelation::NativeAhead,
+        (0, _) => GitHistoryRelation::GitAhead,
+        _ if comparison.bases.is_empty() => GitHistoryRelation::Unrelated,
+        _ => GitHistoryRelation::Diverged,
+    };
+    let result = GitComparison {
+        relation,
+        git_branch: branch.as_str().to_owned(),
+        git_tip: git_tip.to_string(),
+        translated_git_tip: translated.to_string(),
+        native_tip: native_tip.to_string(),
+        native_only: comparison.left_only,
+        git_only: comparison.right_only,
+        merge_bases: comparison
+            .bases
+            .into_iter()
+            .map(|id| id.to_string())
+            .collect(),
+    };
+    temp.close()?;
+    Ok(result)
 }
 
 fn check_limited(
