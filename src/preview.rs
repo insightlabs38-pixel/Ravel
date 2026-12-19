@@ -39,6 +39,52 @@ impl StaticSite {
         })
     }
 
+    /// Exact immutable static services under disjoint top-level prefixes.
+    pub(crate) fn compose(
+        store: &RunStore,
+        id: ObjectId,
+        services: impl IntoIterator<Item = (String, ObjectId)>,
+    ) -> io::Result<Self> {
+        let mut files = BTreeMap::new();
+        let mut prefixes = std::collections::BTreeSet::new();
+        let mut bytes = 0u64;
+        for (name, artifact) in services {
+            if !crate::project_manifest::valid_name(&name)
+                || !prefixes.insert(name.to_ascii_lowercase())
+            {
+                return Err(io::Error::other(
+                    "invalid or duplicate static service route",
+                ));
+            }
+            for file in store.artifact(artifact)?.entries {
+                bytes = bytes
+                    .checked_add(file.bytes)
+                    .filter(|total| *total <= MAX_SITE)
+                    .ok_or_else(|| {
+                        io::Error::other("combined static release exceeds memory budget")
+                    })?;
+            }
+            let site = Self::load(store, artifact)?;
+            if !site.has_index() {
+                return Err(io::Error::other(
+                    "static service artifact has no index.html",
+                ));
+            }
+            for (path, data) in site.files {
+                let mounted = format!("{name}/{path}");
+                let _: RepoPath = mounted.parse().map_err(io::Error::other)?;
+                files.insert(mounted, data);
+            }
+        }
+        if files.is_empty() {
+            return Err(io::Error::other("static release has no verified routes"));
+        }
+        Ok(Self {
+            artifact: id,
+            files,
+        })
+    }
+
     pub(crate) fn has_index(&self) -> bool {
         self.files.contains_key("index.html")
     }

@@ -47,6 +47,7 @@ pub mod project_history;
 pub mod project_manifest;
 mod project_pin;
 pub mod project_release;
+pub mod project_rollout;
 pub mod project_verify;
 pub mod project_workspace;
 pub mod refs;

@@ -66,6 +66,11 @@ pub(super) enum ProjectCommand {
         #[arg(long)]
         run: uuid::Uuid,
     },
+    /// Manage a coherent generation of loopback static Project services.
+    Rollout {
+        #[command(subcommand)]
+        command: RolloutCommand,
+    },
     /// Export a published Snapshot and its complete portable ancestor closure.
     Bundle {
         #[arg(default_value = "main")]
@@ -85,6 +90,40 @@ pub(super) enum ProjectCommand {
     Component {
         #[command(subcommand)]
         command: ComponentCommand,
+    },
+}
+
+#[derive(Subcommand)]
+pub(super) enum RolloutCommand {
+    Init {
+        name: String,
+        #[arg(long)]
+        port: u16,
+    },
+    Status {
+        name: String,
+    },
+    Promote {
+        name: String,
+        input: PathBuf,
+        #[arg(long)]
+        snapshot: ravel::snapshots::SnapshotSelector,
+        #[arg(long)]
+        run: uuid::Uuid,
+        #[arg(long)]
+        expect: Option<uuid::Uuid>,
+    },
+    Rollback {
+        name: String,
+        #[arg(long)]
+        expect: uuid::Uuid,
+        #[arg(long)]
+        to: uuid::Uuid,
+    },
+    Serve {
+        name: String,
+        #[arg(long)]
+        requests: Option<usize>,
     },
 }
 
@@ -180,6 +219,37 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
                 )
             }
         }
+        ProjectCommand::Rollout { command } => match command {
+            RolloutCommand::Init { name, port } => {
+                let status = project.rollout_init(name, *port)?;
+                print_rollout(cli, &mut out, &status)
+            }
+            RolloutCommand::Status { name } => {
+                let status = project.rollout_status(name)?;
+                print_rollout(cli, &mut out, &status)
+            }
+            RolloutCommand::Promote {
+                name,
+                input,
+                snapshot,
+                run,
+                expect,
+            } => {
+                let bytes = ravel::io::read_bounded(File::open(input)?, 64 << 10)?;
+                let text = std::str::from_utf8(&bytes).map_err(io::Error::other)?;
+                let spec = ravel::project_release::ReleaseSpec::parse(text)?;
+                let generation = project.rollout_promote(name, *expect, snapshot, *run, &spec)?;
+                print_generation(cli, &mut out, &generation)
+            }
+            RolloutCommand::Rollback { name, expect, to } => {
+                let generation = project.rollout_rollback(name, *expect, *to)?;
+                print_generation(cli, &mut out, &generation)
+            }
+            RolloutCommand::Serve { name, requests } => {
+                drop(out);
+                project.rollout_serve(name, *requests)
+            }
+        },
         ProjectCommand::Bundle { snapshot, into } => {
             let receipt = project.write_snapshot_bundle(snapshot, into)?;
             print_exchange(cli, &mut out, &receipt)
@@ -343,6 +413,42 @@ fn print_exchange(
             out,
             "{}: {} Snapshots, {} repositories, {} objects",
             r.snapshot, r.snapshots, r.repositories, r.objects
+        )
+    }
+}
+
+fn print_rollout(
+    cli: &crate::Cli,
+    out: &mut impl Write,
+    state: &ravel::project_rollout::ProjectRolloutStatus,
+) -> io::Result<()> {
+    if cli.json {
+        writeln!(out, "{}", json!({"schema":1,"rollout":state}))
+    } else {
+        writeln!(
+            out,
+            "{} on 127.0.0.1:{}: desired {:?}, serving {:?}",
+            state.name, state.port, state.desired, state.serving
+        )?;
+        if let Some(problem) = &state.problem {
+            writeln!(out, "Candidate not activated: {}", problem.escape_debug())?;
+        }
+        Ok(())
+    }
+}
+
+fn print_generation(
+    cli: &crate::Cli,
+    out: &mut impl Write,
+    generation: &ravel::project_rollout::ProjectGeneration,
+) -> io::Result<()> {
+    if cli.json {
+        writeln!(out, "{}", json!({"schema":1,"generation":generation}))
+    } else {
+        writeln!(
+            out,
+            "Desired generation {} from {}",
+            generation.id, generation.release
         )
     }
 }

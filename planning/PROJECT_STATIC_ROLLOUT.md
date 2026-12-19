@@ -1,0 +1,15 @@
+# Coherent local Project static rollout
+
+A static rollout serves all selected service artifacts from one published Snapshot and one successful full Run. Each selected artifact needs a root `index.html` and is served at `/SERVICE/index.html` through one loopback listener. Direct GET/HEAD and artifact-relative paths are supported; no external hosting or dynamic backend is implied.
+
+```sh
+ravel project rollout init site --port 8910
+ravel project rollout promote site release.toml --snapshot SNAPSHOT --run RUN
+ravel project rollout serve site
+ravel project rollout status site
+ravel project rollout rollback site --expect CURRENT_GENERATION --to PRIOR_GENERATION
+```
+
+Use the same strict release-service definition documented in PROJECT_RELEASE_PLAN.md. Follow-up promotion requires `--expect CURRENT_GENERATION`. Only `migration = "none"` is eligible; manual or irreversible migration is not executed or rolled back.
+
+The supervisor independently verifies and bounds all artifacts before switching the single in-memory route map. A corrupt candidate changes neither old service's route, and restart reloads only verified complete generations. The desired pointer is a compare-and-swap transaction. Serving status is the last observed generation, not a heartbeat or a guarantee the foreground supervisor is running. During warmup the listener may wait while reading a candidate; the bounded static profile is intentionally not a high-throughput gateway. Rollback verifies the old immutable artifacts again and cannot undo mutable state. Dynamic coordinated backend rollout remains open.

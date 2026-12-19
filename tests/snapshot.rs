@@ -697,3 +697,185 @@ fn project_doctor_checks_restored_history_bytes_and_exact_retention() {
     );
     refusal(&args, "missing or different Project pin retention");
 }
+
+#[cfg(unix)]
+#[test]
+fn coherent_project_rollout_restarts_preserves_all_mounts_and_rolls_back() {
+    use std::{
+        io::{Read, Write},
+        net::{TcpListener, TcpStream},
+        process::{Child, Stdio},
+        time::Duration,
+    };
+    struct Server(Child);
+    impl Drop for Server {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let repo = Repository::initialize(&directory(root, "source")).unwrap();
+    // Each artifact must have its own root index. Task output snapshots are
+    // independent, so use exact same path with different content in sequence.
+    let config = "schema=1\nname='rollout'\n[[tasks]]\nname='api'\nargv=['/bin/sh','-c','printf api: > index.html; cat app/f >> index.html']\noutputs=['index.html']\n[[tasks]]\nname='web'\nneeds=['api']\nargv=['/bin/sh','-c','printf web: > index.html; cat app/f >> index.html']\noutputs=['index.html']\n";
+    fs::write(repo.info().root.join("pipeline.toml"), config).unwrap();
+    repo.stage_files(vec!["pipeline.toml".parse().unwrap()])
+        .unwrap();
+    native(&repo, b"generation-one");
+    let dir = directory(root, "project");
+    let project = Project::initialize(&dir, "rollout").unwrap();
+    add(&project, &repo, "app");
+    let old = cli(&dir, &["project", "snapshot", "create"]);
+    let old = old["snapshot"]["id"].as_str().unwrap();
+    let build = |snapshot: &str| {
+        let value = cli(
+            &dir,
+            &[
+                "pipeline",
+                "run",
+                "pipeline.toml",
+                "--snapshot",
+                snapshot,
+                "--component",
+                "app",
+                "--trusted-host",
+            ],
+        );
+        value["run"]["id"].as_str().unwrap().to_owned()
+    };
+    let first_run = build(old);
+    let specification = root.join("release.toml");
+    fs::write(&specification, "schema=1\nmigration='none'\n[[services]]\nname='api'\ntask='api'\n[[services]]\nname='web'\ntask='web'\nrequires=['api']\n").unwrap();
+    let specification = specification.to_str().unwrap();
+    let socket = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = socket.local_addr().unwrap().port().to_string();
+    drop(socket);
+    cli(
+        &dir,
+        &["project", "rollout", "init", "demo", "--port", &port],
+    );
+    let promote = |snapshot: &str, run: &str, expect: Option<&str>| {
+        let mut args = vec![
+            "project",
+            "rollout",
+            "promote",
+            "demo",
+            specification,
+            "--snapshot",
+            snapshot,
+            "--run",
+            run,
+        ];
+        if let Some(value) = expect {
+            args.extend(["--expect", value]);
+        }
+        let result = cli(&dir, &args);
+        result["generation"]["id"].as_str().unwrap().to_owned()
+    };
+    let first = promote(old, &first_run, None);
+    let spawn = || {
+        Server(
+            Command::new(env!("CARGO_BIN_EXE_ravel"))
+                .arg("--at")
+                .arg(&dir)
+                .args(["project", "rollout", "serve", "demo"])
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap(),
+        )
+    };
+    let wait = |desired: &str, active: &str, problem: bool| {
+        for _ in 0..100 {
+            let state = cli(&dir, &["project", "rollout", "status", "demo"]);
+            let row = &state["rollout"];
+            if row["desired"] == desired
+                && row["serving"] == active
+                && row["problem"].is_string() == problem
+            {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        panic!(
+            "Project rollout did not reach desired {desired}, serving {active}, problem {problem}"
+        );
+    };
+    let body = |mount: &str| {
+        let mut connection = TcpStream::connect(format!("127.0.0.1:{port}")).unwrap();
+        connection
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        write!(
+            connection,
+            "GET /{mount}/index.html HTTP/1.1\r\nHost: localhost\r\n\r\n"
+        )
+        .unwrap();
+        let mut bytes = String::new();
+        connection.read_to_string(&mut bytes).unwrap();
+        assert!(bytes.starts_with("HTTP/1.1 200"), "{bytes}");
+        bytes.split_once("\r\n\r\n").unwrap().1.to_owned()
+    };
+    let running = spawn();
+    wait(&first, &first, false);
+    assert_eq!(body("api"), "api:generation-one");
+    assert_eq!(body("web"), "web:generation-one");
+    drop(running);
+
+    native(&repo, b"generation-two");
+    let next = cli(&dir, &["project", "snapshot", "create", "--pin", "app=@"]);
+    let next = next["snapshot"]["id"].as_str().unwrap();
+    let next_run = build(next);
+    let bad = promote(next, &next_run, Some(&first));
+    let store = ravel::run_store::RunStore::open(&dir.join(".ravel-project"), false).unwrap();
+    let web = store
+        .run_artifacts(next_run.parse().unwrap())
+        .unwrap()
+        .into_iter()
+        .find(|(task, _)| task == "web")
+        .unwrap()
+        .1;
+    let blob = &web.entries[0].blob;
+    let file = store
+        .root()
+        .join("artifact-pool")
+        .join("objects")
+        .join(&blob[..2])
+        .join(&blob[2..]);
+    let intact = fs::read(&file).unwrap();
+    let mut corrupt = intact.clone();
+    *corrupt.last_mut().unwrap() ^= 1;
+    fs::write(&file, corrupt).unwrap();
+    let running = spawn();
+    wait(&bad, &first, true);
+    assert_eq!(body("api"), "api:generation-one");
+    assert_eq!(body("web"), "web:generation-one");
+    let stale = Command::new(env!("CARGO_BIN_EXE_ravel"))
+        .arg("--at")
+        .arg(&dir)
+        .args([
+            "project", "rollout", "rollback", "demo", "--expect", &first, "--to", &first,
+        ])
+        .output()
+        .unwrap();
+    assert!(!stale.status.success());
+    assert!(String::from_utf8_lossy(&stale.stderr).contains("desired generation changed"));
+
+    fs::write(&file, intact).unwrap();
+    let second = promote(next, &next_run, Some(&bad));
+    wait(&second, &second, false);
+    assert_eq!(body("api"), "api:generation-two");
+    assert_eq!(body("web"), "web:generation-two");
+    let rollback = cli(
+        &dir,
+        &[
+            "project", "rollout", "rollback", "demo", "--expect", &second, "--to", &first,
+        ],
+    );
+    let rollback = rollback["generation"]["id"].as_str().unwrap();
+    wait(rollback, rollback, false);
+    assert_eq!(body("api"), "api:generation-one");
+    assert_eq!(body("web"), "web:generation-one");
+    drop(running);
+}

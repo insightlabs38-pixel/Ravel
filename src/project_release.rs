@@ -37,13 +37,13 @@ struct ServiceSpec {
     requires: Vec<String>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub struct ReleasePlan {
     pub id: String,
     pub evidence: ReleaseEvidence,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub struct ReleaseEvidence {
     pub schema: u8,
     pub project: Uuid,
@@ -56,7 +56,7 @@ pub struct ReleaseEvidence {
     pub services: Vec<ReleaseService>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub struct ReleaseService {
     pub name: String,
     pub task: String,
@@ -182,14 +182,18 @@ impl Project {
             migration: spec.migration,
             services,
         };
-        let bytes = serde_json::to_vec(&evidence).map_err(io::Error::other)?;
+        let id = evidence.identity()?;
+        Ok(ReleasePlan { id, evidence })
+    }
+}
+
+impl ReleaseEvidence {
+    pub(crate) fn identity(&self) -> io::Result<String> {
+        let bytes = serde_json::to_vec(self).map_err(io::Error::other)?;
         let mut hash = blake3::Hasher::new();
         hash.update(b"RAVEL\0PROJECT-RELEASE-PLAN\0v1\0");
         hash.update(&bytes);
-        Ok(ReleasePlan {
-            id: hash.finalize().to_hex().to_string(),
-            evidence,
-        })
+        Ok(hash.finalize().to_hex().to_string())
     }
 }
 
