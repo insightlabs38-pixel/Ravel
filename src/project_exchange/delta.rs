@@ -1,12 +1,14 @@
-//! Byte-exact increments between two immutable v2 Project backup files.
+//! Byte-exact increments between v2 Project backups, including live export.
 //! Expansion reconstructs a bundle, not a publication of its Project refs.
 use super::{
-    MAX_HEADER, MAX_OBJECTS, MAX_REPOSITORIES, REF_MAGIC, Selection, budget, invalid, read,
+    ArchiveBindings, ArchiveOutput, MAX_HEADER, MAX_OBJECTS, MAX_REPOSITORIES, REF_MAGIC,
+    Selection, budget, invalid, read, write_selection,
 };
 use crate::{
-    bundle::{HashReader, HashWriter, MAX_BYTES, MAX_METADATA},
+    bundle::{self, HashReader, HashWriter, MAX_BYTES, MAX_METADATA},
     format::Kind,
     object::ObjectId,
+    repository::Repository,
 };
 use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt};
 #[cfg(unix)]
@@ -17,6 +19,7 @@ use cap_std::{
 };
 use serde::Serialize;
 use std::{
+    collections::BTreeMap,
     fs::File,
     io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write},
     path::Path,
@@ -275,6 +278,211 @@ pub fn create(base: &Path, target: &Path, into: &Path) -> io::Result<DeltaReceip
     Ok(receipt(&base, &target, reused_segments, reused_bytes))
 }
 
+/// Encode the same v1 delta as the file-based creator can expand, but never
+/// stage a full target. Reused records still verify in the live source.
+pub(super) fn create_live(
+    input: &Selection,
+    bindings: &ArchiveBindings,
+    base: &Path,
+    into: &Path,
+) -> io::Result<DeltaReceipt> {
+    create_live_with(input, bindings, base, into, || {})
+}
+
+fn create_live_with(
+    input: &Selection,
+    bindings: &ArchiveBindings,
+    base: &Path,
+    into: &Path,
+    before_publish: impl FnOnce(),
+) -> io::Result<DeltaReceipt> {
+    require_new(into)?;
+    let base = scan(&mut open(base)?, true)?;
+    if base.project != input.project {
+        return Err(invalid(
+            "Project increment requires the same logical Project",
+        ));
+    }
+    let mut staging = tempfile::NamedTempFile::new_in(parent(into))?;
+    let mut writer = BufWriter::new(staging.as_file_mut());
+    writer.write_all(MAGIC)?;
+    writer.write_all(base.digest.as_bytes())?;
+    // The exact target digest is known after the canonical archive walk.
+    writer.write_all(&[0; 32])?;
+    let mut delta = LiveDelta {
+        output: &mut writer,
+        base: &base.records,
+        current: 0,
+        pending_span: None,
+        target: blake3::Hasher::new(),
+        reused_segments: 0,
+        reused_bytes: 0,
+        target_body: 0,
+    };
+    write_selection(input, bindings, &mut delta)?;
+    delta.flush_span()?;
+    let target = delta.target.finalize();
+    let receipt = DeltaReceipt {
+        project: base.project,
+        base_digest: base.digest.to_string(),
+        target_digest: target.to_string(),
+        reused_segments: delta.reused_segments,
+        reused_bytes: delta.reused_bytes,
+        target_bytes: delta.target_body + 32,
+    };
+    writer.write_all(&[0])?;
+    writer.flush()?;
+    drop(writer);
+    let file = staging.as_file_mut();
+    file.seek(SeekFrom::Start((MAGIC.len() + 32) as u64))?;
+    file.write_all(target.as_bytes())?;
+    file.rewind()?;
+    // Re-read only the compact delta to hash the finalized header and frames.
+    let mut checksum = HashWriter::new(io::sink());
+    io::copy(&mut BufReader::new(&mut *file), &mut checksum)?;
+    file.write_all(checksum.hash.finalize().as_bytes())?;
+    before_publish();
+    persist(staging, into)?;
+    Ok(receipt)
+}
+
+struct LiveDelta<'a, W: Write> {
+    output: &'a mut W,
+    base: &'a [((Uuid, ObjectId), Record)],
+    current: usize,
+    pending_span: Option<(u64, u64)>,
+    target: blake3::Hasher,
+    reused_segments: usize,
+    reused_bytes: u64,
+    target_body: u64,
+}
+
+impl<W: Write> LiveDelta<'_, W> {
+    fn flush_span(&mut self) -> io::Result<()> {
+        if let Some((offset, len)) = self.pending_span.take() {
+            self.output.write_all(&[2])?;
+            self.output.write_all(&offset.to_le_bytes())?;
+            self.output.write_all(&len.to_le_bytes())?;
+            self.reused_segments += 1;
+            self.reused_bytes += len;
+        }
+        Ok(())
+    }
+
+    fn match_record(&mut self, key: (Uuid, ObjectId)) -> Option<Record> {
+        while self
+            .base
+            .get(self.current)
+            .is_some_and(|(before, _)| before < &key)
+        {
+            self.current += 1;
+        }
+        let (candidate, record) = self.base.get(self.current)?;
+        (*candidate == key).then_some(*record)
+    }
+
+    fn bytes(&mut self, len: u64) -> io::Result<()> {
+        self.target_body = self
+            .target_body
+            .checked_add(len)
+            .filter(|&n| n <= MAX_WIRE)
+            .ok_or_else(|| invalid("Project increment target exceeds its byte budget"))?;
+        Ok(())
+    }
+}
+
+struct RecordOutput<'a, W: Write> {
+    literal: Option<&'a mut W>,
+    target: &'a mut blake3::Hasher,
+    borrowed: Option<blake3::Hasher>,
+}
+
+impl<W: Write> Write for RecordOutput<'_, W> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if let Some(out) = self.literal.as_deref_mut() {
+            out.write_all(bytes)?;
+        }
+        if let Some(hash) = self.borrowed.as_mut() {
+            hash.update(bytes);
+        }
+        self.target.update(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        match self.literal.as_deref_mut() {
+            Some(out) => out.flush(),
+            None => Ok(()),
+        }
+    }
+}
+
+impl<W: Write> ArchiveOutput for LiveDelta<'_, W> {
+    fn literal(&mut self, pieces: &[&[u8]]) -> io::Result<()> {
+        self.flush_span()?;
+        let len = pieces.iter().map(|bytes| bytes.len() as u64).sum::<u64>();
+        self.bytes(len)?;
+        self.output.write_all(&[1])?;
+        self.output.write_all(&len.to_le_bytes())?;
+        for bytes in pieces {
+            self.output.write_all(bytes)?;
+            self.target.update(bytes);
+        }
+        Ok(())
+    }
+
+    fn records(
+        &mut self,
+        repository: Uuid,
+        repo: &Repository,
+        members: &BTreeMap<ObjectId, Kind>,
+        bytes: &mut u64,
+    ) -> io::Result<()> {
+        for (&id, &kind) in members {
+            let reused = self.match_record((repository, id));
+            if reused.is_none() {
+                self.flush_span()?;
+            }
+            let mut output = RecordOutput {
+                literal: reused.is_none().then_some(&mut *self.output),
+                target: &mut self.target,
+                borrowed: reused.map(|_| blake3::Hasher::new()),
+            };
+            let mut len = 0;
+            bundle::write_record(repo, id, kind, &mut output, bytes, |payload, writer| {
+                len = payload + RECORD_HEADER as u64;
+                if let Some(base) = reused {
+                    if len != base.len {
+                        return Err(invalid("base backup record disagrees with the live object"));
+                    }
+                } else if let Some(out) = writer.literal.as_deref_mut() {
+                    out.write_all(&[1])?;
+                    out.write_all(&len.to_le_bytes())?;
+                }
+                Ok(())
+            })?;
+            if let Some(record) = reused {
+                if output
+                    .borrowed
+                    .is_none_or(|hash| hash.finalize() != record.bytes)
+                {
+                    return Err(invalid("base backup record disagrees with the live object"));
+                }
+                match self.pending_span {
+                    Some((offset, old)) if offset + old == record.offset => {
+                        self.pending_span = Some((offset, old + len));
+                    }
+                    _ => {
+                        self.flush_span()?;
+                        self.pending_span = Some((record.offset, len));
+                    }
+                }
+            }
+            self.bytes(len)?;
+        }
+        Ok(())
+    }
+}
+
 pub fn expand(base: &Path, delta: &Path, into: &Path) -> io::Result<DeltaReceipt> {
     require_new(into)?;
     let mut base_file = open(base)?;
@@ -361,5 +569,78 @@ fn receipt(
         reused_segments,
         reused_bytes,
         target_bytes: target.body_len + 32,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{super::Project, *};
+    use std::{fs, process::Command};
+
+    #[test]
+    fn live_increment_cut_child() {
+        let Some(root) = std::env::var_os("RAVEL_DELTA_CUT_ROOT") else {
+            return;
+        };
+        let root = Path::new(&root);
+        let project = Project::open(&root.join("project")).unwrap();
+        project
+            .with_archive_refs(&"main".parse().unwrap(), |input, bindings| {
+                create_live_with(
+                    input,
+                    bindings,
+                    &root.join("base"),
+                    &root.join("increment"),
+                    || std::process::exit(72),
+                )
+            })
+            .unwrap();
+        panic!("increment writer did not reach the publication cut");
+    }
+
+    #[test]
+    fn live_increment_cut_publishes_no_target_and_retries_exactly() {
+        let scratch = tempfile::tempdir().unwrap();
+        let root = scratch.path();
+        let path = root.join("project");
+        fs::create_dir(&path).unwrap();
+        let project = Project::initialize(&path, "live-delta-cut").unwrap();
+        let main = "main".parse().unwrap();
+        let operation = project
+            .prepare_snapshot(&main, None, &BTreeMap::new())
+            .unwrap()
+            .operation;
+        let snapshot = project.resume_snapshot(operation).unwrap();
+        let base = root.join("base");
+        project.write_ref_bundle(&main, &base).unwrap();
+        project
+            .fork_snapshot(
+                &"old".parse().unwrap(),
+                &super::super::SnapshotSelector::Id(snapshot.id),
+            )
+            .unwrap();
+        let cut = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "project_exchange::delta::tests::live_increment_cut_child",
+            ])
+            .env("RAVEL_DELTA_CUT_ROOT", root)
+            .status()
+            .unwrap();
+        assert_eq!(cut.code(), Some(72));
+        let increment = root.join("increment");
+        assert!(!increment.exists());
+        let receipt = project.write_ref_delta(&main, &base, &increment).unwrap();
+        let original = fs::read(&increment).unwrap();
+        assert!(project.write_ref_delta(&main, &base, &increment).is_err());
+        assert_eq!(fs::read(&increment).unwrap(), original);
+        let full = root.join("full");
+        project.write_ref_bundle(&main, &full).unwrap();
+        let expanded = root.join("expanded");
+        assert_eq!(
+            expand(&base, &increment, &expanded).unwrap().target_digest,
+            receipt.target_digest,
+        );
+        assert_eq!(fs::read(full).unwrap(), fs::read(expanded).unwrap());
     }
 }

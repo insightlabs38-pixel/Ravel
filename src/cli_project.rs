@@ -117,6 +117,14 @@ pub(super) enum ProjectCommand {
         #[arg(long)]
         into: PathBuf,
     },
+    /// Export a thin increment directly from this Project's published refs.
+    BundleDeltaLive {
+        base: PathBuf,
+        #[arg(long, default_value = "main")]
+        primary: ravel::refs::BranchName,
+        #[arg(long)]
+        into: PathBuf,
+    },
     /// Reconstruct an exact full backup file from its base and increment.
     ExpandBundle {
         base: PathBuf,
@@ -320,18 +328,7 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
         _ => None,
     };
     if let Some(receipt) = delta_receipt {
-        return if cli.json {
-            writeln!(out, "{}", json!({"schema":1,"delta":receipt}))
-        } else {
-            writeln!(
-                out,
-                "Project {}: {} reused spans, {} target bytes ({}).",
-                receipt.project,
-                receipt.reused_segments,
-                receipt.target_bytes,
-                receipt.target_digest
-            )
-        };
+        return print_delta(cli, &mut out, &receipt);
     }
     let project = project_at(&at)?;
     match command {
@@ -556,6 +553,14 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
             let receipt = project.write_snapshot_bundle(snapshot, into)?;
             print_exchange(cli, &mut out, &receipt)
         }
+        ProjectCommand::BundleDeltaLive {
+            base,
+            primary,
+            into,
+        } => {
+            let receipt = project.write_ref_delta(primary, base, into)?;
+            print_delta(cli, &mut out, &receipt)
+        }
         ProjectCommand::BundleRefs { primary, into } => {
             let receipt = project.write_ref_bundle(primary, into)?;
             print_exchange(cli, &mut out, &receipt)
@@ -705,6 +710,22 @@ fn components(out: &mut impl Write, rows: &[ComponentStatus]) -> io::Result<()> 
 
 fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message)
+}
+
+fn print_delta(
+    cli: &crate::Cli,
+    out: &mut impl Write,
+    receipt: &ravel::project_exchange::delta::DeltaReceipt,
+) -> io::Result<()> {
+    if cli.json {
+        writeln!(out, "{}", json!({"schema":1,"delta":receipt}))
+    } else {
+        writeln!(
+            out,
+            "Project {}: {} reused spans, {} target bytes ({}).",
+            receipt.project, receipt.reused_segments, receipt.target_bytes, receipt.target_digest
+        )
+    }
 }
 
 fn print_exchange(

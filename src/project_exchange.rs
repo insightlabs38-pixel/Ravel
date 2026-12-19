@@ -2,6 +2,7 @@
 //! No workstation paths, runtime runs, or uncommitted bytes enter the archive.
 use crate::{
     bundle::{self, HashReader, HashWriter},
+    format::Kind,
     history::load_commit,
     object::ObjectId,
     project::{METADATA, ManifestVersion, Project},
@@ -127,6 +128,29 @@ impl Project {
         primary: &BranchName,
         into: &Path,
     ) -> io::Result<ProjectExchangeReceipt> {
+        self.with_archive_refs(primary, |input, bindings| {
+            write_bundle(input, bindings, into)
+        })
+    }
+
+    /// Produce an increment directly from the exact published named refs.
+    /// A full target archive is never staged.
+    pub fn write_ref_delta(
+        &self,
+        primary: &BranchName,
+        base: &Path,
+        into: &Path,
+    ) -> io::Result<delta::DeltaReceipt> {
+        self.with_archive_refs(primary, |input, bindings| {
+            delta::create_live(input, bindings, base, into)
+        })
+    }
+
+    fn with_archive_refs<T>(
+        &self,
+        primary: &BranchName,
+        write: impl FnOnce(&Selection, &ArchiveBindings) -> io::Result<T>,
+    ) -> io::Result<T> {
         let (heads, (snapshots, manifests, bindings)) = self.exchange_ref_selection()?;
         let input = Selection {
             project: self.info().id,
@@ -138,33 +162,61 @@ impl Project {
             }),
         };
         input.head()?;
-        write_bundle(&input, &bindings, into)
+        write(&input, &bindings)
     }
 }
 
-fn write_bundle(
+type ArchiveBindings = BTreeMap<Uuid, (Uuid, std::path::PathBuf)>;
+
+trait ArchiveOutput {
+    fn literal(&mut self, pieces: &[&[u8]]) -> io::Result<()>;
+    fn records(
+        &mut self,
+        repository: Uuid,
+        repo: &Repository,
+        members: &BTreeMap<ObjectId, Kind>,
+        bytes: &mut u64,
+    ) -> io::Result<()>;
+}
+
+impl<W: Write> ArchiveOutput for HashWriter<W> {
+    fn literal(&mut self, pieces: &[&[u8]]) -> io::Result<()> {
+        for bytes in pieces {
+            self.write_all(bytes)?;
+        }
+        Ok(())
+    }
+
+    fn records(
+        &mut self,
+        _repository: Uuid,
+        repo: &Repository,
+        members: &BTreeMap<ObjectId, Kind>,
+        bytes: &mut u64,
+    ) -> io::Result<()> {
+        bundle::write_records(repo, members, self, bytes)
+    }
+}
+
+fn write_selection(
     input: &Selection,
-    bindings: &BTreeMap<Uuid, (Uuid, std::path::PathBuf)>,
-    into: &Path,
+    bindings: &ArchiveBindings,
+    out: &mut impl ArchiveOutput,
 ) -> io::Result<ProjectExchangeReceipt> {
     let repos = input.roots()?;
     let encoded = serde_json::to_vec(&input.header()?).map_err(io::Error::other)?;
     if encoded.len() > MAX_HEADER {
         return Err(invalid("Project exchange manifest exceeds its byte limit"));
     }
-    let parent = into
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let mut staging = tempfile::NamedTempFile::new_in(parent)?;
-    let mut out = HashWriter::new(staging.as_file_mut());
-    out.write_all(if input.refs.is_some() {
-        REF_MAGIC
-    } else {
-        MAGIC
-    })?;
-    out.write_all(&(encoded.len() as u32).to_le_bytes())?;
-    out.write_all(&encoded)?;
+    out.literal(&[
+        if input.refs.is_some() {
+            REF_MAGIC
+        } else {
+            MAGIC
+        },
+        &(encoded.len() as u32).to_le_bytes(),
+        &encoded,
+    ])?;
     let mut bytes = 0;
     let mut objects = 0;
     for (repository, group) in &repos {
@@ -175,17 +227,31 @@ fn write_bundle(
             &group.trees.keys().copied().collect::<Vec<_>>(),
         )?;
         objects = budget(objects, members.len())?;
-        out.write_all(repository.as_bytes())?;
-        out.write_all(&(members.len() as u32).to_le_bytes())?;
-        bundle::write_records(&repo, &members, &mut out, &mut bytes)?;
+        out.literal(&[repository.as_bytes(), &(members.len() as u32).to_le_bytes()])?;
+        out.records(*repository, &repo, &members, &mut bytes)?;
     }
+    input.receipt(repos.len(), objects, bytes)
+}
+
+fn write_bundle(
+    input: &Selection,
+    bindings: &ArchiveBindings,
+    into: &Path,
+) -> io::Result<ProjectExchangeReceipt> {
+    let parent = into
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut staging = tempfile::NamedTempFile::new_in(parent)?;
+    let mut out = HashWriter::new(staging.as_file_mut());
+    let receipt = write_selection(input, bindings, &mut out)?;
     let digest = out.hash.finalize();
     staging.as_file_mut().write_all(digest.as_bytes())?;
     staging.as_file().sync_all()?;
     staging.persist_noclobber(into).map_err(|e| e.error)?;
     #[cfg(unix)]
     File::open(parent)?.sync_all()?;
-    input.receipt(repos.len(), objects, bytes)
+    Ok(receipt)
 }
 
 pub fn restore_snapshot_bundle(

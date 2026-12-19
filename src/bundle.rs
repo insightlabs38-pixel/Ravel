@@ -236,25 +236,36 @@ pub(crate) fn write_records(
     output: &mut impl Write,
     total: &mut u64,
 ) -> io::Result<()> {
-    for (id, kind) in objects {
-        if *kind == Kind::Blob {
-            repo.pool().copy_framed_blob(*id, output, |len, output| {
-                add_budget(total, len)?;
-                record(output, *id, *kind, len)
-            })?;
-        } else {
-            let bytes = repo
-                .pool()
-                .get_metadata(*id, *kind)?
-                .canonical()
-                .map_err(io::Error::other)?;
-            let len = bytes.len() as u64;
-            add_budget(total, len)?;
-            record(output, *id, *kind, len)?;
-            output.write_all(&bytes)?;
-        }
+    for (&id, &kind) in objects {
+        write_record(repo, id, kind, output, total, |_, _| Ok(()))?;
     }
     Ok(())
+}
+
+pub(crate) fn write_record<W: Write>(
+    repo: &Repository,
+    id: ObjectId,
+    kind: Kind,
+    output: &mut W,
+    total: &mut u64,
+    begin: impl FnOnce(u64, &mut W) -> io::Result<()>,
+) -> io::Result<()> {
+    let header = |len, output: &mut W| {
+        add_budget(total, len)?;
+        begin(len, output)?;
+        record(output, id, kind, len)
+    };
+    if kind == Kind::Blob {
+        repo.pool().copy_framed_blob(id, output, header)
+    } else {
+        let bytes = repo
+            .pool()
+            .get_metadata(id, kind)?
+            .canonical()
+            .map_err(io::Error::other)?;
+        header(bytes.len() as u64, output)?;
+        output.write_all(&bytes)
+    }
 }
 
 pub(crate) fn read_records(

@@ -1762,6 +1762,83 @@ fn exact_project_backup_delta_reconstructs_and_restores_new_refs_without_source(
     project
         .fork_snapshot(&"kept".parse().unwrap(), &first.parse().unwrap())
         .unwrap();
+    let live = root.join("live.delta");
+    let live_cli = cli(
+        &source,
+        &[
+            "project",
+            "bundle-delta-live",
+            base.to_str().unwrap(),
+            "--into",
+            live.to_str().unwrap(),
+        ],
+    );
+    let live_bytes = fs::metadata(&live).unwrap().len();
+    let live_receipt = &live_cli["delta"];
+    assert!(live_receipt["reused_bytes"].as_u64().unwrap() >= 1 << 20);
+    assert!(!root.join("target.ravel").exists());
+    let repeat_live = root.join("repeat-live.delta");
+    project.write_ref_delta(&main, &base, &repeat_live).unwrap();
+    assert_eq!(fs::read(&live).unwrap(), fs::read(&repeat_live).unwrap());
+
+    let wrong_path = directory(root, "wrong-project");
+    let wrong = Project::initialize(&wrong_path, "other").unwrap();
+    add(&wrong, &app, "app");
+    cli(&wrong_path, &["project", "snapshot", "create"]);
+    let wrong_base = root.join("wrong-base.ravel");
+    wrong.write_ref_bundle(&main, &wrong_base).unwrap();
+    let refused = root.join("refused-live.delta");
+    let err = project
+        .write_ref_delta(&main, &wrong_base, &refused)
+        .unwrap_err();
+    assert!(err.to_string().contains("same logical Project"));
+    assert!(!refused.exists());
+
+    let corrupt_base = root.join("corrupt-base.ravel");
+    let mut base_bytes = fs::read(&base).unwrap();
+    *base_bytes.last_mut().unwrap() ^= 1;
+    fs::write(&corrupt_base, base_bytes).unwrap();
+    assert!(
+        project
+            .write_ref_delta(&main, &corrupt_base, &refused)
+            .is_err()
+    );
+    assert!(!refused.exists());
+
+    let stable = b"library is unchanged across both backup revisions";
+    // A backup footer can be internally consistent while a selected Blob
+    // disagrees with its exact live record. Do not borrow any such bytes.
+    let mut inconsistent = fs::read(&base).unwrap();
+    let pos = inconsistent
+        .windows(stable.len())
+        .position(|value| value == stable)
+        .unwrap();
+    inconsistent[pos] ^= 1;
+    let end = inconsistent.len() - 32;
+    let footer = blake3::hash(&inconsistent[..end]);
+    inconsistent[end..].copy_from_slice(footer.as_bytes());
+    fs::write(&corrupt_base, inconsistent).unwrap();
+    let err = project
+        .write_ref_delta(&main, &corrupt_base, &refused)
+        .unwrap_err();
+    assert!(err.to_string().contains("record disagrees"));
+    assert!(!refused.exists());
+    let unchanged = lib
+        .pool()
+        .put_blob(stable.as_slice(), stable.len() as u64)
+        .unwrap()
+        .to_string();
+    let object = lib_path
+        .join(".ravel/pool/objects")
+        .join(&unchanged[..2])
+        .join(&unchanged[2..]);
+    let original = fs::read(&object).unwrap();
+    let mut corrupt = original.clone();
+    *corrupt.last_mut().unwrap() ^= 1;
+    fs::write(&object, corrupt).unwrap();
+    assert!(project.write_ref_delta(&main, &base, &refused).is_err());
+    assert!(!refused.exists());
+    fs::write(&object, original).unwrap();
     let target = root.join("target.ravel");
     let expected = project.write_ref_bundle(&main, &target).unwrap();
     let expected_bytes = fs::read(&target).unwrap();
@@ -1777,6 +1854,16 @@ fn exact_project_backup_delta_reconstructs_and_restores_new_refs_without_source(
             delta.to_str().unwrap(),
         ],
     );
+    assert_eq!(
+        live_receipt["target_digest"],
+        receipt["delta"]["target_digest"]
+    );
+    assert_eq!(
+        live_receipt["target_bytes"],
+        receipt["delta"]["target_bytes"]
+    );
+    eprintln!("direct live increment: {live_bytes} bytes");
+    assert!(live_bytes * 20 < expected_bytes.len() as u64);
     let delta_bytes = fs::read(&delta).unwrap();
     eprintln!(
         "project backup delta: full={} increment={}",
@@ -1849,6 +1936,9 @@ fn exact_project_backup_delta_reconstructs_and_restores_new_refs_without_source(
     assert_eq!(fs::read(&reconstructed).unwrap(), expected_bytes);
     assert!(ravel::project_exchange::delta::expand(&base, &delta, &reconstructed).is_err());
     assert_eq!(fs::read(&reconstructed).unwrap(), expected_bytes);
+    let live_expanded = root.join("live-expanded.ravel");
+    ravel::project_exchange::delta::expand(&base, &live, &live_expanded).unwrap();
+    assert_eq!(fs::read(&live_expanded).unwrap(), expected_bytes);
     let dest = root.join("restored");
     let actual = ravel::project_exchange::restore_ref_bundle(&reconstructed, &dest).unwrap();
     assert_eq!(actual.refs, expected.refs);

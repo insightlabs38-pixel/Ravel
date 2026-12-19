@@ -171,8 +171,9 @@ cmp "$assets/footer" "$home/rollout-footer"
 
 
 "$binary" --at "$project" project snapshot fork old --from "$baseline" >/dev/null
+"$binary" --at "$project" project bundle-delta-live "$home/base.ravel" --into "$home/target.delta" >/dev/null
+test ! -e "$home/target.ravel"
 "$binary" --at "$project" project bundle-refs --into "$home/target.ravel" >/dev/null
-"$binary" project bundle-delta "$home/base.ravel" "$home/target.ravel" --into "$home/target.delta" >/dev/null
 mv "$home/target.ravel" "$home/target-away"
 mv "$app" "$home/source-away"
 mv "$assets" "$home/assets-away"
