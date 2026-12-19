@@ -201,20 +201,36 @@ impl LoosePool {
         &self,
         write: impl FnOnce(&mut RecordPopulation<'_>) -> io::Result<T>,
     ) -> io::Result<T> {
+        let (value, touched) = self.collect_private_population(write)?;
+        self.sync_private_population(&touched)?;
+        Ok(value)
+    }
+
+    /// Collect barriers for an exclusively provisioned private pool. The
+    /// caller must complete the union of every worker's directory barriers
+    /// before publishing any root. Payload barriers remain in the writer.
+    pub(crate) fn collect_private_population<T>(
+        &self,
+        write: impl FnOnce(&mut RecordPopulation<'_>) -> io::Result<T>,
+    ) -> io::Result<(T, Box<[bool; 256]>)> {
         let mut population = RecordPopulation {
             pool: self,
             publication: Publication::Provisional(Box::new([false; 256])),
         };
         let value = write(&mut population)?;
-        if let Publication::Provisional(touched) = population.publication {
-            for (n, present) in touched.iter().enumerate() {
-                if *present {
-                    sync_dir(&self.objects.join(format!("{n:02x}")))?;
-                }
+        let Publication::Provisional(touched) = population.publication else {
+            return invalid("private writer lost its directory barrier state");
+        };
+        Ok((value, touched))
+    }
+
+    pub(crate) fn sync_private_population(&self, touched: &[bool; 256]) -> io::Result<()> {
+        for (n, present) in touched.iter().enumerate() {
+            if *present {
+                sync_dir(&self.objects.join(format!("{n:02x}")))?;
             }
-            sync_dir(&self.objects)?;
         }
-        Ok(value)
+        sync_dir(&self.objects)
     }
 
     /// Stream a raw Blob, verify the bytes written, and publish without replacing.

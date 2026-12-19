@@ -299,9 +299,8 @@ pub fn restore_refs(input: &Path, into: &Path) -> io::Result<RepositoryArchive> 
         |target| {
             let mut bytes = 0;
             Repository::initialize_bundle_restore(target, Some(header.repository), |repo| {
-                let actual = repo.pool().populate_provisional(|population| {
-                    bundle::read_records_into(population, count, &mut reader, &mut bytes)
-                })?;
+                let actual =
+                    bundle::read_private_records(repo.pool(), count, &mut reader, &mut bytes)?;
                 let footer = read::<32>(&mut reader.source)?;
                 if reader.hash.finalize().as_bytes() != &footer
                     || reader.source.read(&mut [0])? != 0

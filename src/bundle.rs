@@ -498,9 +498,7 @@ fn ingest(
     };
     let mut total = 0;
     let received = if provisional {
-        repo.pool().populate_provisional(|population| {
-            read_records_into(population, count, &mut reader, &mut total)
-        })?
+        read_private_records(repo.pool(), count, &mut reader, &mut total)?
     } else {
         read_records_into(
             &mut repo.pool().record_population(),
@@ -577,6 +575,17 @@ pub(crate) fn read_records_into(
     reader: &mut impl Read,
     total: &mut u64,
 ) -> io::Result<BTreeMap<ObjectId, Kind>> {
+    read_record_inventory(count, reader, total, |reader, id, kind, len| {
+        write_bundle_record(into, reader, id, kind, len)
+    })
+}
+
+fn read_record_inventory<R: Read>(
+    count: usize,
+    reader: &mut R,
+    total: &mut u64,
+    mut store: impl FnMut(&mut R, ObjectId, Kind, u64) -> io::Result<()>,
+) -> io::Result<BTreeMap<ObjectId, Kind>> {
     if count == 0 || count > MAX_COUNT {
         return Err(invalid("bundle object count exceeds bounds"));
     }
@@ -592,28 +601,178 @@ pub(crate) fn read_records_into(
         last = Some(id);
         received.insert(id, kind);
         add_budget(total, len)?;
-        let stored = if kind == Kind::Blob {
-            into.put_blob((&mut *reader).take(len), len, id)?
-        } else {
-            if len > MAX_METADATA {
-                return Err(invalid("bundle metadata exceeds decoded limit"));
-            }
-            let mut data = vec![0; len as usize];
-            reader.read_exact(&mut data)?;
-            let item = MetadataObject::decode(kind, &data).map_err(io::Error::other)?;
-            if item.canonical().map_err(io::Error::other)? != data {
-                return Err(invalid("bundle metadata is not canonical"));
-            }
-            into.put_metadata(&item, id)?
-        };
-        if stored != id {
-            return Err(invalid(
-                "bundle object bytes do not match the declared identity",
-            ));
-        }
+        store(reader, id, kind, len)?;
     }
     Ok(received)
 }
+
+fn write_bundle_record(
+    into: &mut RecordPopulation<'_>,
+    reader: &mut impl Read,
+    id: ObjectId,
+    kind: Kind,
+    len: u64,
+) -> io::Result<()> {
+    let stored = if kind == Kind::Blob {
+        into.put_blob((&mut *reader).take(len), len, id)?
+    } else {
+        if len > MAX_METADATA {
+            return Err(invalid("bundle metadata exceeds decoded limit"));
+        }
+        let mut data = vec![0; len as usize];
+        reader.read_exact(&mut data)?;
+        write_bundle_metadata(into, id, kind, &data)?
+    };
+    verify_stored_bundle_id(stored, id)
+}
+
+fn write_bundle_metadata(
+    into: &mut RecordPopulation<'_>,
+    id: ObjectId,
+    kind: Kind,
+    data: &[u8],
+) -> io::Result<ObjectId> {
+    let item = MetadataObject::decode(kind, data).map_err(io::Error::other)?;
+    if item.canonical().map_err(io::Error::other)? != data {
+        return Err(invalid("bundle metadata is not canonical"));
+    }
+    into.put_metadata(&item, id)
+}
+
+fn verify_stored_bundle_id(stored: ObjectId, id: ObjectId) -> io::Result<()> {
+    if stored != id {
+        return Err(invalid(
+            "bundle object bytes do not match the declared identity",
+        ));
+    }
+    Ok(())
+}
+
+struct BufferedBundleRecord {
+    id: ObjectId,
+    kind: Kind,
+    bytes: Vec<u8>,
+}
+
+/// Exclusively for an unpublished, newly allocated destination pool.
+/// The caller still verifies the footer and exact closure before activation.
+pub(crate) fn read_private_records(
+    pool: &crate::pool::LoosePool,
+    count: usize,
+    reader: &mut impl Read,
+    total: &mut u64,
+) -> io::Result<BTreeMap<ObjectId, Kind>> {
+    if count == 0 || count > MAX_COUNT {
+        return Err(invalid("bundle object count exceeds bounds"));
+    }
+    let workers = std::thread::available_parallelism()
+        .map_or(0, |n| usize::from(n) - 1)
+        .min(4);
+    if count < 512 || workers < 2 {
+        return pool.populate_provisional(|p| read_records_into(p, count, reader, total));
+    }
+    read_private_records_parallel(pool, count, reader, total, workers)
+}
+
+fn read_private_records_parallel(
+    pool: &crate::pool::LoosePool,
+    count: usize,
+    reader: &mut impl Read,
+    total: &mut u64,
+    workers: usize,
+) -> io::Result<BTreeMap<ObjectId, Kind>> {
+    use std::sync::mpsc::sync_channel;
+    const MAX_BUFFERED: u64 = 64 << 10;
+    const QUEUE: usize = 4;
+    std::thread::scope(|scope| {
+        let mut lanes = Vec::with_capacity(workers);
+        let mut jobs = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            let (send, consume) = sync_channel::<BufferedBundleRecord>(QUEUE);
+            let writer = std::thread::Builder::new()
+                .name("ravel-bundle-populate".into())
+                .spawn_scoped(scope, move || {
+                    pool.collect_private_population(|population| {
+                        while let Ok(record) = consume.recv() {
+                            let stored = if record.kind == Kind::Blob {
+                                population.put_blob(
+                                    record.bytes.as_slice(),
+                                    record.bytes.len() as u64,
+                                    record.id,
+                                )?
+                            } else {
+                                write_bundle_metadata(
+                                    population,
+                                    record.id,
+                                    record.kind,
+                                    &record.bytes,
+                                )?
+                            };
+                            verify_stored_bundle_id(stored, record.id)?;
+                        }
+                        Ok(())
+                    })
+                });
+            if let Ok(job) = writer {
+                jobs.push(job);
+                lanes.push(Some(send));
+            } else {
+                // A host thread limit need not make a valid archive unusable.
+                lanes.push(None);
+            }
+        }
+        let mut position = 0;
+        let parsed = pool.collect_private_population(|foreground| {
+            read_record_inventory(count, reader, total, |reader, id, kind, len| {
+                // Wire order groups object IDs by physical shard. Round-robin
+                // actual records rather than serializing on each shard run.
+                let lane = lanes[position].as_ref();
+                position = (position + 1) % workers;
+                if let Some(lane) = lane.filter(|_| len <= MAX_BUFFERED) {
+                    let mut bytes = vec![0; len as usize];
+                    reader.read_exact(&mut bytes)?;
+                    lane.send(BufferedBundleRecord { id, kind, bytes })
+                        .map_err(|_| {
+                            invalid("private bundle worker stopped before installing a record")
+                        })
+                } else {
+                    write_bundle_record(foreground, reader, id, kind, len)
+                }
+            })
+        });
+        // Always close queues and join, including parser failure. No worker
+        // can still mutate the private pool after the caller sees any result.
+        drop(lanes);
+        let mut worker_error = None;
+        let mut union = [false; 256];
+        for job in jobs {
+            let result = job
+                .join()
+                .map_err(|_| io::Error::other("private bundle worker failed"))
+                .and_then(|result| result);
+            match result {
+                Ok(((), touched)) => {
+                    for (slot, seen) in union.iter_mut().zip(touched.iter()) {
+                        *slot |= *seen;
+                    }
+                }
+                Err(error) => {
+                    worker_error.get_or_insert(error);
+                }
+            }
+        }
+        if let Some(error) = worker_error {
+            return Err(error);
+        }
+        let (records, touched) = parsed?;
+        for (slot, seen) in union.iter_mut().zip(touched.iter()) {
+            *slot |= *seen;
+        }
+        pool.sync_private_population(&union)?;
+        Ok(records)
+    })
+}
+
 fn closure(repo: &Repository, start: ObjectId) -> io::Result<BTreeMap<ObjectId, Kind>> {
     closure_many(repo, &[start])
 }
@@ -1335,5 +1494,141 @@ mod compact_bundle_tests {
             #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             assert!(!destination.exists(), "{name}");
         }
+    }
+}
+
+#[cfg(test)]
+mod parallel_ingest_tests {
+    use super::*;
+    use crate::{format::Identity, object::blob_id};
+
+    #[test]
+    fn parallel_ingest_joins_buffered_and_streamed_records_and_refuses_wrong_bytes() {
+        let t = tempfile::tempdir().unwrap();
+        let intact = t.path().join("intact");
+        let refuse = t.path().join("refuse");
+        fs::create_dir(&intact).unwrap();
+        fs::create_dir(&refuse).unwrap();
+        let good_pool = crate::pool::LoosePool::open(&intact).unwrap();
+        let bad_pool = crate::pool::LoosePool::open(&refuse).unwrap();
+        let mut bodies = BTreeMap::new();
+        for n in 0..520 {
+            let bytes = format!("queued exact record {n}").into_bytes();
+            bodies.insert(blob_id(&bytes), (Kind::Blob, bytes));
+        }
+        let large = vec![7; 1 << 20];
+        bodies.insert(blob_id(&large), (Kind::Blob, large));
+        let tree = MetadataObject::Tree(Vec::new());
+        bodies.insert(tree.id().unwrap(), (Kind::Tree, tree.canonical().unwrap()));
+        let mut encoded = Vec::new();
+        let mut wrong_byte = None;
+        for (&id, (kind, bytes)) in &bodies {
+            record(&mut encoded, id, *kind, bytes.len() as u64).unwrap();
+            if *kind == Kind::Blob && bytes.len() < 1024 {
+                wrong_byte = Some(encoded.len());
+            }
+            encoded.extend_from_slice(bytes);
+        }
+        let expected: BTreeMap<_, _> = bodies.iter().map(|(&id, (kind, _))| (id, *kind)).collect();
+        let mut total = 0;
+        let objects = read_private_records_parallel(
+            &good_pool,
+            bodies.len(),
+            &mut encoded.as_slice(),
+            &mut total,
+            4,
+        )
+        .unwrap();
+        assert_eq!(objects, expected);
+        assert_eq!(
+            total,
+            bodies
+                .values()
+                .map(|(_, bytes)| bytes.len() as u64)
+                .sum::<u64>()
+        );
+        for (&id, (kind, _)) in &bodies {
+            if *kind == Kind::Blob {
+                good_pool.verify_blob(id).unwrap();
+            } else {
+                good_pool.get_metadata(id, *kind).unwrap();
+            }
+        }
+        encoded[wrong_byte.unwrap()] ^= 1;
+        assert!(
+            read_private_records_parallel(
+                &bad_pool,
+                bodies.len(),
+                &mut encoded.as_slice(),
+                &mut 0,
+                4
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn wide_compact_restore_keeps_exact_receipt_and_never_publishes_a_damaged_frame() {
+        let t = tempfile::tempdir().unwrap();
+        let source = t.path().join("source");
+        fs::create_dir(&source).unwrap();
+        let repo = Repository::initialize(&source).unwrap();
+        let mut files = Vec::new();
+        for n in 0..515 {
+            let name = format!("file-{n:04}");
+            fs::write(source.join(&name), name.as_bytes()).unwrap();
+            files.push(name.parse().unwrap());
+        }
+        fs::write(source.join("large"), vec![46; 1 << 20]).unwrap();
+        files.push("large".parse().unwrap());
+        repo.stage_files(files).unwrap();
+        let branch = "main".parse().unwrap();
+        let head = repo
+            .commit_staged(
+                &branch,
+                Identity {
+                    name: b"A".to_vec(),
+                    email: b"a@example.test".to_vec(),
+                    seconds: 2,
+                    offset_minutes: 0,
+                },
+                b"wide content".to_vec(),
+            )
+            .unwrap();
+        let input = t.path().join("full.bundle");
+        let receipt = repo
+            .write_compact_bundle_from(&Revision::Commit(head), None, &input)
+            .unwrap();
+        let cut = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "bundle::restore_publication_tests::restore_cut_child",
+            ])
+            .env("RAVEL_TEST_BUNDLE_DIR", t.path())
+            .env("RAVEL_TEST_BUNDLE_CUT", "before-ready")
+            .status()
+            .unwrap();
+        assert_eq!(cut.code(), Some(81));
+        let cut_destination = t.path().join("cut-destination");
+        assert!(Repository::open(&cut_destination).is_err());
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        assert!(!cut_destination.exists());
+        let recovered = t.path().join("recovered");
+        let result = restore(&input, &recovered).unwrap();
+        assert_eq!(result.objects, 518);
+        assert_eq!(result.objects, receipt.objects);
+        assert_eq!(result.payload_bytes, receipt.payload_bytes);
+        let local = Repository::open(&recovered).unwrap();
+        assert_eq!(local.read_branch(&branch).unwrap(), Some(head));
+        assert_eq!(local.verify(true).unwrap().objects.blobs, 516);
+        let mut bytes = fs::read(&input).unwrap();
+        bytes.pop().unwrap();
+        let damaged = t.path().join("damaged");
+        fs::write(&damaged, bytes).unwrap();
+        let refused = t.path().join("refused");
+        assert!(restore(&damaged, &refused).is_err());
+        assert!(Repository::open(&refused).is_err());
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        assert!(!refused.exists());
     }
 }
