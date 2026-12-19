@@ -1,6 +1,6 @@
 # Ravel execution state
 
-## Checkpoint: 19 December 2026, 15:00 UTC
+## Checkpoint: 19 December 2026, 15:24 UTC
 
 - Code Olympics Endurance development ends **21 December 18:00 UTC**. Work in `develop` with one source writer. Leave earlier hosted runs and `main` alone. Releases, tags, and submission remain owner-controlled. ZeroS3 stays paused.
 - The approved H12 directive supplements v2.2. Finish original implementation, research and qualification ahead of X1–X6. Public README and guides belong to the release phase; operational help and engineering evidence stay current.
@@ -16,6 +16,9 @@
 
 ## Exact evidence
 
+- Scoped cache diagnostics preserve trust/replay/fresh-validation rules. Six rotated three-arm groups per input case kept all artifacts exact and replayed 5/3/0 tasks; the read-only report recorded 0/2/5 opt-in misses. Reports do not wait for an unrelated runtime DB writer. [Reproduction and scope](subsystems/ci/ISOLATED_DAG.md#inspecting-reuse-decisions).
+- The mixed Project rollout switches native static and pinned Docker routes together. [OCI at 54dcf7e](https://github.com/insightlabs38-pixel/Ravel/actions/runs/50502685147/job/155829300429) passed both old-route survival on failed rollout, viable preflight, healthy switch, eventual retirement and restart rollback.
+
 - Unix same-pack positional verification at `43e0731` reduced p99 164→107 µs in eight controlled warm pairs while retaining the serial path and all identity checks. Exact native matrices and S3 passed.
 - `6a8d2a8` divides one frozen file by exact checked hunks, with optional whole-file picks. Both Changes are created atomically; real 242-commit import with edits to a 369-line file split and rejoined to the exact full tree while refs, index, and original source stayed unchanged. Focused Linux/stack and all four native platforms passed; actual Windows partition and process-cut cases ran.
 - `62ea731` signed portable action sets: six rotated real four-GCC-lane plus GNU ar pairs per case, absent producer, exact intermediate and final IDs. Equal inputs replayed five actions (3.99 s → 38 ms CPU); one edit replayed three; four edits replayed none. [Signing job](https://github.com/insightlabs38-pixel/Ravel/actions/runs/50497639210/job/155813724172) ran disagreement and donor-removed tests; CI, OCI and all four native platforms passed.
@@ -29,5 +32,5 @@
 
 ## Next
 
-- Qualify mixed Project rollouts and the bounded S3 output-buffer experiment. Optional warm packaging retained one dependency cache and reproduced both known private archives byte-for-byte.
+- Next: original worktree topology and wide S3 controls, then a meaningful combined check and current private package. The 256 KiB S3 output-buffer prototype was held; optional warm packaging reproduced both known private archives byte-for-byte.
 - Continue original storage lifecycle, portability and backup depth before X1–X6. No unrelated ref promotion. Use `bash scripts/qualify-local.sh --full` for combined Linux and `bash scripts/package-local.sh REV NEW_ARCHIVE.tar.gz full` for an exact private candidate.

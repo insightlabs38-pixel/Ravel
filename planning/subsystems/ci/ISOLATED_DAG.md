@@ -125,3 +125,32 @@ disagreeing producer artifacts and refusal beyond 16 selected capsules.
 [Rotated receipts](../../research/ci/PORTABLE_ACTION_SET_EXT4.csv),
 [build pin](../../research/ci/PORTABLE_ACTION_SET_EXT4.meta) and
 [reproducer](../../../scripts/project-capsule-holdout.py) (`--all-actions`).
+
+## Inspecting reuse decisions
+
+Add `--host-cache-observe` to an isolated trusted-host Run using
+`--host-cache-scope`, then read its observations with
+`ravel pipeline cache-report RUN --project --json` (omit `--project` for
+a standalone repository). Replays use the Run's existing provenance.
+Fresh attempts can report no matching evidence, conflicting evidence,
+unverified output, an unavailable donor/action, or an action/evidence change
+between checks. A task that did not opt into deterministic reuse is
+reported separately. Blocked, never-started or unrecorded tasks are not
+guessed.
+
+Miss recording is opt-in. It writes one separate batch if there are misses
+and does not wait for an unrelated SQLite writer. A lost observation or
+empty report is not proof the task ran, qualified or hit the cache; use the
+original Run and artifact receipts for those decisions. Viewing the report
+opens the runtime database read-only. This does not change any cache key,
+trusted signer, fresh-validation requirement or replay eligibility.
+
+The final three-arm holdout used the incumbent plus one optimized candidate
+with observation off/on, six rotated groups each for unchanged inputs, one
+changed compiler lane, and all four changed lanes. After the original
+producer was removed, all three arms had exactly 5/3/0 replays and identical
+intermediate/archive artifact IDs. Opt-in reports correctly had 0/2/5 miss
+rows; disabled reports had none. Timing varied considerably with order and
+host load; there is no speed claim. [Raw rows](../../research/ci/ISOLATED_CACHE_REPORT_EXT4.csv)
+and [binary/host record](../../research/ci/ISOLATED_CACHE_REPORT_EXT4.meta);
+rerun `python3 scripts/cache-report-holdout.py OLD_RAVEL NEW_RAVEL EXT4_ROOT`.

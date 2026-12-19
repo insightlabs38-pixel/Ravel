@@ -33,6 +33,8 @@ pub struct RunStore {
     root: PathBuf,
     read_only_runtime: bool,
     #[cfg(unix)]
+    pub(crate) observe_isolated_cache: bool,
+    #[cfg(unix)]
     pub(crate) cache_donor: Option<(Uuid, Box<RunStore>)>,
     #[cfg(all(unix, feature = "signing"))]
     pub(crate) cache_capsules: Option<crate::signing::ActionDonors>,
@@ -75,6 +77,65 @@ pub struct CapsuleReplayProof {
     pub signer: String,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IsolatedCacheMiss {
+    TaskNotOptedIn,
+    ActionUnavailable,
+    NoMatchingEvidence,
+    ConflictingEvidence,
+    UnverifiedArtifact,
+    DonorUnavailable,
+    ActionChanged,
+    EvidenceChanged,
+}
+
+impl IsolatedCacheMiss {
+    const ALL: [Self; 8] = [
+        Self::TaskNotOptedIn,
+        Self::ActionUnavailable,
+        Self::NoMatchingEvidence,
+        Self::ConflictingEvidence,
+        Self::UnverifiedArtifact,
+        Self::DonorUnavailable,
+        Self::ActionChanged,
+        Self::EvidenceChanged,
+    ];
+
+    pub(crate) fn code(self) -> &'static str {
+        match self {
+            Self::TaskNotOptedIn => "task_not_opted_in",
+            Self::ActionUnavailable => "action_unavailable",
+            Self::NoMatchingEvidence => "no_matching_evidence",
+            Self::ConflictingEvidence => "conflicting_evidence",
+            Self::UnverifiedArtifact => "unverified_artifact",
+            Self::DonorUnavailable => "donor_unavailable",
+            Self::ActionChanged => "action_changed",
+            Self::EvidenceChanged => "evidence_changed",
+        }
+    }
+}
+
+impl std::fmt::Display for IsolatedCacheMiss {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.code())
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct IsolatedCacheMissReceipt {
+    pub task: String,
+    pub reason: IsolatedCacheMiss,
+}
+
+#[derive(Debug, Serialize)]
+pub struct IsolatedCacheReport {
+    pub run: Uuid,
+    pub state: String,
+    pub replays: Vec<TaskReplay>,
+    pub misses: Vec<IsolatedCacheMissReceipt>,
+}
+
 #[derive(Debug, Serialize)]
 pub struct AttemptReceipt {
     pub task: String,
@@ -99,6 +160,8 @@ impl RunStore {
         let store = Self {
             root,
             read_only_runtime: false,
+            #[cfg(unix)]
+            observe_isolated_cache: false,
             #[cfg(unix)]
             cache_donor: None,
             #[cfg(all(unix, feature = "signing"))]
@@ -150,10 +213,12 @@ impl RunStore {
         }
         Ok(store)
     }
-    pub(crate) fn open_read_only(metadata: &Path) -> io::Result<Self> {
+    pub fn open_read_only(metadata: &Path) -> io::Result<Self> {
         let store = Self {
             root: metadata.join("runtime"),
             read_only_runtime: true,
+            #[cfg(unix)]
+            observe_isolated_cache: false,
             #[cfg(unix)]
             cache_donor: None,
             #[cfg(all(unix, feature = "signing"))]
@@ -163,6 +228,13 @@ impl RunStore {
             return Err(invalid("read-only runtime schema is unsupported"));
         }
         Ok(store)
+    }
+
+    /// Collect best-effort diagnostics for isolated host cache Runs only.
+    #[cfg(unix)]
+    pub fn with_isolated_cache_observations(mut self) -> Self {
+        self.observe_isolated_cache = true;
+        self
     }
 
     #[cfg(unix)]
@@ -484,6 +556,51 @@ impl RunStore {
             attempts,
         })
     }
+    /// Read optional isolated host cache observations. This side table is
+    /// deliberately outside the Run receipt used for validation authority.
+    pub fn isolated_cache_report(&self, id: Uuid) -> io::Result<IsolatedCacheReport> {
+        let run = self.receipt(id)?;
+        let db = self.connection()?;
+        let exists = db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_schema
+              WHERE type='table' AND name='isolated_cache_misses')",
+                [],
+                |row| row.get::<_, bool>(0),
+            )
+            .map_err(sql_error)?;
+        let mut misses = Vec::new();
+        if exists {
+            let mut statement = db.prepare(
+                "SELECT task,reason FROM isolated_cache_misses WHERE run=?1 ORDER BY task LIMIT 257"
+            ).map_err(sql_error)?;
+            let mut rows = statement.query([id.to_string()]).map_err(sql_error)?;
+            while let Some(row) = rows.next().map_err(sql_error)? {
+                if misses.len() == 256 {
+                    return Err(invalid("isolated cache report exceeds task bound"));
+                }
+                let task: String = row.get(0).map_err(sql_error)?;
+                if !run.attempts.iter().any(|attempt| attempt.task == task) {
+                    return Err(invalid(
+                        "isolated cache observation refers to an unknown task",
+                    ));
+                }
+                let code: String = row.get(1).map_err(sql_error)?;
+                let reason = IsolatedCacheMiss::ALL
+                    .into_iter()
+                    .find(|item| item.code() == code)
+                    .ok_or_else(|| invalid("unrecognized isolated cache observation reason"))?;
+                misses.push(IsolatedCacheMissReceipt { task, reason });
+            }
+        }
+        Ok(IsolatedCacheReport {
+            run: id,
+            state: run.state,
+            replays: run.task_replays,
+            misses,
+        })
+    }
+
     pub fn recent(&self, limit: usize) -> io::Result<Vec<RunReceipt>> {
         if limit > 100 {
             return Err(invalid("Run listing limit cannot exceed 100"));

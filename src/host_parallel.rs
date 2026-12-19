@@ -8,8 +8,8 @@ use crate::{
     object::ObjectId,
     oci::{self, Docker},
     pipeline::{Pipeline, PipelinePlan, Task},
-    run_store::{IMPACT_SKIP_REASON, RunStore},
-    task_cache::{self, CacheHit},
+    run_store::{IMPACT_SKIP_REASON, IsolatedCacheMiss as Miss, RunStore},
+    task_cache::{self, CacheHit, Lookup},
 };
 use cap_std::{ambient_authority, fs::Dir};
 use std::{
@@ -42,7 +42,7 @@ pub(crate) struct Options<'a> {
 }
 
 enum WorkerReceipt {
-    Executed(Execution, TempDir, Option<ObjectId>),
+    Executed(Execution, TempDir, Option<ObjectId>, Option<Miss>),
     Reusable {
         key: ObjectId,
         hit: CacheHit,
@@ -81,7 +81,7 @@ pub(crate) fn schedule(
             "isolated scheduler provider does not match the pinned tasks",
         ));
     }
-    let db = store.connection()?;
+    let mut db = store.connection()?;
     if options.cache_scope.is_some() {
         task_cache::ensure(&db)?;
     }
@@ -169,6 +169,7 @@ pub(crate) fn schedule(
         let mut running = 0usize;
         let mut failed = false;
         let mut cancelled = false;
+        let mut misses = Vec::new();
         loop {
             let requested = store.cancellation_requested(id)?;
             cancelled |= requested;
@@ -283,6 +284,14 @@ pub(crate) fn schedule(
                         "isolated task graph did not make progress",
                     ));
                 }
+                if let Err(error) = task_cache::record_misses(&mut db, id, &misses) {
+                    // An optional diagnostic must not change Run authority,
+                    // task receipts or the outcome of otherwise valid work.
+                    eprintln!(
+                        "Could not save isolated cache observations: {}",
+                        error.to_string().escape_debug()
+                    );
+                }
                 return Ok(if cancelled {
                     Outcome::Cancelled
                 } else if failed {
@@ -337,7 +346,12 @@ pub(crate) fn schedule(
                             worker
                                 .execute_prepared(task, i, checkout)
                                 .map(|(outcome, checkout)| {
-                                    WorkerReceipt::Executed(outcome, checkout, None)
+                                    WorkerReceipt::Executed(
+                                        outcome,
+                                        checkout,
+                                        None,
+                                        Some(Miss::EvidenceChanged),
+                                    )
                                 })
                         }
                         Err(error) => return Err(error),
@@ -345,8 +359,13 @@ pub(crate) fn schedule(
                 }
                 result => result,
             };
+            if store.observe_isolated_cache {
+                if let Ok(WorkerReceipt::Executed(_, _, _, Some(reason))) = &result {
+                    misses.push((task.name.as_str(), *reason));
+                }
+            }
             match result {
-                Ok(WorkerReceipt::Executed((true, code, None), path, key)) => {
+                Ok(WorkerReceipt::Executed((true, code, None), path, key, _)) => {
                     match store.capture_outputs(id, task, path.path()) {
                         Ok(outputs) => {
                             if outputs.is_none() {
@@ -375,7 +394,7 @@ pub(crate) fn schedule(
                         }
                     }
                 }
-                Ok(WorkerReceipt::Executed((false, code, Some(reason)), _, _))
+                Ok(WorkerReceipt::Executed((false, code, Some(reason)), _, _, _))
                     if reason == "cancelled by request" =>
                 {
                     attempt(
@@ -390,7 +409,7 @@ pub(crate) fn schedule(
                     states[i] = TaskState::Failed;
                     cancelled = true;
                 }
-                Ok(WorkerReceipt::Executed((_, code, why), _, _)) => {
+                Ok(WorkerReceipt::Executed((_, code, why), _, _, _)) => {
                     attempt(
                         &db,
                         id,
@@ -475,9 +494,16 @@ impl WorkerContext<'_> {
             })
         };
         let key = key_for();
+        let mut miss = self.cache.map(|_| {
+            if task.deterministic_host_cache {
+                Miss::ActionUnavailable
+            } else {
+                Miss::TaskNotOptedIn
+            }
+        });
         if let Some(key) = key {
-            if let Some((hit, artifact)) = task_cache::lookup(self.store, key, &task.name)? {
-                if key_for() == Some(key) {
+            match task_cache::lookup(self.store, key, &task.name)? {
+                Lookup::Reusable(hit, artifact) if key_for() == Some(key) => {
                     return Ok(WorkerReceipt::Reusable {
                         key,
                         hit,
@@ -485,11 +511,13 @@ impl WorkerContext<'_> {
                         checkout,
                     });
                 }
+                Lookup::Reusable(_, _) => miss = Some(Miss::ActionChanged),
+                Lookup::NotReused(reason) => miss = Some(reason),
             }
         }
         let (execution, checkout) = self.execute_prepared(task, index, checkout)?;
         let stable = key.filter(|key| key_for() == Some(*key));
-        Ok(WorkerReceipt::Executed(execution, checkout, stable))
+        Ok(WorkerReceipt::Executed(execution, checkout, stable, miss))
     }
 
     fn execute_prepared(

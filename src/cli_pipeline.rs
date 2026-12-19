@@ -84,6 +84,9 @@ pub(super) enum PipelineCommand {
         /// Reuse verified outputs under a local operator's explicit toolchain scope, not as validation.
         #[arg(long, requires = "trusted_host", conflicts_with_all = ["focus_from", "proposal", "retry_of"])]
         host_cache_scope: Option<String>,
+        /// Retain best-effort cache-miss reasons for an isolated trusted-host Run.
+        #[arg(long, requires = "host_cache_scope")]
+        host_cache_observe: bool,
         /// Read eligible fresh outputs from one other explicitly trusted local Project.
         #[arg(long, requires = "host_cache_scope")]
         host_cache_from_project: Option<std::path::PathBuf>,
@@ -148,6 +151,12 @@ pub(super) enum PipelineCommand {
         task: String,
         #[arg(long)]
         stderr: bool,
+        #[arg(long)]
+        project: bool,
+    },
+    /// Explain recorded isolated host cache replays and misses for a Run.
+    CacheReport {
+        id: Uuid,
         #[arg(long)]
         project: bool,
     },
@@ -294,7 +303,7 @@ impl Source {
             &ravel::impact::Impact,
             &[ravel::impact::CompilerObservation],
         )>,
-        reuse: ReuseRequest<'_>,
+        (reuse, observe_cache): (ReuseRequest<'_>, bool),
         retry_of: Option<Uuid>,
     ) -> io::Result<RunReceipt> {
         if docker != plan.definition.uses_oci() {
@@ -321,7 +330,15 @@ impl Source {
         } else {
             None
         };
+        if observe_cache && plan.definition.isolated_jobs.is_none() {
+            return Err(bad("cache observations require a pinned isolated host DAG"));
+        }
         let store = RunStore::open(&self.metadata(), true)?;
+        let store = if observe_cache {
+            store.with_isolated_cache_observations()
+        } else {
+            store
+        };
         let materialize = |path: &std::path::Path| match self {
             Self::Native(repo) => repo
                 .materialize(&Revision::Commit(plan.history), path)
@@ -588,6 +605,7 @@ pub(super) fn run(cli: &crate::Cli, c: &PipelineCommand) -> io::Result<()> {
             reuse,
             reuse_scoped,
             host_cache_scope,
+            host_cache_observe,
             host_cache_from_project,
             #[cfg(all(unix, feature = "signing"))]
             host_cache_capsule,
@@ -656,7 +674,7 @@ pub(super) fn run(cli: &crate::Cli, c: &PipelineCommand) -> io::Result<()> {
                     impact
                         .as_ref()
                         .map(|decision| (decision, observed.as_slice())),
-                    reuse,
+                    (reuse, *host_cache_observe),
                     *retry_of,
                 )?;
                 print(cli, &receipt)?;
@@ -679,6 +697,7 @@ pub(super) fn run(cli: &crate::Cli, c: &PipelineCommand) -> io::Result<()> {
                     reuse,
                     reuse_scoped,
                     host_cache_scope,
+                    host_cache_observe,
                     host_cache_from_project,
                     retry_of,
                 );
@@ -843,6 +862,28 @@ pub(super) fn run(cli: &crate::Cli, c: &PipelineCommand) -> io::Result<()> {
                 )
             } else {
                 io::stdout().lock().write_all(&bytes)
+            }
+        }
+        PipelineCommand::CacheReport { id, project } => {
+            let context = Source::context(cli, *project)?;
+            let report =
+                RunStore::open_read_only(&context.metadata())?.isolated_cache_report(*id)?;
+            let mut out = io::stdout().lock();
+            if cli.json {
+                writeln!(out, "{}", json!({"schema":1,"isolated_cache":report}))
+            } else if report.replays.is_empty() && report.misses.is_empty() {
+                writeln!(
+                    out,
+                    "No isolated host cache observations recorded for {id}."
+                )
+            } else {
+                for replay in report.replays {
+                    writeln!(out, "{}: replayed from {}", replay.task, replay.producer)?;
+                }
+                for miss in report.misses {
+                    writeln!(out, "{}: {}", miss.task, miss.reason)?;
+                }
+                Ok(())
             }
         }
         PipelineCommand::Artifacts { id, project } => {

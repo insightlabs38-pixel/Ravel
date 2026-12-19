@@ -123,6 +123,7 @@ impl Product {
             "--trusted-host",
             "--host-cache-scope",
             scope,
+            "--host-cache-observe",
         ]);
         if let Some(donor) = donor {
             cli.arg("--host-cache-from-project")
@@ -144,6 +145,16 @@ fn run_id(run: &serde_json::Value) -> Uuid {
     run["id"].as_str().unwrap().parse().unwrap()
 }
 
+fn cache_report(product: &Product, id: Uuid) -> serde_json::Value {
+    let output = product
+        .command()
+        .args(["pipeline", "cache-report", &id.to_string(), "--project"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()["isolated_cache"].clone()
+}
+
 #[test]
 fn cross_project_cache_keeps_producer_and_exact_outputs_after_donor_disappears() {
     let t = tempfile::tempdir().unwrap();
@@ -155,6 +166,16 @@ fn cross_project_cache_keeps_producer_and_exact_outputs_after_donor_disappears()
     assert_ne!(donor.snapshot, dest.snapshot);
     let fresh = donor.run(None, "local-tools-1");
     assert_eq!(fresh["full_coverage"], true);
+    let cold = cache_report(&donor, run_id(&fresh));
+    assert_eq!(cold["misses"].as_array().unwrap().len(), 3);
+    assert!(
+        cold["misses"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|row| row["reason"] == "no_matching_evidence")
+    );
+    assert_eq!(cold["replays"], serde_json::json!([]));
     let artifacts = donor.store().run_artifacts(run_id(&fresh)).unwrap();
     let donor_db = donor.runtime().join("state.sqlite");
     let before_donor = fs::read(&donor_db).unwrap();
@@ -171,6 +192,15 @@ fn cross_project_cache_keeps_producer_and_exact_outputs_after_donor_disappears()
     assert!(!after_edit.full_coverage);
     assert_eq!(after_edit.task_replays.len(), 1);
     assert_eq!(after_edit.task_replays[0].task, "beta");
+    let edited_explanation = cache_report(&edit, after_edit.id);
+    assert_eq!(edited_explanation["replays"][0]["task"], "beta");
+    assert_eq!(
+        edited_explanation["misses"],
+        serde_json::json!([
+            {"task":"alpha","reason":"no_matching_evidence"},
+            {"task":"joined","reason":"no_matching_evidence"}
+        ])
+    );
     let incompatible = different_scope.run(Some(&donor), "local-tools-2");
     assert_eq!(incompatible["full_coverage"], true);
     assert!(
@@ -188,6 +218,9 @@ fn cross_project_cache_keeps_producer_and_exact_outputs_after_donor_disappears()
         b"A"
     );
     fs::rename(&donor.project.info().root, t.path().join("offline")).unwrap();
+    let persisted = cache_report(&dest, after.id);
+    assert_eq!(persisted["replays"].as_array().unwrap().len(), 3);
+    assert_eq!(persisted["misses"], serde_json::json!([]));
 
     let joined = artifacts
         .iter()
@@ -258,6 +291,12 @@ fn damaged_or_uninitialized_donor_is_not_a_replay_source() {
     assert_eq!(observed.task_replays.len(), 2);
     assert!(observed.task_replays.iter().all(|e| e.task != "alpha"));
     assert_eq!(dest.store().run_artifacts(observed.id).unwrap(), artifacts);
+    assert_eq!(
+        cache_report(&dest, observed.id)["misses"],
+        serde_json::json!([
+            {"task":"alpha","reason":"unverified_artifact"}
+        ])
+    );
 }
 
 #[test]
@@ -308,6 +347,14 @@ fn cross_project_conflicting_fresh_evidence_runs_instead_of_picking_a_winner() {
             .task_replays
             .iter()
             .all(|replay| replay.task != "alpha")
+    );
+    let explanation = cache_report(&dest, decide.id);
+    assert!(
+        explanation["misses"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["task"] == "alpha" && row["reason"] == "conflicting_evidence")
     );
     let output = t.path().join("fresh-alpha");
     dest.store()

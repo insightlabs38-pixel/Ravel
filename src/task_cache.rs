@@ -1,7 +1,11 @@
 //! Verified action reuse for explicitly scoped isolated host tasks.
 use crate::{
-    artifacts::Artifact, isolated_tasks::DependencyOutput, object::ObjectId, pipeline::Task,
-    repository::sql_error, run_store::RunStore,
+    artifacts::Artifact,
+    isolated_tasks::DependencyOutput,
+    object::ObjectId,
+    pipeline::Task,
+    repository::sql_error,
+    run_store::{IsolatedCacheMiss as Miss, RunStore},
 };
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use std::{
@@ -43,8 +47,7 @@ pub(crate) fn ensure(db: &Connection) -> io::Result<()> {
              run TEXT NOT NULL REFERENCES runs(id), task TEXT NOT NULL, project TEXT NOT NULL,
              producer TEXT NOT NULL, action BLOB NOT NULL CHECK(length(action)=32),
              PRIMARY KEY(run,task)
-         ) WITHOUT ROWID, STRICT;
-" ,
+         ) WITHOUT ROWID, STRICT;",
     ).map_err(sql_error)?;
     #[cfg(feature = "signing")]
     db.execute_batch(
@@ -129,11 +132,12 @@ fn fingerprint(executable: &Path) -> io::Result<ObjectId> {
     Ok(ObjectId(*hash.finalize().as_bytes()))
 }
 
-pub(crate) fn lookup(
-    store: &RunStore,
-    key: ObjectId,
-    task: &str,
-) -> io::Result<Option<(CacheHit, Artifact)>> {
+pub(crate) enum Lookup {
+    Reusable(CacheHit, Artifact),
+    NotReused(Miss),
+}
+
+pub(crate) fn lookup(store: &RunStore, key: ObjectId, task: &str) -> io::Result<Lookup> {
     let local = local_evidence(store, key, task)?;
     #[cfg(feature = "signing")]
     match store
@@ -141,13 +145,17 @@ pub(crate) fn lookup(
         .as_ref()
         .map(|capsules| capsules.evidence(task, key))
     {
-        Some(crate::signing::CapsuleEvidence::Ambiguous) => return Ok(None),
+        Some(crate::signing::CapsuleEvidence::Ambiguous) => {
+            return Ok(Lookup::NotReused(Miss::ConflictingEvidence));
+        }
         Some(crate::signing::CapsuleEvidence::Exact(source)) => match &local {
-            Evidence::Ambiguous => return Ok(None),
-            Evidence::Exact(here) if here.artifact != source.artifact => return Ok(None),
+            Evidence::Ambiguous => return Ok(Lookup::NotReused(Miss::ConflictingEvidence)),
+            Evidence::Exact(here) if here.artifact != source.artifact => {
+                return Ok(Lookup::NotReused(Miss::ConflictingEvidence));
+            }
             Evidence::Missing => {
-                return Ok(source.import(store).ok().map(|manifest| {
-                    (
+                return Ok(match source.import(store) {
+                    Ok(manifest) => Lookup::Reusable(
                         CacheHit {
                             producer: source.run,
                             artifact: source.artifact,
@@ -155,8 +163,9 @@ pub(crate) fn lookup(
                             capsule: Some(source.proof),
                         },
                         manifest,
-                    )
-                }));
+                    ),
+                    Err(_) => Lookup::NotReused(Miss::UnverifiedArtifact),
+                });
             }
             Evidence::Exact(_) => (),
         },
@@ -166,32 +175,71 @@ pub(crate) fn lookup(
         .cache_donor
         .as_ref()
         .map(|(_, other)| local_evidence(other, key, task));
-    match (local, remote) {
-        (Evidence::Ambiguous, _) | (_, Some(Ok(Evidence::Ambiguous))) => Ok(None),
+    Ok(match (local, remote) {
+        (Evidence::Ambiguous, _) | (_, Some(Ok(Evidence::Ambiguous))) => {
+            Lookup::NotReused(Miss::ConflictingEvidence)
+        }
         (Evidence::Exact(here), Some(Ok(Evidence::Exact(there))))
             if here.artifact != there.artifact =>
         {
-            Ok(None)
+            Lookup::NotReused(Miss::ConflictingEvidence)
         }
-        (Evidence::Exact(here), _) => Ok(store
-            .verify_artifact(here.artifact)
-            .ok()
-            .map(|proof| (here, proof))),
+        (Evidence::Exact(here), _) => match store.verify_artifact(here.artifact) {
+            Ok(proof) => Lookup::Reusable(here, proof),
+            Err(_) => Lookup::NotReused(Miss::UnverifiedArtifact),
+        },
         (Evidence::Missing, Some(Ok(Evidence::Exact(mut hit)))) => {
             let Some((project, donor)) = &store.cache_donor else {
-                return Ok(None);
+                return Ok(Lookup::NotReused(Miss::DonorUnavailable));
             };
             let Ok(artifact) = donor.artifact(hit.artifact) else {
-                return Ok(None);
+                return Ok(Lookup::NotReused(Miss::UnverifiedArtifact));
             };
             if store.import_cache_artifact(donor, &artifact).is_err() {
-                return Ok(None);
+                return Ok(Lookup::NotReused(Miss::UnverifiedArtifact));
             }
             hit.donor_project = Some(*project);
-            Ok(Some((hit, artifact)))
+            Lookup::Reusable(hit, artifact)
         }
-        _ => Ok(None),
+        (Evidence::Missing, Some(Err(_))) => Lookup::NotReused(Miss::DonorUnavailable),
+        _ => Lookup::NotReused(Miss::NoMatchingEvidence),
+    })
+}
+
+pub(crate) fn record_misses(
+    db: &mut Connection,
+    id: Uuid,
+    observations: &[(&str, Miss)],
+) -> io::Result<()> {
+    if observations.is_empty() {
+        return Ok(());
     }
+    // This is the scheduler's final use of this connection. Do not
+    // delay the authoritative Run result behind a diagnostic write.
+    db.busy_timeout(std::time::Duration::ZERO)
+        .map_err(sql_error)?;
+    let tx = db
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(sql_error)?;
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS isolated_cache_misses(
+             run TEXT NOT NULL REFERENCES runs(id), task TEXT NOT NULL, reason TEXT NOT NULL,
+             PRIMARY KEY(run,task)
+         ) WITHOUT ROWID, STRICT;",
+    )
+    .map_err(sql_error)?;
+    {
+        let mut insert = tx
+            .prepare("INSERT INTO isolated_cache_misses(run,task,reason) VALUES(?1,?2,?3)")
+            .map_err(sql_error)?;
+        let run = id.to_string();
+        for &(task, reason) in observations {
+            insert
+                .execute(params![&run, task, reason.code()])
+                .map_err(sql_error)?;
+        }
+    }
+    tx.commit().map_err(sql_error)
 }
 
 fn local_evidence(store: &RunStore, key: ObjectId, task: &str) -> io::Result<Evidence> {
@@ -461,4 +509,42 @@ fn evidence_changed() -> io::Error {
 
 fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
+#[cfg(test)]
+mod diagnostic_tests {
+    use super::*;
+
+    #[test]
+    fn cache_diagnostics_do_not_wait_for_an_unrelated_writer() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("test.sqlite");
+        let mut main = Connection::open(&path).unwrap();
+        main.execute_batch("CREATE TABLE runs(id TEXT PRIMARY KEY);")
+            .unwrap();
+        ensure(&main).unwrap();
+        let id = Uuid::new_v4();
+        main.execute("INSERT INTO runs VALUES(?1)", [id.to_string()])
+            .unwrap();
+        let mut competing = Connection::open(&path).unwrap();
+        let held = competing
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .unwrap();
+        // Even a long existing connection timeout must not delay Run status.
+        main.busy_timeout(std::time::Duration::from_secs(25))
+            .unwrap();
+        let start = std::time::Instant::now();
+        assert!(record_misses(&mut main, id, &[("compile", Miss::NoMatchingEvidence)]).is_err());
+        assert!(start.elapsed() < std::time::Duration::from_secs(2));
+        drop(held);
+        record_misses(&mut main, id, &[("compile", Miss::NoMatchingEvidence)]).unwrap();
+        let saved: String = main
+            .query_row(
+                "SELECT reason FROM isolated_cache_misses WHERE task='compile'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(saved, "no_matching_evidence");
+    }
 }
