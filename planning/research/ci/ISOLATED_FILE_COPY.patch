@@ -1,0 +1,121 @@
+diff --git a/src/isolated_tasks.rs b/src/isolated_tasks.rs
+index 1794e3c..e1d6488 100644
+--- a/src/isolated_tasks.rs
++++ b/src/isolated_tasks.rs
+@@ -156,6 +156,8 @@ fn copy_regular(
+         .open_with(name, OpenOptions::new().write(true).create_new(true))?
+         .into_std();
+     let mut remaining = initial.len();
++    #[cfg(target_os = "linux")]
++    copy_large_local_file(&read, &stage, &mut remaining, check)?;
+     while remaining != 0 {
+         check()?;
+         let step = remaining.min(buffer.len() as u64) as usize;
+@@ -176,6 +178,37 @@ fn copy_regular(
+     Ok(())
+ }
+ 
++/// Copy only the already captured immutable source into a private task
++/// file. Never create a hard link to editable checkout content. Bounded
++/// steps retain cancellation and both explicit remaining-length checks.
++#[cfg(target_os = "linux")]
++fn copy_large_local_file(
++    source: &std::fs::File,
++    target: &std::fs::File,
++    remaining: &mut u64,
++    check: &mut impl FnMut() -> io::Result<()>,
++) -> io::Result<()> {
++    use rustix::{fs::copy_file_range, io::Errno};
++    const MIN_BYTES: u64 = 1 << 20;
++    const STEP: u64 = 4 << 20;
++    if *remaining < MIN_BYTES {
++        return Ok(());
++    }
++    while *remaining != 0 {
++        check()?;
++        match copy_file_range(source, None, target, None, (*remaining).min(STEP) as usize) {
++            Ok(0) => break, // prove any remainder with the ordinary exact-length reader
++            Ok(n) => *remaining -= n as u64,
++            Err(Errno::INTR) => continue,
++            Err(Errno::XDEV | Errno::INVAL | Errno::NOSYS | Errno::NOTSUP) => break,
++            Err(error) => return Err(error.into()),
++        }
++    }
++    // Default file offsets advance for completed bytes, including partial
++    // calls. The fallback continues from those positions, never duplicates.
++    Ok(())
++}
++
+ fn project_sources(
+     task: &Task,
+     source: &Dir,
+@@ -442,3 +475,69 @@ fn guard_cancel(cancelled: &impl Fn() -> io::Result<bool>) -> io::Result<()> {
+ fn invalid(message: &'static str) -> io::Error {
+     io::Error::new(io::ErrorKind::InvalidData, message)
+ }
++
++#[cfg(all(test, target_os = "linux"))]
++mod copy_offload_tests {
++    use super::*;
++    use std::{fs, os::unix::fs::MetadataExt};
++
++    #[test]
++    fn ordinary_private_large_copy_is_exact_independent_and_cancel_safe() {
++        let t = tempfile::tempdir().unwrap();
++        let source = t.path().join("source");
++        let target = t.path().join("target");
++        let cancelled = t.path().join("cancelled");
++        for dir in [&source, &target, &cancelled] {
++            fs::create_dir(dir).unwrap();
++        }
++        let data: Vec<_> = (0..((5 << 20) + 123usize))
++            .map(|i| ((i * 17 + i / 4096) % 251) as u8)
++            .collect();
++        fs::write(source.join("asset"), &data).unwrap();
++        fs::set_permissions(source.join("asset"), fs::Permissions::from_mode(0o755)).unwrap();
++        let src = Dir::open_ambient_dir(&source, ambient_authority()).unwrap();
++        let dst = Dir::open_ambient_dir(&target, ambient_authority()).unwrap();
++        let dst_cancel = Dir::open_ambient_dir(&cancelled, ambient_authority()).unwrap();
++        let mut bytes = [0; 64 << 10];
++        let mut checks = 0;
++        copy_regular(
++            &src,
++            &dst,
++            "asset",
++            &mut Limits::default(),
++            &mut bytes,
++            &mut || {
++                checks += 1;
++                Ok(())
++            },
++        )
++        .unwrap();
++        assert!(checks >= 2);
++        assert_eq!(fs::read(target.join("asset")).unwrap(), data);
++        let source_stat = fs::metadata(source.join("asset")).unwrap();
++        let target_stat = fs::metadata(target.join("asset")).unwrap();
++        assert_ne!(
++            (source_stat.dev(), source_stat.ino()),
++            (target_stat.dev(), target_stat.ino())
++        );
++        assert_eq!(target_stat.permissions().mode() & 0o111, 0o111);
++        fs::write(target.join("asset"), b"task edited copy").unwrap();
++        assert_eq!(fs::read(source.join("asset")).unwrap(), data);
++        let stopped = copy_regular(
++            &src,
++            &dst_cancel,
++            "asset",
++            &mut Limits::default(),
++            &mut bytes,
++            &mut || {
++                Err(io::Error::new(
++                    io::ErrorKind::Interrupted,
++                    "cancelled in private copy",
++                ))
++            },
++        )
++        .unwrap_err();
++        assert_eq!(stopped.kind(), io::ErrorKind::Interrupted);
++        assert_eq!(fs::metadata(cancelled.join("asset")).unwrap().len(), 0);
++    }
++}
