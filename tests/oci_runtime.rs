@@ -353,7 +353,12 @@ fn project_scoped_docker_cache_uses_a_published_mount_without_opening_omitted_co
 #[ignore = "requires local Docker and a preloaded trusted digest"]
 fn container_nonzero_and_deadline_record_failure_and_remove_container() {
     for (command, extra, reason, exit) in [
-        ("['/bin/sh','-c','exit 7']", "", "command failed", Some(7)),
+        (
+            "['/bin/sh','-c','exit 7']",
+            "",
+            "verified Docker task exited nonzero",
+            Some(7),
+        ),
         (
             "['/bin/sleep','30']",
             "timeout_seconds=2\n",
@@ -670,4 +675,114 @@ fn project_docker_watch_runs_the_pinned_tip_never_falls_back_and_deduplicates() 
         .unwrap();
     assert_eq!(json(&out)["runs"].as_array().unwrap().len(), 1);
     assert_removed(&name(&first["receipt"]));
+}
+
+#[test]
+#[ignore = "requires local Docker and a preloaded trusted digest"]
+fn project_bisect_uses_confirmed_docker_failure_but_excludes_reserved_and_legacy_status() {
+    use ravel::{
+        project::{ComponentSpec, Project},
+        selector::Revision,
+    };
+    let source = fixture(
+        "check",
+        "['/bin/sh','-c','case $(cat app/input) in frozen) exit 0;; reserved) exit 125;; *) exit 7;; esac']",
+        "",
+    );
+    let dest = tempfile::tempdir().unwrap();
+    let project = Project::initialize(dest.path(), "docker-bisect").unwrap();
+    let repo = Repository::open(source.path()).unwrap();
+    project
+        .add_component(
+            &repo,
+            ComponentSpec {
+                name: "app".into(),
+                mount: "app".into(),
+                role: "source".into(),
+                requires: vec![],
+            },
+        )
+        .unwrap();
+    let main = "main".parse().unwrap();
+    let publish = |input: Option<&[u8]>| {
+        if let Some(bytes) = input {
+            fs::write(source.path().join("input"), bytes).unwrap();
+            repo.stage_files(vec!["input".parse().unwrap()]).unwrap();
+            repo.commit_staged(
+                &main,
+                Identity {
+                    name: b"Fixture".to_vec(),
+                    email: b"fixture@example.test".to_vec(),
+                    seconds: 1,
+                    offset_minutes: 0,
+                },
+                bytes.to_vec(),
+            )
+            .unwrap();
+        }
+        let pin = std::collections::BTreeMap::from([("app".to_owned(), Revision::Current)]);
+        let token = project
+            .prepare_snapshot(&main, project.snapshot_ref(&main).unwrap(), &pin)
+            .unwrap();
+        project
+            .resume_snapshot(token.operation)
+            .unwrap()
+            .id
+            .to_string()
+    };
+    let good = publish(None);
+    let reserved = publish(Some(b"reserved"));
+    let bad = publish(Some(b"fail"));
+    let execute = |snapshot: &str| {
+        let out = cli(dest.path())
+            .args([
+                "run",
+                "pipeline.toml",
+                "--snapshot",
+                snapshot,
+                "--component",
+                "app",
+                "--docker",
+            ])
+            .output()
+            .unwrap();
+        let receipt = json(&out)["run"].clone();
+        assert_eq!(out.status.success(), snapshot == good, "{out:?}");
+        assert_removed(&name(&receipt));
+        receipt
+    };
+    let pass = execute(&good);
+    let inconclusive = execute(&reserved);
+    let failed = execute(&bad);
+    assert_eq!(
+        failed["attempts"][0]["reason"],
+        "verified Docker task exited nonzero"
+    );
+    assert_eq!(failed["attempts"][0]["exit_code"], 7);
+    assert_eq!(
+        inconclusive["attempts"][0]["reason"],
+        "Docker attach failed without a verified task exit"
+    );
+    let id = |value: &Value| value["id"].as_str().unwrap().parse::<Uuid>().unwrap();
+    let ids = [id(&pass), id(&inconclusive), id(&failed)];
+    let report = project
+        .bisect_evidence(&good.parse().unwrap(), &bad.parse().unwrap(), "check", &ids)
+        .unwrap();
+    assert_eq!(report.provider, "docker");
+    assert_eq!(report.status, "probe_needed");
+    assert_eq!(report.next, Some(reserved));
+    assert_eq!(report.observations[1].inconclusive, vec![ids[1]]);
+    assert_eq!(report.observations[2].failed, vec![ids[2]]);
+    let db = rusqlite::Connection::open(dest.path().join(".ravel-project/runtime/state.sqlite"))
+        .unwrap();
+    db.execute(
+        "UPDATE attempts SET reason='command failed' WHERE run=?1",
+        [ids[2].to_string()],
+    )
+    .unwrap();
+    let historical = project
+        .bisect_evidence(&good.parse().unwrap(), &bad.parse().unwrap(), "check", &ids)
+        .unwrap();
+    assert_eq!(historical.status, "missing_boundary_evidence");
+    assert_eq!(historical.observations[2].inconclusive, vec![ids[2]]);
 }

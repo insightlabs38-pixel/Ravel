@@ -13,6 +13,8 @@ use std::{
 };
 use uuid::Uuid;
 
+pub(crate) const VERIFIED_OCI_FAILURE: &str = "verified Docker task exited nonzero";
+
 pub(crate) const IMPACT_SKIP_REASON: &str = "outside declared path impact";
 
 #[derive(Clone, Copy)]

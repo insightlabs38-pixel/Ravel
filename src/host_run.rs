@@ -480,7 +480,7 @@ fn execute(
     let (status, termination) = if let Some((docker, name)) = container {
         let source = fs::canonicalize(source)?;
         let mut create = docker.create(task, &source, name)?;
-        let result = (|| {
+        let result = (|| -> io::Result<(std::process::ExitStatus, Option<String>)> {
             let (created, termination) = logs.process(&mut create, deadline, &cancelled, false)?;
             if termination.is_some() {
                 return Ok((created, termination));
@@ -499,7 +499,21 @@ fn execute(
             }
             let mut attach = docker.command();
             attach.args(["container", "start", "--attach", name]);
-            logs.process(&mut attach, deadline, &cancelled, true)
+            let (status, reason) = logs.process(&mut attach, deadline, &cancelled, true)?;
+            if reason.is_some() || status.success() {
+                return Ok((status, reason));
+            }
+            // A Docker CLI failure is not itself evidence that the task ran.
+            // Check the exact stopped container before cleaning it up.
+            let verified = status
+                .code()
+                .is_some_and(|code| verify_docker_failure(docker, name, code));
+            let reason = if verified {
+                crate::run_store::VERIFIED_OCI_FAILURE
+            } else {
+                "Docker attach failed without a verified task exit"
+            };
+            Ok((status, Some(reason.into())))
         })();
         remove_container(docker, name)
             .map_err(|error| io::Error::new(io::ErrorKind::WouldBlock, error))?;
@@ -616,6 +630,26 @@ impl Logs {
         drain(&mut stderr, &mut self.err, &mut self.captured_err)?;
         Ok((status, termination))
     }
+}
+
+fn matches_docker_failure(name: &str, code: i32, state: &[u8]) -> bool {
+    // Docker's reserved CLI failures and signal/OOM conventions are
+    // intentionally inconclusive, even if reported by an exited container.
+    (1..=124).contains(&code) && state == format!("/{name}|exited|{code}|false|ok\n").as_bytes()
+}
+
+fn verify_docker_failure(docker: &Docker, name: &str, code: i32) -> bool {
+    if !(1..=124).contains(&code) {
+        return false;
+    }
+    let mut inspect = docker.command();
+    inspect.args([
+        "container",
+        "inspect",
+        "--format={{.Name}}|{{.State.Status}}|{{.State.ExitCode}}|{{.State.OOMKilled}}|{{if .State.Error}}engine-error{{else}}ok{{end}}",
+        name,
+    ]).stdout(Stdio::piped());
+    wait_docker(&mut inspect).is_ok_and(|state| matches_docker_failure(name, code, &state))
 }
 
 fn remove_container(docker: &Docker, name: &str) -> io::Result<()> {
@@ -736,6 +770,45 @@ mod launch_tests {
             history: ObjectId([1; 32]),
             content: ObjectId([2; 32]),
             config: ObjectId([3; 32]),
+        }
+    }
+
+    #[test]
+    fn docker_failure_requires_exact_confirmed_task_exit() {
+        assert!(matches_docker_failure(
+            "owned",
+            7,
+            b"/owned|exited|7|false|ok
+"
+        ));
+        for state in [
+            b"/other|exited|7|false|ok
+"
+            .as_slice(),
+            b"/owned|running|7|false|ok
+",
+            b"/owned|exited|7|false|engine-error
+",
+            b"/owned|exited|7|true|ok
+",
+            b"/owned|exited|8|false|ok
+",
+            b"/owned|exited|7|false|ok
+/other|exited|7|false|ok
+",
+        ] {
+            assert!(!matches_docker_failure("owned", 7, state));
+        }
+        for code in [0, 125, 126, 127, 137, 255] {
+            assert!(!matches_docker_failure(
+                "owned",
+                code,
+                format!(
+                    "/owned|exited|{code}|false|ok
+"
+                )
+                .as_bytes()
+            ));
         }
     }
 

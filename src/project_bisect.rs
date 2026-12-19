@@ -2,7 +2,7 @@
 use crate::{
     project::{METADATA, Project},
     project_manifest::valid_name,
-    run_store::RunStore,
+    run_store::{RunStore, VERIFIED_OCI_FAILURE},
     snapshots::SnapshotSelector,
 };
 use serde::Serialize;
@@ -18,6 +18,7 @@ pub struct BisectReport {
     pub task: String,
     pub pipeline: String,
     pub config: String,
+    pub provider: &'static str,
     pub snapshots: usize,
     pub latest_good: Option<String>,
     pub earliest_bad: Option<String>,
@@ -62,6 +63,7 @@ impl Project {
         let store = RunStore::open(&self.info().root.join(METADATA), false)?;
         let mut ordered = BTreeMap::<usize, BisectObservation>::new();
         let mut identity = None;
+        let mut docker = false;
         let mut uniq = BTreeSet::new();
         for &id in ids {
             if !uniq.insert(id) {
@@ -82,11 +84,7 @@ impl Project {
                     );
                 }
             } else {
-                if store.definition(id)?.uses_oci() {
-                    return invalid(
-                        "Project bisect currently accepts trusted-host Run evidence only",
-                    );
-                }
+                docker = store.definition(id)?.uses_oci();
                 identity = Some(keys);
             }
             let observation = ordered.entry(at).or_insert_with(|| BisectObservation {
@@ -104,8 +102,19 @@ impl Project {
             } else if run.state == "failed"
                 && attempt.is_some_and(|a| {
                     a.state == "failed"
-                        && a.exit_code.is_some_and(|n| n > 0)
-                        && a.reason.as_deref() == Some("command failed")
+                        && a.exit_code.is_some_and(|code| {
+                            if docker {
+                                (1..=124).contains(&code)
+                            } else {
+                                code > 0
+                            }
+                        })
+                        && a.reason.as_deref()
+                            == Some(if docker {
+                                VERIFIED_OCI_FAILURE
+                            } else {
+                                "command failed"
+                            })
                 })
             {
                 observation.failed.push(id);
@@ -167,6 +176,7 @@ impl Project {
             task: task.into(),
             pipeline,
             config,
+            provider: if docker { "docker" } else { "trusted_host" },
             snapshots: range.len(),
             latest_good: latest_good.map(|i| range[i].id.to_string()),
             earliest_bad: earliest_bad.map(|i| range[i].id.to_string()),
