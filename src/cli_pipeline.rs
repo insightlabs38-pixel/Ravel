@@ -33,7 +33,7 @@ pub(super) enum PipelineCommand {
         /// Use one fresh successful exact baseline Run as positive dependency evidence.
         #[arg(long, requires = "depfile", conflicts_with = "proposal")]
         observed_from: Option<Uuid>,
-        /// Observe this declared task output as a portable single-rule compiler depfile.
+        /// Observe this declared task output as a supported compiler depfile.
         #[arg(long, requires = "observed_from", value_name = "TASK=OUTPUT")]
         depfile: Vec<String>,
     },
@@ -69,6 +69,12 @@ pub(super) enum PipelineCommand {
         /// Run the conservative impact set only; never creates full validation evidence.
         #[arg(long, conflicts_with = "proposal")]
         focus_from: Option<String>,
+        /// Widen a focused Run using this exact fresh baseline Run's compiler outputs.
+        #[arg(long, requires_all = ["focus_from", "depfile"])]
+        observed_from: Option<Uuid>,
+        /// Use one declared compiler dependency output per selected task.
+        #[arg(long, requires = "observed_from", value_name = "TASK=OUTPUT")]
+        depfile: Vec<String>,
         /// Reuse verified outputs only for an explicitly deterministic single OCI task.
         #[arg(long, requires = "docker", conflicts_with_all = ["focus_from", "proposal"])]
         reuse: bool,
@@ -267,7 +273,10 @@ impl Source {
         plan: &PipelinePlan,
         proposal: Option<Uuid>,
         docker: bool,
-        impact: Option<&ravel::impact::Impact>,
+        impact: Option<(
+            &ravel::impact::Impact,
+            &[ravel::impact::CompilerObservation],
+        )>,
         reuse: ReuseRequest<'_>,
         retry_of: Option<Uuid>,
     ) -> io::Result<RunReceipt> {
@@ -329,8 +338,14 @@ impl Source {
                     None => store.run_cached_host(plan, scope, materialize),
                 },
                 ReuseRequest::None => {
-                    if let Some(impact) = impact {
-                        store.run_focused(plan, impact, docker, materialize)
+                    if let Some((impact, observed)) = impact {
+                        store.run_focused_with_observations(
+                            plan,
+                            impact,
+                            observed,
+                            docker,
+                            materialize,
+                        )
                     } else if docker {
                         store.run_local_docker(plan, materialize)
                     } else {
@@ -542,6 +557,8 @@ pub(super) fn run(cli: &crate::Cli, c: &PipelineCommand) -> io::Result<()> {
             trusted_host,
             docker,
             focus_from,
+            observed_from,
+            depfile,
             reuse,
             reuse_scoped,
             host_cache_scope,
@@ -558,10 +575,23 @@ pub(super) fn run(cli: &crate::Cli, c: &PipelineCommand) -> io::Result<()> {
                 let context =
                     Source::context(cli, source.snapshot.is_some() || source.proposal.is_some())?;
                 let plan = context.plan(source)?;
-                let impact = focus_from
+                let mut impact = focus_from
                     .as_deref()
                     .map(|base| context.impact(source, base, Some(plan.history)))
                     .transpose()?;
+                let observed = if let Some(prior) = observed_from {
+                    let decision = impact
+                        .as_mut()
+                        .ok_or_else(|| bad("compiler evidence requires a focused Run"))?;
+                    decision.add_compiler_observations(
+                        &plan,
+                        &context.metadata(),
+                        *prior,
+                        depfile,
+                    )?
+                } else {
+                    Vec::new()
+                };
                 let reuse = match host_cache_scope.as_deref() {
                     Some(scope) => ReuseRequest::Host(scope, host_cache_from_project.as_deref()),
                     None if *reuse_scoped => ReuseRequest::ProjectedDocker,
@@ -572,7 +602,9 @@ pub(super) fn run(cli: &crate::Cli, c: &PipelineCommand) -> io::Result<()> {
                     &plan,
                     source.proposal,
                     *docker,
-                    impact.as_ref(),
+                    impact
+                        .as_ref()
+                        .map(|decision| (decision, observed.as_slice())),
                     reuse,
                     *retry_of,
                 )?;
@@ -591,6 +623,8 @@ pub(super) fn run(cli: &crate::Cli, c: &PipelineCommand) -> io::Result<()> {
                     source,
                     docker,
                     focus_from,
+                    observed_from,
+                    depfile,
                     reuse,
                     reuse_scoped,
                     host_cache_scope,

@@ -655,7 +655,7 @@ argv=['true']
 inputs=['build-settings']
 [[tasks]]
 name='compile'
-argv=['cc','-MMD','-MF','found.d','-MT','object.o','-Ilib','-c','app/front.c','-o','object.o']
+argv=['cc','-MMD','-MP','-MF','found.d','-MT','object.o','-MT','found.d','-Ilib','-c','app/front.c','-o','object.o']
 inputs=['app']
 outputs=['found.d','object.o']
 needs=['prepare']
@@ -806,6 +806,88 @@ needs=['prepare']
         ravel::run_store::RunStore::open(&project.info().root.join(".ravel-project"), false)
             .unwrap();
     assert_eq!(store.recent(10).unwrap().len(), 1);
+    let run_focused = |from: ObjectId, target: ObjectId| {
+        cli(&[
+            "pipeline",
+            "run",
+            "pipeline.toml",
+            "--component",
+            "app",
+            "--snapshot",
+            &target.to_string(),
+            "--trusted-host",
+            "--focus-from",
+            &from.to_string(),
+            "--observed-from",
+            run,
+            "--depfile",
+            "compile=found.d",
+        ])
+    };
+    let selected = run_focused(base.id, next.id);
+    let selection = &selected["run"];
+    assert_eq!(selection["full_coverage"], false);
+    assert_eq!(selection["impact"]["full"], false);
+    assert_eq!(selection["impact"]["observed"], with["observed"]);
+    let attempts: BTreeMap<_, _> = selection["attempts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| (a["task"].as_str().unwrap(), a["state"].as_str().unwrap()))
+        .collect();
+    assert_eq!(
+        attempts,
+        BTreeMap::from([
+            ("compile", "succeeded"),
+            ("prepare", "succeeded"),
+            ("review", "succeeded"),
+            ("unrelated", "skipped"),
+        ])
+    );
+    let id = selection["id"].as_str().unwrap();
+    let status = cli(&["pipeline", "status", id, "--project"]);
+    assert_eq!(
+        &status["run"], selection,
+        "the observation must remain exact after reopening"
+    );
+    let fallback = run_focused(control.id, next.id);
+    assert_eq!(fallback["run"]["impact"]["full"], true);
+    assert_eq!(fallback["run"]["full_coverage"], false);
+    assert!(
+        fallback["run"]["attempts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|t| t["state"] == "succeeded")
+    );
+    let empty = run_focused(base.id, control.id);
+    assert_eq!(empty["run"]["full_coverage"], false);
+    assert!(
+        empty["run"]["attempts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|t| t["state"] == "skipped")
+    );
+    commit(&library, &[("unused.h", "#define UNUSED 2\n")]);
+    let later = publish(next.id);
+    let non_authoritative = cli(&[
+        "pipeline",
+        "impact",
+        "pipeline.toml",
+        "--component",
+        "app",
+        "--snapshot",
+        &later.id.to_string(),
+        "--baseline",
+        &next.id.to_string(),
+        "--observed-from",
+        id,
+        "--depfile",
+        "compile=found.d",
+    ]);
+    assert_eq!(non_authoritative["impact"]["full"], true);
+    assert!(non_authoritative["observed"].is_null());
     let outputs = store.run_artifacts(run.parse().unwrap()).unwrap();
     let dep = &outputs
         .iter()

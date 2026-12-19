@@ -1,7 +1,7 @@
 //! Run lifecycle, logs and artifacts shared by explicitly authorized trusted
 //! host execution and the local Linux Docker provider.
 use crate::{
-    impact::Impact,
+    impact::{CompilerObservation, Impact},
     oci::{self, Docker},
     path::RepoPath,
     pipeline::{PipelinePlan, Task},
@@ -99,6 +99,17 @@ impl RunStore {
         local_docker: bool,
         materialize: impl FnOnce(&Path) -> io::Result<()>,
     ) -> io::Result<RunReceipt> {
+        self.run_focused_with_observations(plan, impact, &[], local_docker, materialize)
+    }
+
+    pub fn run_focused_with_observations(
+        &self,
+        plan: &PipelinePlan,
+        impact: &Impact,
+        observed: &[CompilerObservation],
+        local_docker: bool,
+        materialize: impl FnOnce(&Path) -> io::Result<()>,
+    ) -> io::Result<RunReceipt> {
         if local_docker != plan.definition.uses_oci()
             || impact.target != plan.history.to_string()
             || impact.pipeline != plan.pipeline.to_string()
@@ -135,7 +146,7 @@ impl RunStore {
         }
         self.run_tasks(
             plan,
-            RunScope::Focused(impact),
+            RunScope::Focused(impact, observed),
             None,
             None,
             None,
@@ -171,7 +182,7 @@ impl RunStore {
         materialize: impl FnOnce(&Path) -> io::Result<()>,
     ) -> io::Result<RunReceipt> {
         let impact = match scope {
-            RunScope::Focused(impact) => Some(impact),
+            RunScope::Focused(impact, _) => Some(impact),
             _ => None,
         };
         if plan.definition.isolated_jobs.is_some() && impact.is_some() {

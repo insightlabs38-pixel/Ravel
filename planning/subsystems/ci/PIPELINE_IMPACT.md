@@ -22,6 +22,36 @@ Use `ravel --at PROJECT project change-set impact CHANGE_SET pipeline.toml --com
 
 On Unix, add `--observed-from RUN_ID --depfile TASK=OUTPUT` to an ordinary read-only impact comparison. Repeat `--depfile` for additional distinct tasks. The output must be a declared artifact of a freshly executed, successful full Run at the exact baseline and the same pinned pipeline. Ravel reads the selected verified bytes from the local runtime; it does not read the live worktree, re-run the compiler, or allow older cache replay to stand in for the observation.
 
-The supported subset is one compiler Make dependency rule with portable relative paths, including continuations and escaped spaces. A C task can produce it with `-MMD -MF observed.d -MT output.o`; do not include multiple rules or phony targets. Reports keep the exact changed paths, task trigger, and original Run/artifact identities separate. Evidence only adds selections. Wrong-baseline, damaged, or unsupported observations fall back to the full graph; ordinary protected validation and execution behavior are unchanged.
+The supported subset is one primary compiler Make dependency rule with portable relative paths, including continuations and escaped spaces. Reports keep the exact changed paths, task trigger, and original Run/artifact identities separate. Evidence only adds selections. Wrong-baseline, damaged, or unsupported observations fall back to the full graph; ordinary protected validation and execution behavior are unchanged.
 
 In the two-component native C test, the fresh build observed an escaped-space header the app task had not declared. Editing that header selected the compiler, its prerequisite, and downstream review without selecting an unrelated task. Editing only an unused header did not select it. A wrong baseline and damaged dependency output fell back conservatively. This is positive evidence, not a claim that compiler observations are complete. For comparison, see the [Clang dependency-scanning interface](https://clang.llvm.org/docs/StandardCPlusPlusModules.html) and [Cargo's dep-info coverage](https://doc.rust-lang.org/stable/nightly-rustc/cargo/core/compiler/output_depinfo/fn.output_depinfo.html).
+
+The compiler flags `-MMD -MP -MF observed.d -MT output.o` are supported,
+including multiple emitted primary targets and an empty phony rule only
+for a dependency named in the primary rule. Paths must still be portable
+relative paths. A second independent rule, recipe, unrecognized syntax
+or unexpected target refuses the observation. See the compiler's
+[dependency-generation options](https://gcc.gnu.org/onlinedocs/gcc/Preprocessor-Options.html).
+
+Use the same verified observations for actual focused execution:
+`ravel pipeline run pipeline.toml --trusted-host --focus-from EXACT_BASELINE --observed-from BASELINE_RUN --depfile TASK=OUTPUT`.
+For a Project, also select the exact target Snapshot and pipeline component.
+Run status retains the accepted source Run and artifact IDs alongside reasons.
+In an actual C Project fixture, the observed header edit ran the compiler,
+its prerequisite and its dependent; the unrelated task was skipped. The
+unused-header control ran nothing. The wrong-baseline control executed
+the full graph conservatively but still recorded focused coverage. Neither
+focused control can be reused as an exact full observation or satisfy
+publication/deployment authority.
+
+Six alternating optimized ext4 pairs compiled 12 separate C translation
+units with GCC 14.2, each with a downstream artifact check. After editing
+one discovered header, full execution ran 24 tasks and took **2.369 s**
+median. The observed focused run selected exactly the affected compiler
+and check, taking **0.266 s**. It reproduced the same verified artifact in
+all six pairs, and the first output was independently materialized.
+The selection intentionally has less coverage, not faster full validation.
+Reproduce with `python3 scripts/compiler-focus-holdout.py RAVEL EXT4_SCRATCH`.
+[Raw rows](../../research/ci/COMPILER_FOCUSED_RESULTS.csv).
+Optimized full-feature candidate SHA-256
+`522320a5d05602c7421d43a7d53db83c9d41660ad95b1331180317c2b624010e`.

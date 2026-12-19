@@ -1,6 +1,6 @@
 //! Local Run and Attempt records. A receipt identifies inputs; it grants no authority.
 use crate::{
-    impact::Impact,
+    impact::{CompilerObservation, Impact},
     object::ObjectId,
     pipeline::{Pipeline, PipelinePlan},
     repository::{database, sql_error},
@@ -21,7 +21,7 @@ pub(crate) const IMPACT_SKIP_REASON: &str = "outside declared path impact";
 #[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) enum RunScope<'a> {
     Full,
-    Focused(&'a Impact),
+    Focused(&'a Impact, &'a [CompilerObservation]),
     Projected(ObjectId),
 }
 
@@ -204,8 +204,23 @@ impl RunStore {
         }
         let impact = match scope {
             RunScope::Full => None,
-            RunScope::Focused(impact) => {
+            RunScope::Focused(impact, []) => {
                 Some(serde_json::to_string(impact).map_err(io::Error::other)?)
+            }
+            RunScope::Focused(impact, observed) => {
+                #[derive(Serialize)]
+                struct ObservedImpact<'a> {
+                    #[serde(flatten)]
+                    decision: &'a Impact,
+                    observed: &'a [CompilerObservation],
+                }
+                Some(
+                    serde_json::to_string(&ObservedImpact {
+                        decision: impact,
+                        observed,
+                    })
+                    .map_err(io::Error::other)?,
+                )
             }
             RunScope::Projected(id) => Some(projected_scope(id).to_string()),
         };
