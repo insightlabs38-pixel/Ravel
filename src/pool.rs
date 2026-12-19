@@ -1,4 +1,6 @@
-pub use crate::pack_catalog::{Attachment as PackAttachment, PackRelayout, StagedPacks};
+pub use crate::pack_catalog::{
+    Attachment as PackAttachment, PackRelayout, PackRelayoutPreview, StagedPacks,
+};
 use crate::{
     format::{Kind, MetadataObject, payload_id},
     object::{BLOB_KIND, ObjectId, blob_hasher, blob_id},
@@ -247,6 +249,16 @@ impl LoosePool {
         let receipt = pack_catalog::relocate(self, self.root(), sources, encoding)?;
         self.catalog.reopen_locator()?;
         Ok(receipt)
+    }
+
+    /// Verify the pack sources and size bounds for an additive repack without
+    /// registering a replacement or changing any read routes.
+    pub fn preview_repack_blobs(
+        &self,
+        sources: &[ObjectId],
+        encoding: crate::blob_pack::PackEncoding,
+    ) -> io::Result<PackRelayoutPreview> {
+        pack_catalog::preview_repack(self.root(), sources, encoding)
     }
 
     fn with_pack<T>(

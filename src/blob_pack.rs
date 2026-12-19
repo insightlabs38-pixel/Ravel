@@ -60,6 +60,28 @@ pub struct BlobPack {
 }
 
 impl BlobPack {
+    /// Size of one physical pack if no record uses compression. Raw packs
+    /// with these exact decoded lengths have this size; compact packs do
+    /// not exceed it.
+    pub(crate) fn file_size_if_uncompressed(
+        records: usize,
+        payload: u64,
+        encoding: PackEncoding,
+    ) -> io::Result<u64> {
+        if records > MAX_ROWS {
+            return invalid("too many Blob pack records");
+        }
+        let records = records as u64;
+        let metadata = PREFIX + records * encoding.header_bytes();
+        let data = metadata
+            .checked_add(payload)
+            .filter(|n| *n <= MAX_BYTES)
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "Blob pack exceeds data bound")
+            })?;
+        Ok(data + records * ROW + 32 + 8)
+    }
+
     /// Pack the distinct Blob closure of an exact commit, without collecting or changing refs.
     pub fn write_revision(
         repo: &Repository,

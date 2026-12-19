@@ -106,6 +106,31 @@ into separate directories and set `RAVEL_RELAYOUT_CORPUS_A` and
 `RAVEL_RELAYOUT_CORPUS_B` respectively. Then run
 `cargo test --locked --lib measure_relayout_with_real_repository_history -- --ignored --nocapture`.
 
+### Preview a repack without writing
+
+Add `--dry-run` to `ravel pack repack --from PACK_ID --from PACK_ID`
+and keep `--compact` if that is how the replacement would be encoded.
+The preview shares the source and active-route checks of the real
+operation. It reports decoded payload bytes and a byte upper bound for
+**one replacement file**, including its record framing and index. Raw
+encoding has exactly that size if a file is written; compact encoding
+can use less. This is not a disk-space reservation or total scratch
+estimate. Existing packs stay in place. The later write reads and checks
+current routes independently.
+
+If fewer than two sources contribute active routes, there is nothing to
+repack. That receipt records the no-op without claiming a payload or
+file verification. Otherwise the preview checks the exact source files,
+reads their selected record lengths, and writes no pack or catalog state.
+
+The independent [CLI receipt](../../research/storage/PACK_REPACK_PREVIEW.json)
+verified two real Git-derived source Blobs. The raw preview's 535,333
+bytes matched the actual file exactly; the compact preview bounded above
+the actual 5,354-byte file. The compressible input deliberately
+illustrates the bound, not a typical compression ratio. A damaged source
+refused without publishing changes; exact replays preserved both original
+pack bytes and the repository ref.
+
 ### Unpublished attachment staging
 
 New native attachments use the reserved `packs/staging-attach-v1` shelf.

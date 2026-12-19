@@ -45,6 +45,9 @@ pub(super) enum PackCommand {
         sources: Vec<ObjectId>,
         #[arg(long)]
         compact: bool,
+        /// Verify the sources and preview the replacement size without writing.
+        #[arg(long)]
+        dry_run: bool,
     },
     /// Verify the index and every payload; optionally reconstruct a damaged footer in memory.
     Verify {
@@ -125,15 +128,24 @@ pub(super) fn run(cli: &crate::Cli, command: &PackCommand) -> io::Result<()> {
             let report = repo.pool().inspect_pack_staging(*cleanup)?;
             json!({"schema":1,"action":"pack_staging","staging":report,"registered_objects_touched":false})
         }
-        PackCommand::Repack { sources, compact } => {
+        PackCommand::Repack {
+            sources,
+            compact,
+            dry_run,
+        } => {
             let repo = crate::repository_at(cli)?;
             let encoding = if *compact {
                 PackEncoding::Compact
             } else {
                 PackEncoding::Raw
             };
-            let result = repo.pool().repack_blobs(sources, encoding)?;
-            json!({"schema":1,"action":"repack","repacking":result,"original_copies_retained":true})
+            if *dry_run {
+                let preview = repo.pool().preview_repack_blobs(sources, encoding)?;
+                json!({"schema":1,"action":"repack_preview","preview":preview,"original_copies_retained":true})
+            } else {
+                let result = repo.pool().repack_blobs(sources, encoding)?;
+                json!({"schema":1,"action":"repack","repacking":result,"original_copies_retained":true})
+            }
         }
         PackCommand::Verify {
             pack,
@@ -223,6 +235,21 @@ pub(super) fn run(cli: &crate::Cli, command: &PackCommand) -> io::Result<()> {
                         out,
                         "{} abandoned staging files ({} bytes), {} unrecognized entries. Nothing removed.",
                         stage["staged_files"], stage["staged_bytes"], stage["unrecognized_entries"]
+                    )
+                }
+            }
+            PackCommand::Repack { dry_run: true, .. } => {
+                let plan = &result["preview"];
+                if plan["would_repack"].as_bool() == Some(true) {
+                    writeln!(
+                        out,
+                        "Verified {} records; at most {} bytes for one replacement file. No routes or packs changed.",
+                        plan["records"], plan["replacement_file_upper_bound_bytes"]
+                    )
+                } else {
+                    writeln!(
+                        out,
+                        "Fewer than two source packs contribute active routes. No changes."
                     )
                 }
             }

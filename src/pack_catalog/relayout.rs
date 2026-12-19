@@ -28,6 +28,75 @@ pub struct PackRelayout {
     pub newly_registered_bytes: u64,
 }
 
+#[derive(Debug, Serialize)]
+pub struct PackRelayoutPreview {
+    pub sources: Vec<String>,
+    pub active_source_packs: usize,
+    pub source_file_bytes: u64,
+    pub source_files_verified: bool,
+    pub would_repack: bool,
+    pub records: usize,
+    pub payload_bytes: u64,
+    pub replacement_file_upper_bound_bytes: u64,
+}
+
+struct VerifiedPlan {
+    sources: Vec<String>,
+    locators: BTreeMap<ObjectId, i64>,
+    active_source_packs: usize,
+    source_file_bytes: u64,
+    payload_bytes: u64,
+    physical: same_file::Handle,
+}
+
+impl VerifiedPlan {
+    fn would_repack(&self) -> bool {
+        self.active_source_packs >= 2
+    }
+
+    fn confirm_shelf(&self, catalog: &Path) -> io::Result<()> {
+        if same_file::Handle::from_path(catalog)? != self.physical {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "physical pack shelf changed",
+            ));
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn preview(
+    root: &Path,
+    sources: &[ObjectId],
+    encoding: PackEncoding,
+) -> io::Result<PackRelayoutPreview> {
+    let checked = checked_plan(root, sources)?;
+    let writes_replacement = checked.would_repack();
+    if writes_replacement {
+        checked.confirm_shelf(&root.join("packs"))?;
+    }
+    let records = if writes_replacement {
+        checked.locators.len()
+    } else {
+        0
+    };
+    let output = if writes_replacement {
+        BlobPack::file_size_if_uncompressed(records, checked.payload_bytes, encoding)?
+    } else {
+        0
+    };
+    Ok(PackRelayoutPreview {
+        sources: checked.sources,
+        active_source_packs: checked.active_source_packs,
+        source_file_bytes: checked.source_file_bytes,
+        source_files_verified: writes_replacement,
+        would_repack: writes_replacement,
+        records,
+        payload_bytes: checked.payload_bytes,
+        replacement_file_upper_bound_bytes: output,
+    })
+}
+
 pub(super) fn has_routes(db: &Connection) -> io::Result<bool> {
     db.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='packed_routes')",
@@ -53,6 +122,51 @@ fn relocate_with(
     encoding: PackEncoding,
     before_commit: impl FnOnce(),
 ) -> io::Result<PackRelayout> {
+    let plan = checked_plan(root, sources)?;
+    let catalog = root.join("packs");
+    let mut receipt = PackRelayout {
+        sources: Vec::new(),
+        target: None,
+        records: 0,
+        payload_bytes: 0,
+        newly_registered_bytes: 0,
+    };
+    if !plan.would_repack() {
+        receipt.sources = plan.sources;
+        return Ok(receipt);
+    }
+    let stage = tempfile::tempdir_in(root)?;
+    let output = stage.path().join("new.pack");
+    BlobPack::write_encoded(
+        pool,
+        plan.locators.keys().copied().collect(),
+        &output,
+        encoding,
+    )?;
+    plan.confirm_shelf(&catalog)?;
+    let attachment = super::install(root, &output)?;
+    if attachment.entries != plan.locators.len() || attachment.newly_registered != 0 {
+        return invalid("replacement pack does not match the selected routes");
+    }
+    let target: ObjectId = attachment.pack.parse().map_err(io::Error::other)?;
+    before_commit();
+    plan.confirm_shelf(&catalog)?;
+    cut("before-route-switch");
+    publish_routes(&catalog, target, &plan.locators)?;
+    cut("after-route-switch");
+    receipt.sources = plan.sources;
+    receipt.target = Some(attachment.pack);
+    receipt.records = plan.locators.len();
+    receipt.payload_bytes = plan.payload_bytes;
+    receipt.newly_registered_bytes = if attachment.new_pack {
+        attachment.bytes
+    } else {
+        0
+    };
+    Ok(receipt)
+}
+
+fn checked_plan(root: &Path, sources: &[ObjectId]) -> io::Result<VerifiedPlan> {
     use cap_fs_ext::DirExt;
     use cap_std::{ambient_authority, fs::Dir};
     let requested = sources.iter().copied().collect::<BTreeSet<_>>();
@@ -65,15 +179,6 @@ fn relocate_with(
     let anchored = Dir::open_ambient_dir(root, ambient_authority())?.open_dir_nofollow("packs")?;
     let catalog = root.join("packs");
     let physical = same_file::Handle::from_file(anchored.try_clone()?.into_std_file())?;
-    let confirm_shelf = || -> io::Result<()> {
-        if same_file::Handle::from_path(&catalog)? != physical {
-            return Err(io::Error::new(
-                io::ErrorKind::WouldBlock,
-                "physical pack shelf changed",
-            ));
-        }
-        Ok(())
-    };
     let snapshot = catalog_snapshot(&anchored, &catalog)?;
     let selected: BTreeMap<i64, SurveyPack> = snapshot
         .packs
@@ -87,7 +192,7 @@ fn relocate_with(
             "source pack is not registered in this pool",
         ));
     }
-    let _scan_bytes = selected
+    let source_file_bytes = selected
         .values()
         .try_fold(0u64, |total, row| total.checked_add(row.bytes))
         .filter(|n| *n <= MAX_SOURCE_READ_BYTES)
@@ -107,17 +212,17 @@ fn relocate_with(
             by_pack.entry(seq).or_default().push(id);
         }
     }
-    let mut receipt = PackRelayout {
+    let mut plan = VerifiedPlan {
         sources: requested.iter().map(ToString::to_string).collect(),
-        target: None,
-        records: 0,
+        locators,
+        active_source_packs: by_pack.len(),
+        source_file_bytes,
         payload_bytes: 0,
-        newly_registered_bytes: 0,
+        physical,
     };
-    if by_pack.len() < 2 {
-        // A completed retry has no currently selected route in the original
-        // sources. Do not rewrite the additive catalog.
-        return Ok(receipt);
+    if !plan.would_repack() {
+        // No selected pair contributes active routes; this is a no-op.
+        return Ok(plan);
     }
     let mut bytes = 0u64;
     for (
@@ -142,29 +247,8 @@ fn relocate_with(
                 .ok_or_else(|| io::Error::other("repack exceeds the decoded payload budget"))?;
         }
     }
-    let stage = tempfile::tempdir_in(root)?;
-    let output = stage.path().join("new.pack");
-    BlobPack::write_encoded(pool, locators.keys().copied().collect(), &output, encoding)?;
-    confirm_shelf()?;
-    let attachment = super::install(root, &output)?;
-    if attachment.entries != locators.len() || attachment.newly_registered != 0 {
-        return invalid("replacement pack does not match the selected routes");
-    }
-    let target: ObjectId = attachment.pack.parse().map_err(io::Error::other)?;
-    before_commit();
-    confirm_shelf()?;
-    cut("before-route-switch");
-    publish_routes(&catalog, target, &locators)?;
-    cut("after-route-switch");
-    receipt.target = Some(attachment.pack);
-    receipt.records = locators.len();
-    receipt.payload_bytes = bytes;
-    receipt.newly_registered_bytes = if attachment.new_pack {
-        attachment.bytes
-    } else {
-        0
-    };
-    Ok(receipt)
+    plan.payload_bytes = bytes;
+    Ok(plan)
 }
 
 fn publish_routes(
@@ -296,6 +380,60 @@ mod tests {
             assert_eq!(result.1, self.retained.len());
             assert_eq!(result.0.distinct_blobs, self.retained.len());
             result.0.relocated_blobs
+        }
+    }
+
+    #[test]
+    fn verified_preview_keeps_catalog_bytes_and_predicts_the_raw_replacement() {
+        for encoding in [PackEncoding::Raw, PackEncoding::Compact] {
+            let f = Fixture::new();
+            let pool = LoosePool::open(f.root()).unwrap();
+            let catalog = f.catalog();
+            let contents = || {
+                fs::read_dir(&catalog)
+                    .unwrap()
+                    .map(|item| item.unwrap().file_name())
+                    .collect::<BTreeSet<_>>()
+            };
+            let before = contents();
+            let exact_state = fs::read(catalog.join("state.sqlite")).unwrap();
+            let preview = pool.preview_repack_blobs(&f.sources, encoding).unwrap();
+            assert!(preview.would_repack && preview.source_files_verified);
+            assert_eq!(preview.active_source_packs, 2);
+            assert_eq!(preview.records, f.retained.len());
+            assert_eq!(preview.payload_bytes, 2 << 20);
+            assert_eq!(
+                preview.source_file_bytes,
+                f.sources
+                    .iter()
+                    .map(|id| fs::metadata(file(&catalog, *id)).unwrap().len())
+                    .sum::<u64>()
+            );
+            assert_eq!(contents(), before);
+            assert_eq!(fs::read(catalog.join("state.sqlite")).unwrap(), exact_state);
+            assert_eq!(f.audit_routes(), 0);
+
+            let actual = pool.repack_blobs(&f.sources, encoding).unwrap();
+            assert_eq!(actual.records, preview.records);
+            assert_eq!(actual.payload_bytes, preview.payload_bytes);
+            assert!(actual.newly_registered_bytes > 0);
+            if encoding == PackEncoding::Raw {
+                assert_eq!(
+                    actual.newly_registered_bytes,
+                    preview.replacement_file_upper_bound_bytes
+                );
+            } else {
+                assert!(actual.newly_registered_bytes < preview.replacement_file_upper_bound_bytes);
+            }
+            f.original_data_is_readable(&pool);
+            let state = fs::read(catalog.join("state.sqlite")).unwrap();
+            let after = contents();
+            let no_op = pool.preview_repack_blobs(&f.sources, encoding).unwrap();
+            assert!(!no_op.would_repack && !no_op.source_files_verified);
+            assert_eq!(no_op.records, 0);
+            assert_eq!(no_op.replacement_file_upper_bound_bytes, 0);
+            assert_eq!(contents(), after);
+            assert_eq!(fs::read(catalog.join("state.sqlite")).unwrap(), state);
         }
     }
 
