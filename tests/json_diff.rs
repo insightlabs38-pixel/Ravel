@@ -194,4 +194,60 @@ fn three_way_json_plan_resolves_disjoint_fields_without_hiding_overlap_or_writin
     assert_eq!(repo.operations(100).unwrap().len(), count);
     assert_eq!(repo.read_branch(&main).unwrap(), Some(ours));
     assert_eq!(fs::read(root.join("data.json")).unwrap(), b"working only");
+    #[cfg(unix)]
+    {
+        let cli = |args: &[&str]| {
+            Command::new(env!("CARGO_BIN_EXE_ravel"))
+                .arg("--json")
+                .arg("--at")
+                .arg(root)
+                .arg("merge")
+                .args(args)
+                .output()
+                .unwrap()
+        };
+        let start = cli(&[&overlap.to_string()]);
+        assert!(!start.status.success());
+        assert!(repo.pending_merge().unwrap().is_some());
+        let refused = cli(&["--resolve-json", "data.json"]);
+        assert!(!refused.status.success());
+        assert!(String::from_utf8_lossy(&refused.stderr).contains("no resolution was recorded"));
+        assert!(
+            repo.pending_merge().unwrap().unwrap().conflicts[0]
+                .custom
+                .is_none()
+        );
+        assert!(cli(&["--abort"]).status.success());
+
+        assert!(!cli(&[&independent.to_string()]).status.success());
+        let resolved = cli(&["--resolve-json", "data.json"]);
+        assert!(resolved.status.success(), "{resolved:?}");
+        assert!(
+            repo.pending_merge().unwrap().unwrap().conflicts[0]
+                .custom
+                .is_some()
+        );
+        assert_eq!(fs::read(root.join("data.json")).unwrap(), b"working only");
+        let finish = [
+            "--continue",
+            "--message",
+            "Finalize explicitly selected JSON",
+            "--author-name",
+            "A",
+            "--author-email",
+            "a@example.test",
+        ];
+        assert!(!cli(&finish).status.success());
+        fs::write(
+            root.join("data.json"),
+            br#"{"left":1,"right":0,"list":[1]}"#,
+        )
+        .unwrap();
+        let finished = cli(&finish);
+        assert!(finished.status.success(), "{finished:?}");
+        let merged: serde_json::Value =
+            serde_json::from_slice(&fs::read(root.join("data.json")).unwrap()).unwrap();
+        assert_eq!(merged, serde_json::json!({"left":1,"right":2,"list":[1]}));
+        assert!(repo.pending_merge().unwrap().is_none());
+    }
 }

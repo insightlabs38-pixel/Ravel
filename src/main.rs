@@ -354,7 +354,7 @@ struct TagArgs {
 
 #[derive(Args)]
 #[group(skip)]
-#[command(group(clap::ArgGroup::new("merge_action").args(["target","pending","proceed","abort","ours","theirs","base","resolve_file"]).required(true).multiple(false)))]
+#[command(group(clap::ArgGroup::new("merge_action").args(["target","pending","proceed","abort","ours","theirs","base","resolve_file","resolve_json"]).required(true).multiple(false)))]
 struct MergeArgs {
     target: Option<ravel::selector::Revision>,
     /// Inspect what would merge without creating a draft or publishing files.
@@ -378,6 +378,9 @@ struct MergeArgs {
     /// Resolve a path to the common ancestor's version.
     #[arg(long)]
     base: Option<ravel::path::RepoPath>,
+    /// Record a clean structural JSON plan for an exact pending conflict path.
+    #[arg(long, conflicts_with = "message")]
+    resolve_json: Option<ravel::path::RepoPath>,
     /// Record an edited regular-file resolution without altering the worktree.
     #[arg(long = "resolve-file", requires = "using", conflicts_with = "message")]
     resolve_file: Option<ravel::path::RepoPath>,
@@ -1328,6 +1331,46 @@ fn merge_unix(cli: &Cli, args: &MergeArgs, repo: &Repository) -> io::Result<()> 
         } else {
             writeln!(out, "no pending merge")
         };
+    }
+    if let Some(path) = &args.resolve_json {
+        use ravel::selector::Revision;
+        let draft = draft
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no merge conflict draft"))?;
+        if !draft.conflicts.iter().any(|row| &row.conflict.path == path) {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "path is not in the merge draft",
+            ));
+        }
+        let plan = repo.plan_json_merge(
+            &Revision::Commit(draft.base),
+            &Revision::Commit(draft.ours),
+            &Revision::Commit(draft.theirs),
+            path,
+        )?;
+        let Some(value) = plan.merged else {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                format!(
+                    "JSON plan has {} conflicting value(s); no resolution was recorded",
+                    plan.conflicts.len()
+                ),
+            ));
+        };
+        let mut data = serde_json::to_vec_pretty(&value).map_err(io::Error::other)?;
+        data.push(b'\n');
+        let mode = ravel::format::Mode::try_from(plan.mode).map_err(io::Error::other)?;
+        repo.choose_merge_file(
+            draft.operation,
+            path,
+            &data,
+            mode == ravel::format::Mode::Executable,
+        )?;
+        return merge_action(
+            cli,
+            draft.operation,
+            "recorded structural JSON resolution for",
+        );
     }
     if let Some(path) = &args.resolve_file {
         let draft = draft
