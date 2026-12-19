@@ -40,6 +40,15 @@ struct Manifest {
 
 impl Repository {
     pub fn materialize(&self, revision: &Revision, into: &Path) -> io::Result<Materialized> {
+        self.materialize_with_directory_sync(revision, into, true)
+    }
+
+    fn materialize_with_directory_sync(
+        &self,
+        revision: &Revision,
+        into: &Path,
+        grouped: bool,
+    ) -> io::Result<Materialized> {
         let found = self.inspect_revision(revision)?;
         let manifest = Manifest::collect(self, found.commit.root)?;
         // Verify every distinct payload before creating a destination. Recheck
@@ -56,35 +65,26 @@ impl Repository {
         flag.write_all(b"Ravel materialization incomplete; do not use partial files.\n")?;
         flag.into_std().sync_all()?;
         sync_dir(&root)?;
-        for (path, (mode, id)) in manifest.entries {
-            let (parent, name) = path
-                .as_str()
-                .rsplit_once('/')
-                .unwrap_or(("", path.as_str()));
+        let mut entries = manifest.entries.into_iter().peekable();
+        while let Some((path, entry)) = entries.next() {
+            let (parent, name) = entry_location(&path);
             let directory = if parent.is_empty() {
                 root.try_clone()?
             } else {
                 open_parent(root.try_clone()?, parent)?
             };
-            if mode == Mode::Directory {
-                directory.create_dir(name)?;
-                sync_dir(&directory)?;
-            } else {
-                let staged = format!(".ravel-materialize-{}", Uuid::new_v4());
-                let mut file = directory
-                    .open_with(&staged, OpenOptions::new().write(true).create_new(true))?
-                    .into_std();
-                let install = (|| {
-                    self.pool().copy_blob(id, &mut file)?;
-                    apply_mode(&file, mode)?;
-                    file.sync_all()?;
-                    drop(file);
-                    directory.hard_link(&staged, &directory, name)
-                })();
-                let cleanup = directory.remove_file(staged);
-                install.and(cleanup)?;
-                sync_dir(&directory)?;
+            self.install_materialized(&directory, name, entry)?;
+            if grouped {
+                while entries
+                    .peek()
+                    .is_some_and(|(next, _)| entry_location(next).0 == parent)
+                {
+                    let (next, entry) = entries.next().expect("materialization entry was peeked");
+                    self.install_materialized(&directory, entry_location(&next).1, entry)?;
+                }
             }
+            // Keep the marker until the last consecutive parent group has been synced.
+            sync_dir(&directory)?;
         }
         root.remove_file(MARKER)?;
         sync_dir(&root)?;
@@ -101,6 +101,42 @@ impl Repository {
             directories: manifest.directories,
         })
     }
+
+    fn install_materialized(
+        &self,
+        directory: &Dir,
+        name: &str,
+        entry: (Mode, ObjectId),
+    ) -> io::Result<()> {
+        let (mode, id) = entry;
+        if mode == Mode::Directory {
+            return directory.create_dir(name);
+        }
+        let staged = format!(".ravel-materialize-{}", Uuid::new_v4());
+        let mut file = directory
+            .open_with(&staged, OpenOptions::new().write(true).create_new(true))?
+            .into_std();
+        let install = (|| {
+            self.pool().copy_blob(id, &mut file)?;
+            apply_mode(&file, mode)?;
+            file.sync_all()?;
+            drop(file);
+            directory.hard_link(&staged, directory, name)
+        })();
+        let cleanup = directory.remove_file(staged);
+        install.and(cleanup)?;
+        #[cfg(test)]
+        if std::env::var_os("RAVEL_MATERIALIZE_TEST_CUT").is_some() {
+            std::process::exit(91);
+        }
+        Ok(())
+    }
+}
+
+fn entry_location(path: &RepoPath) -> (&str, &str) {
+    path.as_str()
+        .rsplit_once('/')
+        .unwrap_or(("", path.as_str()))
 }
 
 impl Manifest {
@@ -171,4 +207,199 @@ fn sync_dir(dir: &Dir) -> io::Result<()> {
 
 fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
+#[cfg(all(test, unix))]
+mod directory_sync_tests {
+    use super::*;
+    use crate::format::{Commit, Identity, TreeEntry};
+    use std::{process::Command, time::Instant};
+
+    fn build(root: &Path, files: usize) -> (Repository, ObjectId) {
+        let repo = Repository::initialize(root).unwrap();
+        let who = Identity {
+            name: b"Fixture".to_vec(),
+            email: b"fixture@example.test".to_vec(),
+            seconds: 1,
+            offset_minutes: 0,
+        };
+        let data = b"exact durable payload";
+        let leaf = repo
+            .pool()
+            .put_blob(data.as_slice(), data.len() as u64)
+            .unwrap();
+        let repo_tree = repo
+            .pool()
+            .put_metadata(&MetadataObject::Tree(
+                (0..files)
+                    .map(|i| TreeEntry {
+                        name: format!("file-{i:04}").into_bytes(),
+                        mode: if i == 0 { Mode::Executable } else { Mode::File },
+                        child: leaf,
+                    })
+                    .collect(),
+            ))
+            .unwrap();
+        let root = repo
+            .pool()
+            .put_metadata(&MetadataObject::Tree(vec![
+                TreeEntry {
+                    name: b"nested".to_vec(),
+                    mode: Mode::Directory,
+                    child: repo_tree,
+                },
+                TreeEntry {
+                    name: b"z".to_vec(),
+                    mode: Mode::File,
+                    child: leaf,
+                },
+            ]))
+            .unwrap();
+        let commit = repo
+            .pool()
+            .put_metadata(&MetadataObject::Commit(Commit {
+                root,
+                parents: Vec::new(),
+                author: who.clone(),
+                committer: who,
+                message: b"fixture".to_vec(),
+            }))
+            .unwrap();
+        (repo, commit)
+    }
+
+    #[test]
+    fn interrupted_group_child() {
+        let Some(path) = std::env::var_os("RAVEL_MATERIALIZE_TEST_SOURCE") else {
+            return;
+        };
+        let repo = Repository::open(Path::new(&path)).unwrap();
+        let root = std::env::var("RAVEL_MATERIALIZE_TEST_REVISION")
+            .unwrap()
+            .parse()
+            .unwrap();
+        let into = std::env::var_os("RAVEL_MATERIALIZE_TEST_DESTINATION").unwrap();
+        repo.materialize(&Revision::Commit(root), Path::new(&into))
+            .unwrap();
+    }
+
+    #[test]
+    fn process_cut_before_group_barrier_never_looks_complete() {
+        use std::os::unix::fs::PermissionsExt;
+        let fixture = tempfile::tempdir().unwrap();
+        let source = fixture.path().join("source");
+        fs::create_dir(&source).unwrap();
+        let (repo, commit) = build(&source, 3);
+        let partial = fixture.path().join("partial");
+        let child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "materialize::directory_sync_tests::interrupted_group_child",
+            ])
+            .env("RAVEL_MATERIALIZE_TEST_SOURCE", &source)
+            .env("RAVEL_MATERIALIZE_TEST_REVISION", commit.to_string())
+            .env("RAVEL_MATERIALIZE_TEST_DESTINATION", &partial)
+            .env("RAVEL_MATERIALIZE_TEST_CUT", "1")
+            .status()
+            .unwrap();
+        assert_eq!(child.code(), Some(91));
+        assert!(partial.join(MARKER).is_file());
+        assert!(partial.join("nested/file-0000").is_file());
+        assert!(!partial.join("z").exists());
+        assert!(
+            repo.materialize(&Revision::Commit(commit), &partial)
+                .is_err()
+        );
+        assert!(partial.join(MARKER).is_file());
+        let clean = fixture.path().join("clean");
+        assert_eq!(
+            repo.materialize(&Revision::Commit(commit), &clean)
+                .unwrap()
+                .files,
+            4
+        );
+        assert!(!clean.join(MARKER).exists());
+        let expected = b"exact durable payload";
+        assert_eq!(fs::read(clean.join("nested/file-0002")).unwrap(), expected);
+        assert_eq!(fs::read(clean.join("z")).unwrap(), expected);
+        assert_ne!(
+            fs::metadata(clean.join("nested/file-0000"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o111,
+            0
+        );
+    }
+
+    #[test]
+    #[ignore = "physical materialization timing; set RAVEL_MATERIALIZE_BENCH_DIR"]
+    fn directory_sync_comparison() {
+        let parent = std::env::var_os("RAVEL_MATERIALIZE_BENCH_DIR").expect("explicit filesystem");
+        let fixture = tempfile::tempdir_in(parent).unwrap();
+        let source = fixture.path().join("source");
+        fs::create_dir(&source).unwrap();
+        let spread = std::env::var_os("RAVEL_MATERIALIZE_BENCH_SPREAD").is_some();
+        let (repo, mut commit) = build(&source, if spread { 1 } else { 512 });
+        if spread {
+            let mut c = repo
+                .inspect_revision(&Revision::Commit(commit))
+                .unwrap()
+                .commit;
+            let MetadataObject::Tree(entries) =
+                repo.pool().get_metadata(c.root, Kind::Tree).unwrap()
+            else {
+                panic!("fixture root is not a tree")
+            };
+            let nested = entries
+                .iter()
+                .find(|row| row.name == b"nested")
+                .unwrap()
+                .child;
+            let mut fanout: Vec<_> = (0..512)
+                .map(|i| TreeEntry {
+                    name: format!("dir-{i:04}").into_bytes(),
+                    mode: Mode::Directory,
+                    child: nested,
+                })
+                .collect();
+            fanout.push(entries.into_iter().find(|row| row.name == b"z").unwrap());
+            c.root = repo
+                .pool()
+                .put_metadata(&MetadataObject::Tree(fanout))
+                .unwrap();
+            commit = repo
+                .pool()
+                .put_metadata(&MetadataObject::Commit(c))
+                .unwrap();
+        }
+        let revision = Revision::Commit(commit);
+        println!("round,grouped,files,micros");
+        for round in 0..3 {
+            for grouped in if round % 2 == 0 {
+                [false, true]
+            } else {
+                [true, false]
+            } {
+                let into = fixture.path().join(format!("out-{round}-{grouped}"));
+                let start = Instant::now();
+                let receipt = repo
+                    .materialize_with_directory_sync(&revision, &into, grouped)
+                    .unwrap();
+                let duration = start.elapsed().as_micros();
+                assert_eq!(receipt.files, 513);
+                assert!(!into.join(MARKER).exists());
+                for i in 0..512 {
+                    let name = if spread {
+                        format!("dir-{i:04}/file-0000")
+                    } else {
+                        format!("nested/file-{i:04}")
+                    };
+                    assert_eq!(fs::read(into.join(name)).unwrap(), b"exact durable payload");
+                }
+                println!("{round},{grouped},{},{duration}", receipt.files);
+                fs::remove_dir_all(into).unwrap();
+            }
+        }
+    }
 }

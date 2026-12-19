@@ -1,3 +1,4 @@
+# Qualification point: grouped safe export, sparse Project materialization, and backup verification.
 # Qualification point: coherent Project static rollout, CI bisect, and explicit pack CLI.
 # Qualification point: Project doctor, Snapshot release plans, and raw Blob packs.
 # Qualification point: shared pools and bounded duplicate-object staging.
