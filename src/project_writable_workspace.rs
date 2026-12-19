@@ -10,8 +10,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs::{self, File},
-    io,
+    fs, io,
     path::{Path, PathBuf},
 };
 use uuid::Uuid;
@@ -36,7 +35,7 @@ struct ReadyMembers {
     pools: BTreeMap<String, Uuid>,
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 #[derive(Debug, Serialize)]
 pub struct WritableWorkspace {
     pub id: Uuid,
@@ -229,7 +228,7 @@ fn read_record<T: serde::de::DeserializeOwned>(path: &Path) -> io::Result<T> {
             "workspace administrative entry is not an ordinary file",
         ));
     }
-    serde_json::from_slice(&crate::io::read_bounded(File::open(path)?, 1 << 20)?)
+    serde_json::from_slice(&crate::io::read_bounded(fs::File::open(path)?, 1 << 20)?)
         .map_err(io::Error::other)
 }
 
@@ -255,7 +254,7 @@ fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod provision {
     use super::*;
     use crate::{
@@ -268,9 +267,11 @@ mod provision {
         snapshots::{SnapshotSelector, bound_repository},
     };
     use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt};
+    #[cfg(unix)]
+    use cap_std::fs::OpenOptionsExt;
     use cap_std::{
         ambient_authority,
-        fs::{Dir, OpenOptions, OpenOptionsExt},
+        fs::{Dir, OpenOptions},
     };
     use rusqlite::TransactionBehavior;
 
@@ -528,8 +529,9 @@ mod provision {
                 .read(true)
                 .write(true)
                 .create(true)
-                .follow(FollowSymlinks::No)
-                .custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32);
+                .follow(FollowSymlinks::No);
+            #[cfg(unix)]
+            options.custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32);
             let owner = lock_dir
                 .open_with(format!("workspace-{}.lock", intent.id), &options)?
                 .into_std();
@@ -813,13 +815,32 @@ mod provision {
         let base = path
             .file_name()
             .ok_or_else(|| invalid("writable workspace requires a new directory name"))?;
+        #[cfg(windows)]
+        if base
+            .to_str()
+            .and_then(|name| name.parse::<crate::path::RepoPath>().ok())
+            .is_none()
+        {
+            return Err(invalid(
+                "workspace destination leaf is not portable on Windows",
+            ));
+        }
         Ok(fs::canonicalize(parent)?.join(base))
     }
 
+    #[cfg(unix)]
     fn flush(path: &Path) -> io::Result<()> {
-        File::open(path)?.sync_all()
+        fs::File::open(path)?.sync_all()
     }
 
+    // The regular owner/ready files are still synced. Windows uses the
+    // native write-through no-replacement move, not a directory-fsync claim.
+    #[cfg(windows)]
+    fn flush(_path: &Path) -> io::Result<()> {
+        Ok(())
+    }
+
+    #[cfg(unix)]
     fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
         rustix::fs::renameat_with(
             rustix::fs::CWD,
@@ -831,12 +852,24 @@ mod provision {
         Ok(())
     }
 
+    #[cfg(windows)]
+    fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
+        use std::os::windows::ffi::OsStrExt;
+        if [from, to]
+            .iter()
+            .any(|path| path.as_os_str().encode_wide().any(|word| word == 0))
+        {
+            return Err(invalid("workspace move path contains NUL"));
+        }
+        atomicwrites::move_atomic(from, to)
+    }
+
     fn conflict(message: &'static str) -> io::Error {
         io::Error::new(io::ErrorKind::WouldBlock, message)
     }
 }
 
-#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+#[cfg(all(test, any(target_os = "linux", target_os = "macos", windows)))]
 mod tests {
     use super::*;
     use crate::{
@@ -1318,5 +1351,32 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_late_empty_directory_is_never_replaced_by_the_workspace() {
+        let f = Fixture::new();
+        let into = f.temp.path().join("late competing Ω");
+        f.project
+            .reserve_workspace("late", f.snapshot.id, &into)
+            .unwrap();
+        let mut late_created = false;
+        let raced = f.project.resume_workspace_with("late", |phase, _| {
+            if phase == "before-root" {
+                fs::create_dir(&into).unwrap();
+                late_created = true;
+            }
+        });
+        assert!(late_created);
+        assert!(raced.is_err());
+        assert_eq!(fs::read_dir(&into).unwrap().count(), 0);
+        assert!(f.project.workspace(Some("late")).is_err());
+        fs::remove_dir(&into).unwrap();
+        let recovered = f.project.resume_workspace("late").unwrap();
+        assert_eq!(recovered.root, into);
+        assert_eq!(
+            fs::read(recovered.components["app"].join("file")).unwrap(),
+            b"pinned app"
+        );
     }
 }

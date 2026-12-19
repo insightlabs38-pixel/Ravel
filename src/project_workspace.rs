@@ -19,7 +19,7 @@ use std::{
 };
 use uuid::Uuid;
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub use crate::project_writable_workspace::WritableWorkspace;
 
 #[derive(Debug)]

@@ -33,7 +33,7 @@ pub(super) enum WorkspaceCommand {
         name: String,
     },
     /// Provision independent writable component checkouts of one published Snapshot.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     Provision {
         name: String,
         #[arg(long)]
@@ -47,12 +47,12 @@ pub(super) enum WorkspaceCommand {
         include_dependencies: bool,
     },
     /// Resume a writable checkout provisioning claim without touching source checkouts.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     ResumeProvision {
         name: String,
     },
     /// Prepare a Snapshot from exact committed independent checkout heads.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     Propose {
         name: String,
         #[arg(long = "ref", default_value = "main")]
@@ -78,7 +78,7 @@ pub(super) fn run(
     out: &mut impl Write,
 ) -> io::Result<()> {
     match c {
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         WorkspaceCommand::Provision {
             name,
             from,
@@ -90,9 +90,9 @@ pub(super) fn run(
             out,
             p.provision_components(name, from, into, components, *include_dependencies)?,
         ),
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         WorkspaceCommand::ResumeProvision { name } => writable(cli, out, p.resume_workspace(name)?),
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         WorkspaceCommand::Propose {
             name,
             reference,
@@ -205,7 +205,7 @@ pub(super) fn run(
         }
     }
 }
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 fn writable(
     cli: &crate::Cli,
     out: &mut impl Write,
