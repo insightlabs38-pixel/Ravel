@@ -1,0 +1,7 @@
+# Portable Project Snapshot exchange
+
+`ravel project bundle main --into release.ravel` exports the exact published Snapshot selected by `main`, its complete ancestor spine, and every referenced canonical manifest and native commit closure. The archive uses a single sorted object set per logical repository, so sharing across ancestor revisions is retained. It also carries historical components that are no longer in the current manifest.
+
+`ravel project restore release.ravel --into recovered` verifies the whole bundle and publishes the selected Snapshot on `main` in a new directory. Pass `--reference NAME` to use a different destination reference. The restored Project and logical repository IDs are unchanged; object pools are independent, with new local bindings. To inspect files, create a view with `ravel --at recovered project workspace create restored --from main`, then run `ravel --at recovered project workspace materialize restored --into source`. Native repository branches, active worktrees, local execution receipts, attestations, Change Sets and deployment state are not copied by this command.
+
+The destination must not exist. Interrupted or rejected transfers leave either no destination or one without a ready marker. Ordinary `project init` refuses to promote an incomplete restore. Inspect or discard the incomplete destination and retry to a fresh path. Bundle integrity detects corruption; it is not proof of authorship.

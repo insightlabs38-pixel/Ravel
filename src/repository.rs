@@ -40,6 +40,12 @@ impl Repository {
     /// Initialize an ordinary directory without mutating tracked workspace files.
     /// The ready marker is published only after the independent pool and committed SQLite schema.
     pub fn initialize(root: &Path) -> io::Result<Self> {
+        Self::initialize_as(root, None)
+    }
+
+    // Only verified Project restore uses the original logical repository
+    // identity. The object pool still gets a fresh, machine-local identity.
+    pub(crate) fn initialize_as(root: &Path, restored: Option<Uuid>) -> io::Result<Self> {
         let root = fs::canonicalize(root)?;
         let metadata = root.join(".ravel");
         match fs::create_dir(&metadata) {
@@ -110,7 +116,7 @@ impl Repository {
                 txn.execute(
                     "INSERT INTO repository VALUES(1, ?1, ?2, ?3)",
                     params![
-                        Uuid::new_v4().to_string(),
+                        restored.unwrap_or_else(Uuid::new_v4).to_string(),
                         pool_id.to_string(),
                         DEFAULT_BRANCH
                     ],
@@ -122,6 +128,9 @@ impl Repository {
         }
         txn.commit().map_err(sql_error)?;
         let info = load_info(&connection, root, pool_id)?;
+        if restored.is_some_and(|id| id != info.id) {
+            return invalid("interrupted repository restore has a different identity");
+        }
         publish_new(&metadata.join("READY"), READY)?;
         #[cfg(unix)]
         File::open(&info.root)?.sync_all()?;

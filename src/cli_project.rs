@@ -51,6 +51,21 @@ pub(super) enum ProjectCommand {
         #[command(subcommand)]
         command: crate::cli_snapshot::SnapshotCommand,
     },
+    /// Export a published Snapshot and its complete portable ancestor closure.
+    Bundle {
+        #[arg(default_value = "main")]
+        snapshot: ravel::snapshots::SnapshotSelector,
+        #[arg(long)]
+        into: PathBuf,
+    },
+    /// Verify a Project bundle and restore it into a new directory.
+    Restore {
+        input: PathBuf,
+        #[arg(long)]
+        into: PathBuf,
+        #[arg(long, default_value = "main")]
+        reference: ravel::refs::BranchName,
+    },
     /// Manage Project-local membership and machine bindings.
     Component {
         #[command(subcommand)]
@@ -100,9 +115,24 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
         }
         return writeln!(out, "Initialized Project {name} ({})", project.info().id);
     }
+    if let ProjectCommand::Restore {
+        input,
+        into,
+        reference,
+    } = command
+    {
+        let receipt = ravel::project_exchange::restore_snapshot_bundle(input, into, reference)?;
+        return print_exchange(cli, &mut out, &receipt);
+    }
     let project = project_at(&at)?;
     match command {
-        ProjectCommand::Init { .. } => Err(invalid("expected an existing Project")),
+        ProjectCommand::Init { .. } | ProjectCommand::Restore { .. } => {
+            Err(invalid("expected an existing Project"))
+        }
+        ProjectCommand::Bundle { snapshot, into } => {
+            let receipt = project.write_snapshot_bundle(snapshot, into)?;
+            print_exchange(cli, &mut out, &receipt)
+        }
         ProjectCommand::Show => {
             let active = project.manifest()?;
             if cli.json {
@@ -248,4 +278,20 @@ fn components(out: &mut impl Write, rows: &[ComponentStatus]) -> io::Result<()> 
 
 fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message)
+}
+
+fn print_exchange(
+    cli: &crate::Cli,
+    out: &mut impl Write,
+    r: &ravel::project_exchange::ProjectExchangeReceipt,
+) -> io::Result<()> {
+    if cli.json {
+        writeln!(out, "{}", json!({"schema": 1, "exchange": r}))
+    } else {
+        writeln!(
+            out,
+            "{}: {} Snapshots, {} repositories, {} objects",
+            r.snapshot, r.snapshots, r.repositories, r.objects
+        )
+    }
 }

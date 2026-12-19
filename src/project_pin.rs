@@ -45,6 +45,49 @@ impl Repository {
         tx.commit().map_err(sql_error)
     }
 
+    // Project exchange has already verified the exact union of commit
+    // closures. Preserve the same receipts without walking each history again.
+    pub(crate) fn retain_exchange_pins(
+        &self,
+        project: Uuid,
+        pins: &[(Uuid, Pin)],
+    ) -> io::Result<()> {
+        let mut roots = std::collections::BTreeMap::new();
+        let mut c = database(&self.info().root.join(".ravel"), false)?;
+        let tx = c
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sql_error)?;
+        ensure_pin_schema(&tx)?;
+        let mut insert = tx
+            .prepare("INSERT INTO project_pins VALUES(?1,?2,?3,?4,?5)")
+            .map_err(sql_error)?;
+        let project = project.to_string();
+        for (operation, pin) in pins {
+            let root = match roots.entry(pin.commit) {
+                std::collections::btree_map::Entry::Occupied(entry) => *entry.get(),
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    *entry.insert(load_commit(self, pin.commit)?.root)
+                }
+            };
+            if self.info().id != pin.repository || root != pin.tree {
+                return Err(invalid(
+                    "Project exchange pin differs from its verified repository",
+                ));
+            }
+            insert
+                .execute(params![
+                    project,
+                    operation.to_string(),
+                    pin.component.to_string(),
+                    &pin.commit.0[..],
+                    &pin.tree.0[..]
+                ])
+                .map_err(sql_error)?;
+        }
+        drop(insert);
+        tx.commit().map_err(sql_error)
+    }
+
     pub(crate) fn has_project_pin(
         &self,
         project: Uuid,

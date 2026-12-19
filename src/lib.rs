@@ -29,6 +29,7 @@ pub mod pipeline;
 pub mod pool;
 pub mod preview;
 pub mod project;
+pub mod project_exchange;
 pub mod project_manifest;
 mod project_pin;
 pub mod project_workspace;

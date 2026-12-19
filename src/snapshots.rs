@@ -48,7 +48,117 @@ impl std::str::FromStr for SnapshotSelector {
     }
 }
 
+type ExchangeSelection = (
+    Vec<Snapshot>,
+    BTreeMap<ObjectId, ManifestVersion>,
+    BTreeMap<Uuid, (Uuid, PathBuf)>,
+);
 impl Project {
+    pub(crate) fn exchange_selection(
+        &self,
+        selector: &SnapshotSelector,
+    ) -> io::Result<ExchangeSelection> {
+        let mut c = self.connection()?;
+        let tx = c.transaction().map_err(sql_error)?;
+        let mut current = resolve_snapshot(&tx, selector)?;
+        let mut history = Vec::new();
+        let mut manifests = BTreeMap::new();
+        let mut pins = 0usize;
+        let mut portable_manifest_bytes = 0usize;
+        loop {
+            if history.len() == 4096 {
+                return Err(invalid("Project exchange exceeds 4096 Snapshots"));
+            }
+            pins += current.pins.len();
+            if pins > 65_536 {
+                return Err(invalid("Project exchange exceeds 65536 pins"));
+            }
+            if let std::collections::btree_map::Entry::Vacant(entry) =
+                manifests.entry(current.manifest)
+            {
+                let manifest = load_manifest(&tx, current.manifest)?;
+                portable_manifest_bytes += manifest.manifest.canonical_toml()?.len();
+                if portable_manifest_bytes > 16 << 20 {
+                    return Err(invalid("Project exchange exceeds portable manifest budget"));
+                }
+                entry.insert(manifest);
+            }
+            let parent = current.parents.first().copied();
+            history.push(current);
+            match parent {
+                Some(parent) => {
+                    current = read_snapshot(&tx, parent)?.ok_or_else(|| {
+                        invalid("Project exchange is missing a Snapshot ancestor")
+                    })?;
+                }
+                None => break,
+            }
+        }
+        history.reverse();
+        Ok((history, manifests, bindings(&tx)?))
+    }
+
+    pub(crate) fn install_exchange(
+        &self,
+        reference: &BranchName,
+        history: &[Snapshot],
+        manifests: &BTreeMap<ObjectId, ManifestVersion>,
+        repositories: &BTreeMap<Uuid, Repository>,
+    ) -> io::Result<()> {
+        let mut db = self.connection()?;
+        let tx = db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sql_error)?;
+        create_schema(&tx)?;
+        let mut prior: Option<ObjectId> = None;
+        let mut retained: BTreeMap<Uuid, Vec<(Uuid, Pin)>> = BTreeMap::new();
+        for snapshot in history {
+            let manifest = manifests
+                .get(&snapshot.manifest)
+                .ok_or_else(|| invalid("missing restored manifest"))?;
+            if snapshot.parents != prior.into_iter().collect::<Vec<_>>() {
+                return Err(invalid("restored Snapshot ancestry is disconnected"));
+            }
+            crate::project::advance_manifest(&tx, &manifest.manifest)?;
+            let op = Uuid::new_v4();
+            tx.execute(
+                "INSERT INTO snapshots(id,manifest,parent,content,pin_count,operation) VALUES(?1,?2,?3,?4,?5,?6)",
+                params![&snapshot.id.0[..], &snapshot.manifest.0[..], prior.map(|id| id.0.to_vec()),
+                        &snapshot.content.0[..], snapshot.pins.len(), op.to_string()],
+            ).map_err(sql_error)?;
+            for (component, pin) in manifest.manifest.components.iter().zip(&snapshot.pins) {
+                let repo = repositories
+                    .get(&pin.repository)
+                    .ok_or_else(|| invalid("missing restored repository"))?;
+                retained.entry(pin.repository).or_default().push((op, *pin));
+                crate::project::write_binding(&tx, component, repo)?;
+                tx.execute(
+                    "INSERT INTO snapshot_pins(snapshot,component,repository,commit_id,tree_id) VALUES(?1,?2,?3,?4,?5)",
+                    params![&snapshot.id.0[..], pin.component.to_string(), pin.repository.to_string(), &pin.commit.0[..], &pin.tree.0[..]],
+                ).map_err(sql_error)?;
+            }
+            if read_snapshot(&tx, snapshot.id)?.as_ref() != Some(snapshot) {
+                return Err(invalid(
+                    "restored Snapshot differs from its verified selection",
+                ));
+            }
+            prior = Some(snapshot.id);
+        }
+        for (id, pins) in retained {
+            repositories
+                .get(&id)
+                .ok_or_else(|| invalid("missing retention repository"))?
+                .retain_exchange_pins(self.info().id, &pins)?;
+        }
+        let head = prior.ok_or_else(|| invalid("Project exchange has no Snapshot"))?;
+        tx.execute(
+            "INSERT INTO snapshot_refs(name,id) VALUES(?1,?2)",
+            params![reference.as_str(), &head.0[..]],
+        )
+        .map_err(sql_error)?;
+        tx.commit().map_err(sql_error)
+    }
+
     pub fn snapshot_ref(&self, name: &BranchName) -> io::Result<Option<ObjectId>> {
         read_ref(&self.connection()?, name)
     }

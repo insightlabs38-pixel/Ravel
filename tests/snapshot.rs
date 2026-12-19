@@ -154,3 +154,170 @@ fn two_projects_share_a_repo_but_keep_distinct_exact_pins_and_retention() {
     assert_eq!(q.snapshot_ref(&name).unwrap(), Some(q_snap.id));
     assert_eq!(lib.verify(true).unwrap().project_pins, 2);
 }
+
+#[test]
+fn project_bundle_restores_exact_snapshot_ancestry_from_independent_storage() {
+    use ravel::snapshots::SnapshotSelector;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let app_path = directory(root, "source-app");
+    let lib_path = directory(root, "source-lib");
+    let app = Repository::initialize(&app_path).unwrap();
+    let dropped = Repository::initialize(&lib_path).unwrap();
+    native(&app, b"old app");
+    native(&dropped, b"old library");
+    let dir = directory(root, "source-project");
+    let p = Project::initialize(&dir, "release").unwrap();
+    add(&p, &app, "app");
+    add(&p, &dropped, "legacy");
+    let first = cli(&dir, &["project", "snapshot", "create"]);
+    let first_id = first["snapshot"]["id"].as_str().unwrap();
+    native(&app, b"new app");
+    p.remove_component("legacy").unwrap();
+    p.remove_component("app").unwrap();
+    add(&p, &app, "mirror");
+    let second = cli(
+        &dir,
+        &["project", "snapshot", "create", "--pin", "mirror=@"],
+    );
+    let second_id = second["snapshot"]["id"].as_str().unwrap();
+    fs::write(app_path.join("f"), b"working copy only").unwrap();
+
+    let bundle = root.join("release.ravel");
+    let receipt = cli(
+        &dir,
+        &["project", "bundle", "--into", bundle.to_str().unwrap()],
+    );
+    assert_eq!(receipt["exchange"]["repositories"], 2);
+    assert_eq!(receipt["exchange"]["snapshots"], 2);
+    assert_eq!(receipt["exchange"]["objects"], 9);
+    assert_eq!(receipt["exchange"]["snapshot"], second_id);
+    let repeat = root.join("repeat.ravel");
+    cli(
+        &dir,
+        &[
+            "project",
+            "bundle",
+            second_id,
+            "--into",
+            repeat.to_str().unwrap(),
+        ],
+    );
+    let bytes = fs::read(&bundle).unwrap();
+    let original_path = app_path.to_str().unwrap().as_bytes();
+    assert!(
+        !bytes
+            .windows(original_path.len())
+            .any(|slice| slice == original_path)
+    );
+    assert_eq!(bytes, fs::read(repeat).unwrap());
+    for source in [&app_path, &lib_path, &dir] {
+        fs::rename(source, source.with_extension("away")).unwrap();
+    }
+
+    let restored = root.join("recovered");
+    let made = cli(
+        root,
+        &[
+            "project",
+            "restore",
+            bundle.to_str().unwrap(),
+            "--into",
+            restored.to_str().unwrap(),
+            "--reference",
+            "recovered",
+        ],
+    );
+    assert_eq!(made, receipt);
+    let r = Project::open(&restored).unwrap();
+    assert_eq!(r.info().id, p.info().id);
+    assert_eq!(
+        r.resolve_snapshot(&"recovered".parse().unwrap())
+            .unwrap()
+            .id,
+        second_id.parse::<ObjectId>().unwrap()
+    );
+    assert!(r.snapshot_ref(&"main".parse().unwrap()).unwrap().is_none());
+    assert_eq!(r.components().unwrap().len(), 1);
+    let replay = root.join("reexport.ravel");
+    cli(
+        &restored,
+        &[
+            "project",
+            "bundle",
+            "recovered",
+            "--into",
+            replay.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(fs::read(replay).unwrap(), bytes);
+    let old = root.join("materialized-old");
+    let new = root.join("materialized-new");
+    r.materialize_snapshot(&SnapshotSelector::Id(first_id.parse().unwrap()), &old)
+        .unwrap();
+    r.materialize_snapshot(&SnapshotSelector::Id(second_id.parse().unwrap()), &new)
+        .unwrap();
+    assert_eq!(fs::read(old.join("legacy/f")).unwrap(), b"old library");
+    assert_eq!(fs::read(old.join("app/f")).unwrap(), b"old app");
+    assert_eq!(fs::read(new.join("mirror/f")).unwrap(), b"new app");
+    assert!(!new.join("app").exists());
+    assert!(!new.join("legacy").exists());
+    for original in [&app, &dropped] {
+        let local = Repository::open(
+            &restored
+                .join(".ravel-project/repositories")
+                .join(original.info().id.to_string()),
+        )
+        .unwrap();
+        assert_eq!(local.info().id, original.info().id);
+        assert_ne!(local.info().pool_id, original.info().pool_id);
+        assert!(local.verify(true).is_ok());
+        assert!(
+            local
+                .read_branch(&"main".parse().unwrap())
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    for (variant, mut corrupt) in [
+        ("footer", bytes.clone()),
+        ("trailing", bytes.clone()),
+        ("short", bytes.clone()),
+    ] {
+        match variant {
+            "footer" => *corrupt.last_mut().unwrap() ^= 1,
+            "trailing" => corrupt.push(0),
+            _ => {
+                corrupt.truncate(corrupt.len() - 40);
+            }
+        }
+        let broken = root.join(format!("{variant}.bundle"));
+        let rejected = root.join(format!("rejected-{variant}"));
+        fs::write(&broken, corrupt).unwrap();
+        assert!(
+            ravel::project_exchange::restore_snapshot_bundle(
+                &broken,
+                &rejected,
+                &"main".parse().unwrap()
+            )
+            .is_err()
+        );
+        assert!(!rejected.join(".ravel-project/READY").exists());
+        assert!(Project::open(&rejected).is_err());
+        assert!(Project::initialize(&rejected, "release").is_err());
+    }
+    assert!(
+        ravel::project_exchange::restore_snapshot_bundle(
+            &bundle,
+            &restored,
+            &"main".parse().unwrap()
+        )
+        .is_err()
+    );
+    let reread = Project::open(&restored).unwrap();
+    assert_eq!(
+        reread.snapshot_ref(&"recovered".parse().unwrap()).unwrap(),
+        Some(second_id.parse().unwrap())
+    );
+}

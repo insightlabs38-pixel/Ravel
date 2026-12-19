@@ -73,24 +73,7 @@ impl Repository {
         }
         output.write_all(&(objects.len() as u32).to_le_bytes())?;
         let mut total = 0u64;
-        for (id, kind) in &objects {
-            if *kind == Kind::Blob {
-                let len = self.pool().blob_length(*id)?;
-                add_budget(&mut total, len)?;
-                record(&mut output, *id, *kind, len)?;
-                self.pool().copy_blob(*id, &mut output)?;
-            } else {
-                let bytes = self
-                    .pool()
-                    .get_metadata(*id, *kind)?
-                    .canonical()
-                    .map_err(io::Error::other)?;
-                let len = bytes.len() as u64;
-                add_budget(&mut total, len)?;
-                record(&mut output, *id, *kind, len)?;
-                output.write_all(&bytes)?;
-            }
-        }
+        write_records(self, &objects, &mut output, &mut total)?;
         let checksum = output.hash.finalize();
         staging.as_file_mut().write_all(checksum.as_bytes())?;
         staging.as_file().sync_all()?;
@@ -220,39 +203,8 @@ fn ingest(
         }
         None => BTreeMap::new(),
     };
-    let mut received = BTreeMap::new();
-    let mut last = None;
     let mut total = 0;
-    for _ in 0..count {
-        let id = ObjectId(read(&mut reader)?);
-        let kind = Kind::try_from(read::<1>(&mut reader)?[0]).map_err(io::Error::other)?;
-        let len = u64::from_le_bytes(read(&mut reader)?);
-        if last.is_some_and(|before| id <= before) {
-            return Err(invalid("bundle object order is not strictly canonical"));
-        }
-        last = Some(id);
-        received.insert(id, kind);
-        add_budget(&mut total, len)?;
-        let stored = if kind == Kind::Blob {
-            repo.pool().put_blob((&mut reader).take(len), len)?
-        } else {
-            if len > MAX_METADATA {
-                return Err(invalid("bundle metadata exceeds decoded limit"));
-            }
-            let mut data = vec![0; len as usize];
-            reader.read_exact(&mut data)?;
-            let item = MetadataObject::decode(kind, &data).map_err(io::Error::other)?;
-            if item.canonical().map_err(io::Error::other)? != data {
-                return Err(invalid("bundle metadata is not canonical"));
-            }
-            repo.pool().put_metadata(&item)?
-        };
-        if stored != id {
-            return Err(invalid(
-                "bundle object bytes do not match the declared identity",
-            ));
-        }
-    }
+    let received = read_records(repo, count, &mut reader, &mut total)?;
     let expected = reader.hash.finalize();
     let footer = read::<32>(&mut reader.source)?;
     let mut trailing = [0];
@@ -277,9 +229,89 @@ fn ingest(
         payload_bytes: total,
     })
 }
+pub(crate) fn write_records(
+    repo: &Repository,
+    objects: &BTreeMap<ObjectId, Kind>,
+    output: &mut impl Write,
+    total: &mut u64,
+) -> io::Result<()> {
+    for (id, kind) in objects {
+        if *kind == Kind::Blob {
+            let len = repo.pool().blob_length(*id)?;
+            add_budget(total, len)?;
+            record(output, *id, *kind, len)?;
+            repo.pool().copy_blob(*id, &mut *output)?;
+        } else {
+            let bytes = repo
+                .pool()
+                .get_metadata(*id, *kind)?
+                .canonical()
+                .map_err(io::Error::other)?;
+            let len = bytes.len() as u64;
+            add_budget(total, len)?;
+            record(output, *id, *kind, len)?;
+            output.write_all(&bytes)?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn read_records(
+    repo: &Repository,
+    count: usize,
+    reader: &mut impl Read,
+    total: &mut u64,
+) -> io::Result<BTreeMap<ObjectId, Kind>> {
+    if count == 0 || count > MAX_COUNT {
+        return Err(invalid("bundle object count exceeds bounds"));
+    }
+    let mut received = BTreeMap::new();
+    let mut last = None;
+    for _ in 0..count {
+        let id = ObjectId(read(reader)?);
+        let kind = Kind::try_from(read::<1>(reader)?[0]).map_err(io::Error::other)?;
+        let len = u64::from_le_bytes(read(reader)?);
+        if last.is_some_and(|before| id <= before) {
+            return Err(invalid("bundle object order is not strictly canonical"));
+        }
+        last = Some(id);
+        received.insert(id, kind);
+        add_budget(total, len)?;
+        let stored = if kind == Kind::Blob {
+            repo.pool().put_blob((&mut *reader).take(len), len)?
+        } else {
+            if len > MAX_METADATA {
+                return Err(invalid("bundle metadata exceeds decoded limit"));
+            }
+            let mut data = vec![0; len as usize];
+            reader.read_exact(&mut data)?;
+            let item = MetadataObject::decode(kind, &data).map_err(io::Error::other)?;
+            if item.canonical().map_err(io::Error::other)? != data {
+                return Err(invalid("bundle metadata is not canonical"));
+            }
+            repo.pool().put_metadata(&item)?
+        };
+        if stored != id {
+            return Err(invalid(
+                "bundle object bytes do not match the declared identity",
+            ));
+        }
+    }
+    Ok(received)
+}
 fn closure(repo: &Repository, start: ObjectId) -> io::Result<BTreeMap<ObjectId, Kind>> {
+    closure_many(repo, &[start])
+}
+
+pub(crate) fn closure_many(
+    repo: &Repository,
+    roots: &[ObjectId],
+) -> io::Result<BTreeMap<ObjectId, Kind>> {
+    if roots.is_empty() || roots.len() > MAX_COUNT {
+        return Err(invalid("bundle root count exceeds work limit"));
+    }
     let mut seen = HashSet::new();
-    let mut pending = vec![(start, Kind::Commit)];
+    let mut pending: Vec<_> = roots.iter().map(|&id| (id, Kind::Commit)).collect();
     let mut values = BTreeMap::new();
     while let Some((id, kind)) = pending.pop() {
         if !seen.insert((id, kind)) {
@@ -319,7 +351,11 @@ fn closure(repo: &Repository, start: ObjectId) -> io::Result<BTreeMap<ObjectId, 
         pending.extend(children);
     }
     // Check tree depth and reachability using the same verification gate as refs.
-    crate::verify::walk(repo, vec![(Kind::Commit, start)], false)?;
+    crate::verify::walk(
+        repo,
+        roots.iter().map(|&id| (Kind::Commit, id)).collect(),
+        false,
+    )?;
     Ok(values)
 }
 fn record(w: &mut impl Write, id: ObjectId, kind: Kind, len: u64) -> io::Result<()> {
@@ -341,12 +377,12 @@ fn add_budget(total: &mut u64, bytes: u64) -> io::Result<()> {
     }
     Ok(())
 }
-struct HashWriter<W> {
+pub(crate) struct HashWriter<W> {
     target: W,
-    hash: blake3::Hasher,
+    pub(crate) hash: blake3::Hasher,
 }
 impl<W> HashWriter<W> {
-    fn new(target: W) -> Self {
+    pub(crate) fn new(target: W) -> Self {
         Self {
             target,
             hash: blake3::Hasher::new(),
@@ -363,12 +399,12 @@ impl<W: Write> Write for HashWriter<W> {
         self.target.flush()
     }
 }
-struct HashReader<R> {
-    source: R,
-    hash: blake3::Hasher,
+pub(crate) struct HashReader<R> {
+    pub(crate) source: R,
+    pub(crate) hash: blake3::Hasher,
 }
 impl<R> HashReader<R> {
-    fn new(source: R) -> Self {
+    pub(crate) fn new(source: R) -> Self {
         Self {
             source,
             hash: blake3::Hasher::new(),

@@ -71,6 +71,14 @@ impl Drop for InitLock {
 
 impl Project {
     pub fn initialize(root: &Path, name: &str) -> io::Result<Self> {
+        Self::initialize_as(root, name, None)
+    }
+
+    pub(crate) fn initialize_as(
+        root: &Path,
+        name: &str,
+        restored: Option<Uuid>,
+    ) -> io::Result<Self> {
         if !crate::project_manifest::valid_name(name) {
             return Err(invalid("invalid Project name"));
         }
@@ -105,6 +113,16 @@ impl Project {
                 "Project already initialized",
             ));
         }
+        let restoring = metadata.join("RESTORE");
+        if let Some(id) = restored {
+            // Only the importer can publish this destination. Ordinary
+            // interrupted init must never turn unverified restore data ready.
+            crate::io::publish_new(&restoring, id.to_string().as_bytes())?;
+        } else if fs::symlink_metadata(&restoring).is_ok() {
+            return Err(invalid(
+                "Project destination contains an unfinished restore",
+            ));
+        }
         let mut db = database(&metadata, true)?;
         db.pragma_update(None, "journal_mode", "WAL")
             .map_err(sql_error)?;
@@ -122,7 +140,7 @@ impl Project {
                      CREATE TABLE bindings(component TEXT PRIMARY KEY REFERENCES component_identity(id), repository TEXT NOT NULL, root TEXT NOT NULL) WITHOUT ROWID, STRICT;
                      PRAGMA user_version=1;"
                 ).map_err(sql_error)?;
-                let id = Uuid::new_v4();
+                let id = restored.unwrap_or_else(Uuid::new_v4);
                 let manifest = Manifest {
                     schema: 1,
                     required_pipeline: None,
@@ -149,13 +167,27 @@ impl Project {
             }
             _ => return Err(invalid("unknown Project database version")),
         };
+        if restored.is_some_and(|expected| expected != id) {
+            return Err(invalid(
+                "interrupted Project restore has a different identity",
+            ));
+        }
         tx.commit().map_err(sql_error)?;
-        crate::io::publish_new(&ready, READY)?;
-        #[cfg(unix)]
-        File::open(&root)?.sync_all()?;
-        Ok(Self {
+        let project = Self {
             info: ProjectInfo { id, root },
-        })
+        };
+        if restored.is_none() {
+            // Keep the original init lock until the ready marker is durable.
+            project.mark_ready()?;
+        }
+        Ok(project)
+    }
+
+    pub(crate) fn mark_ready(&self) -> io::Result<()> {
+        crate::io::publish_new(&self.info.root.join(METADATA).join("READY"), READY)?;
+        #[cfg(unix)]
+        File::open(&self.info.root)?.sync_all()?;
+        Ok(())
     }
 
     pub fn open(root: &Path) -> io::Result<Self> {
@@ -390,7 +422,11 @@ pub(crate) fn bindings(c: &Connection) -> io::Result<BTreeMap<Uuid, (Uuid, PathB
     Ok(result)
 }
 
-fn write_binding(tx: &Transaction<'_>, c: &Component, repo: &Repository) -> io::Result<()> {
+pub(crate) fn write_binding(
+    tx: &Transaction<'_>,
+    c: &Component,
+    repo: &Repository,
+) -> io::Result<()> {
     if c.repository != repo.info().id {
         return Err(invalid(
             "selected repository UUID does not match the component",
@@ -432,7 +468,7 @@ fn insert_manifest(tx: &Transaction<'_>, m: &Manifest) -> io::Result<ObjectId> {
     Ok(digest)
 }
 
-fn advance_manifest(tx: &Transaction<'_>, m: &Manifest) -> io::Result<ObjectId> {
+pub(crate) fn advance_manifest(tx: &Transaction<'_>, m: &Manifest) -> io::Result<ObjectId> {
     for c in &m.components {
         tx.execute(
             "INSERT INTO component_identity(id,repository) VALUES(?1,?2) ON CONFLICT DO NOTHING",
