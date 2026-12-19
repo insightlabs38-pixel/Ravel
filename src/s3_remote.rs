@@ -375,7 +375,12 @@ impl Transport {
         self.runtime.block_on(self.put_async(key, value, mode))
     }
 
-    async fn put_async(&self, key: &Key, value: Vec<u8>, mode: PutMode) -> io::Result<()> {
+    async fn put_async(
+        &self,
+        key: &Key,
+        value: impl Into<object_store::PutPayload>,
+        mode: PutMode,
+    ) -> io::Result<()> {
         self.store
             .put_opts(
                 key,

@@ -374,3 +374,17 @@ passed all eight provider tests, including a real moved standalone
 head that refused ordinary, resumed and sparse requests with the
 older Commit before creating their destination or recovery stage.
 The exact new head then restored the segmented payload independently.
+
+For a new Project object or segmented part, conditional PUT now shares the
+owned verified body with the exact readback comparison instead of cloning
+the complete buffer. An already-present body, HEAD witness, conditional
+conflict, byte mismatch and Project ref CAS keep the existing behavior.
+This does not transfer fewer bytes or change part size or concurrency.
+
+The Linux [paired setup receipt](../../research/exchange/S3_PROJECT_UPLOAD_SHARED_SETUP.csv)
+used bytes from the exact dd9cfe6 compressed build. At 8 MiB, eliminating
+the copy reduced median local payload setup from 463.47 to 0.29 microseconds
+(16/16 pairs). The 2 MiB case was 44.38 to 0.10 microseconds; the 4 KiB
+control was 90 to 30 ns. These are caller-side setup measurements, not
+network throughput or total process memory. Nullable/large round-trip and
+differing remote bytes were covered by the focused native tests.

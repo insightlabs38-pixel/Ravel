@@ -522,15 +522,21 @@ impl S3Remote {
             }
         }
         let current = self.transport.get_async(&key, length).await?;
-        let (existing, written) = match current {
-            Some(existing) => (existing, false),
+        let (existing, written, exact) = match current {
+            Some(existing) => {
+                let exact = existing.bytes == data;
+                (existing, false, exact)
+            }
             None if previous.is_some() => {
                 return Err(invalid("prior S3 Project object is missing"));
             }
             None => {
+                // Retain the exact local bytes for readback, while the
+                // transport shares ownership rather than cloning a Blob or part.
+                let payload = object_store::PutPayload::from(data);
                 let written = match self
                     .transport
-                    .put_async(&key, data.clone(), PutMode::Create)
+                    .put_async(&key, payload.clone(), PutMode::Create)
                     .await
                 {
                     Ok(()) => true,
@@ -544,10 +550,11 @@ impl S3Remote {
                     .ok_or_else(|| {
                         missing("S3 Project object disappeared before exact readback")
                     })?;
-                (readback, written)
+                let exact = matches!(payload.as_ref(), [local] if local.as_ref() == readback.bytes.as_slice());
+                (readback, written, exact)
             }
         };
-        if existing.bytes != data {
+        if !exact {
             return Err(invalid(
                 "S3 Project object differs from its local verified bytes",
             ));
@@ -1257,6 +1264,97 @@ impl<F: FnMut(Vec<u8>) -> io::Result<()>> io::Write for PartWriter<F> {
 mod tests {
     use super::*;
     use object_store::memory::InMemory;
+
+    #[test]
+    fn project_upload_shares_owned_body_and_still_requires_exact_remote_bytes() {
+        let remote = S3Remote {
+            transport: Transport {
+                store: Box::new(InMemory::new()),
+                runtime: tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap(),
+                prefix: Key::parse("project-body-disposable-fixture").unwrap(),
+            },
+            id: Uuid::new_v4(),
+        };
+        for data in [Vec::new(), vec![31; PART]] {
+            let id = blob_id(&data);
+            let key = remote.part_key(id).unwrap();
+            let confirm = |data: &[u8]| {
+                remote
+                    .transport
+                    .runtime
+                    .block_on(remote.confirm_project_record(Pending {
+                        id,
+                        kind: Kind::Blob,
+                        data: data.to_vec(),
+                        key: key.clone(),
+                        previous: None,
+                    }))
+            };
+            let (observed, row, method) = confirm(&data).unwrap();
+            assert_eq!(observed, id);
+            assert_eq!(row.bytes, data.len() as u64);
+            assert!(matches!(method, Confirmation::Uploaded));
+            assert!(matches!(
+                confirm(&data).unwrap().2,
+                Confirmation::ComparedBytes
+            ));
+            if !data.is_empty() {
+                let mut corrupt = data.clone();
+                *corrupt.last_mut().unwrap() ^= 1;
+                remote
+                    .transport
+                    .put(&key, corrupt, PutMode::Overwrite)
+                    .unwrap();
+                assert!(confirm(&data).is_err());
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "paired upload-buffer setup measurement; set RAVEL_PROJECT_UPLOAD_ASSET"]
+    fn project_upload_payload_setup_holdout() {
+        use std::{hint::black_box, time::Instant};
+        let asset = std::fs::read(
+            std::env::var_os("RAVEL_PROJECT_UPLOAD_ASSET").expect("explicit local build artifact"),
+        )
+        .unwrap();
+        println!("bytes,pair,strategy,setup_ns");
+        for size in [4096, TRANSFER_BATCH_BYTES / 8, PART] {
+            let data = &asset[..size];
+            for pair in 1..=16 {
+                let order = if pair % 2 == 0 {
+                    [true, false]
+                } else {
+                    [false, true]
+                };
+                for shared in order {
+                    let source = data.to_vec();
+                    let pointer = source.as_ptr();
+                    let now = Instant::now();
+                    let (first, second) = if shared {
+                        let first = object_store::PutPayload::from(source);
+                        let second = first.clone();
+                        black_box((first, second))
+                    } else {
+                        let second = object_store::PutPayload::from(source.clone());
+                        let first = object_store::PutPayload::from(source);
+                        black_box((first, second))
+                    };
+                    let elapsed = now.elapsed().as_nanos();
+                    let first = &first.as_ref()[0];
+                    let second = &second.as_ref()[0];
+                    assert_eq!(first.as_ptr(), pointer);
+                    assert_eq!(first.as_ptr() == second.as_ptr(), shared);
+                    assert_eq!(first.as_ref(), data);
+                    assert_eq!(second.as_ref(), data);
+                    println!("{size},{pair},{shared},{elapsed}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn verified_workspace_donor_rejects_changed_bytes_before_publication() {
