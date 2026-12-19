@@ -720,14 +720,20 @@ impl S3Remote {
             },
             |id, output| {
                 let row = descriptor.row(id, Kind::Blob)?;
-                reserve(row.bytes)?;
                 if row.parts.is_empty() {
-                    let body = read(id, row.bytes)?;
-                    if blob_id(&body) != id {
-                        return Err(invalid("selected Project export Blob identity differs"));
+                    let key = self.transport.key(&format!("objects/{id}"))?;
+                    if !self.transport.copy_export_blob(
+                        &key,
+                        id,
+                        Some(row.bytes),
+                        reserve,
+                        output,
+                    )? {
+                        return Err(missing("selected Project export object is missing"));
                     }
-                    output.write_all(&body)
+                    Ok(())
                 } else {
+                    reserve(row.bytes)?;
                     let mut hasher = blob_hasher(row.bytes);
                     self.stream_project_parts(row, |part| {
                         hasher.update(part);
@@ -1150,6 +1156,15 @@ mod tests {
                 .export_project_paths(identity, &branch, "app", &selected, &refused)
                 .is_err()
         );
+        assert!(!refused.exists());
+        remote
+            .transport
+            .put(&key, Vec::new(), PutMode::Overwrite)
+            .unwrap();
+        let length_error = remote
+            .export_project_paths(identity, &branch, "app", &selected, &refused)
+            .unwrap_err();
+        assert_eq!(length_error.kind(), io::ErrorKind::InvalidData);
         assert!(!refused.exists());
         assert!(
             remote

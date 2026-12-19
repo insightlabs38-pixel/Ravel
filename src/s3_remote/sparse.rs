@@ -78,14 +78,14 @@ impl S3Remote {
     ) -> io::Result<()> {
         sparse_charge_object(objects)?;
         let key = self.transport.key(&format!("objects/{id}"))?;
-        if let Some(raw) = self.transport.get(&key, MAX_OBJECT)? {
-            sparse_charge_bytes(bytes, raw.bytes.len() as u64)?;
-            if blob_id(&raw.bytes) != id {
-                return Err(invalid(
-                    "remote export Blob differs from its exact identity",
-                ));
-            }
-            return output.write_all(&raw.bytes);
+        if self.transport.copy_export_blob(
+            &key,
+            id,
+            None,
+            |size| sparse_charge_bytes(bytes, size),
+            output,
+        )? {
+            return Ok(());
         }
         let mut charged = bytes.get();
         let (len, mut reader) = self.repository_segment_reader(id, &mut charged)?;

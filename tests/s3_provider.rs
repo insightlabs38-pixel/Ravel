@@ -431,7 +431,43 @@ fn project_bank_exceeds_archive_cap_and_updates_only_changed_objects_on_real_pro
         incremental.provider_head_reuses
     );
 
+    // The same native objects can serve a standalone ref without a
+    // duplicate upload. Both sparse export surfaces must stream raw bodies.
+    let standalone = remote
+        .push(&repo, &Revision::Current, &branch, None)
+        .unwrap();
+    assert_eq!(standalone.payload_bytes, 0);
     fs::rename(&work, t.path().join("original-is-offline")).unwrap();
+    let picks = ["part-0".parse().unwrap(), "part-5".parse().unwrap()];
+    let sparse_project = t.path().join("raw-project-paths");
+    let (project_paths, project_bytes, descriptor_bytes) = remote
+        .export_project_paths(project.info().id, &branch, "data", &picks, &sparse_project)
+        .unwrap();
+    let sparse_standalone = t.path().join("raw-standalone-paths");
+    let (standalone_paths, standalone_bytes) = remote
+        .export_paths(&branch, &picks, &sparse_standalone)
+        .unwrap();
+    assert_eq!(project_paths.snapshot, next.id.to_string());
+    assert_eq!(project_paths.materialized.commit, standalone_paths.commit);
+    assert_eq!(standalone_paths.commit, standalone.commit);
+    assert_eq!(
+        (project_paths.materialized.files, standalone_paths.files),
+        (2, 2)
+    );
+    assert_eq!(project_bytes, standalone_bytes);
+    assert!(((2 * FILE_SIZE) as u64..(2 * FILE_SIZE + 4096) as u64).contains(&project_bytes));
+    assert!(descriptor_bytes > 0);
+    for root in [sparse_project, sparse_standalone] {
+        assert!(!root.join("part-1").exists());
+        assert!(!root.join(".ravel").exists());
+        for index in [0, 5] {
+            let body = fs::read(root.join(format!("part-{index}"))).unwrap();
+            assert_eq!(body.len(), FILE_SIZE);
+            assert!(body.iter().all(|b| *b == b'A' + index));
+        }
+        fs::remove_dir_all(root).unwrap(); // Only these disposable test exports.
+    }
+
     let converted = t.path().join("downloaded");
     let reference = "incoming".parse().unwrap();
     let release = remote

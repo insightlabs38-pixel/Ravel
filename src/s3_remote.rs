@@ -224,6 +224,53 @@ impl Transport {
         Ok(ObjectData { bytes, version })
     }
 
+    /// Copy an ordinary Blob into an unpublished export file. This has no
+    /// authority to publish it: callers reveal the destination only after
+    /// every selected file (including the late body and digest) is checked.
+    fn copy_export_blob(
+        &self,
+        key: &Key,
+        id: ObjectId,
+        exact_size: Option<u64>,
+        reserve: impl FnOnce(u64) -> io::Result<()>,
+        output: &mut fs::File,
+    ) -> io::Result<bool> {
+        use std::io::Write;
+        self.runtime.block_on(async {
+            let Some(response) = self.start_get(key).await? else {
+                return Ok(false);
+            };
+            let size = response.meta.size;
+            if size > MAX_OBJECT as u64
+                || exact_size.is_some_and(|expected| size != expected)
+                || response.range != (0..size)
+            {
+                return Err(invalid(
+                    "S3 Blob response differs from its full expected length",
+                ));
+            }
+            reserve(size)?;
+            let mut hash = crate::object::blob_hasher(size);
+            let mut left = size;
+            let mut stream = response.into_stream();
+            while let Some(chunk) = stream.next().await {
+                let chunk = chunk.map_err(provider)?;
+                left = left
+                    .checked_sub(chunk.len() as u64)
+                    .ok_or_else(|| invalid("S3 Blob response exceeds its declared byte length"))?;
+                hash.update(&chunk);
+                output.write_all(&chunk)?;
+            }
+            if left != 0 {
+                return Err(invalid("S3 Blob response is shorter than declared"));
+            }
+            if hash.finalize().as_bytes() != &id.0 {
+                return Err(invalid("S3 Blob response differs from its exact identity"));
+            }
+            Ok(true)
+        })
+    }
+
     fn put(&self, key: &Key, value: Vec<u8>, mode: PutMode) -> io::Result<()> {
         self.runtime.block_on(self.put_async(key, value, mode))
     }

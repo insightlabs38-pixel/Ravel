@@ -94,3 +94,33 @@ saving them. Successful restoration leaves the explicit cache in
 place. It is not an offline Project clone, provider integrity survey,
 or cleanup command. Reported fetched and reused bytes cover segmented
 parts only and include reuse of identical portions in the same restore.
+
+### Raw selected bodies stream into the private export
+
+Both standalone and Project selected-path export now verify ordinary raw
+Blobs while streaming into the unpublished destination file. They check
+the full response length and transfer budget before consuming the body,
+then check the native Blob identity and exact EOF before the directory
+can become visible. A present bad raw response cannot fall back to
+segments. Project selection still checks the exact descriptor length and
+the same published component pin; segmented reads are unchanged.
+
+Six rotated fresh-process pairs for each path on local RustFS 1.1.0 and
+ext4 matched all logical byte receipts and independently checked
+every resulting file digest after the source repositories were removed:
+
+| Export | Raw selected bytes | Median peak RSS, buffered → streamed | Median wall |
+| --- | ---: | ---: | ---: |
+| Repository | 12 MiB | 25.2 → 15.4 MiB | 38 → 41 ms |
+| Repository | 63 MiB | 76.1 → 15.4 MiB | 120 → 127 ms |
+| Project | 12 MiB | 26.1 → 15.4 MiB | 35 → 28 ms |
+| Project | 63 MiB | 77.1 → 15.4 MiB | 370 → 411 ms |
+
+Every listed RSS pair improved; 16 KiB controls stayed at the measured
+15.4 MiB process floor. Large Project wall time was slower in five of
+six pairs even though median CPU fell 110 → 91 ms. These are process
+memory results, not a general latency or WAN claim. A separate 72 MiB
+Project fixture validated both sparse export modes on ordinary 12 MiB
+files. [Raw receipts](../../research/exchange/S3_SPARSE_RAW_EXT4.csv),
+[build pin](../../research/exchange/S3_SPARSE_RAW_EXT4.meta), and
+[loopback reproducer](../../../scripts/s3-sparse-memory-holdout.py).
