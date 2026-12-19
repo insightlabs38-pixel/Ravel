@@ -24,6 +24,86 @@ pub struct JsonMergePlan {
     pub merged: Option<Value>,
     pub mode: u8,
     pub conflicts: Vec<JsonConflict>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub keyed_array: Option<JsonArrayRule>,
+}
+
+/// An explicit schema assertion for one ordered array in a committed file.
+#[derive(Clone, Debug, Serialize)]
+pub struct JsonArrayRule {
+    pointer: String,
+    key: String,
+}
+
+impl JsonArrayRule {
+    pub fn new(pointer: &str, key: &str) -> io::Result<Self> {
+        let valid_tokens = pointer.split('/').skip(1).all(|token| {
+            token
+                .split('~')
+                .skip(1)
+                .all(|rest| rest.starts_with(['0', '1']))
+        });
+        if (!pointer.is_empty() && !pointer.starts_with('/'))
+            || !valid_tokens
+            || pointer.len() > 4096
+            || pointer.chars().any(char::is_control)
+            || key.is_empty()
+            || key.len() > 256
+            || key.chars().any(char::is_control)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid JSON array pointer or key",
+            ));
+        }
+        Ok(Self {
+            pointer: pointer.into(),
+            key: key.into(),
+        })
+    }
+
+    fn invalid(&self, reason: &str) -> io::Error {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("keyed JSON array {:?}: {reason}", self.pointer),
+        )
+    }
+
+    fn ids<'a>(&self, mut value: &'a Value) -> io::Result<Vec<&'a str>> {
+        for token in self.pointer.split('/').skip(1) {
+            let name = token.replace("~1", "/").replace("~0", "~");
+            value = value
+                .as_object()
+                .and_then(|object| object.get(&name))
+                .ok_or_else(|| self.invalid("pointer must traverse existing object properties"))?;
+        }
+        let list = value
+            .as_array()
+            .ok_or_else(|| self.invalid("pointer does not name an array"))?;
+        let mut ids = BTreeSet::new();
+        let mut order = Vec::with_capacity(list.len());
+        for item in list {
+            let id = item
+                .as_object()
+                .and_then(|object| object.get(&self.key))
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty())
+                .ok_or_else(|| self.invalid("each row needs a nonempty string key"))?;
+            if !ids.insert(id) {
+                return Err(self.invalid("duplicate row key"));
+            }
+            order.push(id);
+        }
+        Ok(order)
+    }
+
+    fn validate(&self, [base, ours, theirs]: [&Value; 3]) -> io::Result<()> {
+        let ordered = self.ids(base)?;
+        if self.ids(ours)? != ordered || self.ids(theirs)? != ordered {
+            return Err(self.invalid("membership or order changed; use ordinary file resolution"));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -49,18 +129,37 @@ impl Repository {
         theirs: &Revision,
         path: &RepoPath,
     ) -> io::Result<JsonMergePlan> {
+        self.plan_json_merge_keyed(base, ours, theirs, path, None)
+    }
+
+    pub fn plan_json_merge_keyed(
+        &self,
+        base: &Revision,
+        ours: &Revision,
+        theirs: &Revision,
+        path: &RepoPath,
+        rule: Option<&JsonArrayRule>,
+    ) -> io::Result<JsonMergePlan> {
         let mut db = database(&self.info().root.join(".ravel"), false)?;
         let tx = db.transaction().map_err(sql_error)?;
         let base = resolve(self, &tx, base)?;
         let ours = resolve(self, &tx, ours)?;
         let theirs = resolve(self, &tx, theirs)?;
         tx.commit().map_err(sql_error)?;
-        self.json_merge_at(base, ours, theirs, path)
+        self.json_merge_at(base, ours, theirs, path, rule)
     }
 
     /// Record selected clean JSON solutions at the exact pending draft.
     /// Any unsupported path or unresolved value leaves every choice unchanged.
     pub fn choose_json_merge_paths(&self, paths: &[RepoPath]) -> io::Result<uuid::Uuid> {
+        self.choose_json_merge_paths_keyed(paths, None)
+    }
+
+    pub fn choose_json_merge_paths_keyed(
+        &self,
+        paths: &[RepoPath],
+        rule: Option<&JsonArrayRule>,
+    ) -> io::Result<uuid::Uuid> {
         if paths.is_empty()
             || paths.len() > MAX_FILE_RESOLUTIONS
             || paths.iter().collect::<BTreeSet<_>>().len() != paths.len()
@@ -84,7 +183,7 @@ impl Repository {
                 })?;
             let previous = &draft.conflicts[at];
             let plan = self
-                .json_merge_at(draft.base, draft.ours, draft.theirs, path)
+                .json_merge_at(draft.base, draft.ours, draft.theirs, path, rule)
                 .map_err(|error| {
                     io::Error::new(
                         error.kind(),
@@ -136,6 +235,7 @@ impl Repository {
         ours: ObjectId,
         theirs: ObjectId,
         path: &RepoPath,
+        rule: Option<&JsonArrayRule>,
     ) -> io::Result<JsonMergePlan> {
         let (base_mode, a) = committed_json(self, base, path)?;
         let (ours_mode, b) = committed_json(self, ours, path)?;
@@ -145,8 +245,11 @@ impl Repository {
         } else {
             ours_mode
         };
+        if let Some(rule) = rule {
+            rule.validate([&a, &b, &c])?;
+        }
         let mut conflicts = Vec::new();
-        let value = merge(Some(&a), Some(&b), Some(&c), "", &mut conflicts)?;
+        let value = merge(Some(&a), Some(&b), Some(&c), "", &mut conflicts, rule)?;
         Ok(JsonMergePlan {
             base: base.to_string(),
             ours: ours.to_string(),
@@ -155,6 +258,7 @@ impl Repository {
             mode: mode as u8,
             merged: if conflicts.is_empty() { value } else { None },
             conflicts,
+            keyed_array: rule.cloned(),
         })
     }
 }
@@ -194,6 +298,7 @@ fn merge(
     theirs: Option<&Value>,
     path: &str,
     conflicts: &mut Vec<JsonConflict>,
+    rule: Option<&JsonArrayRule>,
 ) -> io::Result<Option<Value>> {
     if path.len() > 4096 {
         return Err(io::Error::new(
@@ -218,11 +323,40 @@ fn merge(
             .collect::<BTreeSet<_>>()
         {
             let pointer = format!("{path}/{}", key.replace('~', "~0").replace('/', "~1"));
-            if let Some(child) = merge(a.get(key), b.get(key), c.get(key), &pointer, conflicts)? {
+            if let Some(child) = merge(
+                a.get(key),
+                b.get(key),
+                c.get(key),
+                &pointer,
+                conflicts,
+                rule,
+            )? {
                 merged.insert(key.clone(), child);
             }
         }
         return Ok(Some(Value::Object(merged)));
+    }
+    if rule.is_some_and(|rule| rule.pointer == path) {
+        // Validation established identical ordered membership on all sides.
+        // Unselected arrays, including arrays inside a row, stay atomic.
+        if let (Some(Value::Array(a)), Some(Value::Array(b)), Some(Value::Array(c))) =
+            (base, ours, theirs)
+        {
+            let mut merged = Vec::with_capacity(a.len());
+            for (index, ((a, b), c)) in a.iter().zip(b).zip(c).enumerate() {
+                let pointer = format!("{path}/{index}");
+                match merge(Some(a), Some(b), Some(c), &pointer, conflicts, None)? {
+                    Some(value) => merged.push(value),
+                    None => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "validated row no longer contains an object",
+                        ));
+                    }
+                }
+            }
+            return Ok(Some(Value::Array(merged)));
+        }
     }
     if conflicts.len() >= 1024 {
         return Err(io::Error::new(

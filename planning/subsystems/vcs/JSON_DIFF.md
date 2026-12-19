@@ -16,3 +16,30 @@ planning, it is not overwritten. All accepted choices enter one transaction;
 they do not change working files or refs. The normal `merge --continue`
 journal still checks the dirty worktree and applies the full merge. Only
 selected JSON paths can be reformatted.
+
+### Explicit keyed ordered arrays
+
+Add `--array-pointer '/services' --array-key name` to `merge-json-plan`, or
+to `merge --resolve-json service.json` for an exact pending conflict. Only the
+selected array gains row-level merge. Its rows must all be objects with unique
+nonempty string keys, and the key sequence must be identical in the base,
+ours and theirs. This can combine changes in separate fields of the same row,
+or in separate rows. It does not infer schema, sort rows, combine membership
+changes or merge nested unselected arrays.
+
+The pointer uses JSON Pointer escapes and traverses only object properties
+before reaching the array; an empty pointer selects a root array. Reordered,
+added, removed, malformed or duplicate rows refuse the rule rather than
+guessing. Conflicts inside a validated row report the stable numeric JSON
+pointer and suppress the merged value. With no rule, the ordinary array
+behavior is unchanged; a clean explicitly recorded resolution still needs
+`merge --continue` and the usual dirty-file checks.
+
+The optimized holdout used all 35 ordered records in the original
+[whisper.cpp CMake presets](https://github.com/ggml-org/whisper.cpp/blob/c331e9ca30b539cb5104150cabd654b6d6cd011c/CMakePresets.json),
+with controlled disjoint edits in the same record and a second record.
+Baseline reported one atomic array conflict; the keyed plan reproduced
+the complete independently constructed result, with its original order.
+This tests native text integration, not CMake execution. Reproduce with
+`python3 scripts/keyed-json-preset-holdout.py RAVEL EXACT_CMakePresets.json SCRATCH`.
+The holdout pins the upstream Git Blob and never alters the donor.

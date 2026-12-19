@@ -381,3 +381,209 @@ fn selected_json_conflicts_are_resolved_together_or_not_at_all() {
     assert_eq!(fs::read(root.join("blocked.json")).unwrap(), edited);
     reopened.verify(true).unwrap();
 }
+
+#[cfg(any(unix, windows))]
+#[test]
+fn ordered_keyed_json_rows_resolve_disjoint_fields_without_hiding_conflicts() {
+    use ravel::{
+        format::{Commit, MetadataObject, Mode, TreeEntry},
+        json_merge::JsonArrayRule,
+    };
+    use serde_json::{Value, json};
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let repo = Repository::initialize(root).unwrap();
+    let who = Identity {
+        name: b"Configuration fixture".to_vec(),
+        email: b"config@example.test".to_vec(),
+        seconds: 1,
+        offset_minutes: 0,
+    };
+    let make = |value: &Value, parents| {
+        let bytes = serde_json::to_vec(value).unwrap();
+        let child = repo
+            .pool()
+            .put_blob(bytes.as_slice(), bytes.len() as u64)
+            .unwrap();
+        let tree = repo
+            .pool()
+            .put_metadata(&MetadataObject::Tree(vec![TreeEntry {
+                name: b"service.json".to_vec(),
+                mode: Mode::File,
+                child,
+            }]))
+            .unwrap();
+        repo.pool()
+            .put_metadata(&MetadataObject::Commit(Commit {
+                root: tree,
+                parents,
+                author: who.clone(),
+                committer: who.clone(),
+                message: b"ordered service config".to_vec(),
+            }))
+            .unwrap()
+    };
+    let base_value = json!({
+        "route/sets": { "~prod": [
+            {"name":"frontend","cache":false,"timeout":10,"checks":["one","two"]},
+            {"name":"api","cache":false,"timeout":20,"checks":["red"]},
+        ]},
+        "unselected": ["ordered", "list"]
+    });
+    let rows = "/route~1sets/~0prod";
+    let mut ours_value = base_value.clone();
+    ours_value.pointer_mut(rows).unwrap()[0]["cache"] = json!(true);
+    let mut theirs_value = base_value.clone();
+    theirs_value.pointer_mut(rows).unwrap()[0]["timeout"] = json!(25);
+    theirs_value.pointer_mut(rows).unwrap()[1]["timeout"] = json!(42);
+    let mut expected = theirs_value.clone();
+    expected.pointer_mut(rows).unwrap()[0]["cache"] = json!(true);
+    let base = make(&base_value, vec![]);
+    let ours = make(&ours_value, vec![base]);
+    let theirs = make(&theirs_value, vec![base]);
+    let (a, b, c) = (
+        Revision::Commit(base),
+        Revision::Commit(ours),
+        Revision::Commit(theirs),
+    );
+    let path = "service.json".parse().unwrap();
+    let rule = JsonArrayRule::new(rows, "name").unwrap();
+    let stock = repo.plan_json_merge(&a, &b, &c, &path).unwrap();
+    assert_eq!(stock.conflicts[0].reason, "array_changed");
+    let plan = repo
+        .plan_json_merge_keyed(&a, &b, &c, &path, Some(&rule))
+        .unwrap();
+    assert_eq!(plan.merged, Some(expected.clone()));
+    assert!(plan.conflicts.is_empty());
+    for invalid in ["route/sets", "/route~4sets", "/route~", "/route\n"] {
+        assert!(JsonArrayRule::new(invalid, "name").is_err());
+    }
+    for kind in ["reordered", "removed", "duplicate", "renamed", "non-object"] {
+        let mut incorrect = theirs_value.clone();
+        let list = incorrect.pointer_mut(rows).unwrap().as_array_mut().unwrap();
+        match kind {
+            "reordered" => list.reverse(),
+            "removed" => {
+                list.pop();
+            }
+            "duplicate" => list[1]["name"] = json!("frontend"),
+            "renamed" => list[1]["name"] = json!("backend"),
+            "non-object" => list[1] = json!(3),
+            _ => unreachable!(),
+        }
+        let wrong = Revision::Commit(make(&incorrect, vec![base]));
+        assert!(
+            repo.plan_json_merge_keyed(&a, &b, &wrong, &path, Some(&rule))
+                .is_err(),
+            "{kind}"
+        );
+    }
+    let mut conflict = theirs_value.clone();
+    conflict.pointer_mut(rows).unwrap()[0]["cache"] = json!("operator override");
+    let wrong = Revision::Commit(make(&conflict, vec![base]));
+    let overlap = repo
+        .plan_json_merge_keyed(&a, &b, &wrong, &path, Some(&rule))
+        .unwrap();
+    assert!(overlap.merged.is_none());
+    assert_eq!(overlap.conflicts[0].pointer, "/route~1sets/~0prod/0/cache");
+    let mut left = ours_value.clone();
+    left.pointer_mut(rows).unwrap()[0]["checks"] = json!(["left"]);
+    let mut right = theirs_value.clone();
+    right.pointer_mut(rows).unwrap()[0]["checks"] = json!(["right"]);
+    let nested = repo
+        .plan_json_merge_keyed(
+            &a,
+            &Revision::Commit(make(&left, vec![base])),
+            &Revision::Commit(make(&right, vec![base])),
+            &path,
+            Some(&rule),
+        )
+        .unwrap();
+    assert_eq!(nested.conflicts[0].reason, "array_changed");
+    assert_eq!(nested.conflicts[0].pointer, "/route~1sets/~0prod/0/checks");
+
+    let main = "main".parse().unwrap();
+    repo.compare_and_set_branch(&main, None, ours).unwrap();
+    let old = serde_json::to_vec(&ours_value).unwrap();
+    fs::write(root.join("service.json"), &old).unwrap();
+    let cli = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_ravel"))
+            .arg("--at")
+            .arg(root)
+            .args(["--json"])
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let preview = cli(&[
+        "merge-json-plan",
+        "service.json",
+        "--base",
+        &base.to_string(),
+        "--ours",
+        &ours.to_string(),
+        "--theirs",
+        &theirs.to_string(),
+        "--array-pointer",
+        rows,
+        "--array-key",
+        "name",
+    ]);
+    assert!(preview.status.success(), "{preview:?}");
+    let receipt: Value = serde_json::from_slice(&preview.stdout).unwrap();
+    assert_eq!(receipt["plan"]["merged"], expected);
+    assert_eq!(receipt["plan"]["keyed_array"]["pointer"], rows);
+    assert_eq!(receipt["applied"], false);
+
+    assert!(!cli(&["merge", &theirs.to_string()]).status.success());
+    let refused = cli(&[
+        "merge",
+        "--resolve-json",
+        "service.json",
+        "--array-pointer",
+        rows,
+        "--array-key",
+        "missing",
+    ]);
+    assert!(!refused.status.success(), "{refused:?}");
+    assert!(
+        repo.pending_merge().unwrap().unwrap().conflicts[0]
+            .custom
+            .is_none()
+    );
+    assert_eq!(fs::read(root.join("service.json")).unwrap(), old);
+    let resolved = cli(&[
+        "merge",
+        "--resolve-json",
+        "service.json",
+        "--array-pointer",
+        rows,
+        "--array-key",
+        "name",
+    ]);
+    assert!(resolved.status.success(), "{resolved:?}");
+    assert_eq!(repo.read_branch(&main).unwrap(), Some(ours));
+    assert_eq!(fs::read(root.join("service.json")).unwrap(), old);
+    let done = cli(&[
+        "merge",
+        "--continue",
+        "-m",
+        "Merge exact row fields",
+        "--author-name",
+        "Fixture",
+        "--author-email",
+        "fixture@example.test",
+    ]);
+    assert!(done.status.success(), "{done:?}");
+    let result: Value =
+        serde_json::from_slice(&fs::read(root.join("service.json")).unwrap()).unwrap();
+    assert_eq!(result, expected);
+    let tip = repo.read_branch(&main).unwrap().unwrap();
+    assert_eq!(
+        repo.inspect_revision(&Revision::Commit(tip))
+            .unwrap()
+            .commit
+            .parents,
+        [ours, theirs]
+    );
+}

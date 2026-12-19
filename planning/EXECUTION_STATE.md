@@ -1,6 +1,6 @@
 # Ravel execution state
 
-## Checkpoint: 19 December 2026, 16:39 UTC
+## Checkpoint: 19 December 2026, 16:40 UTC
 
 - Code Olympics Endurance development ends **21 December 18:00 UTC**. Work in `develop` with one source writer. Leave earlier hosted runs and `main` alone. Releases, tags, and submission remain owner-controlled. ZeroS3 stays paused.
 - The approved H12 directive supplements v2.2. Finish original implementation, research and qualification ahead of X1–X6. Public README and guides belong to the release phase; operational help and engineering evidence stay current.
@@ -52,6 +52,8 @@
 - Exact standalone S3 clone resume now reuses checked segmented bytes from an explicitly pinned Unix stage. A process exit and saved-part corruption both left the destination absent; real RustFS repeat verified all **67,633,152** reused bytes with zero part bytes fetched. [Scope](subsystems/exchange/S3_REMOTE.md#resume-standalone-segmented-clones).
 
 - Read-only verification now accepts exact pending topology switches and rejects a valid-but-substituted row before any recovery write. Both directions passed prepared, backup-cut and resumed checks; previous source reproduced the false refusal. [Scope](subsystems/vcs/WORKTREE_RECOVERY.md#switching-between-a-file-and-a-directory).
+
+- Explicit keyed JSON merges now combine independent fields inside one unchanged, ordered array. The real 35-row CMake preset holdout matches every value and original order; membership edits and conflicting fields still refuse. [Scope](subsystems/vcs/JSON_DIFF.md#explicit-keyed-ordered-arrays).
 
 ## Next
 

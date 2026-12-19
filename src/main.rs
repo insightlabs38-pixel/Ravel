@@ -169,6 +169,8 @@ enum LocalCommand {
         ours: ravel::selector::Revision,
         #[arg(long)]
         theirs: ravel::selector::Revision,
+        #[command(flatten)]
+        keyed_array: JsonArrayArgs,
     },
     /// List branches, or create a branch from an existing committed tip.
     Branch {
@@ -437,6 +439,38 @@ struct TagArgs {
 
 #[derive(Args)]
 #[group(skip)]
+struct JsonArrayArgs {
+    /// Explicit JSON pointer for an ordered array; empty means the whole file.
+    #[arg(long, requires = "array_key")]
+    array_pointer: Option<String>,
+    /// A unique string property that identifies each row.
+    #[arg(long, requires = "array_pointer")]
+    array_key: Option<String>,
+}
+
+#[derive(Args)]
+#[group(skip)]
+struct JsonResolutionArrayArgs {
+    /// Explicit JSON pointer for an ordered array on each selected JSON conflict path.
+    #[arg(long, requires_all = ["array_key", "resolve_json"])]
+    array_pointer: Option<String>,
+    /// A unique string property that identifies each row.
+    #[arg(long, requires_all = ["array_pointer", "resolve_json"])]
+    array_key: Option<String>,
+}
+
+fn json_array_rule(
+    pointer: Option<&str>,
+    key: Option<&str>,
+) -> io::Result<Option<ravel::json_merge::JsonArrayRule>> {
+    pointer
+        .zip(key)
+        .map(|(pointer, key)| ravel::json_merge::JsonArrayRule::new(pointer, key))
+        .transpose()
+}
+
+#[derive(Args)]
+#[group(skip)]
 #[command(group(clap::ArgGroup::new("merge_action").args(["target","pending","proceed","abort","ours","theirs","base","resolve_file","resolve_json","resolve_pipeline"]).required(true).multiple(false)))]
 struct MergeArgs {
     target: Option<ravel::selector::Revision>,
@@ -464,6 +498,9 @@ struct MergeArgs {
     /// Record clean structural JSON plans for selected conflict paths (repeatable).
     #[arg(long, conflicts_with = "message")]
     resolve_json: Vec<ravel::path::RepoPath>,
+    #[command(flatten)]
+    keyed_array: JsonResolutionArrayArgs,
+
     /// Record a clean typed pipeline merge for one exact pending conflict path.
     #[arg(long, conflicts_with = "message")]
     resolve_pipeline: Option<ravel::path::RepoPath>,
@@ -621,7 +658,8 @@ fn main() -> ExitCode {
             base,
             ours,
             theirs,
-        }) => merge_json_plan(&cli, path, base, ours, theirs),
+            keyed_array,
+        }) => merge_json_plan(&cli, path, base, ours, theirs, keyed_array),
         Command::Local(LocalCommand::Branch { name, from }) => {
             branch(&cli, name.as_ref(), from.as_ref())
         }
@@ -1659,7 +1697,11 @@ fn merge_conflict_json(c: &ravel::merge::Conflict) -> serde_json::Value {
 fn merge_worktree(cli: &Cli, args: &MergeArgs, repo: &Repository) -> io::Result<()> {
     use ravel::{merge::StartedMerge, merge_state::Choice};
     if !args.resolve_json.is_empty() {
-        let operation = repo.choose_json_merge_paths(&args.resolve_json)?;
+        let rule = json_array_rule(
+            args.keyed_array.array_pointer.as_deref(),
+            args.keyed_array.array_key.as_deref(),
+        )?;
+        let operation = repo.choose_json_merge_paths_keyed(&args.resolve_json, rule.as_ref())?;
         return merge_action(cli, operation, "recorded structural JSON resolution for");
     }
     let draft = repo.pending_merge()?;
@@ -1990,8 +2032,14 @@ fn merge_json_plan(
     base: &ravel::selector::Revision,
     ours: &ravel::selector::Revision,
     theirs: &ravel::selector::Revision,
+    keyed_array: &JsonArrayArgs,
 ) -> io::Result<()> {
-    let plan = repository_at(cli)?.plan_json_merge(base, ours, theirs, path)?;
+    let rule = json_array_rule(
+        keyed_array.array_pointer.as_deref(),
+        keyed_array.array_key.as_deref(),
+    )?;
+    let plan =
+        repository_at(cli)?.plan_json_merge_keyed(base, ours, theirs, path, rule.as_ref())?;
     let mut out = io::stdout().lock();
     if cli.json {
         writeln!(out, "{}", json!({"schema":1,"plan":plan, "applied":false}))
