@@ -22,3 +22,20 @@ Re-run the version-only probe with
 and then `ABI_PROBE`. A successful query would still need a separate
 actual qualification demonstrating ordinary fixture writes succeed only
 within the admitted tree and that forbidden reads/writes are denied.
+
+## Filesystem enforcement, separate from provider enablement
+
+The new probe requires actual ABI 3 or later, installs the complete
+selected filesystem ruleset in a disposable child, and verifies reads,
+writes, truncate and ordinary changes in one owned subtree. Reads,
+writes, truncate, create, unlink and a move into a separate owned
+subtree must fail. A missing ABI exits 77; a policy or evidence failure
+exits nonzero. It never substitutes a less restrictive policy.
+
+The development runner still returns ENOSYS with the compiled probe.
+The independently hosted Ubuntu job measures access to this specific
+policy, not network, system-call, secret or general environment
+isolation. No execution provider is enabled by this experiment.
+Reproduce with
+cc -std=c11 -O2 -Wall -Wextra -Werror scripts/landlock-native-policy-probe.c -o POLICY_PROBE
+and then POLICY_PROBE.

@@ -1,0 +1,23 @@
+name: Native Linux policy probe
+on:
+  push:
+    branches: [develop, main]
+    paths:
+      - 'scripts/landlock-native-policy-probe.c'
+      - '.github/workflows/linux-native-policy-probe.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  landlock:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Require actual filesystem policy enforcement in a child
+        run: |
+          uname -sr
+          cc -std=c11 -O2 -Wall -Wextra -Werror scripts/landlock-native-policy-probe.c -o "$RUNNER_TEMP/ravel-landlock-native-policy-probe"
+          "$RUNNER_TEMP/ravel-landlock-native-policy-probe"
