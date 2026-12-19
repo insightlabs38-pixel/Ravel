@@ -20,7 +20,8 @@ use uuid::Uuid;
 pub(crate) mod compact;
 mod packed_restore;
 pub(crate) use packed_restore::{
-    PACKED_RESTORE_SCHEMA, copy_private_packed_clone, fence_reader, read_private_packed_records,
+    PACKED_RESTORE_SCHEMA, copy_and_publish_private_packed_clone, fence_reader,
+    read_private_packed_records,
 };
 pub use packed_restore::{PackedRestoreReceipt, restore_packed};
 

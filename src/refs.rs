@@ -105,6 +105,28 @@ impl Repository {
         expected: Option<ObjectId>,
         proposed: ObjectId,
     ) -> io::Result<RefUpdate> {
+        self.compare_and_set_branch_checked(branch, expected, proposed, None)
+    }
+
+    /// Compare same-operation source inventory while independently deep
+    /// verifying every destination object in a fresh initial publication.
+    /// Inventory is not proof of any destination bytes or an authority token.
+    pub(crate) fn publish_exact_initial_inventory(
+        &self,
+        branch: &BranchName,
+        proposed: ObjectId,
+        inventory: &std::collections::BTreeMap<ObjectId, Kind>,
+    ) -> io::Result<RefUpdate> {
+        self.compare_and_set_branch_checked(branch, None, proposed, Some(inventory))
+    }
+
+    fn compare_and_set_branch_checked(
+        &self,
+        branch: &BranchName,
+        expected: Option<ObjectId>,
+        proposed: ObjectId,
+        inventory: Option<&std::collections::BTreeMap<ObjectId, Kind>>,
+    ) -> io::Result<RefUpdate> {
         let mut connection = database(&self.info().root.join(".ravel"), false)?;
         let observed = read_branch(&connection, branch)?;
         if observed != expected {
@@ -112,7 +134,25 @@ impl Repository {
         }
         // The pool is immutable and this version has no destructive collector.
         // Do potentially large verification outside the SQLite writer lock.
-        self.verify_commit_closure(proposed)?;
+        if let Some(inventory) = inventory {
+            let mut matched = 0;
+            crate::verify::walk_with(self, vec![(Kind::Commit, proposed)], true, |kind, id| {
+                if inventory.get(&id) != Some(&kind) {
+                    return invalid(
+                        "initial ref inventory differs from the exact destination closure",
+                    );
+                }
+                matched += 1;
+                Ok(())
+            })?;
+            if matched != inventory.len() {
+                return invalid(
+                    "initial ref inventory does not match the complete destination closure",
+                );
+            }
+        } else {
+            self.verify_commit_closure(proposed)?;
+        }
         let txn = connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql_error)?;
@@ -294,4 +334,71 @@ pub(crate) fn read_branch(
 
 fn invalid<T>(message: &'static str) -> io::Result<T> {
     Err(io::Error::new(io::ErrorKind::InvalidData, message))
+}
+
+#[cfg(test)]
+mod exact_initial_inventory_tests {
+    use super::*;
+    use crate::format::{Commit, Identity, MetadataObject, Mode, TreeEntry};
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn exact_initial_inventory_requires_complete_typed_closure_and_records_one_ref() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = Repository::initialize(root.path()).unwrap();
+        let pool = repo.pool();
+        let bytes = b"verified fixture";
+        let blob = pool.put_blob(bytes.as_slice(), bytes.len() as u64).unwrap();
+        let tree = pool
+            .put_metadata(&MetadataObject::Tree(vec![TreeEntry {
+                name: b"file".to_vec(),
+                mode: Mode::File,
+                child: blob,
+            }]))
+            .unwrap();
+        let identity = Identity {
+            name: b"Fixture".to_vec(),
+            email: b"fixture@example.test".to_vec(),
+            seconds: 101,
+            offset_minutes: 0,
+        };
+        let tip = pool
+            .put_metadata(&MetadataObject::Commit(Commit {
+                root: tree,
+                parents: Vec::new(),
+                author: identity.clone(),
+                committer: identity,
+                message: b"exact initial fixture".to_vec(),
+            }))
+            .unwrap();
+        let main = "main".parse().unwrap();
+        let exact = BTreeMap::from([(tip, Kind::Commit), (tree, Kind::Tree), (blob, Kind::Blob)]);
+        let extra = BTreeMap::from([
+            (tip, Kind::Commit),
+            (tree, Kind::Tree),
+            (blob, Kind::Blob),
+            (ObjectId([91; 32]), Kind::Tree),
+        ]);
+        let missing = BTreeMap::from([(tip, Kind::Commit), (tree, Kind::Tree)]);
+        let wrong_kind =
+            BTreeMap::from([(tip, Kind::Commit), (tree, Kind::Blob), (blob, Kind::Blob)]);
+        for wrong in [extra, missing, wrong_kind] {
+            assert!(
+                repo.publish_exact_initial_inventory(&main, tip, &wrong)
+                    .is_err()
+            );
+            assert_eq!(repo.read_branch(&main).unwrap(), None);
+        }
+        assert_eq!(
+            repo.publish_exact_initial_inventory(&main, tip, &exact)
+                .unwrap(),
+            RefUpdate::Applied
+        );
+        assert_eq!(repo.read_branch(&main).unwrap(), Some(tip));
+        assert_eq!(
+            repo.publish_exact_initial_inventory(&main, tip, &exact)
+                .unwrap(),
+            RefUpdate::Stale { current: Some(tip) },
+        );
+    }
 }

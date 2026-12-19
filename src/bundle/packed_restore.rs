@@ -87,7 +87,7 @@ pub fn restore_packed(input: &Path, into: &Path) -> io::Result<PackedRestoreRece
 }
 
 /// Populate one fresh local clone directly into its own packed catalog.
-pub(crate) fn copy_private_packed_clone(
+pub(crate) fn copy_and_publish_private_packed_clone(
     source: &Repository,
     into: &Repository,
     tip: ObjectId,
@@ -133,12 +133,13 @@ pub(crate) fn copy_private_packed_clone(
     }
     let attached = builder.publish()?;
     restore_cut("packed-clone-before-verify");
-    if closure_verified(into, tip)? != records {
-        return Err(invalid(
-            "packed clone does not reproduce the exact source closure",
-        ));
-    }
     let minimum_repository_schema = fence_reader_with(into, metadata_pack)?;
+    let main = "main".parse().map_err(io::Error::other)?;
+    if into.publish_exact_initial_inventory(&main, tip, &records)?
+        != crate::refs::RefUpdate::Applied
+    {
+        return Err(invalid("packed clone ref changed before exact publication"));
+    }
     Ok(PackedRestoreReceipt {
         bundle: BundleReceipt {
             commit: tip.to_string(),

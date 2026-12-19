@@ -213,8 +213,7 @@ impl LocalRemote {
         fs::create_dir(&native)?;
         let mut receipt = None;
         let repo = Repository::initialize_bundle_restore(&native, None, |repo| {
-            let result = bundle::copy_private_packed_clone(&self.store, repo, tip)?;
-            bundle::publish(repo, &"main".parse().map_err(io::Error::other)?, None, tip)?;
+            let result = bundle::copy_and_publish_private_packed_clone(&self.store, repo, tip)?;
             bundle::restore_cut("packed-clone-before-ready");
             receipt = Some(result);
             Ok(())

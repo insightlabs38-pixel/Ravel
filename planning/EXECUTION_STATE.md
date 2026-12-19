@@ -40,8 +40,10 @@ Runtime artifact usage now reports exact Run references and observed physical
 footprint; it authorizes no removal. Checkout-free warm replay was held
 after matched real DAG tests. Large fresh filesystem packed clones now
 group native metadata and declare a new-reader floor. The exact CLI
-controls and independent installed offline Project restore passed. Next:
-native platform readback and writable Project provisioning costs. The
+controls, four native platforms and installed offline Project restore
+passed. Initial packed-clone publication now matches exact inventory
+during the full verification walk. Next: writable Project provisioning
+costs. The
 private metadata-index reconstruction proved exact recovery without
 changing live formats; small-record read coalescing was held. H60:
 reassess candidate, real platforms/providers and defects. H66: aim for
