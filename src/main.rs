@@ -137,6 +137,9 @@ enum LocalCommand {
         /// Print per-file statistics without individual changed lines.
         #[arg(long)]
         stat: bool,
+        /// List changed committed paths only, without opening Blob payloads.
+        #[arg(long, requires_all = ["from", "to"], conflicts_with_all = ["stat", "staged"])]
+        name_only: bool,
     },
     /// Compare one committed JSON file semantically, without reading the worktree.
     DiffJson {
@@ -574,7 +577,14 @@ fn main() -> ExitCode {
             from,
             to,
             stat,
-        }) => diff(&cli, *staged, from.as_ref().zip(to.as_ref()), *stat),
+            name_only,
+        }) => diff(
+            &cli,
+            *staged,
+            from.as_ref().zip(to.as_ref()),
+            *stat,
+            *name_only,
+        ),
         Command::Local(LocalCommand::DiffJson { path, from, to }) => {
             diff_json(&cli, path, from, to)
         }
@@ -1959,9 +1969,32 @@ fn diff(
     staged: bool,
     bounds: Option<(&ravel::selector::Revision, &ravel::selector::Revision)>,
     stat: bool,
+    name_only: bool,
 ) -> io::Result<()> {
     use ravel::diff::{Comparison, DiffRow};
     let repo = repository_at(cli)?;
+    if name_only {
+        let (from, to) = bounds.ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "name-only diff requires two committed revisions",
+            )
+        })?;
+        let paths = repo.changed_revision_paths(from, to)?;
+        let mut out = io::stdout().lock();
+        if cli.json {
+            let paths: Vec<_> = paths.iter().map(|path| path.as_str()).collect();
+            return writeln!(
+                out,
+                "{}",
+                json!({"schema":1,"paths":paths,"payload_verified":false})
+            );
+        }
+        for path in paths {
+            writeln!(out, "{}", path.as_str().escape_debug())?;
+        }
+        return Ok(());
+    }
     let comparison = match bounds {
         Some((from, to)) => Comparison::Revisions(from, to),
         None if staged => Comparison::Staged,

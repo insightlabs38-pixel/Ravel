@@ -139,6 +139,47 @@ impl Repository {
         Ok(report.rows)
     }
 
+    /// Identify the changed names and modes in committed Trees without
+    /// opening Blob bodies. This is not a content-health check.
+    pub fn changed_revision_paths(
+        &self,
+        from: &Revision,
+        to: &Revision,
+    ) -> io::Result<Vec<RepoPath>> {
+        let mut db = crate::repository::database_read_only(&self.info().root.join(".ravel"))?;
+        let snapshot = db.transaction().map_err(sql_error)?;
+        let old = resolve(self, &snapshot, from)?;
+        let new = resolve(self, &snapshot, to)?;
+        snapshot.commit().map_err(sql_error)?;
+        let (before, after) = self.revision_tree_candidates(old, new)?;
+        let mut bytes = 0;
+        let mut paths = Vec::new();
+        for (path, before, after) in ordered_files(&before, &after) {
+            if before != after {
+                bytes += path.as_str().len() + 16;
+                if bytes > RESPONSE_BUDGET {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "path diff exceeds response budget",
+                    ));
+                }
+                paths.push(path.clone());
+            }
+        }
+        Ok(paths)
+    }
+
+    fn revision_tree_candidates(&self, old: ObjectId, new: ObjectId) -> io::Result<(Files, Files)> {
+        let before = load_commit(self, old)?.root;
+        let after = if old == new {
+            before
+        } else {
+            load_commit(self, new)?.root
+        };
+        // The paired walk checks differing Trees and prunes equal identities.
+        crate::tree_review::changed_tree_files(self, before, after, &mut 2_000_000)
+    }
+
     pub fn diff_commit(
         &self,
         old: Option<ObjectId>,
@@ -147,15 +188,7 @@ impl Repository {
     ) -> io::Result<Vec<DiffRow>> {
         let mut report = Report::default();
         let (before, after) = if let Some(old) = old {
-            let before = load_commit(self, old)?.root;
-            let after = if old == new {
-                before
-            } else {
-                load_commit(self, new)?.root
-            };
-            // Previously a comparison could enumerate up to one million
-            // inputs on each side. The paired walk caps the aggregate.
-            crate::tree_review::changed_tree_files(self, before, after, &mut 2_000_000)?
+            self.revision_tree_candidates(old, new)?
         } else {
             (Files::new(), self.tree_files(Some(new))?)
         };

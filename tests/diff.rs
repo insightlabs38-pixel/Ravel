@@ -104,6 +104,27 @@ fn cli_diff_separates_worktree_index_and_exact_revisions() {
             .unwrap()
             .is_empty()
     );
+    assert_eq!(
+        json(
+            root,
+            &["diff", "--name-only", "--from", &first, "--to", &second]
+        ),
+        serde_json::json!({"schema":1,"paths":["binary","file","rename-from","rename-to"],"payload_verified":false}),
+    );
+    call(root, &["diff", "--name-only"], false);
+    call(
+        root,
+        &[
+            "diff",
+            "--name-only",
+            "--stat",
+            "--from",
+            &first,
+            "--to",
+            &second,
+        ],
+        false,
+    );
     call(root, &["diff", "--from", "main"], false);
     call(
         root,
@@ -238,5 +259,42 @@ fn revision_diff_prunes_a_nested_unchanged_tree_and_keeps_global_renames() {
             .unwrap()
             .len(),
         0
+    );
+}
+
+#[test]
+fn name_only_diff_verifies_changed_tree_metadata_without_claiming_blob_health() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path();
+    json(root, &["init"]);
+    fs::write(root.join("file"), b"one").unwrap();
+    json(root, &["add", "file"]);
+    let first = commit(root, "one");
+    fs::write(root.join("file"), b"two").unwrap();
+    json(root, &["add", "file"]);
+    let second = commit(root, "two");
+    let pool = root.join(".ravel/pool/objects");
+    let id = ravel::object::blob_id(b"two").to_string();
+    fs::remove_file(pool.join(&id[..2]).join(&id[2..])).unwrap();
+    assert_eq!(
+        json(
+            root,
+            &["diff", "--name-only", "--from", &first, "--to", &second]
+        )["paths"],
+        serde_json::json!(["file"]),
+    );
+    call(
+        root,
+        &["diff", "--stat", "--from", &first, "--to", &second],
+        false,
+    );
+    let repo = ravel::repository::Repository::open(root).unwrap();
+    let commit = repo.inspect_revision(&second.parse().unwrap()).unwrap();
+    let tree = commit.commit.root.to_string();
+    fs::remove_file(pool.join(&tree[..2]).join(&tree[2..])).unwrap();
+    call(
+        root,
+        &["diff", "--name-only", "--from", &first, "--to", &second],
+        false,
     );
 }
