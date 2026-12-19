@@ -18,6 +18,16 @@ script from that revision rather than expect an unstamped binary to qualify.
 
 ## Current private full build
 
+Exact Linux x86-64 source `b9904bf91e271ff87a66ac05cfb5cd4f0467b16b1dcde4d2664b7a820642915f`: 10,059,436 bytes;
+SHA-256 `abe1d6d63199c9d240cf38ce8b858560a12f3cc9980b240042f39a4217641bdd`. Full qualification passed **504 tests, zero
+failed**, with 65 dedicated ignores. Strict lint, formatting,
+1 MiB stack and protected Project verification passed. The unpacked
+build captured and exported both large and many-small exact CI artifact
+fixtures. Atomic publication and per-record provenance checks are covered
+in the native gate.
+
+## Earlier private full build: 5e730c9
+
 Exact Linux x86-64 source `5e730c97e9691524877ce32ee0e2415c24b9523d5a09c5708d5f5da5ebfd7eba`: 10,042,138 bytes; SHA-256
 `779a1f10ff31d2a469896b5edce5e4885888ac133a74cc754cc7603df9aa1810`. The combined all-feature gate passed **501 tests, zero
 failed**, with 65 dedicated ignores. Strict lint, formatting, the
