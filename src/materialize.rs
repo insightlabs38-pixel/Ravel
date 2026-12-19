@@ -401,25 +401,35 @@ impl Manifest {
             let MetadataObject::Tree(tree) = reader(tree)? else {
                 return Err(invalid("snapshot root is not a Tree"));
             };
+            let canonical_ascii = tree.len() >= 64 && sorted_folded_ascii(&tree);
             let mut names = BTreeSet::new();
+            let mut child_path = prefix.clone();
+            if !child_path.is_empty() {
+                child_path.push('/');
+            }
+            let parent_len = child_path.len();
             for entry in tree {
                 visited += 1;
                 if visited > MAX_ENTRIES {
                     return Err(invalid("snapshot exceeds entry budget"));
                 }
                 let name = std::str::from_utf8(&entry.name).map_err(io::Error::other)?;
-                if name.contains('/') || !names.insert(crate::path::portable_spelling(name)) {
+                if name.contains('/')
+                    || (!canonical_ascii && !names.insert(crate::path::portable_spelling(name)))
+                {
                     return Err(invalid("snapshot has an invalid or case-aliased name"));
                 }
-                let full = if prefix.is_empty() {
-                    name.to_owned()
+                let full = if parent_len == 0 {
+                    name
                 } else {
-                    format!("{prefix}/{name}")
+                    child_path.truncate(parent_len);
+                    child_path.push_str(name);
+                    child_path.as_str()
                 };
                 if let Some(picks) = selection {
-                    if picks.contains(&full) {
-                        seen.insert(full.clone());
-                    } else if !includes_selection(picks, &full, entry.mode == Mode::Directory) {
+                    if picks.contains(full) {
+                        seen.insert(full.to_owned());
+                    } else if !includes_selection(picks, full, entry.mode == Mode::Directory) {
                         continue;
                     }
                 }
@@ -431,7 +441,7 @@ impl Manifest {
                 match entry.mode {
                     Mode::Directory => {
                         directories += 1;
-                        pending.push((full, entry.child, depth + 1));
+                        pending.push((full.to_owned(), entry.child, depth + 1));
                     }
                     Mode::File => files += 1,
                     Mode::Executable if cfg!(unix) => files += 1,
@@ -461,6 +471,19 @@ impl Manifest {
             path_weight: retained,
         })
     }
+}
+
+// For sorted, distinct, already-folded ASCII spellings the portable
+// collision relation is identical to exact byte equality. Mixed case,
+// Unicode, invalid or unsorted input keeps the ordinary per-directory set.
+fn sorted_folded_ascii(entries: &[crate::format::TreeEntry]) -> bool {
+    let mut previous: Option<&[u8]> = None;
+    entries.iter().all(|entry| {
+        let name = entry.name.as_slice();
+        let unique = previous.is_none_or(|old| old < name);
+        previous = Some(name);
+        unique && name.iter().all(|b| b.is_ascii() && !b.is_ascii_uppercase())
+    })
 }
 
 fn includes_selection(picks: &BTreeSet<String>, path: &str, directory: bool) -> bool {
@@ -497,6 +520,60 @@ mod directory_sync_tests {
     use super::*;
     use crate::format::{Commit, Identity, TreeEntry};
     use std::{process::Command, time::Instant};
+
+    #[test]
+    fn wide_ascii_shortcut_requires_distinct_sorted_folded_names() {
+        use crate::format::TreeEntry;
+        let make = |name: &[u8]| TreeEntry {
+            name: name.to_vec(),
+            mode: Mode::File,
+            child: ObjectId([7; 32]),
+        };
+        assert!(sorted_folded_ascii(&[make(b"file-009"), make(b"file-na")]));
+        assert!(!sorted_folded_ascii(&[make(b"file"), make(b"file")]));
+        assert!(!sorted_folded_ascii(&[make(b"later"), make(b"early")]));
+        assert!(!sorted_folded_ascii(&[make(b"Case"), make(b"case")]));
+        assert!(!sorted_folded_ascii(&[
+            make("café".as_bytes()),
+            make("café".as_bytes())
+        ]));
+        assert!(!sorted_folded_ascii(&[make(b"bad\xff")]));
+    }
+
+    #[test]
+    fn wide_sibling_aliases_still_refuse_a_single_unrelated_selection() {
+        let selected = BTreeSet::from(["good".to_string()]);
+        let kind = Mode::File;
+        let id = ObjectId([8; 32]);
+        for (left, right) in [("ALIAS", "alias"), ("café", "café")] {
+            let mut tree: Vec<_> = (0..128)
+                .map(|i| TreeEntry {
+                    name: format!("child-{i:04}").into_bytes(),
+                    mode: kind,
+                    child: id,
+                })
+                .collect();
+            tree.push(TreeEntry {
+                name: b"good".to_vec(),
+                mode: kind,
+                child: id,
+            });
+            for alias in [left, right] {
+                tree.push(TreeEntry {
+                    name: alias.as_bytes().to_vec(),
+                    mode: kind,
+                    child: id,
+                });
+            }
+            tree.sort_by(|a, b| a.name.cmp(&b.name));
+            let failure = Manifest::collect_from(id, Some(&selected), |_| {
+                Ok(MetadataObject::Tree(tree.clone()))
+            })
+            .err()
+            .expect("an omitted sibling still participates in alias safety");
+            assert_eq!(failure.kind(), io::ErrorKind::InvalidData);
+        }
+    }
 
     fn build(root: &Path, files: usize) -> (Repository, ObjectId) {
         let repo = Repository::initialize(root).unwrap();

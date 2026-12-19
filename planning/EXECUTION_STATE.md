@@ -1,6 +1,6 @@
 # Ravel execution state
 
-## Checkpoint: 19 December 2026, 15:55 UTC
+## Checkpoint: 19 December 2026, 15:57 UTC
 
 - Code Olympics Endurance development ends **21 December 18:00 UTC**. Work in `develop` with one source writer. Leave earlier hosted runs and `main` alone. Releases, tags, and submission remain owner-controlled. ZeroS3 stays paused.
 - The approved H12 directive supplements v2.2. Finish original implementation, research and qualification ahead of X1–X6. Public README and guides belong to the release phase; operational help and engineering evidence stay current.
@@ -15,6 +15,8 @@
 - Live packs are additive and verified. Opt-in v17 packed restore publishes a fresh repository only after exact closure and compatibility checks. No in-place loose retirement, global reader fencing, or authority to reclaim stored data.
 
 ## Exact evidence
+
+- Wide verified materialization preserves all alias and scope checks. Selecting one of 8,192 already-folded names used **11.50→8.97 ms** and **7.42→5.40 ms** process CPU in all six matched Linux/ext4 comparisons. Real Git source, mixed Unicode, late Unicode and dense controls all kept exact materialized receipts. [Evidence](research/vcs/WIDE_MATERIALIZATION.md).
 
 - Recursive staging has an explicit scoped deletion mode. It records additions and physically absent committed paths in one index transaction, without changing worktree files. Linux real-history proof staged four exact moves and five removals while preserving a missing tracked file outside scope. [Scope and reproduction](subsystems/vcs/RECURSIVE_STAGING.md#explicit-scoped-removals).
 
@@ -38,5 +40,5 @@
 
 ## Next
 
-- Next: finish the measured native metadata and wide materialization controls, and continue the original portability/storage queue. The 256 KiB S3 output-buffer prototype was held; optional warm packaging reproduced both known private archives byte-for-byte.
+- Next: finish scoped staging and materialization hosted checks, then measure large duplicate Blob writes and continue original portability/storage depth. The 256 KiB S3 output-buffer prototype was held; optional warm packaging reproduced both known private archives byte-for-byte.
 - Continue original storage lifecycle, portability and backup depth before X1–X6. No unrelated ref promotion. Use `bash scripts/qualify-local.sh --full` for combined Linux and `bash scripts/package-local.sh REV NEW_ARCHIVE.tar.gz full` for an exact private candidate.
