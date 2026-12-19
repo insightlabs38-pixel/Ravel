@@ -15,6 +15,13 @@ pub(super) enum PackCommand {
         #[arg(required = true)]
         blobs: Vec<ObjectId>,
     },
+    /// Pack distinct Blobs from one exact commit and its native ancestry.
+    FromRevision {
+        #[arg(default_value = "@")]
+        source: ravel::selector::Revision,
+        #[arg(long)]
+        into: PathBuf,
+    },
     /// Verify the index and every payload; optionally reconstruct a damaged footer in memory.
     Verify {
         pack: PathBuf,
@@ -47,6 +54,12 @@ pub(super) fn run(cli: &crate::Cli, command: &PackCommand) -> io::Result<()> {
                 "schema":1,"action":"create","pack":into,
                 "records":BlobPack::open(into)?.len(),"loose_objects_retained":true
             })
+        }
+        PackCommand::FromRevision { source, into } => {
+            let repo = crate::repository_at(cli)?;
+            let (commit, records) = BlobPack::write_revision(&repo, source, into)?;
+            json!({"schema":1,"action":"from_revision","pack":into,"source_commit":commit.to_string(),
+                "records":records,"loose_objects_retained":true})
         }
         PackCommand::Verify {
             pack,
@@ -99,6 +112,11 @@ pub(super) fn run(cli: &crate::Cli, command: &PackCommand) -> io::Result<()> {
             PackCommand::Create { into, .. } => writeln!(
                 out,
                 "Created verified Blob pack {}. Loose objects retained.",
+                into.display()
+            ),
+            PackCommand::FromRevision { into, .. } => writeln!(
+                out,
+                "Created verified Blob history pack {}. Loose objects retained.",
                 into.display()
             ),
             PackCommand::Verify {

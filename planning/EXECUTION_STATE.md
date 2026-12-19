@@ -191,3 +191,5 @@
 - C08 guarded branch rename now atomically moves one exact ref name, retargets active/default names when applicable, and records original-name provenance without touching staged or dirty bytes. A competing rename has one winner; stale and occupied cases refuse; staged commit continued on the renamed branch. Eleven refs/workspace/operation tests and strict lint passed.
 
 - W19 native materialize now accepts exact selected paths without opening omitted subtrees, while checking sibling aliases, file identities and missing selections before output. A corrupt omitted record blocks full export but not a verified subset; selecting it or a missing/duplicate path refuses before writes. Materialize/process-cut/Snapshot checks and strict lint passed. This is fresh export, not live sparse checkout.
+
+- S16 from-revision packing collects exact historical Blobs through the typed verifier instead of making users enumerate IDs. Explicit old/new revision fixture verified both closures and excluded the dirty working file, with no ref changes. Six pack tests, three bundle tests and strict lint passed.

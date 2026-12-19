@@ -1,7 +1,10 @@
 //! Optional immutable, raw Blob packs. A pack never replaces or retires loose data.
 use crate::{
+    format::Kind,
     object::{ObjectId, blob_hasher},
     pool::LoosePool,
+    repository::Repository,
+    selector::Revision,
 };
 use std::{
     fs::File,
@@ -30,6 +33,22 @@ pub struct BlobPack {
 }
 
 impl BlobPack {
+    /// Pack the distinct Blob closure of an exact commit, without collecting or changing refs.
+    pub fn write_revision(
+        repo: &Repository,
+        source: &Revision,
+        destination: &Path,
+    ) -> io::Result<(ObjectId, usize)> {
+        let commit = repo.inspect_revision(source)?.id;
+        let blobs: Vec<_> = crate::bundle::closure_many(repo, &[commit])?
+            .into_iter()
+            .filter_map(|(id, kind)| (kind == Kind::Blob).then_some(id))
+            .collect();
+        let count = blobs.len();
+        Self::write(repo.pool(), blobs, destination)?;
+        Ok((commit, count))
+    }
+
     /// Publish one sorted, restartable pack without overwriting anything. All loose inputs
     /// remain unchanged, even if the process stops before publication.
     pub fn write(pool: &LoosePool, mut ids: Vec<ObjectId>, destination: &Path) -> io::Result<()> {

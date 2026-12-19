@@ -447,3 +447,61 @@ fn cli_hydrates_verified_blob_names_but_no_refs_or_metadata() {
         assert_eq!(bytes, big);
     }
 }
+
+#[test]
+fn pack_from_revision_uses_verified_history_and_never_the_dirty_checkout() {
+    use ravel::{format::Identity, repository::Repository};
+    use std::process::Command;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let repo = Repository::initialize(root).unwrap();
+    let main = "main".parse().unwrap();
+    let add = |data: &[u8]| {
+        fs::write(root.join("f"), data).unwrap();
+        repo.stage_files(vec!["f".parse().unwrap()]).unwrap();
+        repo.commit_staged(
+            &main,
+            Identity {
+                name: b"Fixture".to_vec(),
+                email: b"fixture@example.test".to_vec(),
+                seconds: 1,
+                offset_minutes: 0,
+            },
+            data.to_vec(),
+        )
+        .unwrap()
+    };
+    let first = add(b"earlier");
+    let second = add(b"current");
+    fs::write(root.join("f"), b"dirty uncommitted").unwrap();
+    let pack = root.join("history.pack");
+    let run = Command::new(env!("CARGO_BIN_EXE_ravel"))
+        .arg("--json")
+        .arg("--at")
+        .arg(root)
+        .args(["pack", "from-revision", &second.to_string(), "--into"])
+        .arg(&pack)
+        .output()
+        .unwrap();
+    assert!(run.status.success(), "{run:?}");
+    let receipt: serde_json::Value = serde_json::from_slice(&run.stdout).unwrap();
+    assert_eq!(receipt["source_commit"], second.to_string());
+    assert_eq!(receipt["records"], 2);
+    let mut packed = BlobPack::open(&pack).unwrap();
+    for data in [b"earlier".as_slice(), b"current"] {
+        let mut extracted = Vec::new();
+        packed.copy_blob(blob_id(data), &mut extracted).unwrap();
+        assert_eq!(extracted, data);
+    }
+    assert!(
+        packed
+            .copy_blob(blob_id(b"dirty uncommitted"), Vec::new())
+            .is_err()
+    );
+    assert_eq!(repo.read_branch(&main).unwrap(), Some(second));
+    assert_eq!(fs::read(root.join("f")).unwrap(), b"dirty uncommitted");
+    let older = root.join("older.pack");
+    let older =
+        BlobPack::write_revision(&repo, &ravel::selector::Revision::Commit(first), &older).unwrap();
+    assert_eq!(older, (first, 1));
+}
