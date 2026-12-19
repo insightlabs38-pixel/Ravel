@@ -42,8 +42,9 @@ after matched real DAG tests. Large fresh filesystem packed clones now
 group native metadata and declare a new-reader floor. The exact CLI
 controls, four native platforms and installed offline Project restore
 passed. Initial packed-clone publication now matches exact inventory
-during the full verification walk. Next: writable Project provisioning
-costs. The
+during the full verification walk. Writable Project proof reuse was held
+after the paired controls showed higher peak memory. Next: physical
+bound-pool diagnostics. The
 private metadata-index reconstruction proved exact recovery without
 changing live formats; small-record read coalescing was held. H60:
 reassess candidate, real platforms/providers and defects. H66: aim for
