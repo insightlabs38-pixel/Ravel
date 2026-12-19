@@ -69,7 +69,7 @@ impl JsonArrayRule {
         )
     }
 
-    fn ids<'a>(&self, mut value: &'a Value) -> io::Result<Vec<&'a str>> {
+    fn checked_rows<'a>(&self, mut value: &'a Value) -> io::Result<Vec<(&'a str, &'a Value)>> {
         for token in self.pointer.split('/').skip(1) {
             let name = token.replace("~1", "/").replace("~0", "~");
             value = value
@@ -92,18 +92,78 @@ impl JsonArrayRule {
             if !ids.insert(id) {
                 return Err(self.invalid("duplicate row key"));
             }
-            order.push(id);
+            order.push((id, item));
         }
         Ok(order)
     }
 
-    fn validate(&self, [base, ours, theirs]: [&Value; 3]) -> io::Result<()> {
-        let ordered = self.ids(base)?;
-        if self.ids(ours)? != ordered || self.ids(theirs)? != ordered {
-            return Err(self.invalid("membership or order changed; use ordinary file resolution"));
+    fn align<'value>(
+        &self,
+        [base, ours, theirs]: [&'value Value; 3],
+    ) -> io::Result<ArrayAlignment<'_, 'value>> {
+        let base = self.checked_rows(base)?;
+        let ours = self.checked_rows(ours)?;
+        let theirs = self.checked_rows(theirs)?;
+        let order = if same_keys(&ours, &theirs) && extends_keys(&base, &ours) {
+            &ours
+        } else if same_keys(&base, &ours) && extends_keys(&base, &theirs) {
+            &theirs
+        } else if same_keys(&base, &theirs) && extends_keys(&base, &ours) {
+            &ours
+        } else {
+            return Err(self
+                .invalid("membership or order changed ambiguously; use ordinary file resolution"));
+        };
+        // Each chosen position comes from an unchanged common order or from
+        // the one side that can establish it. Never synthesize an order.
+        let sources = [&base, &ours, &theirs];
+        let mut offsets = [0; 3];
+        let rows = order
+            .iter()
+            .map(|(id, _)| {
+                std::array::from_fn(|side| {
+                    let (key, value) = *sources[side].get(offsets[side])?;
+                    if key != *id {
+                        return None;
+                    }
+                    offsets[side] += 1;
+                    Some(value)
+                })
+            })
+            .collect();
+        if offsets
+            .into_iter()
+            .zip(sources)
+            .any(|(n, rows)| n != rows.len())
+        {
+            return Err(self.invalid("validated row alignment lost a key"));
         }
-        Ok(())
+        Ok(ArrayAlignment {
+            pointer: &self.pointer,
+            rows,
+        })
     }
+}
+
+fn same_keys(a: &[(&str, &Value)], b: &[(&str, &Value)]) -> bool {
+    a.iter()
+        .map(|(key, _)| key)
+        .eq(b.iter().map(|(key, _)| key))
+}
+
+fn extends_keys(base: &[(&str, &Value)], next: &[(&str, &Value)]) -> bool {
+    let mut base = base.iter().peekable();
+    for (key, _) in next {
+        if base.peek().is_some_and(|(expected, _)| expected == key) {
+            base.next();
+        }
+    }
+    base.peek().is_none()
+}
+
+struct ArrayAlignment<'rule, 'value> {
+    pointer: &'rule str,
+    rows: Vec<[Option<&'value Value>; 3]>,
 }
 
 #[derive(Debug, Serialize)]
@@ -245,11 +305,16 @@ impl Repository {
         } else {
             ours_mode
         };
-        if let Some(rule) = rule {
-            rule.validate([&a, &b, &c])?;
-        }
+        let alignment = rule.map(|rule| rule.align([&a, &b, &c])).transpose()?;
         let mut conflicts = Vec::new();
-        let value = merge(Some(&a), Some(&b), Some(&c), "", &mut conflicts, rule)?;
+        let value = merge(
+            Some(&a),
+            Some(&b),
+            Some(&c),
+            "",
+            &mut conflicts,
+            alignment.as_ref(),
+        )?;
         Ok(JsonMergePlan {
             base: base.to_string(),
             ours: ours.to_string(),
@@ -298,7 +363,7 @@ fn merge(
     theirs: Option<&Value>,
     path: &str,
     conflicts: &mut Vec<JsonConflict>,
-    rule: Option<&JsonArrayRule>,
+    alignment: Option<&ArrayAlignment<'_, '_>>,
 ) -> io::Result<Option<Value>> {
     if path.len() > 4096 {
         return Err(io::Error::new(
@@ -329,34 +394,31 @@ fn merge(
                 c.get(key),
                 &pointer,
                 conflicts,
-                rule,
+                alignment,
             )? {
                 merged.insert(key.clone(), child);
             }
         }
         return Ok(Some(Value::Object(merged)));
     }
-    if rule.is_some_and(|rule| rule.pointer == path) {
-        // Validation established identical ordered membership on all sides.
-        // Unselected arrays, including arrays inside a row, stay atomic.
-        if let (Some(Value::Array(a)), Some(Value::Array(b)), Some(Value::Array(c))) =
-            (base, ours, theirs)
-        {
-            let mut merged = Vec::with_capacity(a.len());
-            for (index, ((a, b), c)) in a.iter().zip(b).zip(c).enumerate() {
-                let pointer = format!("{path}/{index}");
-                match merge(Some(a), Some(b), Some(c), &pointer, conflicts, None)? {
-                    Some(value) => merged.push(value),
-                    None => {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "validated row no longer contains an object",
-                        ));
-                    }
+    if let Some(alignment) = alignment.filter(|rows| rows.pointer == path) {
+        // Nested unselected arrays still use the ordinary atomic behavior.
+        let mut merged = Vec::with_capacity(alignment.rows.len());
+        for (index, [a, b, c]) in alignment.rows.iter().copied().enumerate() {
+            let pointer = format!("{path}/{index}");
+            let previous = conflicts.len();
+            match merge(a, b, c, &pointer, conflicts, None)? {
+                Some(value) => merged.push(value),
+                None if conflicts.len() > previous => (),
+                None => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "validated keyed array row has no value",
+                    ));
                 }
             }
-            return Ok(Some(Value::Array(merged)));
         }
+        return Ok(Some(Value::Array(merged)));
     }
     if conflicts.len() >= 1024 {
         return Err(io::Error::new(

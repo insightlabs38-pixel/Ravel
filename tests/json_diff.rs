@@ -455,6 +455,57 @@ fn ordered_keyed_json_rows_resolve_disjoint_fields_without_hiding_conflicts() {
         .unwrap();
     assert_eq!(plan.merged, Some(expected.clone()));
     assert!(plan.conflicts.is_empty());
+    let inserted = json!({"name":"jobs","timeout":30,"checks":["queue"]});
+    let add_row = |value: &mut Value, position| {
+        value
+            .pointer_mut(rows)
+            .unwrap()
+            .as_array_mut()
+            .unwrap()
+            .insert(position, inserted.clone());
+    };
+    let mut theirs_insert = theirs_value.clone();
+    add_row(&mut theirs_insert, 1);
+    let mut expected_insert = expected.clone();
+    add_row(&mut expected_insert, 1);
+    let added = Revision::Commit(make(&theirs_insert, vec![base]));
+    for (left, right) in [(&b, &added), (&added, &b)] {
+        let plan = repo
+            .plan_json_merge_keyed(&a, left, right, &path, Some(&rule))
+            .unwrap();
+        assert_eq!(plan.merged.as_ref(), Some(&expected_insert));
+        assert!(plan.conflicts.is_empty());
+    }
+
+    // Both sides may independently agree on the exact key order, but a
+    // competing value in the new row is still an add/add conflict.
+    let mut ours_insert = ours_value.clone();
+    add_row(&mut ours_insert, 1);
+    let both_added = Revision::Commit(make(&ours_insert, vec![base]));
+    let agreed = repo
+        .plan_json_merge_keyed(&a, &both_added, &added, &path, Some(&rule))
+        .unwrap();
+    assert_eq!(agreed.merged.as_ref(), Some(&expected_insert));
+    ours_insert.pointer_mut(rows).unwrap()[1]["timeout"] = json!(90);
+    let different = Revision::Commit(make(&ours_insert, vec![base]));
+    let conflict = repo
+        .plan_json_merge_keyed(&a, &different, &added, &path, Some(&rule))
+        .unwrap();
+    assert!(conflict.merged.is_none());
+    assert_eq!(conflict.conflicts[0].pointer, "/route~1sets/~0prod/1");
+    assert_eq!(conflict.conflicts[0].reason, "both_added");
+
+    // Insertions that imply different orders are not resolved by sorting
+    // or guessing a union, even when the non-overlapping keys differ.
+    let mut other = ours_value.clone();
+    add_row(&mut other, 0);
+    other.pointer_mut(rows).unwrap()[0]["name"] = json!("telemetry");
+    let other = Revision::Commit(make(&other, vec![base]));
+    assert!(
+        repo.plan_json_merge_keyed(&a, &other, &added, &path, Some(&rule))
+            .is_err()
+    );
+
     for invalid in ["route/sets", "/route~4sets", "/route~", "/route\n"] {
         assert!(JsonArrayRule::new(invalid, "name").is_err());
     }

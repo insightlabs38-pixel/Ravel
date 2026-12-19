@@ -22,16 +22,18 @@ selected JSON paths can be reformatted.
 Add `--array-pointer '/services' --array-key name` to `merge-json-plan`, or
 to `merge --resolve-json service.json` for an exact pending conflict. Only the
 selected array gains row-level merge. Its rows must all be objects with unique
-nonempty string keys, and the key sequence must be identical in the base,
-ours and theirs. This can combine changes in separate fields of the same row,
-or in separate rows. It does not infer schema, sort rows, combine membership
-changes or merge nested unselected arrays.
+nonempty string keys. This can combine changes in separate fields of the
+same row or in separate rows. A one-sided insertion may preserve every
+base row in its original order while the other side edits existing rows.
+Both sides may also agree on exactly the same expanded key sequence;
+different values in the same new row remain an add/add conflict.
 
 The pointer uses JSON Pointer escapes and traverses only object properties
-before reaching the array; an empty pointer selects a root array. Reordered,
-added, removed, malformed or duplicate rows refuse the rule rather than
-guessing. Conflicts inside a validated row report the stable numeric JSON
-pointer and suppress the merged value. With no rule, the ordinary array
+before reaching the array; an empty pointer selects a root array. Deletions,
+reordering, competing insertion orders, malformed or duplicate rows
+refuse rather than guessing. Ravel does not sort rows, infer schema or merge
+nested unselected arrays. Conflicts inside a validated row report its
+numeric JSON pointer in the chosen order and suppress the merged value. With no rule, the ordinary array
 behavior is unchanged; a clean explicitly recorded resolution still needs
 `merge --continue` and the usual dirty-file checks.
 
@@ -43,3 +45,13 @@ the complete independently constructed result, with its original order.
 This tests native text integration, not CMake execution. Reproduce with
 `python3 scripts/keyed-json-preset-holdout.py RAVEL EXACT_CMakePresets.json SCRATCH`.
 The holdout pins the upstream Git Blob and never alters the donor.
+
+An independent insertion fixture used the same pinned 35-row source.
+It combined an explicit new row at position 13 (zero based) with an
+independent field edit, produced the same planned bytes with exchanged
+sides, and rejected a competing insertion sequence. It then created a
+real native merge conflict; recording the rule left files and refs
+unchanged until explicit continuation, which installed the exact merged
+JSON with the expected ordered parents and passed deep verification.
+[Receipt](../../research/vcs/KEYED_JSON_INSERT_WHISPER.json).
+Reproduce with `python3 scripts/keyed-json-insert-holdout.py OLD NEW EXACT_CMakePresets.json SCRATCH`.
