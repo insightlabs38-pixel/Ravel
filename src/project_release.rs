@@ -1,0 +1,198 @@
+//! Read-only coherent Project release plans. This never promotes any deployment.
+use crate::{
+    object::ObjectId,
+    project::{METADATA, Project},
+    project_manifest::valid_name,
+    run_store::RunStore,
+    snapshots::SnapshotSelector,
+};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io,
+};
+use uuid::Uuid;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Migration {
+    None,
+    Manual,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReleaseSpec {
+    schema: u8,
+    migration: Migration,
+    services: Vec<ServiceSpec>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ServiceSpec {
+    name: String,
+    task: String,
+    #[serde(default)]
+    requires: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ReleasePlan {
+    pub id: String,
+    pub evidence: ReleaseEvidence,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ReleaseEvidence {
+    pub schema: u8,
+    pub project: Uuid,
+    pub snapshot: String,
+    pub content: String,
+    pub run: Uuid,
+    pub pipeline: String,
+    pub config: String,
+    pub migration: Migration,
+    pub services: Vec<ReleaseService>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ReleaseService {
+    pub name: String,
+    pub task: String,
+    pub attempt: u32,
+    pub artifact: String,
+    pub requires: Vec<String>,
+}
+
+impl ReleaseSpec {
+    pub fn parse(text: &str) -> io::Result<Self> {
+        if text.len() > 64 << 10 {
+            return invalid("Project release specification exceeds 64 KiB");
+        }
+        let spec: Self = toml::from_str(text).map_err(io::Error::other)?;
+        if spec.schema != 1 || !(1..=64).contains(&spec.services.len()) {
+            return invalid("Project release needs schema 1 and 1–64 services");
+        }
+        Ok(spec)
+    }
+
+    fn ordered(&self) -> io::Result<Vec<&ServiceSpec>> {
+        let mut nodes = BTreeMap::new();
+        for service in &self.services {
+            if !valid_name(&service.name)
+                || !valid_name(&service.task)
+                || nodes.insert(service.name.as_str(), service).is_some()
+            {
+                return invalid("invalid or repeated Project release service");
+            }
+        }
+        for service in nodes.values() {
+            let mut unique = BTreeSet::new();
+            for target in &service.requires {
+                if target == &service.name
+                    || !nodes.contains_key(target.as_str())
+                    || !unique.insert(target)
+                {
+                    return invalid("invalid, repeated or missing Project release dependency");
+                }
+            }
+        }
+        // Descending load is bounded by 64 services. Pick the first available service
+        // lexically so equivalent declarations yield one portable startup order.
+        let mut ordered = Vec::with_capacity(nodes.len());
+        let mut ready = BTreeSet::new();
+        while ordered.len() < nodes.len() {
+            let next = nodes.values().copied().find(|service| {
+                !ready.contains(service.name.as_str())
+                    && service
+                        .requires
+                        .iter()
+                        .all(|name| ready.contains(name.as_str()))
+            });
+            let Some(next) = next else {
+                return invalid("Project release service dependencies contain a cycle");
+            };
+            ready.insert(next.name.as_str());
+            ordered.push(next);
+        }
+        Ok(ordered)
+    }
+}
+
+impl Project {
+    pub fn release_plan(
+        &self,
+        selector: &SnapshotSelector,
+        run: Uuid,
+        spec: &ReleaseSpec,
+    ) -> io::Result<ReleasePlan> {
+        let ordered = spec.ordered()?;
+        let snapshot = self.resolve_snapshot(selector)?;
+        let store = RunStore::open(&self.info().root.join(METADATA), false)?;
+        let receipt = store.receipt(run)?;
+        let id = snapshot.id.to_string();
+        let content = snapshot.content.to_string();
+        if receipt.state != "succeeded"
+            || !receipt.full_coverage
+            || receipt.history != id
+            || receipt.content != content
+        {
+            return invalid(
+                "Project release requires a successful full Run of this exact published Snapshot",
+            );
+        }
+        let artifacts = store.run_artifacts(run)?;
+        let mut verified = BTreeSet::new();
+        let mut services = Vec::with_capacity(ordered.len());
+        for service in ordered {
+            let mut matches = artifacts.iter().filter(|(task, _)| task == &service.task);
+            let mut attempts = receipt
+                .attempts
+                .iter()
+                .filter(|attempt| attempt.task == service.task && attempt.state == "succeeded");
+            let (Some((_, artifact)), Some(attempt)) = (matches.next(), attempts.next()) else {
+                return invalid("Project release service lacks a successful attempt or output");
+            };
+            if matches.next().is_some() || attempts.next().is_some() {
+                return invalid("Project release service has ambiguous output provenance");
+            }
+            let artifact_id = artifact.id.parse::<ObjectId>().map_err(io::Error::other)?;
+            if verified.insert(artifact_id) {
+                store.verify_artifact(artifact_id)?;
+            }
+            let mut requires = service.requires.clone();
+            requires.sort_unstable();
+            services.push(ReleaseService {
+                name: service.name.clone(),
+                task: service.task.clone(),
+                attempt: attempt.attempt,
+                artifact: artifact.id.clone(),
+                requires,
+            });
+        }
+        let evidence = ReleaseEvidence {
+            schema: 1,
+            project: snapshot.project,
+            snapshot: id,
+            content,
+            run,
+            pipeline: receipt.pipeline,
+            config: receipt.config,
+            migration: spec.migration,
+            services,
+        };
+        let bytes = serde_json::to_vec(&evidence).map_err(io::Error::other)?;
+        let mut hash = blake3::Hasher::new();
+        hash.update(b"RAVEL\0PROJECT-RELEASE-PLAN\0v1\0");
+        hash.update(&bytes);
+        Ok(ReleasePlan {
+            id: hash.finalize().to_hex().to_string(),
+            evidence,
+        })
+    }
+}
+
+fn invalid<T>(message: &str) -> io::Result<T> {
+    Err(io::Error::new(io::ErrorKind::InvalidData, message))
+}

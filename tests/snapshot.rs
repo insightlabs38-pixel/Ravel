@@ -449,3 +449,176 @@ fn project_history_distinguishes_exact_pins_from_content_and_composed_paths() {
         .unwrap();
     assert_eq!(pins.total, 2); // metadata-only history does not require a live working copy
 }
+
+#[cfg(unix)]
+#[test]
+fn project_release_plan_binds_all_services_to_one_successful_exact_snapshot() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let repo = Repository::initialize(&directory(root, "source")).unwrap();
+    let definition = "schema=1
+name='site'
+[[tasks]]
+name='api'
+argv=['/bin/sh','-c','cat app/f > api.txt']
+inputs=['app/f']
+outputs=['api.txt']
+[[tasks]]
+name='web'
+argv=['/bin/sh','-c','cat app/f > index.html']
+inputs=['app/f']
+outputs=['index.html']
+";
+    fs::write(repo.info().root.join("pipeline.toml"), definition).unwrap();
+    repo.stage_files(vec!["pipeline.toml".parse().unwrap()])
+        .unwrap();
+    let old = native(&repo, b"exact-source");
+    let dir = directory(root, "project");
+    let p = Project::initialize(&dir, "site").unwrap();
+    add(&p, &repo, "app");
+    let first = cli(&dir, &["project", "snapshot", "create"]);
+    let exact = first["snapshot"]["id"].as_str().unwrap();
+    let built = cli(
+        &dir,
+        &[
+            "pipeline",
+            "run",
+            "pipeline.toml",
+            "--snapshot",
+            exact,
+            "--component",
+            "app",
+            "--trusted-host",
+        ],
+    );
+    let run = built["run"]["id"].as_str().unwrap();
+    let service_spec = root.join("release.toml");
+    let spec = service_spec.to_str().unwrap();
+
+    let api = "[[services]]\nname='api'\ntask='api'\n";
+    let web = "[[services]]\nname='web'\ntask='web'\nrequires=['api']\n";
+    let header = "schema=1\nmigration='none'\n";
+    fs::write(&service_spec, format!("{header}{web}{api}")).unwrap();
+    let args = [
+        "project",
+        "release-plan",
+        spec,
+        "--snapshot",
+        exact,
+        "--run",
+        run,
+    ];
+    let plan = cli(&dir, &args);
+    let evidence = &plan["plan"]["evidence"];
+    assert_eq!(plan["deployed"], false);
+    assert_eq!(evidence["snapshot"], exact);
+    assert_eq!(evidence["run"], run);
+    assert_eq!(evidence["services"][0]["name"], "api");
+    assert_eq!(evidence["services"][1]["name"], "web");
+    assert_ne!(
+        evidence["services"][0]["artifact"],
+        evidence["services"][1]["artifact"]
+    );
+    fs::write(&service_spec, format!("{header}{api}{web}")).unwrap();
+    assert_eq!(cli(&dir, &args), plan);
+
+    let refuse = |args: &[&str], expected: &str| {
+        let out = Command::new(env!("CARGO_BIN_EXE_ravel"))
+            .arg("--at")
+            .arg(&dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{args:?}");
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert!(error.contains(expected), "{error}");
+    };
+    fs::write(
+        &service_spec,
+        format!("{header}{api}requires=['web']\n{web}"),
+    )
+    .unwrap();
+    refuse(&args, "dependencies contain a cycle");
+    fs::write(&service_spec, format!("{header}{api}{web}")).unwrap();
+    let mut successor = repo
+        .inspect_revision(&Revision::Commit(old))
+        .unwrap()
+        .commit;
+    successor.parents = vec![old];
+    successor.message = b"equivalent bytes, separate history".to_vec();
+    let next = repo
+        .pool()
+        .put_metadata(&MetadataObject::Commit(successor))
+        .unwrap();
+    repo.compare_and_set_branch(&"main".parse().unwrap(), Some(old), next)
+        .unwrap();
+    let second = cli(&dir, &["project", "snapshot", "create", "--pin", "app=@"]);
+    let other = second["snapshot"]["id"].as_str().unwrap();
+    assert_eq!(second["snapshot"]["content"], first["snapshot"]["content"]);
+    assert_ne!(other, exact);
+    refuse(
+        &[
+            "project",
+            "release-plan",
+            spec,
+            "--snapshot",
+            other,
+            "--run",
+            run,
+        ],
+        "exact published Snapshot",
+    );
+    assert_eq!(cli(&dir, &args), plan);
+
+    let focused = cli(
+        &dir,
+        &[
+            "pipeline",
+            "run",
+            "pipeline.toml",
+            "--snapshot",
+            other,
+            "--component",
+            "app",
+            "--trusted-host",
+            "--focus-from",
+            exact,
+        ],
+    );
+    let focused_run = focused["run"]["id"].as_str().unwrap();
+    assert_eq!(focused["run"]["state"], "succeeded");
+    assert_eq!(focused["run"]["full_coverage"], false);
+    refuse(
+        &[
+            "project",
+            "release-plan",
+            spec,
+            "--snapshot",
+            other,
+            "--run",
+            focused_run,
+        ],
+        "successful full Run",
+    );
+
+    let manual_header = "schema=1\nmigration='manual'\n";
+    fs::write(&service_spec, format!("{manual_header}{web}{api}")).unwrap();
+    let manual = cli(&dir, &args);
+    assert_eq!(manual["plan"]["evidence"]["migration"], "manual");
+    assert_ne!(manual["plan"]["id"], plan["plan"]["id"]);
+    fs::write(&service_spec, format!("{header}{api}{web}")).unwrap();
+
+    let store = ravel::run_store::RunStore::open(&dir.join(".ravel-project"), false).unwrap();
+    let artifacts = store.run_artifacts(run.parse().unwrap()).unwrap();
+    let native_blob = &artifacts[0].1.entries[0].blob;
+    let loose = store
+        .root()
+        .join("artifact-pool")
+        .join("objects")
+        .join(&native_blob[..2])
+        .join(&native_blob[2..]);
+    let mut packed = fs::read(&loose).unwrap();
+    *packed.last_mut().unwrap() ^= 1;
+    fs::write(loose, packed).unwrap();
+    refuse(&args, "object identity");
+}

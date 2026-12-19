@@ -51,6 +51,14 @@ pub(super) enum ProjectCommand {
         #[command(subcommand)]
         command: crate::cli_snapshot::SnapshotCommand,
     },
+    /// Verify one full Run and show a coherent multi-service release plan without deploying.
+    ReleasePlan {
+        input: PathBuf,
+        #[arg(long)]
+        snapshot: ravel::snapshots::SnapshotSelector,
+        #[arg(long)]
+        run: uuid::Uuid,
+    },
     /// Export a published Snapshot and its complete portable ancestor closure.
     Bundle {
         #[arg(default_value = "main")]
@@ -128,6 +136,30 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
     match command {
         ProjectCommand::Init { .. } | ProjectCommand::Restore { .. } => {
             Err(invalid("expected an existing Project"))
+        }
+        ProjectCommand::ReleasePlan {
+            input,
+            snapshot,
+            run,
+        } => {
+            let bytes = ravel::io::read_bounded(File::open(input)?, 64 << 10)?;
+            let text = std::str::from_utf8(&bytes).map_err(io::Error::other)?;
+            let spec = ravel::project_release::ReleaseSpec::parse(text)?;
+            let plan = project.release_plan(snapshot, *run, &spec)?;
+            if cli.json {
+                writeln!(out, "{}", json!({"schema":1,"plan":plan,"deployed":false}))
+            } else {
+                writeln!(out, "Project release plan {}", plan.id)?;
+                writeln!(out, "Snapshot {}, Run {run}", plan.evidence.snapshot)?;
+                for service in &plan.evidence.services {
+                    writeln!(out, "{}: {}", service.name, service.artifact)?;
+                }
+                writeln!(
+                    out,
+                    "Migration: {:?}. Nothing was deployed.",
+                    plan.evidence.migration
+                )
+            }
         }
         ProjectCommand::Bundle { snapshot, into } => {
             let receipt = project.write_snapshot_bundle(snapshot, into)?;
