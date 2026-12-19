@@ -153,17 +153,19 @@ fn missing_ordinary_path(root: &Dir, path: &RepoPath, directory: bool) -> io::Re
 }
 
 fn persist_removals(tx: &Transaction<'_>, paths: &[RepoPath]) -> io::Result<usize> {
+    if paths.is_empty() {
+        return Ok(0);
+    }
+    let mut drop_content = tx
+        .prepare("DELETE FROM staged WHERE path=?1")
+        .map_err(sql_error)?;
+    let mut mark_removed = tx
+        .prepare("INSERT OR IGNORE INTO staged_removals VALUES(?1)")
+        .map_err(sql_error)?;
     let mut changed = 0;
     for path in paths {
-        changed += tx
-            .execute("DELETE FROM staged WHERE path=?1", [path.as_str()])
-            .map_err(sql_error)?;
-        changed += tx
-            .execute(
-                "INSERT OR IGNORE INTO staged_removals VALUES(?1)",
-                [path.as_str()],
-            )
-            .map_err(sql_error)?;
+        changed += drop_content.execute([path.as_str()]).map_err(sql_error)?;
+        changed += mark_removed.execute([path.as_str()]).map_err(sql_error)?;
     }
     Ok(changed)
 }
@@ -377,23 +379,27 @@ impl Repository {
         crate::journal::ensure_idle(&txn)?;
         migrate(&txn)?;
         let mut changed = 0;
-        for item in &entries {
-            changed += txn
-                .execute(
+        if !entries.is_empty() {
+            let mut upsert = txn
+                .prepare(
                     "INSERT INTO staged(path,mode,object_id) VALUES(?1,?2,?3)
-                 ON CONFLICT(path) DO UPDATE SET mode=excluded.mode,object_id=excluded.object_id
-                 WHERE staged.mode<>excluded.mode OR staged.object_id<>excluded.object_id",
-                    params![item.path.as_str(), item.mode as u8, &item.id.0[..]],
+                     ON CONFLICT(path) DO UPDATE SET mode=excluded.mode,object_id=excluded.object_id
+                     WHERE staged.mode<>excluded.mode OR staged.object_id<>excluded.object_id",
                 )
                 .map_err(sql_error)?;
-        }
-        for item in &entries {
-            changed += txn
-                .execute(
-                    "DELETE FROM staged_removals WHERE path=?1",
-                    [item.path.as_str()],
-                )
+            let mut clear_removed = txn
+                .prepare("DELETE FROM staged_removals WHERE path=?1")
                 .map_err(sql_error)?;
+            for item in &entries {
+                changed += upsert
+                    .execute(params![item.path.as_str(), item.mode as u8, &item.id.0[..]])
+                    .map_err(sql_error)?;
+            }
+            for item in &entries {
+                changed += clear_removed
+                    .execute([item.path.as_str()])
+                    .map_err(sql_error)?;
+            }
         }
         changed += persist_removals(&txn, deletions)?;
         if changed != 0 {
