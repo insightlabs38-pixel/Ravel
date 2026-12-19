@@ -299,6 +299,14 @@ mod hosted {
         body_at(port, "/")
     }
     fn body_at(port: u16, path: &str) -> String {
+        let data = response_at(port, path);
+        assert!(
+            data.starts_with("HTTP/1.0 200") || data.starts_with("HTTP/1.1 200"),
+            "{data}"
+        );
+        data.split_once("\r\n\r\n").unwrap().1.to_owned()
+    }
+    fn response_at(port: u16, path: &str) -> String {
         let addr: SocketAddr = (Ipv4Addr::LOCALHOST, port).into();
         for _ in 0..20 {
             if let Ok(mut conn) = TcpStream::connect_timeout(&addr, Duration::from_secs(2)) {
@@ -310,11 +318,7 @@ mod hosted {
                 .unwrap();
                 let mut data = String::new();
                 conn.read_to_string(&mut data).unwrap();
-                assert!(
-                    data.starts_with("HTTP/1.0 200") || data.starts_with("HTTP/1.1 200"),
-                    "{data}"
-                );
-                return data.split_once("\r\n\r\n").unwrap().1.to_owned();
+                return data;
             }
             thread::sleep(Duration::from_millis(40));
         }
@@ -741,10 +745,54 @@ mod hosted {
         let mixed_rollback = project
             .rollout_rollback("group", mixed_ready.id, mixed_first.id)
             .unwrap();
-        let mut mixed_restarted = Supervisor::start_project(&root, owner, 2);
+        let mut mixed_restarted = Supervisor::start_project(&root, owner, 4);
         await_state(mixed_rollback.id, mixed_rollback.id, false);
         read("one");
+        await_one_backend();
+        let first_api = nodes(false).remove(0);
+        let kill = |id: &str| {
+            let out = Command::new("docker")
+                .args(["container", "kill", id])
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+        };
+        kill(&first_api);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let replacement = loop {
+            let owned = nodes(true);
+            let running = nodes(false);
+            if owned.len() == 1 && owned == running && running[0] != first_api {
+                break running.into_iter().next().unwrap();
+            }
+            assert!(
+                Instant::now() < deadline,
+                "mixed API was not replaced: {owned:?}"
+            );
+            thread::sleep(Duration::from_millis(80));
+        };
+        kill(&replacement);
+        await_state(mixed_rollback.id, mixed_rollback.id, true);
+        let failed = project.rollout_status("group").unwrap().problem.unwrap();
+        assert!(failed.contains("service api lost readiness"), "{failed}");
+        assert!(
+            failed.contains("automatic replacement already attempted"),
+            "{failed}"
+        );
+        for path in ["/api/", "/web/"] {
+            let response = response_at(fixed, path);
+            assert!(
+                response.starts_with("HTTP/1.0 503") || response.starts_with("HTTP/1.1 503"),
+                "{response}"
+            );
+        }
         mixed_restarted.finished();
+        drop(mixed_restarted);
+        // Last observed generation is a recovery receipt, not a liveness claim.
+        assert!(project.rollout_retry("group", mixed_ready.id).is_err());
+        let retry = project.rollout_retry("group", mixed_rollback.id).unwrap();
+        assert_eq!(retry.desired, Some(mixed_rollback.id));
+        assert!(retry.problem.is_none());
     }
     fn assert_head(port: u16, size: usize) {
         assert_head_at(port, "/", size);

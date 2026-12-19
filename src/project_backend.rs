@@ -249,7 +249,7 @@ impl<'a> Supervisor<'a> {
             if Instant::now() >= health_due {
                 health_due = Instant::now() + HEALTH;
                 if let (Some(id), Some(active)) = (serving, live.as_deref()) {
-                    if !self.all_ready(active) {
+                    if let Some(service) = first_unready(self.host, active) {
                         // Reread only when an unhealthy route might change
                         // status. Keep a concurrent retry or newer request.
                         let current = self.project.rollout_status(self.name)?;
@@ -280,8 +280,9 @@ impl<'a> Supervisor<'a> {
                             }
                             Err(_) if done.load(Ordering::Acquire) => break,
                             Err(error) => {
-                                let problem =
-                                    format!("observed Project backends lost readiness: {error}");
+                                let problem = format!(
+                                    "Project backend service {service} lost readiness: {error}"
+                                );
                                 if self.observe(
                                     route,
                                     wanted,
@@ -329,13 +330,6 @@ impl<'a> Supervisor<'a> {
             };
         }
         Ok(())
-    }
-
-    fn all_ready(&self, active: &Routes<'a>) -> bool {
-        active
-            .values()
-            .filter_map(ServiceRoute::backend)
-            .all(|slot| healthy(&self.host.client, slot.route, &slot.health))
     }
 
     fn observe(
@@ -395,9 +389,13 @@ fn prepare_services<'a>(
         }
         let artifact = service.artifact.parse().map_err(io::Error::other)?;
         let Some(spec) = service.backend else {
-            let site = StaticSite::load(store, artifact)?;
+            let site = StaticSite::load(store, artifact)
+                .map_err(|error| service_error(&service.name, error))?;
             if !site.has_index() {
-                return Err(io::Error::other("static rollout service has no index.html"));
+                return Err(io::Error::other(format!(
+                    "service {} has no index.html",
+                    service.name
+                )));
             }
             routes.insert(service.name, ServiceRoute::Static(site));
             continue;
@@ -410,7 +408,9 @@ fn prepare_services<'a>(
                 slot.fingerprint == runtime && healthy(&host.client, slot.route, &slot.health)
             });
         let slot = if let Some(slot) = reused {
-            store.verify_artifact(artifact)?;
+            store
+                .verify_artifact(artifact)
+                .map_err(|error| service_error(&service.name, error))?;
             slot.clone()
         } else {
             let node = BackendGeneration {
@@ -426,27 +426,33 @@ fn prepare_services<'a>(
             Arc::new(
                 store
                     .start_backend(&host.docker, &host.home, &host.client, &node, done)
-                    .map_err(|err| {
-                        io::Error::new(err.kind(), format!("service {}: {err}", service.name))
-                    })?,
+                    .map_err(|error| service_error(&service.name, error))?,
             )
         };
         routes.insert(service.name, ServiceRoute::Backend(slot));
     }
-    for (name, route) in &routes {
-        if route
-            .backend()
-            .is_some_and(|slot| !healthy(&host.client, slot.route, &slot.health))
-        {
-            return Err(io::Error::other(format!(
-                "service {name} lost readiness before activation"
-            )));
-        }
+    if let Some(service) = first_unready(host, &routes) {
+        return Err(io::Error::other(format!(
+            "service {service} lost readiness before activation"
+        )));
     }
     if done.load(Ordering::Acquire) {
         return Err(io::ErrorKind::Interrupted.into());
     }
     Ok(Arc::new(routes))
+}
+
+fn first_unready<'r>(host: &RuntimeHost, routes: &'r Routes<'_>) -> Option<&'r str> {
+    routes.iter().find_map(|(name, route)| {
+        route
+            .backend()
+            .filter(|slot| !healthy(&host.client, slot.route, &slot.health))
+            .map(|_| name.as_str())
+    })
+}
+
+fn service_error(service: &str, error: io::Error) -> io::Error {
+    io::Error::new(error.kind(), format!("service {service}: {error}"))
 }
 
 fn service_path(path: &str) -> Option<(&str, String)> {

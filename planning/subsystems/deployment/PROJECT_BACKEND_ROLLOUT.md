@@ -33,3 +33,10 @@ API preserves both prior routes, a healthy candidate changes both, and
 rollback after restart restores both. An additional local test verifies
 that a missing index or oversized static file cannot replace the desired
 generation, without requiring Docker.
+
+When a live group loses readiness and its bounded replacement cannot
+restore the group, rollout status records the first observed unavailable
+service by name as well as the cause. The supervisor withdraws the
+complete group; a mixed static route does not keep serving half of a
+withdrawn generation. The serving field is the last observation for
+recovery, not a heartbeat. Re-arm only the exact failed generation.
