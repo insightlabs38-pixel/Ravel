@@ -1,0 +1,53 @@
+--- a/src/pool/metadata_pack.rs
++++ b/src/pool/metadata_pack.rs
+@@ -12,12 +12,7 @@
+ const PACK_HEADER: u64 = 24;
+ const ROW: u64 = 48;
+ const MAX_ROWS: usize = 65_536;
+-// Bundle admission charges decoded content, not its native wire envelopes.
+-// Preserve every previously eligible payload; add only bounded framing bytes.
+-fn within_data_budget(count: usize, data: u64) -> bool {
+-    (1..=MAX_ROWS).contains(&count)
+-        && data <= crate::bundle::MAX_BYTES + count as u64 * HEADER as u64
+-}
++const MAX_DATA: u64 = 2 << 30;
+ 
+ struct Entry {
+     id: ObjectId,
+@@ -55,7 +50,7 @@
+         }
+         let count = u32::from_le_bytes(prefix[8..12].try_into().unwrap()) as usize;
+         let data = u64::from_le_bytes(prefix[16..24].try_into().unwrap());
+-        if count != expected.records || !within_data_budget(count, data) {
++        if count != expected.records || !(1..=MAX_ROWS).contains(&count) || data > MAX_DATA {
+             return invalid("metadata layout exceeds bounds");
+         }
+         let start = PACK_HEADER + data;
+@@ -231,7 +226,7 @@
+                     }
+                 };
+                 let len = wire.len() as u64;
+-                if !within_data_budget(count, offset - PACK_HEADER + len) {
++                if offset - PACK_HEADER + len > MAX_DATA {
+                     return invalid("metadata pack exceeds its data budget");
+                 }
+                 read_metadata_range(&mut Cursor::new(&wire), len, id, kind, Some(&mut decoder))?;
+@@ -280,18 +275,3 @@
+             .map_err(|_| io::Error::other("metadata pack already attached"))
+     }
+ }
+-
+-#[cfg(test)]
+-mod budget_tests {
+-    use super::*;
+-
+-    #[test]
+-    fn metadata_pack_accepts_the_exact_native_wire_overhead_at_transfer_limit() {
+-        assert!(!within_data_budget(MAX_ROWS + 1, 0));
+-        for count in [512, MAX_ROWS] {
+-            let expected = crate::bundle::MAX_BYTES + (count * HEADER) as u64;
+-            assert!(within_data_budget(count, expected));
+-            assert!(!within_data_budget(count, expected + 1));
+-        }
+-    }
+-}

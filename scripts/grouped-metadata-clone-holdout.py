@@ -1,0 +1,193 @@
+#!/usr/bin/env python3
+"""Compare exact ordinary packed clones and fresh packed clones with grouped metadata."""
+import csv
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+
+stock, trial, source, ripgrep, scratch, meter = (
+    Path(path).resolve(strict=True) for path in sys.argv[1:7]
+)
+pairs = int(sys.argv[7])
+selected = set(sys.argv[8:]) or {"ravel", "ripgrep", "tiny"}
+
+
+def digest(path):
+    with path.open("rb") as f:
+        return hashlib.file_digest(f, "sha256").hexdigest()
+
+
+binaries = (digest(stock), digest(trial))
+assert binaries[0] != binaries[1]
+print("binaries", *binaries, file=sys.stderr)
+
+
+def call(tool, at, *args, metered=False, error=False):
+    argv = [tool, "--json", "--at", at, *args]
+    if metered:
+        argv.insert(0, meter)
+    start = time.perf_counter_ns()
+    p = subprocess.run(argv, capture_output=True, text=True)
+    elapsed = time.perf_counter_ns() - start
+    if error:
+        assert p.returncode, (args, p.stdout)
+        return p.stderr
+    assert p.returncode == 0, (args, p.stderr)
+    decoded = json.loads(p.stdout)
+    if not metered:
+        return decoded
+    out = [line for line in p.stderr.splitlines() if line.startswith("ravel-holdout-usage:")]
+    assert len(out) == 1, p.stderr
+    _, rss, cpu = out[0].split(":")
+    return decoded, elapsed, float(cpu), int(rss)
+
+
+def working(root):
+    rows = []
+    for path in sorted(root.rglob("*")):
+        name = path.relative_to(root)
+        if ".ravel" in name.parts:
+            continue
+        if path.is_symlink():
+            rows.append((str(name), "link", path.readlink().as_posix()))
+        elif path.is_file():
+            rows.append((str(name), bool(path.stat().st_mode & stat.S_IXUSR), digest(path)))
+    return rows
+
+
+def allocated(root):
+    return sum(p.lstat().st_blocks * 512 for p in root.rglob("*"))
+
+
+def commit(tool, at, name, payload):
+    (at / name).write_bytes(payload)
+    call(tool, at, "add", name)
+    return call(tool, at, "commit", "-m", "fixture", "--author-name", "Fixture",
+                "--author-email", "fixture@example.test")["commit"]
+
+
+out = csv.writer(sys.stdout, lineterminator="\n")
+out.writerow(("fixture", "pair", "order", "arm", "kind", "wall_ns", "cpu_s", "rss_kib",
+              "pool_alloc_bytes", "repository_alloc_bytes", "transfer_bytes", "commit",
+              "metadata_group_bytes", "objects", "schema_floor"))
+for label, origin, branch, pin in (
+    ("ravel", source, "develop", "71018a3e02d402313719e7084872696acadbfc46275ba58c91722aa4f68102f9"),
+    ("ripgrep", ripgrep, "compat-holdout", "4ee6dbe422f05025a26388a8a863ba4b99e43bb7"),
+    ("tiny", None, None, None),
+):
+    if label not in selected:
+        continue
+    with tempfile.TemporaryDirectory(dir=scratch, prefix="grouped-clones-") as tmp:
+        top = Path(tmp)
+        imported, donor, remote = (top / name for name in ("source", "donor.git", "remote"))
+        if origin is not None:
+            subprocess.run(["git", "clone", "-q", "--bare", "--single-branch", "--no-tags",
+                            "--no-local", "-b", branch, origin, donor], check=True)
+            chosen = pin
+            if label == "ripgrep":
+                # That real history's tip has a symbolic link. Ravel can
+                # retain it in history but cannot materialize it. Add one
+                # deterministic ordinary fixture commit to the private donor;
+                # both clients clone the identical bridge-free working tip
+                # and retain the complete original 290-commit history.
+                env = dict(os.environ, GIT_INDEX_FILE=str(top / "fixture.index"),
+                           GIT_AUTHOR_NAME="Fixture", GIT_AUTHOR_EMAIL="fixture@example.test",
+                           GIT_COMMITTER_NAME="Fixture", GIT_COMMITTER_EMAIL="fixture@example.test",
+                           GIT_AUTHOR_DATE="2026-12-19T18:00:00Z",
+                           GIT_COMMITTER_DATE="2026-12-19T18:00:00Z")
+                prefix = ["git", "-C", donor]
+                inventory = subprocess.check_output([*prefix, "ls-tree", "-rz", pin])
+                links = [r.split(b"\t", 1)[1].decode("utf-8") for r in inventory.split(b"\0")
+                         if r.startswith(b"120000 ")]
+                assert links == ["HomebrewFormula"], links
+                subprocess.run([*prefix, "read-tree", pin], env=env, check=True)
+                deleted = b"".join(b"0 " + b"0" * len(pin) + b"\t" + link.encode() + b"\n"
+                                   for link in links)
+                subprocess.run([*prefix, "update-index", "--index-info"], input=deleted,
+                               env=env, check=True)
+                tree_id = subprocess.check_output([*prefix, "write-tree"], env=env).decode().strip()
+                chosen = subprocess.check_output([*prefix, "commit-tree", tree_id, "-p", pin],
+                                                 input=b"portable tip for exact clone holdout\n",
+                                                 env=env).decode().strip()
+                print("ripgrep exact original and portable fixture pins", pin, chosen, file=sys.stderr)
+            subprocess.run(["git", "-C", donor, "update-ref", f"refs/heads/{branch}", chosen], check=True)
+            call(stock, top, "git", "import", donor, "--branch", branch, "--checkout", "--into", imported)
+            shutil.rmtree(donor)
+        else:
+            imported.mkdir()
+            call(stock, imported, "init")
+            commit(stock, imported, "one", b"exact tiny receiver\n")
+        tip = call(stock, imported, "show", "@")["id"]
+        expected = working(imported)
+        expected_inventory = call(stock, imported, "verify", "--deep")["verification"]["objects"]
+        call(stock, top, "remote", "init", remote)
+        pushed = call(stock, imported, "remote", "push", remote)["transfer"]
+        assert pushed["commit"] == tip
+        shutil.rmtree(imported)
+        for pair in range(1, pairs + 1):
+            arms = (("existing", stock), ("grouped", trial))
+            if pair % 2 == 0:
+                arms = arms[::-1]
+            reference = None
+            for order, (arm, tool) in enumerate(arms, 1):
+                target = top / f"clone-{pair}-{arm}"
+                receipt, elapsed, cpu, rss = call(
+                    tool, top, "remote", "clone", remote, "--expect-head", tip, "--packed",
+                    "--into", target, metered=True,
+                )
+                transfer = receipt["transfer"]
+                assert transfer["commit"] == tip
+                assert transfer["objects"] == sum(expected_inventory.values())
+                assert transfer["payload_bytes"] == pushed["payload_bytes"]
+                assert reference in (None, transfer)
+                reference = transfer
+                grouped = arm == "grouped" and label != "tiny"
+                floor = 18 if grouped else 17
+                assert receipt["minimum_repository_schema"] == floor
+                meta = receipt.get("metadata_pack")
+                assert (meta is not None) == grouped
+                pool_location = target / ".ravel/pool/objects"
+                pool = allocated(pool_location)
+                all_metadata = allocated(target / ".ravel")
+                if grouped:
+                    assert meta["records"] == (expected_inventory["commits"] +
+                                               expected_inventory["trees"] +
+                                               expected_inventory["tags"])
+                    assert meta["bytes"] == (pool_location / "metadata-v1.pack").stat().st_size
+                tail = (pool, all_metadata, transfer["payload_bytes"], tip,
+                        meta["bytes"] if meta else 0, transfer["objects"], floor)
+                out.writerow((label, pair, order, arm, "clone", elapsed, f"{cpu:.6f}", rss, *tail))
+                point, elapsed, cpu, rss = call(tool, target, "show", "@", metered=True)
+                assert point["id"] == tip
+                out.writerow((label, pair, order, arm, "point", elapsed, f"{cpu:.6f}", rss, *tail))
+                verify, elapsed, cpu, rss = call(tool, target, "verify", "--deep", metered=True)
+                assert verify["verification"]["objects"] == expected_inventory
+                out.writerow((label, pair, order, arm, "deep", elapsed, f"{cpu:.6f}", rss, *tail))
+                assert working(target) == expected
+                if grouped and pair == 1:
+                    db = target / ".ravel/state.sqlite"
+                    before = digest(db)
+                    for args in (("verify", "--deep"), ("add", expected[0][0])):
+                        err = call(stock, target, *args, error=True)
+                        assert "SQLite repository schema version" in err, err
+                    assert digest(db) == before
+                    update = commit(tool, target, "fixture-receiver-write", b"independent followup\n")
+                    whole = top / "whole.bundle"
+                    call(tool, target, "bundle", "write", update, "--into", whole)
+                    restored = top / "from-whole"
+                    call(tool, top, "bundle", "restore", whole, "--into", restored)
+                    assert call(stock, restored, "show", "@")["id"] == update
+                    settled = call(stock, restored, "verify", "--deep")["verification"]["objects"]
+                    assert settled["commits"] == expected_inventory["commits"] + 1
+                    assert not (restored / ".ravel/pool/objects/metadata-v1.pack").exists()
+                    shutil.rmtree(restored)
+                    whole.unlink()
+                shutil.rmtree(target)
+                sys.stdout.flush()

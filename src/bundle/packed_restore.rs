@@ -9,10 +9,10 @@ use crate::object::ObjectId;
 use crate::{
     format::Kind,
     pack_catalog::RestorePack,
-    pool::PackAttachment,
-    repository::{Repository, database, sql_error},
+    pool::{GroupedMetadataStorage, PackAttachment},
+    repository::{GROUPED_METADATA_SCHEMA, Repository, database, sql_error},
 };
-use rusqlite::TransactionBehavior;
+use rusqlite::{TransactionBehavior, params};
 use serde::Serialize;
 use std::{
     collections::BTreeMap,
@@ -27,6 +27,8 @@ pub struct PackedRestoreReceipt {
     pub bundle: BundleReceipt,
     pub pack: PackAttachment,
     pub minimum_repository_schema: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub metadata_pack: Option<GroupedMetadataStorage>,
 }
 
 /// Restore one exact full native bundle into a fresh independently verified
@@ -77,6 +79,7 @@ pub fn restore_packed(input: &Path, into: &Path) -> io::Result<PackedRestoreRece
                 },
                 pack,
                 minimum_repository_schema: PACKED_RESTORE_SCHEMA,
+                metadata_pack: None,
             })
         },
         || {},
@@ -100,13 +103,25 @@ pub(crate) fn copy_private_packed_clone(
     }
     let mut total = 0;
     let source_pool = source.pool();
-    super::copy_private_pool_records_scoped(
-        source_pool,
-        into.pool(),
-        &records,
-        &mut total,
-        super::PrivateRecordScope::Metadata,
-    )?;
+    let metadata_pack = into
+        .pool()
+        .group_fresh_clone_metadata(source_pool, &records, |len| {
+            if len > super::MAX_METADATA {
+                return Err(invalid("local transfer metadata exceeds decoded limit"));
+            }
+            super::add_budget(&mut total, len)
+        })?;
+    if metadata_pack.is_some() {
+        restore_cut("packed-clone-after-metadata-storage");
+    } else {
+        super::copy_private_pool_records_scoped(
+            source_pool,
+            into.pool(),
+            &records,
+            &mut total,
+            super::PrivateRecordScope::Metadata,
+        )?;
+    }
     let mut builder = into.pool().begin_private_restore_pack()?;
     for (&id, &kind) in &records {
         if kind == Kind::Blob {
@@ -123,7 +138,7 @@ pub(crate) fn copy_private_packed_clone(
             "packed clone does not reproduce the exact source closure",
         ));
     }
-    fence_reader(into)?;
+    let minimum_repository_schema = fence_reader_with(into, metadata_pack)?;
     Ok(PackedRestoreReceipt {
         bundle: BundleReceipt {
             commit: tip.to_string(),
@@ -133,7 +148,8 @@ pub(crate) fn copy_private_packed_clone(
             payload_bytes: total,
         },
         pack: attached,
-        minimum_repository_schema: PACKED_RESTORE_SCHEMA,
+        minimum_repository_schema,
+        metadata_pack,
     })
 }
 
@@ -157,16 +173,41 @@ pub(crate) fn read_private_packed_records(
 }
 
 pub(crate) fn fence_reader(repo: &Repository) -> io::Result<()> {
+    fence_reader_with(repo, None).map(|_| ())
+}
+
+fn fence_reader_with(
+    repo: &Repository,
+    metadata_pack: Option<GroupedMetadataStorage>,
+) -> io::Result<u32> {
     let mut db = database(&repo.info().root.join(".ravel"), false)?;
     let tx = db
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(sql_error)?;
     crate::rebase::ensure_schema(&tx)?;
-    // A v16 reader refuses this repository before returning it to a caller.
     // Never raise the floor on an existing repository via this operation.
-    tx.pragma_update(None, "user_version", PACKED_RESTORE_SCHEMA)
+    let floor = if let Some(storage) = metadata_pack {
+        tx.execute_batch(
+            "CREATE TABLE packed_metadata_storage(
+                 singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+                 records INTEGER NOT NULL CHECK(records BETWEEN 512 AND 65536),
+                 bytes INTEGER NOT NULL CHECK(bytes>24)
+             ) WITHOUT ROWID, STRICT;",
+        )
         .map_err(sql_error)?;
-    tx.commit().map_err(sql_error)
+        tx.execute(
+            "INSERT INTO packed_metadata_storage(singleton,records,bytes) VALUES(1,?1,?2)",
+            params![storage.records, storage.bytes],
+        )
+        .map_err(sql_error)?;
+        GROUPED_METADATA_SCHEMA
+    } else {
+        PACKED_RESTORE_SCHEMA
+    };
+    tx.pragma_update(None, "user_version", floor)
+        .map_err(sql_error)?;
+    tx.commit().map_err(sql_error)?;
+    Ok(floor)
 }
 
 #[cfg(all(test, any(target_os = "linux", target_os = "macos", windows)))]

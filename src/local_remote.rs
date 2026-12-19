@@ -640,6 +640,133 @@ mod transfer_interruption_tests {
 
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     #[test]
+    fn wide_packed_clone_declares_exact_metadata_before_publication_and_can_reopen() {
+        use crate::format::{Commit, MetadataObject, Mode, TreeEntry};
+        let t = tempfile::tempdir().unwrap();
+        let source = t.path().join("wide-source");
+        fs::create_dir(&source).unwrap();
+        let repo = Repository::initialize(&source).unwrap();
+        let main = "main".parse().unwrap();
+        let content = b"ordinary grouped-clone test body";
+        let pool = repo.pool();
+        let blob = pool
+            .put_blob(content.as_slice(), content.len() as u64)
+            .unwrap();
+        let entries = vec![TreeEntry {
+            name: b"path".to_vec(),
+            mode: Mode::File,
+            child: blob,
+        }];
+        let root = pool
+            .put_metadata(&MetadataObject::Tree(entries.clone()))
+            .unwrap();
+        let id = Identity {
+            name: b"Fixture".to_vec(),
+            email: b"fixture@example.test".to_vec(),
+            seconds: 901,
+            offset_minutes: 0,
+        };
+        let mut tip = None;
+        for n in 0..513 {
+            tip = Some(
+                pool.put_metadata(&MetadataObject::Commit(Commit {
+                    root,
+                    parents: tip.into_iter().collect(),
+                    author: id.clone(),
+                    committer: id.clone(),
+                    message: format!("exact fixture ancestry {n}").into_bytes(),
+                }))
+                .unwrap(),
+            );
+        }
+        let tip = tip.unwrap();
+        crate::bundle::publish(&repo, &main, None, tip).unwrap();
+        let src = t.path().join("wide-remote");
+        let remote = LocalRemote::initialize(&src).unwrap();
+        remote
+            .push(&repo, &Revision::Commit(tip), &main, None)
+            .unwrap();
+        let visible = t.path().join("wide-packed-clone");
+        for boundary in [
+            "packed-clone-after-metadata-storage",
+            "packed-clone-before-ready",
+        ] {
+            let child = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "local_remote::transfer_interruption_tests::packed_clone_cut_child",
+                ])
+                .env("RAVEL_LOCAL_PACKED_CLONE_REMOTE", &src)
+                .env("RAVEL_LOCAL_PACKED_CLONE_TARGET", &visible)
+                .env("RAVEL_TEST_BUNDLE_CUT", boundary)
+                .output()
+                .unwrap();
+            assert_eq!(child.status.code(), Some(81), "{boundary}: {child:?}");
+            assert!(!visible.exists());
+            assert_eq!(remote.branches().unwrap(), vec![(main.clone(), tip)]);
+        }
+        let receipt = remote
+            .clone_to_packed_at(&main, Some(tip), &visible)
+            .unwrap();
+        assert_eq!(
+            receipt.minimum_repository_schema,
+            crate::repository::GROUPED_METADATA_SCHEMA
+        );
+        assert_eq!(receipt.metadata_pack.unwrap().records, 514);
+        assert_eq!(receipt.bundle.commit, tip.to_string());
+        assert_eq!(receipt.pack.entries, 1);
+        let packed = Repository::open(&visible).unwrap();
+        assert_eq!(packed.read_branch(&main).unwrap(), Some(tip));
+        assert_eq!(packed.verify(true).unwrap().objects.commits, 513);
+        assert_eq!(fs::read(visible.join("path")).unwrap(), content);
+        let root_text = root.to_string();
+        let group = visible.join(".ravel/pool/objects/metadata-v1.pack");
+        assert!(
+            !visible
+                .join(".ravel/pool/objects")
+                .join(&root_text[..2])
+                .join(&root_text[2..])
+                .exists()
+        );
+        assert_eq!(packed.pool().put_replayed_tree(entries).unwrap(), root);
+        drop(packed);
+
+        let aside = t.path().join("owned-metadata.pack");
+        fs::rename(&group, &aside).unwrap();
+        assert!(Repository::open(&visible).is_err());
+        fs::rename(&aside, &group).unwrap();
+        let packed = Repository::open(&visible).unwrap();
+        let updated = commit(
+            &packed,
+            "path",
+            b"new loose tree & commit on this packed parent",
+        );
+        drop(packed);
+        let packed = Repository::open(&visible).unwrap();
+        assert_eq!(packed.verify(true).unwrap().objects.commits, 514);
+        let remote2 = LocalRemote::initialize(&t.path().join("second-remote")).unwrap();
+        remote2
+            .push(&packed, &Revision::Commit(updated), &main, None)
+            .unwrap();
+        let plain = t.path().join("standalone-loose-clone");
+        remote2.clone_to_at(&main, Some(updated), &plain).unwrap();
+        assert_eq!(
+            Repository::open(&plain)
+                .unwrap()
+                .verify(true)
+                .unwrap()
+                .objects
+                .commits,
+            514
+        );
+        assert_eq!(
+            fs::read(plain.join("path")).unwrap(),
+            b"new loose tree & commit on this packed parent"
+        );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[test]
     fn packed_clone_streams_from_a_packed_source_and_publishes_only_the_exact_target() {
         let t = tempfile::tempdir().unwrap();
         let source = t.path().join("source");

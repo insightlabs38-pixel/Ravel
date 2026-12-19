@@ -322,8 +322,12 @@ pub(super) fn run(cli: &crate::Cli, c: &RemoteCommand) -> io::Result<()> {
             let remote = LocalRemote::open(path)?;
             if *packed {
                 let packed = remote.clone_to_packed_at(branch, *expect_head, into)?;
-                json!({"schema":1,"transfer":packed.bundle,"pack":packed.pack,
-                    "minimum_repository_schema":packed.minimum_repository_schema})
+                let mut reply = json!({"schema":1,"transfer":packed.bundle,"pack":packed.pack,
+                    "minimum_repository_schema":packed.minimum_repository_schema});
+                if let Some(metadata) = packed.metadata_pack {
+                    reply["metadata_pack"] = json!(metadata);
+                }
+                reply
             } else {
                 json!({"schema":1,"transfer":remote.clone_to_at(branch,*expect_head,into)?})
             }

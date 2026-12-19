@@ -1,3 +1,4 @@
+mod metadata_pack;
 pub use crate::pack_catalog::{
     Attachment as PackAttachment, PackRelayout, PackRelayoutPreview, StagedPacks,
 };
@@ -6,6 +7,7 @@ use crate::{
     object::{BLOB_KIND, ObjectId, blob_hasher, blob_id},
     pack_catalog::{self, Catalog},
 };
+pub use metadata_pack::GroupedMetadataStorage;
 use std::{
     fs::{self, File},
     io::{self, Read, Seek, Write},
@@ -26,6 +28,7 @@ const ZSTD: u8 = 1;
 pub struct LoosePool {
     objects: PathBuf,
     catalog: Catalog,
+    metadata_pack: std::sync::OnceLock<metadata_pack::MetadataPack>,
 }
 
 #[cfg(all(feature = "s3", target_os = "linux"))]
@@ -194,6 +197,7 @@ impl LoosePool {
         Ok(Self {
             objects,
             catalog: Catalog::default(),
+            metadata_pack: std::sync::OnceLock::new(),
         })
     }
 
@@ -205,6 +209,7 @@ impl LoosePool {
         Ok(Self {
             objects,
             catalog: Catalog::default(),
+            metadata_pack: std::sync::OnceLock::new(),
         })
     }
 
@@ -461,6 +466,13 @@ impl LoosePool {
         let id = payload_id(kind, &payload);
         match self.get_metadata(id, kind) {
             Ok(existing) if existing == object => {
+                if self
+                    .metadata_pack
+                    .get()
+                    .is_some_and(|pack| pack.kind(id).is_some())
+                {
+                    return Ok(id);
+                }
                 let (shard, _) = self.location(id);
                 sync_dir(&self.objects)?;
                 sync_dir(&shard)?;
@@ -481,6 +493,10 @@ impl LoosePool {
         payload: &[u8],
         publication: &mut Publication,
     ) -> io::Result<ObjectId> {
+        if let Some(pack) = self.metadata_pack.get().filter(|p| p.kind(id).is_some()) {
+            pack.get(id, kind, None)?;
+            return Ok(id);
+        }
         let compressed = if payload.len() >= 256 {
             Some(zstd::bulk::compress(payload, 3)?)
         } else {
@@ -506,6 +522,9 @@ impl LoosePool {
     }
 
     pub fn get_metadata(&self, id: ObjectId, kind: Kind) -> io::Result<MetadataObject> {
+        if let Some(pack) = self.metadata_pack.get().filter(|p| p.kind(id).is_some()) {
+            return pack.get(id, kind, None);
+        }
         read_metadata(&mut self.open_object(id)?, id, kind)
     }
 
@@ -515,10 +534,20 @@ impl LoosePool {
         kind: Kind,
         decoder: &mut MetadataWalkDecoder,
     ) -> io::Result<MetadataObject> {
+        if let Some(pack) = self.metadata_pack.get().filter(|p| p.kind(id).is_some()) {
+            return pack.get(id, kind, Some(decoder));
+        }
         read_metadata_impl(&mut self.open_object(id)?, id, kind, Some(decoder))
     }
 
     pub(crate) fn get_tag_or_commit(&self, id: ObjectId) -> io::Result<MetadataObject> {
+        if let Some(pack) = self.metadata_pack.get() {
+            match pack.kind(id) {
+                Some(kind @ (Kind::Commit | Kind::Tag)) => return pack.get(id, kind, None),
+                Some(_) => return invalid("tag ref does not name a Commit or Tag"),
+                None => (),
+            }
+        }
         let mut file = self.open_object(id)?;
         let mut prefix = [0; 7];
         file.read_exact(&mut prefix)?;
@@ -531,6 +560,13 @@ impl LoosePool {
     }
 
     pub(crate) fn contains_record(&self, id: ObjectId) -> io::Result<bool> {
+        if self
+            .metadata_pack
+            .get()
+            .is_some_and(|pack| pack.kind(id).is_some())
+        {
+            return Ok(true);
+        }
         let (shard, path) = self.location(id);
         match fs::symlink_metadata(&shard) {
             Ok(m) if m.is_dir() => (),
@@ -757,8 +793,18 @@ fn limit(size: u64) -> io::Result<()> {
 }
 
 fn envelope(file: &mut File, kind: Kind, limit: u64) -> io::Result<(u8, u64, u64)> {
+    let wire = file.metadata()?.len();
+    bounded_envelope(file, wire, kind, limit)
+}
+
+fn bounded_envelope(
+    input: &mut impl Read,
+    wire: u64,
+    kind: Kind,
+    limit: u64,
+) -> io::Result<(u8, u64, u64)> {
     let mut raw = [0; HEADER];
-    file.read_exact(&mut raw)?;
+    input.read_exact(&mut raw)?;
     let mut decoded = [0; 8];
     let mut stored = [0; 8];
     decoded.copy_from_slice(&raw[8..16]);
@@ -773,7 +819,7 @@ fn envelope(file: &mut File, kind: Kind, limit: u64) -> io::Result<(u8, u64, u64
         ZSTD if kind != Kind::Blob && stored < decoded => (),
         _ => return invalid("unsupported or inconsistent loose object codec"),
     }
-    if file.metadata()?.len() != stored + HEADER as u64 {
+    if wire != stored + HEADER as u64 {
         return invalid("object envelope length does not match its file");
     }
     Ok((codec, decoded, stored))
@@ -828,11 +874,22 @@ fn read_metadata_impl(
     kind: Kind,
     walk: Option<&mut MetadataWalkDecoder>,
 ) -> io::Result<MetadataObject> {
+    let wire = file.metadata()?.len();
+    read_metadata_range(file, wire, id, kind, walk)
+}
+
+fn read_metadata_range(
+    reader: &mut impl Read,
+    wire: u64,
+    id: ObjectId,
+    kind: Kind,
+    walk: Option<&mut MetadataWalkDecoder>,
+) -> io::Result<MetadataObject> {
     if kind == Kind::Blob {
         return invalid("use the streaming Blob reader for blob content");
     }
-    let (codec, decoded, stored) = envelope(file, kind, MAX_METADATA)?;
-    let data = crate::io::read_bounded(file, stored)?;
+    let (codec, decoded, stored) = bounded_envelope(reader, wire, kind, MAX_METADATA)?;
+    let data = crate::io::read_bounded(reader, stored)?;
     if data.len() as u64 != stored {
         return invalid("truncated stored object");
     }

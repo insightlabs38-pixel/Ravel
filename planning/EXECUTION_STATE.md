@@ -38,9 +38,12 @@ original storage lifecycle, portability and backup work before stretches.
 Atomic CI artifact export and memory-bounded selected S3 downloads are qualified. The optional ZeroS3 path passed exact Project restore across a normal restart.
 Runtime artifact usage now reports exact Run references and observed physical
 footprint; it authorizes no removal. Checkout-free warm replay was held
-after matched real DAG tests. Next: measure grouped Tree/Commit layouts
-on verified histories before proposing a fenced native receiver. H60:
-reassess candidate, real platforms/providers and defects. H66: aim for verified clean deliverables and accurate judging docs.
+after matched real DAG tests. Large fresh filesystem packed clones now
+group native metadata and declare a new-reader floor. The exact CLI
+controls and independent offline Project restore passed. Next: full
+integrated package qualification and native platform readback. H60:
+reassess candidate, real platforms/providers and defects. H66: aim for
+verified clean deliverables and accurate judging docs.
 
 Run `bash scripts/qualify-local.sh --full`; use
 `bash scripts/package-local.sh REV NEW_ARCHIVE.tar.gz full` for a private

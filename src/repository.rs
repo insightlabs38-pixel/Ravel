@@ -11,7 +11,8 @@ use std::{
 use uuid::Uuid;
 
 const READY: &[u8] = b"RAVEL-REPOSITORY 1\n";
-pub(crate) const MAX_REPOSITORY_SCHEMA: u32 = 17;
+pub(crate) const GROUPED_METADATA_SCHEMA: u32 = 18;
+pub(crate) const MAX_REPOSITORY_SCHEMA: u32 = GROUPED_METADATA_SCHEMA;
 const DB: &str = "state.sqlite";
 const LOCK: &str = "init.lock";
 const DEFAULT_BRANCH: &str = "main";
@@ -323,6 +324,24 @@ impl Repository {
             .map_err(sql_error)?;
         if !matches!(version, 1..=MAX_REPOSITORY_SCHEMA) {
             return invalid("unknown SQLite repository schema version");
+        }
+        if version == GROUPED_METADATA_SCHEMA {
+            if shared.is_some() {
+                return invalid("grouped metadata requires a private repository pool");
+            }
+            let storage = connection
+                .query_row(
+                    "SELECT records, bytes FROM packed_metadata_storage WHERE singleton=1",
+                    [],
+                    |r| {
+                        Ok(crate::pool::GroupedMetadataStorage {
+                            records: r.get(0)?,
+                            bytes: r.get(1)?,
+                        })
+                    },
+                )
+                .map_err(sql_error)?;
+            pool.attach_declared_metadata_group(storage)?;
         }
         let info = load_info(&connection, root, pool_id)?;
         if let Some(shared) = shared {
