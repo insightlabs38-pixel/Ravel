@@ -156,3 +156,72 @@ fn sparse_native_export_prunes_omitted_trees_and_rejects_missing_paths_atomicall
     assert_eq!(fs::read(source.join("keep/one")).unwrap(), b"dirty");
     assert_eq!(repo.read_branch(&branch).unwrap(), Some(commit));
 }
+
+#[test]
+fn unsupported_mode_names_the_exact_nested_leaf_before_creating_output() {
+    let t = tempfile::tempdir().unwrap();
+    let repo = Repository::initialize(t.path()).unwrap();
+    let file = repo.pool().put_blob(&b"literal bytes"[..], 13).unwrap();
+    let link = repo.pool().put_blob(&b"ordinary.txt"[..], 12).unwrap();
+    let dir = repo
+        .pool()
+        .put_metadata(&MetadataObject::Tree(vec![
+            TreeEntry {
+                name: b"link".to_vec(),
+                mode: Mode::Symlink,
+                child: link,
+            },
+            TreeEntry {
+                name: b"ordinary.txt".to_vec(),
+                mode: Mode::File,
+                child: file,
+            },
+        ]))
+        .unwrap();
+    let root = repo
+        .pool()
+        .put_metadata(&MetadataObject::Tree(vec![TreeEntry {
+            name: b"docs".to_vec(),
+            mode: Mode::Directory,
+            child: dir,
+        }]))
+        .unwrap();
+    let who = Identity {
+        name: b"Fixture".to_vec(),
+        email: b"fixture@example.test".to_vec(),
+        seconds: 1,
+        offset_minutes: 0,
+    };
+    let id = repo
+        .pool()
+        .put_metadata(&MetadataObject::Commit(Commit {
+            root,
+            parents: Vec::new(),
+            author: who.clone(),
+            committer: who,
+            message: b"plain path-identity fixture".to_vec(),
+        }))
+        .unwrap();
+    let revision = Revision::Commit(id);
+    let absent = t.path().join("not-created");
+    let error = repo.materialize(&revision, &absent).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::Unsupported);
+    assert!(
+        error.to_string().contains("at docs/link: symbolic links"),
+        "{error}"
+    );
+    assert!(!absent.exists());
+
+    let selected = t.path().join("one");
+    repo.materialize_paths(
+        &revision,
+        &selected,
+        &["docs/ordinary.txt".parse().unwrap()],
+    )
+    .unwrap();
+    assert_eq!(
+        fs::read(selected.join("docs/ordinary.txt")).unwrap(),
+        b"literal bytes"
+    );
+    assert!(!selected.join("docs/link").exists());
+}

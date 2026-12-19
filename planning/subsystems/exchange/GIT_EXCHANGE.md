@@ -95,7 +95,10 @@ prepared together before one no-replace directory publication. A failed
 checkout or earlier process interruption cannot expose a usable
 repository at the requested name. Other hosts still require READY.
 Unsupported tip modes refuse, including Git symlinks and, on non-Unix,
-executable modes. These objects may still exist in imported history.
+executable modes. The refusal names the exact path and unsupported mode.
+The real ripgrep tip identifies `HomebrewFormula` as a symbolic link;
+history-only import still verified all 290 commits. These objects may still
+exist in imported history.
 Use history-only import if the selected worktree cannot be represented.
 
 The local SHA-1 and SHA-256 tests compare the exact selected IDs, binary

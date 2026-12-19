@@ -483,10 +483,17 @@ impl Manifest {
                     }
                     Mode::File => files += 1,
                     Mode::Executable if cfg!(unix) => files += 1,
-                    _ => {
+                    mode => {
+                        let unavailable = match mode {
+                            Mode::Executable => "executable permissions",
+                            Mode::Symlink => "symbolic links",
+                            _ => "this file mode",
+                        };
                         return Err(io::Error::new(
                             io::ErrorKind::Unsupported,
-                            "snapshot uses an unqualified native file mode",
+                            format!(
+                                "snapshot uses an unqualified native file mode at {full}: {unavailable} cannot be materialized on this host"
+                            ),
                         ));
                     }
                 }
