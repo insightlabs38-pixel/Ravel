@@ -8,6 +8,7 @@ checkpoint does not substitute for an exact later build.
 | Current evidence | Supported scope |
 | --- | --- |
 | Exact `dd9cfe6` full native Linux gate and private full archive | 492 passed, zero failed, 64 dedicated ignores; strict lint, 1 MiB, protected Project dogfood and four independent unpacked CLI proofs. [Archive digest](LOCAL_PACKAGE.md#current-private-full-build). |
+| Exact `dd9cfe6` native matrix 50535644429 | Linux x86-64, Linux ARM64, macOS and Windows passed. The [actual Windows rerun](https://github.com/insightlabs38-pixel/Ravel/actions/runs/50535644429/job/155931838795) passed the formerly failing packed-clone publication cut. |
 | Exact `08fd0d4` full native Linux gate and private full archive | 488 passed, zero failed, 64 dedicated ignores; strict lint, 1 MiB, protected Project dogfood, plus three independent unpacked CLI proofs. [Archive digest](LOCAL_PACKAGE.md#earlier-private-full-build-08fd0d4). |
 | Exact `295de28` full native Linux gate and private full archive | 484 passed, zero failed, 64 dedicated ignores; strict lint, 1 MiB, protected Project dogfood, and four independent unpacked CLI proofs. [Archive digest](LOCAL_PACKAGE.md#earlier-private-full-build-295de28). |
 | Exact `5684fc7` full native Linux gate and private full archive | 477 passed, zero failed; strict lint, 1 MiB and protected Project dogfood. Installed metadata-only discovery and guarded full restore independently passed; exact hosted RustFS passed. [Archive digest](LOCAL_PACKAGE.md#earlier-private-full-build-5684fc7). |

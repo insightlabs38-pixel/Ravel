@@ -121,6 +121,13 @@ comparisons favored the packed path with workers. The tiny control
 was slower and larger than ordinary cloning. Exact older v16
 refused both reading and staging on the new packed receiver.
 
+The current owned clone drops its cached native pack and catalog handles
+before moving the already verified metadata root. The [actual Windows
+rerun](https://github.com/insightlabs38-pixel/Ravel/actions/runs/50535644429/job/155931838795)
+passed the full packed-clone publication and interruption test that
+previously failed at the move. Linux x86-64, Linux ARM64 and macOS passed
+the same source; the performance comparison above is Linux only.
+
 ### Bind a standalone restore to its observed Commit
 
 `ravel remote list PATH` reports the named standalone Commit heads.
