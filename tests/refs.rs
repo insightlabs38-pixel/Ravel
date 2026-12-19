@@ -149,3 +149,107 @@ fn excessive_tree_depth_never_publishes_a_branch_tip() {
     assert_eq!(error.to_string(), "tree closure exceeds depth 256");
     assert_eq!(repo.read_branch(&main).unwrap(), None);
 }
+
+#[test]
+fn active_branch_rename_preserves_index_dirty_bytes_and_atomic_provenance() {
+    use std::{fs, process::Command};
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let repo = Repository::initialize(root).unwrap();
+    let main: BranchName = "main".parse().unwrap();
+    let new: BranchName = "trunk".parse().unwrap();
+    let occupied: BranchName = "occupied".parse().unwrap();
+    let who = Identity {
+        name: b"A".to_vec(),
+        email: b"a@example.test".to_vec(),
+        seconds: 1,
+        offset_minutes: 0,
+    };
+    fs::write(root.join("f"), b"base").unwrap();
+    repo.stage_files(vec!["f".parse().unwrap()]).unwrap();
+    let base = repo
+        .commit_staged(&main, who.clone(), b"initial".to_vec())
+        .unwrap();
+    repo.compare_and_set_branch(&occupied, None, base).unwrap();
+    fs::write(root.join("f"), b"staged bytes").unwrap();
+    repo.stage_files(vec!["f".parse().unwrap()]).unwrap();
+    fs::write(root.join("f"), b"dirty working bytes").unwrap();
+    assert!(repo.rename_branch(&main, &new, blob_id(b"wrong")).is_err());
+    assert!(repo.rename_branch(&main, &occupied, base).is_err());
+    assert_eq!(repo.read_branch(&main).unwrap(), Some(base));
+
+    let finished = Command::new(env!("CARGO_BIN_EXE_ravel"))
+        .arg("--json")
+        .arg("--at")
+        .arg(root)
+        .args([
+            "branch-rename",
+            "main",
+            "trunk",
+            "--expect",
+            &base.to_string(),
+        ])
+        .output()
+        .unwrap();
+    assert!(finished.status.success(), "{finished:?}");
+    let receipt: serde_json::Value = serde_json::from_slice(&finished.stdout).unwrap();
+    assert_eq!(receipt["tip"], base.to_string());
+    assert_eq!(receipt["active_renamed"], true);
+    assert_eq!(receipt["default_renamed"], true);
+    let reopened = Repository::open(root).unwrap();
+    assert_eq!(reopened.current_branch().unwrap(), new);
+    assert_eq!(reopened.info().default_branch, "trunk");
+    assert_eq!(reopened.read_branch(&main).unwrap(), None);
+    assert_eq!(reopened.read_branch(&occupied).unwrap(), Some(base));
+    assert_eq!(reopened.read_branch(&new).unwrap(), Some(base));
+    assert_eq!(fs::read(root.join("f")).unwrap(), b"dirty working bytes");
+    assert_eq!(reopened.verify(true).unwrap().staged, 1);
+    let event = reopened
+        .operation(receipt["operation"].as_str().unwrap().parse().unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(event.from_branch.as_deref(), Some("main"));
+    assert_eq!(event.subject, "trunk");
+    assert_eq!(event.before, Some(base));
+    assert_eq!(event.after, base);
+    let advanced = reopened
+        .commit_staged(&new, who, b"after rename".to_vec())
+        .unwrap();
+    assert_eq!(reopened.read_branch(&new).unwrap(), Some(advanced));
+    let mut bytes = Vec::new();
+    reopened
+        .pool()
+        .copy_blob(blob_id(b"staged bytes"), &mut bytes)
+        .unwrap();
+    assert_eq!(bytes, b"staged bytes");
+    assert_eq!(fs::read(root.join("f")).unwrap(), b"dirty working bytes");
+}
+
+#[test]
+fn concurrent_branch_rename_has_one_exact_winner() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = Repository::initialize(temp.path()).unwrap();
+    let source: BranchName = "topic".parse().unwrap();
+    let base = commit(
+        &repo,
+        repo.pool().put_blob(b"x".as_slice(), 1).unwrap(),
+        None,
+        b"base",
+    );
+    repo.compare_and_set_branch(&source, None, base).unwrap();
+    let left: BranchName = "left".parse().unwrap();
+    let right: BranchName = "right".parse().unwrap();
+    let results = std::thread::scope(|scope| {
+        let left = scope.spawn(|| repo.rename_branch(&source, &left, base));
+        let right = scope.spawn(|| repo.rename_branch(&source, &right, base));
+        [left.join().unwrap(), right.join().unwrap()]
+    });
+    assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 1);
+    assert_eq!(repo.read_branch(&source).unwrap(), None);
+    let tips: Vec<_> = [left, right]
+        .iter()
+        .filter_map(|name| repo.read_branch(name).unwrap())
+        .collect();
+    assert_eq!(tips, vec![base]);
+    assert_eq!(repo.current_branch().unwrap().as_str(), "main");
+}

@@ -57,6 +57,14 @@ pub enum RefUpdate {
     Stale { current: Option<ObjectId> },
 }
 
+#[derive(Debug)]
+pub struct BranchRename {
+    pub operation: uuid::Uuid,
+    pub commit: ObjectId,
+    pub active_renamed: bool,
+    pub default_renamed: bool,
+}
+
 impl Repository {
     pub fn read_branch(&self, branch: &BranchName) -> io::Result<Option<ObjectId>> {
         let connection = database(&self.info().root.join(".ravel"), false)?;
@@ -131,6 +139,106 @@ impl Repository {
         )?;
         txn.commit().map_err(sql_error)?;
         Ok(RefUpdate::Applied)
+    }
+
+    /// Change a branch name without moving its exact tip or touching working files.
+    pub fn rename_branch(
+        &self,
+        from: &BranchName,
+        to: &BranchName,
+        expected: ObjectId,
+    ) -> io::Result<BranchRename> {
+        use crate::operations::{Event, OperationKind, record};
+        use crate::workspace::{active_branch, ensure_workspace};
+        if from == to {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "new branch name must differ",
+            ));
+        }
+        let mut db = database(&self.info().root.join(".ravel"), false)?;
+        if read_branch(&db, from)? != Some(expected) {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "source branch no longer names the expected tip",
+            ));
+        }
+        self.verify_commit_closure(expected)?;
+        let _worktree = self.lock_worktree(true)?;
+        let tx = db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sql_error)?;
+        crate::journal::ensure_idle(&tx)?;
+        if read_branch(&tx, from)? != Some(expected) {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "source branch no longer names the expected tip",
+            ));
+        }
+        let active = active_branch(&tx)?;
+        let default: String = tx
+            .query_row(
+                "SELECT default_branch FROM repository WHERE singleton=1",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(sql_error)?;
+        if read_branch(&tx, to)?.is_some() || *to == active || to.as_str() == default {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "destination branch name already exists or is reserved by the workspace",
+            ));
+        }
+        let active_renamed = *from == active;
+        let default_renamed = from.as_str() == default;
+        if active_renamed {
+            ensure_workspace(&tx)?;
+            tx.execute(
+                "UPDATE workspace SET active_branch=?1 WHERE singleton=1",
+                [to.as_str()],
+            )
+            .map_err(sql_error)?;
+        }
+        if default_renamed {
+            tx.execute(
+                "UPDATE repository SET default_branch=?1 WHERE singleton=1",
+                [to.as_str()],
+            )
+            .map_err(sql_error)?;
+        }
+        if tx
+            .execute(
+                "UPDATE refs SET name=?1 WHERE namespace='branch' AND name=?2 AND object_id=?3",
+                params![to.as_str(), from.as_str(), &expected.0[..]],
+            )
+            .map_err(sql_error)?
+            != 1
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "source branch changed during rename",
+            ));
+        }
+        let operation = uuid::Uuid::new_v4();
+        record(
+            &tx,
+            operation,
+            Event {
+                kind: OperationKind::Branch,
+                subject: to.as_str(),
+                from_branch: Some(from.as_str()),
+                before: Some(expected),
+                after: expected,
+                related: None,
+            },
+        )?;
+        tx.commit().map_err(sql_error)?;
+        Ok(BranchRename {
+            operation,
+            commit: expected,
+            active_renamed,
+            default_renamed,
+        })
     }
 
     /// Verify every reachable typed object before making a new root authoritative.

@@ -121,6 +121,13 @@ enum Command {
         #[arg(long)]
         from: Option<ravel::refs::BranchName>,
     },
+    /// Rename a committed branch under an exact-tip guard, without moving working files.
+    BranchRename {
+        old: ravel::refs::BranchName,
+        new: ravel::refs::BranchName,
+        #[arg(long)]
+        expect: ravel::object::ObjectId,
+    },
     /// List or create immutable tags. Use tag:NAME to select one.
     Tag(TagArgs),
     /// Inspect a verified commit or tag and optionally summarize its changes.
@@ -426,6 +433,7 @@ fn main() -> ExitCode {
             stat,
         } => diff(&cli, *staged, from.as_ref().zip(to.as_ref()), *stat),
         Command::Branch { name, from } => branch(&cli, name.as_ref(), from.as_ref()),
+        Command::BranchRename { old, new, expect } => rename_branch(&cli, old, new, *expect),
         Command::Switch(args) => switch(&cli, args),
         Command::Restore { path, from } => restore(&cli, path, from.as_ref()),
         Command::Status {
@@ -469,6 +477,7 @@ fn main() -> ExitCode {
         Command::Tag(_) => "TAG",
         Command::Diff { .. } => "DIFF",
         Command::Branch { .. } => "BRANCH",
+        Command::BranchRename { .. } => "BRANCH_RENAME",
         Command::Switch(_) => "SWITCH",
         Command::Restore { .. } => "RESTORE",
         Command::Status { .. } => "STATUS",
@@ -1592,6 +1601,33 @@ fn branch(
             }
             Ok(())
         }
+    }
+}
+
+fn rename_branch(
+    cli: &Cli,
+    old: &ravel::refs::BranchName,
+    new: &ravel::refs::BranchName,
+    expect: ravel::object::ObjectId,
+) -> io::Result<()> {
+    let result = repository_at(cli)?.rename_branch(old, new, expect)?;
+    let mut out = io::stdout().lock();
+    if cli.json {
+        writeln!(
+            out,
+            "{}",
+            json!({"schema":1,"before":old.as_str(),"after":new.as_str(),
+            "tip":result.commit.to_string(),"operation":result.operation,
+            "active_renamed":result.active_renamed,"default_renamed":result.default_renamed})
+        )
+    } else {
+        writeln!(
+            out,
+            "Renamed {} to {} at {}.",
+            old.as_str(),
+            new.as_str(),
+            result.commit
+        )
     }
 }
 
