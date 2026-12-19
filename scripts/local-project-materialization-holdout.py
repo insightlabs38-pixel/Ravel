@@ -47,7 +47,10 @@ def main():
     if a.prior_atomic:
         modes.append(("atomic-marker", a.prior_atomic.resolve(strict=True)))
     orders = list(itertools.permutations(modes))
-    print("binaries", [(name, fixture.digest(path)) for name, path in modes],
+    tested = [(name, fixture.digest(path)) for name, path in modes]
+    if len({digest for _, digest in tested}) != len(tested):
+        raise ValueError("materialization comparison requires distinct benchmark binaries")
+    print("binaries", tested,
           "commit", a.pin, "asset", fixture.digest(asset),
           "filesystem", subprocess.check_output(["findmnt", "-T", scratch, "-n", "-o", "FSTYPE"],
                                                 text=True).strip(), file=sys.stderr)

@@ -51,6 +51,16 @@ def exact_files(path):
     return h.hexdigest()
 
 
+def binary_digest(path):
+    with path.open("rb") as source:
+        return hashlib.file_digest(source, "sha256").hexdigest()
+
+
+tested = (binary_digest(stock), binary_digest(trial))
+if tested[0] == tested[1]:
+    raise ValueError("small readback comparison requires distinct benchmark binaries")
+print("binaries", *tested, file=sys.stderr)
+
 out = csv.writer(sys.stdout, lineterminator="\n")
 if pair == 1:
     out.writerow(("pair", "readback", "phase", "elapsed_ns", "cpu_s", "rss_kib",

@@ -47,7 +47,10 @@ def main():
     a = p.parse_args()
     stock, trial, donor, asset, scratch = [x.resolve(strict=True) for x in
                                                [a.baseline, a.candidate, a.source, a.asset, a.scratch]]
-    print("binaries", fixture.digest(stock), fixture.digest(trial), "source", a.pin,
+    tested = (fixture.digest(stock), fixture.digest(trial))
+    if tested[0] == tested[1]:
+        raise ValueError("workspace listing comparison requires distinct benchmark binaries")
+    print("binaries", *tested, "source", a.pin,
           "filesystem", subprocess.check_output(["findmnt", "-T", scratch, "-n", "-o", "FSTYPE"],
                                                 text=True).strip(), file=sys.stderr)
     output = csv.writer(sys.stdout, lineterminator="\n")
