@@ -47,6 +47,7 @@ mod oci;
 #[cfg(unix)]
 mod oci_cache;
 pub mod operations;
+mod pack_catalog;
 pub mod path;
 pub mod pipeline;
 pub mod pool;

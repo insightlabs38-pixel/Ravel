@@ -1,6 +1,8 @@
+pub use crate::pack_catalog::Attachment as PackAttachment;
 use crate::{
     format::{Kind, MetadataObject, payload_id},
     object::{BLOB_KIND, ObjectId, blob_hasher, blob_id},
+    pack_catalog::{self, Catalog},
 };
 use std::{
     fs::{self, File},
@@ -21,6 +23,7 @@ const ZSTD: u8 = 1;
 /// No mutation of a published object and no destructive collection are provided.
 pub struct LoosePool {
     objects: PathBuf,
+    catalog: Catalog,
 }
 
 /// Shared record decoder input. Immediate mode is mandatory for every live
@@ -69,12 +72,22 @@ impl RecordPopulation<'_> {
         expected: ObjectId,
         budget: impl FnOnce(u64) -> io::Result<()>,
     ) -> io::Result<()> {
-        let mut file = source.open_object(expected)?;
-        let (_, decoded, _) = envelope(&mut file, Kind::Blob, MAX_BLOB)?;
-        budget(decoded)?;
-        // The existing expected-ID importer checks bytes and exact EOF on
-        // this same handle before publishing any verified loose object.
-        self.put_blob(file, decoded, expected)?;
+        match source.open_object(expected) {
+            Ok(mut file) => {
+                let (_, decoded, _) = envelope(&mut file, Kind::Blob, MAX_BLOB)?;
+                budget(decoded)?;
+                self.put_blob(file, decoded, expected)?;
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                source.with_pack(expected, error, |pack| {
+                    pack.feed_record(expected, |decoded, payload| {
+                        budget(decoded)?;
+                        self.put_blob(payload, decoded, expected).map(|_| ())
+                    })
+                })?;
+            }
+            Err(error) => return Err(error),
+        }
         Ok(())
     }
 
@@ -111,7 +124,10 @@ impl LoosePool {
         let objects = root.join("objects");
         ensure_directory(&objects)?;
         sync_dir(&root)?;
-        Ok(Self { objects })
+        Ok(Self {
+            objects,
+            catalog: Catalog::default(),
+        })
     }
 
     pub(crate) fn open_existing(root: &Path) -> io::Result<Self> {
@@ -119,7 +135,40 @@ impl LoosePool {
         if !fs::symlink_metadata(&objects)?.is_dir() {
             return invalid("pool objects path is not an ordinary directory");
         }
-        Ok(Self { objects })
+        Ok(Self {
+            objects,
+            catalog: Catalog::default(),
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn catalog_for_tests(&self) -> &Catalog {
+        &self.catalog
+    }
+
+    fn root(&self) -> &Path {
+        self.objects
+            .parent()
+            .expect("object directory has pool root")
+    }
+
+    /// Add an explicit verified physical representation. This never deletes
+    /// loose records, changes repository refs or requires packed-only storage.
+    pub fn attach_blob_pack(&self, source: &Path) -> io::Result<PackAttachment> {
+        pack_catalog::install(self.root(), source)
+    }
+
+    fn with_pack<T>(
+        &self,
+        id: ObjectId,
+        missing: io::Error,
+        action: impl FnOnce(&mut crate::blob_pack::BlobPack) -> io::Result<T>,
+    ) -> io::Result<T> {
+        let reader = self.catalog.lookup(self.root(), id)?.ok_or(missing)?;
+        let mut reader = reader
+            .lock()
+            .map_err(|_| io::Error::other("Blob pack reader lock poisoned"))?;
+        action(&mut reader).map_err(pack_catalog::authority_error)
     }
 
     pub(crate) fn record_population(&self) -> RecordPopulation<'_> {
@@ -327,10 +376,12 @@ impl LoosePool {
     }
 
     pub(crate) fn verified_blob_length(&self, id: ObjectId) -> io::Result<u64> {
-        let mut file = self.open_object(id)?;
-        let (_, len, _) = envelope(&mut file, Kind::Blob, MAX_BLOB)?;
-        verify_blob_body(&mut file, id, len, &mut io::sink())?;
-        Ok(len)
+        let mut length = 0;
+        self.copy_framed_blob(id, &mut io::sink(), |decoded, _| {
+            length = decoded;
+            Ok(())
+        })?;
+        Ok(length)
     }
 
     pub(crate) fn blob_envelope(&self, id: ObjectId) -> io::Result<()> {
@@ -338,7 +389,13 @@ impl LoosePool {
     }
 
     pub(crate) fn blob_length(&self, id: ObjectId) -> io::Result<u64> {
-        envelope(&mut self.open_object(id)?, Kind::Blob, MAX_BLOB).map(|(_, length, _)| length)
+        match self.open_object(id) {
+            Ok(mut file) => envelope(&mut file, Kind::Blob, MAX_BLOB).map(|(_, length, _)| length),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                self.with_pack(id, error, |pack| pack.record_length(id))
+            }
+            Err(error) => Err(error),
+        }
     }
 
     pub fn verify_blob(&self, id: ObjectId) -> io::Result<()> {
@@ -348,7 +405,13 @@ impl LoosePool {
     /// Bytes written to dst are provisional until this returns successfully.
     /// A workspace caller should use a staging file, not a visible destination.
     pub fn copy_blob(&self, id: ObjectId, mut dst: impl Write) -> io::Result<()> {
-        verify_blob_bytes(&mut self.open_object(id)?, id, None, &mut dst)
+        match self.open_object(id) {
+            Ok(mut file) => verify_blob_bytes(&mut file, id, None, &mut dst),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                self.with_pack(id, error, |pack| pack.copy_blob(id, &mut dst))
+            }
+            Err(error) => Err(error),
+        }
     }
 
     pub(crate) fn copy_blob_sized(
@@ -357,7 +420,20 @@ impl LoosePool {
         len: u64,
         mut dst: impl Write,
     ) -> io::Result<()> {
-        verify_blob_bytes(&mut self.open_object(id)?, id, Some(len), &mut dst)
+        match self.open_object(id) {
+            Ok(mut file) => verify_blob_bytes(&mut file, id, Some(len), &mut dst),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                self.with_pack(id, error, |pack| {
+                    pack.copy_framed(id, &mut dst, |decoded, _| {
+                        if len != decoded {
+                            return invalid("Blob length does not match expected size");
+                        }
+                        Ok(())
+                    })
+                })
+            }
+            Err(error) => Err(error),
+        }
     }
 
     /// Examine the envelope, emit an enclosing record header, and stream
@@ -368,10 +444,17 @@ impl LoosePool {
         dst: &mut W,
         prefix: impl FnOnce(u64, &mut W) -> io::Result<()>,
     ) -> io::Result<()> {
-        let mut file = self.open_object(id)?;
-        let (_, decoded, _) = envelope(&mut file, Kind::Blob, MAX_BLOB)?;
-        prefix(decoded, dst)?;
-        verify_blob_body(&mut file, id, decoded, dst)
+        match self.open_object(id) {
+            Ok(mut file) => {
+                let (_, decoded, _) = envelope(&mut file, Kind::Blob, MAX_BLOB)?;
+                prefix(decoded, dst)?;
+                verify_blob_body(&mut file, id, decoded, dst)
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                self.with_pack(id, error, |pack| pack.copy_framed(id, dst, prefix))
+            }
+            Err(error) => Err(error),
+        }
     }
 
     fn publish(
@@ -571,12 +654,12 @@ fn require_eof(source: &mut impl Read) -> io::Result<()> {
 }
 
 #[cfg(unix)]
-fn sync_dir(path: &Path) -> io::Result<()> {
+pub(crate) fn sync_dir(path: &Path) -> io::Result<()> {
     File::open(path)?.sync_all()
 }
 
 #[cfg(not(unix))]
-fn sync_dir(_: &Path) -> io::Result<()> {
+pub(crate) fn sync_dir(_: &Path) -> io::Result<()> {
     Ok(())
 }
 

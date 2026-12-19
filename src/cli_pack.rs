@@ -31,6 +31,8 @@ pub(super) enum PackCommand {
         #[arg(long)]
         compact: bool,
     },
+    /// Add a complete verified Blob pack to the native read catalog. Keep all loose objects.
+    Attach { pack: PathBuf },
     /// Verify the index and every payload; optionally reconstruct a damaged footer in memory.
     Verify {
         pack: PathBuf,
@@ -100,6 +102,11 @@ pub(super) fn run(cli: &crate::Cli, command: &PackCommand) -> io::Result<()> {
             json!({"schema":1,"action":"from_revision","pack":into,"source_commit":commit.to_string(),
                 "records":records,"loose_objects_retained":true})
         }
+        PackCommand::Attach { pack } => {
+            let repo = crate::repository_at(cli)?;
+            let attachment = repo.pool().attach_blob_pack(pack)?;
+            json!({"schema":1,"action":"attach","attachment":attachment,"loose_objects_retained":true})
+        }
         PackCommand::Verify {
             pack,
             recover_index,
@@ -168,6 +175,12 @@ pub(super) fn run(cli: &crate::Cli, command: &PackCommand) -> io::Result<()> {
                 out,
                 "Created verified Blob history pack {}. Loose objects retained.",
                 into.display()
+            ),
+            PackCommand::Attach { .. } => writeln!(
+                out,
+                "Attached verified Blob pack {}: {} newly indexed Blobs. Loose objects retained.",
+                result["attachment"]["pack"].as_str().unwrap_or("unknown"),
+                result["attachment"]["newly_registered"]
             ),
             PackCommand::Verify {
                 pack,

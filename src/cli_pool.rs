@@ -28,14 +28,20 @@ pub(super) fn run(cli: &crate::Cli, command: &PoolCommand) -> io::Result<()> {
         }
         writeln!(
             out,
-            "Shared pool {}: {} physical objects, {} stored bytes",
+            "Shared pool {}: {} loose objects, {} loose-file bytes",
             audit.pool, audit.physical_objects, audit.object_file_bytes
         )?;
         writeln!(
             out,
-            "Observed {} of {} repositories, {} retained objects",
+            "Observed {} of {} repositories, {} retained loose objects",
             audit.observed, audit.registered, audit.retained_objects_observed
         )?;
+        if audit.packed_layout_present {
+            writeln!(
+                out,
+                "Live packs present. Unseen-object counts are withheld; this scan counts loose files only."
+            )?;
+        }
         return writeln!(out, "Advisory only. No objects were removed.");
     }
     let pool = match command {

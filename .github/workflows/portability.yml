@@ -12,6 +12,8 @@ on:
       - 'src/merge.rs'
       - 'src/merge_state.rs'
       - 'src/deployment_events.rs'
+      - 'src/pack_catalog.rs'
+      - 'tests/live_pack.rs'
       - 'tests/merge_portable.rs'
   workflow_dispatch:
 permissions:

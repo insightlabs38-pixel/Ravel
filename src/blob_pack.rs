@@ -303,12 +303,62 @@ impl BlobPack {
         self.entries.is_empty()
     }
 
+    pub(crate) fn into_ids(self) -> impl Iterator<Item = ObjectId> {
+        let Self { entries, .. } = self;
+        entries.into_iter().map(|entry| entry.id)
+    }
+
+    pub(crate) fn physical_len(&self) -> io::Result<u64> {
+        self.file
+            .get_ref()
+            .metadata()
+            .map(|metadata| metadata.len())
+    }
+
+    fn find(&self, id: ObjectId) -> io::Result<usize> {
+        self.entries
+            .binary_search_by_key(&id, |entry| entry.id)
+            .map_err(|_| io::Error::new(io::ErrorKind::NotFound, "Blob is absent from pack"))
+    }
+
+    pub(crate) fn record_length(&mut self, id: ObjectId) -> io::Result<u64> {
+        let index = self.find(id)?;
+        Ok(self.open_entry(index)?.decoded)
+    }
+
+    pub(crate) fn copy_framed<W: Write>(
+        &mut self,
+        id: ObjectId,
+        output: &mut W,
+        prefix: impl FnOnce(u64, &mut W) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let index = self.find(id)?;
+        let entry = self.open_entry(index)?;
+        prefix(entry.decoded, output)?;
+        self.copy_frame(entry, output)
+    }
+
+    /// The caller verifies the exact Blob ID during destination publication.
+    pub(crate) fn feed_record<T>(
+        &mut self,
+        id: ObjectId,
+        consume: impl FnOnce(u64, &mut dyn Read) -> io::Result<T>,
+    ) -> io::Result<T> {
+        let index = self.find(id)?;
+        let frame = self.open_entry(index)?;
+        if frame.compressed {
+            consume(
+                frame.decoded,
+                &mut self.decoder.bytes(&mut self.file, frame)?,
+            )
+        } else {
+            consume(frame.decoded, &mut (&mut self.file).take(frame.decoded))
+        }
+    }
+
     /// Output bytes are provisional until the identity check succeeds.
     pub fn copy_blob(&mut self, id: ObjectId, mut output: impl Write) -> io::Result<()> {
-        let index = self
-            .entries
-            .binary_search_by_key(&id, |entry| entry.id)
-            .map_err(|_| io::Error::new(io::ErrorKind::NotFound, "Blob is absent from pack"))?;
+        let index = self.find(id)?;
         self.read_entry(index, &mut output)
     }
 
@@ -558,7 +608,7 @@ fn read<const N: usize>(file: &mut impl Read) -> io::Result<[u8; N]> {
     Ok(buf)
 }
 
-fn open_pack_file(path: &Path) -> io::Result<File> {
+pub(crate) fn open_pack_file(path: &Path) -> io::Result<File> {
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())

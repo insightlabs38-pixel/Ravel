@@ -1,0 +1,233 @@
+use ravel::{
+    blob_pack::{BlobPack, PackEncoding},
+    format::Identity,
+    local_remote::LocalRemote,
+    object::{ObjectId, blob_id},
+    pool::LoosePool,
+    repository::Repository,
+    selector::Revision,
+    shared_pool::SharedPool,
+};
+use std::{
+    fs,
+    io::{self, Seek, SeekFrom, Write},
+    path::{Path, PathBuf},
+};
+
+fn loose(root: &Path, id: ObjectId) -> PathBuf {
+    let hex = id.to_string();
+    root.join("objects").join(&hex[..2]).join(&hex[2..])
+}
+
+#[test]
+fn ordinary_shared_pool_readers_restore_and_export_exact_packed_only_retained_blobs() {
+    let temporary = tempfile::tempdir().unwrap();
+    let shared = SharedPool::initialize(&temporary.path().join("pool")).unwrap();
+    let a = temporary.path().join("one");
+    let b = temporary.path().join("two");
+    fs::create_dir(&a).unwrap();
+    fs::create_dir(&b).unwrap();
+    let one = Repository::initialize_shared(&a, &shared).unwrap();
+    let two = Repository::initialize_shared(&b, &shared).unwrap();
+    let common = vec![b'w'; 96 * 1024 + 7];
+    let unique = b"pack coexists with this independent loose object";
+    let who = Identity {
+        name: b"Fixture".to_vec(),
+        email: b"fixture@example.test".to_vec(),
+        seconds: 1,
+        offset_minutes: 0,
+    };
+    let main = "main".parse().unwrap();
+    for repo in [&one, &two] {
+        fs::write(repo.info().root.join("page"), &common).unwrap();
+        repo.stage_files(vec!["page".parse().unwrap()]).unwrap();
+        repo.commit_staged(&main, who.clone(), b"first".to_vec())
+            .unwrap();
+    }
+    fs::write(a.join("keep"), unique).unwrap();
+    one.stage_files(vec!["keep".parse().unwrap()]).unwrap();
+    let tip = one
+        .commit_staged(&main, who, b"independent addition".to_vec())
+        .unwrap();
+    let id = blob_id(&common);
+    let raw = temporary.path().join("raw.pack");
+    let compact = temporary.path().join("compact.pack");
+    BlobPack::write(one.pool(), vec![id], &raw).unwrap();
+    BlobPack::write_encoded(one.pool(), vec![id], &compact, PackEncoding::Compact).unwrap();
+    assert_ne!(fs::read(&raw).unwrap(), fs::read(&compact).unwrap());
+    assert_eq!(
+        one.pool()
+            .attach_blob_pack(&compact)
+            .unwrap()
+            .newly_registered,
+        1
+    );
+    assert_eq!(
+        one.pool().attach_blob_pack(&raw).unwrap().newly_registered,
+        0
+    );
+    let old = loose(shared.root(), id);
+    assert!(old.is_file(), "attachment must not retire loose objects");
+    // Never done against real user data. This fixture proves alternate
+    // representation for two separately committed roots in a disposable pool.
+    fs::remove_file(old).unwrap();
+    for repo in [&one, &two] {
+        let mut actual = Vec::new();
+        repo.pool().copy_blob(id, &mut actual).unwrap();
+        assert_eq!(actual, common);
+        assert!(repo.verify(true).unwrap().objects.blobs >= 1);
+    }
+    let inventory = shared.audit(true).unwrap();
+    assert_eq!(inventory.observed, 2);
+    assert!(inventory.packed_layout_present);
+    assert_eq!(inventory.objects_unseen_in_observed_roots, None);
+    assert!(loose(shared.root(), blob_id(unique)).exists());
+    let historical = temporary.path().join("historical");
+    one.materialize(&Revision::Commit(tip), &historical)
+        .unwrap();
+    assert_eq!(fs::read(historical.join("page")).unwrap(), common);
+    assert_eq!(fs::read(historical.join("keep")).unwrap(), unique);
+    fs::remove_file(b.join("page")).unwrap();
+    two.restore_missing(&main, &"page".parse().unwrap())
+        .unwrap();
+    assert_eq!(fs::read(b.join("page")).unwrap(), common);
+    let remote = LocalRemote::initialize(&temporary.path().join("handoff")).unwrap();
+    let transferred = remote
+        .push(&one, &Revision::Commit(tip), &main, None)
+        .unwrap();
+    assert_eq!(transferred.commit, tip.to_string());
+    let named_refs = remote.branches().unwrap();
+    assert_eq!(named_refs, vec![(main.clone(), tip)]);
+    let bundle = temporary.path().join("all.ravel");
+    one.write_bundle(&Revision::Commit(tip), &bundle).unwrap();
+    let destination = temporary.path().join("out");
+    ravel::bundle::restore(&bundle, &destination).unwrap();
+    let imported = Repository::open(&destination).unwrap();
+    assert_eq!(imported.verify(true).unwrap().objects.blobs, 2);
+    let imported_tree = temporary.path().join("restored-tree");
+    imported
+        .materialize(&Revision::Commit(tip), &imported_tree)
+        .unwrap();
+    assert_eq!(fs::read(imported_tree.join("page")).unwrap(), common);
+}
+
+#[test]
+fn loose_damage_and_committed_pack_damage_are_not_hidden_by_an_alternate() {
+    let root = tempfile::tempdir().unwrap();
+    let pool = LoosePool::open(root.path()).unwrap();
+    let body = b"0123456789";
+    let id = pool.put_blob(&body[..], body.len() as u64).unwrap();
+    let raw = root.path().join("incoming.pack");
+    BlobPack::write(&pool, vec![id], &raw).unwrap();
+    let receipt = pool.attach_blob_pack(&raw).unwrap();
+    let redundant = root.path().join("redundant.pack");
+    let extra = pool.put_blob(&b"independent"[..], 11).unwrap();
+    BlobPack::write(&pool, vec![id, extra], &redundant).unwrap();
+    assert_eq!(
+        pool.attach_blob_pack(&redundant).unwrap().newly_registered,
+        1
+    );
+    let original = loose(root.path(), id);
+    let mut handle = fs::OpenOptions::new().write(true).open(&original).unwrap();
+    handle.seek(SeekFrom::Start(24)).unwrap();
+    handle.write_all(b"x").unwrap();
+    drop(handle);
+    assert_eq!(
+        pool.verify_blob(id).unwrap_err().kind(),
+        io::ErrorKind::InvalidData
+    );
+    fs::remove_file(original).unwrap();
+    pool.verify_blob(id).unwrap();
+    let packed = root
+        .path()
+        .join("packs")
+        .join(format!("{}.pack", receipt.pack));
+    let mut handle = fs::OpenOptions::new().write(true).open(&packed).unwrap();
+    handle.seek(SeekFrom::Start(12 + 40)).unwrap();
+    handle.write_all(b"x").unwrap();
+    drop(handle);
+    // Reopen to avoid counting pre-existing buffered bytes as a disk read.
+    let reopened = LoosePool::open(root.path()).unwrap();
+    assert_eq!(
+        reopened.verify_blob(id).unwrap_err().kind(),
+        io::ErrorKind::InvalidData
+    );
+    assert_eq!(
+        reopened.attach_blob_pack(&raw).unwrap_err().kind(),
+        io::ErrorKind::InvalidData
+    );
+    reopened.verify_blob(extra).unwrap();
+}
+
+#[test]
+fn overlapping_pack_writers_publish_union_without_moving_any_existing_blob() {
+    let temporary = tempfile::tempdir().unwrap();
+    let pool = LoosePool::open(temporary.path()).unwrap();
+    let [a, b, c] =
+        [b"record A", b"record B", b"record C"].map(|data| pool.put_blob(&data[..], 8).unwrap());
+    let first = temporary.path().join("first.pack");
+    let second = temporary.path().join("second.pack");
+    BlobPack::write(&pool, vec![a, b], &first).unwrap();
+    BlobPack::write(&pool, vec![b, c], &second).unwrap();
+    let both = std::thread::scope(|scope| {
+        let l = scope.spawn(|| pool.attach_blob_pack(&first).unwrap());
+        let r = scope.spawn(|| pool.attach_blob_pack(&second).unwrap());
+        [l.join().unwrap(), r.join().unwrap()]
+    });
+    assert!(both.iter().all(|result| result.new_pack));
+    assert_eq!(
+        both.iter()
+            .map(|result| result.newly_registered)
+            .sum::<usize>(),
+        3
+    );
+    let both = [a, b, c];
+    for id in both {
+        let path = loose(temporary.path(), id);
+        assert!(path.exists());
+        fs::remove_file(path).unwrap();
+    }
+    for id in both {
+        pool.verify_blob(id).unwrap();
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn attachment_refuses_linked_pack_input_before_creating_a_catalog() {
+    let temporary = tempfile::tempdir().unwrap();
+    let pool = LoosePool::open(temporary.path()).unwrap();
+    let id = pool.put_blob(&b"data"[..], 4).unwrap();
+    let donor = temporary.path().join("valid.pack");
+    BlobPack::write(&pool, vec![id], &donor).unwrap();
+    let link = temporary.path().join("link.pack");
+    std::os::unix::fs::symlink(&donor, &link).unwrap();
+    assert!(pool.attach_blob_pack(&link).is_err());
+    assert!(!temporary.path().join("packs").exists());
+    pool.verify_blob(id).unwrap();
+}
+
+#[test]
+fn an_open_read_catalog_observes_added_pack_without_restarting_its_pool() {
+    let temporary = tempfile::tempdir().unwrap();
+    let root = temporary.path();
+    let old = LoosePool::open(root).unwrap();
+    let writer = LoosePool::open(root).unwrap();
+    let first = old.put_blob(&b"old pinned record"[..], 17).unwrap();
+    let second = old.put_blob(&b"new pinned record"[..], 17).unwrap();
+    let first_pack = root.join("first.pack");
+    let second_pack = root.join("second.pack");
+    BlobPack::write(&old, vec![first], &first_pack).unwrap();
+    BlobPack::write(&old, vec![second], &second_pack).unwrap();
+    writer.attach_blob_pack(&first_pack).unwrap();
+    fs::remove_file(loose(root, first)).unwrap();
+    old.verify_blob(first).unwrap(); // Open and retain a catalog connection and pack handle.
+    fs::remove_file(loose(root, second)).unwrap();
+    assert_eq!(
+        old.verify_blob(second).unwrap_err().kind(),
+        io::ErrorKind::NotFound
+    );
+    writer.attach_blob_pack(&second_pack).unwrap();
+    old.verify_blob(second).unwrap();
+    old.verify_blob(first).unwrap();
+}

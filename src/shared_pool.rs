@@ -47,6 +47,7 @@ pub struct PoolAudit {
     pub object_file_bytes: u64,
     pub allocated_object_bytes: Option<u64>,
     pub unexpected_entries: usize,
+    pub packed_layout_present: bool,
     pub retained_objects_observed: usize,
     pub objects_unseen_in_observed_roots: Option<usize>,
 }
@@ -166,6 +167,19 @@ impl SharedPool {
                 "different pool occupies the requested inventory root",
             ));
         }
+        // The existing physical scan counts loose files. A live pack may
+        // represent additional retained or duplicate IDs, so suppress the
+        // advisory unseen count rather than treating it as a reclaim signal.
+        let packed_layout_present = match root.symlink_metadata("packs") {
+            Ok(meta) if meta.is_dir() => true,
+            Ok(_) => {
+                return Err(invalid(
+                    "shared pool pack locator is not an ordinary directory",
+                ));
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+            Err(error) => return Err(error),
+        };
         let objects = root.open_dir_nofollow("objects").map_err(|err| {
             io::Error::new(
                 err.kind(),
@@ -260,6 +274,7 @@ impl SharedPool {
         }
         let all_observed = uncertain.is_empty()
             && !members.is_empty()
+            && !packed_layout_present
             && unexpected == 0
             && retained_present == retained.len();
         Ok(PoolAudit {
@@ -272,6 +287,7 @@ impl SharedPool {
             object_file_bytes: file_bytes,
             allocated_object_bytes: allocated,
             unexpected_entries: unexpected,
+            packed_layout_present,
             retained_objects_observed: retained_present,
             objects_unseen_in_observed_roots: all_observed
                 .then_some(physical_objects - retained_present),
