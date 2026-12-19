@@ -13,9 +13,11 @@ use std::{collections::BTreeSet, io};
 use uuid::Uuid;
 
 mod combine;
+mod restack;
 mod split;
 
 pub use combine::CombinedChange;
+pub use restack::RestackedChange;
 pub use split::{ChangeSource, ChangeSplit, RelatedSource, SplitReceipt};
 
 #[derive(Clone, Debug, Eq, PartialEq)]

@@ -46,6 +46,8 @@ pub struct ChangeSource {
     pub partition: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub other: Option<RelatedSource>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub onto: Option<String>,
 }
 
 #[derive(Debug, serde::Serialize)]
@@ -241,35 +243,46 @@ impl Repository {
         if child.change != change.id
             || predecessor.change == child.change
             || child.previous.is_some()
-            || child.base != predecessor.base
             || commit.parents != [child.base]
         {
             return Err(invalid(
                 "split provenance does not match its exact revisions",
             ));
         }
-        let (partition, other) = if let Some(partition) = ["first", "remainder"]
-            .into_iter()
-            .find(|&side| commit.message == source_message(from, side))
-        {
-            (partition, None)
-        } else if let Some(right) = super::combine::second_source(&commit.message, from) {
-            let right = read_revision(&tx, self.info().id, right)?;
-            if right.change == predecessor.change
-                || right.change == child.change
-                || right.base != child.base
+        let (partition, other, onto) = if child.base == predecessor.base {
+            if let Some(side) = ["first", "remainder"]
+                .into_iter()
+                .find(|&side| commit.message == source_message(from, side))
             {
-                return Err(invalid(
-                    "combined Change provenance does not match both exact sources",
-                ));
+                (side, None, None)
+            } else if let Some(right) = super::combine::second_source(&commit.message, from) {
+                let right = read_revision(&tx, self.info().id, right)?;
+                if right.change == predecessor.change
+                    || right.change == child.change
+                    || right.base != child.base
+                {
+                    return Err(invalid(
+                        "combined Change provenance does not match both exact sources",
+                    ));
+                }
+                (
+                    "combined",
+                    Some(RelatedSource {
+                        change: right.change,
+                        revision: right.id.to_string(),
+                    }),
+                    None,
+                )
+            } else {
+                return Err(invalid("Change derivation does not match its exact commit"));
             }
-            (
-                "combined",
-                Some(RelatedSource {
-                    change: right.change,
-                    revision: right.id.to_string(),
-                }),
-            )
+        } else if super::restack::matches_source(&commit.message, from, child.base)
+            && self
+                .commit_merge_bases(predecessor.base, child.base)?
+                .as_slice()
+                == [predecessor.base]
+        {
+            ("restacked", None, Some(child.base.to_string()))
         } else {
             return Err(invalid("Change derivation does not match its exact commit"));
         };
@@ -279,6 +292,7 @@ impl Repository {
             created_revision: created.to_string(),
             partition,
             other,
+            onto,
         }))
     }
 }

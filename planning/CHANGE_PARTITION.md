@@ -20,3 +20,13 @@ ravel change source combined
 ```
 
 Combine starts with the same exact base for two distinct frozen Changes and creates a third Change whose proposal applies both net file deltas. It refuses overlapping file edits, incompatible file/directory structures, different bases, and empty deltas. It does not guess a merge resolution, advance either original, or read staged/working bytes. The new immutable Commit and creation receipt bind both source revision IDs; `change source` reports both. The integration fixture split and then independently combined a frozen mixed Change after its original revision had advanced. The resulting Tree exactly matched the frozen source, and a same-file overlap refused without creating a Change.
+
+## Restack a frozen Change without rewriting it
+
+```sh
+ravel change restack EXACT_REVISION --onto NEW_BASE --into carried
+```
+
+Restack replays the source's exact **net** file delta onto a descendant of its original base and creates a separate Change based on that exact newer Commit. It uses the existing bounded three-way planner: clean independent edits combine; overlapping conflicts identify the affected paths and publish nothing. A delta already present on the new base is refused as a no-op. The source, native refs, index, and working files are unchanged. This is a new Change at a new base, not a rewrite of the original per-revision history.
+
+The immutable new Commit and creation receipt bind the frozen revision and destination base; `change source` exposes both. A staged fixture retained earlier pinned edits and independent newer-base bytes, then prepared a Project Change Set containing the new Change and a separate unchanged repository. The same command refused a conflicting destination without creating a Change.

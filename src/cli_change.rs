@@ -61,6 +61,18 @@ pub(super) enum ChangeCommand {
         #[arg(long)]
         author_email: Option<String>,
     },
+    /// Replay a frozen Change onto a descendant base as a new Change.
+    Restack {
+        revision: ObjectId,
+        #[arg(long)]
+        onto: Revision,
+        #[arg(long)]
+        into: String,
+        #[arg(long)]
+        author_name: Option<String>,
+        #[arg(long)]
+        author_email: Option<String>,
+    },
     /// Explain the checked source revision of a derived Change, if present.
     Source { change: String },
     /// Inspect the current immutable revision of one Change.
@@ -251,12 +263,43 @@ pub(super) fn run(cli: &crate::Cli, command: &ChangeCommand) -> io::Result<()> {
                 )
             }
         }
+        ChangeCommand::Restack {
+            revision,
+            onto,
+            into,
+            author_name,
+            author_email,
+        } => {
+            let committer = crate::identity(author_name.as_deref(), author_email.as_deref())?;
+            let result = repo.restack_change(into, *revision, onto, committer)?;
+            if cli.json {
+                writeln!(
+                    out,
+                    "{}",
+                    json!({"schema":1,"restacked":{
+                    "source":result.source.to_string(),"old_base":result.old_base.to_string(),
+                    "onto":result.onto.to_string(),"change":change_json(&result.change)}})
+                )
+            } else {
+                writeln!(
+                    out,
+                    "Restacked {} onto {} as {}.",
+                    result.source, result.onto, result.change.name
+                )
+            }
+        }
         ChangeCommand::Source { change } => {
             let result = repo.change_source(change)?;
             if cli.json {
                 writeln!(out, "{}", json!({"schema":1,"source":result}))
             } else if let Some(source) = result {
-                if let Some(other) = source.other {
+                if let Some(onto) = source.onto {
+                    writeln!(
+                        out,
+                        "Restacked exact Change revision {} onto {}.",
+                        source.revision, onto
+                    )
+                } else if let Some(other) = source.other {
                     writeln!(
                         out,
                         "Combined exact Change revisions {} and {}.",
