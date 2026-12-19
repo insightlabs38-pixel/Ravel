@@ -469,3 +469,174 @@ deterministic_host_cache=true
     assert_eq!(run["run"]["full_coverage"], true);
     assert!(run["run"].get("task_replays").is_none());
 }
+
+#[test]
+fn focused_isolated_graph_overlaps_only_selected_workers_and_keeps_exact_artifact_edges() {
+    let markers = tempfile::tempdir().unwrap();
+    let quote = |name| serde_json::to_string(markers.path().join(name).to_str().unwrap()).unwrap();
+    let a = quote("alpha");
+    let b = quote("beta");
+    let excluded = quote("excluded");
+    let spec = format!(
+        r#"
+schema=1
+name='scoped-focus'
+isolated_jobs=2
+[[tasks]]
+name='alpha'
+argv=["/bin/sh","-c","set -e; test \"$(cat source)\" = revised; echo alpha > source; : >\"$MINE\"; while [ ! -f \"$PEER\" ]; do sleep .01; done; cat source > a.out"]
+environment={{MINE={a},PEER={b}}}
+inputs=['source']
+outputs=['a.out']
+timeout_seconds=5
+[[tasks]]
+name='beta'
+argv=["/bin/sh","-c","set -e; test \"$(cat source)\" = revised; echo beta > source; : >\"$MINE\"; while [ ! -f \"$PEER\" ]; do sleep .01; done; cat source > b.out"]
+environment={{MINE={b},PEER={a}}}
+inputs=['source']
+outputs=['b.out']
+timeout_seconds=5
+[[tasks]]
+name='combine'
+needs=['alpha','beta']
+inputs=['combine-config']
+outputs=['result']
+argv=["/bin/sh","-c","set -e; test \"$(cat source)\" = revised; cat a.out b.out > result"]
+[[tasks]]
+name='unrelated'
+inputs=['unused']
+argv=["/bin/sh","-c","touch \"$MINE\""]
+environment={{MINE={excluded}}}
+"#
+    );
+    let f = Fixture::new(&spec);
+    fs::write(f.repo.info().root.join("source"), b"revised").unwrap();
+    f.repo.stage_files(vec!["source".parse().unwrap()]).unwrap();
+    let end = f
+        .repo
+        .commit_staged(
+            &"main".parse().unwrap(),
+            Identity {
+                name: b"Fixture".to_vec(),
+                email: b"fixture@example.test".to_vec(),
+                seconds: 5,
+                offset_minutes: 0,
+            },
+            b"literal impacted source".to_vec(),
+        )
+        .unwrap();
+    let result = f
+        .command()
+        .args([
+            "pipeline",
+            "run",
+            "pipeline.toml",
+            "--trusted-host",
+            "--from",
+            &end.to_string(),
+            "--focus-from",
+            &f.plan.history.to_string(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let result: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    let id = result["run"]["id"].as_str().unwrap().parse().unwrap();
+    let receipt = f.store.receipt(id).unwrap();
+    assert!(!receipt.full_coverage);
+    assert_eq!(
+        receipt
+            .attempts
+            .iter()
+            .filter(|a| a.state == "succeeded")
+            .count(),
+        3
+    );
+    assert_eq!(
+        receipt
+            .attempts
+            .iter()
+            .find(|a| a.task == "unrelated")
+            .unwrap()
+            .state,
+        "skipped"
+    );
+    assert!(markers.path().join("alpha").is_file());
+    assert!(markers.path().join("beta").is_file());
+    assert!(!markers.path().join("excluded").exists());
+    let results = f.store.run_artifacts(id).unwrap();
+    let joined = results
+        .iter()
+        .find(|(task, _)| task == "combine")
+        .unwrap()
+        .1
+        .id
+        .parse()
+        .unwrap();
+    let outside = markers.path().join("verified-output");
+    f.store.materialize_artifact(joined, &outside).unwrap();
+    assert_eq!(fs::read(outside.join("result")).unwrap(), b"alpha\nbeta\n");
+    assert_eq!(
+        fs::read(f.repo.info().root.join("source")).unwrap(),
+        b"revised"
+    );
+
+    let empty = f
+        .command()
+        .args([
+            "pipeline",
+            "run",
+            "pipeline.toml",
+            "--trusted-host",
+            "--from",
+            &end.to_string(),
+            "--focus-from",
+            &end.to_string(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        empty.status.success(),
+        "{}",
+        String::from_utf8_lossy(&empty.stderr)
+    );
+    let empty: serde_json::Value = serde_json::from_slice(&empty.stdout).unwrap();
+    let id = empty["run"]["id"].as_str().unwrap();
+    let receipt = f.store.receipt(id.parse().unwrap()).unwrap();
+    assert!(!receipt.full_coverage);
+    assert!(receipt.attempts.iter().all(|a| a.state == "skipped"));
+    assert!(!f.store.root().join(id).join("source").exists());
+
+    let path = "pipeline.toml".parse().unwrap();
+    let plan = f.repo.pipeline_plan(&Revision::Commit(end), &path).unwrap();
+    let mut invalid = f
+        .repo
+        .pipeline_impact(
+            &Revision::Commit(end),
+            &Revision::Commit(f.plan.history),
+            &path,
+        )
+        .unwrap();
+    invalid
+        .tasks
+        .iter_mut()
+        .find(|r| r.name == "alpha")
+        .unwrap()
+        .selected = false;
+    assert!(
+        invalid
+            .tasks
+            .iter()
+            .any(|r| r.name == "combine" && r.selected)
+    );
+    let count = f.store.recent(10).unwrap().len();
+    let result = f.store.run_focused(&plan, &invalid, false, |_| {
+        panic!("invalid scope materialized source")
+    });
+    assert!(result.is_err());
+    assert_eq!(f.store.recent(10).unwrap().len(), count);
+}

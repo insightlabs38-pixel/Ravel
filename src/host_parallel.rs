@@ -3,11 +3,12 @@
 use crate::{
     artifacts::Artifact,
     host_run::{Execution, attempt, execute},
+    impact::Impact,
     isolated_tasks::{self, DependencyOutput},
     object::ObjectId,
     oci::{self, Docker},
     pipeline::{Pipeline, PipelinePlan, Task},
-    run_store::RunStore,
+    run_store::{IMPACT_SKIP_REASON, RunStore},
     task_cache::{self, CacheHit},
 };
 use cap_std::{ambient_authority, fs::Dir};
@@ -26,6 +27,7 @@ use tempfile::TempDir;
 use uuid::Uuid;
 
 enum TaskState {
+    Skipped,
     Queued,
     Running,
     Failed,
@@ -36,6 +38,7 @@ pub(crate) struct Options<'a> {
     pub(crate) jobs: u8,
     pub(crate) cache_scope: Option<&'a str>,
     pub(crate) docker: Option<&'a Docker>,
+    pub(crate) focus: Option<&'a Impact>,
 }
 
 enum WorkerReceipt {
@@ -71,7 +74,7 @@ pub(crate) fn schedule(
     options: Options<'_>,
 ) -> io::Result<Outcome> {
     if options.docker.is_some() != definition.uses_oci()
-        || (options.docker.is_some() && options.cache_scope.is_some())
+        || (options.cache_scope.is_some() && (options.docker.is_some() || options.focus.is_some()))
     {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -114,6 +117,7 @@ pub(crate) fn schedule(
         .collect::<io::Result<Vec<_>>>()?;
     let learn = options.docker.is_none()
         && options.cache_scope.is_none()
+        && options.focus.is_none()
         && dependencies.iter().any(|row| !row.is_empty());
     let priority = if learn {
         crate::host_task_timing::order(&db, plan, &dependencies)
@@ -124,6 +128,40 @@ pub(crate) fn schedule(
     };
     let mut measured = learn.then(|| vec![0; tasks.len()]);
     let mut states: Vec<_> = (0..tasks.len()).map(|_| TaskState::Queued).collect();
+    if let Some(focus) = options.focus {
+        if focus.tasks.len() != tasks.len()
+            || focus
+                .tasks
+                .iter()
+                .zip(&tasks)
+                .any(|(i, task)| i.name != task.name)
+            || focus.tasks.iter().enumerate().any(|(i, task)| {
+                task.selected
+                    && dependencies[i]
+                        .iter()
+                        .any(|&dep| !focus.tasks[dep].selected)
+            })
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "focused isolated task set is not closed",
+            ));
+        }
+        for (i, task) in focus.tasks.iter().enumerate() {
+            if !task.selected {
+                attempt(
+                    &db,
+                    id,
+                    &task.name,
+                    "queued",
+                    "blocked",
+                    None,
+                    Some(IMPACT_SKIP_REASON),
+                )?;
+                states[i] = TaskState::Skipped;
+            }
+        }
+    }
     let abort = AtomicBool::new(false);
     thread::scope(|scope| {
         let _stop = StopWorkers(&abort);

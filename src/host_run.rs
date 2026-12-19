@@ -185,12 +185,6 @@ impl RunStore {
             RunScope::Focused(impact, _) => Some(impact),
             _ => None,
         };
-        if plan.definition.isolated_jobs.is_some() && impact.is_some() {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "isolated task scheduling requires a full Run",
-            ));
-        }
         let (id, run, lock) = self.begin_owned_execution(plan, scope, retry_of, watch)?;
         #[cfg(test)]
         if std::env::var_os("RAVEL_TEST_RUN_BEFORE_START").is_some() {
@@ -252,6 +246,7 @@ impl RunStore {
                 jobs,
                 cache_scope,
                 docker: docker.as_ref(),
+                focus: impact,
             };
             let outcome = crate::host_parallel::schedule(
                 self, &def, plan, &captured, &run, id, options,

@@ -1,6 +1,6 @@
 # Bounded isolated host DAGs
 
-A trusted-host Pipeline can set `isolated_jobs = 2` through `8` to run up to that many dependency-ready tasks in independent mutable checkouts. The setting is part of the normalized pipeline identity. Existing pipelines still execute in serial against their shared checkout. This is a full Run mode; it does not pretend to isolate a process from the host, enable OCI tasks, or silently reinterpret a focused run.
+A trusted-host Pipeline can set `isolated_jobs = 2` through `8` to run up to that many dependency-ready tasks in independent mutable checkouts. The setting is part of the normalized pipeline identity. Existing pipelines still execute in serial against their shared checkout. Independent host checkouts are a workspace contract, not a sandbox. Pinned OCI tasks use their separate provider.
 
 Each task starts from the pinned materialized source and receives only its immediate dependencies' verified output artifacts. Artifacts are restored at the producing task's relative output locations. A collision with differing bytes or an incompatible file/directory fails before a command runs; identical records can be shared without ambiguity. Parallel sibling writes are not visible to each other. A failed task blocks its dependants, not independent work. Cancellation stops active process groups through the existing executor and prevents queued dependants from launching. Logs and original fresh-execution receipts remain intact for protected CI and deployment.
 
@@ -25,3 +25,26 @@ The same exact local action key applies across the two Projects. Retained eviden
 The separation of an exact action result from the immutable output data follows the design boundary used in the [Remote Execution v2 protocol](https://github.com/bazelbuild/remote-apis/blob/main/build/bazel/remote/execution/v2/remote_execution.proto). Ravel uses a local explicit trust boundary and its existing native artifact identities, not that wire protocol.
 
 On Linux ext4 with GCC 14.2 and GNU ar 2.44, six alternating fresh-recipient pairs used four 700-function C compile tasks across two component repositories plus a deterministic archive. Equivalent but separately committed compositions replayed all five tasks in **95 ms versus 922 ms** fresh (median, 6/6 faster). A one-file change replayed three tasks, with **3,028→744 ms** process CPU and **863→757 ms** wall (4/6 faster). Fully disjoint inputs replayed nothing and were mixed (3/6 faster), not a speedup claim. All five artifact IDs matched fresh execution for every pair. Each timed recipient started without a runtime or an artifact pool; donor population is excluded. [Raw rows](../../research/ci/PROJECT_CACHE_DONOR_RESULTS.csv); rerun `python3 scripts/project-cache-holdout.py RAVEL EXT4_SCRATCH`.
+
+### Focused isolated execution
+
+Select a pinned baseline with `--focus-from` to run a dependency-closed
+subset of the same isolated graph. Verified compiler observations can widen
+that subset before launch. Excluded tasks are skipped, never treated as
+producing dependency artifacts. Selected workers use the ordinary independent
+checkouts, artifact checks and cancellation logic. A completely empty plan
+creates no source checkout. Partial executions neither train full-graph
+timings nor qualify publication, deployment, cache reuse or a fresh baseline
+observation.
+
+In six alternating optimized ext4 pairs using GCC 14.2, a four-worker
+12-module graph ran eight selected tasks/checks after four observed
+header edits. Median was **0.235 s** versus **0.582 s** for all 24 tasks,
+with all four selected compiler artifacts identical to the full run in
+every pair and independently materialized on the first pair. This is a
+subset comparison, not faster full validation. The host cut and
+cancellation paths retain their separate tests. Reproduce:
+`python3 scripts/compiler-focus-holdout.py RAVEL SCRATCH --isolated 4 --edit 1 --edit 4 --edit 7 --edit 10`.
+[Raw rows](../../research/ci/ISOLATED_FOCUSED_RESULTS.csv).
+Optimized full-feature candidate SHA-256:
+`828cc0759e6d2e2e7f3a7bfac340021f047ab853529f00ef8282a250238f3329`.

@@ -940,3 +940,100 @@ fn interrupted_isolated_oci_run_recovers_every_active_container() {
     }
     assert!(!t.path().join("output").exists());
 }
+
+#[test]
+#[ignore = "requires local Docker and a preloaded trusted digest"]
+fn focused_oci_graph_remains_isolated_and_skips_unrelated_container() {
+    let t = isolated_docker_fixture(4);
+    let repo = Repository::open(t.path()).unwrap();
+    let branch = "main".parse().unwrap();
+    let image = std::env::var("RAVEL_OCI_TEST_IMAGE").unwrap();
+    let file = t.path().join("pipeline.toml");
+    let config = fs::read_to_string(&file)
+        .unwrap()
+        .replace("outputs=['a']", "inputs=['input']\noutputs=['a']")
+        .replace("outputs=['b']", "inputs=['input']\noutputs=['b']")
+        .replace(
+            "outputs=['output']",
+            "inputs=['join-config']\noutputs=['output']",
+        );
+    let negative = format!(
+        "\n[[tasks]]\nname='unrelated'\nimage='{image}'\nargv=['/bin/false']\ninputs=['unrelated']\n"
+    );
+    fs::write(file, config + &negative).unwrap();
+    let commit = |paths: &[&str]| {
+        repo.stage_files(paths.iter().map(|p| p.parse().unwrap()).collect())
+            .unwrap();
+        repo.commit_staged(
+            &branch,
+            Identity {
+                name: b"OCI fixture".to_vec(),
+                email: b"oci@example.test".to_vec(),
+                seconds: 22,
+                offset_minutes: 0,
+            },
+            b"focused isolated OCI fixture".to_vec(),
+        )
+        .unwrap()
+    };
+    let before = commit(&["pipeline.toml"]);
+    fs::write(t.path().join("input"), b"changed exact OCI source\n").unwrap();
+    let after = commit(&["input"]);
+    fs::write(t.path().join("input"), b"dirty later workspace\n").unwrap();
+    let mut child = cli(t.path())
+        .args([
+            "run",
+            "pipeline.toml",
+            "--docker",
+            "--from",
+            &after.to_string(),
+            "--focus-from",
+            &before.to_string(),
+        ])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let (id, names) = simultaneous_oci(t.path(), &mut child);
+    let done = child.wait_with_output().unwrap();
+    assert!(
+        done.status.success(),
+        "{}",
+        String::from_utf8_lossy(&done.stderr)
+    );
+    let run = json(&done)["run"].clone();
+    assert_eq!(run["id"], id);
+    assert_eq!(run["full_coverage"], false);
+    assert_eq!(
+        run["attempts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["task"] == "unrelated")
+            .unwrap()["state"],
+        "skipped"
+    );
+    let store = ravel::run_store::RunStore::open(&t.path().join(".ravel"), false).unwrap();
+    let joined = store
+        .run_artifacts(id.parse().unwrap())
+        .unwrap()
+        .into_iter()
+        .find(|(task, _)| task == "join")
+        .unwrap()
+        .1;
+    let output = t.path().join("proof");
+    store
+        .materialize_artifact(joined.id.parse().unwrap(), &output)
+        .unwrap();
+    assert_eq!(
+        fs::read(output.join("output")).unwrap(),
+        b"changed exact OCI source\nchanged exact OCI source\n"
+    );
+    assert_eq!(
+        fs::read(t.path().join("input")).unwrap(),
+        b"dirty later workspace\n"
+    );
+    for name in names {
+        assert_removed(&name);
+    }
+}
