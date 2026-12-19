@@ -190,3 +190,134 @@ fn only_one_concurrent_capture_can_advance_the_same_change_revision() {
     assert_eq!(repo.read_branch(&main).unwrap(), Some(base));
     assert!(repo.staged_entries().unwrap().is_empty());
 }
+
+#[test]
+fn local_reviews_follow_exact_revisions_even_when_proposed_trees_repeat() {
+    use ravel::{change_review::Decision, changes::RevisionCapture, selector::Revision};
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path();
+    let repo = Repository::initialize(root).unwrap();
+    let who = Identity {
+        name: b"A".to_vec(),
+        email: b"a@example.test".to_vec(),
+        seconds: 1,
+        offset_minutes: 0,
+    };
+    fs::write(root.join("note"), b"baseline").unwrap();
+    repo.stage_files(vec!["note".parse().unwrap()]).unwrap();
+    let main = "main".parse().unwrap();
+    let head = repo
+        .commit_staged(&main, who.clone(), b"base".to_vec())
+        .unwrap();
+    let c = repo
+        .create_change(
+            "feature",
+            "local decision evidence",
+            &Revision::Commit(head),
+        )
+        .unwrap();
+    let edit = |value: &[u8], expected| {
+        fs::write(root.join("note"), value).unwrap();
+        repo.revise_change(
+            "feature",
+            RevisionCapture {
+                include: vec!["note".parse().unwrap()],
+                remove: vec![],
+                author: who.clone(),
+                message: "review fixture".into(),
+                expected,
+            },
+        )
+        .unwrap()
+    };
+    let first = edit(b"proposal", c.current.id);
+    let receipt = cli(
+        root,
+        &[
+            "change",
+            "review",
+            "feature",
+            "--revision",
+            &first.id.to_string(),
+            "--reviewer",
+            "Alice",
+            "--decision",
+            "approve",
+        ],
+        true,
+    );
+    assert_eq!(receipt["review"]["reviewer"], "alice");
+    assert_eq!(
+        receipt["review"]["proposed_commit"],
+        first.proposed.to_string()
+    );
+    assert_eq!(repo.change_reviews("feature", None).unwrap().approvals, 1);
+    repo.record_change_review(
+        "feature",
+        first.id,
+        "bob",
+        Decision::RequestChanges,
+        "Please add a test",
+    )
+    .unwrap();
+    assert!(
+        repo.record_change_review(
+            "feature",
+            first.id,
+            "someone_else",
+            Decision::RequestChanges,
+            ""
+        )
+        .is_err()
+    );
+    repo.record_change_review("feature", first.id, "bob", Decision::Withdraw, "")
+        .unwrap();
+    let history = repo.change_reviews("feature", Some(first.id)).unwrap();
+    assert_eq!(history.event_count, 3);
+    assert_eq!(history.changes_requested, 0);
+    assert_eq!(history.approvals, 1);
+    assert!(
+        repo.record_change_review("feature", first.id, "bob", Decision::Withdraw, "")
+            .is_err()
+    );
+
+    let second = edit(b"different", first.id);
+    assert_eq!(
+        repo.record_change_review("feature", first.id, "alice", Decision::Approve, "")
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    let third = edit(b"proposal", second.id);
+    let original = repo
+        .inspect_revision(&Revision::Commit(first.proposed))
+        .unwrap();
+    let repeated = repo
+        .inspect_revision(&Revision::Commit(third.proposed))
+        .unwrap();
+    assert_eq!(original.commit.root, repeated.commit.root);
+    assert_ne!(first.id, third.id);
+    let current = cli(root, &["change", "reviews", "feature"], true);
+    assert_eq!(current["reviews"]["current"], true);
+    assert_eq!(current["reviews"]["approvals"], 0);
+    let historical = cli(
+        root,
+        &[
+            "change",
+            "reviews",
+            "feature",
+            "--revision",
+            &first.id.to_string(),
+        ],
+        true,
+    );
+    assert_eq!(historical["reviews"]["current"], false);
+    assert_eq!(historical["reviews"]["approvals"], 1);
+    let other = repo
+        .create_change("other", "separate", &Revision::Commit(head))
+        .unwrap();
+    assert_ne!(other.id, c.id);
+    assert!(repo.change_reviews("other", Some(first.id)).is_err());
+    assert_eq!(repo.read_branch(&main).unwrap(), Some(head));
+    assert!(repo.staged_entries().unwrap().is_empty());
+}

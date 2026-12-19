@@ -49,6 +49,24 @@ pub(super) enum ChangeCommand {
     },
     /// Rename a Change without changing its identity or revisions.
     Rename { change: String, name: String },
+    /// Record a local review for the exact current revision.
+    Review {
+        change: String,
+        #[arg(long)]
+        revision: ObjectId,
+        #[arg(long)]
+        reviewer: String,
+        #[arg(long)]
+        decision: ravel::change_review::Decision,
+        #[arg(long, default_value = "")]
+        reason: String,
+    },
+    /// Show current or historical exact-revision decisions.
+    Reviews {
+        change: String,
+        #[arg(long)]
+        revision: Option<ObjectId>,
+    },
     /// Compare two immutable revisions in one logical Change.
     Compare { left: ObjectId, right: ObjectId },
 }
@@ -57,6 +75,40 @@ pub(super) fn run(cli: &crate::Cli, command: &ChangeCommand) -> io::Result<()> {
     let repo = crate::repository_at(cli)?;
     let mut out = io::stdout().lock();
     match command {
+        ChangeCommand::Review {
+            change,
+            revision,
+            reviewer,
+            decision,
+            reason,
+        } => {
+            let review =
+                repo.record_change_review(change, *revision, reviewer, *decision, reason)?;
+            if cli.json {
+                writeln!(out, "{}", json!({"schema":1,"review":review}))
+            } else {
+                writeln!(
+                    out,
+                    "Recorded {} by {} on exact revision {}",
+                    review.decision, review.reviewer, review.revision
+                )
+            }
+        }
+        ChangeCommand::Reviews { change, revision } => {
+            let review = repo.change_reviews(change, *revision)?;
+            if cli.json {
+                writeln!(out, "{}", json!({"schema":1,"reviews":review}))
+            } else {
+                writeln!(
+                    out,
+                    "{}{}: {} approvals, {} change requests",
+                    review.revision,
+                    if review.current { "" } else { " (historical)" },
+                    review.approvals,
+                    review.changes_requested
+                )
+            }
+        }
         ChangeCommand::Create {
             name,
             description,

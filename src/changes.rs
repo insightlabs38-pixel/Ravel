@@ -278,7 +278,7 @@ fn change_schema(tx: &Transaction<'_>) -> io::Result<()> {
     Ok(())
 }
 
-fn load_change(c: &Connection, repo: Uuid, selector: &str) -> io::Result<Change> {
+pub(crate) fn load_change(c: &Connection, repo: Uuid, selector: &str) -> io::Result<Change> {
     if schema(c)? < 12 {
         return Err(missing("Change does not exist"));
     }
@@ -312,7 +312,11 @@ fn load_change(c: &Connection, repo: Uuid, selector: &str) -> io::Result<Change>
     Ok(Change { id, name, current })
 }
 
-fn read_revision(c: &Connection, repo: Uuid, id: ObjectId) -> io::Result<ChangeRevision> {
+pub(crate) fn read_revision(
+    c: &Connection,
+    repo: Uuid,
+    id: ObjectId,
+) -> io::Result<ChangeRevision> {
     if schema(c)? < 12 {
         return Err(missing("Change revision does not exist"));
     }
