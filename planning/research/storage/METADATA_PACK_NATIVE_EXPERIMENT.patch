@@ -1,0 +1,488 @@
+--- a/src/pool.rs
++++ b/src/pool.rs
+@@ -757,8 +757,18 @@
+ }
+ 
+ fn envelope(file: &mut File, kind: Kind, limit: u64) -> io::Result<(u8, u64, u64)> {
++    let wire = file.metadata()?.len();
++    bounded_envelope(file, wire, kind, limit)
++}
++
++fn bounded_envelope(
++    input: &mut impl Read,
++    wire: u64,
++    kind: Kind,
++    limit: u64,
++) -> io::Result<(u8, u64, u64)> {
+     let mut raw = [0; HEADER];
+-    file.read_exact(&mut raw)?;
++    input.read_exact(&mut raw)?;
+     let mut decoded = [0; 8];
+     let mut stored = [0; 8];
+     decoded.copy_from_slice(&raw[8..16]);
+@@ -773,7 +783,7 @@
+         ZSTD if kind != Kind::Blob && stored < decoded => (),
+         _ => return invalid("unsupported or inconsistent loose object codec"),
+     }
+-    if file.metadata()?.len() != stored + HEADER as u64 {
++    if wire != stored + HEADER as u64 {
+         return invalid("object envelope length does not match its file");
+     }
+     Ok((codec, decoded, stored))
+@@ -828,11 +838,22 @@
+     kind: Kind,
+     walk: Option<&mut MetadataWalkDecoder>,
+ ) -> io::Result<MetadataObject> {
++    let wire = file.metadata()?.len();
++    read_metadata_range(file, wire, id, kind, walk)
++}
++
++fn read_metadata_range(
++    reader: &mut impl Read,
++    wire: u64,
++    id: ObjectId,
++    kind: Kind,
++    walk: Option<&mut MetadataWalkDecoder>,
++) -> io::Result<MetadataObject> {
+     if kind == Kind::Blob {
+         return invalid("use the streaming Blob reader for blob content");
+     }
+-    let (codec, decoded, stored) = envelope(file, kind, MAX_METADATA)?;
+-    let data = crate::io::read_bounded(file, stored)?;
++    let (codec, decoded, stored) = bounded_envelope(reader, wire, kind, MAX_METADATA)?;
++    let data = crate::io::read_bounded(reader, stored)?;
+     if data.len() as u64 != stored {
+         return invalid("truncated stored object");
+     }
+@@ -1247,3 +1268,7 @@
+         assert!(target.verify_blob(wrong_id).is_err());
+     }
+ }
++
++#[cfg(all(test, unix))]
++#[path = "pool/metadata_pack_lab.rs"]
++mod metadata_pack_lab;
+--- a/src/verify.rs
++++ b/src/verify.rs
+@@ -462,9 +462,29 @@
+ fn walk_in_pool_checked(
+     pool: &crate::pool::LoosePool,
+     roots: Vec<(Kind, ObjectId)>,
++    visit: impl FnMut(Kind, ObjectId) -> io::Result<()>,
++    check_blob: impl FnMut(ObjectId) -> io::Result<()>,
++    check_commit_tree: impl FnMut(ObjectId, ObjectId) -> io::Result<()>,
++) -> io::Result<VerifiedObjects> {
++    walk_with_metadata_reader(
++        roots,
++        visit,
++        check_blob,
++        check_commit_tree,
++        |id, kind, decoder| pool.get_walk_metadata(id, kind, decoder),
++    )
++}
++
++pub(crate) fn walk_with_metadata_reader(
++    roots: Vec<(Kind, ObjectId)>,
+     mut visit: impl FnMut(Kind, ObjectId) -> io::Result<()>,
+     mut check_blob: impl FnMut(ObjectId) -> io::Result<()>,
+     mut check_commit_tree: impl FnMut(ObjectId, ObjectId) -> io::Result<()>,
++    mut read: impl FnMut(
++        ObjectId,
++        Kind,
++        &mut crate::pool::MetadataWalkDecoder,
++    ) -> io::Result<MetadataObject>,
+ ) -> io::Result<VerifiedObjects> {
+     struct TreeFinish {
+         after: usize,
+@@ -529,10 +549,7 @@
+             count.blobs += 1;
+             continue;
+         }
+-        match pool
+-            .get_walk_metadata(id, kind, &mut decoder)
+-            .map_err(|err| with_object(err, kind, id))?
+-        {
++        match read(id, kind, &mut decoder).map_err(|err| with_object(err, kind, id))? {
+             MetadataObject::Commit(commit) => {
+                 check_commit_tree(id, commit.root)?;
+                 count.commits += 1;
+--- /dev/null
++++ b/src/pool/metadata_pack_lab.rs
+@@ -0,0 +1,331 @@
++//! Physical layout experiment only: never attached to a repository.
++use super::*;
++use crate::{
++    io::{open_regular_nofollow, read_bounded},
++    repository::{Repository, database},
++    verify,
++};
++use std::{
++    collections::BTreeMap,
++    io::{BufWriter, Cursor, SeekFrom},
++    os::unix::fs::{FileExt, MetadataExt},
++    time::Instant,
++};
++
++const LAB_MAGIC: &[u8; 8] = b"RVMETA1\0";
++const LAB_HEADER: u64 = 24;
++const ROW: u64 = 48;
++const MAX_ROWS: usize = 1_000_000;
++const MAX_DATA: u64 = 16 << 30;
++
++struct Entry {
++    id: ObjectId,
++    offset: u64,
++    wire: u32,
++    kind: Kind,
++}
++
++impl Entry {
++    fn encode(&self) -> [u8; ROW as usize] {
++        let mut row = [0; ROW as usize];
++        row[..32].copy_from_slice(&self.id.0);
++        row[32..40].copy_from_slice(&self.offset.to_le_bytes());
++        row[40..44].copy_from_slice(&self.wire.to_le_bytes());
++        row[44] = self.kind as u8;
++        row
++    }
++}
++
++struct MetadataPack {
++    file: File,
++    entries: Vec<Entry>,
++}
++
++impl MetadataPack {
++    fn open(path: &Path) -> io::Result<Self> {
++        let mut file = open_regular_nofollow(path)?;
++        let mut prefix = [0; LAB_HEADER as usize];
++        file.read_exact(&mut prefix)?;
++        if &prefix[..8] != LAB_MAGIC || prefix[12..16] != [0; 4] {
++            return invalid("unrecognized metadata layout");
++        }
++        let count = u32::from_le_bytes(prefix[8..12].try_into().unwrap()) as usize;
++        let data = u64::from_le_bytes(prefix[16..24].try_into().unwrap());
++        if !(1..=MAX_ROWS).contains(&count) || data > MAX_DATA {
++            return invalid("metadata layout exceeds bounds");
++        }
++        let start = LAB_HEADER + data;
++        if file.metadata()?.len() != start + count as u64 * ROW {
++            return invalid("metadata layout file length differs");
++        }
++        file.seek(SeekFrom::Start(start))?;
++        let mut index = std::io::BufReader::new(&mut file);
++        let mut entries = Vec::<Entry>::with_capacity(count);
++        let mut offset = LAB_HEADER;
++        for _ in 0..count {
++            let mut row = [0; ROW as usize];
++            index.read_exact(&mut row)?;
++            let id = ObjectId(row[..32].try_into().unwrap());
++            let observed = u64::from_le_bytes(row[32..40].try_into().unwrap());
++            let wire = u32::from_le_bytes(row[40..44].try_into().unwrap());
++            let kind = Kind::try_from(row[44]).map_err(format_error)?;
++            if kind == Kind::Blob
++                || row[45..] != [0; 3]
++                || entries.last().is_some_and(|prior| prior.id >= id)
++                || observed != offset
++                || !(HEADER as u64..=MAX_METADATA + HEADER as u64).contains(&u64::from(wire))
++                || offset + u64::from(wire) > start
++            {
++                return invalid("metadata layout row is inconsistent");
++            }
++            entries.push(Entry {
++                id,
++                offset,
++                wire,
++                kind,
++            });
++            offset += u64::from(wire);
++        }
++        if offset != start {
++            return invalid("metadata layout does not fill its data extent");
++        }
++        Ok(Self { file, entries })
++    }
++
++    fn get(
++        &self,
++        id: ObjectId,
++        kind: Kind,
++        decoder: &mut MetadataWalkDecoder,
++    ) -> io::Result<MetadataObject> {
++        let pos = self
++            .entries
++            .binary_search_by_key(&id, |entry| entry.id)
++            .map_err(|_| io::Error::new(io::ErrorKind::NotFound, "metadata absent from pack"))?;
++        let entry = &self.entries[pos];
++        if entry.kind != kind {
++            return invalid("metadata layout record has the wrong type");
++        }
++        let wire = u64::from(entry.wire);
++        let mut reader = Range {
++            file: &self.file,
++            at: entry.offset,
++            left: wire,
++        };
++        read_metadata_range(&mut reader, wire, id, kind, Some(decoder))
++    }
++}
++
++struct Range<'a> {
++    file: &'a File,
++    at: u64,
++    left: u64,
++}
++
++impl Read for Range<'_> {
++    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
++        let request = out.len().min(self.left as usize);
++        if request == 0 {
++            return Ok(0);
++        }
++        let n = self.file.read_at(&mut out[..request], self.at)?;
++        self.at += n as u64;
++        self.left -= n as u64;
++        Ok(n)
++    }
++}
++
++fn lab_build(pool: &LoosePool, paths: &BTreeMap<ObjectId, Kind>, out: &Path) -> io::Result<u64> {
++    if !(1..=MAX_ROWS).contains(&paths.len()) {
++        return invalid("metadata layout inventory exceeds bounds");
++    }
++    let parent = out
++        .parent()
++        .ok_or_else(|| io::Error::other("missing parent"))?;
++    let mut tmp = NamedTempFile::new_in(parent)?;
++    let mut entries = Vec::with_capacity(paths.len());
++    let mut offset = LAB_HEADER;
++    let mut decoder = MetadataWalkDecoder::default();
++    {
++        let mut dst = BufWriter::new(tmp.as_file_mut());
++        dst.write_all(&[0; LAB_HEADER as usize])?;
++        for (&id, &kind) in paths {
++            let input = pool.open_object(id)?;
++            let len = input.metadata()?.len();
++            if !(HEADER as u64..=MAX_METADATA + HEADER as u64).contains(&len)
++                || offset - LAB_HEADER + len > MAX_DATA
++            {
++                return invalid("metadata record exceeds layout bounds");
++            }
++            let exact = read_bounded(input, len)?;
++            if exact.len() as u64 != len {
++                return invalid("metadata record changed length");
++            }
++            read_metadata_range(&mut Cursor::new(&exact), len, id, kind, Some(&mut decoder))?;
++            entries.push(Entry {
++                id,
++                offset,
++                wire: len as u32,
++                kind,
++            });
++            dst.write_all(&exact)?;
++            offset += len;
++        }
++        for entry in &entries {
++            dst.write_all(&entry.encode())?;
++        }
++        dst.flush()?;
++    }
++    tmp.as_file_mut().rewind()?;
++    tmp.write_all(LAB_MAGIC)?;
++    tmp.write_all(&(entries.len() as u32).to_le_bytes())?;
++    tmp.write_all(&[0; 4])?;
++    tmp.write_all(&(offset - LAB_HEADER).to_le_bytes())?;
++    tmp.as_file_mut().sync_all()?;
++    let file = tmp.persist_noclobber(out).map_err(|e| e.error)?;
++    sync_dir(parent)?;
++    Ok(file.metadata()?.blocks() * 512)
++}
++
++#[test]
++fn private_metadata_layout_preserves_typed_decode_and_bounds() {
++    let work = tempfile::tempdir().unwrap();
++    let pool = LoosePool::open(work.path()).unwrap();
++    let first = MetadataObject::Tree(Vec::new());
++    let first_id = pool.put_metadata(&first).unwrap();
++    let target = work.path().join("layout");
++    lab_build(&pool, &BTreeMap::from([(first_id, Kind::Tree)]), &target).unwrap();
++    let pack = MetadataPack::open(&target).unwrap();
++    let mut decoder = MetadataWalkDecoder::default();
++    assert_eq!(pack.get(first_id, Kind::Tree, &mut decoder).unwrap(), first);
++    assert_eq!(
++        pack.get(first_id, Kind::Commit, &mut decoder)
++            .unwrap_err()
++            .kind(),
++        io::ErrorKind::InvalidData
++    );
++    assert_eq!(
++        pack.get(ObjectId([0; 32]), Kind::Tree, &mut decoder)
++            .unwrap_err()
++            .kind(),
++        io::ErrorKind::NotFound
++    );
++    assert!(lab_build(&pool, &BTreeMap::from([(first_id, Kind::Tree)]), &target).is_err());
++    let mut shorter = fs::read(&target).unwrap();
++    shorter.pop();
++    fs::write(work.path().join("shorter"), shorter).unwrap();
++    assert!(MetadataPack::open(&work.path().join("shorter")).is_err());
++    assert_eq!(pool.get_metadata(first_id, Kind::Tree).unwrap(), first);
++}
++
++#[test]
++#[ignore = "real exact histories with a validated experimental metadata layer"]
++fn native_metadata_layout_holdout() {
++    let root = std::env::var_os("RAVEL_METADATA_LAYOUT_REPO").unwrap();
++    let scratch = std::env::var_os("RAVEL_METADATA_LAYOUT_SCRATCH").unwrap();
++    let label = std::env::var("RAVEL_METADATA_LAYOUT_LABEL").unwrap();
++    let repo = Repository::open(Path::new(&root)).unwrap();
++    let db = database(&repo.info().root.join(".ravel"), false).unwrap();
++    let (roots, _) = repo.capture_verification_roots(&db, true).unwrap();
++    let pool = repo.pool();
++    let mut exact = BTreeMap::new();
++    let stock = verify::walk_with(&repo, roots.clone(), true, |kind, id| {
++        assert!(exact.insert(id, kind).is_none());
++        Ok(())
++    })
++    .unwrap();
++    let paths: BTreeMap<_, _> = exact
++        .iter()
++        .filter(|&(_, &kind)| kind != Kind::Blob)
++        .map(|(&id, &kind)| (id, kind))
++        .collect();
++    let disposable = tempfile::tempdir_in(Path::new(&scratch)).unwrap();
++    let packed = disposable.path().join("test-layout");
++    let loose_bytes: u64 = paths
++        .keys()
++        .map(|id| pool.open_object(*id).unwrap().metadata().unwrap().blocks() * 512)
++        .sum();
++    let begin = Instant::now();
++    let packed_bytes = lab_build(pool, &paths, &packed).unwrap();
++    let build = begin.elapsed();
++    eprintln!(
++        "metadata-layout-build,{label},{},{loose_bytes},{packed_bytes},{}",
++        paths.len(),
++        build.as_nanos()
++    );
++    let typed = MetadataPack::open(&packed).unwrap();
++    let mut decoder = MetadataWalkDecoder::default();
++    for (&id, &kind) in &paths {
++        assert_eq!(
++            pool.get_walk_metadata(id, kind, &mut decoder).unwrap(),
++            typed.get(id, kind, &mut decoder).unwrap()
++        );
++    }
++    let (&point, &point_kind) = paths.iter().next().unwrap();
++    for shape in ["point", "checked-graph", "deep-graph"] {
++        for pair in 0..8 {
++            for is_packed in if pair % 2 == 0 {
++                [false, true]
++            } else {
++                [true, false]
++            } {
++                let mut inventory = BTreeMap::new();
++                let start = Instant::now();
++                let opened = is_packed.then(|| MetadataPack::open(&packed).unwrap());
++                let mut decode = |id: ObjectId, kind: Kind, decoder: &mut MetadataWalkDecoder| {
++                    if let Some(layout) = &opened {
++                        layout.get(id, kind, decoder)
++                    } else {
++                        pool.get_walk_metadata(id, kind, decoder)
++                    }
++                };
++                if shape == "point" {
++                    let decoded =
++                        decode(point, point_kind, &mut MetadataWalkDecoder::default()).unwrap();
++                    let elapsed = start.elapsed();
++                    assert_eq!(decoded.id().unwrap(), point);
++                    println!(
++                        "metadata-layout-read,{label},{shape},{},{is_packed},{},1",
++                        pair + 1,
++                        elapsed.as_nanos()
++                    );
++                    continue;
++                }
++                let observed = verify::walk_with_metadata_reader(
++                    roots.clone(),
++                    |kind, id| {
++                        inventory.insert(id, kind);
++                        Ok(())
++                    },
++                    |id| {
++                        if shape == "deep-graph" {
++                            pool.verify_blob(id)
++                        } else {
++                            pool.blob_envelope(id)
++                        }
++                    },
++                    |_, _| Ok(()),
++                    &mut decode,
++                )
++                .unwrap();
++                let elapsed = start.elapsed();
++                assert_eq!(inventory, exact);
++                assert_eq!(
++                    (
++                        observed.commits,
++                        observed.trees,
++                        observed.blobs,
++                        observed.tags
++                    ),
++                    (stock.commits, stock.trees, stock.blobs, stock.tags)
++                );
++                println!(
++                    "metadata-layout-read,{label},{shape},{},{is_packed},{},{}",
++                    pair + 1,
++                    elapsed.as_nanos(),
++                    inventory.len()
++                );
++            }
++        }
++    }
++}
+--- /dev/null
++++ b/scripts/native-metadata-layout-holdout.sh
+@@ -0,0 +1,43 @@
++#!/usr/bin/env bash
++# Run after applying the native metadata lab patch to its exact parent.
++set -euo pipefail
++if [[ $# != 4 ]]; then
++  echo 'Usage: bash scripts/native-metadata-layout-holdout.sh BASELINE_RAVEL RAVEL_GIT RIPGREP_GIT EXT4_SCRATCH' >&2
++  exit 2
++fi
++tool=$(realpath -- "$1")
++ravel=$(realpath -- "$2")
++ripgrep=$(realpath -- "$3")
++scratch=$(realpath -- "$4")
++cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
++cargo test --locked --all-features --release --lib private_metadata_layout_preserves_typed_decode_and_bounds -- --nocapture
++box=$(mktemp -d "$scratch/native-metadata-layout.XXXXXX")
++trap 'rm -rf -- "$box"' EXIT
++export RAVEL_METADATA_LAYOUT_SCRATCH="$box"
++for label in ravel ripgrep tiny; do
++  input="$box/$label.input"
++  native="$box/$label.native"
++  case "$label" in
++    tiny)
++      mkdir "$native"
++      "$tool" --at "$native" init
++      printf 'fixture\n' >"$native/one"
++      "$tool" --at "$native" add one
++      "$tool" --at "$native" commit -m tiny --author-name Fixture --author-email fixture@example.test
++      ;;
++    ravel)
++      git clone -q --bare --single-branch --no-local --no-tags -b develop "$ravel" "$input"
++      git -C "$input" update-ref refs/heads/develop 71018a3e02d402313719e7084872696acadbfc46275ba58c91722aa4f68102f9
++      "$tool" --at "$box" git import "$input" --branch develop --into "$native"
++      ;;
++    ripgrep)
++      git clone -q --bare --single-branch --no-local --no-tags -b compat-holdout "$ripgrep" "$input"
++      git -C "$input" update-ref refs/heads/compat-holdout 4ee6dbe422f05025a26388a8a863ba4b99e43bb7
++      "$tool" --at "$box" git import "$input" --branch compat-holdout --into "$native"
++      ;;
++  esac
++  "$tool" --at "$native" verify --deep
++  RAVEL_METADATA_LAYOUT_REPO="$native" RAVEL_METADATA_LAYOUT_LABEL="$label" \
++    cargo test --locked --all-features --release --lib native_metadata_layout_holdout -- --ignored --nocapture
++  rm -rf -- "$native" "$input"
++done

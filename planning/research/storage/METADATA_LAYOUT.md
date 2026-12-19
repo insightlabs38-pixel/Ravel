@@ -48,3 +48,33 @@ Use Ravel `develop` at `71018a3e02d402313719e7084872696acadbfc46275ba58c91722aa4
 or the already qualified ripgrep `4ee6dbe422f05025a26388a8a863ba4b99e43bb7`
 on a branch in a private donor. Use label `tiny` for the generated
 control. Binary is the exact v16 full Linux build `a977bce`.
+
+## Native verification trial
+
+A private single-file pack included all index bytes and validated its
+sorted typed locators and record extents on **every** opened sample.
+Each lookup ran the same Ravel typed decoder, canonical identity and
+graph checks as loose storage. Native Blob reads stayed on the same
+pool and were either envelope checks or full deep reads on both arms.
+Every decoded Tree/Commit and exact typed graph inventory matched.
+This test did not attach a pack to any repository.
+
+| Eight alternating ext4 pairs | Ravel loose → grouped | ripgrep loose → grouped |
+| --- | ---: | ---: |
+| One fresh point, page cache warm | 15.4 → 57.4 µs | 15.8 → 32.3 µs |
+| Full graph, checking Blob envelopes | 39.85 → 30.44 ms (8/8) | 9.05 → 5.74 ms (7/8) |
+| Full graph, streaming and verifying Blobs | 67.33 → 57.51 ms (8/8) | 14.49 → 11.30 ms (8/8) |
+
+The native packs retained 2,764,800 B for Ravel and 454,656 B for
+ripgrep including headers and indexes, versus 10,387,456 B and
+3,514,368 B loose. Private builds took 29.9 ms and 14.7 ms, respectively.
+The two-record control has quantized disk allocation and is not a
+basis for choosing a new default. [144 native rows](METADATA_PACK_NATIVE_EXT4.csv)
+include all original pairs. [Build counts](METADATA_PACK_NATIVE_BUILD.csv).
+
+The replayable [optimized native trial](METADATA_PACK_NATIVE_EXPERIMENT.patch)
+applies to `d2e194e538bd220570b7dbb6e30fef7748c1ed685cda7585d09c61cdca24d5f3`.
+Run the patched `scripts/native-metadata-layout-holdout.sh` with the
+exact earlier CLI, both local Git donors and a private ext4 scratch
+directory. The results justify a separately fenced, fresh-receiver
+trial; they do not yet establish clone performance or platform parity.

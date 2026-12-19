@@ -1,0 +1,4 @@
+fixture,metadata_records,loose_allocated_bytes,grouped_allocated_bytes,group_build_wall_ns
+ravel,2400,10387456,2764800,29876997
+ripgrep,858,3514368,454656,14691275
+tiny,2,8192,4096,1532793
