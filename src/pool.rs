@@ -1,6 +1,6 @@
 use crate::{
     format::{Kind, MetadataObject, payload_id},
-    object::{BLOB_KIND, ObjectId, blob_hasher},
+    object::{BLOB_KIND, ObjectId, blob_hasher, blob_id},
 };
 use std::{
     fs::{self, File},
@@ -12,6 +12,7 @@ use tempfile::NamedTempFile;
 const HEADER: usize = 24;
 const PHYSICAL_VERSION: u16 = 1;
 const MAX_BLOB: u64 = 1 << 40;
+const SMALL_BLOB: usize = 4096;
 const MAX_METADATA: u64 = 64 << 20;
 const RAW: u8 = 0;
 const ZSTD: u8 = 1;
@@ -42,6 +43,9 @@ impl LoosePool {
     /// Stream a raw Blob, verify the bytes written, and publish without replacing.
     pub fn put_blob(&self, mut source: impl Read, len: u64) -> io::Result<ObjectId> {
         limit(len)?;
+        if len <= SMALL_BLOB as u64 {
+            return self.put_small_blob(&mut source, len as usize);
+        }
         let mut staging = NamedTempFile::new_in(&self.objects)?;
         staging.write_all(&header(BLOB_KIND, RAW, len, len))?;
         let id = copy_hashed(&mut source, staging.as_file_mut(), len)?;
@@ -49,6 +53,39 @@ impl LoosePool {
         staging.as_file_mut().rewind()?;
         verify_blob_bytes(staging.as_file_mut(), id, &mut io::sink())?;
         self.publish(staging, id, Kind::Blob)?;
+        Ok(id)
+    }
+
+    fn put_small_blob(&self, source: &mut impl Read, len: usize) -> io::Result<ObjectId> {
+        let mut buffer = [0; SMALL_BLOB];
+        let data = &mut buffer[..len];
+        source.read_exact(data)?;
+        require_eof(source)?;
+        let id = blob_id(data);
+        let (shard, path) = self.location(id);
+        match fs::symlink_metadata(&path) {
+            Ok(meta) => {
+                if !meta.is_file() || !fs::symlink_metadata(&shard)?.is_dir() {
+                    return invalid("object location is not an ordinary directory and file");
+                }
+                verify_blob_bytes(&mut File::open(&path)?, id, &mut io::sink())?;
+                // A cooperating writer may have linked the verified file
+                // but not yet synced its shard. Preserve the durable return
+                // contract before letting this caller publish a reference.
+                sync_dir(&shard)?;
+                return Ok(id);
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        let len = len as u64;
+        let mut staging = NamedTempFile::new_in(&self.objects)?;
+        staging.write_all(&header(BLOB_KIND, RAW, len, len))?;
+        staging.write_all(data)?;
+        staging.as_file_mut().sync_all()?;
+        staging.as_file_mut().rewind()?;
+        verify_blob_bytes(staging.as_file_mut(), id, &mut io::sink())?;
+        self.publish_at(staging, id, Kind::Blob, &shard, &path)?;
         Ok(id)
     }
 
@@ -117,9 +154,20 @@ impl LoosePool {
 
     fn publish(&self, staging: NamedTempFile, id: ObjectId, kind: Kind) -> io::Result<()> {
         let (shard, path) = self.location(id);
-        ensure_directory(&shard)?;
+        self.publish_at(staging, id, kind, &shard, &path)
+    }
+
+    fn publish_at(
+        &self,
+        staging: NamedTempFile,
+        id: ObjectId,
+        kind: Kind,
+        shard: &Path,
+        path: &Path,
+    ) -> io::Result<()> {
+        ensure_directory(shard)?;
         sync_dir(&self.objects)?;
-        match staging.persist_noclobber(&path) {
+        match staging.persist_noclobber(path) {
             Ok(_) => (),
             Err(e) if e.error.kind() == io::ErrorKind::AlreadyExists => {
                 if kind == Kind::Blob {
@@ -130,7 +178,7 @@ impl LoosePool {
             }
             Err(e) => return Err(e.error),
         }
-        sync_dir(&shard)
+        sync_dir(shard)
     }
 
     fn open_object(&self, id: ObjectId) -> io::Result<File> {
@@ -258,15 +306,20 @@ pub(crate) fn copy_hashed(
         dst.write_all(&buffer[..take])?;
         left -= take as u64;
     }
+    require_eof(source)?;
+    Ok(ObjectId(*hash.finalize().as_bytes()))
+}
+
+fn require_eof(source: &mut impl Read) -> io::Result<()> {
+    let mut byte = [0];
     loop {
-        match source.read(&mut buffer[..1]) {
-            Ok(0) => break,
+        match source.read(&mut byte) {
+            Ok(0) => return Ok(()),
             Ok(_) => return invalid("blob input contains undeclared trailing bytes"),
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) => return Err(e),
         }
     }
-    Ok(ObjectId(*hash.finalize().as_bytes()))
 }
 
 #[cfg(unix)]

@@ -1,3 +1,4 @@
+# Qualification point: shared pools and bounded duplicate-object staging.
 # Qualification point: portable Project Snapshot archives and restore.
 # Qualification point: pinned Project source through static deployment.
 # Qualification point: composed multi-repository Project workspaces.
