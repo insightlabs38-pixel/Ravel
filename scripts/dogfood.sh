@@ -76,6 +76,9 @@ printf '%s\n' '<p>coordinated assets revision</p>' >"$assets/footer"
 test "$("$binary" --json --at "$project" project change-set diff coordinated | json_path review.paths)" = 2
 
 proposal="$("$binary" --json --at "$project" project change-set prepare coordinated | json_path change_set.operation)"
+impact="$("$binary" --json --at "$project" pipeline impact pipeline.toml --proposal "$proposal" --component app)"
+test "$(json_path impact.baseline <<<"$impact")" = "$baseline"
+test "$(json_path executed <<<"$impact")" = False
 printf '%s\n' '<h1>uncommitted working edit</h1>' > "$app/page"
 "$binary" --at "$app" git export --from "$app_base" --branch handoff --into "$home/handoff.git" >/dev/null
 test "$("$binary" --json git check "$home/handoff.git" --branch handoff --scratch "$home" | json_path check.exact_ref_roundtrip)" = True

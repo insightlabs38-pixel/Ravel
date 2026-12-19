@@ -390,3 +390,122 @@ fn very_wide_changed_region_falls_back_instead_of_truncating_the_decision() {
         Some("complete path impact could not be proven")
     );
 }
+
+#[test]
+fn prepared_project_impact_uses_the_recorded_parent_and_never_creates_evidence() {
+    let t = tempfile::tempdir().unwrap();
+    let app = Repository::initialize(&child(t.path(), "app")).unwrap();
+    let lib = Repository::initialize(&child(t.path(), "lib")).unwrap();
+    let definition = PIPELINE.replace("inputs=['APP']", "inputs=['libraries/lib/f']");
+    commit(&app, &[("pipeline.toml", &definition)]);
+    commit(&lib, &[("f", "initial")]);
+    let dir = child(t.path(), "project");
+    let project = Project::initialize(&dir, "proposal-impact").unwrap();
+    for (name, mount, repo) in [("app", "app", &app), ("lib", "libraries/lib", &lib)] {
+        project
+            .add_component(
+                repo,
+                ComponentSpec {
+                    name: name.into(),
+                    mount: mount.into(),
+                    role: "source".into(),
+                    requires: Vec::new(),
+                },
+            )
+            .unwrap();
+    }
+    let main = "main".parse().unwrap();
+    let path = "pipeline.toml".parse().unwrap();
+    let prepared = project
+        .prepare_snapshot(&main, None, &BTreeMap::new())
+        .unwrap();
+    let initial = project
+        .proposal_pipeline_impact(prepared.operation, "app", &path)
+        .unwrap();
+    assert!(initial.full);
+    assert_eq!(
+        initial.fallback,
+        Some("initial proposal has no baseline Snapshot")
+    );
+    let base = project.resume_snapshot(prepared.operation).unwrap();
+    assert!(
+        project
+            .proposal_pipeline_impact(prepared.operation, "app", &path)
+            .is_err()
+    );
+
+    let lib_pin = commit(&lib, &[("f", "proposal")]);
+    let request = project
+        .prepare_snapshot(
+            &main,
+            Some(base.id),
+            &BTreeMap::from([("lib".into(), Revision::Commit(lib_pin))]),
+        )
+        .unwrap();
+    let operation = request.operation.to_string();
+    let cli = |arguments: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_ravel"))
+            .args(["--json", "--at"])
+            .arg(&dir)
+            .args([
+                "pipeline",
+                "impact",
+                "pipeline.toml",
+                "--proposal",
+                &operation,
+                "--component",
+                "app",
+            ])
+            .args(arguments)
+            .output()
+            .unwrap()
+    };
+    let old = cli(&[]);
+    assert!(
+        old.status.success(),
+        "{}",
+        String::from_utf8_lossy(&old.stderr)
+    );
+    let view: serde_json::Value = serde_json::from_slice(&old.stdout).unwrap();
+    assert_eq!(view["executed"], false);
+    assert_eq!(view["impact"]["baseline"], base.id.to_string());
+    assert_eq!(view["impact"]["target"], request.snapshot.id.to_string());
+    assert_eq!(
+        view["impact"]["changed_regions"],
+        serde_json::json!(["libraries/lib/f"])
+    );
+    let why = project
+        .proposal_pipeline_impact(request.operation, "app", &path)
+        .unwrap();
+    assert!(reasons(&why)["app"].1);
+    assert!(!reasons(&why)["other"].1);
+    assert!(!cli(&["--baseline", &base.id.to_string()]).status.success());
+
+    let changed = commit(
+        &app,
+        &[("pipeline.toml", &format!("{definition}\n# changed\n"))],
+    );
+    let newer = project
+        .prepare_snapshot(
+            &main,
+            Some(base.id),
+            &BTreeMap::from([("app".into(), Revision::Commit(changed))]),
+        )
+        .unwrap();
+    let fallback = project
+        .proposal_pipeline_impact(newer.operation, "app", &path)
+        .unwrap();
+    assert!(fallback.full);
+    assert_eq!(
+        fallback.fallback,
+        Some("pipeline definition changed or is unavailable at baseline")
+    );
+    let published = project.resume_snapshot(newer.operation).unwrap();
+    assert_ne!(published.id, base.id);
+    fs::write(lib.info().root.join("f"), "dirty").unwrap();
+    assert_eq!(cli(&[]).stdout, old.stdout);
+    assert_eq!(project.snapshot_ref(&main).unwrap(), Some(published.id));
+    assert!(!dir.join(".ravel-project/runtime").exists());
+    assert!(project.abort_snapshot(request.operation).unwrap());
+    assert!(!cli(&[]).status.success());
+}

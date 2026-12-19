@@ -23,8 +23,13 @@ pub(super) enum PipelineCommand {
     Impact {
         #[command(flatten)]
         source: SourceArgs,
-        #[arg(long)]
-        baseline: String,
+        /// Required for published sources; a prepared proposal always uses its recorded parent.
+        #[arg(
+            long,
+            conflicts_with = "proposal",
+            required_unless_present = "proposal"
+        )]
+        baseline: Option<String>,
     },
     /// Run exact pinned source with an explicitly authorized provider.
     Run {
@@ -326,13 +331,29 @@ pub(super) fn run(cli: &crate::Cli, c: &PipelineCommand) -> io::Result<()> {
             }
         }
         PipelineCommand::Impact { source, baseline } => {
-            if source.proposal.is_some() {
-                return Err(bad(
-                    "impact currently compares published Snapshots or repository revisions",
-                ));
-            }
-            let mode = Source::context(cli, source.snapshot.is_some())?;
-            let decision = mode.impact(source, baseline, None)?;
+            let mode =
+                Source::context(cli, source.snapshot.is_some() || source.proposal.is_some())?;
+            let decision = if let Some(operation) = source.proposal {
+                let Source::Project(project) = mode else {
+                    return Err(bad("proposal impact requires a Project"));
+                };
+                project.proposal_pipeline_impact(
+                    operation,
+                    source
+                        .component
+                        .as_deref()
+                        .ok_or_else(|| bad("proposal impact needs a component"))?,
+                    &source.path,
+                )?
+            } else {
+                mode.impact(
+                    source,
+                    baseline
+                        .as_deref()
+                        .ok_or_else(|| bad("impact requires an exact baseline"))?,
+                    None,
+                )?
+            };
             let mut out = io::stdout().lock();
             if cli.json {
                 writeln!(

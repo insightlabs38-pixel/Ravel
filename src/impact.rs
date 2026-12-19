@@ -9,10 +9,12 @@ use crate::{
     project::Project,
     repository::Repository,
     selector::Revision,
-    snapshots::{SnapshotSelector, bound_repository},
+    snapshot_identity::Snapshot,
+    snapshots::{SnapshotPhase, SnapshotSelector, bound_repository},
 };
 use serde::Serialize;
 use std::{cmp::Ordering, collections::BTreeMap, io};
+use uuid::Uuid;
 
 const TREE_ENTRY_BUDGET: usize = 100_000;
 const REGION_BUDGET: usize = 4096;
@@ -120,21 +122,71 @@ impl Project {
                 "baseline Snapshot is not a provable ancestor",
             ));
         }
-        if !self
-            .pipeline_from_snapshot(&base, component, path)
-            .is_ok_and(|earlier| earlier.config == plan.config)
-        {
+        Ok(self.pinned_project_impact(&target, &base, &plan, component, path))
+    }
+
+    /// Explain the exact prepared proposal against its recorded parent.
+    /// This never marks a Run successful or changes proposal state.
+    pub fn proposal_pipeline_impact(
+        &self,
+        operation: Uuid,
+        component: &str,
+        path: &RepoPath,
+    ) -> io::Result<Impact> {
+        let intent = self
+            .snapshot_intent(operation)?
+            .filter(|intent| intent.phase == SnapshotPhase::Prepared)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Snapshot proposal must be prepared",
+                )
+            })?;
+        let plan = self.pipeline_from_snapshot(&intent.snapshot, component, path)?;
+        let Some(old) = intent.expected else {
             return Ok(full(
                 &plan,
+                None,
+                "initial proposal has no baseline Snapshot",
+            ));
+        };
+        let Ok(Some(base)) = self.snapshot(old) else {
+            return Ok(full(
+                &plan,
+                Some(old),
+                "proposal baseline Snapshot unavailable",
+            ));
+        };
+        if base.manifest != intent.snapshot.manifest {
+            return Ok(full(&plan, Some(old), "Project composition changed"));
+        }
+        Ok(self.pinned_project_impact(&intent.snapshot, &base, &plan, component, path))
+    }
+
+    fn pinned_project_impact(
+        &self,
+        target: &Snapshot,
+        base: &Snapshot,
+        plan: &PipelinePlan,
+        component: &str,
+        path: &RepoPath,
+    ) -> Impact {
+        let base_id = Some(base.id);
+        if !self
+            .pipeline_from_snapshot(base, component, path)
+            .is_ok_and(|earlier| earlier.config == plan.config)
+        {
+            return full(
+                plan,
                 base_id,
                 "pipeline definition changed or is unavailable at baseline",
-            ));
+            );
         }
         let Ok(manifest) = self.snapshot_manifest(target.manifest) else {
-            return Ok(full(&plan, base_id, "Project manifest could not be reread"));
+            return full(plan, base_id, "Project manifest could not be reread");
         };
         let Ok(local) = self.connection().and_then(|c| crate::project::bindings(&c)) else {
-            return Ok(full(&plan, base_id, "Project bindings could not be read"));
+            return full(plan, base_id, "Project bindings could not be read");
         };
         let mut changes = Changes::default();
         for ((component, older), newer) in manifest
@@ -157,14 +209,14 @@ impl Project {
                 changes.between(&repo, &component.mount, older.tree, newer.tree, 0)
             })();
             if result.is_err() {
-                return Ok(full(
-                    &plan,
+                return full(
+                    plan,
                     base_id,
                     "complete Project path impact could not be proven",
-                ));
+                );
             }
         }
-        Ok(select(&plan, base.id, changes.regions))
+        select(plan, base.id, changes.regions)
     }
 }
 
