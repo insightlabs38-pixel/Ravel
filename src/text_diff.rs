@@ -9,6 +9,8 @@ const MAX_EDITS: usize = 4_096;
 const SPARSE_DISTANCE: usize = 128;
 const SPARSE_WIDTH: usize = 2 * SPARSE_DISTANCE + 3;
 const SPARSE_STEPS: usize = 1_000_000;
+const STAT_PROBE_DISTANCE: usize = 16;
+const STAT_PROBE_MIN_CELLS: usize = 65_536;
 
 #[derive(Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -108,8 +110,33 @@ fn line_comparison<const SPARSE_REVIEW: bool>(
         .collect();
     let (a, b) = ids.split_at(old.len());
     if cells > MATRIX_CELLS {
-        return sparse_edits((a, b), (old, new), prefix, include_edits)
-            .unwrap_or_else(|| fallback(TextKind::Omitted));
+        return sparse_edits(
+            (a, b),
+            (old, new),
+            prefix,
+            include_edits,
+            SPARSE_DISTANCE,
+            SPARSE_STEPS,
+        )
+        .unwrap_or_else(|| fallback(TextKind::Omitted));
+    }
+    if SPARSE_REVIEW
+        && !include_edits
+        && cells >= STAT_PROBE_MIN_CELLS
+        && a.len().abs_diff(b.len()) <= STAT_PROBE_DISTANCE
+    {
+        // Stats need only the shortest distance, not the original matrix
+        // script order. Keep failed probes cheap on dense edits.
+        if let Some(stats) = sparse_edits(
+            (a, b),
+            (old, new),
+            prefix,
+            false,
+            STAT_PROBE_DISTANCE,
+            cells / 8,
+        ) {
+            return stats;
+        }
     }
     let mut table = vec![0u32; cells];
     if !a.is_empty() && !b.is_empty() {
@@ -180,6 +207,8 @@ fn sparse_edits(
     (old_lines, new_lines): (&[&str], &[&str]),
     prefix: usize,
     patch: bool,
+    max_distance: usize,
+    max_steps: usize,
 ) -> Option<TextDiff> {
     let n = old_ids.len() as i32;
     let m = new_ids.len() as i32;
@@ -195,6 +224,9 @@ fn sparse_edits(
         first += 1;
         work += 1;
     }
+    if work > max_steps {
+        return None;
+    }
     previous[slot(0)] = first;
     if first == n && first == m {
         return Some(TextDiff {
@@ -206,7 +238,7 @@ fn sparse_edits(
         });
     }
     let valid = |x, y| (0..=n).contains(&x) && (0..=m).contains(&y);
-    for distance in 1..=SPARSE_DISTANCE as i32 {
+    for distance in 1..=max_distance.min(SPARSE_DISTANCE) as i32 {
         let mut current = [-1; SPARSE_WIDTH];
         let mut steps = [SparseStep::default(); SPARSE_WIDTH];
         let mut solved = false;
@@ -226,7 +258,7 @@ fn sparse_edits(
             steps[slot(diagonal)] = SparseStep { x, y, inserted };
             loop {
                 work += 1;
-                if work > SPARSE_STEPS {
+                if work > max_steps {
                     return None;
                 }
                 if x == n || y == m || old_ids[x as usize] != new_ids[y as usize] {
@@ -392,12 +424,82 @@ mod sparse_tests {
             let before = a_lines.concat();
             let after = b_lines.concat();
             let baseline = compare_lines(Some(before.as_bytes()), Some(after.as_bytes()), true);
-            let sparse = sparse_edits((&a, &b), (&a_lines, &b_lines), 0, true).unwrap();
+            let sparse = sparse_edits(
+                (&a, &b),
+                (&a_lines, &b_lines),
+                0,
+                true,
+                SPARSE_DISTANCE,
+                SPARSE_STEPS,
+            )
+            .unwrap();
             assert_eq!(
                 (baseline.inserted, baseline.deleted),
                 (sparse.inserted, sparse.deleted)
             );
             check_application(&a_lines, &b_lines, &sparse);
+        }
+    }
+}
+
+#[cfg(test)]
+mod stat_probe_tests {
+    use super::*;
+    use std::{hint::black_box, time::Instant};
+
+    fn sample(dense: bool) -> (Vec<u8>, Vec<u8>) {
+        let old: Vec<_> = (0..720).map(|n| format!("old-{n:04}\n")).collect();
+        let mut new = old.clone();
+        if dense {
+            for (n, line) in new.iter_mut().enumerate() {
+                *line = format!("dense-{n:04}\n");
+            }
+        } else {
+            new[5] = "changed at left\n".into();
+            new[710] = "changed at right\n".into();
+        }
+        (old.concat().into_bytes(), new.concat().into_bytes())
+    }
+
+    #[test]
+    fn brief_stat_probe_keeps_exact_sparse_and_dense_matrix_results() {
+        for dense in [false, true] {
+            let (a, b) = sample(dense);
+            let expected = compare_lines(Some(&a), Some(&b), false);
+            let result = compare_review_lines(Some(&a), Some(&b), false);
+            assert_eq!(result, expected);
+            assert_eq!(result.inserted, Some(if dense { 720 } else { 2 }));
+            assert_eq!(result.deleted, result.inserted);
+            assert!(result.edits.is_empty() && !result.edits_omitted);
+        }
+    }
+
+    #[test]
+    #[ignore = "bounded stats probe A/B holdout"]
+    fn stat_probe_comparison() {
+        for dense in [false, true] {
+            let (a, b) = sample(dense);
+            let expected = compare_lines(Some(&a), Some(&b), false);
+            for n in 0..8 {
+                let time = |stock: bool| {
+                    let start = Instant::now();
+                    let result = black_box(if stock {
+                        compare_lines(Some(&a), Some(&b), false)
+                    } else {
+                        compare_review_lines(Some(&a), Some(&b), false)
+                    });
+                    let elapsed = start.elapsed().as_micros();
+                    assert_eq!(result, expected);
+                    elapsed
+                };
+                let (a, b) = if n % 2 == 0 {
+                    (time(true), time(false))
+                } else {
+                    let b = time(false);
+                    (time(true), b)
+                };
+                println!("{dense},{n},{a},{b}");
+            }
         }
     }
 }
