@@ -5,8 +5,9 @@ use crate::{
     format::Kind,
     history::load_commit,
     object::ObjectId,
+    path::RepoPath,
     project::{METADATA, ManifestVersion, Project},
-    project_manifest::Manifest,
+    project_manifest::{Component, Manifest},
     refs::BranchName,
     repository::Repository,
     snapshot_identity::{Pin, Snapshot},
@@ -742,17 +743,29 @@ pub struct RemoteWorkspaceSelection<'a> {
     pub expect_snapshot: Option<ObjectId>,
 }
 
+pub(crate) enum BankWorkspaceScope<'a> {
+    Components(&'a RemoteWorkspaceSelection<'a>),
+    Paths(&'a [RepoPath]),
+}
+
 pub(crate) struct SelectedBankWorkspace {
     project: Uuid,
     snapshot: ObjectId,
     content: ObjectId,
-    components: Vec<(String, SelectedComponent)>,
+    selected_paths: Vec<String>,
+    components: Vec<BankWorkspaceMount>,
+}
+
+struct BankWorkspaceMount {
+    mount: String,
+    component: SelectedComponent,
+    paths: Option<Vec<RepoPath>>,
 }
 
 impl SelectedBankWorkspace {
     #[cfg(feature = "s3")]
-    pub(crate) fn has_peer_mounts(&self) -> bool {
-        self.components.len() > 1
+    pub(crate) fn can_share_full_outputs(&self) -> bool {
+        self.selected_paths.is_empty() && self.components.len() > 1
     }
 }
 
@@ -763,6 +776,8 @@ pub struct RemoteWorkspaceExport {
     pub source_content: String,
     pub scope: &'static str,
     pub components: Vec<RemoteWorkspaceExportComponent>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub selected_paths: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -776,14 +791,8 @@ pub(crate) fn select_banked_workspace(
     header: &[u8],
     project: Uuid,
     snapshot: ObjectId,
-    request: &RemoteWorkspaceSelection<'_>,
+    scope: BankWorkspaceScope<'_>,
 ) -> io::Result<SelectedBankWorkspace> {
-    if request.components.is_empty() || request.components.len() > 1024 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "select 1–1024 Project components",
-        ));
-    }
     let input = checked_bank_header(header, project, snapshot)?;
     let head = input.head()?;
     let manifest = input
@@ -791,9 +800,66 @@ pub(crate) fn select_banked_workspace(
         .get(&head.manifest)
         .ok_or_else(|| invalid("Project bank lacks its current manifest"))?;
     let rows = &manifest.manifest.components;
+    let pins: BTreeMap<_, _> = head.pins.iter().map(|pin| (pin.component, pin)).collect();
+    let mut selected_paths = Vec::new();
+    let pending = match scope {
+        BankWorkspaceScope::Components(request) => select_workspace_components(rows, request)?
+            .into_iter()
+            .map(|row| (row, None))
+            .collect(),
+        BankWorkspaceScope::Paths(paths) => {
+            select_workspace_paths(rows, paths, &mut selected_paths)?
+        }
+    };
+    let mut components = pending
+        .into_iter()
+        .map(|(row, paths)| {
+            let pin = pins
+                .get(&row.id)
+                .ok_or_else(|| invalid("Project bank workspace component has no pin"))?;
+            if pin.repository != row.repository {
+                return Err(invalid(
+                    "Project bank workspace repository disagrees with pin",
+                ));
+            }
+            Ok(BankWorkspaceMount {
+                mount: row.mount.clone(),
+                component: SelectedComponent {
+                    project,
+                    snapshot,
+                    component: row.id,
+                    name: row.name.clone(),
+                    repository: row.repository,
+                    commit: pin.commit,
+                    tree: pin.tree,
+                    requires: Vec::new(),
+                },
+                paths,
+            })
+        })
+        .collect::<io::Result<Vec<_>>>()?;
+    components.sort_unstable_by(|a, b| a.mount.cmp(&b.mount));
+    Ok(SelectedBankWorkspace {
+        project,
+        snapshot,
+        content: head.content,
+        selected_paths,
+        components,
+    })
+}
+
+fn select_workspace_components<'a>(
+    rows: &'a [Component],
+    request: &RemoteWorkspaceSelection<'_>,
+) -> io::Result<Vec<&'a Component>> {
+    if !(1..=1024).contains(&request.components.len()) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "select 1–1024 Project components",
+        ));
+    }
     let by_name: BTreeMap<_, _> = rows.iter().map(|row| (row.name.as_str(), row)).collect();
     let by_id: BTreeMap<_, _> = rows.iter().map(|row| (row.id, row)).collect();
-    let pins: BTreeMap<_, _> = head.pins.iter().map(|pin| (pin.component, pin)).collect();
     let mut chosen = BTreeSet::new();
     let mut pending = Vec::new();
     for name in request.components {
@@ -839,47 +905,86 @@ pub(crate) fn select_banked_workspace(
             i += 1;
         }
     }
-    let mut components = pending
-        .into_iter()
-        .map(|row| {
-            let pin = pins
-                .get(&row.id)
-                .ok_or_else(|| invalid("Project bank workspace component has no pin"))?;
-            if pin.repository != row.repository {
-                return Err(invalid(
-                    "Project bank workspace repository disagrees with pin",
+    Ok(pending)
+}
+
+type WorkspacePathPlan<'a> = Vec<(&'a Component, Option<Vec<RepoPath>>)>;
+
+fn select_workspace_paths<'a>(
+    rows: &'a [Component],
+    paths: &[RepoPath],
+    selected_paths: &mut Vec<String>,
+) -> io::Result<WorkspacePathPlan<'a>> {
+    if !(1..=1024).contains(&paths.len()) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "select 1–1024 exact Project paths",
+        ));
+    }
+    let exact: BTreeSet<_> = paths.iter().map(RepoPath::as_str).collect();
+    if exact.len() != paths.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Project workspace repeats a selected path",
+        ));
+    }
+    // A Project manifest requires nonoverlapping mounts. Walk only the
+    // supplied path prefixes against the exact mount names, not payloads.
+    let mounts: BTreeMap<_, _> = rows.iter().map(|row| (row.mount.as_str(), row)).collect();
+    let mut scoped = BTreeMap::new();
+    for path in exact {
+        let (row, relative) = if let Some(row) = mounts.get(path) {
+            (*row, None)
+        } else {
+            path.rmatch_indices('/')
+                .find_map(|(cut, _)| {
+                    mounts
+                        .get(&path[..cut])
+                        .map(|row| (*row, Some(&path[cut + 1..])))
+                })
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::NotFound,
+                        format!("selected Project path {path:?} is outside every exact mount"),
+                    )
+                })?
+        };
+        match (scoped.entry(row.id), relative) {
+            (Entry::Vacant(slot), relative) => {
+                let paths = relative
+                    .map(|p| p.parse().map(|p| vec![p]))
+                    .transpose()
+                    .map_err(io::Error::other)?;
+                slot.insert((row, paths));
+            }
+            (Entry::Occupied(mut slot), Some(relative)) if slot.get().1.is_some() => {
+                let path = relative.parse().map_err(io::Error::other)?;
+                slot.get_mut()
+                    .1
+                    .as_mut()
+                    .expect("narrow selection")
+                    .push(path);
+            }
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "choose a whole Project mount or paths within it, not both",
                 ));
             }
-            // This is an export, not a retained native repository or a release-plan
-            // receipt. Dependencies have already been resolved into the selected set.
-            Ok((
-                row.mount.clone(),
-                SelectedComponent {
-                    project,
-                    snapshot,
-                    component: row.id,
-                    name: row.name.clone(),
-                    repository: row.repository,
-                    commit: pin.commit,
-                    tree: pin.tree,
-                    requires: Vec::new(),
-                },
-            ))
-        })
-        .collect::<io::Result<Vec<_>>>()?;
-    components.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-    Ok(SelectedBankWorkspace {
-        project,
-        snapshot,
-        content: head.content,
-        components,
-    })
+        }
+        selected_paths.push(path.to_owned());
+    }
+    Ok(scoped.into_values().collect())
 }
 
 pub(crate) fn export_banked_workspace(
     selected: SelectedBankWorkspace,
     into: &Path,
-    mut populate: impl FnMut(SelectedComponent, &Path) -> io::Result<ComponentPathExport>,
+    mut populate: impl FnMut(
+        SelectedComponent,
+        Option<&[RepoPath]>,
+        &Path,
+    ) -> io::Result<ComponentPathExport>,
 ) -> io::Result<RemoteWorkspaceExport> {
     if !cfg!(any(target_os = "linux", target_os = "macos", windows)) {
         return Err(io::Error::new(
@@ -893,13 +998,18 @@ pub(crate) fn export_banked_workspace(
         |stage| {
             #[cfg(unix)]
             let mut mount_parents = BTreeSet::new();
-            for (mount, component) in selected.components {
+            for BankWorkspaceMount {
+                mount,
+                component,
+                paths,
+            } in selected.components
+            {
                 let destination = stage.join(&mount);
                 let parent = destination
                     .parent()
                     .ok_or_else(|| invalid("missing workspace mount parent"))?;
                 fs::create_dir_all(parent)?;
-                let selection = populate(component, &destination)?;
+                let selection = populate(component, paths.as_deref(), &destination)?;
                 #[cfg(unix)]
                 mount_parents.extend(
                     parent
@@ -927,8 +1037,13 @@ pub(crate) fn export_banked_workspace(
         project: selected.project,
         snapshot: selected.snapshot.to_string(),
         source_content: selected.content.to_string(),
-        scope: "verified_working_export",
+        scope: if selected.selected_paths.is_empty() {
+            "verified_working_export"
+        } else {
+            "verified_working_path_export"
+        },
         components: exported,
+        selected_paths: selected.selected_paths,
     })
 }
 

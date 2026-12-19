@@ -81,16 +81,19 @@ pub(super) enum RemoteCommand {
         #[arg(long)]
         into: PathBuf,
     },
-    /// Export selected exact component trees into one fresh plain workspace.
+    /// Export exact components or composed paths into one fresh plain workspace.
     ProjectExportWorkspace {
         path: PathBuf,
         #[arg(long)]
         project: uuid::Uuid,
         #[arg(long, default_value = "main")]
         branch: BranchName,
-        #[arg(long = "component", required = true)]
+        #[arg(long = "component", required_unless_present = "paths")]
         components: Vec<String>,
-        #[arg(long)]
+        /// Exact mount or path under a mount; repeat to select several paths.
+        #[arg(long = "select", conflicts_with = "components")]
+        paths: Vec<ravel::path::RepoPath>,
+        #[arg(long, requires = "components", conflicts_with = "paths")]
         include_dependencies: bool,
         #[arg(long)]
         expect_snapshot: Option<ObjectId>,
@@ -148,6 +151,26 @@ pub(super) enum RemoteCommand {
         branch: BranchName,
     },
 }
+fn check_workspace_scope(
+    components: &[String],
+    paths: &[ravel::path::RepoPath],
+    include_dependencies: bool,
+) -> io::Result<()> {
+    if components.is_empty() && paths.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "specify --component or --select for Project workspace export",
+        ));
+    }
+    if !paths.is_empty() && (!components.is_empty() || include_dependencies) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "--select cannot be combined with --component or --include-dependencies",
+        ));
+    }
+    Ok(())
+}
+
 pub(super) fn run(cli: &crate::Cli, c: &RemoteCommand) -> io::Result<()> {
     let result = match c {
         #[cfg(feature = "s3")]
@@ -222,17 +245,29 @@ pub(super) fn run(cli: &crate::Cli, c: &RemoteCommand) -> io::Result<()> {
             project,
             branch,
             components,
+            paths,
             include_dependencies,
             expect_snapshot,
             into,
         } => {
-            let selection = ravel::project_exchange::RemoteWorkspaceSelection {
-                components,
-                include_dependencies: *include_dependencies,
-                expect_snapshot: *expect_snapshot,
+            check_workspace_scope(components, paths, *include_dependencies)?;
+            let remote = LocalRemote::open(path)?;
+            let export = if paths.is_empty() {
+                let selection = ravel::project_exchange::RemoteWorkspaceSelection {
+                    components,
+                    include_dependencies: *include_dependencies,
+                    expect_snapshot: *expect_snapshot,
+                };
+                remote.export_project_workspace(*project, branch, &selection, into)?
+            } else {
+                remote.export_project_workspace_paths(
+                    *project,
+                    branch,
+                    paths,
+                    *expect_snapshot,
+                    into,
+                )?
             };
-            let export = LocalRemote::open(path)?
-                .export_project_workspace(*project, branch, &selection, into)?;
             json!({"schema":1,"workspace_export":export})
         }
         RemoteCommand::ProjectRefs { path, project } => {
@@ -437,15 +472,18 @@ enum S3Command {
         #[arg(long)]
         into: PathBuf,
     },
-    /// Export selected exact component trees into one fresh plain workspace.
+    /// Export exact components or composed paths into one fresh plain workspace.
     ProjectExportWorkspace {
         #[arg(long)]
         project: uuid::Uuid,
         #[arg(long, default_value = "main")]
         branch: BranchName,
-        #[arg(long = "component", required = true)]
+        #[arg(long = "component", required_unless_present = "paths")]
         components: Vec<String>,
-        #[arg(long)]
+        /// Exact mount or path under a mount; repeat to select several paths.
+        #[arg(long = "select", conflicts_with = "components")]
+        paths: Vec<ravel::path::RepoPath>,
+        #[arg(long, requires = "components", conflicts_with = "paths")]
         include_dependencies: bool,
         #[arg(long)]
         expect_snapshot: Option<ObjectId>,
@@ -510,6 +548,15 @@ fn s3(cli: &crate::Cli, args: &S3Args) -> io::Result<serde_json::Value> {
     };
     if matches!(args.command, S3Command::Init) {
         return Ok(json!({"schema":1, "s3_remote": S3Remote::initialize(&config)?.id()}));
+    }
+    if let S3Command::ProjectExportWorkspace {
+        components,
+        paths,
+        include_dependencies,
+        ..
+    } = &args.command
+    {
+        check_workspace_scope(components, paths, *include_dependencies)?;
     }
     let remote = S3Remote::open(&config)?;
     Ok(match &args.command {
@@ -586,17 +633,27 @@ fn s3(cli: &crate::Cli, args: &S3Args) -> io::Result<serde_json::Value> {
             project,
             branch,
             components,
+            paths,
             include_dependencies,
             expect_snapshot,
             into,
         } => {
-            let selection = ravel::project_exchange::RemoteWorkspaceSelection {
-                components,
-                include_dependencies: *include_dependencies,
-                expect_snapshot: *expect_snapshot,
+            let (export, object_bytes, descriptor_bytes) = if paths.is_empty() {
+                let selection = ravel::project_exchange::RemoteWorkspaceSelection {
+                    components,
+                    include_dependencies: *include_dependencies,
+                    expect_snapshot: *expect_snapshot,
+                };
+                remote.export_project_workspace(*project, branch, &selection, into)?
+            } else {
+                remote.export_project_workspace_paths(
+                    *project,
+                    branch,
+                    paths,
+                    *expect_snapshot,
+                    into,
+                )?
             };
-            let (export, object_bytes, descriptor_bytes) =
-                remote.export_project_workspace(*project, branch, &selection, into)?;
             json!({"schema":1,"workspace_export":export,"transferred_object_bytes":object_bytes,
                 "transferred_descriptor_bytes":descriptor_bytes})
         }

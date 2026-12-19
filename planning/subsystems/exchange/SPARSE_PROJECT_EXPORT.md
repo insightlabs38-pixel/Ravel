@@ -108,3 +108,33 @@ bytes as its separate controls. Both output files matched independently,
 had distinct inodes, and changing one in the disposable export left the
 other unchanged. All eight provider cases passed. The run does not
 establish a WAN or whole-command speedup.
+
+### Export exact paths across several mounts
+
+```sh
+ravel --json remote project-export-workspace PATH --project UUID --branch NAME \
+  --expect-snapshot EXACT_ID --select apps/core/README.md --select assets/info.txt \
+  --into NEW_DIRECTORY
+```
+
+Use `--select` instead of `--component` on either provider. Each selection
+must be an exact mount or a path under one exact mount; a directory above
+several mounts does not select them implicitly. Repeated selections and
+combining a whole mount with one of its descendants are refused. This
+mode does not follow dependency edges or take `--include-dependencies`.
+Use the component mode for a dependency closure.
+
+The receipt names the source Snapshot and content identity and lists the
+normalized selections and verified mounted pins. It describes a partial
+view, not a complete Project or a new source-content identity. Only
+needed Trees and selected files are read; paths that are absent or a
+Snapshot guard that no longer matches never publish a partial target.
+The final plain directory is published once without replacing an existing one.
+
+The [independent filesystem CLI proof](../../research/exchange/PROJECT_BANK_COMPOSED_PATHS.json)
+picked two files across mounts from a real 355-commit donor and left a
+9,924,645-byte archive out. A changed named ref, conflicting options and
+an absent selected path refused. The focused native test also removed
+an omitted Blob from a selected mount; it did not block the two-file
+export. A child exit immediately before publication left the target
+absent and the exact retry succeeded.

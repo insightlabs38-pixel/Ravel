@@ -13,7 +13,7 @@ import tempfile
 tool, source, scratch, opaque = [Path(x).resolve(strict=True) for x in sys.argv[1:5]]
 revision = sys.argv[5]
 mode = sys.argv[6] if len(sys.argv) == 7 else None
-assert mode in {None, "--moving-ref", "--full-moving-ref", "--workspace"}
+assert mode in {None, "--moving-ref", "--full-moving-ref", "--workspace", "--composed-paths"}
 check_move = mode is not None
 check_full = mode == "--full-moving-ref"
 
@@ -46,6 +46,9 @@ with tempfile.TemporaryDirectory(dir=scratch, prefix="ravel-bank-inventory-") as
     call(assets, "init")
     shutil.copyfile(opaque, assets / "original.tar.gz")
     call(assets, "add", "original.tar.gz")
+    if mode == "--composed-paths":
+        (assets / "info.txt").write_bytes(b"exact retained asset descriptor\n")
+        call(assets, "add", "info.txt")
     call(assets, "commit", "-m", "Source asset", "--author-name", "Fixture",
          "--author-email", "fixture@example.test")
     asset_tip = call(assets, "show", "@")
@@ -130,6 +133,11 @@ with tempfile.TemporaryDirectory(dir=scratch, prefix="ravel-bank-inventory-") as
                  "--branch", "published", "--expect-snapshot", previous,
                  "--into", str(refuse), error=b"expected")
             assert not refuse.exists()
+        if mode == "--composed-paths":
+            call(root, "remote", "project-export-workspace", str(remote), "--project",
+                 snapshot["project"], "--branch", "published", "--select", "apps/core/described-head.txt",
+                 "--expect-snapshot", previous, "--into", str(refuse), error=b"expected")
+            assert not refuse.exists()
         hidden_header.rename(header)
         exact = root / "exact-export"
         export = call(root, "remote", "project-export-paths", *named, "--select", "described-head.txt",
@@ -175,6 +183,28 @@ with tempfile.TemporaryDirectory(dir=scratch, prefix="ravel-bank-inventory-") as
             assert len(repos) == 2 and repos[0] != repos[1]
             assert not (full / ".ravel").exists()
 
+        if mode == "--composed-paths":
+            narrow = root / "selected-composed-paths"
+            ready = ("remote", "project-export-workspace", str(remote), "--project",
+                     snapshot["project"], "--branch", "published", "--expect-snapshot", snapshot["id"])
+            picks = ("--select", "assets/info.txt", "--select", "apps/core/described-head.txt")
+            exported = call(root, *ready, *picks, "--into", str(narrow))["workspace_export"]
+            assert exported["scope"] == "verified_working_path_export"
+            assert exported["snapshot"] == snapshot["id"] and exported["source_content"] == snapshot["content"]
+            assert exported["selected_paths"] == ["apps/core/described-head.txt", "assets/info.txt"]
+            assert len(exported["components"]) == 2
+            assert (narrow / "assets/info.txt").read_bytes() == b"exact retained asset descriptor\n"
+            assert (narrow / "apps/core/described-head.txt").read_bytes() == b"exact new Project selection\n"
+            assert {str(path.relative_to(narrow)) for path in narrow.rglob("*") if path.is_file()} == set(exported["selected_paths"])
+            for wrong in [("--include-dependencies",), ("--component", "app")]:
+                call(root, *ready, *picks, *wrong, "--into", str(refuse), error=b"--select")
+                assert not refuse.exists()
+            call(root, *ready, "--into", str(refuse), error=b"--component")
+            assert not refuse.exists()
+            call(root, *ready, "--select", "assets/info.txt", "--select", "apps/core/not-present",
+                 "--into", str(refuse), error=b"not found")
+            assert not refuse.exists()
+
     print(json.dumps({"git_source": revision, "native_commits": source_stats["commits"],
                       "exact_manifest": inventory["manifest"], "component_count": len(rows),
                       "head": inventory["snapshot"], "header_bytes": len(header_bytes),
@@ -183,6 +213,9 @@ with tempfile.TemporaryDirectory(dir=scratch, prefix="ravel-bank-inventory-") as
                       "moving_ref_guard_checked": check_move,
                       "full_restore_guard_checked": check_full,
                       "workspace_dependency_closure_checked": mode == "--workspace",
+                      **({"working_paths": exported["selected_paths"],
+                          "omitted_archive_bytes": opaque.stat().st_size,
+                          "missing_path_publication_refused": True} if mode == "--composed-paths" else {}),
                       "exact_inventory_sha256": hashlib.sha256(json.dumps(
                           inventory, sort_keys=True).encode()).hexdigest(),
                       "origins_and_object_bank_offline": True}, sort_keys=True))

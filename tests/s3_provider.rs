@@ -739,6 +739,14 @@ fn real_s3_component_projection_recovers_selected_small_or_segmented_repo() {
     }
     big.write_all(b"last incomplete part").unwrap();
     drop(big);
+    fs::write(
+        assets.info().root.join("info.txt"),
+        b"small asset descriptor",
+    )
+    .unwrap();
+    assets
+        .stage_files(vec!["info.txt".parse().unwrap()])
+        .unwrap();
     let asset_tip = commit(&assets, "large", b"segmented");
     for (repo, name) in [(&assets, "assets"), (&app, "app")] {
         project
@@ -848,6 +856,54 @@ fn real_s3_component_projection_recovers_selected_small_or_segmented_repo() {
         b"published app"
     );
     assert!(!selected.join("assets").exists() && !selected.join(".ravel").exists());
+
+    let sparse_workspace = temp.path().join("workspace-composed-paths");
+    let cli = std::process::Command::new(env!("CARGO_BIN_EXE_ravel"))
+        .args([
+            "--json",
+            "remote",
+            "s3",
+            "--endpoint",
+            &endpoint,
+            "--bucket",
+            &bucket,
+            "--prefix",
+            &prefix,
+            "project-export-workspace",
+            "--project",
+            &project.info().id.to_string(),
+            "--select",
+            "assets/info.txt",
+            "--select",
+            "app/app",
+            "--expect-snapshot",
+            &snapshot.id.to_string(),
+            "--into",
+        ])
+        .arg(&sparse_workspace)
+        .output()
+        .unwrap();
+    assert!(cli.status.success(), "{cli:?}");
+    let composed: serde_json::Value = serde_json::from_slice(&cli.stdout).unwrap();
+    let working = &composed["workspace_export"];
+    assert_eq!(working["scope"], "verified_working_path_export");
+    assert_eq!(working["snapshot"], snapshot.id.to_string());
+    assert_eq!(working["components"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        working["selected_paths"],
+        serde_json::json!(["app/app", "assets/info.txt"])
+    );
+    assert!(composed["transferred_object_bytes"].as_u64().unwrap() < 4096);
+    assert_eq!(
+        fs::read(sparse_workspace.join("app/app")).unwrap(),
+        b"published app"
+    );
+    assert_eq!(
+        fs::read(sparse_workspace.join("assets/info.txt")).unwrap(),
+        b"small asset descriptor"
+    );
+    assert!(!sparse_workspace.join("assets/large").exists());
+    assert!(!sparse_workspace.join(".ravel").exists());
 
     let dependencies = temp.path().join("workspace-with-dependencies");
     let cli = std::process::Command::new(env!("CARGO_BIN_EXE_ravel"))

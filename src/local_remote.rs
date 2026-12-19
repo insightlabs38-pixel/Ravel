@@ -260,7 +260,31 @@ impl LocalRemote {
         request: &crate::project_exchange::RemoteWorkspaceSelection<'_>,
         into: &Path,
     ) -> io::Result<crate::project_exchange::RemoteWorkspaceExport> {
-        LocalProjectStore::open(&self.root).export_workspace(project, branch, request, into)
+        LocalProjectStore::open(&self.root).export_workspace(
+            project,
+            branch,
+            crate::project_exchange::BankWorkspaceScope::Components(request),
+            request.expect_snapshot,
+            into,
+        )
+    }
+
+    /// Export exact composed paths into a new plain directory.
+    pub fn export_project_workspace_paths(
+        &self,
+        project: uuid::Uuid,
+        branch: &BranchName,
+        paths: &[crate::path::RepoPath],
+        expected: Option<ObjectId>,
+        into: &Path,
+    ) -> io::Result<crate::project_exchange::RemoteWorkspaceExport> {
+        LocalProjectStore::open(&self.root).export_workspace(
+            project,
+            branch,
+            crate::project_exchange::BankWorkspaceScope::Paths(paths),
+            expected,
+            into,
+        )
     }
 
     pub fn clone_project(

@@ -5,10 +5,10 @@ use super::{
     *,
 };
 use crate::project_exchange::{
-    ComponentPathExport, ComponentProjection, ProjectObjectTransfer, RemoteWorkspaceExport,
-    RemoteWorkspaceSelection, SelectedComponent, export_banked_component, export_banked_workspace,
-    restore_component_projection, restore_remote_project_bank, select_banked_component,
-    select_banked_workspace, verify_project_bank_header,
+    BankWorkspaceScope, ComponentPathExport, ComponentProjection, ProjectObjectTransfer,
+    RemoteWorkspaceExport, RemoteWorkspaceSelection, SelectedComponent, export_banked_component,
+    export_banked_workspace, restore_component_projection, restore_remote_project_bank,
+    select_banked_component, select_banked_workspace, verify_project_bank_header,
 };
 use std::{cell::Cell, collections::VecDeque};
 
@@ -804,25 +804,56 @@ impl S3Remote {
         request: &RemoteWorkspaceSelection<'_>,
         into: &Path,
     ) -> io::Result<(RemoteWorkspaceExport, u64, usize)> {
-        let (snapshot, bank) = self.selected_bank_head(
+        self.export_workspace(
             project,
             reference,
+            BankWorkspaceScope::Components(request),
             request.expect_snapshot,
-            "workspace export",
-        )?;
+            into,
+        )
+    }
+
+    /// Export exact composed paths into a new plain directory.
+    pub fn export_project_workspace_paths(
+        &self,
+        project: Uuid,
+        reference: &BranchName,
+        paths: &[crate::path::RepoPath],
+        expected: Option<ObjectId>,
+        into: &Path,
+    ) -> io::Result<(RemoteWorkspaceExport, u64, usize)> {
+        self.export_workspace(
+            project,
+            reference,
+            BankWorkspaceScope::Paths(paths),
+            expected,
+            into,
+        )
+    }
+
+    fn export_workspace(
+        &self,
+        project: Uuid,
+        reference: &BranchName,
+        scope: BankWorkspaceScope<'_>,
+        expected: Option<ObjectId>,
+        into: &Path,
+    ) -> io::Result<(RemoteWorkspaceExport, u64, usize)> {
+        let (snapshot, bank) =
+            self.selected_bank_head(project, reference, expected, "workspace export")?;
         let (descriptor, descriptor_bytes) = self.load_bank_descriptor(bank, project, snapshot)?;
         let selected =
-            select_banked_workspace(descriptor.header.as_bytes(), project, snapshot, request)?;
+            select_banked_workspace(descriptor.header.as_bytes(), project, snapshot, scope)?;
         let budget = SparseBudget::default();
         let counters = &budget;
-        let mut donors = (cfg!(target_os = "linux") && selected.has_peer_mounts())
+        let mut donors = (cfg!(target_os = "linux") && selected.can_share_full_outputs())
             .then(WorkspaceDonors::default);
-        let export = export_banked_workspace(selected, into, move |component, stage| {
+        let export = export_banked_workspace(selected, into, move |component, paths, stage| {
             self.export_project_component(
                 &descriptor,
                 counters,
                 component,
-                None,
+                paths,
                 stage,
                 donors.as_mut(),
             )
