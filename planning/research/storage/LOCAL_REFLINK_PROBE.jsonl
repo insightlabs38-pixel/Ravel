@@ -1,0 +1,2 @@
+{"bytes": 8388608, "destination_bytes": 0, "errno": "ENOTSUP", "filesystem": "ext4", "same_device": true}
+{"bytes": 8388608, "destination_bytes": 0, "errno": "ENOTSUP", "filesystem": "tmpfs", "same_device": true}
