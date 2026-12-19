@@ -53,6 +53,8 @@ enum Command {
 
 #[derive(Subcommand)]
 enum LocalCommand {
+    /// Show this executable's compiled profile and optional package source revision.
+    BuildInfo,
     /// Find the nearest repository and project roots independently.
     Root,
     /// Verify reachable repository metadata and Blob envelopes or bytes.
@@ -471,6 +473,7 @@ struct SwitchArgs {
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let result = match &cli.command {
+        Command::Local(LocalCommand::BuildInfo) => build_info(&cli),
         Command::Local(LocalCommand::Root) => print_roots(&cli),
         Command::Local(LocalCommand::Init { pool }) => init(&cli, pool.as_deref()),
         Command::Local(LocalCommand::Pool { command }) => cli_pool::run(&cli, command),
@@ -587,6 +590,7 @@ fn main() -> ExitCode {
     };
     let code = match cli.command {
         Command::Local(LocalCommand::Root) => "ROOT_DISCOVERY",
+        Command::Local(LocalCommand::BuildInfo) => "BUILD_INFO",
         Command::Local(LocalCommand::Init { .. }) => "REPOSITORY_INIT",
         Command::Local(LocalCommand::Pool { .. }) => "SHARED_POOL",
         Command::Local(LocalCommand::Pack { .. }) => "BLOB_PACK",
@@ -727,6 +731,44 @@ fn init(cli: &Cli, pool: Option<&std::path::Path>) -> io::Result<()> {
             repo.info().default_branch
         )
     }
+}
+
+fn build_info(cli: &Cli) -> io::Result<()> {
+    const REVISION: Option<&str> = option_env!("RAVEL_PACKAGE_REVISION");
+    let features: Vec<_> = [
+        (cfg!(feature = "backend"), "backend"),
+        (cfg!(feature = "s3"), "s3"),
+        (cfg!(feature = "signing"), "signing"),
+    ]
+    .into_iter()
+    .filter_map(|(enabled, name)| enabled.then_some(name))
+    .collect();
+    let version = env!("CARGO_PKG_VERSION");
+    let mut out = io::stdout().lock();
+    if cli.json {
+        return writeln!(
+            out,
+            "{}",
+            json!({
+                "schema":1, "version":version, "revision": REVISION,
+                "os": std::env::consts::OS, "arch": std::env::consts::ARCH,
+                "features":features,
+            })
+        );
+    }
+    writeln!(
+        out,
+        "Ravel {version} ({} {})",
+        std::env::consts::OS,
+        std::env::consts::ARCH
+    )?;
+    if let Some(revision) = REVISION {
+        writeln!(out, "Package source: {revision}")?;
+    }
+    if !features.is_empty() {
+        writeln!(out, "Optional features: {}", features.join(", "))?;
+    }
+    Ok(())
 }
 
 fn runtime_doctor(cli: &Cli, root: &std::path::Path, project: bool) -> io::Result<()> {

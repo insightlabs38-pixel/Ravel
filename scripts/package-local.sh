@@ -39,7 +39,7 @@ trap 'rm -rf -- "$d"' EXIT
 mkdir "$d/source" "$d/content" "$d/proof"
 git -C "$root" archive "$rev" | tar -xf - -C "$d/source"
 host="$(rustc -vV | awk '/^host: /{print $2}')"
-export SOURCE_DATE_EPOCH="$epoch"
+export SOURCE_DATE_EPOCH="$epoch" RAVEL_PACKAGE_REVISION="$rev"
 export CARGO_TARGET_DIR="$(python3 -c 'import pathlib,sys;print(pathlib.Path(sys.argv[1]).resolve())' "${CARGO_TARGET_DIR:-$d/target}")"
 binary="$(
     cd "$d/source"
@@ -55,6 +55,21 @@ for line in sys.stdin:
 if len(paths) != 1: sys.exit("Expected one native Ravel executable")
 print(paths[0])'
 )"
+verify_build_info() {
+    local executable=$1
+    local info
+    info="$("$executable" --json build-info)"
+    python3 - "$rev" "$features" "$info" <<'PYTHON'
+import json, sys
+revision, features, raw = sys.argv[1:]
+info = json.loads(raw)
+if info.get("schema") != 1 or info.get("revision") != revision:
+    raise SystemExit("Compiled binary does not identify the requested package revision")
+if info.get("features") != (features.split(",") if features else []):
+    raise SystemExit("Compiled binary does not have the requested package features")
+PYTHON
+}
+verify_build_info "$binary"
 mkdir "$d/content/ravel"
 cp -- "$binary" "$d/content/ravel/ravel"
 chmod 0755 "$d/content/ravel/ravel"
@@ -105,6 +120,7 @@ for name, expected in manifest["files"].items():
     data = (root / name).read_bytes()
     assert len(data) == expected["bytes"] and hashlib.sha256(data).hexdigest() == expected["sha256"], name
 PY
+verify_build_info "$d/proof/ravel/ravel"
 "$d/proof/ravel/ravel" --version
 if [[ "$profile" == full ]]; then
     "$d/proof/ravel/ravel" backend --help >/dev/null
