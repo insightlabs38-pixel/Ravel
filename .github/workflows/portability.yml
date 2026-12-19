@@ -1,3 +1,4 @@
+# Qualification point: retain common journal SQL imports for Windows.
 # Qualification point: portable CAS tree construction for offline stack replay.
 # Qualification point: completed clean replay, inactive stack replay, and sparse native paths.
 # Qualification point: native replay provenance migration and recoverable clean cherry-pick.

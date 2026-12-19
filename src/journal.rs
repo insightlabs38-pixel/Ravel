@@ -9,9 +9,7 @@ use crate::{
     transition::Transition,
     workspace::{SwitchPlan, active_branch, ensure_workspace, schema},
 };
-use rusqlite::{Connection, OptionalExtension};
-#[cfg(unix)]
-use rusqlite::{TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use std::io;
 use uuid::Uuid;
 
