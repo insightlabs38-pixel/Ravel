@@ -406,3 +406,58 @@ fn ordinary_rm_refuses_dirty_batches_and_stages_only_exact_clean_worktree_paths(
     assert!(t.path().join("second").exists());
     repo.verify(true).unwrap();
 }
+
+#[test]
+fn scoped_recursive_cli_makes_missing_tracked_removals_explicit_without_touching_files() {
+    use ravel::format::Identity;
+
+    let temporary = tempfile::tempdir().unwrap();
+    let root = temporary.path();
+    let repo = Repository::initialize(root).unwrap();
+    let scope = root.join("scope");
+    fs::create_dir(&scope).unwrap();
+    fs::write(scope.join("old"), b"rename over unchanged bytes").unwrap();
+    fs::write(root.join("outside"), b"must stay pinned").unwrap();
+    repo.stage_files(vec![
+        "scope/old".parse().unwrap(),
+        "outside".parse().unwrap(),
+    ])
+    .unwrap();
+    repo.commit_staged(
+        &"main".parse().unwrap(),
+        Identity {
+            name: b"Fixture".to_vec(),
+            email: b"fixture@example.test".to_vec(),
+            seconds: 7,
+            offset_minutes: 0,
+        },
+        b"before".to_vec(),
+    )
+    .unwrap();
+    fs::rename(scope.join("old"), scope.join("new")).unwrap();
+    fs::remove_file(root.join("outside")).unwrap();
+
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_ravel"))
+            .args(["--json", "--at"])
+            .arg(root)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let refused = run(&["add", "--include-deletions", "scope"]);
+    assert!(!refused.status.success());
+    assert!(repo.staged_entries().unwrap().is_empty());
+
+    let accepted = run(&["add", "--recursive", "--include-deletions", "scope"]);
+    assert!(accepted.status.success(), "{accepted:?}");
+    let response: serde_json::Value = serde_json::from_slice(&accepted.stdout).unwrap();
+    assert_eq!(response["removed"], serde_json::json!(["scope/old"]));
+    assert_eq!(response["staged"].as_array().unwrap().len(), 1);
+    assert_eq!(response["staged"][0]["path"], "scope/new");
+    assert_eq!(
+        fs::read(scope.join("new")).unwrap(),
+        b"rename over unchanged bytes"
+    );
+    assert!(!root.join("outside").exists());
+}

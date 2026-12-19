@@ -1,6 +1,6 @@
 # Ravel execution state
 
-## Checkpoint: 19 December 2026, 15:46 UTC
+## Checkpoint: 19 December 2026, 15:55 UTC
 
 - Code Olympics Endurance development ends **21 December 18:00 UTC**. Work in `develop` with one source writer. Leave earlier hosted runs and `main` alone. Releases, tags, and submission remain owner-controlled. ZeroS3 stays paused.
 - The approved H12 directive supplements v2.2. Finish original implementation, research and qualification ahead of X1–X6. Public README and guides belong to the release phase; operational help and engineering evidence stay current.
@@ -15,6 +15,8 @@
 - Live packs are additive and verified. Opt-in v17 packed restore publishes a fresh repository only after exact closure and compatibility checks. No in-place loose retirement, global reader fencing, or authority to reclaim stored data.
 
 ## Exact evidence
+
+- Recursive staging has an explicit scoped deletion mode. It records additions and physically absent committed paths in one index transaction, without changing worktree files. Linux real-history proof staged four exact moves and five removals while preserving a missing tracked file outside scope. [Scope and reproduction](subsystems/vcs/RECURSIVE_STAGING.md#explicit-scoped-removals).
 
 - Wide native S3 controls (4 MiB and up) keep exact canonical checks without a full extra JSON copy. At 32,768 unique paths on pinned RustFS, selected byte receipts matched and median wall **91.1→63.9 ms** and CPU **64.3→47.9 ms** improved in all six comparisons; RSS changed modestly. Smaller controls are unchanged. [Real/isolated evidence](subsystems/exchange/S3_REMOTE.md#wide-native-project-controls).
 

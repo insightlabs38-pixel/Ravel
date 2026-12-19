@@ -50,6 +50,12 @@ pub enum RecursiveAdd {
     Directories(Vec<RepoPath>),
 }
 
+#[derive(Debug)]
+pub struct RecursiveStage {
+    pub entries: Vec<StagedEntry>,
+    pub removed: Vec<RepoPath>,
+}
+
 #[derive(Default)]
 struct Discovery {
     count: usize,
@@ -120,6 +126,48 @@ impl Discovery {
     }
 }
 
+// Only absence in an anchored ordinary directory authorizes deletion.
+// Discovery omissions, permission failures, and wrong/reparse path kinds
+// must not be turned into deletions.
+fn missing_ordinary_path(root: &Dir, path: &RepoPath, directory: bool) -> io::Result<bool> {
+    let mut current = root.try_clone()?;
+    let mut parts = path.as_str().split('/').peekable();
+    while let Some(component) = parts.next() {
+        let meta = match current.symlink_metadata(component) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(true),
+            Err(error) => return Err(error),
+        };
+        let last = parts.peek().is_none();
+        if last {
+            if (directory && meta.is_dir()) || (!directory && meta.is_file()) {
+                return Ok(false);
+            }
+        } else if meta.is_dir() {
+            current = current.open_dir_nofollow(Path::new(component))?;
+            continue;
+        }
+        return invalid("scoped deletion found an incompatible or linked worktree entry");
+    }
+    invalid("scoped deletion has no path")
+}
+
+fn persist_removals(tx: &Transaction<'_>, paths: &[RepoPath]) -> io::Result<usize> {
+    let mut changed = 0;
+    for path in paths {
+        changed += tx
+            .execute("DELETE FROM staged WHERE path=?1", [path.as_str()])
+            .map_err(sql_error)?;
+        changed += tx
+            .execute(
+                "INSERT OR IGNORE INTO staged_removals VALUES(?1)",
+                [path.as_str()],
+            )
+            .map_err(sql_error)?;
+    }
+    Ok(changed)
+}
+
 fn has_child(paths: &BTreeSet<RepoPath>, directory: &RepoPath) -> bool {
     let prefix = format!("{}/", directory.as_str());
     paths
@@ -144,20 +192,31 @@ impl Repository {
         if entries.is_empty() {
             return invalid("at least one explicit file is required");
         }
-        self.publish_stage(entries, &active, None)
+        self.publish_stage(entries, &[], &active, None)
     }
 
     /// Discover ordinary files under explicit roots without implicitly staging
     /// deletions or consuming an ignored untracked path.
     pub fn stage_recursive(&self, scope: RecursiveAdd) -> io::Result<Vec<StagedEntry>> {
-        self.stage_recursive_with(scope, || {})
+        self.stage_recursive_with(scope, false, || {})
+            .map(|result| result.entries)
+    }
+
+    /// Stage ordinary discovered files and missing committed paths inside the
+    /// same explicit scope and compare-and-swap. No filesystem writes occur.
+    pub fn stage_recursive_with_deletions(
+        &self,
+        scope: RecursiveAdd,
+    ) -> io::Result<RecursiveStage> {
+        self.stage_recursive_with(scope, true, || {})
     }
 
     fn stage_recursive_with(
         &self,
         scope: RecursiveAdd,
+        include_deletions: bool,
         before_publish: impl FnOnce(),
-    ) -> io::Result<Vec<StagedEntry>> {
+    ) -> io::Result<RecursiveStage> {
         let roots = match scope {
             RecursiveAdd::Root => None,
             RecursiveAdd::Directories(paths) => {
@@ -191,20 +250,47 @@ impl Repository {
             None => (snapshot(&tx)?.1, removals(&tx)?),
         };
         tx.commit().map_err(sql_error)?;
-        let mut tracked: BTreeSet<_> = match &roots {
+        let committed = match &roots {
             Some(paths) => self.commit_files_under(tip, paths)?,
             None => self.tree_files(tip)?,
-        }
-        .into_keys()
-        .collect();
+        };
+        let (mut tracked, original) = if include_deletions {
+            (
+                committed.keys().cloned().collect::<BTreeSet<_>>(),
+                Some(committed),
+            )
+        } else {
+            (committed.into_keys().collect(), None)
+        };
         tracked.extend(staged.into_iter().map(|item| item.path));
-        let removed = removed.into_iter().collect();
+        let removed: BTreeSet<_> = removed.into_iter().collect();
         let root = Dir::open_ambient_dir(&self.info().root, ambient_authority())?;
         let rules = IgnoreRules::load(&root)?;
         let mut found = Discovery::default();
         if let Some(roots) = roots {
             for path in roots {
-                let dir = crate::restore::open_parent(root.try_clone()?, path.as_str())?;
+                let dir = match crate::restore::open_parent(root.try_clone()?, path.as_str()) {
+                    Ok(dir) => dir,
+                    Err(error) if include_deletions && error.kind() == io::ErrorKind::NotFound => {
+                        // An absent explicitly named directory is valid only
+                        // if there are committed children in that exact scope.
+                        if original.as_ref().is_some_and(|files| {
+                            let prefix = format!("{}/", path.as_str());
+                            files
+                                .range::<str, _>((
+                                    std::ops::Bound::Included(prefix.as_str()),
+                                    std::ops::Bound::Unbounded,
+                                ))
+                                .next()
+                                .is_some_and(|(p, _)| p.as_str().starts_with(&prefix))
+                        }) && missing_ordinary_path(&root, &path, true)?
+                        {
+                            continue;
+                        }
+                        return Err(error);
+                    }
+                    Err(error) => return Err(error),
+                };
                 if !rules.matches(path.as_str(), true) || has_child(&tracked, &path) {
                     found.collect(
                         &dir,
@@ -219,17 +305,56 @@ impl Repository {
         } else {
             found.collect(&root, "", 0, &rules, &tracked, &removed)?;
         }
-        if found.paths.is_empty() {
-            return Ok(Vec::new());
+        let mut deletions = Vec::new();
+        if let Some(original) = original {
+            for (path, (mode, _)) in original {
+                if removed.contains(&path) || found.paths.contains(&path) {
+                    continue;
+                }
+                if !missing_ordinary_path(&root, &path, false)? {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        format!(
+                            "{} was not discovered with its exact working spelling; inspect before retrying",
+                            path.as_str()
+                        ),
+                    ));
+                }
+                if !matches!(mode, Mode::File | Mode::Executable) {
+                    return invalid(
+                        "recursive deletion admits only previously tracked ordinary files",
+                    );
+                }
+                deletions.push(path);
+            }
+        }
+        if found.paths.is_empty() && deletions.is_empty() {
+            return Ok(RecursiveStage {
+                entries: Vec::new(),
+                removed: Vec::new(),
+            });
         }
         let entries = self.capture_unique(found.paths)?;
         before_publish();
-        self.publish_stage(entries, &active, Some((tip, generation)))
+        for path in &deletions {
+            if !missing_ordinary_path(&root, path, false)? {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    format!("{} reappeared during scoped staging", path.as_str()),
+                ));
+            }
+        }
+        let entries = self.publish_stage(entries, &deletions, &active, Some((tip, generation)))?;
+        Ok(RecursiveStage {
+            entries,
+            removed: deletions,
+        })
     }
 
     fn publish_stage(
         &self,
         entries: Vec<StagedEntry>,
+        deletions: &[RepoPath],
         active: &BranchName,
         before: Option<(Option<ObjectId>, i64)>,
     ) -> io::Result<Vec<StagedEntry>> {
@@ -270,6 +395,7 @@ impl Repository {
                 )
                 .map_err(sql_error)?;
         }
+        changed += persist_removals(&txn, deletions)?;
         if changed != 0 {
             bump(&txn)?;
         }
@@ -365,18 +491,7 @@ impl Repository {
         }
         crate::journal::ensure_idle(&txn)?;
         migrate(&txn)?;
-        let mut changed = 0;
-        for path in &paths {
-            changed += txn
-                .execute("DELETE FROM staged WHERE path=?1", [path.as_str()])
-                .map_err(sql_error)?;
-            changed += txn
-                .execute(
-                    "INSERT OR IGNORE INTO staged_removals VALUES(?1)",
-                    [path.as_str()],
-                )
-                .map_err(sql_error)?;
-        }
+        let changed = persist_removals(&txn, &paths)?;
         if changed != 0 {
             bump(&txn)?;
         }
@@ -620,6 +735,173 @@ fn invalid<T>(why: &'static str) -> io::Result<T> {
 mod recursive_stage_tests {
     use super::*;
 
+    fn scoped_fixture(root: &Path) -> Repository {
+        use crate::format::Identity;
+        let repo = Repository::initialize(root).unwrap();
+        for path in ["scan/deep", "scan/ignored", "elsewhere"] {
+            std::fs::create_dir_all(root.join(path)).unwrap();
+        }
+        for (path, data) in [
+            ("scan/old", b"exact old bytes".as_slice()),
+            ("scan/deep/gone", b"missing descendant"),
+            ("scan/ignored/gone", b"missing ignored tracked file"),
+            ("elsewhere/gone", b"outside scope"),
+        ] {
+            std::fs::write(root.join(path), data).unwrap();
+        }
+        repo.stage_files(
+            [
+                "scan/old",
+                "scan/deep/gone",
+                "scan/ignored/gone",
+                "elsewhere/gone",
+            ]
+            .into_iter()
+            .map(|path| path.parse().unwrap())
+            .collect(),
+        )
+        .unwrap();
+        repo.commit_staged(
+            &"main".parse().unwrap(),
+            Identity {
+                name: b"Fixture".to_vec(),
+                email: b"x@example.test".to_vec(),
+                seconds: 1,
+                offset_minutes: 0,
+            },
+            b"exact scoped fixture".to_vec(),
+        )
+        .unwrap();
+        repo
+    }
+
+    #[test]
+    fn recursive_deletions_stage_an_exact_move_and_leave_outside_paths_untouched() {
+        use std::fs;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let repo = scoped_fixture(root);
+        fs::rename(root.join("scan/old"), root.join("scan/new")).unwrap();
+        fs::remove_file(root.join("scan/deep/gone")).unwrap();
+        fs::remove_file(root.join("scan/ignored/gone")).unwrap();
+        fs::remove_file(root.join("elsewhere/gone")).unwrap();
+        fs::write(root.join(".ravelignore"), b"scan/ignored/\n").unwrap();
+        fs::write(root.join("scan/ignored/keep"), b"ignored and untracked").unwrap();
+        let scope = || RecursiveAdd::Directories(vec!["scan".parse().unwrap()]);
+        assert_eq!(repo.stage_recursive(scope()).unwrap().len(), 1);
+        let db = database(&root.join(".ravel"), false).unwrap();
+        assert!(removals(&db).unwrap().is_empty());
+        assert_eq!(repo.unstage(vec!["scan/new".parse().unwrap()]).unwrap(), 1);
+        fs::write(root.join("scan/staged-only"), b"explicit snapshot").unwrap();
+        repo.stage_files(vec!["scan/staged-only".parse().unwrap()])
+            .unwrap();
+        fs::remove_file(root.join("scan/staged-only")).unwrap();
+        let stage_before = existing_generation(&db).unwrap();
+        let applied = repo.stage_recursive_with_deletions(scope()).unwrap();
+        assert_eq!(applied.entries.len(), 1);
+        assert_eq!(applied.entries[0].path.as_str(), "scan/new");
+        assert_eq!(
+            applied
+                .removed
+                .iter()
+                .map(RepoPath::as_str)
+                .collect::<Vec<_>>(),
+            vec!["scan/deep/gone", "scan/ignored/gone", "scan/old"]
+        );
+        assert_eq!(removals(&db).unwrap(), applied.removed);
+        assert_eq!(existing_generation(&db).unwrap(), stage_before + 1);
+        assert_eq!(fs::read(root.join("scan/new")).unwrap(), b"exact old bytes");
+        assert_eq!(
+            fs::read(root.join("scan/ignored/keep")).unwrap(),
+            b"ignored and untracked"
+        );
+        let main = "main".parse().unwrap();
+        let old = repo.read_branch(&main).unwrap();
+        let new = repo
+            .commit_staged(
+                &main,
+                crate::format::Identity {
+                    name: b"Fixture".to_vec(),
+                    email: b"x@example.test".to_vec(),
+                    seconds: 2,
+                    offset_minutes: 0,
+                },
+                b"Scoped worktree move".to_vec(),
+            )
+            .unwrap();
+        let before = repo.tree_files(old).unwrap();
+        let after = repo.tree_files(Some(new)).unwrap();
+        assert_eq!(after["scan/new"], before["scan/old"]);
+        assert_eq!(after["elsewhere/gone"], before["elsewhere/gone"]);
+        assert_eq!(
+            after["scan/staged-only"].1,
+            crate::object::blob_id(b"explicit snapshot")
+        );
+        for path in &applied.removed {
+            assert!(!after.contains_key(path));
+        }
+    }
+
+    #[test]
+    fn recursive_deletions_require_a_tracked_scope_and_recheck_absence_before_publication() {
+        use std::fs;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let repo = scoped_fixture(root);
+        let explicit = |p: &str| RecursiveAdd::Directories(vec![p.parse().unwrap()]);
+        assert!(
+            repo.stage_recursive_with_deletions(explicit("untracked-missing"))
+                .is_err()
+        );
+        fs::remove_file(root.join("scan/deep/gone")).unwrap();
+        fs::remove_dir(root.join("scan/deep")).unwrap();
+        let stage = repo
+            .stage_recursive_with_deletions(explicit("scan/deep"))
+            .unwrap();
+        assert!(stage.entries.is_empty());
+        assert_eq!(stage.removed[0].as_str(), "scan/deep/gone");
+        assert_eq!(repo.unstage(stage.removed).unwrap(), 1);
+
+        fs::write(root.join("scan/new"), b"would have staged").unwrap();
+        let failed = repo
+            .stage_recursive_with(explicit("scan"), true, || {
+                fs::create_dir(root.join("scan/deep")).unwrap();
+                fs::write(root.join("scan/deep/gone"), b"anything").unwrap();
+            })
+            .unwrap_err();
+        assert_eq!(failed.kind(), io::ErrorKind::WouldBlock);
+        assert!(repo.staged_entries().unwrap().is_empty());
+        let db = database(&root.join(".ravel"), false).unwrap();
+        assert!(removals(&db).unwrap().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recursive_deletions_do_not_follow_a_replacement_link() {
+        use std::fs;
+        use std::os::unix::fs::symlink;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let repo = scoped_fixture(root);
+        fs::remove_file(root.join("scan/deep/gone")).unwrap();
+        fs::remove_dir(root.join("scan/deep")).unwrap();
+        symlink(root.join("elsewhere"), root.join("scan/deep")).unwrap();
+        fs::write(root.join("scan/new"), b"do not partially stage").unwrap();
+        assert!(
+            repo.stage_recursive_with_deletions(RecursiveAdd::Directories(vec![
+                "scan".parse().unwrap()
+            ]))
+            .is_err()
+        );
+        assert!(repo.staged_entries().unwrap().is_empty());
+        let db = database(&root.join(".ravel"), false).unwrap();
+        assert!(removals(&db).unwrap().is_empty());
+        assert_eq!(
+            fs::read(root.join("scan/deep/gone")).unwrap(),
+            b"outside scope"
+        );
+    }
+
     #[test]
     fn staged_index_change_invalidates_a_recursive_capture() {
         let temp = tempfile::tempdir().unwrap();
@@ -631,6 +913,7 @@ mod recursive_stage_tests {
         let err = repo
             .stage_recursive_with(
                 RecursiveAdd::Directories(vec!["scan".parse().unwrap()]),
+                false,
                 || {
                     assert_eq!(repo.unstage(vec!["kept".parse().unwrap()]).unwrap(), 1);
                 },

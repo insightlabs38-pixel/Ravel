@@ -98,6 +98,9 @@ enum LocalCommand {
         /// Scan ordinary files under named directories; use "." for the root.
         #[arg(long)]
         recursive: bool,
+        /// Also stage missing tracked files within the named directory scopes.
+        #[arg(long, requires = "recursive")]
+        include_deletions: bool,
         #[arg(required = true)]
         paths: Vec<String>,
     },
@@ -517,7 +520,11 @@ fn main() -> ExitCode {
         Command::Local(LocalCommand::Doctor { runtime: true, .. }) => {
             repository_at(&cli).and_then(|repo| runtime_doctor(&cli, &repo.info().root, false))
         }
-        Command::Local(LocalCommand::Add { paths, recursive }) => add(&cli, paths, *recursive),
+        Command::Local(LocalCommand::Add {
+            paths,
+            recursive,
+            include_deletions,
+        }) => add(&cli, paths, *recursive, *include_deletions),
         Command::Local(LocalCommand::Rm { cached, paths }) => rm(&cli, *cached, paths.clone()),
         Command::Local(LocalCommand::Unstage { paths }) => unstage(&cli, paths.clone()),
         Command::Local(LocalCommand::Commit {
@@ -941,7 +948,7 @@ fn repository_at(cli: &Cli) -> io::Result<Repository> {
     Repository::open(&root)
 }
 
-fn add(cli: &Cli, paths: &[String], recursive: bool) -> io::Result<()> {
+fn add(cli: &Cli, paths: &[String], recursive: bool, include_deletions: bool) -> io::Result<()> {
     use ravel::index::RecursiveAdd;
     let repository = repository_at(cli)?;
     let parse = || {
@@ -950,15 +957,20 @@ fn add(cli: &Cli, paths: &[String], recursive: bool) -> io::Result<()> {
             .map(|path| path.parse().map_err(io::Error::other))
             .collect::<io::Result<Vec<_>>>()
     };
-    let entries = if recursive {
+    let (entries, deletions) = if recursive {
         let scope = if paths.len() == 1 && paths[0] == "." {
             RecursiveAdd::Root
         } else {
             RecursiveAdd::Directories(parse()?)
         };
-        repository.stage_recursive(scope)?
+        if include_deletions {
+            let result = repository.stage_recursive_with_deletions(scope)?;
+            (result.entries, result.removed)
+        } else {
+            (repository.stage_recursive(scope)?, Vec::new())
+        }
     } else {
-        repository.stage_files(parse()?)?
+        (repository.stage_files(parse()?)?, Vec::new())
     };
     let mut out = io::stdout().lock();
     if cli.json {
@@ -966,11 +978,18 @@ fn add(cli: &Cli, paths: &[String], recursive: bool) -> io::Result<()> {
             .iter()
             .map(ravel::index::StagedReceipt::from)
             .collect();
-        serde_json::to_writer(&mut out, &json!({"schema":1,"staged":records}))?;
+        let mut response = json!({"schema":1,"staged":records});
+        if include_deletions {
+            response["removed"] = json!(deletions.iter().map(|p| p.as_str()).collect::<Vec<_>>());
+        }
+        serde_json::to_writer(&mut out, &response)?;
         writeln!(out)
     } else {
         for entry in entries {
             writeln!(out, "staged {}", entry.path.as_str())?;
+        }
+        for path in deletions {
+            writeln!(out, "staged removal {}", path.as_str())?;
         }
         Ok(())
     }
