@@ -16,6 +16,7 @@ pub(crate) struct CacheHit {
     producer: Uuid,
     artifact: ObjectId,
     donor_project: Option<Uuid>,
+    capsule: Option<ObjectId>,
 }
 
 enum Evidence {
@@ -42,8 +43,19 @@ pub(crate) fn ensure(db: &Connection) -> io::Result<()> {
              run TEXT NOT NULL REFERENCES runs(id), task TEXT NOT NULL, project TEXT NOT NULL,
              producer TEXT NOT NULL, action BLOB NOT NULL CHECK(length(action)=32),
              PRIMARY KEY(run,task)
+         ) WITHOUT ROWID, STRICT;
+" ,
+    ).map_err(sql_error)?;
+    #[cfg(feature = "signing")]
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS signed_isolated_task_replays(
+             run TEXT NOT NULL, task TEXT NOT NULL,
+             statement BLOB NOT NULL CHECK(length(statement)=32), signer TEXT NOT NULL CHECK(length(signer)=64),
+             PRIMARY KEY(run,task),
+             FOREIGN KEY(run,task) REFERENCES external_isolated_task_replays(run,task)
          ) WITHOUT ROWID, STRICT;",
-    ).map_err(sql_error)
+    ).map_err(sql_error)?;
+    Ok(())
 }
 
 pub(crate) fn action_key(
@@ -123,6 +135,31 @@ pub(crate) fn lookup(
     task: &str,
 ) -> io::Result<Option<(CacheHit, Artifact)>> {
     let local = local_evidence(store, key, task)?;
+    #[cfg(feature = "signing")]
+    if let Some(source) = store
+        .cache_capsule
+        .as_ref()
+        .filter(|cap| cap.action == key && cap.task == task)
+    {
+        match &local {
+            Evidence::Ambiguous => return Ok(None),
+            Evidence::Exact(here) if here.artifact != source.artifact => return Ok(None),
+            Evidence::Missing => {
+                return Ok(source.import(store).ok().map(|manifest| {
+                    (
+                        CacheHit {
+                            producer: source.run,
+                            artifact: source.artifact,
+                            donor_project: Some(source.scope),
+                            capsule: Some(source.proof),
+                        },
+                        manifest,
+                    )
+                }));
+            }
+            Evidence::Exact(_) => (),
+        }
+    }
     let remote = store
         .cache_donor
         .as_ref()
@@ -198,7 +235,59 @@ fn local_evidence(store: &RunStore, key: ObjectId, task: &str) -> io::Result<Evi
         producer,
         artifact,
         donor_project: None,
+        capsule: None,
     }))
+}
+
+#[cfg(feature = "signing")]
+pub(crate) fn fresh_action_id(
+    store: &RunStore,
+    run: Uuid,
+    task: &str,
+    artifact: ObjectId,
+) -> io::Result<ObjectId> {
+    let db = store.connection()?;
+    let present: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='isolated_actions' AND type='table')",
+        [], |row| row.get(0),
+    ).map_err(sql_error)?;
+    if !present {
+        return Err(invalid("Run has no exact fresh isolated cache action"));
+    }
+    let mut query = db
+        .prepare(
+            "SELECT a.action FROM isolated_actions a
+         JOIN runs r ON a.producer=r.id
+         JOIN attempts t ON a.producer=t.run AND a.task=t.task AND t.attempt=1
+         JOIN artifact_provenance p ON a.producer=p.run AND a.task=p.task AND p.attempt=1
+         WHERE a.producer=?1 AND a.task=?2 AND a.artifact=?3 AND a.artifact=p.artifact
+           AND r.state='succeeded' AND t.state='succeeded' AND t.exit_code=0
+         LIMIT 2",
+        )
+        .map_err(sql_error)?;
+    let rows = query
+        .query_map(params![run.to_string(), task, &artifact.0[..]], |r| {
+            r.get::<_, Vec<u8>>(0)
+        })
+        .map_err(sql_error)?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(sql_error)?;
+    let [raw] = rows.as_slice() else {
+        return Err(invalid(
+            "Run has no unique exact fresh isolated cache action",
+        ));
+    };
+    let action = ObjectId(
+        raw.as_slice()
+            .try_into()
+            .map_err(|_| invalid("invalid certified action ID"))?,
+    );
+    match local_evidence(store, action, task)? {
+        Evidence::Exact(hit) if hit.artifact == artifact => Ok(action),
+        _ => Err(invalid(
+            "isolated cache action has ambiguous output evidence",
+        )),
+    }
 }
 
 pub(crate) fn remember(
@@ -224,7 +313,24 @@ pub(crate) fn replay(
     key: ObjectId,
     hit: CacheHit,
 ) -> io::Result<()> {
-    if let Some(project) = hit.donor_project {
+    if let Some(proof) = hit.capsule {
+        #[cfg(not(feature = "signing"))]
+        {
+            let _ = proof;
+            return Err(evidence_changed());
+        }
+        #[cfg(feature = "signing")]
+        if !store.cache_capsule.as_ref().is_some_and(|source| {
+            source.proof == proof
+                && source.action == key
+                && source.task == task
+                && Some(source.scope) == hit.donor_project
+                && source.run == hit.producer
+                && source.artifact == hit.artifact
+        }) {
+            return Err(evidence_changed());
+        }
+    } else if let Some(project) = hit.donor_project {
         let current = store
             .cache_donor
             .as_ref()
@@ -236,6 +342,12 @@ pub(crate) fn replay(
         }
     }
     if hit.donor_project.is_none() {
+        #[cfg(feature = "signing")]
+        if store.cache_capsule.as_ref().is_some_and(|source| {
+            source.action == key && source.task == task && source.artifact != hit.artifact
+        }) {
+            return Err(evidence_changed());
+        }
         if let Some((_, donor)) = &store.cache_donor {
             match local_evidence(donor, key, task) {
                 Ok(Evidence::Ambiguous) => return Err(evidence_changed()),
@@ -302,6 +414,15 @@ pub(crate) fn replay(
             ],
         )
         .map_err(sql_error)?;
+        #[cfg(feature = "signing")]
+        if let Some(proof) = hit.capsule {
+            let source = store.cache_capsule.as_ref().ok_or_else(evidence_changed)?;
+            tx.execute(
+                "INSERT INTO signed_isolated_task_replays VALUES(?1,?2,?3,?4)",
+                params![run.to_string(), task, &proof.0[..], source.signer],
+            )
+            .map_err(sql_error)?;
+        }
     } else {
         tx.execute(
             "INSERT INTO isolated_task_replays VALUES(?1,?2,?3,?4)",

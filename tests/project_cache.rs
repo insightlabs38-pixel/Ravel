@@ -315,3 +315,240 @@ fn cross_project_conflicting_fresh_evidence_runs_instead_of_picking_a_winner() {
         .unwrap();
     assert_eq!(fs::read(output.join("first")).unwrap(), b"C");
 }
+
+#[cfg(feature = "signing")]
+#[test]
+fn portable_action_uses_exact_key_and_keeps_its_receipt_without_the_producer() {
+    use ravel::signing;
+    let t = tempfile::tempdir().unwrap();
+    let donor = Product::new(t.path(), "capsule-donor", "A");
+    let recipient = Product::new(t.path(), "capsule-recipient", "A");
+    let changed = Product::new(t.path(), "capsule-changed-content", "B");
+    let wrong_scope = Product::new(t.path(), "capsule-changed-scope", "A");
+    let damaged = Product::new(t.path(), "capsule-late-damage", "A");
+    let source = donor.project.info().id;
+    let full = donor.run(None, "cache-scope-v1");
+    assert_eq!(full["full_coverage"], true);
+    let run = run_id(&full);
+    let source_artifacts = donor.store().run_artifacts(run).unwrap();
+    let seed = t.path().join("fixture.seed");
+    let key = t.path().join("fixture.public");
+    signing::generate(&seed, &key).unwrap();
+    let other_seed = t.path().join("other.seed");
+    let other_key = t.path().join("other.public");
+    signing::generate(&other_seed, &other_key).unwrap();
+    let capsule = t.path().join("verified.action");
+    let ordinary = t.path().join("ordinary.output");
+    let pack = |dest: &Path, cache: bool| {
+        let mut c = donor.command();
+        c.args([
+            "signature",
+            "pack-output",
+            "--project",
+            "--run",
+            &run.to_string(),
+            "--task",
+            "alpha",
+            "--private",
+        ])
+        .arg(&seed)
+        .arg("--into")
+        .arg(dest);
+        if cache {
+            c.arg("--cache-action");
+        }
+        let result = c.output().unwrap();
+        assert!(result.status.success(), "{result:?}");
+        serde_json::from_slice::<serde_json::Value>(&result.stdout).unwrap()
+    };
+    let signed = pack(&capsule, true);
+    let action = signed["capsule"]["cache_action"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_ne!(action, source_artifacts[0].1.id);
+    assert!(pack(&ordinary, false)["capsule"]["cache_action"].is_null());
+
+    let bogus_header = t.path().join("altered-action");
+    let bytes = fs::read(&capsule).unwrap();
+    let at = bytes
+        .windows(action.len())
+        .position(|s| s == action.as_bytes())
+        .unwrap();
+    let mut altered = bytes.clone();
+    altered[at] = if altered[at] == b'a' { b'b' } else { b'a' };
+    fs::write(&bogus_header, altered).unwrap();
+    let bogus_payload = t.path().join("altered-payload");
+    let mut corrupted = bytes;
+    *corrupted.last_mut().unwrap() ^= 1;
+    fs::write(&bogus_payload, corrupted).unwrap();
+
+    let gone = donor.project.info().root.clone();
+    drop(donor);
+    fs::remove_dir_all(gone).unwrap();
+    let invoke = |target: &Product, selected: &Path, signer: &Path, scope: &str, producer: Uuid| {
+        target
+            .command()
+            .args([
+                "pipeline",
+                "run",
+                "pipeline.toml",
+                "--snapshot",
+                &target.snapshot.to_string(),
+                "--component",
+                "app",
+                "--trusted-host",
+                "--host-cache-scope",
+                scope,
+                "--host-cache-capsule",
+            ])
+            .arg(selected)
+            .arg("--host-cache-capsule-key")
+            .arg(signer)
+            .args(["--host-cache-capsule-project", &producer.to_string()])
+            .output()
+            .unwrap()
+    };
+    for (input, trusted, scope) in [
+        (&capsule, &other_key, source),
+        (&bogus_header, &key, source),
+        (&ordinary, &key, source),
+        (&capsule, &key, Uuid::new_v4()),
+    ] {
+        let out = invoke(&recipient, input, trusted, "cache-scope-v1", scope);
+        assert!(!out.status.success(), "{out:?}");
+    }
+    let accepted = invoke(&recipient, &capsule, &key, "cache-scope-v1", source);
+    assert!(accepted.status.success(), "{accepted:?}");
+    let accepted = serde_json::from_slice::<serde_json::Value>(&accepted.stdout).unwrap();
+    let after = recipient.store().receipt(run_id(&accepted["run"])).unwrap();
+    assert!(!after.full_coverage);
+    assert_eq!(after.task_replays.len(), 1);
+    let hit = &after.task_replays[0];
+    assert_eq!(hit.task, "alpha");
+    assert_eq!(hit.action, action);
+    assert_eq!(hit.producer_project, Some(source));
+    assert_eq!(hit.producer, run);
+    assert_eq!(
+        hit.capsule.as_ref().unwrap().signer,
+        signing::fingerprint(&signing::read_public(&key).unwrap())
+    );
+    assert_eq!(
+        recipient.store().run_artifacts(after.id).unwrap(),
+        source_artifacts
+    );
+    for (dest, path, scope) in [
+        (&changed, &capsule, "cache-scope-v1"),
+        (&wrong_scope, &capsule, "other-toolchain"),
+        (&damaged, &bogus_payload, "cache-scope-v1"),
+    ] {
+        let out = invoke(dest, path, &key, scope, source);
+        assert!(out.status.success(), "{out:?}");
+        let after = serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap();
+        assert_eq!(after["run"]["full_coverage"], true);
+        assert!(after["run"]["task_replays"].is_null());
+    }
+    let no_recursive = recipient
+        .command()
+        .args([
+            "signature",
+            "pack-output",
+            "--project",
+            "--cache-action",
+            "--run",
+            &after.id.to_string(),
+            "--task",
+            "alpha",
+            "--private",
+        ])
+        .arg(&seed)
+        .arg("--into")
+        .arg(t.path().join("no-reexport"))
+        .output()
+        .unwrap();
+    assert!(!no_recursive.status.success());
+    assert!(!t.path().join("no-reexport").exists());
+}
+
+#[cfg(feature = "signing")]
+#[test]
+fn signed_portable_evidence_cannot_override_a_conflicting_fresh_local_artifact() {
+    use ravel::signing;
+    let temp = tempfile::tempdir().unwrap();
+    let external = temp.path().join("undeclared-controlled-fixture");
+    let definition = DEFINITION.replace(
+        "'cat app/input > first'",
+        &format!(
+            r#"'cat "$1" > first','local-fixture',{}"#,
+            serde_json::to_string(&external).unwrap()
+        ),
+    );
+    let donor = Product::with_definition(temp.path(), "conflict-donor", "same", &definition);
+    let recipient = Product::with_definition(temp.path(), "conflict-reader", "same", &definition);
+    fs::write(&external, b"donor output").unwrap();
+    let original = donor.run(None, "known-conflicting-action");
+    let key = temp.path().join("public");
+    let seed = temp.path().join("private");
+    signing::generate(&seed, &key).unwrap();
+    let capsule = temp.path().join("candidate");
+    donor
+        .store()
+        .pack_signed_cache_action(
+            signing::OutputSelection {
+                scope: donor.project.info().id,
+                run: run_id(&original),
+                task: "alpha",
+            },
+            &signing::read_private(&seed).unwrap(),
+            &capsule,
+        )
+        .unwrap();
+    fs::write(&external, b"previous local output").unwrap();
+    let _ = recipient.run(None, "known-conflicting-action");
+    fs::write(&external, b"newly executed output").unwrap();
+    let result = recipient
+        .command()
+        .args([
+            "pipeline",
+            "run",
+            "pipeline.toml",
+            "--snapshot",
+            &recipient.snapshot.to_string(),
+            "--component",
+            "app",
+            "--trusted-host",
+            "--host-cache-scope",
+            "known-conflicting-action",
+            "--host-cache-capsule",
+        ])
+        .arg(&capsule)
+        .arg("--host-cache-capsule-key")
+        .arg(&key)
+        .args([
+            "--host-cache-capsule-project",
+            &donor.project.info().id.to_string(),
+        ])
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{result:?}");
+    let result = serde_json::from_slice::<serde_json::Value>(&result.stdout).unwrap();
+    let actual = recipient.store();
+    let id = run_id(&result["run"]);
+    let receipt = actual.receipt(id).unwrap();
+    assert!(receipt.task_replays.iter().all(|row| row.task != "alpha"));
+    let artifact = actual
+        .run_artifacts(id)
+        .unwrap()
+        .into_iter()
+        .find(|(task, _)| task == "alpha")
+        .unwrap()
+        .1;
+    let dest = temp.path().join("executed");
+    actual
+        .materialize_artifact(artifact.id.parse().unwrap(), &dest)
+        .unwrap();
+    assert_eq!(
+        fs::read(dest.join("first")).unwrap(),
+        b"newly executed output"
+    );
+}

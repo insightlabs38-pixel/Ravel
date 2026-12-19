@@ -34,6 +34,8 @@ pub struct RunStore {
     read_only_runtime: bool,
     #[cfg(unix)]
     pub(crate) cache_donor: Option<(Uuid, Box<RunStore>)>,
+    #[cfg(all(unix, feature = "signing"))]
+    pub(crate) cache_capsule: Option<crate::signing::ActionDonor>,
 }
 #[derive(Debug, Serialize)]
 pub struct RunReceipt {
@@ -63,6 +65,14 @@ pub struct TaskReplay {
     pub action: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub producer_project: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub capsule: Option<CapsuleReplayProof>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct CapsuleReplayProof {
+    pub statement: String,
+    pub signer: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -91,6 +101,8 @@ impl RunStore {
             read_only_runtime: false,
             #[cfg(unix)]
             cache_donor: None,
+            #[cfg(all(unix, feature = "signing"))]
+            cache_capsule: None,
         };
         if create {
             let mut c = database(&store.root, true)?;
@@ -144,6 +156,8 @@ impl RunStore {
             read_only_runtime: true,
             #[cfg(unix)]
             cache_donor: None,
+            #[cfg(all(unix, feature = "signing"))]
+            cache_capsule: None,
         };
         if !matches!(version(&store.connection()?)?, 1..=4) {
             return Err(invalid("read-only runtime schema is unsupported"));
@@ -388,6 +402,7 @@ impl RunStore {
                     producer: producer.parse().map_err(io::Error::other)?,
                     action: hex(action)?,
                     producer_project: None,
+                    capsule: None,
                 })
             })
             .collect::<io::Result<Vec<_>>>()?
@@ -402,20 +417,43 @@ impl RunStore {
                 [], |row| row.get::<_, bool>(0)
             ).map_err(sql_error)?
         {
-            let mut query = tx.prepare(
-                "SELECT task,producer,action,project FROM external_isolated_task_replays WHERE run=?1 ORDER BY task",
+            let has_cert: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='signed_isolated_task_replays' AND type='table')",
+                [], |row| row.get(0)
             ).map_err(sql_error)?;
+            let sql = if has_cert {
+                "SELECT r.task,r.producer,r.action,r.project,c.statement,c.signer
+                 FROM external_isolated_task_replays r
+                 LEFT JOIN signed_isolated_task_replays c ON c.run=r.run AND c.task=r.task
+                 WHERE r.run=?1 ORDER BY r.task"
+            } else {
+                "SELECT task,producer,action,project,NULL,NULL
+                 FROM external_isolated_task_replays WHERE run=?1 ORDER BY task"
+            };
+            let mut query = tx.prepare(sql).map_err(sql_error)?;
             let rows = query.query_map([id.to_string()], |row| Ok((
                 row.get::<_, String>(0)?, row.get::<_, String>(1)?,
                 row.get::<_, Vec<u8>>(2)?, row.get::<_, String>(3)?,
+                row.get::<_, Option<Vec<u8>>>(4)?, row.get::<_, Option<String>>(5)?,
             ))).map_err(sql_error)?;
             for row in rows {
-                let (task, producer, action, project) = row.map_err(sql_error)?;
+                let (task, producer, action, project, statement, signer) = row.map_err(sql_error)?;
+                let capsule = match (statement, signer) {
+                    (None, None) => None,
+                    (Some(statement), Some(signer)) => {
+                        if signer.parse::<ObjectId>().map_err(io::Error::other)?.to_string() != signer {
+                            return Err(invalid("noncanonical signed cache signer identity"));
+                        }
+                        Some(CapsuleReplayProof { statement: hex(statement)?, signer })
+                    }
+                    _ => return Err(invalid("incomplete signed cache replay evidence")),
+                };
                 task_replays.push(TaskReplay {
                     task,
                     producer: producer.parse().map_err(io::Error::other)?,
                     action: hex(action)?,
                     producer_project: Some(project.parse().map_err(io::Error::other)?),
+                    capsule,
                 });
             }
             task_replays.sort_unstable_by(|a, b| a.task.cmp(&b.task));

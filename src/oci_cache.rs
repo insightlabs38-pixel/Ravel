@@ -132,6 +132,34 @@ impl RunStore {
         self.run_cached_host(plan, scope, materialize)
     }
 
+    #[cfg(feature = "signing")]
+    pub fn run_cached_host_from_capsule(
+        mut self,
+        plan: &PipelinePlan,
+        scope: &str,
+        destination: &Project,
+        (producer_project, capsule, public_key): (Uuid, &Path, &Path),
+        materialize: impl FnOnce(&Path) -> io::Result<()>,
+    ) -> io::Result<RunReceipt> {
+        if plan.definition.isolated_jobs.is_none()
+            || plan.definition.uses_oci()
+            || self.root() != destination.info().root.join(".ravel-project/runtime")
+            || destination.info().id == producer_project
+            || self.cache_donor.is_some()
+        {
+            return Err(invalid(
+                "portable cache reuse requires a different scoped Project and pinned isolated host DAG",
+            ));
+        }
+        let key = crate::signing::read_public(public_key)?;
+        self.cache_capsule = Some(crate::signing::ActionDonor::open(
+            capsule,
+            key,
+            producer_project,
+        )?);
+        self.run_cached_host(plan, scope, materialize)
+    }
+
     pub fn run_cached_host(
         &self,
         plan: &PipelinePlan,

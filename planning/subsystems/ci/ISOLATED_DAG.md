@@ -48,3 +48,51 @@ cancellation paths retain their separate tests. Reproduce:
 [Raw rows](../../research/ci/ISOLATED_FOCUSED_RESULTS.csv).
 Optimized full-feature candidate SHA-256:
 `828cc0759e6d2e2e7f3a7bfac340021f047ab853529f00ef8282a250238f3329`.
+
+## Portable signed action reuse
+
+With the signing build on Unix, export one successful task from a fully
+executed isolated Project Run using
+`signature pack-output --project --cache-action --run RUN --task TASK
+--private SEED --into ACTION_FILE`. The ordinary artifact capsule remains
+unchanged when the option is absent. The extra detached typed statement
+binds the exact action key to the producing Run, Project, task and artifact.
+A partially reused Run, unattached action, or disagreeing local producer
+evidence cannot be exported through this option.
+
+A different published Project may explicitly select the capsule, its
+independently trusted key and the exact producing Project UUID:
+
+```sh
+ravel pipeline run pipeline.toml --snapshot EXACT --component app \
+  --trusted-host --host-cache-scope local-tools-v1 \
+  --host-cache-capsule ACTION_FILE --host-cache-capsule-key SIGNER.pub \
+  --host-cache-capsule-project PRODUCER_PROJECT_UUID
+```
+
+The recipient computes its own current isolated action key. A changed
+input, executable, dependency artifact or operator toolchain scope cannot
+reuse the signed output. A wrong signer, altered action statement or
+ordinary unsigned-action capsule is refused at selection. On a matched
+action, bytes enter private scratch and are fully checked before the
+verified artifact can join a local Run. Late damage or a disagreement with
+fresh local evidence causes a fresh task instead of replay. Subsequent
+tasks can consume the exact artifact through their normal declared
+dependency route. The signer and action statement appear in the replay
+receipt, including when the producer repository is gone. No external
+signer is enrolled permanently. The Run remains non-full-coverage when
+any task replays; this option cannot be used for a proposal, focused Run,
+retry, OCI mode, or protected deployment validation.
+
+The exact ext4 holdout exported a 99,736-byte capsule (7.6 ms to pack)
+for one 900-function GCC task, removed the donor and seed, then ran
+fresh recipients using a four-compiler DAG and its downstream archive.
+Across six rotated pairs per case, equivalent inputs replayed one task
+and cut median process CPU from 6.12 to 3.37 s (5/6); changes to another
+lane retained that hit and cut CPU from 4.86 to 3.68 s (6/6). Wall was
+mixed (4/6 faster in each). Changing the certified task's own input
+produced no hits, and both time distributions were mixed. Every final
+and intermediate artifact ID matched between fresh and portable Runs.
+Fresh producer execution and export are outside replay timings.
+[Raw receipts](../../research/ci/PORTABLE_ACTION_CAPSULE_EXT4.csv) and
+[reproducer](../../../scripts/project-capsule-holdout.py).

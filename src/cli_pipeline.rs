@@ -87,6 +87,18 @@ pub(super) enum PipelineCommand {
         /// Read eligible fresh outputs from one other explicitly trusted local Project.
         #[arg(long, requires = "host_cache_scope")]
         host_cache_from_project: Option<std::path::PathBuf>,
+        /// Use one explicitly trusted signed isolated-action capsule from another Project.
+        #[cfg(all(unix, feature = "signing"))]
+        #[arg(long, requires_all = ["host_cache_scope", "host_cache_capsule_key", "host_cache_capsule_project", "snapshot"], conflicts_with = "host_cache_from_project")]
+        host_cache_capsule: Option<std::path::PathBuf>,
+        /// Public key independently trusted to sign the selected capsule.
+        #[cfg(all(unix, feature = "signing"))]
+        #[arg(long, requires = "host_cache_capsule")]
+        host_cache_capsule_key: Option<std::path::PathBuf>,
+        /// Exact producer Project UUID trusted for this capsule.
+        #[cfg(all(unix, feature = "signing"))]
+        #[arg(long, requires = "host_cache_capsule")]
+        host_cache_capsule_project: Option<Uuid>,
         /// Start a fresh full Run from the exact inputs of a failed, interrupted or cancelled Run.
         #[arg(long, conflicts_with_all = ["focus_from", "proposal", "reuse"])]
         retry_of: Option<Uuid>,
@@ -191,6 +203,8 @@ enum ReuseRequest<'a> {
     None,
     Docker,
     ProjectedDocker,
+    #[cfg(feature = "signing")]
+    Capsule(&'a str, (Uuid, &'a std::path::Path, &'a std::path::Path)),
     Host(&'a str, Option<&'a std::path::Path>),
 }
 impl Source {
@@ -327,6 +341,15 @@ impl Source {
                         store.run_cached_projected_project_docker(plan, project)
                     }
                 },
+                #[cfg(feature = "signing")]
+                ReuseRequest::Capsule(scope, inputs) => {
+                    let Self::Project(target) = self else {
+                        return Err(bad(
+                            "portable cache reuse requires a published Project Snapshot",
+                        ));
+                    };
+                    store.run_cached_host_from_capsule(plan, scope, target, inputs, materialize)
+                }
                 ReuseRequest::Host(scope, _) => match donor {
                     Some((target, source)) => store.run_cached_host_from_project(
                         plan,
@@ -563,6 +586,12 @@ pub(super) fn run(cli: &crate::Cli, c: &PipelineCommand) -> io::Result<()> {
             reuse_scoped,
             host_cache_scope,
             host_cache_from_project,
+            #[cfg(all(unix, feature = "signing"))]
+            host_cache_capsule,
+            #[cfg(all(unix, feature = "signing"))]
+            host_cache_capsule_key,
+            #[cfg(all(unix, feature = "signing"))]
+            host_cache_capsule_project,
             retry_of,
         } => {
             if !trusted_host && !docker {
@@ -597,6 +626,25 @@ pub(super) fn run(cli: &crate::Cli, c: &PipelineCommand) -> io::Result<()> {
                     None if *reuse_scoped => ReuseRequest::ProjectedDocker,
                     None if *reuse => ReuseRequest::Docker,
                     None => ReuseRequest::None,
+                };
+                #[cfg(feature = "signing")]
+                let reuse = if let Some(capsule) = host_cache_capsule.as_deref() {
+                    ReuseRequest::Capsule(
+                        host_cache_scope
+                            .as_deref()
+                            .ok_or_else(|| bad("portable cache reuse needs a toolchain scope"))?,
+                        (
+                            host_cache_capsule_project.ok_or_else(|| {
+                                bad("portable cache reuse needs a producer Project")
+                            })?,
+                            capsule,
+                            host_cache_capsule_key
+                                .as_deref()
+                                .ok_or_else(|| bad("portable cache reuse needs a public key"))?,
+                        ),
+                    )
+                } else {
+                    reuse
                 };
                 let receipt = context.run(
                     &plan,

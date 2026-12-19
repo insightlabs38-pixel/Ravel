@@ -159,6 +159,10 @@ pub(super) enum SignatureCommand {
         task: String,
         #[arg(long)]
         project: bool,
+        /// Also certify the exact fresh isolated host action for portable reuse.
+        #[cfg(unix)]
+        #[arg(long, requires = "project")]
+        cache_action: bool,
         #[arg(long)]
         private: PathBuf,
         #[arg(long)]
@@ -311,6 +315,8 @@ pub(super) fn run(cli: &crate::Cli, command: &SignatureCommand) -> io::Result<()
             run,
             task,
             project,
+            #[cfg(unix)]
+            cache_action,
             private,
             into,
         } => {
@@ -322,15 +328,19 @@ pub(super) fn run(cli: &crate::Cli, command: &SignatureCommand) -> io::Result<()
             };
             let key = signing::read_private(private)?;
             let store = ravel::run_store::RunStore::open(&source.metadata(), false)?;
-            let result = store.pack_signed_output(
-                signing::OutputSelection {
-                    scope,
-                    run: *run,
-                    task,
-                },
-                &key,
-                into,
-            )?;
+            let selection = signing::OutputSelection {
+                scope,
+                run: *run,
+                task,
+            };
+            #[cfg(unix)]
+            let result = if *cache_action {
+                store.pack_signed_cache_action(selection, &key, into)?
+            } else {
+                store.pack_signed_output(selection, &key, into)?
+            };
+            #[cfg(not(unix))]
+            let result = store.pack_signed_output(selection, &key, into)?;
             json!({"schema":1,"capsule":result})
         }
         SignatureCommand::CheckOutputCapsule {

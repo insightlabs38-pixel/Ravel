@@ -37,6 +37,7 @@ impl OutputSelection<'_> {
     }
 }
 
+#[derive(Clone, Copy)]
 pub enum CapsuleTrust<'a> {
     Key(&'a VerifyingKey),
     Policy(&'a TrustPolicy),
@@ -48,6 +49,15 @@ struct Header {
     signature: DetachedSignature,
     evidence: super::RunOutputEvidence,
     artifact: Artifact,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cache_action: Option<CacheCertification>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CacheCertification {
+    action: String,
+    proof: DetachedSignature,
 }
 
 #[derive(Debug, Serialize)]
@@ -57,6 +67,8 @@ pub struct OutputCapsule {
     pub evidence: super::RunOutputEvidence,
     pub files: usize,
     pub bytes: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_action: Option<String>,
 }
 
 impl Header {
@@ -67,6 +79,7 @@ impl Header {
             evidence: self.evidence,
             files: self.artifact.entries.len(),
             bytes: self.artifact.entries.iter().map(|entry| entry.bytes).sum(),
+            cache_action: self.cache_action.map(|action| action.action),
         }
     }
 }
@@ -85,7 +98,40 @@ impl RunStore {
             signature: sign(key, statement)?,
             evidence,
             artifact,
+            cache_action: None,
         };
+        self.write_output_capsule(header, output)
+    }
+
+    #[cfg(unix)]
+    pub fn pack_signed_cache_action(
+        &self,
+        selection: OutputSelection<'_>,
+        key: &SigningKey,
+        output: &Path,
+    ) -> io::Result<OutputCapsule> {
+        selection.check()?;
+        let (statement, evidence, artifact) =
+            self.output_parts(selection.scope, selection.run, selection.task)?;
+        let artifact_id = artifact.id.parse().map_err(io::Error::other)?;
+        let action =
+            crate::task_cache::fresh_action_id(self, selection.run, selection.task, artifact_id)?;
+        let proof = sign(key, cache_statement(selection.scope, action, &evidence)?)?;
+        self.write_output_capsule(
+            Header {
+                signature: sign(key, statement)?,
+                evidence,
+                artifact,
+                cache_action: Some(CacheCertification {
+                    action: action.to_string(),
+                    proof,
+                }),
+            },
+            output,
+        )
+    }
+
+    fn write_output_capsule(&self, header: Header, output: &Path) -> io::Result<OutputCapsule> {
         let encoded = serde_json::to_vec(&header).map_err(io::Error::other)?;
         if encoded.len() > MAX_HEAD {
             return Err(invalid(
@@ -142,7 +188,12 @@ fn verified_header(
     selection: OutputSelection<'_>,
     trust: CapsuleTrust<'_>,
 ) -> io::Result<Header> {
-    selection.check()?;
+    let header = read_capsule_header(input)?;
+    check_capsule_header(&header, selection, trust)?;
+    Ok(header)
+}
+
+fn read_capsule_header(input: &mut impl Read) -> io::Result<Header> {
     let mut magic = [0; MAGIC.len()];
     input.read_exact(&mut magic)?;
     if magic != *MAGIC {
@@ -160,6 +211,15 @@ fn verified_header(
     if serde_json::to_vec(&header).map_err(io::Error::other)? != bytes {
         return Err(invalid("signed output capsule header is not canonical"));
     }
+    Ok(header)
+}
+
+fn check_capsule_header(
+    header: &Header,
+    selection: OutputSelection<'_>,
+    trust: CapsuleTrust<'_>,
+) -> io::Result<()> {
+    selection.check()?;
     header.artifact.validate_manifest()?;
     if header.evidence.artifact != header.artifact.id
         || header.evidence.run != selection.run
@@ -186,11 +246,139 @@ fn verified_header(
         ));
     }
     let expected = header.evidence.statement(selection.scope)?;
-    match trust {
-        CapsuleTrust::Key(key) => header.signature.verify(&expected, key)?,
-        CapsuleTrust::Policy(policy) => policy.verify(&header.signature, &expected)?,
+    verify_statement(&header.signature, &expected, trust)?;
+    if let Some(action) = &header.cache_action {
+        let id: ObjectId = action.action.parse().map_err(io::Error::other)?;
+        if action.action != id.to_string()
+            || action.proof.public_key_id != header.signature.public_key_id
+        {
+            return Err(invalid("signed cache action selection or signer differs"));
+        }
+        verify_statement(
+            &action.proof,
+            &cache_statement(selection.scope, id, &header.evidence)?,
+            trust,
+        )?;
     }
-    Ok(header)
+    Ok(())
+}
+
+fn verify_statement(
+    signature: &DetachedSignature,
+    expected: &Statement,
+    trust: CapsuleTrust<'_>,
+) -> io::Result<()> {
+    match trust {
+        CapsuleTrust::Key(key) => signature.verify(expected, key),
+        CapsuleTrust::Policy(policy) => policy.verify(signature, expected),
+    }
+}
+
+fn cache_statement(
+    scope: Uuid,
+    action: ObjectId,
+    evidence: &super::RunOutputEvidence,
+) -> io::Result<Statement> {
+    if evidence.attempt != 1
+        || evidence.cache_of.is_some()
+        || !evidence.full_coverage
+        || evidence.projected_inputs.is_some()
+    {
+        return Err(invalid(
+            "portable cache evidence requires an original full isolated Run",
+        ));
+    }
+    let mut hash = blake3::Hasher::new();
+    hash.update(b"RAVEL\0EXACT-ISOLATED-CACHE-RESULT\0v1\0");
+    hash.update(&action.0);
+    hash.update(&serde_json::to_vec(evidence).map_err(io::Error::other)?);
+    Ok(Statement::new(
+        super::SubjectKind::IsolatedCacheAction,
+        scope,
+        ObjectId(*hash.finalize().as_bytes()),
+    ))
+}
+
+#[cfg(unix)]
+pub(crate) struct ActionDonor {
+    pub scope: Uuid,
+    pub run: Uuid,
+    pub task: String,
+    pub action: ObjectId,
+    pub artifact: ObjectId,
+    pub proof: ObjectId,
+    pub signer: String,
+    key: VerifyingKey,
+    file: std::path::PathBuf,
+}
+
+#[cfg(unix)]
+impl ActionDonor {
+    pub(crate) fn open(file: &Path, key: VerifyingKey, scope: Uuid) -> io::Result<Self> {
+        let mut input = BufReader::new(crate::io::open_regular_nofollow(file)?);
+        let header = read_capsule_header(&mut input)?;
+        let selection = OutputSelection {
+            scope,
+            run: header.evidence.run,
+            task: &header.evidence.task,
+        };
+        check_capsule_header(&header, selection, CapsuleTrust::Key(&key))?;
+        let cert = header
+            .cache_action
+            .ok_or_else(|| invalid("capsule has no certified isolated action"))?;
+        Ok(Self {
+            scope: selection.scope,
+            run: selection.run,
+            task: selection.task.to_owned(),
+            action: cert.action.parse().map_err(io::Error::other)?,
+            artifact: header.artifact.id.parse().map_err(io::Error::other)?,
+            proof: cert
+                .proof
+                .statement
+                .object
+                .parse()
+                .map_err(io::Error::other)?,
+            signer: cert.proof.public_key_id,
+            key,
+            file: file.to_path_buf(),
+        })
+    }
+
+    pub(crate) fn import(&self, recipient: &RunStore) -> io::Result<Artifact> {
+        let scratch = tempfile::tempdir_in(recipient.root())?;
+        let temporary = crate::pool::LoosePool::open(scratch.path())?;
+        let mut input = BufReader::new(crate::io::open_regular_nofollow(&self.file)?);
+        let header = verified_header(
+            &mut input,
+            OutputSelection {
+                scope: self.scope,
+                run: self.run,
+                task: &self.task,
+            },
+            CapsuleTrust::Key(&self.key),
+        )?;
+        let cert = header
+            .cache_action
+            .ok_or_else(|| invalid("capsule lost its signed action"))?;
+        if cert.action.parse::<ObjectId>().ok() != Some(self.action)
+            || cert.proof.statement.object.parse::<ObjectId>().ok() != Some(self.proof)
+            || header.artifact.id.parse::<ObjectId>().ok() != Some(self.artifact)
+        {
+            return Err(invalid("cache capsule changed after selection"));
+        }
+        temporary.populate_provisional(|population| {
+            for entry in &header.artifact.entries {
+                population.put_blob(
+                    (&mut input).take(entry.bytes),
+                    entry.bytes,
+                    entry.blob.parse().map_err(io::Error::other)?,
+                )?;
+            }
+            require_eof(&mut input)
+        })?;
+        recipient.import_cache_artifact_from_pool(&temporary, &header.artifact)?;
+        Ok(header.artifact)
+    }
 }
 
 fn verified_payload(
@@ -369,6 +557,7 @@ mod tests {
             signature: sign(&signing, evidence.statement(scope).unwrap()).unwrap(),
             evidence,
             artifact,
+            cache_action: None,
         };
         let serialized = serde_json::to_vec(&header).unwrap();
         let mut capsule = Vec::from(MAGIC);

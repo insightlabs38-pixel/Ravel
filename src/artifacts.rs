@@ -153,6 +153,17 @@ impl RunStore {
             return Ok(());
         }
         let source = LoosePool::open_existing(&source.root().join("artifact-pool"))?;
+        self.import_cache_artifact_from_pool(&source, artifact)
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn import_cache_artifact_from_pool(
+        &self,
+        source: &LoosePool,
+        artifact: &Artifact,
+    ) -> io::Result<()> {
+        artifact.validate_manifest()?;
+        let id: ObjectId = artifact.id.parse().map_err(io::Error::other)?;
         let destination = self.writable_artifact_pool()?;
         let mut sizes = std::collections::BTreeMap::new();
         destination.populate_provisional(|writer| {
@@ -164,7 +175,7 @@ impl RunStore {
                     }
                     continue;
                 }
-                writer.copy_exact_blob(&source, blob, |actual| {
+                writer.copy_exact_blob(source, blob, |actual| {
                     if actual == entry.bytes {
                         Ok(())
                     } else {
