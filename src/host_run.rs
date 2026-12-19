@@ -15,7 +15,7 @@ use std::{
     fs::{self, File},
     io::{self, Read, Write},
     os::{fd::AsFd, unix::process::CommandExt},
-    path::Path,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
     thread,
     time::{Duration, Instant},
@@ -23,6 +23,7 @@ use std::{
 use uuid::Uuid;
 
 const LOG_CAP: usize = 1 << 20;
+const OWNED_LAUNCH: &[u8; 16] = b"ravel-run-owner1";
 
 impl RunStore {
     pub fn run_trusted_host(
@@ -120,22 +121,22 @@ impl RunStore {
         retry_of: Option<Uuid>,
         materialize: impl FnOnce(&Path) -> io::Result<()>,
     ) -> io::Result<RunReceipt> {
-        let id = self.record_execution(plan, impact, retry_of)?;
-        let run = self.root().join(id.to_string());
-        fs::create_dir(&run)?;
-        let lock = fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .open(run.join("owner.lock"))?;
-        fs2::FileExt::try_lock_exclusive(&lock)?;
+        let (id, run, lock) = self.begin_owned_execution(plan, impact, retry_of)?;
+        #[cfg(test)]
+        if std::env::var_os("RAVEL_TEST_RUN_BEFORE_START").is_some() {
+            std::process::exit(87);
+        }
         let captured = run.join("source");
         let c = self.connection()?;
-        c.execute(
+        if c.execute(
             "UPDATE runs SET state='running' WHERE id=?1 AND state='planned'",
             [id.to_string()],
         )
-        .map_err(crate::repository::sql_error)?;
+        .map_err(crate::repository::sql_error)?
+            != 1
+        {
+            return Err(io::Error::other("Run changed before launch"));
+        }
         if impact.is_some_and(|selection| selection.tasks.iter().all(|task| !task.selected)) {
             if self.cancellation_requested(id)? {
                 finish(self, id, "cancelled", Some("cancelled by request"))?;
@@ -282,16 +283,65 @@ impl RunStore {
         self.receipt(id)
     }
 
+    fn begin_owned_execution(
+        &self,
+        plan: &PipelinePlan,
+        impact: Option<&Impact>,
+        retry_of: Option<Uuid>,
+    ) -> io::Result<(Uuid, PathBuf, File)> {
+        let id = Uuid::new_v4();
+        let run = self.root().join(id.to_string());
+        let mut c = self.connection()?;
+        let tx = c
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(crate::repository::sql_error)?;
+        Self::insert_execution(&tx, id, plan, impact, retry_of)?;
+        // No reader can see a planned execution before its owner is locked.
+        fs::create_dir(&run)?;
+        let mut lock = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(run.join("owner.lock"))?;
+        fs2::FileExt::try_lock_exclusive(&lock)?;
+        lock.write_all(OWNED_LAUNCH)?;
+        lock.sync_all()?;
+        File::open(&run)?.sync_all()?;
+        File::open(self.root())?.sync_all()?;
+        tx.commit().map_err(crate::repository::sql_error)?;
+        Ok((id, run, lock))
+    }
+
     pub fn recover_interrupted(&self, id: Uuid) -> io::Result<RunReceipt> {
         let current = self.receipt(id)?;
-        if current.state != "running" {
+        if !matches!(current.state.as_str(), "planned" | "running") {
             return Ok(current);
         }
         let p = self.root().join(id.to_string()).join("owner.lock");
-        let lock = fs::OpenOptions::new().read(true).write(true).open(p)?;
+        let mut lock = match fs::OpenOptions::new().read(true).write(true).open(p) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound && current.state == "planned" => {
+                // An ordinary plan or a legacy reservation is not owned execution.
+                return Ok(current);
+            }
+            result => result?,
+        };
         fs2::FileExt::try_lock_exclusive(&lock)?;
         let current = self.receipt(id)?;
-        if current.state == "running" {
+        if current.state == "planned" {
+            let mut marker = [0; OWNED_LAUNCH.len()];
+            match lock.read_exact(&mut marker) {
+                Ok(()) if &marker == OWNED_LAUNCH => finish_from(
+                    self,
+                    id,
+                    "planned",
+                    "interrupted",
+                    Some("runner exited before starting the Run"),
+                )?,
+                Ok(()) => (),
+                Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => (),
+                Err(e) => return Err(e),
+            }
+        } else if current.state == "running" {
             if self.definition(id)?.uses_oci() {
                 let run = self.root().join(id.to_string());
                 let docker = Docker::local(&run)?;
@@ -331,6 +381,15 @@ fn attempt(
     Ok(())
 }
 fn finish(store: &RunStore, id: Uuid, state: &str, reason: Option<&str>) -> io::Result<()> {
+    finish_from(store, id, "running", state, reason)
+}
+fn finish_from(
+    store: &RunStore,
+    id: Uuid,
+    prior: &str,
+    state: &str,
+    reason: Option<&str>,
+) -> io::Result<()> {
     let mut c = store.connection()?;
     let tx = c
         .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -347,8 +406,8 @@ fn finish(store: &RunStore, id: Uuid, state: &str, reason: Option<&str>) -> io::
     .map_err(crate::repository::sql_error)?;
     if tx
         .execute(
-            "UPDATE runs SET state=?1 WHERE id=?2 AND state='running'",
-            params![state, id.to_string()],
+            "UPDATE runs SET state=?1 WHERE id=?2 AND state=?3",
+            params![state, id.to_string(), prior],
         )
         .map_err(crate::repository::sql_error)?
         != 1
@@ -617,4 +676,80 @@ fn stop(child: &mut std::process::Child) {
         let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
     }
     let _ = child.kill();
+}
+
+#[cfg(test)]
+mod launch_tests {
+    use super::*;
+    use crate::{object::ObjectId, pipeline::Pipeline};
+
+    fn plan() -> PipelinePlan {
+        let definition = Pipeline::parse(
+            "schema=1\nname='cut'\n[[tasks]]\nname='check'\nargv=['sh','-c','printf ready']\n",
+        )
+        .unwrap();
+        PipelinePlan {
+            pipeline: definition.identity().unwrap(),
+            order: definition.order().unwrap(),
+            definition,
+            history: ObjectId([1; 32]),
+            content: ObjectId([2; 32]),
+            config: ObjectId([3; 32]),
+        }
+    }
+
+    #[test]
+    fn launch_child() {
+        let Some(path) = std::env::var_os("RAVEL_TEST_RUN_META") else {
+            return;
+        };
+        let store = RunStore::open(Path::new(&path), true).unwrap();
+        let _ = store.run_trusted_host(&plan(), |_| panic!("task started after fixture cut"));
+        panic!("launch cut did not exit");
+    }
+
+    #[test]
+    fn interrupted_prelaunch_run_recovers_and_retries_without_running_commands_twice() {
+        let root = tempfile::tempdir().unwrap();
+        let exited = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "host_run::launch_tests::launch_child"])
+            .env("RAVEL_TEST_RUN_META", root.path())
+            .env("RAVEL_TEST_RUN_BEFORE_START", "1")
+            .output()
+            .unwrap();
+        assert_eq!(exited.status.code(), Some(87));
+        let store = RunStore::open(root.path(), false).unwrap();
+        let planned = store.recent(2).unwrap().pop().unwrap();
+        assert_eq!(planned.state, "planned");
+        let run = store.root().join(planned.id.to_string());
+        assert!(!run.join("source").exists());
+        assert!(!run.join("0.stdout").exists());
+        let stopped = store.recover_interrupted(planned.id).unwrap();
+        assert_eq!(stopped.state, "interrupted");
+        assert_eq!(stopped.attempts[0].state, "interrupted");
+        let retry = store
+            .retry_full_run(&plan(), planned.id, false, |p| fs::create_dir(p))
+            .unwrap();
+        assert_eq!(retry.retry_of, Some(planned.id));
+        assert_eq!(retry.state, "succeeded");
+        assert_eq!(store.log(retry.id, "check", false).unwrap(), b"ready");
+        assert!(!run.join("0.stdout").exists());
+    }
+
+    #[test]
+    fn recovery_refuses_live_owner_and_leaves_unowned_plan_alone() {
+        let root = tempfile::tempdir().unwrap();
+        let store = RunStore::open(root.path(), true).unwrap();
+        let plan = plan();
+        let unowned = store.record(&plan).unwrap();
+        assert_eq!(store.recover_interrupted(unowned).unwrap().state, "planned");
+        let (owned, _, lock) = store.begin_owned_execution(&plan, None, None).unwrap();
+        assert!(store.recover_interrupted(owned).is_err());
+        assert_eq!(store.receipt(owned).unwrap().state, "planned");
+        drop(lock);
+        assert_eq!(
+            store.recover_interrupted(owned).unwrap().state,
+            "interrupted"
+        );
+    }
 }

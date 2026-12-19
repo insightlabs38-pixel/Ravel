@@ -104,21 +104,12 @@ impl RunStore {
         Ok(store)
     }
     pub fn record(&self, plan: &PipelinePlan) -> io::Result<Uuid> {
-        self.record_execution(plan, None, None)
-    }
-
-    pub(crate) fn record_execution(
-        &self,
-        plan: &PipelinePlan,
-        impact: Option<&Impact>,
-        retry_of: Option<Uuid>,
-    ) -> io::Result<Uuid> {
         let id = Uuid::new_v4();
         let mut c = self.connection()?;
         let tx = c
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql_error)?;
-        Self::insert_execution(&tx, id, plan, impact, retry_of)?;
+        Self::insert_execution(&tx, id, plan, None, None)?;
         tx.commit().map_err(sql_error)?;
         Ok(id)
     }

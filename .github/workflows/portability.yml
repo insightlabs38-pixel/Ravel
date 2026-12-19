@@ -1,3 +1,4 @@
+# Qualification point: guarded Run startup, exact retry and static header limits.
 # Qualification point: schema v14 edited merge resolutions with legacy choices.
 # Qualification point: retain common journal SQL imports for Windows.
 # Qualification point: portable CAS tree construction for offline stack replay.
