@@ -515,7 +515,7 @@ mod hosted {
                 .unwrap()
         };
         let first = publish(None, a, &good);
-        let mut runner = Supervisor::start(root, state.id, 6);
+        let mut runner = Supervisor::start(root, state.id, 7);
         until(&store, |state| state.serving == Some(first.id));
         assert_eq!(body(fixed), "alpha");
         assert_head(fixed, 5);
@@ -557,6 +557,15 @@ mod hosted {
         );
 
         let rejected = publish(Some(absent.id), b, &bad);
+        until(&store, |state| {
+            state.desired == Some(rejected.id) && state.problem.is_some()
+        });
+        assert_eq!(store.backend("web").unwrap().serving, Some(first.id));
+        assert_eq!(body(fixed), "alpha");
+        assert!(store.retry_backend("web", first.id).is_err());
+        let retry = store.retry_backend("web", rejected.id).unwrap();
+        assert_eq!(retry.desired, Some(rejected.id));
+        assert!(retry.problem.is_none());
         until(&store, |state| {
             state.desired == Some(rejected.id) && state.problem.is_some()
         });

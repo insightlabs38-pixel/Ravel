@@ -35,6 +35,12 @@ pub(super) enum BackendCommand {
         #[arg(long)]
         expect: Uuid,
     },
+    /// Retry exactly the currently desired failed generation.
+    Retry {
+        name: String,
+        #[arg(long)]
+        expect: Uuid,
+    },
     Stop {
         name: String,
         #[arg(long)]
@@ -89,6 +95,9 @@ pub(super) fn run(cli: &crate::Cli, project: bool, cmd: &BackendCommand) -> io::
         }
         BackendCommand::Rollback { name, to, expect } => {
             json!({"schema":1,"backend":store.select_backend(name,Some(*expect),Some(*to))?})
+        }
+        BackendCommand::Retry { name, expect } => {
+            json!({"schema":1,"backend":store.retry_backend(name,*expect)?})
         }
         BackendCommand::Stop { name, expect } => {
             json!({"schema":1,"backend":store.select_backend(name,Some(*expect),None)?})

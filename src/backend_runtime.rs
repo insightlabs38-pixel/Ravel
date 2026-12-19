@@ -2,6 +2,7 @@
 //! The front door is a bounded loopback HTTP read proxy, not a public gateway.
 use crate::{
     backend_config::{BackendGeneration, BackendState},
+    deployment_events::Wake,
     dev_env::capture,
     io::read_bounded,
     oci::Docker,
@@ -106,6 +107,8 @@ impl RunStore {
         )?;
         let route = RwLock::new(None);
         let done = AtomicBool::new(false);
+        let mut wake = Wake::register_backend(self, &selected.name)?;
+        let stop = wake.stop_notifier()?;
         thread::scope(|scope| {
             let proxy = scope.spawn(|| {
                 let result = serve(
@@ -117,6 +120,7 @@ impl RunStore {
                     limit,
                 );
                 done.store(true, Ordering::Release);
+                stop();
                 result
             });
             let result = self.supervise_backend(
@@ -126,6 +130,7 @@ impl RunStore {
                 &host.client,
                 &route,
                 &done,
+                &mut wake,
             );
             done.store(true, Ordering::Release);
             let serve_result = proxy
@@ -135,6 +140,7 @@ impl RunStore {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn supervise_backend<'d>(
         &self,
         initial: &BackendState,
@@ -143,13 +149,18 @@ impl RunStore {
         client: &Client,
         route: &RwLock<Option<Arc<Slot<'d>>>>,
         done: &AtomicBool,
+        wake: &mut Wake<'_>,
     ) -> io::Result<()> {
+        const HEALTH: Duration = Duration::from_secs(2);
+        const FALLBACK: Duration = Duration::from_secs(10);
         let mut live: Option<Arc<Slot<'d>>> = None;
         let mut serving = None;
         let mut attempted = None;
         let mut attempts = 0;
         let mut restarted = false;
         let mut checked = Instant::now();
+        let db = self.connection()?;
+        let mut wake_problem = None;
         let persisted = self.backend(&initial.name)?;
         if let (Some(desired), Some(prior)) = (persisted.desired, persisted.last_healthy) {
             if desired != prior {
@@ -158,8 +169,15 @@ impl RunStore {
                     .and_then(|g| self.start_backend(docker, home, client, &g, done))
                 {
                     let candidate = Arc::new(candidate);
+                    let problem = persisted.problem.as_deref();
                     if activate(route, Some(candidate.clone()), || {
-                        self.mark_backend(persisted.id, Some(desired), Some(prior), None)
+                        self.mark_backend(
+                            persisted.id,
+                            Some(desired),
+                            Some(prior),
+                            problem,
+                            problem,
+                        )
                     })? {
                         live = Some(candidate);
                         serving = Some(prior);
@@ -168,14 +186,20 @@ impl RunStore {
             }
         }
         while !done.load(Ordering::Acquire) {
+            // Sample the epoch before reconciliation; a concurrent committed
+            // operator event remains visible after this potentially slow work.
+            let epoch = wake.epoch(&db)?;
             let now = self.backend(&initial.name)?;
             if now.id != initial.id || now.public_port != initial.public_port {
                 return Err(invalid(
                     "backend identity changed while its listener was active",
                 ));
             }
+            let previous_error = now.problem.as_deref();
             if let Some(wanted) = now.desired {
-                if attempted != Some(wanted) {
+                if attempted != Some(wanted)
+                    || (attempts != 0 && serving != Some(wanted) && previous_error.is_none())
+                {
                     attempted = Some(wanted);
                     attempts = 0;
                     restarted = false;
@@ -185,76 +209,119 @@ impl RunStore {
                     let generation = match self.backend_generation(wanted, now.id) {
                         Ok(g) => g,
                         Err(e) => {
-                            self.mark_backend(now.id, Some(wanted), serving, Some(&e.to_string()))?;
+                            self.mark_backend(
+                                now.id,
+                                Some(wanted),
+                                serving,
+                                Some(&e.to_string()),
+                                previous_error,
+                            )?;
                             continue;
                         }
                     };
-                    if live
-                        .as_ref()
-                        .is_some_and(|slot| slot.fingerprint == generation.runtime)
-                    {
-                        if self.mark_backend(now.id, Some(wanted), Some(wanted), None)? {
+                    if live.as_ref().is_some_and(|slot| {
+                        slot.fingerprint == generation.runtime
+                            && healthy(client, slot.route, &slot.health)
+                    }) {
+                        if self.mark_backend(
+                            now.id,
+                            Some(wanted),
+                            Some(wanted),
+                            None,
+                            previous_error,
+                        )? {
                             serving = Some(wanted);
+                            checked = Instant::now();
                         }
                     } else {
                         match self.start_backend(docker, home, client, &generation, done) {
                             Ok(candidate) => {
                                 let candidate = Arc::new(candidate);
                                 if activate(route, Some(candidate.clone()), || {
-                                    self.mark_backend(now.id, Some(wanted), Some(wanted), None)
+                                    self.mark_backend(
+                                        now.id,
+                                        Some(wanted),
+                                        Some(wanted),
+                                        None,
+                                        previous_error,
+                                    )
                                 })? {
                                     serving = Some(wanted);
                                     live = Some(candidate);
                                     checked = Instant::now();
                                 }
                             }
+                            Err(_) if done.load(Ordering::Acquire) => break,
                             Err(error) => {
                                 self.mark_backend(
                                     now.id,
                                     Some(wanted),
                                     serving,
                                     Some(&error.to_string()),
+                                    previous_error,
                                 )?;
                             }
                         }
                     }
-                } else if checked.elapsed() >= Duration::from_secs(2) {
+                } else if checked.elapsed() >= HEALTH {
                     checked = Instant::now();
                     if live
                         .as_ref()
                         .is_some_and(|slot| !healthy(client, slot.route, &slot.health))
+                        && activate(route, None, || {
+                            self.mark_backend(
+                                now.id,
+                                Some(wanted),
+                                None,
+                                Some("backend stopped responding"),
+                                previous_error,
+                            )
+                        })?
                     {
-                        // Drop an unresponsive instance and attempt one
-                        // restart; don't thrash a newly failing generation.
-                        set_route(route, None)?;
                         live = None;
                         serving = None;
-                        self.mark_backend(
-                            now.id,
-                            Some(wanted),
-                            None,
-                            Some("backend stopped responding"),
-                        )?;
                         if !restarted {
                             restarted = true;
                             attempts = 0;
+                            continue;
                         }
                     }
                 }
             } else if (serving.is_some() || now.serving.is_some() || now.problem.is_some())
-                && activate(route, None, || self.mark_backend(now.id, None, None, None))?
+                && activate(route, None, || {
+                    self.mark_backend(now.id, None, None, None, previous_error)
+                })?
             {
                 live = None;
                 serving = None;
                 attempted = None;
                 attempts = 0;
             }
-            thread::sleep(Duration::from_millis(80));
+            let timeout = if live.is_some() {
+                HEALTH.saturating_sub(checked.elapsed())
+            } else {
+                FALLBACK
+            };
+            match wake.wait_until(&db, Some(epoch), timeout) {
+                Ok(_) => wake_problem = None,
+                Err(error) => {
+                    let problem = error.to_string();
+                    if wake_problem.as_ref() != Some(&problem) {
+                        eprintln!(
+                            "Backend notification failed; reconciling: {}",
+                            problem.escape_debug()
+                        );
+                        wake_problem = Some(problem);
+                    }
+                    thread::sleep(Duration::from_millis(150));
+                }
+            }
         }
         set_route(route, None)?;
         drop(live);
         if let Ok(now) = self.backend(&initial.name) {
-            let _ = self.mark_backend(now.id, now.desired, None, now.problem.as_deref());
+            let problem = now.problem.as_deref();
+            let _ = self.mark_backend(now.id, now.desired, None, problem, problem);
         }
         Ok(())
     }

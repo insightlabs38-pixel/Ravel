@@ -17,6 +17,7 @@ ravel backend init demo --port 8910
 ravel backend promote demo backend.toml --run RUN_ID --task web
 ravel backend serve demo --trusted-docker
 ravel backend status demo
+ravel backend retry demo --expect FAILED_GENERATION
 ravel backend rollback demo --to PRIOR_GENERATION --expect DESIRED_GENERATION
 ```
 
@@ -25,3 +26,5 @@ Use `--project` to work in a Project Runtime. Promotion selects an artifact from
 The front route supports bounded ordinary HTTP GET and HEAD on loopback. It is not an internet HTTP gateway, upload proxy, WebSocket endpoint or remote management plane. The service uses Docker's normal networking, not network isolation. No persistent application volumes, implicit image pulls or secrets are supplied. Use trusted image/source and do not put secrets in the retained literal configuration.
 
 A candidate's private output is now verified while copying bytes for its container instead of reading them first and then reading them again for the copy. Declared size and full Blob identity are checked on the same verified stream. A late corrupt file destroys only the failed candidate's private directory, and Docker is never started with partial input. Ordinary user-requested artifact export retains its complete preflight before destination creation.
+
+The supervisor wakes on committed desired-state changes rather than running a fixed short SQL polling loop. A separate health deadline checks the live container; periodic reconciliation covers missing hints and changes from older processes. An explicit retry requires a persisted failure on the exact desired generation. It re-arms that generation without replacing the last healthy route or minting a new generation.

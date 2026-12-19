@@ -24,6 +24,8 @@ pub(crate) struct Wake<'a> {
 enum Kind {
     Standalone,
     Project,
+    #[cfg(feature = "backend")]
+    StandaloneBackend,
 }
 
 impl Kind {
@@ -31,6 +33,8 @@ impl Kind {
         match self {
             Self::Standalone => ("deployment_listeners", "deployment_epochs"),
             Self::Project => ("project_rollout_listeners", "project_rollout_epochs"),
+            #[cfg(feature = "backend")]
+            Self::StandaloneBackend => ("backend_service_listeners", "backend_service_epochs"),
         }
     }
 }
@@ -42,6 +46,11 @@ impl<'a> Wake<'a> {
 
     pub(crate) fn register_project(store: &'a RunStore, name: &'a str) -> io::Result<Self> {
         Self::register_kind(store, name, Kind::Project)
+    }
+
+    #[cfg(all(feature = "backend", unix))]
+    pub(crate) fn register_backend(store: &'a RunStore, name: &'a str) -> io::Result<Self> {
+        Self::register_kind(store, name, Kind::StandaloneBackend)
     }
 
     fn register_kind(store: &'a RunStore, name: &'a str, kind: Kind) -> io::Result<Self> {
@@ -63,6 +72,8 @@ impl<'a> Wake<'a> {
             match kind {
                 Kind::Standalone => ensure_standalone(&tx)?,
                 Kind::Project => ensure_project(&tx)?,
+                #[cfg(feature = "backend")]
+                Kind::StandaloneBackend => ensure_backend(&tx)?,
             }
         }
         tx.execute(
@@ -236,6 +247,38 @@ fn ensure_project(tx: &Connection) -> io::Result<()> {
     .map_err(sql_error)
 }
 
+#[cfg(feature = "backend")]
+fn ensure_backend(tx: &Connection) -> io::Result<()> {
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS backend_service_epochs(
+            name TEXT PRIMARY KEY REFERENCES backend_services(name),
+            epoch INTEGER NOT NULL CHECK(epoch>0)
+        ) WITHOUT ROWID, STRICT;
+        CREATE TABLE IF NOT EXISTS backend_service_listeners(
+            name TEXT PRIMARY KEY REFERENCES backend_services(name),
+            token BLOB NOT NULL CHECK(length(token)=16),
+            port INTEGER NOT NULL CHECK(port BETWEEN 1 AND 65535),
+            expires INTEGER NOT NULL
+        ) WITHOUT ROWID, STRICT;
+        CREATE TRIGGER IF NOT EXISTS backend_service_desired_event
+          AFTER UPDATE OF desired ON backend_services
+          WHEN OLD.desired IS NOT NEW.desired OR (OLD.problem IS NOT NULL AND NEW.problem IS NULL) BEGIN
+            INSERT INTO backend_service_epochs(name,epoch) VALUES(NEW.name,1)
+            ON CONFLICT(name) DO UPDATE SET epoch=epoch+1;
+        END;",
+    ).map_err(sql_error)
+}
+
+#[cfg(feature = "backend")]
+pub(crate) fn backend_committed(db: &Connection, name: &str) {
+    let _ = notify(
+        db,
+        Kind::StandaloneBackend,
+        "SELECT token,port FROM backend_service_listeners WHERE name=?1 AND expires>?2",
+        name,
+    );
+}
+
 pub(crate) fn project_epoch(c: &Connection, name: &str) -> io::Result<()> {
     if has_table(c, "project_rollout_epochs")? {
         c.execute(
@@ -352,6 +395,77 @@ mod tests {
     use super::*;
     use crate::preview::StaticSite;
     use std::process::Command;
+
+    #[cfg(all(feature = "backend", unix))]
+    #[test]
+    fn backend_retry_advances_epoch_without_replacing_generation_or_serving() {
+        use crate::{backend_config::BackendSpec, object::ObjectId};
+
+        let root = tempfile::tempdir().unwrap();
+        let store = RunStore::open(root.path(), true).unwrap();
+        let backend = store.create_backend("web", 8990).unwrap();
+        let db = store.connection().unwrap();
+        let wake = Wake::register_backend(&store, "web").unwrap();
+        let run = Uuid::new_v4();
+        let desired = Uuid::new_v4();
+        let prior = Uuid::new_v4();
+        let id = ObjectId([7; 32]);
+        db.execute(
+            "INSERT INTO runs(id,history,content,pipeline,config,definition,state)
+             VALUES(?1,?2,?2,?2,?2,'{}','succeeded')",
+            params![run.to_string(), &id.0[..]],
+        )
+        .unwrap();
+        let spec = BackendSpec::parse(r#"
+            schema = 1
+            image = 'busybox@sha256:aa0fa572d0630601cc88d8f42cd617c4703cef2448bef4a1dbfdcd7c64c39e8a'
+            argv = ['/bin/httpd']
+            container_port = 8080
+            health = '/'
+        "#).unwrap();
+        db.execute(
+            "INSERT INTO backend_generations(id,backend,artifact,runtime,source,run,task,config)
+             VALUES(?1,?2,?3,?4,?3,?5,'web',?6)",
+            params![
+                desired.to_string(),
+                backend.id.to_string(),
+                id.to_string(),
+                spec.fingerprint(id).unwrap().to_string(),
+                run.to_string(),
+                serde_json::to_string(&spec).unwrap()
+            ],
+        )
+        .unwrap();
+        db.execute(
+            "UPDATE backend_services SET desired=?1,serving=?2,last_healthy=?2,problem='failed' WHERE name='web'",
+            params![desired.to_string(), prior.to_string()],
+        ).unwrap();
+        assert_eq!(wake.epoch(&db).unwrap(), 1);
+        assert!(store.retry_backend("web", prior).is_err());
+        assert_eq!(wake.epoch(&db).unwrap(), 1);
+
+        let state = store.retry_backend("web", desired).unwrap();
+        assert_eq!(state.desired, Some(desired));
+        assert_eq!(state.serving, Some(prior));
+        assert_eq!(state.last_healthy, Some(prior));
+        assert_eq!(state.problem, None);
+        assert_eq!(wake.epoch(&db).unwrap(), 2);
+        assert!(wake.receive(Duration::from_secs(1)).unwrap());
+        assert!(store.retry_backend("web", desired).is_err());
+        assert!(
+            !store
+                .mark_backend(
+                    backend.id,
+                    Some(desired),
+                    None,
+                    Some("late failure"),
+                    Some("failed")
+                )
+                .unwrap()
+        );
+        assert_eq!(store.backend("web").unwrap().serving, Some(prior));
+        assert_eq!(wake.epoch(&db).unwrap(), 2);
+    }
 
     #[test]
     fn epoch_is_durable_at_success_without_a_notification_and_rolls_back_uncommitted() {

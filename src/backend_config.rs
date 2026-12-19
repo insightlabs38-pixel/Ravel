@@ -135,6 +135,20 @@ impl RunStore {
         expected: Option<Uuid>,
         target: Option<Uuid>,
     ) -> io::Result<BackendState> {
+        self.select_backend_with_retry(name, expected, target, false)
+    }
+
+    pub fn retry_backend(&self, name: &str, expected: Uuid) -> io::Result<BackendState> {
+        self.select_backend_with_retry(name, Some(expected), Some(expected), true)
+    }
+
+    fn select_backend_with_retry(
+        &self,
+        name: &str,
+        expected: Option<Uuid>,
+        target: Option<Uuid>,
+        retry: bool,
+    ) -> io::Result<BackendState> {
         let mut c = self.connection()?;
         let tx = c
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -142,6 +156,11 @@ impl RunStore {
         let now = state(&tx, name)?;
         if now.desired != expected {
             return Err(stale("backend desired generation changed"));
+        }
+        if retry && now.problem.is_none() {
+            return Err(stale(
+                "backend retry requires a recorded failure on the exact desired generation",
+            ));
         }
         if let Some(target) = target {
             generation(&tx, target, now.id)?;
@@ -151,8 +170,10 @@ impl RunStore {
             params![target.map(|id| id.to_string()), now.id.to_string()],
         )
         .map_err(sql_error)?;
+        let pending = state(&tx, name)?;
         tx.commit().map_err(sql_error)?;
-        self.backend(name)
+        crate::deployment_events::backend_committed(&c, name);
+        Ok(pending)
     }
     pub fn publish_backend(
         &self,
@@ -206,6 +227,7 @@ impl RunStore {
         .map_err(sql_error)?;
         let result = generation(&tx, id, now.id)?;
         tx.commit().map_err(sql_error)?;
+        crate::deployment_events::backend_committed(&c, name);
         Ok(result)
     }
     pub(crate) fn mark_backend(
@@ -214,16 +236,18 @@ impl RunStore {
         expected: Option<Uuid>,
         serving: Option<Uuid>,
         error: Option<&str>,
+        previous_error: Option<&str>,
     ) -> io::Result<bool> {
         let c = self.connection()?;
         let moved = c
             .execute(
-                "UPDATE backend_services SET serving=?1,problem=?2,last_healthy=COALESCE(?1,last_healthy) WHERE id=?3 AND desired IS ?4",
+                "UPDATE backend_services SET serving=?1,problem=?2,last_healthy=COALESCE(?1,last_healthy) WHERE id=?3 AND desired IS ?4 AND problem IS ?5",
                 params![
                     serving.map(|id| id.to_string()),
                     error,
                     owner.to_string(),
-                    expected.map(|id| id.to_string())
+                    expected.map(|id| id.to_string()),
+                    previous_error
                 ],
             )
             .map_err(sql_error)?;
