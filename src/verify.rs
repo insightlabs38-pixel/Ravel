@@ -46,19 +46,36 @@ pub struct Verification {
 
 impl Repository {
     pub fn verify(&self, deep: bool) -> io::Result<Verification> {
-        self.verify_marked(deep, None)
+        self.verify_marked(deep, None, |id| self.check_verified_blob(deep, id))
+    }
+
+    fn check_verified_blob(&self, deep: bool, id: ObjectId) -> io::Result<()> {
+        if deep {
+            self.pool().verify_blob(id)
+        } else {
+            self.pool().blob_envelope(id)
+        }
     }
 
     pub(crate) fn retained_object_ids(&self, deep: bool) -> io::Result<HashSet<ObjectId>> {
+        self.retained_with_blob_check(deep, |id| self.check_verified_blob(deep, id))
+    }
+
+    pub(crate) fn retained_with_blob_check(
+        &self,
+        deep: bool,
+        check: impl FnMut(ObjectId) -> io::Result<()>,
+    ) -> io::Result<HashSet<ObjectId>> {
         let mut ids = HashSet::new();
-        self.verify_marked(deep, Some(&mut ids))?;
+        self.verify_marked(deep, Some(&mut ids), check)?;
         Ok(ids)
     }
 
     fn verify_marked(
         &self,
         deep: bool,
-        marks: Option<&mut HashSet<ObjectId>>,
+        mut marks: Option<&mut HashSet<ObjectId>>,
+        check_blob: impl FnMut(ObjectId) -> io::Result<()>,
     ) -> io::Result<Verification> {
         let mut db = database(&self.info().root.join(".ravel"), false)?;
         let tx = db.transaction().map_err(sql_error)?;
@@ -311,7 +328,17 @@ impl Repository {
         let retained_roots = roots.len() - before_retention;
         let mut roots: Vec<_> = roots.into_iter().collect();
         roots.sort_unstable_by_key(|(kind, id)| (*kind as u8, *id));
-        let objects = walk_marked(self, roots, deep, marks)?;
+        let objects = walk_with_blob_check(
+            self,
+            roots,
+            |_, id| {
+                if let Some(marks) = marks.as_deref_mut() {
+                    marks.insert(id);
+                }
+                Ok(())
+            },
+            check_blob,
+        )?;
         Ok(Verification {
             deep,
             active_branch: branch.as_str().to_owned(),
@@ -341,21 +368,7 @@ pub(crate) fn walk(
     roots: Vec<(Kind, ObjectId)>,
     deep: bool,
 ) -> io::Result<VerifiedObjects> {
-    walk_marked(repo, roots, deep, None)
-}
-
-fn walk_marked(
-    repo: &Repository,
-    roots: Vec<(Kind, ObjectId)>,
-    deep: bool,
-    mut marks: Option<&mut HashSet<ObjectId>>,
-) -> io::Result<VerifiedObjects> {
-    walk_with(repo, roots, deep, |_, id| {
-        if let Some(marks) = marks.as_deref_mut() {
-            marks.insert(id);
-        }
-        Ok(())
-    })
+    walk_with(repo, roots, deep, |_, _| Ok(()))
 }
 
 pub(crate) fn walk_with(

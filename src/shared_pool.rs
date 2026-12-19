@@ -165,6 +165,11 @@ impl SharedPool {
     /// Advisory inventory. Per-repository read transactions are coherent,
     /// but they do not freeze other participants or writers across the pool.
     pub fn audit(&self, deep: bool) -> io::Result<PoolAudit> {
+        self.audit_with(deep, || {})
+    }
+
+    fn audit_with(&self, deep: bool, mut verified_read: impl FnMut()) -> io::Result<PoolAudit> {
+        const VERIFIED_BLOB_MEMO: usize = 65_536;
         const LIMIT: usize = 1_000_000;
         let root = Dir::open_ambient_dir(&self.root, ambient_authority())?;
         let mut options = OpenOptions::new();
@@ -192,16 +197,35 @@ impl SharedPool {
             )
         })?;
         let members = self.members()?;
+        let identity = same_file::Handle::from_file(root.try_clone()?.into_std_file())?;
+        let mut checked_blobs = HashSet::new();
         let mut retained = HashSet::new();
         let mut uncertain = Vec::new();
         for member in &members {
             let result = Repository::open(&member.root).and_then(|repo| {
-                if repo.info().id != member.repository || repo.info().pool_id != self.id {
+                if repo.info().id != member.repository
+                    || repo.info().pool_id != self.id
+                    || repo.pool().open_identity()? != identity
+                {
                     return Err(invalid(
-                        "shared pool observation found a different repository",
+                        "shared pool observation found a different repository or physical pool",
                     ));
                 }
-                repo.retained_object_ids(deep)
+                if !deep {
+                    return repo.retained_object_ids(false);
+                }
+                repo.retained_with_blob_check(true, |id| {
+                    // Scope a positive proof to this physical pool and this
+                    // audit only. Every member still walks its own typed graph.
+                    if !checked_blobs.contains(&id) {
+                        repo.pool().verify_blob(id)?;
+                        verified_read();
+                        if checked_blobs.len() < VERIFIED_BLOB_MEMO {
+                            checked_blobs.insert(id);
+                        }
+                    }
+                    Ok(())
+                })
             });
             match result {
                 Ok(ids) => {
@@ -514,6 +538,64 @@ fn invalid(s: &'static str) -> io::Error {
 mod audit_names {
     use super::*;
     use std::fmt::Write;
+
+    #[test]
+    fn repeated_member_blobs_are_verified_once_without_caching_across_audits() {
+        let temp = tempfile::tempdir().unwrap();
+        let pool = SharedPool::initialize(&temp.path().join("storage")).unwrap();
+        for (name, extra) in [("first", b"x"), ("second", b"y")] {
+            let root = temp.path().join(name);
+            fs::create_dir(&root).unwrap();
+            let repo = Repository::initialize_shared(&root, &pool).unwrap();
+            fs::write(root.join("common"), b"jointly retained").unwrap();
+            fs::write(root.join("specific"), extra).unwrap();
+            repo.stage_files(vec!["common".parse().unwrap(), "specific".parse().unwrap()])
+                .unwrap();
+        }
+        let mut reads = 0;
+        let report = pool.audit_with(true, || reads += 1).unwrap();
+        assert_eq!(
+            (report.observed, report.retained_objects_observed, reads),
+            (2, 3, 3)
+        );
+        let id = crate::object::blob_id(b"jointly retained").to_string();
+        let entry = pool.root().join("objects").join(&id[..2]).join(&id[2..]);
+        let mut bytes = fs::read(&entry).unwrap();
+        *bytes.last_mut().unwrap() ^= 1;
+        fs::write(entry, bytes).unwrap();
+        let report = pool.audit(true).unwrap();
+        assert_eq!(report.observed, 0);
+        assert_eq!(report.unverified_repositories.len(), 2);
+        assert!(report.objects_unseen_in_observed_roots.is_none());
+    }
+
+    #[test]
+    fn a_different_physical_pool_cannot_count_as_an_observed_member() {
+        let temp = tempfile::tempdir().unwrap();
+        let pool = SharedPool::initialize(&temp.path().join("storage")).unwrap();
+        let member = temp.path().join("member");
+        fs::create_dir(&member).unwrap();
+        let repo = Repository::initialize_shared(&member, &pool).unwrap();
+        let id = repo.info().id;
+        drop(repo);
+        let alternate = temp.path().join("alternate");
+        fs::create_dir(&alternate).unwrap();
+        fs::create_dir(alternate.join("objects")).unwrap();
+        for name in ["ID", "READY", "state.sqlite"] {
+            fs::copy(pool.root().join(name), alternate.join(name)).unwrap();
+        }
+        let alternate = SharedPool::open(&alternate).unwrap();
+        assert_eq!(alternate.id(), pool.id());
+        let metadata = member.join(".ravel");
+        fs::remove_file(metadata.join(BINDING)).unwrap();
+        alternate.write_binding(&metadata, &member).unwrap();
+        assert!(Repository::open(&member).is_ok());
+        let observed = pool.audit(true).unwrap();
+        assert_eq!(observed.registered, 1);
+        assert_eq!(observed.observed, 0);
+        assert_eq!(observed.unverified_repositories, vec![id]);
+        assert!(observed.objects_unseen_in_observed_roots.is_none());
+    }
 
     #[test]
     fn budget_checks_a_union_before_adding_an_extra_distinct_root() {

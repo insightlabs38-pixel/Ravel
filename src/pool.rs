@@ -152,6 +152,10 @@ impl LoosePool {
             .expect("object directory has pool root")
     }
 
+    pub(crate) fn open_identity(&self) -> io::Result<same_file::Handle> {
+        same_file::Handle::from_path(self.root())
+    }
+
     /// Add an explicit verified physical representation. This never deletes
     /// loose records, changes repository refs or requires packed-only storage.
     pub fn attach_blob_pack(&self, source: &Path) -> io::Result<PackAttachment> {
