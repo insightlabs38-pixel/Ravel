@@ -1,6 +1,6 @@
 # Ravel execution state
 
-## Checkpoint: 19 December 2026, 08:12 UTC
+## Checkpoint: 19 December 2026, 08:15 UTC
 
 - Code Olympics Endurance. Work began after the official start. Authoritative branch is `develop`; preserve `main` and all prior CI runs. No public tag, release, or submission without owner approval. Judged work ends **21 December 18:00 UTC**.
 - One source writer. Resume from the actual remote head and the first incomplete verified task; never infer completion from local artifacts. Ravel work does not write to ZeroS3.
@@ -11,7 +11,7 @@
 1. Native repository: stage, build canonical objects, branch/switch, commit, diff, merge, replay with recorded resolutions, operation history/undo, verify, and immutable history/blame. Ordinary journaled switch now writes and recovers on Windows; native Windows regular-file merge also passed. Regular-file replay and reversal now share that executor and passed native Windows process-cut tests.
 2. Model C: independent repositories and Project manifests, stable Changes, frozen proposals, Change Sets and exact published Snapshot pins. Prepare/resume validates durable repository receipts and refuses stale publication. Reviews and line provenance operate on immutable snapshots, including multiple pools.
 3. Snapshot → protected CI → verified artifacts → immutable deployment. A real local watch creates an exact Run once. An unchanged component stays pinned; failure/rollback keeps prior healthy content. Static hosting requires no Docker. Optional OCI/provider capabilities have separate gates and trust boundaries.
-4. Exchange and recovery: local SHA-1 Git import/export/check/divergence; deterministic native bundles, local filesystem transfers, raw/optional compact Blob packs, exact named-ref Project backup/change-only increments and offline restoration. Optional S3 uses explicit endpoint and conditional publication. No implicit network or hash-algorithm conversion in ordinary native operations.
+4. Exchange and recovery: local SHA-1 Git import/export/check/divergence; deterministic native bundles with fail-closed repository restoration, local filesystem transfers, raw/optional compact Blob packs, exact named-ref Project backup/change-only increments and offline restoration. Optional S3 uses explicit endpoint and conditional publication. No implicit network or hash-algorithm conversion in ordinary native operations.
 5. Provenance/operations: optional native signing (including exact historical static and Project deployment generations), deep doctor, bounded Project CI impact and evidence-based bisect. Scope and unsupported cases are stated in subsystem notes.
 
 ## Latest exact qualification

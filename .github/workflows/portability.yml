@@ -6,6 +6,9 @@ on:
     paths:
       - '.github/workflows/portability.yml'
       - 'src/local_project_remote.rs'
+      - 'src/bundle.rs'
+      - 'src/repository.rs'
+      - 'tests/bundle.rs'
       - 'src/project_writable_workspace.rs'
       - 'src/checkout.rs'
       - 'tests/checkout_portable.rs'

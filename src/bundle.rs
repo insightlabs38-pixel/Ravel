@@ -96,24 +96,79 @@ impl Repository {
 }
 
 pub fn restore(input: &Path, into: &Path) -> io::Result<BundleReceipt> {
+    restore_with(input, into, || {})
+}
+
+fn restore_with(
+    input: &Path,
+    into: &Path,
+    before_publish: impl FnOnce(),
+) -> io::Result<BundleReceipt> {
     let (reader, source, root, base, count) = header(input)?;
     if base.is_some() {
         return Err(invalid(
             "incremental bundle needs an existing repository with its exact base",
         ));
     }
-    fs::create_dir(into)?;
-    let repo = Repository::initialize(into)?;
-    apply(
-        &repo,
-        reader,
-        source,
-        root,
-        base,
-        count,
-        &"main".parse().map_err(io::Error::other)?,
-    )
+    match fs::symlink_metadata(into) {
+        Ok(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "bundle destination already exists",
+            ));
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+        Err(error) => return Err(error),
+    }
+    let parent = into
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let staging = tempfile::tempdir_in(parent)?;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let root_path = staging.path().join("repository");
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let target = root_path.as_path();
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let target = into;
+    fs::create_dir(target)?;
+    let mut receipt = None;
+    let repo = Repository::initialize_bundle_restore(target, |repo| {
+        let completed = ingest(repo, reader, source, root, None, count, true)?;
+        publish(repo, &"main".parse().map_err(io::Error::other)?, None, root)?;
+        restore_cut("before-ready");
+        receipt = Some(completed);
+        Ok(())
+    })?;
+    drop(repo);
+    before_publish();
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        restore_cut("before-directory");
+        rustix::fs::renameat_with(
+            rustix::fs::CWD,
+            target,
+            rustix::fs::CWD,
+            into,
+            rustix::fs::RenameFlags::NOREPLACE,
+        )?;
+        staging.close()?;
+    }
+    #[cfg(unix)]
+    File::open(parent)?.sync_all()?;
+    #[cfg(not(unix))]
+    let _ = parent;
+    receipt.ok_or_else(|| io::Error::other("bundle restore completed without a receipt"))
 }
+
+fn restore_cut(_point: &str) {
+    #[cfg(test)]
+    if std::env::var("RAVEL_TEST_BUNDLE_CUT").as_deref() == Ok(_point) {
+        std::process::exit(81);
+    }
+}
+
 impl Repository {
     pub fn receive_bundle(
         &self,
@@ -168,7 +223,7 @@ fn apply(
     count: usize,
     branch: &crate::refs::BranchName,
 ) -> io::Result<BundleReceipt> {
-    let receipt = ingest(repo, reader, source, root, base, count)?;
+    let receipt = ingest(repo, reader, source, root, base, count, false)?;
     publish(repo, branch, None, root)?;
     Ok(receipt)
 }
@@ -284,13 +339,25 @@ fn ingest(
     root: ObjectId,
     base: Option<ObjectId>,
     count: usize,
+    provisional: bool,
 ) -> io::Result<BundleReceipt> {
     let base_objects = match base {
         Some(id) => closure_verified(repo, id)?,
         None => BTreeMap::new(),
     };
     let mut total = 0;
-    let received = read_records(repo, count, &mut reader, &mut total)?;
+    let received = if provisional {
+        repo.pool().populate_provisional(|population| {
+            read_records_into(population, count, &mut reader, &mut total)
+        })?
+    } else {
+        read_records_into(
+            &mut repo.pool().record_population(),
+            count,
+            &mut reader,
+            &mut total,
+        )?
+    };
     let expected = reader.hash.finalize();
     let footer = read::<32>(&mut reader.source)?;
     let mut trailing = [0];
@@ -351,15 +418,6 @@ pub(crate) fn write_record<W: Write>(
         header(bytes.len() as u64, output)?;
         output.write_all(&bytes)
     }
-}
-
-pub(crate) fn read_records(
-    repo: &Repository,
-    count: usize,
-    reader: &mut impl Read,
-    total: &mut u64,
-) -> io::Result<BTreeMap<ObjectId, Kind>> {
-    read_records_into(&mut repo.pool().record_population(), count, reader, total)
 }
 
 pub(crate) fn read_records_into(
@@ -811,6 +869,106 @@ mod inventory_benchmark {
                 (old(), fast)
             };
             println!("{round},{},{old},{new}", expected.len());
+        }
+    }
+}
+
+#[cfg(test)]
+mod restore_publication_tests {
+    use super::*;
+    use crate::format::Identity;
+    use std::process::Command;
+
+    fn archive_fixture(root: &Path) -> (std::path::PathBuf, ObjectId) {
+        let source = root.join("source");
+        fs::create_dir(&source).unwrap();
+        let repo = Repository::initialize(&source).unwrap();
+        fs::write(source.join("exact"), b"recovery payload").unwrap();
+        repo.stage_files(vec!["exact".parse().unwrap()]).unwrap();
+        let id = repo
+            .commit_staged(
+                &"main".parse().unwrap(),
+                Identity {
+                    name: b"owner".to_vec(),
+                    email: b"owner@example.test".to_vec(),
+                    seconds: 0,
+                    offset_minutes: 0,
+                },
+                b"retained archive".to_vec(),
+            )
+            .unwrap();
+        let archive = root.join("full.bundle");
+        repo.write_bundle(&Revision::Commit(id), &archive).unwrap();
+        (archive, id)
+    }
+
+    #[test]
+    fn restore_cut_child() {
+        let Some(path) = std::env::var_os("RAVEL_TEST_BUNDLE_DIR") else {
+            return;
+        };
+        let root = Path::new(&path);
+        restore(&root.join("full.bundle"), &root.join("cut-destination")).unwrap();
+        panic!("expected a real process cut before publishing the bundle");
+    }
+
+    #[test]
+    fn process_cut_never_exposes_a_partial_bundle_or_allows_ordinary_init() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let (archive, exact) = archive_fixture(root);
+        let dest = root.join("cut-destination");
+        let cut = |point: &str| {
+            let status = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "bundle::restore_publication_tests::restore_cut_child",
+                ])
+                .env("RAVEL_TEST_BUNDLE_DIR", root)
+                .env("RAVEL_TEST_BUNDLE_CUT", point)
+                .status()
+                .unwrap();
+            assert_eq!(status.code(), Some(81));
+            assert!(Repository::open(&dest).is_err());
+        };
+        cut("before-ready");
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            assert!(!dest.exists());
+            cut("before-directory");
+            assert!(!dest.exists());
+            assert_eq!(restore(&archive, &dest).unwrap().commit, exact.to_string());
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            assert!(Repository::initialize(&dest).is_err());
+            let retry = root.join("retry-destination");
+            assert_eq!(restore(&archive, &retry).unwrap().commit, exact.to_string());
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_late_directory_claim_never_gets_replaced_by_bundle_restore() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let (archive, _) = archive_fixture(root);
+        for occupied in [false, true] {
+            let into = root.join(format!("already-taken-{occupied}"));
+            let error = restore_with(&archive, &into, || {
+                fs::create_dir(&into).unwrap();
+                if occupied {
+                    fs::write(into.join("owner"), b"do not replace").unwrap();
+                }
+            })
+            .unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+            if occupied {
+                assert_eq!(fs::read(into.join("owner")).unwrap(), b"do not replace");
+            } else {
+                assert_eq!(fs::read_dir(&into).unwrap().count(), 0);
+            }
+            assert!(Repository::open(&into).is_err());
         }
     }
 }

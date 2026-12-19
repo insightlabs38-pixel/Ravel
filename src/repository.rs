@@ -41,6 +41,31 @@ impl Drop for WorktreeLock {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Initialization {
+    Ordinary,
+    GitImport,
+    BundleRestore,
+}
+
+impl Initialization {
+    fn guard(self) -> Option<(&'static str, &'static [u8], &'static str)> {
+        match self {
+            Self::Ordinary => None,
+            Self::GitImport => Some((
+                "GIT_IMPORT",
+                b"Ravel Git import v1\n",
+                "incomplete Git import; retry into a new directory",
+            )),
+            Self::BundleRestore => Some((
+                "BUNDLE_RESTORE",
+                b"Ravel bundle restore v1\n",
+                "incomplete bundle restore; retry into a new directory",
+            )),
+        }
+    }
+}
+
 pub struct Repository {
     info: RepositoryInfo,
     pool: LoosePool,
@@ -64,7 +89,13 @@ impl Repository {
         restored: Uuid,
         populate: impl FnOnce(&Self) -> io::Result<()>,
     ) -> io::Result<Self> {
-        Self::initialize_at_with(root, Some(restored), None, false, populate)
+        Self::initialize_at_with(
+            root,
+            Some(restored),
+            None,
+            Initialization::Ordinary,
+            populate,
+        )
     }
 
     /// Initialize a new private Git migration destination without exposing it
@@ -73,7 +104,14 @@ impl Repository {
         root: &Path,
         populate: impl FnOnce(&Self) -> io::Result<()>,
     ) -> io::Result<Self> {
-        Self::initialize_at_with(root, None, None, true, populate)
+        Self::initialize_at_with(root, None, None, Initialization::GitImport, populate)
+    }
+
+    pub(crate) fn initialize_bundle_restore(
+        root: &Path,
+        populate: impl FnOnce(&Self) -> io::Result<()>,
+    ) -> io::Result<Self> {
+        Self::initialize_at_with(root, None, None, Initialization::BundleRestore, populate)
     }
 
     fn initialize_at(
@@ -81,13 +119,15 @@ impl Repository {
         restored: Option<Uuid>,
         requested: Option<&SharedPool>,
     ) -> io::Result<Self> {
-        Self::initialize_at_with(root, restored, requested, false, |_| Ok(()))
+        Self::initialize_at_with(root, restored, requested, Initialization::Ordinary, |_| {
+            Ok(())
+        })
     }
     fn initialize_at_with(
         root: &Path,
         restored: Option<Uuid>,
         requested: Option<&SharedPool>,
-        git_import: bool,
+        initialization: Initialization,
         before_ready: impl FnOnce(&Self) -> io::Result<()>,
     ) -> io::Result<Self> {
         let root = fs::canonicalize(root)?;
@@ -128,16 +168,20 @@ impl Repository {
                 "repository already initialized",
             ));
         }
-        let import_guard = metadata.join("GIT_IMPORT");
-        match fs::symlink_metadata(&import_guard) {
-            Ok(_) => return invalid("incomplete Git import; retry into a new directory"),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => (),
-            Err(error) => return Err(error),
+        for (name, _, message) in [Initialization::GitImport, Initialization::BundleRestore]
+            .into_iter()
+            .filter_map(Initialization::guard)
+        {
+            match fs::symlink_metadata(metadata.join(name)) {
+                Ok(_) => return invalid(message),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+                Err(error) => return Err(error),
+            }
         }
-        if git_import {
-            // Leave the durable guard in place. Without READY even an ordinary
-            // init must not expose the intermediate mapped objects or refs.
-            publish_new(&import_guard, b"Ravel Git import v1\n")?;
+        if let Some((name, bytes, _)) = initialization.guard() {
+            // A failed or interrupted import must not be reinterpreted as
+            // ordinary initialization, which could expose provisional refs.
+            publish_new(&metadata.join(name), bytes)?;
         }
         let pool_dir = metadata.join("pool");
         let bound = SharedPool::binding(&metadata, &root)?;
@@ -501,9 +545,15 @@ mod shared_initialization_tests {
         };
         let pool_path = std::env::var_os("RAVEL_SHARED_CUT_POOL").unwrap();
         let pool = SharedPool::open(Path::new(&pool_path)).unwrap();
-        Repository::initialize_at_with(Path::new(&root), None, Some(&pool), false, |_| {
-            std::process::exit(74);
-        })
+        Repository::initialize_at_with(
+            Path::new(&root),
+            None,
+            Some(&pool),
+            Initialization::Ordinary,
+            |_| {
+                std::process::exit(74);
+            },
+        )
         .unwrap();
         panic!("did not reach the enrollment cut");
     }
