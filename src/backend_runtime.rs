@@ -55,12 +55,27 @@ impl Drop for Slot<'_> {
 pub(crate) struct RuntimeHost {
     pub(crate) home: PathBuf,
     _lock: File,
-    pub(crate) server: Server,
+    owner: Uuid,
+    server: Option<Server>,
     pub(crate) docker: Docker,
     pub(crate) client: Client,
 }
 impl RuntimeHost {
     pub(crate) fn open(runtime: &Path, owner: Uuid, port: u16) -> io::Result<Self> {
+        Self::open_inner(runtime, owner, Some(port))
+    }
+
+    pub(crate) fn open_probe(runtime: &Path, owner: Uuid) -> io::Result<Self> {
+        Self::open_inner(runtime, owner, None)
+    }
+
+    pub(crate) fn server(&self) -> io::Result<&Server> {
+        self.server
+            .as_ref()
+            .ok_or_else(|| invalid("backend probe has no serving listener"))
+    }
+
+    fn open_inner(runtime: &Path, owner: Uuid, port: Option<u16>) -> io::Result<Self> {
         if rustix::process::geteuid().as_raw() == 0 {
             return Err(invalid("local backend supervisor requires a non-root user"));
         }
@@ -75,9 +90,13 @@ impl RuntimeHost {
             .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
             .open(home.join("supervisor.lock"))?;
         fs2::FileExt::try_lock_exclusive(&lock)?;
-        let bind = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
-        let listener = TcpListener::bind(bind)?;
-        let server = Server::from_listener(listener, None).map_err(io::Error::other)?;
+        let server = port
+            .map(|port| -> io::Result<_> {
+                let bind = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+                let listener = TcpListener::bind(bind)?;
+                Server::from_listener(listener, None).map_err(io::Error::other)
+            })
+            .transpose()?;
         let docker = Docker::local(&home)?;
         cleanup_orphans(&docker, owner, &home)?;
         let client = Client::builder()
@@ -90,10 +109,18 @@ impl RuntimeHost {
         Ok(Self {
             home,
             _lock: lock,
+            owner,
             server,
             docker,
             client,
         })
+    }
+}
+
+impl RuntimeHost {
+    /// Reconcile only the caller's stable, already locked owner scope.
+    pub(crate) fn confirm_cleanup(&self) -> io::Result<()> {
+        cleanup_orphans(&self.docker, self.owner, &self.home)
     }
 }
 
@@ -112,7 +139,7 @@ impl RunStore {
         thread::scope(|scope| {
             let proxy = scope.spawn(|| {
                 let result = serve(
-                    &host.server,
+                    host.server()?,
                     &host.client,
                     selected.public_port,
                     &route,

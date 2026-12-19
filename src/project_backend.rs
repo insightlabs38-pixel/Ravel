@@ -3,8 +3,10 @@ use crate::{
     backend_config::BackendGeneration,
     backend_runtime::{RuntimeHost, Slot, healthy, respond_at},
     deployment_events::Wake,
-    project::Project,
+    project::{METADATA, Project},
+    project_release::{ReleaseEvidence, ReleaseSpec},
     run_store::RunStore,
+    snapshots::SnapshotSelector,
 };
 use std::{
     collections::BTreeMap,
@@ -21,7 +23,78 @@ use uuid::Uuid;
 type Routes<'a> = BTreeMap<String, Arc<Slot<'a>>>;
 type Live<'a> = Arc<Routes<'a>>;
 
+#[derive(Debug, serde::Serialize)]
+pub struct BackendPreflight {
+    pub plan: String,
+    pub snapshot: String,
+    pub run: Uuid,
+    pub ready: Vec<String>,
+}
+
+fn preflight_owner(project: Uuid) -> Uuid {
+    // Real rollout owners are v4 UUIDs. Reserve a v8-shaped domain for
+    // deterministic preflight recovery, so cleanup cannot hit live owners.
+    let mut names = blake3::Hasher::new();
+    names.update(b"RAVEL\0LOCAL-BACKEND-PREFLIGHT-OWNER\0v1");
+    names.update(project.as_bytes());
+    let digest = names.finalize();
+    let mut id = [0_u8; 16];
+    id.copy_from_slice(&digest.as_bytes()[..16]);
+    id[6] = (id[6] & 0x0f) | 0x80;
+    id[8] = (id[8] & 0x3f) | 0x80;
+    Uuid::from_bytes(id)
+}
+
 impl Project {
+    /// Start only the exact published release's trusted local backend candidates.
+    /// No rollout is registered, activated, or changed by this advisory check.
+    pub fn preflight_backend_release(
+        &self,
+        snapshot: &SnapshotSelector,
+        run: Uuid,
+        spec: &ReleaseSpec,
+    ) -> io::Result<BackendPreflight> {
+        spec.validate_automatic()?;
+        let plan = self.release_plan(snapshot, run, spec)?;
+        if !(1..=8).contains(&plan.evidence.services.len())
+            || plan
+                .evidence
+                .services
+                .iter()
+                .any(|service| service.backend.is_none())
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "backend preflight requires 1–8 pinned backend services",
+            ));
+        }
+        let store = RunStore::open(&self.info().root.join(METADATA), false)?;
+        let owner = preflight_owner(self.info().id);
+        let host = RuntimeHost::open_probe(&store.root().join("backend-preflight"), owner)?;
+        let exact_snapshot = plan.evidence.snapshot.clone();
+        let stop = AtomicBool::new(false);
+        let verdict = prepare_services(&store, &host, owner, plan.evidence, None, &stop)
+            .map(|routes| routes.keys().cloned().collect());
+        // All route guards have dropped. Double-check cleanup and never
+        // describe this as a finished success while a candidate can remain.
+        host.confirm_cleanup().map_err(|error| {
+            io::Error::other(format!("preflight cleanup could not be verified: {error}; use project release-preflight-recover"))
+        })?;
+        Ok(BackendPreflight {
+            plan: plan.id,
+            snapshot: exact_snapshot,
+            run,
+            ready: verdict?,
+        })
+    }
+
+    pub fn recover_backend_preflight(&self) -> io::Result<()> {
+        let store = RunStore::open(&self.info().root.join(METADATA), false)?;
+        let owner = preflight_owner(self.info().id);
+        let host = RuntimeHost::open_probe(&store.root().join("backend-preflight"), owner)?;
+        host.confirm_cleanup()
+    }
+
     pub fn serve_backend_rollout(&self, name: &str, limit: Option<usize>) -> io::Result<()> {
         let (store, initial, owner) = self.runtime_rollout(name)?;
         let host = RuntimeHost::open(&store.root().join("backend-runtime"), owner, initial.port)?;
@@ -278,65 +351,69 @@ impl<'a> Supervisor<'a> {
         let evidence = self
             .project
             .runtime_rollout_evidence(self.store, self.name, generation)?;
-        let mut routes = BTreeMap::new();
-        // Release evidence has already been validated in deterministic dependency order.
-        for service in evidence.services {
-            if done.load(Ordering::Acquire) {
-                return Err(io::ErrorKind::Interrupted.into());
-            }
-            let spec = service
-                .backend
-                .ok_or_else(|| io::Error::other("missing backend definition"))?;
-            let artifact = service.artifact.parse().map_err(io::Error::other)?;
-            let runtime = spec.fingerprint(artifact)?.to_string();
-            let reused = prior
-                .and_then(|active| active.get(&service.name))
-                .filter(|slot| {
-                    slot.fingerprint == runtime
-                        && healthy(&self.host.client, slot.route, &slot.health)
-                });
-            let slot = if let Some(slot) = reused {
-                self.store.verify_artifact(artifact)?;
-                slot.clone()
-            } else {
-                let node = BackendGeneration {
-                    id: Uuid::new_v4(),
-                    backend: self.owner,
-                    artifact: service.artifact,
-                    runtime,
-                    source: evidence.snapshot.clone(),
-                    run: evidence.run,
-                    task: service.task,
-                    spec,
-                };
-                Arc::new(
-                    self.store
-                        .start_backend(
-                            &self.host.docker,
-                            &self.host.home,
-                            &self.host.client,
-                            &node,
-                            done,
-                        )
-                        .map_err(|err| {
-                            io::Error::new(err.kind(), format!("service {}: {err}", service.name))
-                        })?,
-                )
-            };
-            routes.insert(service.name, slot);
-        }
-        for (name, slot) in &routes {
-            if !healthy(&self.host.client, slot.route, &slot.health) {
-                return Err(io::Error::other(format!(
-                    "service {name} lost readiness before activation"
-                )));
-            }
-        }
+        prepare_services(self.store, self.host, self.owner, evidence, prior, done)
+    }
+}
+
+fn prepare_services<'a>(
+    store: &RunStore,
+    host: &'a RuntimeHost,
+    owner: Uuid,
+    evidence: ReleaseEvidence,
+    prior: Option<&Routes<'a>>,
+    done: &AtomicBool,
+) -> io::Result<Live<'a>> {
+    let mut routes = BTreeMap::new();
+    // Release evidence has already been validated in deterministic dependency order.
+    for service in evidence.services {
         if done.load(Ordering::Acquire) {
             return Err(io::ErrorKind::Interrupted.into());
         }
-        Ok(Arc::new(routes))
+        let spec = service
+            .backend
+            .ok_or_else(|| io::Error::other("missing backend definition"))?;
+        let artifact = service.artifact.parse().map_err(io::Error::other)?;
+        let runtime = spec.fingerprint(artifact)?.to_string();
+        let reused = prior
+            .and_then(|active| active.get(&service.name))
+            .filter(|slot| {
+                slot.fingerprint == runtime && healthy(&host.client, slot.route, &slot.health)
+            });
+        let slot = if let Some(slot) = reused {
+            store.verify_artifact(artifact)?;
+            slot.clone()
+        } else {
+            let node = BackendGeneration {
+                id: Uuid::new_v4(),
+                backend: owner,
+                artifact: service.artifact,
+                runtime,
+                source: evidence.snapshot.clone(),
+                run: evidence.run,
+                task: service.task,
+                spec,
+            };
+            Arc::new(
+                store
+                    .start_backend(&host.docker, &host.home, &host.client, &node, done)
+                    .map_err(|err| {
+                        io::Error::new(err.kind(), format!("service {}: {err}", service.name))
+                    })?,
+            )
+        };
+        routes.insert(service.name, slot);
     }
+    for (name, slot) in &routes {
+        if !healthy(&host.client, slot.route, &slot.health) {
+            return Err(io::Error::other(format!(
+                "service {name} lost readiness before activation"
+            )));
+        }
+    }
+    if done.load(Ordering::Acquire) {
+        return Err(io::ErrorKind::Interrupted.into());
+    }
+    Ok(Arc::new(routes))
 }
 
 fn service_path(path: &str) -> Option<(&str, String)> {
@@ -363,7 +440,7 @@ fn serve(
 ) -> io::Result<()> {
     let mut count = 0;
     while !done.load(Ordering::Acquire) && limit.is_none_or(|max| count < max) {
-        if let Some(request) = host.server.recv_timeout(Duration::from_millis(100))? {
+        if let Some(request) = host.server()?.recv_timeout(Duration::from_millis(100))? {
             let active = route
                 .read()
                 .map_err(|_| io::Error::other("Project backend routes unavailable"))?

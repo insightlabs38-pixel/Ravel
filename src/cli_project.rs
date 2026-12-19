@@ -82,6 +82,18 @@ pub(super) enum ProjectCommand {
         #[arg(long)]
         run: uuid::Uuid,
     },
+    /// Exercise exact trusted backend startup without activating a rollout.
+    #[cfg(all(feature = "backend", unix))]
+    ReleasePreflight {
+        input: PathBuf,
+        #[arg(long)]
+        snapshot: ravel::snapshots::SnapshotSelector,
+        #[arg(long)]
+        run: uuid::Uuid,
+    },
+    /// Remove interrupted preflight containers without touching serving routes.
+    #[cfg(all(feature = "backend", unix))]
+    ReleasePreflightRecover,
     /// Manage a coherent generation of loopback static Project services.
     Rollout {
         #[command(subcommand)]
@@ -443,6 +455,44 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
                     "Migration: {:?}. Nothing was deployed.",
                     plan.evidence.migration
                 )
+            }
+        }
+        #[cfg(all(feature = "backend", unix))]
+        ProjectCommand::ReleasePreflight {
+            input,
+            snapshot,
+            run,
+        } => {
+            let bytes = ravel::io::read_bounded(File::open(input)?, 64 << 10)?;
+            let text = std::str::from_utf8(&bytes).map_err(io::Error::other)?;
+            let spec = ravel::project_release::ReleaseSpec::parse(text)?;
+            let report = project.preflight_backend_release(snapshot, *run, &spec)?;
+            if cli.json {
+                writeln!(
+                    out,
+                    "{}",
+                    json!({"schema":1,"preflight":report,"deployed":false})
+                )
+            } else {
+                writeln!(
+                    out,
+                    "Checked {} services in release {}. No routes changed.",
+                    report.ready.len(),
+                    report.plan
+                )
+            }
+        }
+        #[cfg(all(feature = "backend", unix))]
+        ProjectCommand::ReleasePreflightRecover => {
+            project.recover_backend_preflight()?;
+            if cli.json {
+                writeln!(
+                    out,
+                    "{}",
+                    json!({"schema":1,"preflight_clean":true,"deployed":false})
+                )
+            } else {
+                writeln!(out, "Preflight resources are clean. No routes changed.")
             }
         }
         ProjectCommand::Rollout { command } => match command {

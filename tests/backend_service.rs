@@ -344,7 +344,7 @@ mod hosted {
             assert_eq!(body_at(fixed, "/api/"), format!("api:{suffix}"));
             assert_eq!(body_at(fixed, "/web/index.html"), format!("web:{suffix}"));
         };
-        let mut runner = Supervisor::start_project(&root, owner, 10);
+        let mut runner = Supervisor::start_project(&root, owner, 12);
         await_state(first.id, first.id, false);
         read("one");
         let label = format!("label=org.ravel.backend={owner}");
@@ -401,6 +401,89 @@ mod hosted {
         await_state(first.id, first.id, false);
         read("one");
         let (next, next_run) = capture(Some(old), "two");
+        let checked = project
+            .preflight_backend_release(&SnapshotSelector::Id(next), next_run, &spec(good))
+            .unwrap();
+        assert_eq!(checked.ready, ["api", "web"]);
+        assert_eq!(checked.snapshot, next.to_string());
+        assert_eq!(checked.run, next_run);
+        assert!(
+            project
+                .preflight_backend_release(
+                    &SnapshotSelector::Id(next),
+                    next_run,
+                    &spec("['/bin/false']"),
+                )
+                .is_err()
+        );
+        await_state(first.id, first.id, false);
+        read("one");
+
+        let probe_home = fs::read_dir(store.root().join("backend-preflight"))
+            .unwrap()
+            .map(Result::unwrap)
+            .find(|entry| entry.path().is_dir())
+            .unwrap();
+        let preflight_owner = probe_home.file_name().into_string().unwrap();
+        assert_eq!(
+            Uuid::parse_str(&preflight_owner).unwrap().get_version_num(),
+            8
+        );
+        let find_preflight = |active: bool| {
+            let label = format!("label=org.ravel.backend={preflight_owner}");
+            let result = Command::new("docker")
+                .args([
+                    "container",
+                    "ls",
+                    if active { "-q" } else { "-aq" },
+                    "--filter",
+                    &label,
+                ])
+                .output()
+                .unwrap();
+            assert!(result.status.success(), "{result:?}");
+            result.stdout
+        };
+        assert!(find_preflight(false).is_empty());
+        let slow_spec = root.join("preflight-cut.toml");
+        let slow = "['/bin/sh','-c','sleep 30; exec /bin/httpd -f -p 8080 -h /artifact']";
+        fs::write(&slow_spec, spec_text(good).replace(good, slow)).unwrap();
+        let mut probe = Command::new(env!("CARGO_BIN_EXE_ravel"))
+            .arg("--at")
+            .arg(&root)
+            .args(["project", "release-preflight"])
+            .arg(&slow_spec)
+            .args([
+                "--snapshot",
+                &next.to_string(),
+                "--run",
+                &next_run.to_string(),
+            ])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::inherit())
+            .spawn()
+            .unwrap();
+        let started = Instant::now();
+        while find_preflight(true).is_empty() {
+            assert!(
+                probe.try_wait().unwrap().is_none(),
+                "preflight exited before the cut"
+            );
+            if started.elapsed() > Duration::from_secs(15) {
+                probe.kill().ok();
+                probe.wait().ok();
+                let _ = project.recover_backend_preflight();
+                panic!("preflight container did not start");
+            }
+            thread::sleep(Duration::from_millis(60));
+        }
+        probe.kill().unwrap();
+        probe.wait().unwrap();
+        project.recover_backend_preflight().unwrap();
+        assert!(find_preflight(false).is_empty());
+        assert_eq!(nodes(false).len(), 2);
+        await_state(first.id, first.id, false);
+
         let bad = project
             .rollout_promote(
                 "group",
