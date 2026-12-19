@@ -177,6 +177,61 @@ fn packed_git_round_trip_preserves_exact_refs_ordered_merge_parents_and_metadata
         refs,
         "source was modified"
     );
+    let selected = temp.path().join("selected.git");
+    fs::write(into.join("blob"), b"uncommitted private bytes").unwrap();
+    let report = cli(
+        &into,
+        &[
+            "git",
+            "export",
+            "--from",
+            &left_native,
+            "--branch",
+            "review",
+            "--into",
+            selected.to_str().unwrap(),
+        ],
+    );
+    let report = &report["export"];
+    assert_eq!(report["source_revision"], left_native);
+    assert_eq!(report["branches"], 1);
+    assert_eq!(report["tags"], 0);
+    assert_eq!(
+        git(&selected, &["show-ref"]),
+        format!("{left} refs/heads/review")
+    );
+    assert_eq!(
+        git(&selected, &["symbolic-ref", "HEAD"]),
+        "refs/heads/review"
+    );
+    assert_eq!(
+        git(&selected, &["rev-list", "HEAD"]),
+        format!("{left}\n{initial}")
+    );
+    assert_eq!(git(&selected, &["show", "HEAD:main-file"]), "main");
+    git(&selected, &["fsck", "--full", "--strict"]);
+    assert_eq!(
+        fs::read(into.join("blob")).unwrap(),
+        b"uncommitted private bytes"
+    );
+    assert_eq!(
+        repo.inspect_revision(&"branch:trunk".parse().unwrap())
+            .unwrap()
+            .id
+            .to_string(),
+        merged_native
+    );
+    let absent = temp.path().join("no-export.git");
+    assert!(
+        ravel::git_exchange::export_revision(
+            &repo,
+            &"branch:no-such-branch".parse().unwrap(),
+            &"main".parse().unwrap(),
+            &absent,
+        )
+        .is_err()
+    );
+    assert!(!absent.exists());
 }
 
 #[test]

@@ -7,6 +7,7 @@ use crate::{
     path::RepoPath,
     refs::BranchName,
     repository::{Repository, database, sql_error},
+    selector::Revision,
     tags::TagName,
 };
 use gix::{
@@ -705,6 +706,8 @@ pub struct GitExport {
     pub branches: usize,
     pub tags: usize,
     pub objects: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_revision: Option<String>,
 }
 
 #[derive(Clone)]
@@ -716,6 +719,37 @@ struct NativeRef {
 
 pub fn export(source: &Repository, into: &Path) -> io::Result<GitExport> {
     let (head, refs) = read_native_refs(source)?;
+    export_refs(source, into, &head, refs, None)
+}
+
+/// Export one exact Commit and its ancestors under a single new branch.
+pub fn export_revision(
+    source: &Repository,
+    revision: &Revision,
+    branch: &BranchName,
+    into: &Path,
+) -> io::Result<GitExport> {
+    let pinned = source.inspect_revision(revision)?.id;
+    export_refs(
+        source,
+        into,
+        branch,
+        vec![NativeRef {
+            name: format!("refs/heads/{}", branch.as_str()),
+            id: pinned,
+            kind: Kind::Commit,
+        }],
+        Some(pinned),
+    )
+}
+
+fn export_refs(
+    source: &Repository,
+    into: &Path,
+    head: &BranchName,
+    refs: Vec<NativeRef>,
+    source_revision: Option<ObjectId>,
+) -> io::Result<GitExport> {
     crate::verify::walk(source, refs.iter().map(|r| (r.kind, r.id)).collect(), true)?;
     fs::create_dir(into)?;
     gix::init_bare(into).map_err(git_err)?;
@@ -765,7 +799,7 @@ pub fn export(source: &Repository, into: &Path) -> io::Result<GitExport> {
     )?);
     git.edit_references_as(edits, None).map_err(git_err)?;
     let exported = read_source_refs(&git)?;
-    if exported.head != head || exported.branch.len() != branches || exported.tag.len() != tags {
+    if &exported.head != head || exported.branch.len() != branches || exported.tag.len() != tags {
         return Err(invalid("Git export did not publish the expected refs"));
     }
     for reference in &refs {
@@ -792,6 +826,7 @@ pub fn export(source: &Repository, into: &Path) -> io::Result<GitExport> {
         branches,
         tags,
         objects: writer.map.len(),
+        source_revision: source_revision.map(|id| id.to_string()),
     })
 }
 

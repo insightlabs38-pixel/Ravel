@@ -297,10 +297,16 @@ enum GitCommand {
         #[arg(long)]
         into: PathBuf,
     },
-    /// Export a pinned native snapshot into a new bare Git repository.
+    /// Export native branches and tags, or one exact revision, to a new bare Git repository.
     Export {
         #[arg(long)]
         into: PathBuf,
+        /// Export only the selected Commit and its ancestors.
+        #[arg(long)]
+        from: Option<ravel::selector::Revision>,
+        /// Name the single exported branch (defaults to main).
+        #[arg(long, requires = "from")]
+        branch: Option<ravel::refs::BranchName>,
     },
     /// Look up the native object corresponding to an imported SHA-1 Git ID.
     Map { id: String },
@@ -963,8 +969,19 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
                 )
             }
         }
-        GitCommand::Export { into } => {
-            let report = git_exchange::export(&repository_at(cli)?, into)?;
+        GitCommand::Export { into, from, branch } => {
+            let repo = repository_at(cli)?;
+            let report = if let Some(revision) = from {
+                let default = "main".parse().map_err(io::Error::other)?;
+                git_exchange::export_revision(
+                    &repo,
+                    revision,
+                    branch.as_ref().unwrap_or(&default),
+                    into,
+                )?
+            } else {
+                git_exchange::export(&repo, into)?
+            };
             if cli.json {
                 writeln!(out, "{}", json!({"schema":1,"export":report}))
             } else {
