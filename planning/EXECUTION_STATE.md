@@ -201,3 +201,5 @@
 - Windows recheck 50428279944 passed the previous builder site but exposed that the shared journal still needs its SQL imports on Windows. Restored the common import only and requested exact requalification; the previously queued jobs were left intact.
 
 - Project export now carries the exact already-deep-verified pin into the native copy phase. It avoids rereading valid selected Blobs while preserving full ancestry verification and copy-time identity checks. A mutation after preflight exposed no incorrect file; native standalone still preflights and refuses before output. Across nine 32 MiB pairs seven gained, with two slower outliers; median 113 to 103 ms. Snapshot/materialize tests and strict all-feature lint passed. Duplicate-repository alias idea was rejected by the existing manifest invariant and not published.
+
+- Worktree status now resolves and retains no-follow parent capabilities for tracked files, also opening the leaf without link traversal. Index/Project/workspace/status fixtures and strict all-feature lint passed, including ancestor and same-byte leaf replacements reported as type changes. No changes to tracked visibility or staging behavior.

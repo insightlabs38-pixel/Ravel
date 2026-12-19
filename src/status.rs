@@ -8,8 +8,11 @@ use crate::{
     repository::{Repository, database, sql_error},
     worktree_ignore::IgnoreRules,
 };
-use cap_fs_ext::DirExt;
-use cap_std::{ambient_authority, fs::Dir};
+use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
+use cap_std::{
+    ambient_authority,
+    fs::{Dir, OpenOptions},
+};
 use serde::Serialize;
 use std::{
     collections::BTreeMap,
@@ -232,25 +235,27 @@ pub(crate) fn compare_file(
     path: &RepoPath,
     expected: (Mode, ObjectId),
 ) -> io::Result<Option<Change>> {
-    let native = path.to_native();
-    let mut parent = std::path::PathBuf::new();
-    let mut parts = path.as_str().split('/').peekable();
-    while let Some(part) = parts.next() {
-        if parts.peek().is_none() {
-            break;
-        }
-        parent.push(part);
-        match root.symlink_metadata(&parent) {
-            Ok(meta) if !meta.is_dir() => return Ok(Some(Change::TypeChanged)),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Some(Change::Deleted)),
-            Err(e) if e.kind() == io::ErrorKind::NotADirectory => {
-                return Ok(Some(Change::TypeChanged));
-            }
-            Err(e) => return Err(e),
-            Ok(_) => (),
+    let (prefix, leaf) = path
+        .as_str()
+        .rsplit_once('/')
+        .unwrap_or(("", path.as_str()));
+    let mut parent = root.try_clone()?;
+    for segment in prefix.split('/').filter(|name| !name.is_empty()) {
+        let entry = Path::new(segment);
+        match parent.open_dir_nofollow(entry) {
+            Ok(next) => parent = next,
+            Err(error) => match parent.symlink_metadata(entry) {
+                Ok(meta) if !meta.is_dir() => return Ok(Some(Change::TypeChanged)),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Some(Change::Deleted)),
+                Err(e) if e.kind() == io::ErrorKind::NotADirectory => {
+                    return Ok(Some(Change::TypeChanged));
+                }
+                _ => return Err(error),
+            },
         }
     }
-    let meta = match root.symlink_metadata(&native) {
+    let leaf = Path::new(leaf);
+    let meta = match parent.symlink_metadata(leaf) {
         Ok(meta) => meta,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Some(Change::Deleted)),
         Err(e) if e.kind() == io::ErrorKind::NotADirectory => return Ok(Some(Change::TypeChanged)),
@@ -259,7 +264,20 @@ pub(crate) fn compare_file(
     if !meta.is_file() || !matches!(expected.0, Mode::File | Mode::Executable) {
         return Ok(Some(Change::TypeChanged));
     }
-    let mut file = root.open(&native)?.into_std();
+    let mut options = OpenOptions::new();
+    options.read(true).follow(FollowSymlinks::No);
+    let mut file = match parent.open_with(leaf, &options) {
+        Ok(file) => file.into_std(),
+        Err(_)
+            if parent
+                .symlink_metadata(leaf)
+                .is_ok_and(|meta| !meta.is_file()) =>
+        {
+            return Ok(Some(Change::TypeChanged));
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return changed_during_scan(),
+        Err(e) => return Err(e),
+    };
     let before = file.metadata()?;
     if !before.is_file() || before.len() != meta.len() {
         return changed_during_scan();

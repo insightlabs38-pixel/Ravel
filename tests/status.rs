@@ -153,3 +153,22 @@ fn native_ignore_does_not_follow_a_symlink_configuration() {
     assert!(err.to_string().contains("ordinary root file"));
     assert!(repo.workspace_status(false).unwrap().is_empty());
 }
+
+#[cfg(unix)]
+#[test]
+fn status_treats_a_tracked_leaf_replaced_by_a_link_as_a_type_change() {
+    let repo_dir = tempfile::tempdir().unwrap();
+    let extra = tempfile::tempdir().unwrap();
+    let repo = Repository::initialize(repo_dir.path()).unwrap();
+    let main = "main".parse().unwrap();
+    let file = repo_dir.path().join("tracked");
+    fs::write(&file, b"same bytes").unwrap();
+    repo.stage_files(vec!["tracked".parse().unwrap()]).unwrap();
+    fs::remove_file(&file).unwrap();
+    fs::write(extra.path().join("ordinary"), b"same bytes").unwrap();
+    std::os::unix::fs::symlink(extra.path().join("ordinary"), &file).unwrap();
+    let rows = repo.status(&main, false).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].working, Some(Change::TypeChanged));
+    assert!(fs::symlink_metadata(file).unwrap().is_symlink());
+}
