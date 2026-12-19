@@ -1,0 +1,239 @@
+--- a/src/pool.rs
++++ b/src/pool.rs
+@@ -645,15 +645,34 @@
+ }
+ 
+ fn envelope(file: &mut File, kind: Kind, limit: u64) -> io::Result<(u8, u64, u64)> {
++    sized_envelope(file, kind, limit, None)
++}
++
++fn sized_envelope(
++    file: &mut File,
++    kind: Kind,
++    limit: u64,
++    observed_size: Option<u64>,
++) -> io::Result<(u8, u64, u64)> {
+     let mut raw = [0; HEADER];
+     file.read_exact(&mut raw)?;
++    let result = envelope_fields(&raw, kind, limit)?;
++    let size = match observed_size {
++        Some(size) => size,
++        None => file.metadata()?.len(),
++    };
++    validate_physical_length(size, result.2)?;
++    Ok(result)
++}
++
++fn envelope_fields(raw: &[u8; HEADER], kind: Kind, limit: u64) -> io::Result<(u8, u64, u64)> {
+     let mut decoded = [0; 8];
+     let mut stored = [0; 8];
+     decoded.copy_from_slice(&raw[8..16]);
+     stored.copy_from_slice(&raw[16..24]);
+     let (decoded, stored) = (u64::from_le_bytes(decoded), u64::from_le_bytes(stored));
+     let codec = raw[7];
+-    if raw != header(kind as u8, codec, decoded, stored) || decoded > limit || stored > limit {
++    if *raw != header(kind as u8, codec, decoded, stored) || decoded > limit || stored > limit {
+         return invalid("unsupported or oversized loose object envelope");
+     }
+     match codec {
+@@ -661,10 +680,14 @@
+         ZSTD if kind != Kind::Blob && stored < decoded => (),
+         _ => return invalid("unsupported or inconsistent loose object codec"),
+     }
+-    if file.metadata()?.len() != stored + HEADER as u64 {
++    Ok((codec, decoded, stored))
++}
++
++fn validate_physical_length(size: u64, stored: u64) -> io::Result<()> {
++    if size != stored + HEADER as u64 {
+         return invalid("object envelope length does not match its file");
+     }
+-    Ok((codec, decoded, stored))
++    Ok(())
+ }
+ 
+ fn verify_blob_bytes(
+@@ -696,14 +719,25 @@
+     read_metadata_impl(file, id, kind, None)
+ }
+ 
+-/// Reuse only the codec context during a graph walk, never verified object
+-/// bytes or an identity result. Keep one reusable decoder only for
+-/// small independent records; wide frames use a fresh context.
+-#[derive(Default)]
+-pub(crate) struct MetadataWalkDecoder(Option<zstd::bulk::Decompressor<'static>>);
++/// Per-walk scratch and codec context only. No bytes or object identity
++/// result is cached after the current record has been parsed.
++pub(crate) struct MetadataWalkDecoder {
++    codec: Option<zstd::bulk::Decompressor<'static>>,
++    wire: [u8; WALK_WIRE],
++}
+ 
++const WALK_WIRE: usize = 4096;
+ const WALK_DECODER_PAYLOAD: u64 = 256 * 1024;
+ 
++impl Default for MetadataWalkDecoder {
++    fn default() -> Self {
++        Self {
++            codec: None,
++            wire: [0; WALK_WIRE],
++        }
++    }
++}
++
+ fn metadata_decoder() -> io::Result<zstd::bulk::Decompressor<'static>> {
+     let mut decoder = zstd::bulk::Decompressor::new()?;
+     decoder.set_parameter(zstd::zstd_safe::DParameter::WindowLogMax(26))?;
+@@ -719,28 +753,69 @@
+     if kind == Kind::Blob {
+         return invalid("use the streaming Blob reader for blob content");
+     }
+-    let (codec, decoded, stored) = envelope(file, kind, MAX_METADATA)?;
++    let (observed_size, codec_context) = if let Some(walk) = walk {
++        let physical = file.metadata()?.len();
++        if (HEADER as u64..=WALK_WIRE as u64).contains(&physical) {
++            let bytes = &mut walk.wire[..physical as usize];
++            // The payload and header are read together into bounded, reused
++            // scratch. A later extension still fails the exact EOF check.
++            file.read_exact(bytes)?;
++            let (codec, decoded, stored) = envelope_fields(
++                bytes[..HEADER].try_into().expect("fixed header slice"),
++                kind,
++                MAX_METADATA,
++            )?;
++            validate_physical_length(physical, stored)?;
++            require_end(file, "payload exceeds the configured limit")?;
++            return decode_metadata_body(
++                kind,
++                id,
++                codec,
++                decoded,
++                &bytes[HEADER..],
++                Some(&mut walk.codec),
++            );
++        }
++        (Some(physical), Some(&mut walk.codec))
++    } else {
++        (None, None)
++    };
++    let (codec, decoded, stored) = sized_envelope(file, kind, MAX_METADATA, observed_size)?;
+     let data = crate::io::read_bounded(file, stored)?;
+     if data.len() as u64 != stored {
+         return invalid("truncated stored object");
+     }
++    decode_metadata_body(kind, id, codec, decoded, &data, codec_context)
++}
++
++fn decode_metadata_body(
++    kind: Kind,
++    id: ObjectId,
++    codec: u8,
++    decoded: u64,
++    data: &[u8],
++    walk_codec: Option<&mut Option<zstd::bulk::Decompressor<'static>>>,
++) -> io::Result<MetadataObject> {
++    use std::borrow::Cow;
+     let payload = if codec == ZSTD {
+-        let frame = zstd::zstd_safe::find_frame_compressed_size(&data)
++        let frame = zstd::zstd_safe::find_frame_compressed_size(data)
+             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid Zstd frame"))?;
+         if frame != data.len() {
+             return invalid("trailing Zstd data");
+         }
+-        if let Some(walk) = walk.filter(|_| decoded <= WALK_DECODER_PAYLOAD) {
+-            let decoder = match &mut walk.0 {
+-                Some(decoder) => decoder,
+-                slot @ None => slot.insert(metadata_decoder()?),
+-            };
+-            decoder.decompress(&data, decoded as usize)?
+-        } else {
+-            metadata_decoder()?.decompress(&data, decoded as usize)?
+-        }
++        Cow::Owned(
++            if let Some(context) = walk_codec.filter(|_| decoded <= WALK_DECODER_PAYLOAD) {
++                let decoder = match context {
++                    Some(decoder) => decoder,
++                    slot @ None => slot.insert(metadata_decoder()?),
++                };
++                decoder.decompress(data, decoded as usize)?
++            } else {
++                metadata_decoder()?.decompress(data, decoded as usize)?
++            },
++        )
+     } else {
+-        data
++        Cow::Borrowed(data)
+     };
+     if payload.len() as u64 != decoded || payload_id(kind, &payload) != id {
+         return invalid("metadata bytes do not match their object identity");
+@@ -772,11 +847,15 @@
+ }
+ 
+ fn require_eof(source: &mut impl Read) -> io::Result<()> {
++    require_end(source, "blob input contains undeclared trailing bytes")
++}
++
++fn require_end(source: &mut impl Read, message: &'static str) -> io::Result<()> {
+     let mut byte = [0];
+     loop {
+         match source.read(&mut byte) {
+             Ok(0) => return Ok(()),
+-            Ok(_) => return invalid("blob input contains undeclared trailing bytes"),
++            Ok(_) => return invalid(message),
+             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+             Err(e) => return Err(e),
+         }
+@@ -903,7 +982,7 @@
+                 .unwrap(),
+             *stock
+         );
+-        assert!(decoder.0.is_some());
++        assert!(decoder.codec.is_some());
+ 
+         for (id, tree) in &trees {
+             assert_eq!(
+@@ -931,6 +1010,44 @@
+         );
+     }
+ 
++    #[test]
++    fn staged_wire_read_never_accepts_unsupported_or_oversized_records() {
++        let root = tempfile::tempdir().unwrap();
++        let pool = LoosePool::open(root.path()).unwrap();
++        let tree = MetadataObject::Tree(Vec::new());
++        let id = pool.put_metadata(&tree).unwrap();
++        let path = pool.location(id).1;
++        let original = fs::read(&path).unwrap();
++        assert!((HEADER..=WALK_WIRE).contains(&original.len()));
++        let mut walk = MetadataWalkDecoder::default();
++        let mut trailer = original.clone();
++        trailer.push(77);
++        let mut changed_typing = original.clone();
++        changed_typing[6] = Kind::Commit as u8;
++        let mut raw_length = original.clone();
++        raw_length[8] ^= 4;
++        for bytes in [
++            original[..HEADER - 1].to_vec(),
++            original[..original.len() - 1].to_vec(),
++            trailer,
++            changed_typing,
++            raw_length,
++        ] {
++            fs::write(&path, bytes).unwrap();
++            let stock = pool.get_metadata(id, Kind::Tree).unwrap_err();
++            let staged = pool
++                .get_walk_metadata(id, Kind::Tree, &mut walk)
++                .unwrap_err();
++            assert_eq!(stock.kind(), staged.kind());
++            assert_eq!(stock.to_string(), staged.to_string());
++        }
++        fs::write(&path, original).unwrap();
++        assert_eq!(
++            pool.get_walk_metadata(id, Kind::Tree, &mut walk).unwrap(),
++            tree
++        );
++    }
++
+     #[test]
+     fn expected_copy_length_refuses_before_writing_and_preserves_valid_bytes() {
+         let root = tempfile::tempdir().unwrap();
