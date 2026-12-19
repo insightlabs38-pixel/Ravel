@@ -1,0 +1,85 @@
+--- a/src/s3_remote/sparse.rs
++++ b/src/s3_remote/sparse.rs
+@@ -1,6 +1,7 @@
+ //! Explicit worktree export from selected checked immutable remote paths.
+ use super::*;
+ use crate::{
++    format::payload_id,
+     materialize::{Materialized, materialize_private_paths},
+     object::blob_hasher,
+     path::RepoPath,
+@@ -60,7 +61,7 @@
+         sparse_charge_bytes(bytes, data.bytes.len() as u64)?;
+         let object = MetadataObject::decode(kind, &data.bytes).map_err(io::Error::other)?;
+         if object.canonical().map_err(io::Error::other)? != data.bytes
+-            || object.id().map_err(io::Error::other)? != id
++            || payload_id(kind, &data.bytes) != id
+         {
+             return Err(invalid(
+                 "remote sparse metadata differs from its exact typed identity",
+@@ -133,6 +134,49 @@
+     use crate::format::Identity;
+ 
+     #[test]
++    fn verified_metadata_wire_identity_matches_the_typed_identity() {
++        use crate::format::{Commit, Tag, TreeEntry};
++        let who = Identity {
++            name: b"Scope".to_vec(),
++            email: b"scope@example.test".to_vec(),
++            seconds: -12345,
++            offset_minutes: 75,
++        };
++        let child = ObjectId([3; 32]);
++        let objects = [
++            MetadataObject::Tree(vec![TreeEntry {
++                name: b"exact bytes".to_vec(),
++                mode: crate::format::Mode::Executable,
++                child,
++            }]),
++            MetadataObject::Commit(Commit {
++                root: child,
++                parents: vec![ObjectId([6; 32]), ObjectId([7; 32])],
++                author: who.clone(),
++                committer: who.clone(),
++                message: b"message".to_vec(),
++            }),
++            MetadataObject::Tag(Tag {
++                target_kind: Kind::Commit,
++                target: child,
++                name: b"v0.1".to_vec(),
++                tagger: who,
++                message: b"tag".to_vec(),
++            }),
++        ];
++        for object in objects {
++            let bytes = object.canonical().unwrap();
++            let kind = object.kind();
++            let expected = object.id().unwrap();
++            assert_eq!(payload_id(kind, &bytes), expected);
++            assert_eq!(MetadataObject::decode(kind, &bytes).unwrap(), object);
++            let mut trailing = bytes.clone();
++            trailing.push(0);
++            assert!(MetadataObject::decode(kind, &trailing).is_err());
++        }
++    }
++
++    #[test]
+     fn remote_path_export_skips_siblings_and_refuses_damaged_selected_payload() {
+         let remote = S3Remote {
+             transport: Transport {
+--- a/src/s3_remote/project_bank.rs
++++ b/src/s3_remote/project_bank.rs
+@@ -712,8 +712,11 @@
+                     return Err(invalid("selected Project metadata exceeds decoded limit"));
+                 }
+                 reserve(row.bytes)?;
+-                let object = checked_metadata(kind, &read(id, row.bytes)?)?;
+-                if object.id().map_err(io::Error::other)? != id {
++                let data = read(id, row.bytes)?;
++                let object = checked_metadata(kind, &data)?;
++                // checked_metadata proved the canonical bytes; hash those
++                // same bytes without allocating their canonical copy again.
++                if crate::format::payload_id(kind, &data) != id {
+                     return Err(invalid("selected Project export metadata identity differs"));
+                 }
+                 Ok(object)

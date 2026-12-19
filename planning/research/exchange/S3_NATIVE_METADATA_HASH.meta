@@ -1,0 +1,4 @@
+Linux x86-64, all features. RustFS 1.1.0 commit 6fcef9a75995e4e97ac5c65b07c06ab853b0b8af; local ext4.
+Time/CPU/RSS use a separate small native launcher.
+baseline 93336450cfc3be168923cb2b5ca4253b3833448ad2e40b39695ff7071a6ba466 candidate da4604945c576383fef39a4113b31398795972c53f976df06ad95b8fd279a0e2
+RSS helper 08840123035100a912758462e578dd9b5d7898dd247ef55dc2c9831bd2311cf9

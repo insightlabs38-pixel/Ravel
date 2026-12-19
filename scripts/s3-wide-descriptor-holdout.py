@@ -37,8 +37,8 @@ def main():
     parser.add_argument("--rounds", type=int, default=6)
     parser.add_argument("--direct", type=Path)
     args = parser.parse_args()
-    if args.rounds < 6 or args.wide != 32768:
-        parser.error("requires at least six pairs and the 32768-path threshold holdout")
+    if args.rounds < 6 or args.wide not in (8192, 32768):
+        parser.error("requires at least six pairs and an 8192- or 32768-path holdout")
     baseline, candidate, scratch = (getattr(args, name).resolve()
                                     for name in ("baseline", "candidate", "scratch"))
     endpoint = os.environ["RAVEL_S3_TEST_ENDPOINT"]
@@ -97,7 +97,7 @@ def main():
                         "--component", "source", "--select", name, "--into", dest))
                     descriptor = receipt["transferred_descriptor_bytes"]
                     native = receipt["transferred_object_bytes"]
-                    assert (descriptor >= 4 << 20) == (count == args.wide), receipt
+                    assert (descriptor >= 4 << 20) == (count == 32768), receipt
                     assert expected is None or receipt == expected, receipt
                     expected = receipt
                     assert [p.relative_to(dest).as_posix() for p in dest.rglob("*") if p.is_file()] == [name]
