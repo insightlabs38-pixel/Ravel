@@ -189,7 +189,18 @@ impl BlobPack {
     }
 
     fn open_impl<const BATCHED: bool>(path: &Path, limit: usize) -> io::Result<Self> {
-        let mut file = BufReader::new(open_pack_file(path)?);
+        Self::read_impl::<BATCHED>(open_pack_file(path)?, limit)
+    }
+
+    pub(crate) fn open_inventory(file: File) -> io::Result<Self> {
+        if !file.metadata()?.is_file() {
+            return invalid("Blob pack is not an ordinary inventory file");
+        }
+        Self::read_impl::<true>(file, MAX_ROWS)
+    }
+
+    fn read_impl<const BATCHED: bool>(file: File, limit: usize) -> io::Result<Self> {
+        let mut file = BufReader::new(file);
         let (encoding, count) = read_header(&mut file, limit)?;
         let length = file.get_ref().metadata()?.len();
         let footer_len = count as u64 * ROW + 40;
@@ -301,6 +312,10 @@ impl BlobPack {
 
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
+    }
+
+    pub(crate) fn indexed_ids(&self) -> impl Iterator<Item = ObjectId> + '_ {
+        self.entries.iter().map(|entry| entry.id)
     }
 
     pub(crate) fn into_ids(self) -> impl Iterator<Item = ObjectId> {

@@ -81,6 +81,15 @@ fn ordinary_shared_pool_readers_restore_and_export_exact_packed_only_retained_bl
     assert_eq!(inventory.observed, 2);
     assert!(inventory.packed_layout_present);
     assert_eq!(inventory.objects_unseen_in_observed_roots, None);
+    let packed = inventory.packed.unwrap();
+    assert_eq!(packed.retained_packed_only_observed, 1);
+    let packed = packed.physical;
+    assert_eq!(packed.committed_files, 2);
+    assert_eq!(packed.record_copies, 2);
+    assert_eq!(packed.distinct_blobs, 1);
+    assert_eq!(packed.unregistered_entries, 0);
+    assert!(packed.committed_pack_file_bytes > 0 && packed.catalog_file_bytes > 0);
+
     assert!(loose(shared.root(), blob_id(unique)).exists());
     let historical = temporary.path().join("historical");
     one.materialize(&Revision::Commit(tip), &historical)
@@ -109,6 +118,14 @@ fn ordinary_shared_pool_readers_restore_and_export_exact_packed_only_retained_bl
         .materialize(&Revision::Commit(tip), &imported_tree)
         .unwrap();
     assert_eq!(fs::read(imported_tree.join("page")).unwrap(), common);
+    let missing_id = two.info().id;
+    drop(two);
+    fs::rename(&b, temporary.path().join("temporarily-unavailable")).unwrap();
+    let incomplete = shared.audit(true).unwrap();
+    assert_eq!(incomplete.observed, 1);
+    assert_eq!(incomplete.unverified_repositories, vec![missing_id]);
+    assert_eq!(incomplete.objects_unseen_in_observed_roots, None);
+    assert_eq!(incomplete.packed.unwrap().physical.distinct_blobs, 1);
 }
 
 #[test]
@@ -230,4 +247,37 @@ fn an_open_read_catalog_observes_added_pack_without_restarting_its_pool() {
     writer.attach_blob_pack(&second_pack).unwrap();
     old.verify_blob(second).unwrap();
     old.verify_blob(first).unwrap();
+}
+
+#[test]
+fn packed_inventory_labels_unregistered_files_and_refuses_a_false_locator() {
+    let root = tempfile::tempdir().unwrap();
+    let pool = SharedPool::initialize(&root.path().join("shared")).unwrap();
+    let location = root.path().join("member");
+    fs::create_dir(&location).unwrap();
+    let repo = Repository::initialize_shared(&location, &pool).unwrap();
+    let data = b"verified catalog membership";
+    let id = repo.pool().put_blob(&data[..], data.len() as u64).unwrap();
+    let donor = root.path().join("valid.pack");
+    BlobPack::write(repo.pool(), vec![id], &donor).unwrap();
+    repo.pool().attach_blob_pack(&donor).unwrap();
+    let locator = pool.root().join("packs");
+    fs::copy(&donor, locator.join("never-registered.pack")).unwrap();
+    let inventory = pool.audit(true).unwrap();
+    let packed = inventory.packed.unwrap().physical;
+    assert_eq!(
+        (
+            packed.committed_files,
+            packed.record_copies,
+            packed.distinct_blobs,
+            packed.unregistered_entries
+        ),
+        (1, 1, 1, 1)
+    );
+    assert_eq!(inventory.objects_unseen_in_observed_roots, None);
+    let maintenance = rusqlite::Connection::open(locator.join("state.sqlite")).unwrap();
+    maintenance.execute("DELETE FROM packed_blobs", []).unwrap();
+    let failure = pool.audit(true).unwrap_err();
+    assert!(failure.to_string().contains("locator omits"), "{failure}");
+    assert!(loose(pool.root(), id).exists());
 }

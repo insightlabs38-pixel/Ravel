@@ -36,10 +36,20 @@ pub(super) fn run(cli: &crate::Cli, command: &PoolCommand) -> io::Result<()> {
             "Observed {} of {} repositories, {} retained loose objects",
             audit.observed, audit.registered, audit.retained_objects_observed
         )?;
-        if audit.packed_layout_present {
+        if let Some(packed) = &audit.packed {
             writeln!(
                 out,
-                "Live packs present. Unseen-object counts are withheld; this scan counts loose files only."
+                "Committed packs: {} files, {} distinct Blobs ({} records); {} retained only in packs. Unregistered entries: {}.",
+                packed.physical.committed_files,
+                packed.physical.distinct_blobs,
+                packed.physical.record_copies,
+                packed.retained_packed_only_observed,
+                packed.physical.unregistered_entries
+            )?;
+            writeln!(
+                out,
+                "Distinct retained objects observed: {}. Unseen-object estimates withheld in packed mode.",
+                packed.distinct_retained_objects_observed
             )?;
         }
         return writeln!(out, "Advisory only. No objects were removed.");

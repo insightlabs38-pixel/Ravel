@@ -329,3 +329,263 @@ mod tests {
         }
     }
 }
+
+/// Physical metrics and the exact committed index census, never a removal plan.
+#[derive(Debug, Default, Serialize)]
+pub struct PackedInventory {
+    pub committed_files: usize,
+    pub record_copies: usize,
+    pub distinct_blobs: usize,
+    pub committed_pack_file_bytes: u64,
+    pub catalog_file_bytes: u64,
+    pub allocated_committed_and_catalog_bytes: Option<u64>,
+    pub unregistered_entries: usize,
+}
+
+const INVENTORY_FILE_LIMIT: usize = 4096;
+const INVENTORY_ROW_LIMIT: usize = 1_000_000;
+
+pub(crate) fn inventory(
+    directory: &cap_std::fs::Dir,
+    root: &Path,
+    deep: bool,
+    retained_but_not_loose: &std::collections::HashSet<ObjectId>,
+) -> io::Result<(PackedInventory, usize)> {
+    inventory_with(directory, root, deep, retained_but_not_loose, || {})
+}
+
+#[derive(Clone, Copy)]
+struct SurveyPack {
+    seq: i64,
+    id: ObjectId,
+    bytes: u64,
+    count: usize,
+}
+
+#[derive(Default)]
+struct Survey {
+    packs: Vec<SurveyPack>,
+    locators: std::collections::BTreeMap<ObjectId, (i64, bool)>,
+}
+
+fn catalog_snapshot(directory: &cap_std::fs::Dir, root: &Path) -> io::Result<Survey> {
+    use rusqlite::OpenFlags;
+    match directory.symlink_metadata("state.sqlite") {
+        Ok(meta) if meta.is_file() => (),
+        Ok(_) => return invalid("packed inventory index is not an ordinary file"),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Survey::default()),
+        Err(error) => return Err(error),
+    }
+    let mut db =
+        Connection::open_with_flags(root.join("state.sqlite"), OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(sql_error)?;
+    db.busy_timeout(std::time::Duration::from_secs(2))
+        .map_err(sql_error)?;
+    let tx = db.transaction().map_err(sql_error)?;
+    let schema = version(&tx)?;
+    if schema == 0 {
+        return Ok(Survey::default());
+    }
+    if schema != 1 {
+        return invalid("packed inventory found an unknown catalog version");
+    }
+    let mut snapshot = Survey::default();
+    let mut record_budget = 0usize;
+    {
+        let mut statement = tx
+            .prepare("SELECT seq,identity,bytes,entries FROM packs ORDER BY seq LIMIT ?1")
+            .map_err(sql_error)?;
+        let mut rows = statement
+            .query([INVENTORY_FILE_LIMIT + 1])
+            .map_err(sql_error)?;
+        while let Some(row) = rows.next().map_err(sql_error)? {
+            if snapshot.packs.len() == INVENTORY_FILE_LIMIT {
+                return invalid("packed inventory has too many committed files");
+            }
+            let seq = row.get(0).map_err(sql_error)?;
+            let id = ObjectId(row.get::<_, [u8; 32]>(1).map_err(sql_error)?);
+            let bytes = row.get(2).map_err(sql_error)?;
+            let count = row.get(3).map_err(sql_error)?;
+            if seq <= 0 || count == 0 || count > INVENTORY_ROW_LIMIT.saturating_sub(record_budget) {
+                return invalid("packed inventory exceeds its record limit");
+            }
+            snapshot.packs.push(SurveyPack {
+                seq,
+                id,
+                bytes,
+                count,
+            });
+            record_budget += count;
+        }
+    }
+    {
+        let mut statement = tx
+            .prepare("SELECT blob,pack FROM packed_blobs ORDER BY blob LIMIT ?1")
+            .map_err(sql_error)?;
+        let mut rows = statement.query([record_budget + 1]).map_err(sql_error)?;
+        while let Some(row) = rows.next().map_err(sql_error)? {
+            if snapshot.locators.len() == record_budget {
+                return invalid("packed locator exceeds committed record budget");
+            }
+            let id = ObjectId(row.get::<_, [u8; 32]>(0).map_err(sql_error)?);
+            let owner = row.get(1).map_err(sql_error)?;
+            snapshot.locators.insert(id, (owner, false));
+        }
+    }
+    // Release the SQLite snapshot before scanning physical payloads. The
+    // catalog can add a new pack concurrently, never mutate this generation.
+    tx.commit().map_err(sql_error)?;
+    Ok(snapshot)
+}
+
+fn inventory_with(
+    directory: &cap_std::fs::Dir,
+    root: &Path,
+    deep: bool,
+    retained_but_not_loose: &std::collections::HashSet<ObjectId>,
+    after_snapshot: impl FnOnce(),
+) -> io::Result<(PackedInventory, usize)> {
+    use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt};
+    use cap_std::fs::OpenOptions;
+    use std::collections::BTreeSet;
+    let mut snapshot = catalog_snapshot(directory, root)?;
+    after_snapshot();
+    let mut totals = PackedInventory {
+        allocated_committed_and_catalog_bytes: cfg!(unix).then_some(0),
+        ..PackedInventory::default()
+    };
+    let mut registered = BTreeSet::new();
+    let mut options = OpenOptions::new();
+    options.read(true).follow(FollowSymlinks::No);
+    #[cfg(unix)]
+    {
+        use cap_std::fs::OpenOptionsExt;
+        options.custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32);
+    }
+    for SurveyPack {
+        seq,
+        id,
+        bytes,
+        count,
+    } in snapshot.packs
+    {
+        let name = format!("{id}.pack");
+        let file = directory.open_with(&name, &options)?;
+        let meta = file.metadata()?;
+        let mut pack = BlobPack::open_inventory(file.into_std())?;
+        if !meta.is_file() || meta.len() != bytes || pack.len() != count {
+            return invalid("packed inventory file disagrees with its committed row");
+        }
+        if deep {
+            pack.verify_all()?;
+        }
+        for object in pack.indexed_ids() {
+            let Some((owner, seen)) = snapshot.locators.get_mut(&object) else {
+                return invalid("packed locator omits an indexed Blob");
+            };
+            if !*seen && *owner != seq {
+                return invalid("packed locator disagrees with first registered pack contents");
+            }
+            *seen = true;
+        }
+        add_blocks(&mut totals, &meta);
+        totals.committed_files += 1;
+        totals.record_copies += count;
+        totals.committed_pack_file_bytes = add_bytes(totals.committed_pack_file_bytes, bytes)?;
+        registered.insert(name);
+    }
+    if snapshot.locators.values().any(|(_, seen)| !seen) {
+        return invalid("packed locator names an object outside its registered packs");
+    }
+    for (n, entry) in directory.entries()?.enumerate() {
+        if n >= INVENTORY_FILE_LIMIT * 2 {
+            return invalid("packed inventory directory exceeds its scan budget");
+        }
+        let entry = entry?;
+        let name = entry.file_name();
+        match name.to_str() {
+            Some(
+                "state.sqlite" | "state.sqlite-journal" | "state.sqlite-wal" | "state.sqlite-shm",
+            ) => {
+                let meta = directory.symlink_metadata(&name)?;
+                if !meta.is_file() {
+                    return invalid("packed inventory catalog side file is not ordinary");
+                }
+                totals.catalog_file_bytes = add_bytes(totals.catalog_file_bytes, meta.len())?;
+                add_blocks(&mut totals, &meta);
+            }
+            Some(name) if registered.contains(name) => (),
+            _ => totals.unregistered_entries += 1,
+        }
+    }
+    totals.distinct_blobs = snapshot.locators.len();
+    let retained = snapshot
+        .locators
+        .keys()
+        .filter(|id| retained_but_not_loose.contains(id))
+        .count();
+    Ok((totals, retained))
+}
+
+fn add_bytes(total: u64, next: u64) -> io::Result<u64> {
+    total.checked_add(next).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "packed inventory byte count overflow",
+        )
+    })
+}
+
+fn add_blocks(_totals: &mut PackedInventory, _meta: &cap_std::fs::Metadata) {
+    #[cfg(unix)]
+    {
+        use cap_std::fs::MetadataExt;
+        _totals.allocated_committed_and_catalog_bytes = _totals
+            .allocated_committed_and_catalog_bytes
+            .and_then(|bytes| {
+                _meta
+                    .blocks()
+                    .checked_mul(512)
+                    .and_then(|n| bytes.checked_add(n))
+            });
+    }
+}
+
+#[cfg(test)]
+mod survey_tests {
+    use super::*;
+    use crate::pool::LoosePool;
+
+    #[test]
+    fn deep_inventory_releases_catalog_snapshot_before_scanning_physical_packs() {
+        let root = tempfile::tempdir().unwrap();
+        let pool = LoosePool::open(root.path()).unwrap();
+        let first = pool.put_blob(&b"retained one"[..], 12).unwrap();
+        let second = pool.put_blob(&b"retained two"[..], 12).unwrap();
+        let old = root.path().join("first.pack");
+        let new = root.path().join("second.pack");
+        BlobPack::write(&pool, vec![first], &old).unwrap();
+        BlobPack::write(&pool, vec![first, second], &new).unwrap();
+        pool.attach_blob_pack(&old).unwrap();
+        let path = root.path().join("packs");
+        let directory =
+            cap_std::fs::Dir::open_ambient_dir(&path, cap_std::ambient_authority()).unwrap();
+        let retained = [first, second].into_iter().collect();
+        let (at_snapshot, count) = inventory_with(&directory, &path, true, &retained, || {
+            // Still in the scan call, but no SQLite read transaction may
+            // block this distinct writer from committing its new generation.
+            assert_eq!(pool.attach_blob_pack(&new).unwrap().newly_registered, 1);
+        })
+        .unwrap();
+        assert_eq!(at_snapshot.committed_files, 1);
+        assert_eq!(at_snapshot.distinct_blobs, 1);
+        assert_eq!(at_snapshot.unregistered_entries, 1);
+        assert_eq!(count, 1);
+        let (next, count) = inventory(&directory, &path, true, &retained).unwrap();
+        assert_eq!(next.committed_files, 2);
+        assert_eq!(next.record_copies, 3);
+        assert_eq!(next.distinct_blobs, 2);
+        assert_eq!(next.unregistered_entries, 0);
+        assert_eq!(count, 2);
+    }
+}

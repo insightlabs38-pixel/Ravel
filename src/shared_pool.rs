@@ -23,6 +23,8 @@ use std::{
 };
 use uuid::Uuid;
 
+pub use crate::pack_catalog::PackedInventory;
+
 const READY: &[u8] = b"RAVEL-SHARED-POOL 1\n";
 const BINDING: &str = "POOL_BINDING";
 
@@ -48,9 +50,19 @@ pub struct PoolAudit {
     pub allocated_object_bytes: Option<u64>,
     pub unexpected_entries: usize,
     pub packed_layout_present: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub packed: Option<PackedPoolAudit>,
     pub retained_objects_observed: usize,
     pub objects_unseen_in_observed_roots: Option<usize>,
 }
+#[derive(Debug, Serialize)]
+pub struct PackedPoolAudit {
+    #[serde(flatten)]
+    pub physical: PackedInventory,
+    pub retained_packed_only_observed: usize,
+    pub distinct_retained_objects_observed: usize,
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Binding {
@@ -167,19 +179,12 @@ impl SharedPool {
                 "different pool occupies the requested inventory root",
             ));
         }
-        // The existing physical scan counts loose files. A live pack may
-        // represent additional retained or duplicate IDs, so suppress the
-        // advisory unseen count rather than treating it as a reclaim signal.
-        let packed_layout_present = match root.symlink_metadata("packs") {
-            Ok(meta) if meta.is_dir() => true,
-            Ok(_) => {
-                return Err(invalid(
-                    "shared pool pack locator is not an ordinary directory",
-                ));
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+        let pack_directory = match root.open_dir_nofollow("packs") {
+            Ok(directory) => Some(directory),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
             Err(error) => return Err(error),
         };
+        let packed_layout_present = pack_directory.is_some();
         let objects = root.open_dir_nofollow("objects").map_err(|err| {
             io::Error::new(
                 err.kind(),
@@ -205,6 +210,7 @@ impl SharedPool {
                 Err(_) => uncertain.push(member.repository),
             }
         }
+        let retained_root_count = retained.len();
         let mut physical_objects = 0usize;
         let mut retained_present = 0usize;
         let mut file_bytes = 0u64;
@@ -255,7 +261,7 @@ impl SharedPool {
                     continue;
                 }
                 physical_objects += 1;
-                if retained.contains(&id) {
+                if retained.remove(&id) {
                     retained_present += 1;
                 }
                 file_bytes = file_bytes
@@ -276,7 +282,22 @@ impl SharedPool {
             && !members.is_empty()
             && !packed_layout_present
             && unexpected == 0
-            && retained_present == retained.len();
+            && retained_present == retained_root_count;
+        // The loose scan removed only its in-memory membership probes
+        // for IDs seen there. Match remaining exact roots while the packed
+        // snapshot is alive, without retaining a second full locator table.
+        let (packed, retained_packed_only_observed) = match pack_directory {
+            Some(directory) => {
+                let (physical, logical) = crate::pack_catalog::inventory(
+                    &directory,
+                    &self.root.join("packs"),
+                    deep,
+                    &retained,
+                )?;
+                (Some(physical), logical)
+            }
+            None => (None, 0),
+        };
         Ok(PoolAudit {
             pool: self.id,
             deep,
@@ -288,6 +309,12 @@ impl SharedPool {
             allocated_object_bytes: allocated,
             unexpected_entries: unexpected,
             packed_layout_present,
+            packed: packed.map(|physical| PackedPoolAudit {
+                physical,
+                retained_packed_only_observed,
+                distinct_retained_objects_observed: retained_present
+                    + retained_packed_only_observed,
+            }),
             retained_objects_observed: retained_present,
             objects_unseen_in_observed_roots: all_observed
                 .then_some(physical_objects - retained_present),
