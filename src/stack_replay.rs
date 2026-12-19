@@ -98,8 +98,7 @@ impl Repository {
         crate::journal::ensure_idle(&read)?;
         check_destination(&read, destination)?;
         read.commit().map_err(sql_error)?;
-        self.verify_commit_closure(source)?;
-        self.verify_commit_closure(onto)?;
+        self.verify_commit_pair(source, onto)?;
 
         let mut cursor = source;
         let mut selected = Vec::new();

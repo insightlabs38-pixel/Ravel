@@ -46,8 +46,7 @@ impl Repository {
                 "restack target must descend from the exact Change base",
             ));
         }
-        self.verify_commit_closure(source_row.proposed)?;
-        self.verify_commit_closure(target)?;
+        self.verify_commit_pair(source_row.proposed, target)?;
         // No branch is created or consulted by the immutable replay planner.
         let label: BranchName = "detached-restack".parse().map_err(io::Error::other)?;
         let candidate = self.plan_replay_exact(

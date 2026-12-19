@@ -444,7 +444,7 @@ pub(crate) fn walk_in_pool(
         }
         work += 1;
         if work > OBJECT_BUDGET || pending.len() > OBJECT_BUDGET {
-            return Err(invalid("object verification exceeds work budget"));
+            return Err(walk_budget("object verification exceeds work budget"));
         }
         visit(kind, id)?;
         if kind == Kind::Blob {
@@ -459,7 +459,7 @@ pub(crate) fn walk_in_pool(
             MetadataObject::Commit(commit) => {
                 count.commits += 1;
                 if pending.len() + commit.parents.len() + 1 > OBJECT_BUDGET {
-                    return Err(invalid("verification queue exceeds budget"));
+                    return Err(walk_budget("verification queue exceeds budget"));
                 }
                 for parent in commit.parents {
                     pending.push((Kind::Commit, parent, 0));
@@ -468,7 +468,7 @@ pub(crate) fn walk_in_pool(
             }
             MetadataObject::Tree(tree) => {
                 if pending.len() + tree.len() > OBJECT_BUDGET {
-                    return Err(invalid("verification queue exceeds budget"));
+                    return Err(walk_budget("verification queue exceeds budget"));
                 }
                 let after = pending.len();
                 let mut has_directories = false;
@@ -499,6 +499,42 @@ pub(crate) fn walk_in_pool(
         }
     }
     Ok(count)
+}
+
+#[derive(Debug)]
+struct WalkBudget(&'static str);
+impl std::fmt::Display for WalkBudget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+impl std::error::Error for WalkBudget {}
+
+fn walk_budget(reason: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, WalkBudget(reason))
+}
+
+/// Verify both exact inputs together when they fit the proof's work ceiling.
+/// Lack of joint capacity may retry the original two checks; data/shape
+/// errors are never converted to a retry or a weaker verification.
+pub(crate) fn pair_with_fallback<T>(
+    left: ObjectId,
+    right: ObjectId,
+    mut verify: impl FnMut(Vec<(Kind, ObjectId)>) -> io::Result<T>,
+) -> io::Result<()> {
+    match verify(vec![(Kind::Commit, right), (Kind::Commit, left)]) {
+        Ok(_) => Ok(()),
+        Err(error)
+            if error
+                .get_ref()
+                .is_some_and(|source| source.is::<WalkBudget>()) =>
+        {
+            verify(vec![(Kind::Commit, left)])?;
+            verify(vec![(Kind::Commit, right)])?;
+            Ok(())
+        }
+        Err(error) => Err(error),
+    }
 }
 
 fn with_object(error: io::Error, kind: Kind, id: ObjectId) -> io::Error {
@@ -764,7 +800,7 @@ mod frontier_tests {
         }
     }
 
-    fn import_tree(pool: &LoosePool, at: &Path) -> ObjectId {
+    pub(super) fn import_tree(pool: &LoosePool, at: &Path) -> ObjectId {
         let mut entries = Vec::new();
         for item in fs::read_dir(at).unwrap() {
             let item = item.unwrap();
@@ -876,6 +912,233 @@ mod frontier_tests {
                         counts.trees,
                         counts.blobs,
                         start.elapsed().as_secs_f64() * 1000.
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod pair_tests {
+    use super::*;
+
+    #[test]
+    fn pair_retries_only_a_typed_work_limit_and_keeps_independent_order() {
+        let left = ObjectId([1; 32]);
+        let right = ObjectId([2; 32]);
+        let mut calls = Vec::new();
+        pair_with_fallback(left, right, |roots| {
+            calls.push(roots.clone());
+            if roots.len() > 1 {
+                return Err(walk_budget("verification queue exceeds budget"));
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            calls,
+            [
+                vec![(Kind::Commit, right), (Kind::Commit, left)],
+                vec![(Kind::Commit, left)],
+                vec![(Kind::Commit, right)]
+            ]
+        );
+        let mut calls = 0;
+        let invalid = pair_with_fallback(left, right, |_| {
+            calls += 1;
+            // Even a matching string is not a trusted work-cap witness.
+            Err::<(), _>(invalid("verification queue exceeds budget"))
+        })
+        .unwrap_err();
+        assert_eq!(calls, 1);
+        assert_eq!(invalid.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn pair_proves_shared_content_once_and_does_not_hide_an_invalid_right_root() {
+        use crate::format::{Commit, Identity, TreeEntry};
+        let root = tempfile::tempdir().unwrap();
+        let repo = Repository::initialize(root.path()).unwrap();
+        let pool = repo.pool();
+        let common = pool.put_blob(&b"shared proof"[..], 12).unwrap();
+        let short = pool.put_blob(&b"one side"[..], 8).unwrap();
+        let tree = |entries: Vec<(&str, ObjectId)>| {
+            pool.put_metadata(&MetadataObject::Tree(
+                entries
+                    .into_iter()
+                    .map(|(name, child)| TreeEntry {
+                        name: name.as_bytes().to_vec(),
+                        mode: Mode::File,
+                        child,
+                    })
+                    .collect(),
+            ))
+            .unwrap()
+        };
+        let who = Identity {
+            name: b"Fixture".to_vec(),
+            email: b"fixture@example.test".to_vec(),
+            seconds: 1,
+            offset_minutes: 0,
+        };
+        let commit = |root, parents| {
+            pool.put_metadata(&MetadataObject::Commit(Commit {
+                root,
+                parents,
+                author: who.clone(),
+                committer: who.clone(),
+                message: b"verified".to_vec(),
+            }))
+            .unwrap()
+        };
+        let base = commit(tree(vec![("base", common)]), Vec::new());
+        let a = commit(tree(vec![("added", short), ("base", common)]), vec![base]);
+        let b = commit(tree(vec![("base", common), ("right", short)]), vec![base]);
+        let mut checked = Vec::new();
+        pair_with_fallback(a, b, |roots| {
+            walk_with_blob_check(
+                &repo,
+                roots,
+                |_, _| Ok(()),
+                |id| {
+                    checked.push(id);
+                    pool.verify_blob(id)
+                },
+            )
+        })
+        .unwrap();
+        assert_eq!(checked.len(), 2);
+        assert!(checked.contains(&common) && checked.contains(&short));
+        let missing = commit(
+            tree(vec![("base", common), ("right", ObjectId([9; 32]))]),
+            vec![base],
+        );
+        assert_eq!(
+            repo.verify_commit_pair(a, missing).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        assert!(repo.branches().unwrap().is_empty());
+    }
+
+    #[test]
+    #[ignore = "optimized pair verification on an explicitly selected real source corpus"]
+    fn joint_exact_closure_holdout() {
+        use super::frontier_tests::import_tree;
+        use crate::{
+            format::{Commit, Identity, TreeEntry},
+            pool::LoosePool,
+        };
+        use std::{path::Path, time::Instant};
+        let scratch = std::env::var_os("RAVEL_VERIFY_SCRATCH").expect("explicit scratch");
+        let data = std::env::var_os("RAVEL_VERIFY_CORPUS").expect("explicit corpus");
+        let p = Path::new(&data);
+        let dir = tempfile::tempdir_in(scratch).unwrap();
+        let pool = LoosePool::open(dir.path()).unwrap();
+        let identity = Identity {
+            name: b"Fixture".to_vec(),
+            email: b"fixture@example.test".to_vec(),
+            seconds: 1,
+            offset_minutes: 0,
+        };
+        let commit = |root, parents| {
+            pool.put_metadata(&MetadataObject::Commit(Commit {
+                root,
+                parents,
+                author: identity.clone(),
+                committer: identity.clone(),
+                message: b"joint".to_vec(),
+            }))
+            .unwrap()
+        };
+        let source = import_tree(&pool, &p.join("src"));
+        let tests = import_tree(&pool, &p.join("tests"));
+        let nested = import_tree(&pool, p);
+        let base = commit(nested, Vec::new());
+        let decorate = |which, b: &[u8]| {
+            let extra = pool.put_blob(b, b.len() as u64).unwrap();
+            let outer = pool
+                .put_metadata(&MetadataObject::Tree(vec![
+                    TreeEntry {
+                        name: b"difference".to_vec(),
+                        mode: Mode::File,
+                        child: extra,
+                    },
+                    TreeEntry {
+                        name: b"source".to_vec(),
+                        mode: Mode::Directory,
+                        child: which,
+                    },
+                ]))
+                .unwrap();
+            commit(outer, vec![base])
+        };
+        let left = decorate(nested, b"left edit");
+        let right = decorate(nested, b"right edit");
+        for (family, left, right) in [
+            ("shared-ravel-branches", left, right),
+            (
+                "independent-source-and-tests",
+                commit(source, vec![]),
+                commit(tests, vec![]),
+            ),
+        ] {
+            let mut expected = HashSet::new();
+            for id in [left, right] {
+                walk_in_pool(
+                    &pool,
+                    vec![(Kind::Commit, id)],
+                    |k, id| {
+                        expected.insert((k, id));
+                        Ok(())
+                    },
+                    |id| pool.verify_blob(id),
+                )
+                .unwrap();
+            }
+            let mut combined = HashSet::new();
+            pair_with_fallback(left, right, |roots| {
+                walk_in_pool(
+                    &pool,
+                    roots,
+                    |k, id| {
+                        combined.insert((k, id));
+                        Ok(())
+                    },
+                    |id| pool.verify_blob(id),
+                )
+            })
+            .unwrap();
+            assert_eq!(expected, combined);
+            for round in 0..8 {
+                for joint in if round % 2 == 0 {
+                    [false, true]
+                } else {
+                    [true, false]
+                } {
+                    let mut reads = 0;
+                    let mut read = |roots| {
+                        walk_in_pool(
+                            &pool,
+                            roots,
+                            |_, _| Ok(()),
+                            |id| {
+                                reads += 1;
+                                pool.verify_blob(id)
+                            },
+                        )
+                    };
+                    let begin = Instant::now();
+                    if joint {
+                        pair_with_fallback(left, right, &mut read).unwrap();
+                    } else {
+                        read(vec![(Kind::Commit, left)]).unwrap();
+                        read(vec![(Kind::Commit, right)]).unwrap();
+                    }
+                    println!(
+                        "joint,{family},{round},{},{reads},{:.3}",
+                        joint as u8,
+                        begin.elapsed().as_secs_f64() * 1000.
                     );
                 }
             }

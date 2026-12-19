@@ -241,6 +241,14 @@ impl Repository {
         })
     }
 
+    /// Preserve each exact input's full verification while sharing repeated
+    /// reads from their common immutable ancestry within this operation.
+    pub(crate) fn verify_commit_pair(&self, left: ObjectId, right: ObjectId) -> io::Result<()> {
+        crate::verify::pair_with_fallback(left, right, |roots| {
+            crate::verify::walk(self, roots, true)
+        })
+    }
+
     /// Verify every reachable typed object before making a new root authoritative.
     pub fn verify_commit_closure(&self, commit: ObjectId) -> io::Result<()> {
         crate::verify::walk(self, vec![(Kind::Commit, commit)], true).map(|_| ())
