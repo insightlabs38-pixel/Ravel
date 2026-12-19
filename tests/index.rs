@@ -195,3 +195,151 @@ fn cached_removal_is_reversible_then_prunes_an_empty_subtree_on_commit() {
     );
     assert_eq!(fs::read(file).unwrap(), b"kept");
 }
+
+#[test]
+fn recursive_add_limits_discovery_and_preserves_tracked_ignored_files_and_removals() {
+    use ravel::format::{Identity, Kind, MetadataObject};
+    let t = tempfile::tempdir().unwrap();
+    let repo = Repository::initialize(t.path()).unwrap();
+    let main = "main".parse().unwrap();
+    let identity = Identity {
+        name: b"Fixture".to_vec(),
+        email: b"fixture@example.test".to_vec(),
+        seconds: 40,
+        offset_minutes: 0,
+    };
+    for dir in [
+        "scope/cache",
+        "scope/nested",
+        "scope/empty",
+        "scope/.git",
+        "outside",
+    ] {
+        fs::create_dir_all(t.path().join(dir)).unwrap();
+    }
+    let write = |path: &str, bytes: &[u8]| fs::write(t.path().join(path), bytes).unwrap();
+    for path in [
+        "scope/cache/tracked",
+        "scope/deleted",
+        "scope/removed",
+        "outside/anchor",
+    ] {
+        write(path, b"original");
+    }
+    repo.stage_files(
+        [
+            "scope/cache/tracked",
+            "scope/deleted",
+            "scope/removed",
+            "outside/anchor",
+        ]
+        .into_iter()
+        .map(|p| p.parse().unwrap())
+        .collect(),
+    )
+    .unwrap();
+    repo.commit_staged(&main, identity.clone(), b"base".to_vec())
+        .unwrap();
+    write(".ravelignore", b"scope/cache/\nscope/local-only\n");
+    write("scope/cache/tracked", b"new tracked bytes");
+    write("scope/cache/untracked", b"ignored");
+    write("scope/local-only", b"ignored");
+    write("scope/nested/include", b"ordinary");
+    write("scope/.git/keep-private", b"never stage native metadata");
+    write("outside/new", b"outside selected roots");
+    fs::remove_file(t.path().join("scope/deleted")).unwrap();
+    repo.stage_removals(&main, vec!["scope/removed".parse().unwrap()])
+        .unwrap();
+
+    let add = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_ravel"))
+            .arg("--json")
+            .arg("--at")
+            .arg(t.path())
+            .arg("add")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let receipt = add(&["--recursive", "scope/nested", "scope", "scope/empty"]);
+    assert!(receipt.status.success(), "{receipt:?}");
+    let names: Vec<_> = repo
+        .staged_entries()
+        .unwrap()
+        .into_iter()
+        .map(|row| row.path.as_str().to_owned())
+        .collect();
+    assert_eq!(names, ["scope/cache/tracked", "scope/nested/include"]);
+    assert_eq!(
+        fs::read(t.path().join("scope/removed")).unwrap(),
+        b"original"
+    );
+    let result = repo
+        .commit_staged(&main, identity, b"scoped add".to_vec())
+        .unwrap();
+    let commit = repo
+        .inspect_revision(&ravel::selector::Revision::Commit(result))
+        .unwrap()
+        .commit;
+    let MetadataObject::Tree(tree) = repo.pool().get_metadata(commit.root, Kind::Tree).unwrap()
+    else {
+        panic!("not a Tree")
+    };
+    let scope = tree
+        .into_iter()
+        .find(|entry| entry.name == b"scope")
+        .unwrap()
+        .child;
+    let MetadataObject::Tree(tree) = repo.pool().get_metadata(scope, Kind::Tree).unwrap() else {
+        panic!("not a Tree")
+    };
+    assert!(
+        tree.iter().any(|entry| entry.name == b"deleted"),
+        "missing working file must not be staged as deletion"
+    );
+    assert!(
+        !tree.iter().any(|entry| entry.name == b"removed"),
+        "explicit staged removal must not be reversed"
+    );
+    assert!(!add(&["--recursive", ".", "scope"]).status.success());
+    let root = add(&["--recursive", "."]);
+    assert!(root.status.success(), "{root:?}");
+    let names: Vec<_> = repo
+        .staged_entries()
+        .unwrap()
+        .into_iter()
+        .map(|row| row.path.as_str().to_owned())
+        .collect();
+    assert!(names.iter().any(|path| path == "outside/new"));
+    assert!(names.iter().any(|path| path == ".ravelignore"));
+    assert!(!names.iter().any(|path| path == "scope/cache/untracked"));
+}
+
+#[cfg(unix)]
+#[test]
+fn recursive_add_does_not_follow_linked_files_or_parent_directories() {
+    let t = tempfile::tempdir().unwrap();
+    let external = tempfile::tempdir().unwrap();
+    let repo = Repository::initialize(t.path()).unwrap();
+    fs::create_dir(t.path().join("scope")).unwrap();
+    fs::write(t.path().join("scope/safe"), b"ordinary").unwrap();
+    fs::write(external.path().join("outside"), b"outside scope").unwrap();
+    std::os::unix::fs::symlink(external.path(), t.path().join("scope/source")).unwrap();
+    assert!(
+        repo.stage_recursive(ravel::index::RecursiveAdd::Directories(vec![
+            "scope".parse().unwrap()
+        ]))
+        .is_err()
+    );
+    assert!(
+        repo.stage_recursive(ravel::index::RecursiveAdd::Directories(vec![
+            "scope/source".parse().unwrap()
+        ]))
+        .is_err()
+    );
+    assert!(
+        repo.stage_files(vec!["scope/source/outside".parse().unwrap()])
+            .is_err()
+    );
+    assert!(repo.staged_entries().unwrap().is_empty());
+}

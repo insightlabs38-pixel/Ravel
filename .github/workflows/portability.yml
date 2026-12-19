@@ -18,6 +18,8 @@ on:
       - 'src/snapshots.rs'
       - 'src/signing/output_capsule.rs'
       - 'src/checkout.rs'
+      - 'src/index.rs'
+      - 'tests/index.rs'
       - 'tests/checkout_portable.rs'
       - 'src/merge.rs'
       - 'src/merge_state.rs'

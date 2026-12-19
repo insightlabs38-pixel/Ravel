@@ -5,15 +5,22 @@ use crate::{
     refs::{BranchName, read_branch},
     repository::{Repository, database, sql_error},
     workspace::active_branch,
+    worktree_ignore::IgnoreRules,
 };
-use cap_std::{ambient_authority, fs::Dir};
+#[cfg(unix)]
+use cap_fs_ext::OpenOptionsExt;
+use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
+use cap_std::{
+    ambient_authority,
+    fs::{Dir, OpenOptions},
+};
 use rusqlite::{Connection, Transaction, TransactionBehavior, params};
 use serde::Serialize;
 use std::{
     collections::BTreeSet,
-    fs::{self, Metadata},
+    fs::{File, Metadata},
     io,
-    path::{Path, PathBuf},
+    path::Path,
 };
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -38,6 +45,92 @@ impl From<&StagedEntry> for StagedReceipt {
     }
 }
 
+pub enum RecursiveAdd {
+    Root,
+    Directories(Vec<RepoPath>),
+}
+
+#[derive(Default)]
+struct Discovery {
+    count: usize,
+    bytes: usize,
+    paths: BTreeSet<RepoPath>,
+}
+
+impl Discovery {
+    fn enter(&mut self, bytes: usize) -> io::Result<()> {
+        self.count += 1;
+        self.bytes += bytes;
+        if self.count > 262_144 || self.bytes > 32 << 20 {
+            return invalid("recursive staging exceeds its discovery budget");
+        }
+        Ok(())
+    }
+
+    fn collect(
+        &mut self,
+        dir: &Dir,
+        prefix: &str,
+        depth: usize,
+        rules: &IgnoreRules,
+        tracked: &BTreeSet<RepoPath>,
+        removed: &BTreeSet<RepoPath>,
+    ) -> io::Result<()> {
+        if depth >= 256 {
+            return invalid("recursive staging exceeds 256 path components");
+        }
+        for child in dir.entries()? {
+            let child = child?;
+            let name = child.file_name();
+            let name = name.to_str().ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "recursive staging encountered a non-UTF-8 path",
+                )
+            })?;
+            self.enter(prefix.len() + name.len() + 1)?;
+            if [".git", ".ravel", ".ravel-project"]
+                .iter()
+                .any(|item| name.eq_ignore_ascii_case(item))
+            {
+                continue;
+            }
+            let path: RepoPath = if prefix.is_empty() {
+                name.to_owned()
+            } else {
+                format!("{prefix}/{name}")
+            }
+            .parse()
+            .map_err(io::Error::other)?;
+            let kind = child.file_type()?;
+            let ignored = rules.matches(path.as_str(), kind.is_dir());
+            if kind.is_dir() {
+                if !ignored || has_child(tracked, &path) {
+                    let next = dir.open_dir_nofollow(Path::new(name))?;
+                    self.collect(&next, path.as_str(), depth + 1, rules, tracked, removed)?;
+                }
+            } else if !removed.contains(&path) && (!ignored || tracked.contains(&path)) {
+                if !kind.is_file() {
+                    return invalid("recursive staging admits only ordinary files");
+                }
+                self.paths.insert(path);
+            }
+        }
+        Ok(())
+    }
+}
+
+fn has_child(paths: &BTreeSet<RepoPath>, directory: &RepoPath) -> bool {
+    let prefix = format!("{}/", directory.as_str());
+    paths
+        .range::<str, _>((
+            std::ops::Bound::Included(prefix.as_str()),
+            std::ops::Bound::Unbounded,
+        ))
+        .next()
+        .is_some_and(|p| p.as_str().starts_with(&prefix))
+}
+
 impl Repository {
     /// Capture only these paths. Failed captures do not update the index.
     /// Unreachable blobs from an abandoned batch are retained, not deleted speculatively.
@@ -51,14 +144,109 @@ impl Repository {
         if entries.is_empty() {
             return invalid("at least one explicit file is required");
         }
+        self.publish_stage(entries, &active, None)
+    }
+
+    /// Discover ordinary files under explicit roots without implicitly staging
+    /// deletions or consuming an ignored untracked path.
+    pub fn stage_recursive(&self, scope: RecursiveAdd) -> io::Result<Vec<StagedEntry>> {
+        self.stage_recursive_with(scope, || {})
+    }
+
+    fn stage_recursive_with(
+        &self,
+        scope: RecursiveAdd,
+        before_publish: impl FnOnce(),
+    ) -> io::Result<Vec<StagedEntry>> {
+        let roots = match scope {
+            RecursiveAdd::Root => None,
+            RecursiveAdd::Directories(paths) => {
+                if !(1..=32).contains(&paths.len()) {
+                    return invalid("recursive staging needs 1–32 directory scopes");
+                }
+                let mut roots = BTreeSet::<RepoPath>::new();
+                let mut paths = paths;
+                paths.sort_unstable();
+                for path in paths {
+                    if !path
+                        .as_str()
+                        .match_indices('/')
+                        .any(|(cut, _)| roots.contains(&path.as_str()[..cut]))
+                    {
+                        roots.insert(path);
+                    }
+                }
+                Some(roots)
+            }
+        };
+        let _worktree = self.lock_worktree(false)?;
+        let mut db = database(&self.info().root.join(".ravel"), false)?;
+        let tx = db.transaction().map_err(sql_error)?;
+        crate::journal::ensure_idle(&tx)?;
+        let active = active_branch(&tx)?;
+        let tip = read_branch(&tx, &active)?;
+        let generation = existing_generation(&tx)?;
+        let (staged, removed) = match &roots {
+            Some(paths) => snapshot_under(&tx, paths)?,
+            None => (snapshot(&tx)?.1, removals(&tx)?),
+        };
+        tx.commit().map_err(sql_error)?;
+        let mut tracked: BTreeSet<_> = match &roots {
+            Some(paths) => self.commit_files_under(tip, paths)?,
+            None => self.tree_files(tip)?,
+        }
+        .into_keys()
+        .collect();
+        tracked.extend(staged.into_iter().map(|item| item.path));
+        let removed = removed.into_iter().collect();
+        let root = Dir::open_ambient_dir(&self.info().root, ambient_authority())?;
+        let rules = IgnoreRules::load(&root)?;
+        let mut found = Discovery::default();
+        if let Some(roots) = roots {
+            for path in roots {
+                let dir = crate::restore::open_parent(root.try_clone()?, path.as_str())?;
+                if !rules.matches(path.as_str(), true) || has_child(&tracked, &path) {
+                    found.collect(
+                        &dir,
+                        path.as_str(),
+                        path.as_str().split('/').count(),
+                        &rules,
+                        &tracked,
+                        &removed,
+                    )?;
+                }
+            }
+        } else {
+            found.collect(&root, "", 0, &rules, &tracked, &removed)?;
+        }
+        if found.paths.is_empty() {
+            return Ok(Vec::new());
+        }
+        let entries = self.capture_unique(found.paths)?;
+        before_publish();
+        self.publish_stage(entries, &active, Some((tip, generation)))
+    }
+
+    fn publish_stage(
+        &self,
+        entries: Vec<StagedEntry>,
+        active: &BranchName,
+        before: Option<(Option<ObjectId>, i64)>,
+    ) -> io::Result<Vec<StagedEntry>> {
         let mut c = database(&self.info().root.join(".ravel"), false)?;
         let txn = c
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql_error)?;
-        if active_branch(&txn)? != active {
+        if &active_branch(&txn)? != active
+            || if let Some((tip, generation)) = before {
+                read_branch(&txn, active)? != tip || existing_generation(&txn)? != generation
+            } else {
+                false
+            }
+        {
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
-                "workspace branch changed during staging",
+                "workspace branch or scoped staging snapshot changed; inspect before retrying",
             ));
         }
         crate::journal::ensure_idle(&txn)?;
@@ -90,11 +278,14 @@ impl Repository {
     }
 
     pub(crate) fn capture_paths(&self, paths: Vec<RepoPath>) -> io::Result<Vec<StagedEntry>> {
-        let mut entries = Vec::new();
+        self.capture_unique(paths.into_iter().collect())
+    }
+
+    fn capture_unique(&self, paths: BTreeSet<RepoPath>) -> io::Result<Vec<StagedEntry>> {
+        let mut entries = Vec::with_capacity(paths.len());
         let root = Dir::open_ambient_dir(&self.info().root, ambient_authority())?;
-        for path in paths.into_iter().collect::<BTreeSet<_>>() {
-            checked_location(&self.info().root, &path)?;
-            let file = root.open(path.to_native())?.into_std();
+        for path in paths {
+            let file = open_stage_file(&root, &path)?;
             let before = file.metadata()?;
             if !before.is_file() {
                 return invalid("only ordinary files can be staged in this version");
@@ -102,8 +293,8 @@ impl Repository {
             let handle = same_file::Handle::from_file(file.try_clone()?)?;
             let id = self.pool().put_blob(&file, before.len())?;
             let after = file.metadata()?;
-            let final_path = checked_location(&self.info().root, &path)?;
-            if same_file::Handle::from_path(&final_path)? != handle
+            let final_file = open_stage_file(&root, &path)?;
+            if same_file::Handle::from_file(final_file)? != handle
                 || before.len() != after.len()
                 || before.modified()? != after.modified()?
                 || mode(&before) != mode(&after)
@@ -387,19 +578,23 @@ pub(crate) fn snapshot_under<'a>(
     Ok((staged_entries, removed_entries))
 }
 
-fn checked_location(root: &Path, path: &RepoPath) -> io::Result<PathBuf> {
-    let mut cur = root.to_owned();
-    for part in path.as_str().split('/') {
-        cur.push(part);
-        if fs::symlink_metadata(&cur)?.file_type().is_symlink() {
-            return invalid("staging a symlink or traversing one is not supported");
-        }
+fn open_stage_file(root: &Dir, path: &RepoPath) -> io::Result<File> {
+    let (parent, name) = match path.as_str().rsplit_once('/') {
+        Some((parent, name)) => (
+            crate::restore::open_parent(root.try_clone()?, parent)?,
+            name,
+        ),
+        None => (root.try_clone()?, path.as_str()),
+    };
+    let mut options = OpenOptions::new();
+    options.read(true).follow(FollowSymlinks::No);
+    #[cfg(unix)]
+    options.custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32);
+    let file = parent.open_with(name, &options)?.into_std();
+    if !file.metadata()?.is_file() {
+        return invalid("only ordinary files can be staged");
     }
-    let resolved = fs::canonicalize(cur)?;
-    if !resolved.starts_with(root) {
-        return invalid("working path is outside the repository");
-    }
-    Ok(resolved)
+    Ok(file)
 }
 
 #[cfg(unix)]
@@ -419,4 +614,33 @@ pub(crate) fn mode(_: &Metadata) -> Mode {
 
 fn invalid<T>(why: &'static str) -> io::Result<T> {
     Err(io::Error::new(io::ErrorKind::InvalidData, why))
+}
+
+#[cfg(test)]
+mod recursive_stage_tests {
+    use super::*;
+
+    #[test]
+    fn staged_index_change_invalidates_a_recursive_capture() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = Repository::initialize(temp.path()).unwrap();
+        std::fs::write(temp.path().join("kept"), b"initial stage").unwrap();
+        repo.stage_files(vec!["kept".parse().unwrap()]).unwrap();
+        std::fs::create_dir(temp.path().join("scan")).unwrap();
+        std::fs::write(temp.path().join("scan/pending"), b"pending addition").unwrap();
+        let err = repo
+            .stage_recursive_with(
+                RecursiveAdd::Directories(vec!["scan".parse().unwrap()]),
+                || {
+                    assert_eq!(repo.unstage(vec!["kept".parse().unwrap()]).unwrap(), 1);
+                },
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+        assert!(repo.staged_entries().unwrap().is_empty());
+        assert_eq!(
+            std::fs::read(temp.path().join("scan/pending")).unwrap(),
+            b"pending addition"
+        );
+    }
 }

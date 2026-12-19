@@ -86,10 +86,13 @@ enum LocalCommand {
         #[command(subcommand)]
         command: cli_pack::PackCommand,
     },
-    /// Stage explicit repository-root-relative regular files.
+    /// Stage explicit root-relative files, or scan named directories.
     Add {
+        /// Scan ordinary files under named directories; use "." for the root.
+        #[arg(long)]
+        recursive: bool,
         #[arg(required = true)]
-        paths: Vec<ravel::path::RepoPath>,
+        paths: Vec<String>,
     },
     /// Remove tracked paths from the next commit without deleting working files.
     Rm {
@@ -492,7 +495,7 @@ fn main() -> ExitCode {
         Command::Local(LocalCommand::Doctor { runtime: true, .. }) => {
             repository_at(&cli).and_then(|repo| runtime_doctor(&cli, &repo.info().root, false))
         }
-        Command::Local(LocalCommand::Add { paths }) => add(&cli, paths.clone()),
+        Command::Local(LocalCommand::Add { paths, recursive }) => add(&cli, paths, *recursive),
         Command::Local(LocalCommand::Rm { cached, paths }) => rm(&cli, *cached, paths.clone()),
         Command::Local(LocalCommand::Unstage { paths }) => unstage(&cli, paths.clone()),
         Command::Local(LocalCommand::Commit {
@@ -890,9 +893,25 @@ fn repository_at(cli: &Cli) -> io::Result<Repository> {
     Repository::open(&root)
 }
 
-fn add(cli: &Cli, paths: Vec<ravel::path::RepoPath>) -> io::Result<()> {
+fn add(cli: &Cli, paths: &[String], recursive: bool) -> io::Result<()> {
+    use ravel::index::RecursiveAdd;
     let repository = repository_at(cli)?;
-    let entries = repository.stage_files(paths)?;
+    let parse = || {
+        paths
+            .iter()
+            .map(|path| path.parse().map_err(io::Error::other))
+            .collect::<io::Result<Vec<_>>>()
+    };
+    let entries = if recursive {
+        let scope = if paths.len() == 1 && paths[0] == "." {
+            RecursiveAdd::Root
+        } else {
+            RecursiveAdd::Directories(parse()?)
+        };
+        repository.stage_recursive(scope)?
+    } else {
+        repository.stage_files(parse()?)?
+    };
     let mut out = io::stdout().lock();
     if cli.json {
         let records: Vec<_> = entries

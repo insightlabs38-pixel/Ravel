@@ -136,7 +136,7 @@ impl Repository {
         let removed: BTreeSet<_> = removed.into_iter().collect();
         tx.commit().map_err(sql_error)?;
         let committed = match scope {
-            Some(paths) => self.commit_files_under(tip, paths)?,
+            Some(paths) => self.commit_files_under(tip, &paths.0)?,
             None => self.tree_files(tip)?,
         };
         let mut staged_by_path = BTreeMap::new();
@@ -224,10 +224,10 @@ impl Repository {
         ))
     }
 
-    fn commit_files_under(
+    pub(crate) fn commit_files_under(
         &self,
         tip: Option<ObjectId>,
-        scope: &PathScope,
+        paths: &BTreeSet<RepoPath>,
     ) -> io::Result<BTreeMap<RepoPath, (Mode, ObjectId)>> {
         let Some(tip) = tip else {
             return Ok(BTreeMap::new());
@@ -237,7 +237,7 @@ impl Repository {
         };
         let mut remaining = MAX_PATHS;
         let mut files = BTreeMap::new();
-        for path in &scope.0 {
+        for path in paths {
             let found = crate::restore::tree_entry(self, commit.root, path)?;
             match found {
                 Some((Mode::Directory, tree)) => {
