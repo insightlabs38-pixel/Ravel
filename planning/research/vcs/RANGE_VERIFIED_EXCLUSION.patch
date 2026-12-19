@@ -1,0 +1,143 @@
+--- a/src/history_query.rs
++++ b/src/history_query.rs
+@@ -284,9 +284,10 @@
+                 let from = self.run(a)?;
+                 let into = self.run(b)?;
+                 let from = self.ancestors(from)?;
+-                let into = self.ancestors(into)?;
+-                self.charge(from.len() + into.len())?;
+-                Ok(into.difference(&from).copied().collect())
++                // Every parent reached through this exact checked exclusion
++                // closure is already excluded. Never traverse that suffix a
++                // second time or allocate it in the other result.
++                self.walk_ancestors(into, Some(&from))
+             }
+             Expr::Bases(a, b) => {
+                 let a = self.run(a)?;
+@@ -341,13 +342,21 @@
+         Ok(Set::from([id]))
+     }
+ 
+-    fn ancestors(&mut self, mut set: Set) -> io::Result<Set> {
++    fn ancestors(&mut self, set: Set) -> io::Result<Set> {
++        self.walk_ancestors(set, None)
++    }
++
++    fn walk_ancestors(&mut self, mut set: Set, excluded: Option<&Set>) -> io::Result<Set> {
++        if let Some(excluded) = excluded {
++            self.charge(set.len())?;
++            set.retain(|id| !excluded.contains(id));
++        }
+         let mut pending: Vec<_> = set.iter().copied().collect();
+         while let Some(id) = pending.pop() {
+             let parents = self.node(id)?.parents.clone();
+             self.charge(parents.len() + 1)?;
+             for parent in parents {
+-                if set.insert(parent) {
++                if !excluded.is_some_and(|set| set.contains(&parent)) && set.insert(parent) {
+                     pending.push(parent);
+                 }
+                 if set.len() > MAX_COMMITS {
+--- a/src/project_history/sets.rs
++++ b/src/project_history/sets.rs
+@@ -199,8 +199,8 @@
+                 let mut a = self.run(a)?;
+                 let mut b = self.run(b)?;
+                 if matches!(op, Binary::Range) {
+-                    a = self.ancestors(a)?;
+-                    b = self.ancestors(b)?;
++                    let a = self.ancestors(a)?;
++                    return self.walk_ancestors(b, Some(&a));
+                 }
+                 self.charge(a.len() + b.len())?;
+                 match op {
+@@ -210,7 +210,7 @@
+                     }
+                     Binary::Intersect => a.intersection(&b).copied().collect(),
+                     Binary::Minus => a.difference(&b).copied().collect(),
+-                    Binary::Range => b.difference(&a).copied().collect(),
++                    Binary::Range => unreachable!("range handled above"),
+                 }
+             }
+             Expr::Filter(projection, input) => {
+@@ -244,12 +244,20 @@
+         Ok(())
+     }
+ 
+-    fn ancestors(&mut self, mut set: Set) -> io::Result<Set> {
++    fn ancestors(&mut self, set: Set) -> io::Result<Set> {
++        self.walk_ancestors(set, None)
++    }
++
++    fn walk_ancestors(&mut self, mut set: Set, excluded: Option<&Set>) -> io::Result<Set> {
++        if let Some(excluded) = excluded {
++            self.charge(set.len())?;
++            set.retain(|id| !excluded.contains(id));
++        }
+         let mut pending: Vec<_> = set.iter().copied().collect();
+         while let Some(id) = pending.pop() {
+             self.charge(1)?;
+             if let Some(&parent) = self.snapshots[&id].parents.first() {
+-                if set.insert(parent) {
++                if !excluded.is_some_and(|set| set.contains(&parent)) && set.insert(parent) {
+                     self.ensure(parent)?;
+                     pending.push(parent);
+                 }
+--- a/tests/history_query.rs
++++ b/tests/history_query.rs
+@@ -224,3 +224,55 @@
+     assert_eq!(value["query"]["total"], 1);
+     assert_eq!(value["query"]["commits"][0]["id"], base.to_string());
+ }
++
++#[test]
++fn range_keeps_every_nonexcluded_merge_parent_and_still_checks_excluded_history() {
++    let t = tempfile::tempdir().unwrap();
++    let repo = Repository::initialize(t.path()).unwrap();
++    let root = record(&repo, &[("source", b"x")], b"root");
++    let body = repo
++        .inspect_revision(&Revision::Commit(root))
++        .unwrap()
++        .commit;
++    let node = |parents: Vec<ObjectId>, label: &[u8]| {
++        let mut new = body.clone();
++        new.parents = parents;
++        new.message = label.to_vec();
++        repo.pool()
++            .put_metadata(&MetadataObject::Commit(new))
++            .unwrap()
++    };
++    let extra = node(vec![], b"separate root");
++    let left = node(vec![root], b"left");
++    let right = node(vec![root, extra], b"right with separate parent");
++    let merged = node(vec![left, right], b"both left and right");
++    let evaluate = |expression: &str| {
++        repo.query_history(expression, 100)
++            .unwrap()
++            .commits
++            .into_iter()
++            .map(|row| row.id.parse::<ObjectId>().unwrap())
++            .collect::<BTreeSet<_>>()
++    };
++    assert_eq!(
++        evaluate(&format!("range({left},{merged})")),
++        BTreeSet::from([merged, right, extra])
++    );
++    assert_eq!(
++        evaluate(&format!("range({right},{merged})")),
++        BTreeSet::from([merged, left])
++    );
++    assert_eq!(
++        evaluate(&format!("range({extra},{left})")),
++        BTreeSet::from([root, left])
++    );
++    assert!(evaluate(&format!("range({merged},{merged})")).is_empty());
++
++    // Even if both arguments resolve to the same commit, the forest being
++    // excluded must be checked, not merely compared by its heads.
++    let incomplete = node(vec!["0d".repeat(32).parse().unwrap()], b"missing parent");
++    assert!(
++        repo.query_history(&format!("range({incomplete},{incomplete})"), 10)
++            .is_err()
++    );
++}
