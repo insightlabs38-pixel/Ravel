@@ -19,12 +19,14 @@ use uuid::Uuid;
 pub(super) enum PipelineCommand {
     /// Parse and validate a pinned pipeline without executing it.
     Validate(SourceArgs),
-    /// Run exact pinned source. Host mode is not a sandbox.
+    /// Run exact pinned source with an explicitly authorized provider.
     Run {
         #[command(flatten)]
         source: SourceArgs,
-        #[arg(long)]
+        #[arg(long, conflicts_with = "docker")]
         trusted_host: bool,
+        #[arg(long)]
+        docker: bool,
     },
     /// Inspect a durable Run and its attempts.
     Status {
@@ -145,9 +147,19 @@ impl Source {
         }
     }
     #[cfg(unix)]
-    fn run(&self, plan: &PipelinePlan, proposal: Option<Uuid>) -> io::Result<RunReceipt> {
+    fn run(
+        &self,
+        plan: &PipelinePlan,
+        proposal: Option<Uuid>,
+        docker: bool,
+    ) -> io::Result<RunReceipt> {
+        if docker != plan.definition.uses_oci() {
+            return Err(bad(
+                "execution provider must match the pinned pipeline: OCI tasks never fall back to the host",
+            ));
+        }
         let store = RunStore::open(&self.metadata(), true)?;
-        store.run_trusted_host(plan, |path| match self {
+        let materialize = |path: &std::path::Path| match self {
             Self::Native(repo) => repo
                 .materialize(&Revision::Commit(plan.history), path)
                 .map(|_| ()),
@@ -157,7 +169,12 @@ impl Source {
                     .materialize_snapshot(&SnapshotSelector::Id(plan.history), path)
                     .map(|_| ()),
             },
-        })
+        };
+        if docker {
+            store.run_local_docker(plan, materialize)
+        } else {
+            store.run_trusted_host(plan, materialize)
+        }
     }
 }
 pub(super) fn run(cli: &crate::Cli, c: &PipelineCommand) -> io::Result<()> {
@@ -185,17 +202,18 @@ pub(super) fn run(cli: &crate::Cli, c: &PipelineCommand) -> io::Result<()> {
         PipelineCommand::Run {
             source,
             trusted_host,
+            docker,
         } => {
-            if !trusted_host {
+            if !trusted_host && !docker {
                 return Err(bad(
-                    "host execution is not sandboxed; pass --trusted-host only for trusted source",
+                    "select --trusted-host for trusted native code, or --docker for digest-pinned OCI tasks",
                 ));
             }
             #[cfg(unix)]
             {
                 let context =
                     Source::context(cli, source.snapshot.is_some() || source.proposal.is_some())?;
-                let receipt = context.run(&context.plan(source)?, source.proposal)?;
+                let receipt = context.run(&context.plan(source)?, source.proposal, *docker)?;
                 print(cli, &receipt)?;
                 if receipt.state != "succeeded" {
                     return Err(io::Error::other(format!(
@@ -207,10 +225,10 @@ pub(super) fn run(cli: &crate::Cli, c: &PipelineCommand) -> io::Result<()> {
             }
             #[cfg(not(unix))]
             {
-                let _ = source;
+                let _ = (source, docker);
                 Err(io::Error::new(
                     io::ErrorKind::Unsupported,
-                    "trusted-host execution is not qualified on this platform",
+                    "pipeline execution is not qualified on this platform",
                 ))
             }
         }

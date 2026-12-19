@@ -1,0 +1,247 @@
+#![cfg(target_os = "linux")]
+use ravel::{format::Identity, repository::Repository};
+use serde_json::Value;
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::{Child, Command, Output},
+    thread,
+    time::{Duration, Instant},
+};
+use uuid::Uuid;
+
+fn fixture(name: &str, argv: &str, extra: &str) -> tempfile::TempDir {
+    let image = std::env::var("RAVEL_OCI_TEST_IMAGE").expect("preload the pinned OCI test image");
+    let t = tempfile::tempdir().unwrap();
+    let repo = Repository::initialize(t.path()).unwrap();
+    fs::write(t.path().join("input"), b"frozen\n").unwrap();
+    fs::write(t.path().join("pipeline.toml"), format!(
+        "schema=1\nname='container'\n[[tasks]]\nname='{name}'\nimage='{image}'\nargv={argv}\n{extra}"
+    )).unwrap();
+    repo.stage_files(vec![
+        "pipeline.toml".parse().unwrap(),
+        "input".parse().unwrap(),
+    ])
+    .unwrap();
+    repo.commit_staged(
+        &"main".parse().unwrap(),
+        Identity {
+            name: b"A".to_vec(),
+            email: b"a@example.test".to_vec(),
+            seconds: 1,
+            offset_minutes: 0,
+        },
+        b"OCI fixture".to_vec(),
+    )
+    .unwrap();
+    fs::write(t.path().join("input"), b"working edit\n").unwrap();
+    t
+}
+fn cli(root: &Path) -> Command {
+    let mut c = Command::new(env!("CARGO_BIN_EXE_ravel"));
+    c.arg("--at").arg(root).arg("--json").arg("pipeline");
+    c
+}
+fn json(o: &Output) -> Value {
+    serde_json::from_slice(&o.stdout).unwrap_or_else(|e| {
+        panic!(
+            "{e}: status {}; stdout: {}; stderr: {}",
+            o.status,
+            String::from_utf8_lossy(&o.stdout),
+            String::from_utf8_lossy(&o.stderr)
+        )
+    })
+}
+fn docker(args: &[&str]) -> Output {
+    Command::new("docker").args(args).output().unwrap()
+}
+fn name(receipt: &Value) -> String {
+    format!(
+        "ravel-{}-0",
+        receipt["id"]
+            .as_str()
+            .unwrap()
+            .parse::<Uuid>()
+            .unwrap()
+            .simple()
+    )
+}
+fn assert_removed(name: &str) {
+    let out = docker(&[
+        "container",
+        "ls",
+        "-a",
+        "--filter",
+        &format!("name=^/{name}$"),
+        "-q",
+    ]);
+    assert!(out.status.success());
+    assert!(out.stdout.is_empty(), "leftover container {name}");
+}
+
+#[test]
+#[ignore = "requires local Docker and a preloaded trusted digest"]
+fn pinned_container_run_exports_verified_bytes_and_never_falls_back() {
+    let t = fixture(
+        "build",
+        "['/bin/sh','-c','cat input; cp input output; test ! -w /usr']",
+        "outputs=['output']\n",
+    );
+    let host = cli(t.path())
+        .args(["run", "pipeline.toml", "--trusted-host"])
+        .output()
+        .unwrap();
+    assert!(!host.status.success());
+    assert!(!t.path().join(".ravel/runtime").exists());
+
+    let out = cli(t.path())
+        .args(["run", "pipeline.toml", "--docker"])
+        .output()
+        .unwrap();
+    let receipt = json(&out);
+    assert!(out.status.success(), "{receipt}");
+    let run = &receipt["run"];
+    assert_eq!(run["state"], "succeeded");
+    let id = run["id"].as_str().unwrap();
+    let logs = cli(t.path()).args(["logs", id, "build"]).output().unwrap();
+    assert_eq!(json(&logs)["text"], "frozen\n");
+    let arts = cli(t.path()).args(["artifacts", id]).output().unwrap();
+    let artifacts = json(&arts);
+    let artifact = artifacts["artifacts"][0]["artifact"].as_str().unwrap();
+    let restored: PathBuf = t.path().join("export");
+    let result = cli(t.path())
+        .args(["export-artifact", artifact, "--into"])
+        .arg(&restored)
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert_eq!(fs::read(restored.join("output")).unwrap(), b"frozen\n");
+    assert_eq!(fs::read(t.path().join("input")).unwrap(), b"working edit\n");
+    assert!(!t.path().join("output").exists());
+    assert_removed(&name(run));
+}
+
+#[test]
+#[ignore = "requires local Docker and a preloaded trusted digest"]
+fn container_nonzero_and_deadline_record_failure_and_remove_container() {
+    for (command, extra, reason, exit) in [
+        ("['/bin/sh','-c','exit 7']", "", "command failed", Some(7)),
+        (
+            "['/bin/sleep','30']",
+            "timeout_seconds=2\n",
+            "task deadline exceeded",
+            None,
+        ),
+    ] {
+        let t = fixture("check", command, extra);
+        let out = cli(t.path())
+            .args(["run", "pipeline.toml", "--docker"])
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        let v = json(&out);
+        assert_eq!(v["run"]["state"], "failed", "{v}");
+        assert_eq!(v["run"]["attempts"][0]["reason"], reason, "{v}");
+        if let Some(code) = exit {
+            assert_eq!(v["run"]["attempts"][0]["exit_code"], code, "{v}");
+        }
+        assert_removed(&name(&v["run"]));
+    }
+}
+
+#[test]
+#[ignore = "requires local Docker and a preloaded trusted digest"]
+fn active_container_settings_and_crash_recovery_are_verified() {
+    let t = fixture("slow", "['/bin/sleep','30']", "timeout_seconds=60\n");
+    let mut child = cli(t.path())
+        .args(["run", "pipeline.toml", "--docker"])
+        .spawn()
+        .unwrap();
+    let (run, cname, inspect) = active_container(t.path(), &mut child);
+    child.kill().unwrap();
+    child.wait().unwrap();
+    let recovered = cli(t.path()).args(["recover", &run]).output().unwrap();
+    assert!(
+        recovered.status.success(),
+        "{}",
+        String::from_utf8_lossy(&recovered.stderr)
+    );
+    assert_eq!(json(&recovered)["run"]["state"], "interrupted");
+    assert_removed(&cname);
+    assert_eq!(inspect["HostConfig"]["NetworkMode"], "none");
+    assert_eq!(inspect["HostConfig"]["ReadonlyRootfs"], true);
+    assert_eq!(inspect["HostConfig"]["Memory"], 536_870_912);
+    assert_eq!(inspect["HostConfig"]["PidsLimit"], 128);
+    assert_eq!(inspect["HostConfig"]["Privileged"], false);
+    assert_ne!(inspect["Config"]["User"], "0:0");
+    assert_eq!(inspect["Mounts"].as_array().unwrap().len(), 1);
+    assert_eq!(inspect["Mounts"][0]["Destination"], "/workspace");
+}
+
+fn active_container(root: &Path, child: &mut Child) -> (String, String, Value) {
+    let started = Instant::now();
+    loop {
+        let o = cli(root).arg("list").output().unwrap();
+        if o.status.success() {
+            if let Some(r) = json(&o)["runs"].as_array().and_then(|a| a.first()) {
+                let cname = name(r);
+                let info = docker(&["container", "inspect", &cname]);
+                if info.status.success() {
+                    let obj = json(&info)[0].clone();
+                    if obj["State"]["Running"] == true {
+                        return (r["id"].as_str().unwrap().to_owned(), cname, obj);
+                    }
+                }
+            }
+        }
+        if started.elapsed() > Duration::from_secs(12) {
+            child.kill().ok();
+            child.wait().ok();
+            panic!("container never started");
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+#[ignore = "requires local Docker and a preloaded trusted digest"]
+fn cancellation_stops_and_removes_the_actual_container() {
+    let t = fixture("slow", "['/bin/sleep','30']", "timeout_seconds=60\n");
+    let mut child = cli(t.path())
+        .args(["run", "pipeline.toml", "--docker"])
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let (run, cname, _) = active_container(t.path(), &mut child);
+    let sent = cli(t.path()).args(["cancel", &run]).output().unwrap();
+    assert!(
+        sent.status.success(),
+        "{}",
+        String::from_utf8_lossy(&sent.stderr)
+    );
+    let start = Instant::now();
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            assert!(!status.success());
+            break;
+        }
+        if start.elapsed() > Duration::from_secs(8) {
+            child.kill().ok();
+            child.wait().ok();
+            panic!("cancellation did not stop the runner");
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    let status = cli(t.path()).args(["status", &run]).output().unwrap();
+    let receipt = json(&status);
+    assert_eq!(receipt["run"]["state"], "cancelled", "{receipt}");
+    assert_eq!(
+        receipt["run"]["attempts"][0]["reason"],
+        "cancelled by request"
+    );
+    assert_removed(&cname);
+}

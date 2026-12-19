@@ -1,0 +1,30 @@
+name: OCI qualification
+on:
+  push:
+    branches: [develop, main]
+    paths:
+      - '.github/workflows/oci.yml'
+      - 'src/oci.rs'
+      - 'src/host_run.rs'
+      - 'src/cli_pipeline.rs'
+      - 'src/pipeline.rs'
+      - 'tests/oci_runtime.rs'
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  GIT_DEFAULT_HASH: sha256
+  # Docker Official Image, BusyBox 1.37.0, Linux amd64 manifest.
+  RAVEL_OCI_TEST_IMAGE: busybox@sha256:aa0fa572d0630601cc88d8f42cd617c4703cef2448bef4a1dbfdcd7c64c39e8a
+jobs:
+  docker:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - run: rustup toolchain install 1.85.1 --profile minimal
+      - run: docker pull "$RAVEL_OCI_TEST_IMAGE"
+      - run: cargo +1.85.1 test --locked --test oci_runtime -- --ignored

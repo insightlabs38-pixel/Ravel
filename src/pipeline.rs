@@ -29,6 +29,8 @@ pub struct Task {
     pub environment: BTreeMap<String, String>,
     #[serde(default)]
     pub outputs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<String>,
 }
 fn timeout() -> u32 {
     300
@@ -60,21 +62,28 @@ impl Pipeline {
         h.update(&model.schema.to_le_bytes());
         field(&mut h, &model.name);
         count(&mut h, model.tasks.len());
-        for task in model.tasks {
+        for task in &model.tasks {
             field(&mut h, &task.name);
             strings(&mut h, &task.argv);
             strings(&mut h, &task.needs);
             h.update(&[u8::from(task.directory.is_some())]);
-            if let Some(dir) = task.directory {
-                field(&mut h, &dir);
+            if let Some(dir) = &task.directory {
+                field(&mut h, dir);
             }
             h.update(&task.timeout_seconds.to_le_bytes());
             count(&mut h, task.environment.len());
-            for (key, value) in task.environment {
-                field(&mut h, &key);
-                field(&mut h, &value);
+            for (key, value) in &task.environment {
+                field(&mut h, key);
+                field(&mut h, value);
             }
             strings(&mut h, &task.outputs);
+        }
+        if model.uses_oci() {
+            h.update(b"RAVEL\0OCI-IMAGES\0v1\0");
+            for task in model.tasks {
+                field(&mut h, &task.name);
+                field(&mut h, task.image.as_deref().unwrap_or(""));
+            }
         }
         Ok(ObjectId(*h.finalize().as_bytes()))
     }
@@ -83,12 +92,20 @@ impl Pipeline {
         model.normalize()?;
         topo(&model.tasks)
     }
+    pub fn uses_oci(&self) -> bool {
+        self.tasks.iter().any(|task| task.image.is_some())
+    }
     fn normalize(&mut self) -> io::Result<()> {
         if self.schema != 1 {
             return Err(invalid("unsupported Pipeline schema"));
         }
         if !valid_name(&self.name) || self.tasks.is_empty() || self.tasks.len() > MAX_TASKS {
             return Err(invalid("invalid pipeline name or task count"));
+        }
+        // An OCI DAG can never dispatch a task on the host, even if the
+        // author omitted an image on only one task.
+        if self.uses_oci() && self.tasks.iter().any(|task| task.image.is_none()) {
+            return Err(invalid("every OCI task must declare a pinned image"));
         }
         let mut names = BTreeSet::new();
         for task in &mut self.tasks {
@@ -104,6 +121,15 @@ impl Pipeline {
                     .any(|word| word.len() > 16384 || word.contains('\0'))
             {
                 return Err(invalid("task requires bounded direct argv"));
+            }
+            if task
+                .image
+                .as_deref()
+                .is_some_and(|image| !valid_image(image))
+            {
+                return Err(invalid(
+                    "OCI image must be a repository pinned by a sha256 digest",
+                ));
             }
             if !(1..=3600).contains(&task.timeout_seconds) {
                 return Err(invalid("task timeout must be 1–3600 seconds"));
@@ -143,6 +169,21 @@ impl Pipeline {
         topo(&self.tasks)?;
         Ok(())
     }
+}
+fn valid_image(image: &str) -> bool {
+    let Some((name, digest)) = image.split_once("@sha256:") else {
+        return false;
+    };
+    !name.is_empty()
+        && name.len() <= 255
+        && name.as_bytes()[0].is_ascii_lowercase()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"._-:/".contains(&b))
+        && digest.len() == 64
+        && digest
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 fn topo(tasks: &[Task]) -> io::Result<Vec<String>> {
     let mut counts: BTreeMap<&str, usize> = tasks

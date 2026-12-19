@@ -21,6 +21,8 @@ pub mod merge;
 #[cfg(unix)]
 pub mod merge_state;
 pub mod object;
+#[cfg(unix)]
+mod oci;
 pub mod operations;
 pub mod path;
 pub mod pipeline;

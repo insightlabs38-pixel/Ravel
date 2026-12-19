@@ -317,3 +317,34 @@ fn identical_artifacts_reuse_content_but_keep_each_run_provenance() {
     assert_eq!(fs::read(out.join("index.html")).unwrap(), b"preserve");
     assert!(!root.join("index.html").exists());
 }
+
+#[test]
+fn pipeline_oci_requires_explicit_digests_for_every_task() {
+    let baseline = Pipeline::parse(&format!("{HEADER}{A}{B}")).unwrap();
+    let first = format!("busybox@sha256:{}", "a".repeat(64));
+    let second = format!("busybox@sha256:{}", "b".repeat(64));
+    let candidate = format!("{HEADER}{A}image='{first}'\n{B}image='{second}'\n");
+    let parsed = Pipeline::parse(&candidate).unwrap();
+    assert!(parsed.uses_oci());
+    assert_ne!(parsed.identity().unwrap(), baseline.identity().unwrap());
+    assert_eq!(
+        Pipeline::parse(&parsed.canonical().unwrap()).unwrap(),
+        parsed
+    );
+    assert_ne!(
+        parsed.identity().unwrap(),
+        Pipeline::parse(&candidate.replace(&second, &first))
+            .unwrap()
+            .identity()
+            .unwrap()
+    );
+    assert!(Pipeline::parse(&format!("{HEADER}{A}{B}image='{second}'\n")).is_err());
+    for invalid in [
+        "busybox:latest",
+        "--privileged",
+        "busybox@sha256:123",
+        "busybox\nlatest",
+    ] {
+        assert!(Pipeline::parse(&format!("{HEADER}{A}image='{invalid}'\n")).is_err());
+    }
+}

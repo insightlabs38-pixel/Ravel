@@ -1,6 +1,7 @@
-//! Explicitly trusted Unix execution. This is not a sandbox: these commands
-//! have the user's host privileges and network access.
+//! Run lifecycle, logs and artifacts shared by explicitly authorized trusted
+//! host execution and the local Linux Docker provider.
 use crate::{
+    oci::{self, Docker},
     path::RepoPath,
     pipeline::{PipelinePlan, Task},
     restore::open_parent,
@@ -28,6 +29,34 @@ impl RunStore {
         plan: &PipelinePlan,
         materialize: impl FnOnce(&Path) -> io::Result<()>,
     ) -> io::Result<RunReceipt> {
+        if plan.definition.uses_oci() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "OCI tasks cannot run on the host",
+            ));
+        }
+        self.run_tasks(plan, materialize)
+    }
+
+    pub fn run_local_docker(
+        &self,
+        plan: &PipelinePlan,
+        materialize: impl FnOnce(&Path) -> io::Result<()>,
+    ) -> io::Result<RunReceipt> {
+        if !plan.definition.uses_oci() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Docker mode requires a pinned image in every task",
+            ));
+        }
+        self.run_tasks(plan, materialize)
+    }
+
+    fn run_tasks(
+        &self,
+        plan: &PipelinePlan,
+        materialize: impl FnOnce(&Path) -> io::Result<()>,
+    ) -> io::Result<RunReceipt> {
         let id = self.record(plan)?;
         let run = self.root().join(id.to_string());
         fs::create_dir(&run)?;
@@ -49,6 +78,17 @@ impl RunStore {
             return Err(io::Error::new(error.kind(), format!("Run {id}: {error}")));
         }
         let def = self.definition(id)?;
+        let docker = if def.uses_oci() {
+            match Docker::local(&run) {
+                Ok(provider) => Some(provider),
+                Err(error) => {
+                    finish(self, id, "failed", Some(&error.to_string()))?;
+                    return Err(io::Error::new(error.kind(), format!("Run {id}: {error}")));
+                }
+            }
+        } else {
+            None
+        };
         let base = Dir::open_ambient_dir(&captured, ambient_authority())?;
         let mut passed = BTreeSet::new();
         let mut failed_any = false;
@@ -76,9 +116,18 @@ impl RunStore {
                 continue;
             }
             attempt(&c, id, task_name, "queued", "running", None, None)?;
-            let result = execute(task, &base, &captured, &run, i, || {
-                self.cancellation_requested(id)
-            });
+            let container = docker.as_ref().map(|provider| (provider, oci::name(id, i)));
+            let result = execute(
+                task,
+                &base,
+                &captured,
+                &run,
+                i,
+                container
+                    .as_ref()
+                    .map(|(provider, name)| (*provider, name.as_str())),
+                || self.cancellation_requested(id),
+            );
             match result {
                 Ok((true, code, None)) => match self.capture_outputs(id, task, &captured) {
                     Ok(Some(_)) => {
@@ -109,6 +158,11 @@ impl RunStore {
                 Ok((_, code, why)) => {
                     failed_any = true;
                     attempt(&c, id, task_name, "running", "failed", code, why.as_deref())?;
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock && docker.is_some() => {
+                    return Err(io::Error::other(format!(
+                        "Run {id}: {error}; repair Docker availability then run pipeline recover"
+                    )));
                 }
                 Err(error) => {
                     failed_any = true;
@@ -142,7 +196,19 @@ impl RunStore {
         let p = self.root().join(id.to_string()).join("owner.lock");
         let lock = fs::OpenOptions::new().read(true).write(true).open(p)?;
         fs2::FileExt::try_lock_exclusive(&lock)?;
-        if self.receipt(id)?.state == "running" {
+        let current = self.receipt(id)?;
+        if current.state == "running" {
+            if self.definition(id)?.uses_oci() {
+                let run = self.root().join(id.to_string());
+                let docker = Docker::local(&run)?;
+                // Only the active attempt can still own a container: an
+                // earlier attempt cannot advance on unverified cleanup.
+                for (index, attempt) in current.attempts.iter().enumerate() {
+                    if attempt.state == "running" {
+                        remove_container(&docker, &oci::name(id, index))?;
+                    }
+                }
+            }
             finish(
                 self,
                 id,
@@ -198,14 +264,16 @@ fn finish(store: &RunStore, id: Uuid, state: &str, reason: Option<&str>) -> io::
     tx.commit().map_err(crate::repository::sql_error)
 }
 
+type Execution = (bool, Option<i32>, Option<String>);
 fn execute(
     task: &Task,
     root: &Dir,
     source: &Path,
     run: &Path,
     index: usize,
+    container: Option<(&Docker, &str)>,
     cancelled: impl Fn() -> io::Result<bool>,
-) -> io::Result<(bool, Option<i32>, Option<String>)> {
+) -> io::Result<Execution> {
     let directory = match &task.directory {
         Some(path) => {
             let _ = open_parent(root.try_clone()?, path)?;
@@ -213,64 +281,49 @@ fn execute(
         }
         None => source.to_owned(),
     };
-    let mut out = File::create_new(run.join(format!("{index}.stdout")))?;
-    let mut err = File::create_new(run.join(format!("{index}.stderr")))?;
-    let mut command = Command::new(&task.argv[0]);
-    command
-        .args(&task.argv[1..])
-        .current_dir(&directory)
-        .env_clear()
-        .env("PATH", "/usr/local/bin:/usr/bin:/bin")
-        .envs(&task.environment)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .process_group(0);
-    let mut guard = ChildGuard(Some(command.spawn()?));
-    let child = guard
-        .0
-        .as_mut()
-        .ok_or_else(|| io::Error::other("missing running child"))?;
-    let mut stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| io::Error::other("missing stdout"))?;
-    let mut stderr = child
-        .stderr
-        .take()
-        .ok_or_else(|| io::Error::other("missing stderr"))?;
-    nonblocking(&stdout)?;
-    nonblocking(&stderr)?;
-    let mut captured_out = 0;
-    let mut captured_err = 0;
-    let start = Instant::now();
-    let mut next_check = Instant::now();
-    let (status, termination) = loop {
-        drain(&mut stdout, &mut out, &mut captured_out)?;
-        drain(&mut stderr, &mut err, &mut captured_err)?;
-        if let Some(status) = child.try_wait()? {
-            break (status, None);
-        }
-        if start.elapsed() >= Duration::from_secs(u64::from(task.timeout_seconds)) {
-            stop(child);
-            break (child.wait()?, Some("task deadline exceeded"));
-        }
-        if Instant::now() >= next_check {
-            if cancelled()? {
-                stop(child);
-                break (child.wait()?, Some("cancelled by request"));
+    let mut logs = Logs::new(run, index)?;
+    let deadline = Instant::now() + Duration::from_secs(u64::from(task.timeout_seconds));
+    let (status, termination) = if let Some((docker, name)) = container {
+        let source = fs::canonicalize(source)?;
+        let mut create = docker.create(task, &source, name)?;
+        let result = (|| {
+            let (created, termination) = logs.process(&mut create, deadline, &cancelled, false)?;
+            if termination.is_some() {
+                return Ok((created, termination));
             }
-            next_check = Instant::now() + Duration::from_millis(50);
-        }
-        thread::sleep(Duration::from_millis(10));
+            if !created.success() {
+                return Ok((
+                    created,
+                    Some("Docker could not create the pinned task container".into()),
+                ));
+            }
+            if cancelled()? {
+                return Ok((created, Some("cancelled by request".into())));
+            }
+            if Instant::now() >= deadline {
+                return Ok((created, Some("task deadline exceeded".into())));
+            }
+            let mut attach = docker.command();
+            attach.args(["container", "start", "--attach", name]);
+            logs.process(&mut attach, deadline, &cancelled, true)
+        })();
+        remove_container(docker, name)
+            .map_err(|error| io::Error::new(io::ErrorKind::WouldBlock, error))?;
+        result?
+    } else {
+        let mut command = Command::new(&task.argv[0]);
+        command
+            .args(&task.argv[1..])
+            .current_dir(&directory)
+            .env_clear()
+            .env("PATH", "/usr/local/bin:/usr/bin:/bin")
+            .envs(&task.environment);
+        logs.process(&mut command, deadline, &cancelled, true)?
     };
-    guard.0.take();
-    drain(&mut stdout, &mut out, &mut captured_out)?;
-    drain(&mut stderr, &mut err, &mut captured_err)?;
-    out.sync_all()?;
-    err.sync_all()?;
+    logs.out.sync_all()?;
+    logs.err.sync_all()?;
     if let Some(reason) = termination {
-        return Ok((false, status.code(), Some(reason.into())));
+        return Ok((false, status.code(), Some(reason)));
     }
     if !status.success() {
         return Ok((false, status.code(), Some("command failed".into())));
@@ -294,6 +347,142 @@ fn execute(
     }
     Ok((true, status.code(), None))
 }
+struct Logs {
+    out: File,
+    err: File,
+    captured_out: usize,
+    captured_err: usize,
+}
+impl Logs {
+    fn new(run: &Path, index: usize) -> io::Result<Self> {
+        Ok(Self {
+            out: File::create_new(run.join(format!("{index}.stdout")))?,
+            err: File::create_new(run.join(format!("{index}.stderr")))?,
+            captured_out: 0,
+            captured_err: 0,
+        })
+    }
+
+    fn process(
+        &mut self,
+        command: &mut Command,
+        deadline: Instant,
+        cancelled: &impl Fn() -> io::Result<bool>,
+        record_stdout: bool,
+    ) -> io::Result<(std::process::ExitStatus, Option<String>)> {
+        command
+            .stdin(Stdio::null())
+            .stdout(if record_stdout {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
+            .stderr(Stdio::piped())
+            .process_group(0);
+        let mut guard = ChildGuard(Some(command.spawn()?));
+        let child = guard
+            .0
+            .as_mut()
+            .ok_or_else(|| io::Error::other("missing running child"))?;
+        let mut stdout = child.stdout.take();
+        let mut stderr = child
+            .stderr
+            .take()
+            .ok_or_else(|| io::Error::other("missing stderr"))?;
+        if let Some(stdout) = &stdout {
+            nonblocking(stdout)?;
+        }
+        nonblocking(&stderr)?;
+        let mut next_check = Instant::now();
+        let (status, termination) = loop {
+            if let Some(stdout) = &mut stdout {
+                drain(stdout, &mut self.out, &mut self.captured_out)?;
+            }
+            drain(&mut stderr, &mut self.err, &mut self.captured_err)?;
+            if let Some(status) = child.try_wait()? {
+                break (status, None);
+            }
+            if Instant::now() >= deadline {
+                stop(child);
+                break (child.wait()?, Some("task deadline exceeded".into()));
+            }
+            if Instant::now() >= next_check {
+                if cancelled()? {
+                    stop(child);
+                    break (child.wait()?, Some("cancelled by request".into()));
+                }
+                next_check = Instant::now() + Duration::from_millis(50);
+            }
+            thread::sleep(Duration::from_millis(10));
+        };
+        guard.0.take();
+        if let Some(stdout) = &mut stdout {
+            drain(stdout, &mut self.out, &mut self.captured_out)?;
+        }
+        drain(&mut stderr, &mut self.err, &mut self.captured_err)?;
+        Ok((status, termination))
+    }
+}
+
+fn remove_container(docker: &Docker, name: &str) -> io::Result<()> {
+    // Query the exact generated name (including Docker's leading slash), so
+    // a missing container is distinguished from an unreachable daemon.
+    let mut find = docker.command();
+    find.args(["container", "ls", "--all"])
+        .arg(format!("--filter=name=^/{name}$"))
+        .arg("--format={{.Names}}")
+        .stdout(Stdio::piped());
+    let out = wait_docker(&mut find)?;
+    if out.is_empty() {
+        return Ok(());
+    }
+    if out != format!("{name}\n").as_bytes() {
+        return Err(io::Error::other(
+            "Docker cleanup returned an unexpected container name",
+        ));
+    }
+    let mut remove = docker.command();
+    remove
+        .args(["container", "rm", "--force", "--volumes", name])
+        .stdout(Stdio::null());
+    wait_docker(&mut remove)?;
+    Ok(())
+}
+
+fn wait_docker(command: &mut Command) -> io::Result<Vec<u8>> {
+    command
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0);
+    let mut guard = ChildGuard(Some(command.spawn()?));
+    let child = guard
+        .0
+        .as_mut()
+        .ok_or_else(|| io::Error::other("missing Docker child"))?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(status) = child.try_wait()? {
+            let mut out = Vec::new();
+            if let Some(stdout) = child.stdout.take() {
+                stdout.take(512).read_to_end(&mut out)?;
+            }
+            guard.0.take();
+            return if status.success() {
+                Ok(out)
+            } else {
+                Err(io::Error::other("Docker cleanup command failed"))
+            };
+        }
+        if Instant::now() >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "Docker cleanup timed out",
+            ));
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
 fn nonblocking(fd: &impl AsFd) -> io::Result<()> {
     use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
     fcntl_setfl(fd, fcntl_getfl(fd)? | OFlags::NONBLOCK)?;
