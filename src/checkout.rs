@@ -10,7 +10,7 @@ use crate::{
     repository::Repository,
     restore::{open_directory, open_parent},
     status::compare_file,
-    transition::{Endpoint, Forward, Transition, between, roll_forward},
+    transition::{Endpoint, Forward, Transition, roll_forward},
 };
 #[cfg(windows)]
 use cap_fs_ext::{FollowSymlinks, MetadataExt, OpenOptionsFollowExt};
@@ -122,19 +122,9 @@ impl Repository {
                 }
             }
         }
-        let planner = if plan.is_plain_switch() {
-            crate::transition::checkout_between
-        } else {
-            between
-        };
         if plan.stages_worktree_removal() {
             self.validate_worktree_removal(plan, true)?;
-        } else if plan.changes
-            != planner(
-                &self.tree_files(plan.old_tip)?,
-                &self.tree_files(Some(plan.new_tip))?,
-            )?
-        {
+        } else if plan.changes != plan.derived_changes(self)? {
             return Err(invalid("switch journal differs from its immutable trees"));
         }
         let root = Dir::open_ambient_dir(&self.info().root, ambient_authority())?;
@@ -943,6 +933,60 @@ mod tests {
             assert_eq!(fs::read(root.join("shape")).unwrap(), b"old file");
             assert_eq!(repo.current_branch().unwrap().as_str(), "main");
         }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn topology_verification_checks_frozen_rows_without_requiring_live_tree_shape() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let (repo, expanded, old, new) = expansion_fixture(root);
+        let main = "main".parse().unwrap();
+        for (destination, prior) in [(&expanded, &main), (&main, &expanded)] {
+            let op = repo.record_switch_intent(destination).unwrap();
+            for deep in [false, true] {
+                assert_eq!(repo.verify(deep).unwrap().pending_worktree, Some(op));
+            }
+            // At this cut neither of the old/new anchor shapes necessarily
+            // exists. Verification checks immutable graph and rows, not a
+            // partially advanced worktree's physical shape.
+            cut(root, op, "directory-backup", 0);
+            assert!(!root.join("shape").exists());
+            for deep in [false, true] {
+                assert_eq!(repo.verify(deep).unwrap().pending_worktree, Some(op));
+            }
+            assert_eq!(&repo.current_branch().unwrap(), prior);
+            let db = crate::repository::database(&root.join(".ravel"), false).unwrap();
+            let (position, good_id): (usize, Vec<u8>) = db.query_row(
+                "SELECT position,new_id FROM switch_paths WHERE operation=?1 AND new_id IS NOT NULL ORDER BY position LIMIT 1",
+                [op.to_string()], |row| Ok((row.get(0)?,row.get(1)?)),
+            ).unwrap();
+            let alternate = repo.pool().put_blob(b"alternate".as_slice(), 9).unwrap();
+            db.execute(
+                "UPDATE switch_paths SET new_id=? WHERE operation=? AND position=?",
+                rusqlite::params![alternate.0.as_slice(), op.to_string(), position],
+            )
+            .unwrap();
+            assert!(
+                repo.verify(true)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("immutable trees")
+            );
+            assert!(repo.apply_pending_switch(op).is_err());
+            assert!(!root.join("shape").exists());
+            db.execute(
+                "UPDATE switch_paths SET new_id=? WHERE operation=? AND position=?",
+                rusqlite::params![good_id, op.to_string(), position],
+            )
+            .unwrap();
+            drop(db);
+            repo.apply_pending_switch(op).unwrap();
+            assert_eq!(repo.verify(true).unwrap().pending_worktree, None);
+        }
+        assert_eq!(repo.read_branch(&main).unwrap(), Some(old));
+        assert_eq!(repo.read_branch(&expanded).unwrap(), Some(new));
+        assert_eq!(fs::read(root.join("shape")).unwrap(), b"old file");
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]

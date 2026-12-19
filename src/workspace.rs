@@ -77,13 +77,30 @@ impl SwitchPlan {
         self.advance
     }
 
-    pub(crate) fn is_plain_switch(&self) -> bool {
+    fn is_plain_switch(&self) -> bool {
         self.origin != self.destination
             && !self.advance
             && !self.stage_remove
             && self.reversal.is_none()
             && self.replay.is_none()
             && self.rebase.is_none()
+    }
+
+    /// Derive the permitted rows from immutable trees, using the same
+    /// operation-specific topology rules for recovery and read-only audit.
+    pub(crate) fn derived_changes(
+        &self,
+        repo: &Repository,
+    ) -> io::Result<Vec<(RepoPath, Transition)>> {
+        let planner = if self.is_plain_switch() {
+            crate::transition::checkout_between
+        } else {
+            crate::transition::between
+        };
+        planner(
+            &repo.tree_files(self.old_tip)?,
+            &repo.tree_files(Some(self.new_tip))?,
+        )
     }
 
     pub fn index_generation(&self) -> i64 {

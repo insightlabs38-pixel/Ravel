@@ -74,3 +74,11 @@ Sixteen explicit process cuts cover staging, each direction's publication,
 branch commit, and partially completed cleanup. Reproduce the Git fixture
 with `bash scripts/checkout-expansion-dogfood.sh OLD_RAVEL NEW_RAVEL SOURCE_REPO SOURCE_REF SCRATCH`.
 The native hosted matrix independently checks platform behavior.
+
+Read-only repository verification uses the same scoped planner as recovery
+for a pending operation. Both shallow and deep checks accept a valid exact
+file/directory intent before mutation and after the backup cut, when the
+anchor may be absent. They still refuse substituted journal rows, even if
+the replacement Blob is valid and already present. The same regression
+failed on the prior implementation before any mutation; ordinary
+merge/replay or Windows topology support did not expand.
