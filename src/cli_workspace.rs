@@ -40,6 +40,11 @@ pub(super) enum WorkspaceCommand {
         from: SnapshotSelector,
         #[arg(long)]
         into: PathBuf,
+        /// Provision only these exact component names or UUIDs; omit to provision all.
+        #[arg(long = "component")]
+        components: Vec<String>,
+        #[arg(long, requires = "components")]
+        include_dependencies: bool,
     },
     /// Resume a writable checkout provisioning claim without touching source checkouts.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -74,9 +79,17 @@ pub(super) fn run(
 ) -> io::Result<()> {
     match c {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        WorkspaceCommand::Provision { name, from, into } => {
-            writable(cli, out, p.provision_workspace(name, from, into)?)
-        }
+        WorkspaceCommand::Provision {
+            name,
+            from,
+            into,
+            components,
+            include_dependencies,
+        } => writable(
+            cli,
+            out,
+            p.provision_components(name, from, into, components, *include_dependencies)?,
+        ),
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         WorkspaceCommand::ResumeProvision { name } => writable(cli, out, p.resume_workspace(name)?),
         #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -132,6 +145,10 @@ pub(super) fn run(
             } else {
                 one(cli, out, &v)?;
                 for r in status {
+                    if r.pinned_only {
+                        writeln!(out, "{}: pinned {}; not checked out", r.name, r.pinned)?;
+                        continue;
+                    }
                     writeln!(
                         out,
                         "{}: {} tracked changes; pinned {}{}{}",

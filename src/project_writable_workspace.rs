@@ -9,7 +9,7 @@ use crate::{
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs::{self, File},
     io,
     path::{Path, PathBuf},
@@ -102,9 +102,14 @@ impl WritableBindings {
         snapshot: &Snapshot,
         root: PathBuf,
     ) -> io::Result<Self> {
-        let claim = claim_for(project, view.id, &view.name, snapshot)?;
+        let selection = workspace_selection(&project.connection()?, view.id)?;
+        let claim = claim_for(project, view.id, &view.name, snapshot, selection.as_ref())?;
         let ready = inspect_root(&root, &claim)?;
         Ok(Self { root, claim, ready })
+    }
+
+    pub(crate) fn contains(&self, name: &str) -> bool {
+        self.claim.members.contains_key(name)
     }
 
     pub(crate) fn repository(&self, name: &str, expected: Uuid) -> io::Result<Repository> {
@@ -130,11 +135,15 @@ fn claim_for(
     operation: Uuid,
     name: &str,
     snapshot: &Snapshot,
+    selection: Option<&BTreeSet<Uuid>>,
 ) -> io::Result<WorkspaceClaim> {
     let manifest = project.snapshot_manifest(snapshot.manifest)?.manifest;
     let by_id: BTreeMap<_, _> = manifest.components.iter().map(|c| (c.id, c)).collect();
     let mut members = BTreeMap::new();
     for pin in &snapshot.pins {
+        if selection.is_some_and(|ids| !ids.contains(&pin.component)) {
+            continue;
+        }
         let component = by_id
             .get(&pin.component)
             .ok_or_else(|| invalid("workspace pin has no manifest component"))?;
@@ -147,6 +156,11 @@ fn claim_for(
             return Err(invalid("workspace component binding is not canonical"));
         }
     }
+    if selection.is_some_and(|ids| ids.len() != members.len()) {
+        return Err(invalid(
+            "workspace selection is not part of its pinned Snapshot",
+        ));
+    }
     Ok(WorkspaceClaim {
         project: project.info().id,
         operation,
@@ -154,6 +168,36 @@ fn claim_for(
         snapshot: snapshot.id.to_string(),
         members,
     })
+}
+
+fn workspace_selection(db: &Connection, id: Uuid) -> io::Result<Option<BTreeSet<Uuid>>> {
+    if !table_exists(db, "project_workspace_selections")? {
+        return Ok(None);
+    }
+    let encoded: Option<String> = db
+        .query_row(
+            "SELECT components FROM project_workspace_selections WHERE id=?1",
+            [id.to_string()],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(sql_error)?;
+    encoded
+        .map(|text| {
+            if text.len() > 65536 {
+                return Err(invalid("writable workspace selection exceeds its bound"));
+            }
+            let selected: BTreeSet<Uuid> = serde_json::from_str(&text).map_err(io::Error::other)?;
+            if selected.is_empty()
+                || selected.len() > 1024
+                || selected.contains(&Uuid::nil())
+                || serde_json::to_string(&selected).map_err(io::Error::other)? != text
+            {
+                return Err(invalid("writable workspace selection is not canonical"));
+            }
+            Ok(selected)
+        })
+        .transpose()
 }
 
 fn inspect_claim(root: &Path, expected: &WorkspaceClaim) -> io::Result<()> {
@@ -230,11 +274,13 @@ mod provision {
     };
     use rusqlite::TransactionBehavior;
 
+    #[derive(Eq, PartialEq)]
     struct Intent {
         id: Uuid,
         name: String,
         snapshot: ObjectId,
         root: PathBuf,
+        selection: Option<BTreeSet<Uuid>>,
     }
 
     impl Project {
@@ -245,7 +291,29 @@ mod provision {
             source: &SnapshotSelector,
             into: &Path,
         ) -> io::Result<WritableWorkspace> {
+            self.provision_components(name, source, into, &[], false)
+        }
+
+        /// Provision only selected writable checkouts; other Snapshot pins remain logical.
+        pub fn provision_components(
+            &self,
+            name: &str,
+            source: &SnapshotSelector,
+            into: &Path,
+            components: &[String],
+            dependencies: bool,
+        ) -> io::Result<WritableWorkspace> {
             let snapshot = self.resolve_snapshot(source)?;
+            let selection = if components.is_empty() && !dependencies {
+                None
+            } else {
+                let manifest = self.snapshot_manifest(snapshot.manifest)?.manifest;
+                Some(crate::project_workspace::select_components(
+                    &manifest,
+                    components,
+                    dependencies,
+                )?)
+            };
             let root = translate_destination(into)?;
             if root.starts_with(&self.info().root) {
                 return Err(invalid(
@@ -253,7 +321,19 @@ mod provision {
                 ));
             }
             let locations = bindings(&self.connection()?)?;
+            // Compare every known physical owner location, without opening omitted repositories.
+            if locations.values().any(|(_, owner)| root.starts_with(owner)) {
+                return Err(invalid(
+                    "writable workspace must not be inside a bound source repository",
+                ));
+            }
             for pin in &snapshot.pins {
+                if selection
+                    .as_ref()
+                    .is_some_and(|ids| !ids.contains(&pin.component))
+                {
+                    continue;
+                }
                 let repo = bound_repository(&locations, pin.component, pin.repository)?;
                 if root.starts_with(&repo.info().root) {
                     return Err(invalid(
@@ -261,7 +341,7 @@ mod provision {
                     ));
                 }
             }
-            self.reserve_workspace(name, snapshot.id, &root)?;
+            self.reserve_workspace_selected(name, snapshot.id, &root, selection)?;
             self.resume_workspace(name)
         }
 
@@ -302,6 +382,9 @@ mod provision {
                 let component = by_id
                     .get(&pin.component)
                     .ok_or_else(|| invalid("workspace component is no longer in the manifest"))?;
+                if !physical.contains(&component.name) {
+                    continue;
+                }
                 let checkout = physical.repository(&component.name, pin.repository)?;
                 let revision = checkout.inspect_revision(&crate::selector::Revision::Current)?;
                 if revision.id == pin.commit {
@@ -332,11 +415,22 @@ mod provision {
             self.resume_workspace_with(name, |_, _| {})
         }
 
+        #[cfg(test)]
         pub(super) fn reserve_workspace(
             &self,
             name: &str,
             snapshot: ObjectId,
             root: &Path,
+        ) -> io::Result<()> {
+            self.reserve_workspace_selected(name, snapshot, root, None)
+        }
+
+        pub(super) fn reserve_workspace_selected(
+            &self,
+            name: &str,
+            snapshot: ObjectId,
+            root: &Path,
+            selection: Option<BTreeSet<Uuid>>,
         ) -> io::Result<()> {
             if !crate::project_manifest::valid_name(name) {
                 return Err(invalid("invalid writable workspace name"));
@@ -351,7 +445,10 @@ mod provision {
             crate::project_workspace::ensure_schema(&tx)?;
             ensure_schema(&tx)?;
             if let Some(intent) = read_intent(&tx, name)? {
-                if intent.snapshot == snapshot && intent.root == root {
+                if intent.snapshot == snapshot
+                    && intent.root == root
+                    && intent.selection == selection
+                {
                     return Ok(());
                 }
                 return Err(conflict(
@@ -362,6 +459,7 @@ mod provision {
                 Ok(view) => {
                     if view.snapshot == snapshot
                         && registered_root(&tx, view.id)?.as_deref() == Some(root)
+                        && workspace_selection(&tx, view.id)? == selection
                     {
                         return Ok(());
                     }
@@ -380,12 +478,23 @@ mod provision {
                 Err(error) if error.kind() == io::ErrorKind::NotFound => (),
                 Err(error) => return Err(error),
             }
+            let id = Uuid::new_v4();
             if tx.execute(
                 "INSERT INTO project_workspace_provisions(id,name,snapshot,root) VALUES(?1,?2,?3,?4)
                  ON CONFLICT DO NOTHING",
-                params![Uuid::new_v4().to_string(), name, &snapshot.0[..], path],
+                params![id.to_string(), name, &snapshot.0[..], path],
             ).map_err(sql_error)? != 1 {
                 return Err(conflict("workspace destination is already reserved"));
+            }
+            if let Some(selection) = selection {
+                tx.execute(
+                    "INSERT INTO project_workspace_selections VALUES(?1,?2)",
+                    params![
+                        id.to_string(),
+                        serde_json::to_string(&selection).map_err(io::Error::other)?
+                    ],
+                )
+                .map_err(sql_error)?;
             }
             tx.commit().map_err(sql_error)
         }
@@ -407,7 +516,8 @@ mod provision {
                 let root = registered_root(&db, view.id)?
                     .ok_or_else(|| invalid("workspace is a view, not a writable checkout"))?;
                 let snapshot = self.resolve_snapshot(&SnapshotSelector::Id(view.snapshot))?;
-                let claim = claim_for(self, view.id, &view.name, &snapshot)?;
+                let selection = workspace_selection(&db, view.id)?;
+                let claim = claim_for(self, view.id, &view.name, &snapshot, selection.as_ref())?;
                 inspect_root(&root, &claim)?;
                 return Ok(receipt(&claim, root));
             };
@@ -429,13 +539,17 @@ mod provision {
             fs2::FileExt::try_lock_exclusive(&owner)?;
             let current = read_intent(&db, name)?
                 .ok_or_else(|| conflict("workspace claim was completed concurrently"))?;
-            if (current.id, current.snapshot, &current.root)
-                != (intent.id, intent.snapshot, &intent.root)
-            {
+            if current != intent {
                 return Err(conflict("workspace claim changed before provisioning"));
             }
             let snapshot = self.resolve_snapshot(&SnapshotSelector::Id(intent.snapshot))?;
-            let claim = claim_for(self, intent.id, &intent.name, &snapshot)?;
+            let claim = claim_for(
+                self,
+                intent.id,
+                &intent.name,
+                &snapshot,
+                intent.selection.as_ref(),
+            )?;
             let parent = intent
                 .root
                 .parent()
@@ -469,9 +583,7 @@ mod provision {
                 .map_err(sql_error)?;
             let current =
                 read_intent(&tx, name)?.ok_or_else(|| conflict("workspace claim disappeared"))?;
-            if (current.id, current.snapshot, &current.root)
-                != (intent.id, intent.snapshot, &intent.root)
-            {
+            if current != intent {
                 return Err(conflict("workspace claim changed before registration"));
             }
             tx.execute(
@@ -543,6 +655,9 @@ mod provision {
                     let component = by_id
                         .get(&pin.component)
                         .ok_or_else(|| invalid("workspace component lookup failed"))?;
+                    if !bound.contains(&component.name) {
+                        continue;
+                    }
                     let repo = bound.repository(&component.name, pin.repository)?;
                     verify_staged(&repo, pin)?;
                 }
@@ -557,10 +672,13 @@ mod provision {
         let mut ready = ReadyMembers {
             pools: BTreeMap::new(),
         };
-        for (i, pin) in snapshot.pins.iter().enumerate() {
+        for pin in &snapshot.pins {
             let component = by_id
                 .get(&pin.component)
                 .ok_or_else(|| invalid("workspace component lookup failed"))?;
+            if !claim.members.contains_key(&component.name) {
+                continue;
+            }
             let target = stage.join(&component.name);
             match fs::symlink_metadata(&target) {
                 Ok(_) => ordinary_directory(&target)?,
@@ -575,7 +693,7 @@ mod provision {
             ready
                 .pools
                 .insert(component.name.clone(), staged.info().pool_id);
-            cut("after-member", i);
+            cut("after-member", ready.pools.len() - 1);
         }
         crate::io::publish_new(
             &stage.join(META).join(READY),
@@ -629,7 +747,14 @@ mod provision {
             CREATE TABLE IF NOT EXISTS project_workspace_roots(
                 id TEXT PRIMARY KEY REFERENCES project_workspaces(id) ON DELETE CASCADE,
                 root TEXT NOT NULL UNIQUE
-            ) WITHOUT ROWID, STRICT;",
+            ) WITHOUT ROWID, STRICT;
+            CREATE TABLE IF NOT EXISTS project_workspace_selections(
+                id TEXT PRIMARY KEY, components TEXT NOT NULL CHECK(length(components) BETWEEN 1 AND 65536)
+            ) WITHOUT ROWID, STRICT;
+            CREATE TRIGGER IF NOT EXISTS forget_closed_workspace_selection
+            AFTER DELETE ON project_workspaces BEGIN
+                DELETE FROM project_workspace_selections WHERE id=OLD.id;
+            END;",
         )
         .map_err(sql_error)
     }
@@ -650,8 +775,9 @@ mod provision {
         .optional()
         .map_err(sql_error)?
         .map(|(id, name, snapshot, root)| {
+            let id = id.parse().map_err(io::Error::other)?;
             Ok(Intent {
-                id: id.parse().map_err(io::Error::other)?,
+                id,
                 name,
                 snapshot: ObjectId(
                     snapshot
@@ -659,6 +785,7 @@ mod provision {
                         .map_err(|_| invalid("invalid workspace intent snapshot"))?,
                 ),
                 root: PathBuf::from(root),
+                selection: workspace_selection(db, id)?,
             })
         })
         .transpose()
@@ -1073,5 +1200,123 @@ mod tests {
         assert!(error.to_string().contains("composition"));
         assert_eq!(f.project.snapshot_ref(&main).unwrap(), Some(f.snapshot.id));
         assert!(f.project.snapshot_intents(20).unwrap().is_empty());
+    }
+    #[test]
+    fn partial_writable_workspace_keeps_omitted_pins_and_never_opens_omitted_sources() {
+        let f = Fixture::new();
+        let branch = "main".parse().unwrap();
+        let omitted = f
+            .snapshot
+            .pins
+            .iter()
+            .find(|p| p.repository == f.lib.info().id)
+            .unwrap()
+            .commit;
+        let offline = f.temp.path().join("offline-library");
+        fs::rename(&f.lib.info().root, &offline).unwrap();
+        let into = f.temp.path().join("selective-checkout");
+        let source = SnapshotSelector::Id(f.snapshot.id);
+        let picked = f
+            .project
+            .provision_components("selected", &source, &into, &["app".into()], false)
+            .unwrap();
+        assert_eq!(
+            picked
+                .components
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            ["app"]
+        );
+        assert!(!into.join("lib").exists());
+        let view = f.project.workspace(Some("selected")).unwrap();
+        let rows = f.project.workspace_view_status(&view).unwrap();
+        let lib = rows.iter().find(|c| c.name == "lib").unwrap();
+        assert!(lib.pinned_only && lib.issue.is_none() && lib.checkout.is_none());
+        assert_eq!(lib.pinned, omitted.to_string());
+        assert!(
+            f.project
+                .provision_components("selected", &source, &into, &["lib".into()], false)
+                .is_err()
+        );
+        fs::rename(offline, &f.lib.info().root).unwrap();
+
+        let app = Repository::open(&picked.components["app"]).unwrap();
+        let tip = commit(&app, b"independent candidate");
+        let another = commit(&f.lib, b"new omitted library ref");
+        assert_ne!(another, omitted);
+        let intent = f
+            .project
+            .propose_workspace("selected", &branch, f.snapshot.id)
+            .unwrap();
+        assert_eq!(intent.workspace_origin, Some(picked.id));
+        assert!(
+            intent
+                .snapshot
+                .pins
+                .iter()
+                .any(|p| p.repository == f.app.info().id && p.commit == tip)
+        );
+        assert!(
+            intent
+                .snapshot
+                .pins
+                .iter()
+                .any(|p| p.repository == f.lib.info().id && p.commit == omitted)
+        );
+        assert_eq!(
+            f.project.snapshot_ref(&branch).unwrap(),
+            Some(f.snapshot.id)
+        );
+        f.project.close_workspace("selected").unwrap();
+        assert!(
+            workspace_selection(&f.project.connection().unwrap(), picked.id)
+                .unwrap()
+                .is_none()
+        );
+        assert!(into.join("app/file").is_file());
+    }
+
+    #[test]
+    fn interrupted_partial_workspace_cannot_widen_the_registered_checkout() {
+        for phase in ["after-member", "after-root"] {
+            let f = Fixture::new();
+            let selection = BTreeSet::from([f
+                .snapshot
+                .pins
+                .iter()
+                .find(|p| p.repository == f.app.info().id)
+                .unwrap()
+                .component]);
+            let into = f.temp.path().join("sparse-cut");
+            f.project
+                .reserve_workspace_selected("cut", f.snapshot.id, &into, Some(selection))
+                .unwrap();
+            let status = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "project_writable_workspace::tests::local_writable_workspace_cut_child",
+                ])
+                .env("RAVEL_WORKSPACE_CUT_PROJECT", &f.project.info().root)
+                .env("RAVEL_WORKSPACE_CUT_PHASE", phase)
+                .status()
+                .unwrap();
+            assert_eq!(status.code(), Some(91), "{phase}");
+            assert!(f.project.workspace(Some("cut")).is_err());
+            if phase == "after-root" {
+                fs::write(into.join("app/file"), b"saved work after final move").unwrap();
+            }
+            let restored = f.project.resume_workspace("cut").unwrap();
+            assert_eq!(restored.components.len(), 1);
+            assert!(restored.components.contains_key("app"));
+            assert!(!into.join("lib").exists());
+            assert_eq!(f.project.resume_workspace("cut").unwrap().id, restored.id);
+            if phase == "after-root" {
+                assert_eq!(
+                    fs::read(into.join("app/file")).unwrap(),
+                    b"saved work after final move"
+                );
+            }
+        }
     }
 }

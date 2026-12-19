@@ -39,6 +39,8 @@ pub struct WorkspaceComponent {
     pub issue: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub checkout: Option<std::path::PathBuf>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub pinned_only: bool,
 }
 #[derive(Debug, Serialize)]
 pub struct ProjectMaterialization {
@@ -61,6 +63,51 @@ pub struct MaterializedComponent {
     pub mount: String,
     pub commit: String,
 }
+pub(crate) fn select_components(
+    manifest: &crate::project_manifest::Manifest,
+    picks: &[String],
+    dependencies: bool,
+) -> io::Result<BTreeSet<Uuid>> {
+    if picks.is_empty() || picks.len() > 1024 {
+        return Err(invalid("selection needs 1–1024 component selectors"));
+    }
+    let by_id: BTreeMap<_, _> = manifest.components.iter().map(|c| (c.id, c)).collect();
+    let by_name: BTreeMap<_, _> = manifest
+        .components
+        .iter()
+        .map(|c| (c.name.as_str(), c))
+        .collect();
+    let mut selected = BTreeSet::new();
+    for pick in picks {
+        let component = by_name
+            .get(pick.as_str())
+            .copied()
+            .or_else(|| {
+                pick.parse::<Uuid>()
+                    .ok()
+                    .and_then(|id| by_id.get(&id).copied())
+            })
+            .ok_or_else(|| missing("selected component is not in the pinned manifest"))?;
+        if !selected.insert(component.id) {
+            return Err(invalid("selection repeats the same component"));
+        }
+    }
+    if dependencies {
+        let mut pending: Vec<_> = selected.iter().copied().collect();
+        while let Some(id) = pending.pop() {
+            let component = by_id
+                .get(&id)
+                .ok_or_else(|| missing("pinned component dependency is missing"))?;
+            for dependency in &component.requires {
+                if selected.insert(*dependency) {
+                    pending.push(*dependency);
+                }
+            }
+        }
+    }
+    Ok(selected)
+}
+
 impl Project {
     pub fn create_workspace(
         &self,
@@ -236,7 +283,12 @@ impl Project {
                 paths: Vec::new(),
                 issue: None,
                 checkout: None,
+                pinned_only: physical.is_some_and(|view| !view.contains(&c.name)),
             };
+            if row.pinned_only {
+                result.push(row);
+                continue;
+            }
             let state = (|| {
                 let repo = if let Some(physical) = physical {
                     let repo = physical.repository(&c.name, pin.repository)?;
@@ -274,45 +326,10 @@ impl Project {
         dependencies: bool,
         into: &Path,
     ) -> io::Result<SparseProjectMaterialization> {
-        if picks.is_empty() || picks.len() > 1024 {
-            return Err(invalid("sparse export needs 1–1024 component selectors"));
-        }
         let snapshot = self.resolve_snapshot(source)?;
         let manifest = self.snapshot_manifest(snapshot.manifest)?.manifest;
+        let selected = select_components(&manifest, picks, dependencies)?;
         let by_id: BTreeMap<_, _> = manifest.components.iter().map(|c| (c.id, c)).collect();
-        let by_name: BTreeMap<_, _> = manifest
-            .components
-            .iter()
-            .map(|c| (c.name.as_str(), c))
-            .collect();
-        let mut selected = BTreeSet::new();
-        for pick in picks {
-            let component = by_name
-                .get(pick.as_str())
-                .copied()
-                .or_else(|| {
-                    pick.parse::<Uuid>()
-                        .ok()
-                        .and_then(|id| by_id.get(&id).copied())
-                })
-                .ok_or_else(|| missing("sparse export component is not in the pinned manifest"))?;
-            if !selected.insert(component.id) {
-                return Err(invalid("sparse export repeats the same component"));
-            }
-        }
-        if dependencies {
-            let mut pending: Vec<_> = selected.iter().copied().collect();
-            while let Some(id) = pending.pop() {
-                let component = by_id
-                    .get(&id)
-                    .ok_or_else(|| missing("pinned component dependency is missing"))?;
-                for dependency in &component.requires {
-                    if selected.insert(*dependency) {
-                        pending.push(*dependency);
-                    }
-                }
-            }
-        }
         let mut included = Vec::with_capacity(selected.len());
         for pin in &snapshot.pins {
             if selected.contains(&pin.component) {
