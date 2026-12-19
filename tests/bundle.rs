@@ -162,3 +162,66 @@ fn incremental_bundle_omits_verified_base_and_never_moves_an_active_branch() {
     assert!(!dest.join("small").exists());
     assert_eq!(repo.verify(true).unwrap().objects.commits, 2);
 }
+
+#[test]
+fn disposable_incremental_chain_requires_every_exact_predecessor() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let source = root.join("source");
+    fs::create_dir(&source).unwrap();
+    let repo = Repository::initialize(&source).unwrap();
+    let who = Identity {
+        name: b"A".to_vec(),
+        email: b"a@example.test".to_vec(),
+        seconds: 1,
+        offset_minutes: 0,
+    };
+    let branch = "main".parse().unwrap();
+    let write = |bytes: &[u8]| {
+        fs::write(source.join("file"), bytes).unwrap();
+        repo.stage_files(vec!["file".parse().unwrap()]).unwrap();
+        repo.commit_staged(&branch, who.clone(), bytes.to_vec())
+            .unwrap()
+    };
+    let a = write(b"base");
+    let b = write(b"one");
+    let c = write(b"two");
+    let full = root.join("base.ravel");
+    let first = root.join("first.ravel");
+    let second = root.join("second.ravel");
+    repo.write_bundle(&Revision::Commit(a), &full).unwrap();
+    repo.write_bundle_from(&Revision::Commit(b), Some(&Revision::Commit(a)), &first)
+        .unwrap();
+    repo.write_bundle_from(&Revision::Commit(c), Some(&Revision::Commit(b)), &second)
+        .unwrap();
+    let scratch = root.join("scratch");
+    fs::create_dir(&scratch).unwrap();
+    let run = |steps: &[&std::path::Path]| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_ravel"));
+        cmd.args(["--json", "bundle", "verify"])
+            .arg(steps[0])
+            .arg("--base")
+            .arg(&full)
+            .arg("--scratch")
+            .arg(&scratch);
+        for step in &steps[1..] {
+            cmd.arg("--then").arg(step);
+        }
+        cmd.output().unwrap()
+    };
+    fs::rename(source, root.join("source-away")).unwrap();
+    let good = run(&[&first, &second]);
+    assert!(good.status.success(), "{good:?}");
+    let receipt: serde_json::Value = serde_json::from_slice(&good.stdout).unwrap();
+    assert_eq!(receipt["chain"]["base"]["commit"], a.to_string());
+    assert_eq!(receipt["chain"]["increments"][0]["commit"], b.to_string());
+    assert_eq!(receipt["chain"]["increments"][1]["commit"], c.to_string());
+    assert!(fs::read_dir(&scratch).unwrap().next().is_none());
+    let missing = run(&[&second]);
+    assert!(!missing.status.success(), "{missing:?}");
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("base does not match expected base"));
+    assert!(fs::read_dir(&scratch).unwrap().next().is_none());
+    let wrong_order = run(&[&first, &first, &second]);
+    assert!(!wrong_order.status.success(), "{wrong_order:?}");
+    assert!(fs::read_dir(scratch).unwrap().next().is_none());
+}

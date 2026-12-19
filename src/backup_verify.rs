@@ -25,6 +25,45 @@ pub fn verify_repository_archive(input: &Path, parent: Option<&Path>) -> io::Res
     Ok(receipt)
 }
 
+#[derive(Debug, serde::Serialize)]
+pub struct VerifiedArchiveChain {
+    pub base: BundleReceipt,
+    pub increments: Vec<BundleReceipt>,
+}
+
+pub fn verify_repository_chain(
+    base: &Path,
+    increments: &[&Path],
+    parent: Option<&Path>,
+) -> io::Result<VerifiedArchiveChain> {
+    if !(1..=64).contains(&increments.len()) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "backup chain needs 1–64 increments",
+        ));
+    }
+    let temp = scratch(parent)?;
+    let destination = temp.path().join("repository");
+    let root = restore(base, &destination)?;
+    let repo = Repository::open(&destination)?;
+    let mut expected = root.commit.parse().map_err(io::Error::other)?;
+    let mut receipts = Vec::with_capacity(increments.len());
+    for (n, input) in increments.iter().enumerate() {
+        let reference = format!("archive-check-{:02}", n + 1)
+            .parse()
+            .map_err(io::Error::other)?;
+        let receipt = repo.receive_bundle(input, &reference, Some(expected))?;
+        expected = receipt.commit.parse().map_err(io::Error::other)?;
+        receipts.push(receipt);
+    }
+    repo.verify(true)?;
+    temp.close()?;
+    Ok(VerifiedArchiveChain {
+        base: root,
+        increments: receipts,
+    })
+}
+
 pub fn verify_project_archive(
     input: &Path,
     parent: Option<&Path>,
