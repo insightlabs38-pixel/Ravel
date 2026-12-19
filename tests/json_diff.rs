@@ -107,3 +107,91 @@ fn exact_json_diff_ignores_spelling_order_but_preserves_value_and_pointer_semant
     assert_eq!(fs::read(root.join("data.json")).unwrap(), b"dirty");
     assert_eq!(repo.read_branch(&branch).unwrap(), Some(fraction));
 }
+
+#[test]
+fn three_way_json_plan_resolves_disjoint_fields_without_hiding_overlap_or_writing() {
+    use ravel::format::{Commit, MetadataObject, Mode, TreeEntry};
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let repo = Repository::initialize(root).unwrap();
+    let who = Identity {
+        name: b"A".to_vec(),
+        email: b"a@example.test".to_vec(),
+        seconds: 1,
+        offset_minutes: 0,
+    };
+    let make = |data: &[u8], parent| {
+        let blob = repo.pool().put_blob(data, data.len() as u64).unwrap();
+        let tree = repo
+            .pool()
+            .put_metadata(&MetadataObject::Tree(vec![TreeEntry {
+                name: b"data.json".to_vec(),
+                mode: Mode::File,
+                child: blob,
+            }]))
+            .unwrap();
+        repo.pool()
+            .put_metadata(&MetadataObject::Commit(Commit {
+                root: tree,
+                parents: Option::into_iter(parent).collect(),
+                author: who.clone(),
+                committer: who.clone(),
+                message: data.to_vec(),
+            }))
+            .unwrap()
+    };
+    let base = make(br#"{"left":0,"right":0,"keep":null,"list":[0]}"#, None);
+    let ours = make(br#"{"left":1,"right":0,"list":[1]}"#, Some(base));
+    let independent = make(
+        br#"{"left":0,"right":2,"keep":null,"list":[0]}"#,
+        Some(base),
+    );
+    let overlap = make(br#"{"left":2,"right":0,"keep":1,"list":[2]}"#, Some(base));
+    let main = "main".parse().unwrap();
+    repo.compare_and_set_branch(&main, None, ours).unwrap();
+    fs::write(root.join("data.json"), b"working only").unwrap();
+    let count = repo.operations(100).unwrap().len();
+    let ordinary = repo.plan_merge(&Revision::Commit(independent)).unwrap();
+    assert_eq!(ordinary.conflicts.len(), 1);
+    let plan = |id| {
+        let result = Command::new(env!("CARGO_BIN_EXE_ravel"))
+            .arg("--json")
+            .arg("--at")
+            .arg(root)
+            .args([
+                "merge-json-plan",
+                "data.json",
+                "--base",
+                &base.to_string(),
+                "--ours",
+                &ours.to_string(),
+                "--theirs",
+                &ravel::object::ObjectId::to_string(&id),
+            ])
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{result:?}");
+        serde_json::from_slice::<serde_json::Value>(&result.stdout).unwrap()
+    };
+    let clean = plan(independent);
+    assert_eq!(clean["applied"], false);
+    assert_eq!(
+        clean["plan"]["merged"],
+        serde_json::json!({"left":1,"right":2,"list":[1]})
+    );
+    assert_eq!(clean["plan"]["conflicts"], serde_json::json!([]));
+    let protected = plan(overlap);
+    assert!(protected["plan"]["merged"].is_null());
+    let conflicts = protected["plan"]["conflicts"].as_array().unwrap();
+    assert_eq!(conflicts.len(), 3);
+    assert_eq!(conflicts[0]["pointer"], "/keep");
+    assert_eq!(conflicts[0]["reason"], "delete_modify");
+    assert_eq!(conflicts[0]["base"]["present"], true);
+    assert!(conflicts[0]["base"]["value"].is_null());
+    assert_eq!(conflicts[0]["ours"]["present"], false);
+    assert_eq!(conflicts[1]["reason"], "overlapping_value");
+    assert_eq!(conflicts[2]["reason"], "array_changed");
+    assert_eq!(repo.operations(100).unwrap().len(), count);
+    assert_eq!(repo.read_branch(&main).unwrap(), Some(ours));
+    assert_eq!(fs::read(root.join("data.json")).unwrap(), b"working only");
+}

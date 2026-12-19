@@ -123,6 +123,16 @@ enum Command {
         #[arg(long)]
         to: ravel::selector::Revision,
     },
+    /// Preview a conservative three-way merge of one committed JSON file.
+    MergeJsonPlan {
+        path: ravel::path::RepoPath,
+        #[arg(long)]
+        base: ravel::selector::Revision,
+        #[arg(long)]
+        ours: ravel::selector::Revision,
+        #[arg(long)]
+        theirs: ravel::selector::Revision,
+    },
     /// List branches, or create a branch from an existing committed tip.
     Branch {
         name: Option<ravel::refs::BranchName>,
@@ -479,6 +489,12 @@ fn main() -> ExitCode {
             stat,
         } => diff(&cli, *staged, from.as_ref().zip(to.as_ref()), *stat),
         Command::DiffJson { path, from, to } => diff_json(&cli, path, from, to),
+        Command::MergeJsonPlan {
+            path,
+            base,
+            ours,
+            theirs,
+        } => merge_json_plan(&cli, path, base, ours, theirs),
         Command::Branch { name, from } => branch(&cli, name.as_ref(), from.as_ref()),
         Command::BranchRename { old, new, expect } => rename_branch(&cli, old, new, *expect),
         Command::Switch(args) => switch(&cli, args),
@@ -525,6 +541,7 @@ fn main() -> ExitCode {
         Command::Tag(_) => "TAG",
         Command::Diff { .. } => "DIFF",
         Command::DiffJson { .. } => "DIFF_JSON",
+        Command::MergeJsonPlan { .. } => "MERGE_JSON_PLAN",
         Command::Branch { .. } => "BRANCH",
         Command::BranchRename { .. } => "BRANCH_RENAME",
         Command::Switch(_) => "SWITCH",
@@ -1461,6 +1478,36 @@ fn log(cli: &Cli, query: ravel::graph::HistoryQuery<'_>) -> io::Result<()> {
             let text = String::from_utf8_lossy(&entry.message);
             let first = text.lines().next().unwrap_or_default();
             writeln!(out, "{id}  {}", first.escape_debug())?;
+        }
+        Ok(())
+    }
+}
+
+fn merge_json_plan(
+    cli: &Cli,
+    path: &ravel::path::RepoPath,
+    base: &ravel::selector::Revision,
+    ours: &ravel::selector::Revision,
+    theirs: &ravel::selector::Revision,
+) -> io::Result<()> {
+    let plan = repository_at(cli)?.plan_json_merge(base, ours, theirs, path)?;
+    let mut out = io::stdout().lock();
+    if cli.json {
+        writeln!(out, "{}", json!({"schema":1,"plan":plan, "applied":false}))
+    } else if let Some(value) = plan.merged {
+        writeln!(
+            out,
+            "{}",
+            serde_json::to_string_pretty(&value).map_err(io::Error::other)?
+        )
+    } else {
+        for entry in plan.conflicts {
+            writeln!(
+                out,
+                "{} {}",
+                entry.reason,
+                serde_json::to_string(&entry.pointer).map_err(io::Error::other)?
+            )?;
         }
         Ok(())
     }

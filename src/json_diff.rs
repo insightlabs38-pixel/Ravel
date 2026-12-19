@@ -45,21 +45,8 @@ impl Repository {
         let old = resolve(self, &tx, from)?;
         let new = resolve(self, &tx, to)?;
         tx.commit().map_err(sql_error)?;
-        let capture = |commit| {
-            let (mode, id) = lookup(self, commit, path)?;
-            if !matches!(mode, Mode::File | Mode::Executable) {
-                return Err(invalid("JSON diff requires an ordinary committed file"));
-            }
-            let length = self.pool().blob_length(id)?;
-            if length > 256 * 1024 {
-                return Err(invalid("JSON input exceeds 256 KiB"));
-            }
-            let mut bytes = Vec::new();
-            self.pool().copy_blob_sized(id, length, &mut bytes)?;
-            Ok((mode, parse(&bytes)?))
-        };
-        let (old_mode, a) = capture(old)?;
-        let (new_mode, b) = capture(new)?;
+        let (old_mode, a) = committed_json(self, old, path)?;
+        let (new_mode, b) = committed_json(self, new, path)?;
         let mut changes = Vec::new();
         compare(Some(&a), Some(&b), "", &mut changes)?;
         Ok(JsonDiff {
@@ -71,6 +58,26 @@ impl Repository {
             changes,
         })
     }
+}
+
+pub(crate) fn committed_json(
+    repo: &Repository,
+    commit: ObjectId,
+    path: &RepoPath,
+) -> io::Result<(Mode, Value)> {
+    let (mode, id) = lookup(repo, commit, path)?;
+    if !matches!(mode, Mode::File | Mode::Executable) {
+        return Err(invalid(
+            "JSON comparison requires an ordinary committed file",
+        ));
+    }
+    let length = repo.pool().blob_length(id)?;
+    if length > 256 * 1024 {
+        return Err(invalid("JSON input exceeds 256 KiB"));
+    }
+    let mut bytes = Vec::new();
+    repo.pool().copy_blob_sized(id, length, &mut bytes)?;
+    Ok((mode, parse(&bytes)?))
 }
 
 fn lookup(repo: &Repository, commit: ObjectId, path: &RepoPath) -> io::Result<(Mode, ObjectId)> {

@@ -28,6 +28,7 @@ pub mod index;
 pub mod io;
 pub mod journal;
 pub mod json_diff;
+pub mod json_merge;
 pub mod local_remote;
 pub mod materialize;
 pub mod merge;
