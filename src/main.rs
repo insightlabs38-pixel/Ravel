@@ -115,6 +115,14 @@ enum Command {
         #[arg(long)]
         stat: bool,
     },
+    /// Compare one committed JSON file semantically, without reading the worktree.
+    DiffJson {
+        path: ravel::path::RepoPath,
+        #[arg(long)]
+        from: ravel::selector::Revision,
+        #[arg(long)]
+        to: ravel::selector::Revision,
+    },
     /// List branches, or create a branch from an existing committed tip.
     Branch {
         name: Option<ravel::refs::BranchName>,
@@ -470,6 +478,7 @@ fn main() -> ExitCode {
             to,
             stat,
         } => diff(&cli, *staged, from.as_ref().zip(to.as_ref()), *stat),
+        Command::DiffJson { path, from, to } => diff_json(&cli, path, from, to),
         Command::Branch { name, from } => branch(&cli, name.as_ref(), from.as_ref()),
         Command::BranchRename { old, new, expect } => rename_branch(&cli, old, new, *expect),
         Command::Switch(args) => switch(&cli, args),
@@ -515,6 +524,7 @@ fn main() -> ExitCode {
         Command::Show { .. } => "SHOW",
         Command::Tag(_) => "TAG",
         Command::Diff { .. } => "DIFF",
+        Command::DiffJson { .. } => "DIFF_JSON",
         Command::Branch { .. } => "BRANCH",
         Command::BranchRename { .. } => "BRANCH_RENAME",
         Command::Switch(_) => "SWITCH",
@@ -1451,6 +1461,35 @@ fn log(cli: &Cli, query: ravel::graph::HistoryQuery<'_>) -> io::Result<()> {
             let text = String::from_utf8_lossy(&entry.message);
             let first = text.lines().next().unwrap_or_default();
             writeln!(out, "{id}  {}", first.escape_debug())?;
+        }
+        Ok(())
+    }
+}
+
+fn diff_json(
+    cli: &Cli,
+    path: &ravel::path::RepoPath,
+    from: &ravel::selector::Revision,
+    to: &ravel::selector::Revision,
+) -> io::Result<()> {
+    let report = repository_at(cli)?.diff_json(from, to, path)?;
+    let mut out = io::stdout().lock();
+    if cli.json {
+        writeln!(out, "{}", json!({"schema":1,"diff":report}))
+    } else {
+        if report.old_mode != report.new_mode {
+            writeln!(out, "Mode {} -> {}", report.old_mode, report.new_mode)?;
+        }
+        if report.changes.is_empty() {
+            writeln!(out, "No JSON value changes.")?;
+        }
+        for change in report.changes {
+            writeln!(
+                out,
+                "{} {}",
+                change.operation,
+                serde_json::to_string(&change.pointer).map_err(io::Error::other)?
+            )?;
         }
         Ok(())
     }

@@ -207,3 +207,5 @@
 - 02:00 UTC backstop saw the original sequential build active. The cloud disconnected just after the wake and was reattached to the same workspace; pending edits were preserved. Verified offline stack replay on all four hosted platforms (50428503172) and anchored status passed fast CI (50428750180).
 
 - Private backend materialization combines exact declared length and Blob hash in one verified copy, cleans failed private output before Docker is started, and keeps standalone export preflight intact. Local corruption/cleanup, length refusal, backend/default pipeline, deployment and pool checks passed after reconnect, along with strict all-feature lint. Real hosted Docker verification is pending.
+
+- Resumed after cloud was detached. Hosted default, OCI/Docker and RustFS lanes for 146bee7 all passed (50429173265/50429173311/50429173258). R34 diff-json adds read-only comparison of exact committed JSON files with deterministic pointers, ordered arrays, different mode reporting and no dirty-worktree reads. Exact integer profile refuses ambiguous keys and number spellings. Native CLI differential checks against ordinary text diff plus strict lint passed.
