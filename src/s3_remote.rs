@@ -717,11 +717,7 @@ impl S3Remote {
     }
     pub fn clone_to(&self, branch: &BranchName, into: &Path) -> io::Result<BundleReceipt> {
         let tip = self.tip(branch)?;
-        let parent = into
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        let scratch = tempfile::tempdir_in(parent)?;
+        let scratch = crate::local_remote::clone_stage(into)?;
         let native = scratch.path().join("native");
         fs::create_dir(&native)?;
         let repo = Repository::initialize(&native)?;
@@ -732,7 +728,7 @@ impl S3Remote {
             None,
             tip.head,
         )?;
-        crate::local_remote::materialize_verified_clone(&repo, tip.head, into)?;
+        crate::local_remote::publish_complete_clone(&repo, tip.head, &scratch, into, || {})?;
         Ok(downloaded)
     }
     #[cfg(unix)]

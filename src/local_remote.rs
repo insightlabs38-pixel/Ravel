@@ -120,7 +120,7 @@ impl LocalRemote {
         Ok(receipt)
     }
     pub fn clone_to(&self, branch: &BranchName, into: &Path) -> io::Result<BundleReceipt> {
-        self.clone_with(branch, into, || {})
+        self.clone_with(branch, into, || {}, || {})
     }
 
     fn clone_with(
@@ -128,13 +128,10 @@ impl LocalRemote {
         branch: &BranchName,
         into: &Path,
         before_ref: impl FnOnce(),
+        before_visible: impl FnOnce(),
     ) -> io::Result<BundleReceipt> {
         let tip = self.tip(branch)?;
-        let parent = into
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        let scratch = tempfile::tempdir_in(parent)?;
+        let scratch = clone_stage(into)?;
         let native = scratch.path().join("native");
         fs::create_dir(&native)?;
         let mut receipt = None;
@@ -147,7 +144,7 @@ impl LocalRemote {
             before_ref();
             bundle::publish(repo, &"main".parse().map_err(io::Error::other)?, None, tip)
         })?;
-        materialize_verified_clone(&repo, tip, into)?;
+        publish_complete_clone(&repo, tip, &scratch, into, before_visible)?;
         receipt.ok_or_else(|| invalid("clone completed without a transfer receipt"))
     }
     #[cfg(unix)]
@@ -211,6 +208,46 @@ impl LocalRemote {
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "remote branch does not exist"))
     }
 }
+pub(crate) fn clone_stage(into: &Path) -> io::Result<tempfile::TempDir> {
+    tempfile::Builder::new()
+        .prefix(".ravel-clone-")
+        .tempdir_in(clone_parent(into))
+}
+
+fn clone_parent(into: &Path) -> &Path {
+    into.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
+pub(crate) fn publish_complete_clone(
+    repo: &Repository,
+    tip: ObjectId,
+    scratch: &tempfile::TempDir,
+    into: &Path,
+    before_visible: impl FnOnce(),
+) -> io::Result<()> {
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    {
+        let prepared = scratch.path().join("verified-checkout");
+        materialize_verified_clone(repo, tip, &prepared)?;
+        before_visible();
+        crate::io::move_directory_new(&prepared, into)?;
+        #[cfg(unix)]
+        {
+            fs::File::open(scratch.path())?.sync_all()?;
+            fs::File::open(clone_parent(into))?.sync_all()?;
+        }
+        Ok(())
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    {
+        let _ = scratch;
+        before_visible();
+        materialize_verified_clone(repo, tip, into)
+    }
+}
+
 pub(crate) fn materialize_verified_clone(
     repo: &Repository,
     tip: ObjectId,
@@ -364,9 +401,20 @@ mod transfer_interruption_tests {
         let into = std::env::var_os("RAVEL_LOCAL_CLONE_CUT_OUTPUT").unwrap();
         let remote = LocalRemote::open(Path::new(&remote)).unwrap();
         remote
-            .clone_with(&"main".parse().unwrap(), Path::new(&into), || {
-                std::process::exit(86);
-            })
+            .clone_with(
+                &"main".parse().unwrap(),
+                Path::new(&into),
+                || {
+                    if std::env::var_os("RAVEL_LOCAL_FINAL_CLONE_CUT").is_none() {
+                        std::process::exit(86);
+                    }
+                },
+                || {
+                    if std::env::var_os("RAVEL_LOCAL_FINAL_CLONE_CUT").is_some() {
+                        std::process::exit(87);
+                    }
+                },
+            )
             .unwrap();
         panic!("did not reach provisional local clone boundary");
     }
@@ -408,5 +456,80 @@ mod transfer_interruption_tests {
             b"exact clone source"
         );
         fresh.verify(true).unwrap();
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[test]
+    fn fully_prepared_clone_is_hidden_until_no_replace_publication() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("source");
+        fs::create_dir(&source).unwrap();
+        let repo = Repository::initialize(&source).unwrap();
+        let payload = b"native bytes with \0 and \xff";
+        let head = commit(&repo, "file", payload);
+        let remote_path = tmp.path().join("remote");
+        let remote = LocalRemote::initialize(&remote_path).unwrap();
+        let branch = "main".parse().unwrap();
+        remote
+            .push(&repo, &Revision::Commit(head), &branch, None)
+            .unwrap();
+        let output = tmp.path().join("fresh");
+
+        let cut = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "local_remote::transfer_interruption_tests::local_clone_child",
+            ])
+            .env("RAVEL_LOCAL_CLONE_CUT_REMOTE", &remote_path)
+            .env("RAVEL_LOCAL_CLONE_CUT_OUTPUT", &output)
+            .env("RAVEL_LOCAL_FINAL_CLONE_CUT", "1")
+            .status()
+            .unwrap();
+        assert_eq!(cut.code(), Some(87));
+        assert!(!output.exists());
+        let prepared = fs::read_dir(tmp.path())
+            .unwrap()
+            .map(|item| item.unwrap().path())
+            .find(|path| {
+                path.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with(".ravel-clone-")
+            })
+            .unwrap()
+            .join("verified-checkout");
+        assert_eq!(fs::read(prepared.join("file")).unwrap(), payload);
+        Repository::open(&prepared).unwrap().verify(true).unwrap();
+
+        let late = remote
+            .clone_with(
+                &branch,
+                &output,
+                || {},
+                || {
+                    assert!(!output.exists());
+                    fs::create_dir(&output).unwrap();
+                },
+            )
+            .unwrap_err();
+        assert!(
+            matches!(
+                late.kind(),
+                io::ErrorKind::AlreadyExists | io::ErrorKind::PermissionDenied
+            ),
+            "{late}"
+        );
+        assert_eq!(fs::read_dir(&output).unwrap().count(), 0);
+        fs::remove_dir(&output).unwrap();
+        assert_eq!(
+            remote.clone_to(&branch, &output).unwrap().commit,
+            head.to_string()
+        );
+        assert_eq!(fs::read(output.join("file")).unwrap(), payload);
+        let clone = Repository::open(&output).unwrap();
+        assert_eq!(clone.read_branch(&branch).unwrap(), Some(head));
+        assert_ne!(clone.info().id, repo.info().id);
+        clone.verify(true).unwrap();
+        assert_eq!(remote.branches().unwrap(), vec![(branch, head)]);
     }
 }

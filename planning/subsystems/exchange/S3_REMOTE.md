@@ -43,3 +43,9 @@ initial 64.5 MiB payload and 524,506 for a one-byte edit within the last part
 zero bytes, an incremental fetch retained the old checked-out branch, and both
 fresh and incremental local repositories passed deep verification. This is an
 upload-volume result, not a claim that push skips reading unchanged parts.
+
+A standalone remote clone uses the same final-directory publication as a
+filesystem clone: after native verification and checkout preparation, Linux,
+macOS and Windows publish the directory by a no-replace move on the same volume.
+The working tree and repository metadata become visible together; a late
+occupant stays untouched. This covers interrupted processes, not power loss.
