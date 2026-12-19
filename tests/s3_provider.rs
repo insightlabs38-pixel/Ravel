@@ -314,3 +314,149 @@ fn wide_push_round_trips_multiple_batches_and_exact_incremental_content() {
     }
     Repository::open(&restored).unwrap().verify(true).unwrap();
 }
+
+#[test]
+#[ignore = "requires an isolated S3-compatible fixture bucket"]
+fn project_bank_exceeds_archive_cap_and_updates_only_changed_objects_on_real_provider() {
+    use ravel::{
+        project::{ComponentSpec, Project},
+        snapshots::SnapshotSelector,
+    };
+    use std::{collections::BTreeMap, time::Instant};
+    let endpoint = std::env::var("RAVEL_S3_TEST_ENDPOINT").unwrap();
+    let bucket = std::env::var("RAVEL_S3_TEST_BUCKET").unwrap();
+    let prefix = format!("ravel-project-large/{}", uuid::Uuid::new_v4());
+    let config = S3Config {
+        endpoint: &endpoint,
+        bucket: &bucket,
+        region: "us-east-1",
+        prefix: &prefix,
+    };
+    let remote = S3Remote::initialize(&config).unwrap();
+    let t = tempfile::tempdir().unwrap();
+    let work = t.path().join("component");
+    fs::create_dir(&work).unwrap();
+    let repo = Repository::initialize(&work).unwrap();
+    let branch = "main".parse().unwrap();
+    let author = || Identity {
+        name: b"Fixture".to_vec(),
+        email: b"fixture@example.test".to_vec(),
+        seconds: 1,
+        offset_minutes: 0,
+    };
+    const FILE_SIZE: usize = 12 << 20;
+    for index in 0..6u8 {
+        fs::write(
+            work.join(format!("part-{index}")),
+            vec![b'A' + index; FILE_SIZE],
+        )
+        .unwrap();
+    }
+    repo.stage_files(
+        (0..6)
+            .map(|n| format!("part-{n}").parse().unwrap())
+            .collect(),
+    )
+    .unwrap();
+    repo.commit_staged(&branch, author(), b"seventy-two mebibytes".to_vec())
+        .unwrap();
+    let root = t.path().join("project");
+    fs::create_dir(&root).unwrap();
+    let project = Project::initialize(&root, "oversized").unwrap();
+    project
+        .add_component(
+            &repo,
+            ComponentSpec {
+                name: "data".into(),
+                mount: "data".into(),
+                role: "source".into(),
+                requires: vec![],
+            },
+        )
+        .unwrap();
+    let first = project
+        .prepare_snapshot(&branch, None, &BTreeMap::new())
+        .unwrap();
+    let first = project.resume_snapshot(first.operation).unwrap();
+    let began = Instant::now();
+    let base = remote
+        .push_project(&project, &SnapshotSelector::Id(first.id), &branch, None)
+        .unwrap();
+    let initial = base.object_transfer.unwrap();
+    assert!(initial.copied_bytes > (64 << 20));
+    assert_eq!(initial.copied_records, 8);
+    assert_eq!(initial.provider_object_read_bytes, initial.copied_bytes);
+    let initial_ms = began.elapsed().as_millis();
+
+    fs::write(
+        work.join("update"),
+        b"only this object is new after the initial large push",
+    )
+    .unwrap();
+    repo.stage_files(vec!["update".parse().unwrap()]).unwrap();
+    repo.commit_staged(&branch, author(), b"small increment".to_vec())
+        .unwrap();
+    let next = project
+        .prepare_snapshot(
+            &branch,
+            Some(first.id),
+            &BTreeMap::from([("data".into(), Revision::Current)]),
+        )
+        .unwrap();
+    let next = project.resume_snapshot(next.operation).unwrap();
+    let began = Instant::now();
+    let update = remote
+        .push_project(
+            &project,
+            &SnapshotSelector::Id(next.id),
+            &branch,
+            Some(first.id),
+        )
+        .unwrap();
+    let incremental = update.object_transfer.unwrap();
+    assert_eq!(incremental.copied_records, 3);
+    assert_eq!(incremental.verified_reused_records, 8);
+    assert_eq!(incremental.provider_head_reuses, 8);
+    assert!(incremental.copied_bytes < 4096);
+    assert_eq!(
+        incremental.provider_object_read_bytes,
+        incremental.copied_bytes
+    );
+    let increment_ms = began.elapsed().as_millis();
+    println!(
+        "project bank: initial {initial_ms}ms {} bytes uploaded and verified; incremental {increment_ms}ms {} bytes uploaded/{} read back/{} prior versions",
+        initial.copied_bytes,
+        incremental.copied_bytes,
+        incremental.provider_object_read_bytes,
+        incremental.provider_head_reuses
+    );
+
+    fs::rename(&work, t.path().join("original-is-offline")).unwrap();
+    let converted = t.path().join("downloaded");
+    let reference = "incoming".parse().unwrap();
+    let release = remote
+        .clone_project(project.info().id, &branch, &converted, &reference)
+        .unwrap();
+    assert_eq!(release.snapshot, next.id.to_string());
+    let restored = Project::open(&converted).unwrap();
+    let files = t.path().join("new-files");
+    restored
+        .materialize_snapshot(&SnapshotSelector::Id(next.id), &files)
+        .unwrap();
+    for index in 0..6u8 {
+        let bytes = fs::read(files.join(format!("data/part-{index}"))).unwrap();
+        assert_eq!(bytes.len(), FILE_SIZE);
+        assert!(bytes.iter().all(|b| *b == b'A' + index));
+    }
+    assert_eq!(
+        fs::read(files.join("data/update")).unwrap(),
+        b"only this object is new after the initial large push"
+    );
+    assert_eq!(
+        restored
+            .resolve_snapshot(&SnapshotSelector::Id(first.id))
+            .unwrap()
+            .id,
+        first.id
+    );
+}

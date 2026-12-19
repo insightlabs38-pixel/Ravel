@@ -21,6 +21,8 @@ use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, fs, io, path::Path, time::Duration};
 use uuid::Uuid;
 
+mod project_bank;
+
 const MAX_OBJECT: usize = 64 << 20;
 const MAX_TOTAL: u64 = 2 << 30;
 const MAX_COUNT: usize = 1_000_000;
@@ -65,7 +67,10 @@ struct ProjectRef {
     generation: Uuid,
     project: Uuid,
     snapshot: String,
-    bundle: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    bundle: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    bank: Option<String>,
 }
 struct RemoteRef {
     record: RefRecord,
@@ -533,92 +538,36 @@ impl S3Remote {
         ))
     }
 
-    pub fn push_project(
+    #[cfg(test)]
+    fn push_project_archive(
         &self,
         project: &Project,
         source: &SnapshotSelector,
         branch: &BranchName,
-        expected: Option<ObjectId>,
-    ) -> io::Result<ProjectExchangeReceipt> {
-        let id = project.info().id;
-        let old = self.read_project_ref(id, branch)?;
-        let previous = old
-            .as_ref()
-            .map(|(r, _)| r.snapshot.parse::<ObjectId>().map_err(io::Error::other))
-            .transpose()?;
-        if previous != expected {
-            return Err(stale("S3 Project ref does not match the expected Snapshot"));
-        }
-        let target = project.resolve_snapshot(source)?;
-        if let Some(base) = expected {
-            let (history, _, _) = project.exchange_selection(&SnapshotSelector::Id(target.id))?;
-            if !history.iter().any(|snapshot| snapshot.id == base) {
-                return Err(stale(
-                    "S3 Project publish requires a fast-forward of exact Snapshot ancestry",
-                ));
-            }
-        }
+    ) -> io::Result<()> {
+        let snapshot = project.resolve_snapshot(source)?.id;
         let scratch = tempfile::tempdir()?;
-        let bundle = scratch.path().join("project.bundle");
-        let receipt = project.write_snapshot_bundle(&SnapshotSelector::Id(target.id), &bundle)?;
-        let payload = crate::io::read_bounded(fs::File::open(&bundle)?, MAX_OBJECT as u64)?;
-        let archive = blob_id(&payload);
-        let key = self.transport.key(&format!("project-bundles/{archive}"))?;
-        let new_head = previous != Some(target.id);
-        if !new_head
-            && old
-                .as_ref()
-                .is_some_and(|(row, _)| row.bundle != archive.to_string())
-        {
-            return Err(invalid(
-                "S3 Project ref does not name the deterministic local archive",
-            ));
-        }
-        if new_head {
-            self.transport.require_conditional_puts()?;
-        }
-        let got = self.transport.get(&key, MAX_OBJECT)?;
-        match got {
-            Some(data) if data.bytes == payload => {}
-            Some(_) => {
-                return Err(invalid(
-                    "existing S3 Project bundle differs from its content identity",
-                ));
-            }
-            None if !new_head => return Err(invalid("S3 Project ref has no verified bundle")),
-            None => {
-                match self.transport.put(&key, payload, PutMode::Create) {
-                    Ok(()) => {}
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
-                    Err(e) => return Err(e),
-                }
-                let verified = self
-                    .transport
-                    .get(&key, MAX_OBJECT)?
-                    .ok_or_else(|| missing("S3 Project bundle disappeared before publication"))?;
-                if blob_id(&verified.bytes) != archive {
-                    return Err(invalid("S3 Project bundle did not round-trip exactly"));
-                }
-            }
-        }
-        if new_head {
-            let mode = match old {
-                Some((_, version)) if version.e_tag.is_some() => PutMode::Update(version),
-                Some(_) => return Err(invalid("S3 Project ref has no ETag for compare-and-swap")),
-                None => PutMode::Create,
-            };
-            let key = self
-                .transport
-                .key(&format!("projects/{id}/refs/{}", branch.as_str()))?;
-            let record = ProjectRef {
+        let path = scratch.path().join("legacy.bundle");
+        project.write_snapshot_bundle(&SnapshotSelector::Id(snapshot), &path)?;
+        let data = crate::io::read_bounded(fs::File::open(path)?, MAX_OBJECT as u64)?;
+        let digest = blob_id(&data);
+        let key = self.transport.key(&format!("project-bundles/{digest}"))?;
+        self.transport.put(&key, data, PutMode::Create)?;
+        let id = project.info().id;
+        let key = self
+            .transport
+            .key(&format!("projects/{id}/refs/{}", branch.as_str()))?;
+        self.transport.put(
+            &key,
+            encode(&ProjectRef {
                 generation: Uuid::new_v4(),
                 project: id,
-                snapshot: target.id.to_string(),
-                bundle: archive.to_string(),
-            };
-            self.transport.put(&key, encode(&record)?, mode)?;
-        }
-        Ok(receipt)
+                snapshot: snapshot.to_string(),
+                bundle: Some(digest.to_string()),
+                bank: None,
+            })?,
+            PutMode::Create,
+        )
     }
 
     pub fn clone_project(
@@ -631,8 +580,22 @@ impl S3Remote {
         let (row, _) = self
             .read_project_ref(project, branch)?
             .ok_or_else(|| missing("S3 Project ref does not exist"))?;
-        let bundle: ObjectId = row.bundle.parse().map_err(io::Error::other)?;
         let snapshot: ObjectId = row.snapshot.parse().map_err(io::Error::other)?;
+        if let Some(bank) = &row.bank {
+            return self.restore_project_object_bank(
+                bank.parse().map_err(io::Error::other)?,
+                project,
+                snapshot,
+                into,
+                reference,
+            );
+        }
+        let bundle: ObjectId = row
+            .bundle
+            .as_deref()
+            .ok_or_else(|| invalid("missing S3 Project archive"))?
+            .parse()
+            .map_err(io::Error::other)?;
         let key = self.transport.key(&format!("project-bundles/{bundle}"))?;
         let bytes = self
             .transport
@@ -663,7 +626,10 @@ impl S3Remote {
         if row.project != project
             || row.generation.is_nil()
             || row.snapshot.parse::<ObjectId>().is_err()
-            || row.bundle.parse::<ObjectId>().is_err()
+            || !match (&row.bundle, &row.bank) {
+                (Some(id), None) | (None, Some(id)) => id.parse::<ObjectId>().is_ok(),
+                _ => false,
+            }
         {
             return Err(invalid("invalid S3 Project ref record"));
         }
@@ -1087,7 +1053,7 @@ mod tests {
             .unwrap();
         let first = project.resume_snapshot(first.operation).unwrap();
         remote
-            .push_project(&project, &SnapshotSelector::Id(first.id), &branch, None)
+            .push_project_archive(&project, &SnapshotSelector::Id(first.id), &branch)
             .unwrap();
         let (mut row, _) = remote
             .read_project_ref(project.info().id, &branch)
@@ -1115,6 +1081,285 @@ mod tests {
                 .is_err()
         );
         assert!(!destination.exists());
+    }
+
+    #[test]
+    fn s3_project_object_bank_reuses_verified_versions_and_refuses_missing_retained_records() {
+        let t = tempfile::tempdir().unwrap();
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let remote = S3Remote::create(transport(&store)).unwrap();
+        let a = new_repo(t.path(), "source-a");
+        let b = new_repo(t.path(), "source-b");
+        let branch: BranchName = "main".parse().unwrap();
+        let retained = b"same canonical content in independent components";
+        assert_eq!(commit(&a, retained), commit(&b, retained));
+        let root = t.path().join("project");
+        fs::create_dir(&root).unwrap();
+        let project = Project::initialize(&root, "bank").unwrap();
+        for (name, repo) in [("alpha", &a), ("beta", &b)] {
+            project
+                .add_component(
+                    repo,
+                    crate::project::ComponentSpec {
+                        name: name.into(),
+                        mount: name.into(),
+                        role: "source".into(),
+                        requires: vec![],
+                    },
+                )
+                .unwrap();
+        }
+        let first = project
+            .prepare_snapshot(&branch, None, &BTreeMap::new())
+            .unwrap();
+        let first = project.resume_snapshot(first.operation).unwrap();
+        let base = remote
+            .push_project(&project, &SnapshotSelector::Id(first.id), &branch, None)
+            .unwrap();
+        let receipt = base.object_transfer.unwrap();
+        assert_eq!(base.objects, 6);
+        assert_eq!(receipt.copied_records, 3);
+        assert_eq!(receipt.provider_object_read_bytes, receipt.copied_bytes);
+
+        let second_bytes = b"alpha changed independently";
+        commit(&a, second_bytes);
+        let second = project
+            .prepare_snapshot(
+                &branch,
+                Some(first.id),
+                &BTreeMap::from([("alpha".into(), Revision::Current)]),
+            )
+            .unwrap();
+        let second = project.resume_snapshot(second.operation).unwrap();
+        let transfer = remote
+            .push_project(
+                &project,
+                &SnapshotSelector::Id(second.id),
+                &branch,
+                Some(first.id),
+            )
+            .unwrap();
+        let counts = transfer.object_transfer.unwrap();
+        assert_eq!(counts.copied_records, 3);
+        assert_eq!(counts.verified_reused_records, 3);
+        assert_eq!(counts.provider_head_reuses, 3);
+        assert_eq!(counts.provider_object_read_bytes, counts.copied_bytes);
+        let earlier = remote
+            .read_project_ref(project.info().id, &branch)
+            .unwrap()
+            .unwrap()
+            .0;
+        let repeat = remote
+            .push_project(
+                &project,
+                &SnapshotSelector::Id(second.id),
+                &branch,
+                Some(second.id),
+            )
+            .unwrap();
+        let repeat = repeat.object_transfer.unwrap();
+        assert_eq!(repeat.provider_head_reuses, 6);
+        assert_eq!(repeat.copied_bytes, 0);
+        assert_eq!(repeat.provider_object_read_bytes, 0);
+        assert_eq!(
+            remote
+                .read_project_ref(project.info().id, &branch)
+                .unwrap()
+                .unwrap()
+                .0
+                .generation,
+            earlier.generation
+        );
+
+        let replica_path = t.path().join("replica");
+        remote
+            .clone_project(
+                project.info().id,
+                &branch,
+                &replica_path,
+                &"incoming".parse().unwrap(),
+            )
+            .unwrap();
+        let replica = Project::open(&replica_path).unwrap();
+        let files = t.path().join("files");
+        replica
+            .materialize_snapshot(&SnapshotSelector::Id(second.id), &files)
+            .unwrap();
+        assert_eq!(fs::read(files.join("alpha/note")).unwrap(), second_bytes);
+        assert_eq!(fs::read(files.join("beta/note")).unwrap(), retained);
+        assert_eq!(
+            replica.snapshot_ref(&"incoming".parse().unwrap()).unwrap(),
+            Some(second.id)
+        );
+
+        commit(&a, b"pending third");
+        let third = project
+            .prepare_snapshot(
+                &branch,
+                Some(second.id),
+                &BTreeMap::from([("alpha".into(), Revision::Current)]),
+            )
+            .unwrap();
+        let third = project.resume_snapshot(third.operation).unwrap();
+        let path = remote
+            .transport
+            .key(&format!("objects/{}", blob_id(retained)))
+            .unwrap();
+        remote
+            .transport
+            .runtime
+            .block_on(store.delete(&path))
+            .unwrap();
+        let rejected = remote.push_project(
+            &project,
+            &SnapshotSelector::Id(third.id),
+            &branch,
+            Some(second.id),
+        );
+        assert!(rejected.is_err());
+        assert_eq!(
+            remote
+                .read_project_ref(project.info().id, &branch)
+                .unwrap()
+                .unwrap()
+                .0
+                .snapshot,
+            second.id.to_string()
+        );
+        let rejected_path = t.path().join("lost-retained");
+        assert!(
+            remote
+                .clone_project(project.info().id, &branch, &rejected_path, &branch)
+                .is_err()
+        );
+        assert!(!rejected_path.exists());
+
+        remote
+            .transport
+            .put(&path, retained.to_vec(), PutMode::Create)
+            .unwrap();
+        let resumed = remote
+            .push_project(
+                &project,
+                &SnapshotSelector::Id(third.id),
+                &branch,
+                Some(second.id),
+            )
+            .unwrap();
+        assert_eq!(resumed.snapshot, third.id.to_string());
+        // The re-created object has a new provider generation: compare the
+        // actual bytes instead of silently applying the stale witness.
+        let resumed = resumed.object_transfer.unwrap();
+        assert!(resumed.provider_object_read_bytes >= retained.len() as u64);
+    }
+
+    #[test]
+    fn s3_project_legacy_head_migrates_at_exact_snapshot_and_stale_publish_preserves_ref() {
+        let t = tempfile::tempdir().unwrap();
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let remote = S3Remote::create(transport(&store)).unwrap();
+        let branch: BranchName = "main".parse().unwrap();
+        let repo = new_repo(t.path(), "component");
+        commit(&repo, b"legacy contents");
+        let root = t.path().join("legacy");
+        fs::create_dir(&root).unwrap();
+        let project = Project::initialize(&root, "legacy").unwrap();
+        project
+            .add_component(
+                &repo,
+                crate::project::ComponentSpec {
+                    name: "app".into(),
+                    mount: "app".into(),
+                    role: "source".into(),
+                    requires: vec![],
+                },
+            )
+            .unwrap();
+        let selection = project
+            .prepare_snapshot(&branch, None, &BTreeMap::new())
+            .unwrap();
+        let first = project.resume_snapshot(selection.operation).unwrap();
+        remote
+            .push_project_archive(&project, &SnapshotSelector::Id(first.id), &branch)
+            .unwrap();
+        let legacy = remote
+            .read_project_ref(project.info().id, &branch)
+            .unwrap()
+            .unwrap()
+            .0;
+        assert!(legacy.bundle.is_some() && legacy.bank.is_none());
+        let historic = t.path().join("legacy-restored");
+        remote
+            .clone_project(project.info().id, &branch, &historic, &branch)
+            .unwrap();
+
+        let newer = remote
+            .push_project(
+                &project,
+                &SnapshotSelector::Id(first.id),
+                &branch,
+                Some(first.id),
+            )
+            .unwrap();
+        assert_eq!(newer.snapshot, first.id.to_string());
+        let bank = remote
+            .read_project_ref(project.info().id, &branch)
+            .unwrap()
+            .unwrap()
+            .0;
+        assert!(bank.bundle.is_none() && bank.bank.is_some());
+        assert_ne!(bank.generation, legacy.generation);
+        commit(&repo, b"post-migration");
+        let second = project
+            .prepare_snapshot(
+                &branch,
+                Some(first.id),
+                &BTreeMap::from([("app".into(), Revision::Current)]),
+            )
+            .unwrap();
+        let second = project.resume_snapshot(second.operation).unwrap();
+
+        let interrupted = remote.push_project_bank_with(
+            &project,
+            &SnapshotSelector::Id(second.id),
+            &branch,
+            Some(first.id),
+            || {
+                let (mut current, observed) = remote
+                    .read_project_ref(project.info().id, &branch)
+                    .unwrap()
+                    .unwrap();
+                current.generation = Uuid::new_v4();
+                let key = remote
+                    .transport
+                    .key(&format!("projects/{}/refs/main", project.info().id))
+                    .unwrap();
+                remote
+                    .transport
+                    .put(&key, encode(&current).unwrap(), PutMode::Update(observed))
+                    .unwrap();
+            },
+        );
+        assert_eq!(interrupted.unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(
+            remote
+                .read_project_ref(project.info().id, &branch)
+                .unwrap()
+                .unwrap()
+                .0
+                .snapshot,
+            first.id.to_string()
+        );
+        let retried = remote
+            .push_project(
+                &project,
+                &SnapshotSelector::Id(second.id),
+                &branch,
+                Some(first.id),
+            )
+            .unwrap();
+        assert_eq!(retried.snapshot, second.id.to_string());
+        assert_eq!(retried.object_transfer.unwrap().copied_records, 0);
     }
 
     #[test]

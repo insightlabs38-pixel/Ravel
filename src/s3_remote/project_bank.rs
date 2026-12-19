@@ -1,0 +1,570 @@
+//! Versioned content-addressed Project S3 transfer without an archive-sized object.
+use super::*;
+use crate::project_exchange::{
+    ProjectObjectTransfer, restore_project_bank_checked, verify_project_bank_header,
+};
+
+const MAX_BANK_OBJECTS: usize = 131_072;
+const MAX_WITNESS: usize = 1024;
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Descriptor {
+    schema: u8,
+    project: Uuid,
+    snapshot: String,
+    header: String,
+    records: Vec<BankRecord>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct BankRecord {
+    id: String,
+    kind: u8,
+    bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    etag: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    version: Option<String>,
+}
+
+enum Confirmation {
+    Uploaded,
+    ComparedBytes,
+    PriorVersion,
+}
+
+struct Pending {
+    id: ObjectId,
+    kind: Kind,
+    data: Vec<u8>,
+    key: Key,
+    previous: Option<BankRecord>,
+}
+
+impl Descriptor {
+    fn inventory(&self, project: Uuid, snapshot: ObjectId) -> io::Result<BTreeMap<ObjectId, Kind>> {
+        if self.schema != 1
+            || self.project != project
+            || self.snapshot != snapshot.to_string()
+            || self.header.is_empty()
+            || self.header.len() > crate::project_exchange::MAX_HEADER
+            || self.records.len() > MAX_BANK_OBJECTS
+        {
+            return Err(invalid(
+                "S3 Project object descriptor identity or limits differ",
+            ));
+        }
+        let mut records = BTreeMap::new();
+        let mut previous = None;
+        let mut bytes = 0u64;
+        for row in &self.records {
+            let id: ObjectId = row.id.parse().map_err(io::Error::other)?;
+            let kind = Kind::try_from(row.kind).map_err(io::Error::other)?;
+            if !matches!(kind, Kind::Blob | Kind::Tree | Kind::Commit)
+                || previous.is_some_and(|old| old >= id)
+                || row.bytes > MAX_OBJECT as u64
+                || row
+                    .etag
+                    .as_ref()
+                    .is_some_and(|value| value.is_empty() || value.len() > MAX_WITNESS)
+                || row
+                    .version
+                    .as_ref()
+                    .is_some_and(|value| value.is_empty() || value.len() > MAX_WITNESS)
+            {
+                return Err(invalid("invalid S3 Project object descriptor row"));
+            }
+            budget(&mut bytes, row.bytes as usize)?;
+            records.insert(id, kind);
+            previous = Some(id);
+        }
+        Ok(records)
+    }
+}
+
+impl S3Remote {
+    pub fn push_project(
+        &self,
+        project: &Project,
+        source: &SnapshotSelector,
+        branch: &BranchName,
+        expected: Option<ObjectId>,
+    ) -> io::Result<ProjectExchangeReceipt> {
+        self.push_project_bank_with(project, source, branch, expected, || {})
+    }
+
+    pub(super) fn push_project_bank_with(
+        &self,
+        project: &Project,
+        source: &SnapshotSelector,
+        branch: &BranchName,
+        expected: Option<ObjectId>,
+        before_publish: impl FnOnce(),
+    ) -> io::Result<ProjectExchangeReceipt> {
+        let project_id = project.info().id;
+        let old = self.read_project_ref(project_id, branch)?;
+        let previous = old
+            .as_ref()
+            .map(|(row, _)| row.snapshot.parse::<ObjectId>())
+            .transpose()
+            .map_err(io::Error::other)?;
+        if previous != expected {
+            return Err(stale("S3 Project ref does not match the expected Snapshot"));
+        }
+        let target = project.resolve_snapshot(source)?.id;
+        let plan = project.plan_remote_object_bank(target, expected)?;
+        let mut receipt = plan.receipt;
+        let mut earlier = BTreeMap::new();
+        let mut previous_header = None;
+        if let Some((row, _)) = &old {
+            if let Some(bank) = &row.bank {
+                let base = previous
+                    .ok_or_else(|| invalid("S3 Project bank reference lost its Snapshot"))?;
+                let descriptor = self.read_bank_descriptor(
+                    bank.parse().map_err(io::Error::other)?,
+                    project_id,
+                    base,
+                )?;
+                previous_header = Some(descriptor.header);
+                for record in descriptor.records {
+                    earlier.insert(
+                        record.id.parse::<ObjectId>().map_err(io::Error::other)?,
+                        record,
+                    );
+                }
+            } else if let Some(bundle) = &row.bundle {
+                // Migration never treats a stray or unreadable v1 pointer as
+                // an authority record for the new representation.
+                let id: ObjectId = bundle.parse().map_err(io::Error::other)?;
+                let key = self.transport.key(&format!("project-bundles/{id}"))?;
+                let archive = self
+                    .transport
+                    .get(&key, MAX_OBJECT)?
+                    .ok_or_else(|| missing("legacy S3 Project archive is missing"))?;
+                if blob_id(&archive.bytes) != id {
+                    return Err(invalid("legacy S3 Project archive digest changed"));
+                }
+                // Do not migrate a valid but differently bound archive.
+                let scratch = tempfile::tempdir()?;
+                let file = scratch.path().join("legacy.bundle");
+                fs::write(&file, archive.bytes)?;
+                restore_bound_snapshot(
+                    &file,
+                    &scratch.path().join("verified"),
+                    branch,
+                    project_id,
+                    previous.ok_or_else(|| invalid("legacy S3 ref lacks its Snapshot"))?,
+                )?;
+            }
+        }
+        let reconcile = previous == Some(target) && previous_header.is_some();
+        let mode = match old {
+            Some((_, version)) if version.e_tag.is_some() => PutMode::Update(version),
+            Some(_) => return Err(invalid("S3 Project ref has no ETag for compare-and-swap")),
+            None => PutMode::Create,
+        };
+        if !reconcile {
+            self.transport.require_conditional_puts()?;
+        }
+        let header = String::from_utf8(plan.header).map_err(io::Error::other)?;
+        if reconcile && previous_header.as_deref() != Some(header.as_str()) {
+            return Err(invalid(
+                "S3 Project bank does not name the exact local Snapshot header",
+            ));
+        }
+
+        let mut pending = Vec::new();
+        let mut pending_bytes = 0usize;
+        let mut seen: BTreeMap<ObjectId, (Kind, usize)> = BTreeMap::new();
+        let mut admitted = BTreeMap::new();
+        let mut transferred = ProjectObjectTransfer::default();
+        for group in plan.groups {
+            for (id, kind) in group.records {
+                if let Some(&(prior_kind, len)) = seen.get(&id) {
+                    if prior_kind != kind {
+                        return Err(invalid("Project bank uses one ID as multiple kinds"));
+                    }
+                    budget(&mut receipt.object_bytes, len)?;
+                    continue;
+                }
+                if seen.len() == MAX_BANK_OBJECTS {
+                    return Err(invalid("S3 Project inventory exceeds record limit"));
+                }
+                let previous = earlier.get(&id).cloned();
+                if reconcile && previous.is_none() {
+                    return Err(invalid("S3 Project ref lacks a required inventory row"));
+                }
+                let data = encode_object(&group.source, id, kind)?;
+                let len = data.len();
+                budget(&mut receipt.object_bytes, len)?;
+                if !pending.is_empty()
+                    && (pending.len() == TRANSFER_BATCH_OBJECTS
+                        || pending_bytes + len > TRANSFER_BATCH_BYTES)
+                {
+                    self.confirm_project_records(
+                        std::mem::take(&mut pending),
+                        &mut admitted,
+                        &mut transferred,
+                    )?;
+                    pending_bytes = 0;
+                }
+                let key = self.transport.key(&format!("objects/{id}"))?;
+                pending.push(Pending {
+                    id,
+                    kind,
+                    data,
+                    key,
+                    previous,
+                });
+                pending_bytes += len;
+                seen.insert(id, (kind, len));
+            }
+        }
+        self.confirm_project_records(pending, &mut admitted, &mut transferred)?;
+        if reconcile && admitted.len() != earlier.len() {
+            return Err(invalid(
+                "S3 Project bank lists objects outside the local exact closure",
+            ));
+        }
+        receipt.object_transfer = Some(transferred);
+        if !reconcile {
+            let descriptor = Descriptor {
+                schema: 1,
+                project: project_id,
+                snapshot: target.to_string(),
+                header,
+                records: admitted.into_values().collect(),
+            };
+            let payload = encode(&descriptor)?;
+            if payload.len() > MAX_OBJECT {
+                return Err(invalid("S3 Project descriptor exceeds control byte limit"));
+            }
+            let bank = blob_id(&payload);
+            let key = self
+                .transport
+                .key(&format!("project-object-banks/{bank}"))?;
+            self.transport.confirm_batch(vec![(key, payload)], false)?;
+            let pointer = self
+                .transport
+                .key(&format!("projects/{project_id}/refs/{}", branch.as_str()))?;
+            let row = ProjectRef {
+                generation: Uuid::new_v4(),
+                project: project_id,
+                snapshot: target.to_string(),
+                bundle: None,
+                bank: Some(bank.to_string()),
+            };
+            before_publish();
+            self.transport.put(&pointer, encode(&row)?, mode)?;
+        }
+        Ok(receipt)
+    }
+
+    fn confirm_project_records(
+        &self,
+        pending: Vec<Pending>,
+        admitted: &mut BTreeMap<ObjectId, BankRecord>,
+        receipt: &mut ProjectObjectTransfer,
+    ) -> io::Result<()> {
+        let results = self
+            .transport
+            .runtime
+            .block_on(futures_util::future::join_all(
+                pending
+                    .into_iter()
+                    .map(|pending| self.confirm_project_record(pending)),
+            ));
+        for result in results {
+            let (id, row, method) = result?;
+            match method {
+                Confirmation::Uploaded => {
+                    receipt.copied_records += 1;
+                    receipt.copied_bytes += row.bytes;
+                    receipt.provider_object_read_bytes += row.bytes;
+                }
+                Confirmation::ComparedBytes => {
+                    receipt.verified_reused_records += 1;
+                    receipt.verified_reused_bytes += row.bytes;
+                    receipt.provider_object_read_bytes += row.bytes;
+                }
+                Confirmation::PriorVersion => {
+                    receipt.verified_reused_records += 1;
+                    receipt.verified_reused_bytes += row.bytes;
+                    receipt.provider_head_reuses += 1;
+                }
+            }
+            admitted.insert(id, row);
+        }
+        Ok(())
+    }
+
+    async fn confirm_project_record(
+        &self,
+        item: Pending,
+    ) -> io::Result<(ObjectId, BankRecord, Confirmation)> {
+        let Pending {
+            id,
+            kind,
+            data,
+            key,
+            previous,
+        } = item;
+        let length = data.len();
+        if let Some(old) = previous.as_ref() {
+            if old.kind != kind as u8 || old.bytes != length as u64 {
+                return Err(invalid(
+                    "prior Project object receipt differs from native identity",
+                ));
+            }
+            if old.etag.is_some() {
+                match self.transport.store.head(&key).await {
+                    Ok(meta)
+                        if meta.e_tag == old.etag
+                            && meta.version == old.version
+                            && meta.size == old.bytes =>
+                    {
+                        return Ok((id, old.clone(), Confirmation::PriorVersion));
+                    }
+                    Err(object_store::Error::NotFound { .. }) => {
+                        return Err(invalid(
+                            "prior S3 Project object receipt names a missing record",
+                        ));
+                    }
+                    _ => (), // no supported/matching witness: verify the actual data
+                }
+            }
+        }
+        let current = self.transport.get_async(&key, length).await?;
+        let (existing, written) = match current {
+            Some(existing) => (existing, false),
+            None if previous.is_some() => {
+                return Err(invalid("prior S3 Project object is missing"));
+            }
+            None => {
+                let written = match self
+                    .transport
+                    .put_async(&key, data.clone(), PutMode::Create)
+                    .await
+                {
+                    Ok(()) => true,
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => false,
+                    Err(error) => return Err(error),
+                };
+                let readback = self
+                    .transport
+                    .get_async(&key, length)
+                    .await?
+                    .ok_or_else(|| {
+                        missing("S3 Project object disappeared before exact readback")
+                    })?;
+                (readback, written)
+            }
+        };
+        if existing.bytes != data {
+            return Err(invalid(
+                "S3 Project object differs from its local verified bytes",
+            ));
+        }
+        let witness = |e: Option<String>| e.filter(|s| !s.is_empty() && s.len() <= MAX_WITNESS);
+        let row = BankRecord {
+            id: id.to_string(),
+            kind: kind as u8,
+            bytes: length as u64,
+            etag: witness(existing.version.e_tag),
+            version: witness(existing.version.version),
+        };
+        Ok((
+            id,
+            row,
+            if written {
+                Confirmation::Uploaded
+            } else {
+                Confirmation::ComparedBytes
+            },
+        ))
+    }
+
+    fn read_bank_descriptor(
+        &self,
+        bank: ObjectId,
+        project: Uuid,
+        snapshot: ObjectId,
+    ) -> io::Result<Descriptor> {
+        let key = self
+            .transport
+            .key(&format!("project-object-banks/{bank}"))?;
+        let raw = self
+            .transport
+            .get(&key, MAX_OBJECT)?
+            .ok_or_else(|| missing("S3 Project object bank is missing"))?;
+        if blob_id(&raw.bytes) != bank {
+            return Err(invalid("S3 Project bank descriptor digest changed"));
+        }
+        let descriptor: Descriptor = decode(&raw.bytes)?;
+        descriptor.inventory(project, snapshot)?;
+        verify_project_bank_header(descriptor.header.as_bytes(), project, snapshot)?;
+        Ok(descriptor)
+    }
+
+    pub(super) fn restore_project_object_bank(
+        &self,
+        bank: ObjectId,
+        project: Uuid,
+        snapshot: ObjectId,
+        into: &Path,
+        reference: &BranchName,
+    ) -> io::Result<ProjectExchangeReceipt> {
+        match fs::symlink_metadata(into) {
+            Ok(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "S3 Project destination already exists",
+                ));
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+            Err(error) => return Err(error),
+        }
+        let descriptor = self.read_bank_descriptor(bank, project, snapshot)?;
+        let expected = descriptor.inventory(project, snapshot)?;
+        let parent = into
+            .parent()
+            .filter(|path| !path.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let temporary = tempfile::tempdir_in(parent)?;
+        let staged = crate::pool::LoosePool::open(temporary.path())?;
+        staged.populate_provisional(|population| {
+            let mut expected = descriptor.records.iter();
+            loop {
+                let mut lengths = BTreeMap::new();
+                let mut batch = Vec::new();
+                for row in expected.by_ref().take(TRANSFER_BATCH_OBJECTS) {
+                    let id = row.id.parse::<ObjectId>().map_err(io::Error::other)?;
+                    let kind = Kind::try_from(row.kind).map_err(io::Error::other)?;
+                    lengths.insert(id, row.bytes);
+                    batch.push((id, kind, self.transport.key(&format!("objects/{id}"))?));
+                }
+                if batch.is_empty() {
+                    break;
+                }
+                self.transport.fetch_objects(batch, |id, kind, data| {
+                    let actual = data.len() as u64;
+                    if lengths.get(&id).copied() != Some(actual) {
+                        return Err(invalid("S3 Project object size differs from descriptor"));
+                    }
+                    let stored = if kind == Kind::Blob {
+                        population.put_blob(data.as_slice(), actual, id)?
+                    } else {
+                        let object =
+                            MetadataObject::decode(kind, &data).map_err(io::Error::other)?;
+                        if object.canonical().map_err(io::Error::other)? != data {
+                            return Err(invalid("S3 Project metadata is not canonical"));
+                        }
+                        population.put_metadata(&object, id)?
+                    };
+                    if stored != id {
+                        return Err(invalid(
+                            "restored Project object has incorrect logical identity",
+                        ));
+                    }
+                    Ok(())
+                })?;
+            }
+            Ok(())
+        })?;
+        restore_project_bank_checked(
+            descriptor.header.as_bytes(),
+            &staged,
+            into,
+            reference,
+            project,
+            snapshot,
+            Some(&expected),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use object_store::memory::InMemory;
+
+    #[test]
+    fn an_extra_verified_object_in_an_otherwise_valid_descriptor_cannot_publish_a_clone() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("source");
+        fs::create_dir(&dir).unwrap();
+        let project = Project::initialize(&dir, "extra-record").unwrap();
+        let branch: BranchName = "main".parse().unwrap();
+        let prepared = project
+            .prepare_snapshot(&branch, None, &BTreeMap::new())
+            .unwrap();
+        let snapshot = project.resume_snapshot(prepared.operation).unwrap();
+        let remote = S3Remote::create(Transport {
+            store: Box::new(InMemory::new()),
+            runtime: tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap(),
+            prefix: Key::parse("fixtures/extra").unwrap(),
+        })
+        .unwrap();
+        remote
+            .push_project(&project, &SnapshotSelector::Id(snapshot.id), &branch, None)
+            .unwrap();
+        let (mut prior, version) = remote
+            .read_project_ref(project.info().id, &branch)
+            .unwrap()
+            .unwrap();
+        let mut descriptor = remote
+            .read_bank_descriptor(
+                prior.bank.as_deref().unwrap().parse().unwrap(),
+                project.info().id,
+                snapshot.id,
+            )
+            .unwrap();
+        let extra = b"valid native Blob, but not retained by the selected Project";
+        let id = blob_id(extra);
+        let key = remote.transport.key(&format!("objects/{id}")).unwrap();
+        remote
+            .transport
+            .put(&key, extra.to_vec(), PutMode::Create)
+            .unwrap();
+        descriptor.records.push(BankRecord {
+            id: id.to_string(),
+            kind: Kind::Blob as u8,
+            bytes: extra.len() as u64,
+            etag: None,
+            version: None,
+        });
+        let contents = encode(&descriptor).unwrap();
+        let id = blob_id(&contents);
+        let key = remote
+            .transport
+            .key(&format!("project-object-banks/{id}"))
+            .unwrap();
+        remote
+            .transport
+            .put(&key, contents, PutMode::Create)
+            .unwrap();
+        let key = remote
+            .transport
+            .key(&format!("projects/{}/refs/main", project.info().id))
+            .unwrap();
+        prior.bank = Some(id.to_string());
+        remote
+            .transport
+            .put(&key, encode(&prior).unwrap(), PutMode::Update(version))
+            .unwrap();
+        let destination = temp.path().join("must-not-publish");
+        let error = remote
+            .clone_project(project.info().id, &branch, &destination, &branch)
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("outside the exact closure"),
+            "{error}"
+        );
+        assert!(!destination.exists());
+    }
+}

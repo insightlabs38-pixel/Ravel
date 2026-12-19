@@ -51,6 +51,17 @@ pub struct ProjectObjectTransfer {
     pub copied_bytes: u64,
     pub verified_reused_records: usize,
     pub verified_reused_bytes: u64,
+    #[serde(skip_serializing_if = "zero_usize")]
+    pub provider_head_reuses: usize,
+    #[serde(skip_serializing_if = "zero_u64")]
+    pub provider_object_read_bytes: u64,
+}
+
+fn zero_u64(n: &u64) -> bool {
+    *n == 0
+}
+fn zero_usize(n: &usize) -> bool {
+    *n == 0
 }
 
 #[derive(Serialize, Deserialize)]
@@ -117,6 +128,19 @@ struct NamedRefs {
     heads: Vec<(BranchName, ObjectId)>,
 }
 
+#[cfg(feature = "s3")]
+pub(crate) struct RemoteBankPlan {
+    pub(crate) header: Vec<u8>,
+    pub(crate) groups: Vec<RemoteBankGroup>,
+    pub(crate) receipt: ProjectExchangeReceipt,
+}
+
+#[cfg(feature = "s3")]
+pub(crate) struct RemoteBankGroup {
+    pub(crate) source: Repository,
+    pub(crate) records: BTreeMap<ObjectId, Kind>,
+}
+
 impl Project {
     pub fn write_snapshot_bundle(
         &self,
@@ -131,6 +155,49 @@ impl Project {
             refs: None,
         };
         write_bundle(&input, &bindings, into)
+    }
+
+    #[cfg(feature = "s3")]
+    pub(crate) fn plan_remote_object_bank(
+        &self,
+        snapshot: ObjectId,
+        expected: Option<ObjectId>,
+    ) -> io::Result<RemoteBankPlan> {
+        let (snapshots, manifests, bindings) =
+            self.exchange_selection(&SnapshotSelector::Id(snapshot))?;
+        if expected.is_some_and(|base| !snapshots.iter().any(|candidate| candidate.id == base)) {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "S3 Project publish requires exact fast-forward Snapshot ancestry",
+            ));
+        }
+        let selection = Selection {
+            project: self.info().id,
+            snapshots,
+            manifests,
+            refs: None,
+        };
+        let header = serde_json::to_vec(&selection.header()?).map_err(io::Error::other)?;
+        if header.len() > MAX_HEADER {
+            return Err(invalid("Project bank header exceeds byte limit"));
+        }
+        let roots = selection.roots()?;
+        let mut count = 0;
+        let mut groups = Vec::with_capacity(roots.len());
+        for (repository, group) in roots {
+            let source = bound_repository(&bindings, group.component, repository)?;
+            group.verify(&source)?;
+            let roots = group.trees.keys().copied().collect::<Vec<_>>();
+            let records = bundle::closure_for_full_emission(&source, &roots)?;
+            count = budget(count, records.len())?;
+            groups.push(RemoteBankGroup { source, records });
+        }
+        let receipt = selection.receipt(groups.len(), count, 0)?;
+        Ok(RemoteBankPlan {
+            header,
+            groups,
+            receipt,
+        })
     }
 
     pub(crate) fn populate_remote_object_bank(
@@ -446,6 +513,10 @@ pub(crate) fn restore_bound_project_bank(
     project: Uuid,
     snapshot: ObjectId,
 ) -> io::Result<ProjectExchangeReceipt> {
+    restore_project_bank_checked(data, bank, into, reference, project, snapshot, None)
+}
+
+fn checked_bank_header(data: &[u8], project: Uuid, snapshot: ObjectId) -> io::Result<Selection> {
     if data.is_empty() || data.len() > MAX_HEADER {
         return Err(invalid("invalid Project bank header length"));
     }
@@ -462,11 +533,64 @@ pub(crate) fn restore_bound_project_bank(
             "Project bank header does not match the requested Snapshot",
         ));
     }
+    Ok(selection)
+}
+
+#[cfg(feature = "s3")]
+pub(crate) fn verify_project_bank_header(
+    data: &[u8],
+    project: Uuid,
+    snapshot: ObjectId,
+) -> io::Result<()> {
+    checked_bank_header(data, project, snapshot).map(|_| ())
+}
+
+pub(crate) fn restore_project_bank_checked(
+    data: &[u8],
+    bank: &crate::pool::LoosePool,
+    into: &Path,
+    reference: &BranchName,
+    project: Uuid,
+    snapshot: ObjectId,
+    expected_records: Option<&BTreeMap<ObjectId, Kind>>,
+) -> io::Result<ProjectExchangeReceipt> {
+    let selection = checked_bank_header(data, project, snapshot)?;
     let groups = selection.roots()?;
+    let mut planned = BTreeMap::new();
+    if let Some(expected) = expected_records {
+        let mut observed = BTreeSet::new();
+        let mut count = 0;
+        // Check the entire remote descriptor against logical roots before
+        // creating any destination. Reuse these verified traversal results.
+        for (&repository, group) in &groups {
+            let roots = group.trees.keys().copied().collect::<Vec<_>>();
+            let records = bundle::inventory_from_pool_for_emission(bank, &roots)?;
+            count = budget(count, records.len())?;
+            for (&id, &kind) in &records {
+                if expected.get(&id) != Some(&kind) {
+                    return Err(invalid(
+                        "Project bank descriptor omits or misstates a required record",
+                    ));
+                }
+                observed.insert(id);
+            }
+            planned.insert(repository, records);
+        }
+        if observed.len() != expected.len() {
+            return Err(invalid(
+                "Project bank descriptor includes records outside the exact closure",
+            ));
+        }
+    }
     let mut target = RestoreTarget::create(into, &selection)?;
     for (repository, group) in groups {
-        let roots = group.trees.keys().copied().collect::<Vec<_>>();
-        let records = bundle::inventory_from_pool_for_emission(bank, &roots)?;
+        let records = match planned.remove(&repository) {
+            Some(records) => records,
+            None => {
+                let roots = group.trees.keys().copied().collect::<Vec<_>>();
+                bundle::inventory_from_pool_for_emission(bank, &roots)?
+            }
+        };
         target.objects = budget(target.objects, records.len())?;
         let location = target.area.join(repository.to_string());
         fs::create_dir(&location)?;

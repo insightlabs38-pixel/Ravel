@@ -8,6 +8,7 @@ on:
       - 'Cargo.toml'
       - 'scripts/qualify-s3.sh'
       - 'src/s3_remote.rs'
+      - 'src/s3_remote/**'
       - 'src/cli_remote.rs'
       - 'src/local_remote.rs'
       - 'src/bundle.rs'
