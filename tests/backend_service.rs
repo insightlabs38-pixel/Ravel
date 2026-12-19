@@ -129,6 +129,24 @@ mod hosted {
                 .unwrap();
             Self { child, owner }
         }
+        fn start_project(root: &Path, owner: Uuid, number: usize) -> Self {
+            let child = Command::new(env!("CARGO_BIN_EXE_ravel"))
+                .arg("--at")
+                .arg(root)
+                .args([
+                    "project",
+                    "rollout",
+                    "serve-backend",
+                    "group",
+                    "--trusted-docker",
+                    "--requests",
+                    &number.to_string(),
+                ])
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap();
+            Self { child, owner }
+        }
         fn finished(&mut self) {
             let deadline = Instant::now() + Duration::from_secs(7);
             loop {
@@ -180,13 +198,16 @@ mod hosted {
         }
     }
     fn body(port: u16) -> String {
+        body_at(port, "/")
+    }
+    fn body_at(port: u16, path: &str) -> String {
         let addr: SocketAddr = (Ipv4Addr::LOCALHOST, port).into();
         for _ in 0..20 {
             if let Ok(mut conn) = TcpStream::connect_timeout(&addr, Duration::from_secs(2)) {
                 conn.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
                 write!(
                     conn,
-                    "GET / HTTP/1.0\r\nHost: localhost:{port}\r\nConnection: close\r\n\r\n"
+                    "GET {path} HTTP/1.0\r\nHost: localhost:{port}\r\nConnection: close\r\n\r\n"
                 )
                 .unwrap();
                 let mut data = String::new();
@@ -200,6 +221,163 @@ mod hosted {
             thread::sleep(Duration::from_millis(40));
         }
         panic!("could not connect to stable local listener");
+    }
+
+    #[test]
+    #[ignore = "requires a preloaded Docker fixture"]
+    fn project_backend_rollout_switches_only_complete_healthy_generations() {
+        use ravel::{
+            object::ObjectId,
+            project::{ComponentSpec, Project},
+            project_release::ReleaseSpec,
+            snapshots::SnapshotSelector,
+        };
+        use std::collections::BTreeMap;
+        let t = tempfile::tempdir().unwrap();
+        let app = t.path().join("app");
+        let root = t.path().join("project");
+        fs::create_dir(&app).unwrap();
+        fs::create_dir(&root).unwrap();
+        let repo = Repository::initialize(&app).unwrap();
+        let project = Project::initialize(&root, "coherent").unwrap();
+        project
+            .add_component(
+                &repo,
+                ComponentSpec {
+                    name: "app".into(),
+                    mount: "app".into(),
+                    role: "source".into(),
+                    requires: vec![],
+                },
+            )
+            .unwrap();
+        fs::write(app.join("pipeline.toml"), "schema=1\nname='group'\n[[tasks]]\nname='api'\nargv=['/bin/sh','-c','printf api: > index.html; cat app/page >> index.html']\noutputs=['index.html']\n[[tasks]]\nname='web'\nneeds=['api']\nargv=['/bin/sh','-c','printf web: > index.html; cat app/page >> index.html']\noutputs=['index.html']\n").unwrap();
+        repo.stage_files(vec!["pipeline.toml".parse().unwrap()])
+            .unwrap();
+        let main = "main".parse().unwrap();
+        let store = RunStore::open(&root.join(".ravel-project"), true).unwrap();
+        let capture = |previous: Option<ObjectId>, body: &str| {
+            fs::write(app.join("page"), body).unwrap();
+            repo.stage_files(vec!["page".parse().unwrap()]).unwrap();
+            let who = Identity {
+                name: b"A".to_vec(),
+                email: b"a@example.test".to_vec(),
+                seconds: 1,
+                offset_minutes: 0,
+            };
+            let pin = repo
+                .commit_staged(&main, who, body.as_bytes().to_vec())
+                .unwrap();
+            let intent = project
+                .prepare_snapshot(
+                    &main,
+                    previous,
+                    &BTreeMap::from([("app".to_owned(), Revision::Commit(pin))]),
+                )
+                .unwrap();
+            let snapshot = project.resume_snapshot(intent.operation).unwrap().id;
+            let selector = SnapshotSelector::Id(snapshot);
+            let plan = project
+                .pipeline_plan(&selector, "app", &"pipeline.toml".parse().unwrap())
+                .unwrap();
+            let receipt = store
+                .run_trusted_host(&plan, |into| {
+                    project.materialize_snapshot(&selector, into).map(|_| ())
+                })
+                .unwrap();
+            assert_eq!(receipt.state, "succeeded");
+            (snapshot, receipt.id)
+        };
+        let image = std::env::var("RAVEL_OCI_TEST_IMAGE").unwrap();
+        let good = "['/bin/httpd','-f','-p','8080','-h','/artifact']";
+        let spec = |web| {
+            ReleaseSpec::parse(&format!(
+            "schema=1\nmigration='none'\n[[services]]\nname='api'\ntask='api'\n[services.backend]\nschema=1\nimage='{image}'\ncontainer_port=8080\nhealth='/'\nargv={good}\n[[services]]\nname='web'\ntask='web'\nrequires=['api']\n[services.backend]\nschema=1\nimage='{image}'\ncontainer_port=8080\nhealth='/'\nargv={web}\n",
+        )).unwrap()
+        };
+        let fixed = port();
+        assert!(
+            project
+                .rollout_init_backend("group", fixed)
+                .unwrap()
+                .backend
+        );
+        let db = rusqlite::Connection::open(store.root().join("state.sqlite")).unwrap();
+        let owner: String = db
+            .query_row(
+                "SELECT owner FROM project_runtime_rollouts WHERE name='group'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let owner = owner.parse().unwrap();
+        assert!(project.rollout_serve("group", Some(0)).is_err());
+        let (old, old_run) = capture(None, "one");
+        let first = project
+            .rollout_promote(
+                "group",
+                None,
+                &SnapshotSelector::Id(old),
+                old_run,
+                &spec(good),
+            )
+            .unwrap();
+        let await_state = |desired, observed, failed| {
+            let deadline = Instant::now() + Duration::from_secs(45);
+            loop {
+                let status = project.rollout_status("group").unwrap();
+                if status.desired == Some(desired)
+                    && status.serving == Some(observed)
+                    && status.problem.is_some() == failed
+                {
+                    return;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "group did not reconcile: {status:?}"
+                );
+                thread::sleep(Duration::from_millis(70));
+            }
+        };
+        let read = |suffix| {
+            assert_eq!(body_at(fixed, "/api/"), format!("api:{suffix}"));
+            assert_eq!(body_at(fixed, "/web/index.html"), format!("web:{suffix}"));
+        };
+        let mut runner = Supervisor::start_project(&root, owner, 6);
+        await_state(first.id, first.id, false);
+        read("one");
+        let (next, next_run) = capture(Some(old), "two");
+        let bad = project
+            .rollout_promote(
+                "group",
+                Some(first.id),
+                &SnapshotSelector::Id(next),
+                next_run,
+                &spec("['/bin/false']"),
+            )
+            .unwrap();
+        await_state(bad.id, first.id, true);
+        read("one");
+        let good_generation = project
+            .rollout_promote(
+                "group",
+                Some(bad.id),
+                &SnapshotSelector::Id(next),
+                next_run,
+                &spec(good),
+            )
+            .unwrap();
+        await_state(good_generation.id, good_generation.id, false);
+        read("two");
+        runner.finished();
+        drop(runner);
+        let rollback = project
+            .rollout_rollback("group", good_generation.id, first.id)
+            .unwrap();
+        let mut restarted = Supervisor::start_project(&root, owner, 2);
+        await_state(rollback.id, rollback.id, false);
+        read("one");
+        restarted.finished();
     }
     fn assert_head(port: u16, size: usize) {
         let address: SocketAddr = (Ipv4Addr::LOCALHOST, port).into();

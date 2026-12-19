@@ -1,0 +1,16 @@
+# Coherent Project backends
+
+Use a backend-enabled build, a local Docker daemon, and the exact digest-pinned images already present locally. Each named service in the release specification must include a `[services.backend]` runtime definition. Use one to four services and `migration = "none"`. The combined artifact budget is 256 MiB, counting each mounted copy. Static-only release plans continue to use the separate static rollout mode; mixed static and backend routes are not accepted.
+
+```sh
+ravel project rollout init-backend group --port 8910
+ravel project rollout promote group release.toml --snapshot SNAPSHOT --run RUN
+ravel project rollout serve-backend group --trusted-docker
+ravel project rollout status group
+ravel project rollout retry group --expect FAILED_GENERATION
+ravel project rollout rollback group --expect CURRENT_GENERATION --to PRIOR_GENERATION
+```
+
+The supervisor verifies the recorded release, prepares the backends in dependency order, and checks every service before a single route-map swap. A candidate that cannot become ready does not replace existing routes. A raced update drops its unselected containers. A restarted supervisor can reconstitute the prior generation before trying a newer one. Identical healthy runtimes can be reused by name. The explicit retry targets the exact failed generation, and rollback publishes a new desired receipt for a prior plan.
+
+The listener serves GET and HEAD only at `/SERVICE/...`, on loopback. It strips the service prefix, preserves the remainder of the origin request path and query, and does not follow backend redirects. Services retain the single-backend resource profile and verified read-only artifacts. Dependency declarations order readiness; no service discovery, automatic network isolation, public exposure, automatic migration, or continuous fault-tolerance guarantee is implied. A rollout is not a sandbox for untrusted project code.

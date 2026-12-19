@@ -26,6 +26,7 @@ pub struct ProjectRolloutStatus {
     pub desired: Option<Uuid>,
     pub serving: Option<Uuid>,
     pub problem: Option<String>,
+    pub backend: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -41,11 +42,28 @@ impl Project {
     }
 
     pub fn rollout_init(&self, name: &str, port: u16) -> io::Result<ProjectRolloutStatus> {
-        if !valid_name(name) || port == 0 {
+        self.rollout_initialize(name, port, false)
+    }
+
+    #[cfg(all(feature = "backend", unix))]
+    pub fn rollout_init_backend(&self, name: &str, port: u16) -> io::Result<ProjectRolloutStatus> {
+        self.rollout_initialize(name, port, true)
+    }
+
+    fn rollout_initialize(
+        &self,
+        name: &str,
+        port: u16,
+        backend: bool,
+    ) -> io::Result<ProjectRolloutStatus> {
+        if !valid_name(name) || port == 0 || (backend && port < 1024) {
             return invalid("Project rollout requires a valid name and fixed loopback port");
         }
-        let c = self.rollout_store(true)?.connection()?;
-        c.execute_batch(
+        let mut c = self.rollout_store(true)?.connection()?;
+        let tx = c
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sql_error)?;
+        tx.execute_batch(
             "CREATE TABLE IF NOT EXISTS project_rollouts(
                 name TEXT PRIMARY KEY COLLATE NOCASE, port INTEGER NOT NULL UNIQUE,
                 desired TEXT REFERENCES project_generations(id),
@@ -58,11 +76,21 @@ impl Project {
             ) WITHOUT ROWID, STRICT;",
         )
         .map_err(sql_error)?;
-        if c.execute(
-            "INSERT INTO project_rollouts(name,port) VALUES(?1,?2) ON CONFLICT DO NOTHING",
-            params![name, port],
-        )
-        .map_err(sql_error)?
+        if backend {
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS project_runtime_rollouts(
+                    name TEXT PRIMARY KEY COLLATE NOCASE REFERENCES project_rollouts(name),
+                    owner TEXT NOT NULL UNIQUE
+                ) WITHOUT ROWID, STRICT;",
+            )
+            .map_err(sql_error)?;
+        }
+        if tx
+            .execute(
+                "INSERT INTO project_rollouts(name,port) VALUES(?1,?2) ON CONFLICT DO NOTHING",
+                params![name, port],
+            )
+            .map_err(sql_error)?
             != 1
         {
             return Err(io::Error::new(
@@ -70,7 +98,16 @@ impl Project {
                 "Project rollout name or port is taken",
             ));
         }
-        status(&c, name)
+        if backend {
+            tx.execute(
+                "INSERT INTO project_runtime_rollouts VALUES(?1,?2)",
+                params![name, Uuid::new_v4().to_string()],
+            )
+            .map_err(sql_error)?;
+        }
+        let status = status(&tx, name)?;
+        tx.commit().map_err(sql_error)?;
+        Ok(status)
     }
 
     pub fn rollout_status(&self, name: &str) -> io::Result<ProjectRolloutStatus> {
@@ -146,12 +183,19 @@ impl Project {
         evidence: &ReleaseEvidence,
     ) -> io::Result<ProjectGeneration> {
         let store = self.rollout_store(false)?;
-        load(&store, self.info().id, release, evidence)?;
+        let mut db = store.connection()?;
+        if runtime_owner(&db, name)?.is_some() {
+            #[cfg(feature = "backend")]
+            validate_backends(&store, self.info().id, release, evidence)?;
+            #[cfg(not(feature = "backend"))]
+            return invalid("this build does not support Project backend rollouts");
+        } else {
+            load(&store, self.info().id, release, evidence)?;
+        }
         let encoded = serde_json::to_string(evidence).map_err(io::Error::other)?;
         if encoded.len() > 64 << 10 {
             return invalid("Project rollout evidence exceeds 64 KiB");
         }
-        let mut db = store.connection()?;
         let tx = db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql_error)?;
@@ -191,6 +235,11 @@ impl Project {
         let store = self.rollout_store(false)?;
         let c = store.connection()?;
         let initial = status(&c, name)?;
+        if initial.backend {
+            return invalid(
+                "backend Project rollout requires its explicit trusted Docker supervisor",
+            );
+        }
         let socket = StaticSite::listen(SocketAddr::from((Ipv4Addr::LOCALHOST, initial.port)))?;
         socket.set_nonblocking(true)?;
         let mut live = initial.serving.and_then(|id| {
@@ -258,6 +307,162 @@ impl Project {
         }
         Ok(())
     }
+
+    #[cfg(all(feature = "backend", unix))]
+    pub(crate) fn runtime_rollout(
+        &self,
+        name: &str,
+    ) -> io::Result<(RunStore, ProjectRolloutStatus, Uuid)> {
+        let store = self.rollout_store(false)?;
+        let c = store.connection()?;
+        let status = status(&c, name)?;
+        let owner = runtime_owner(&c, name)?.ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Project rollout is not in backend mode",
+            )
+        })?;
+        Ok((store, status, owner))
+    }
+
+    #[cfg(all(feature = "backend", unix))]
+    pub(crate) fn runtime_rollout_evidence(
+        &self,
+        store: &RunStore,
+        name: &str,
+        candidate: Uuid,
+    ) -> io::Result<ReleaseEvidence> {
+        let (release, evidence) = generation(&store.connection()?, name, candidate)?;
+        validate_backend_shape(self.info().id, &release, &evidence)?;
+        backend_artifact_inventory(store, &evidence)?;
+        Ok(evidence)
+    }
+
+    #[cfg(all(feature = "backend", unix))]
+    pub(crate) fn observe_runtime_rollout(
+        &self,
+        store: &RunStore,
+        name: &str,
+        desired: Option<Uuid>,
+        serving: Option<Uuid>,
+        problem: Option<&str>,
+    ) -> io::Result<bool> {
+        Ok(store
+            .connection()?
+            .execute(
+                "UPDATE project_rollouts SET serving=?1,problem=?2 WHERE name=?3 AND desired IS ?4",
+                params![
+                    serving.map(|id| id.to_string()),
+                    problem,
+                    name,
+                    desired.map(|id| id.to_string())
+                ],
+            )
+            .map_err(sql_error)?
+            == 1)
+    }
+}
+
+#[cfg(feature = "backend")]
+fn validate_backend_shape(project: Uuid, id: &str, evidence: &ReleaseEvidence) -> io::Result<()> {
+    if evidence.schema != 1 || evidence.project != project || evidence.identity()? != id {
+        return invalid("Project rollout evidence identity mismatch");
+    }
+    if evidence.migration != Migration::None || !(1..=4).contains(&evidence.services.len()) {
+        return invalid("backend Project rollout requires 1–4 services and no migration");
+    }
+    let mut ready = std::collections::BTreeSet::new();
+    for service in &evidence.services {
+        if !valid_name(&service.name)
+            || service.requires.iter().any(|name| !ready.contains(name))
+            || !ready.insert(service.name.clone())
+        {
+            return invalid("backend Project rollout service order is invalid");
+        }
+        service
+            .backend
+            .as_ref()
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "every backend rollout service needs a backend definition",
+                )
+            })?
+            .check()?;
+        service
+            .artifact
+            .parse::<ObjectId>()
+            .map_err(io::Error::other)?;
+    }
+    Ok(())
+}
+
+#[cfg(feature = "backend")]
+fn validate_backends(
+    store: &RunStore,
+    project: Uuid,
+    id: &str,
+    evidence: &ReleaseEvidence,
+) -> io::Result<()> {
+    validate_backend_shape(project, id, evidence)?;
+    for artifact in backend_artifact_inventory(store, evidence)?.into_keys() {
+        store.verify_artifact(artifact)?;
+    }
+    Ok(())
+}
+
+#[cfg(feature = "backend")]
+fn backend_artifact_inventory(
+    store: &RunStore,
+    evidence: &ReleaseEvidence,
+) -> io::Result<std::collections::BTreeMap<ObjectId, u64>> {
+    const MAX_TOTAL: u64 = 256 << 20;
+    use std::collections::{BTreeMap, btree_map::Entry};
+    let mut unique = BTreeMap::new();
+    let mut remaining = MAX_TOTAL;
+    for service in &evidence.services {
+        let artifact = service
+            .artifact
+            .parse::<ObjectId>()
+            .map_err(io::Error::other)?;
+        let bytes = match unique.entry(artifact) {
+            Entry::Occupied(existing) => *existing.get(),
+            Entry::Vacant(new) => *new.insert(
+                store
+                    .artifact(artifact)?
+                    .entries
+                    .iter()
+                    .map(|row| row.bytes)
+                    .sum(),
+            ),
+        };
+        remaining = remaining.checked_sub(bytes).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "backend Project rollout exceeds its combined artifact budget",
+            )
+        })?;
+    }
+    Ok(unique)
+}
+
+fn runtime_owner(c: &Connection, name: &str) -> io::Result<Option<Uuid>> {
+    let present: bool = c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='project_runtime_rollouts' AND type='table')", [],
+        |r| r.get(0),
+    ).map_err(sql_error)?;
+    if !present {
+        return Ok(None);
+    }
+    c.query_row(
+        "SELECT owner FROM project_runtime_rollouts WHERE name=?1",
+        [name],
+        |r| r.get::<_, String>(0),
+    )
+    .optional()
+    .map_err(sql_error)?
+    .map(|id| id.parse().map_err(io::Error::other))
+    .transpose()
 }
 
 fn load(
@@ -337,6 +542,7 @@ fn status(c: &Connection, name: &str) -> io::Result<ProjectRolloutStatus> {
             .transpose()
     };
     Ok(ProjectRolloutStatus {
+        backend: runtime_owner(c, &name)?.is_some(),
         name,
         port,
         desired: uuid(desired)?,

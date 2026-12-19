@@ -117,6 +117,13 @@ pub(super) enum RolloutCommand {
         #[arg(long)]
         port: u16,
     },
+    /// Register a coherent local OCI Project rollout on a loopback port.
+    #[cfg(all(feature = "backend", unix))]
+    InitBackend {
+        name: String,
+        #[arg(long)]
+        port: u16,
+    },
     Status {
         name: String,
     },
@@ -161,6 +168,15 @@ pub(super) enum RolloutCommand {
     },
     Serve {
         name: String,
+        #[arg(long)]
+        requests: Option<usize>,
+    },
+    /// Run all backends together behind one loopback listener.
+    #[cfg(all(feature = "backend", unix))]
+    ServeBackend {
+        name: String,
+        #[arg(long)]
+        trusted_docker: bool,
         #[arg(long)]
         requests: Option<usize>,
     },
@@ -294,6 +310,11 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
                 let status = project.rollout_init(name, *port)?;
                 print_rollout(cli, &mut out, &status)
             }
+            #[cfg(all(feature = "backend", unix))]
+            RolloutCommand::InitBackend { name, port } => {
+                let status = project.rollout_init_backend(name, *port)?;
+                print_rollout(cli, &mut out, &status)
+            }
             RolloutCommand::Status { name } => {
                 let status = project.rollout_status(name)?;
                 print_rollout(cli, &mut out, &status)
@@ -342,6 +363,20 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
             RolloutCommand::Serve { name, requests } => {
                 drop(out);
                 project.rollout_serve(name, *requests)
+            }
+            #[cfg(all(feature = "backend", unix))]
+            RolloutCommand::ServeBackend {
+                name,
+                trusted_docker,
+                requests,
+            } => {
+                if !trusted_docker {
+                    return Err(invalid(
+                        "Project backend execution requires explicit --trusted-docker",
+                    ));
+                }
+                drop(out);
+                project.serve_backend_rollout(name, *requests)
             }
         },
         ProjectCommand::Bundle { snapshot, into } => {
@@ -521,8 +556,12 @@ fn print_rollout(
     } else {
         writeln!(
             out,
-            "{} on 127.0.0.1:{}: desired {:?}, serving {:?}",
-            state.name, state.port, state.desired, state.serving
+            "{} ({}) on 127.0.0.1:{}: desired {:?}, serving {:?}",
+            state.name,
+            if state.backend { "backend" } else { "static" },
+            state.port,
+            state.desired,
+            state.serving
         )?;
         if let Some(problem) = &state.problem {
             writeln!(out, "Candidate not activated: {}", problem.escape_debug())?;

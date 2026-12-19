@@ -19,6 +19,10 @@ on:
       - 'src/backend_config.rs'
       - 'src/backend_runtime.rs'
       - 'src/cli_backend.rs'
+      - 'src/project_backend.rs'
+      - 'src/project_release.rs'
+      - 'src/project_rollout.rs'
+      - 'src/cli_project.rs'
   workflow_dispatch:
 permissions:
   contents: read

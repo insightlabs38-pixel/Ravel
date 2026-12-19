@@ -9,7 +9,7 @@ use crate::{
 };
 use reqwest::blocking::Client;
 use std::{
-    fs::{self, OpenOptions},
+    fs::{self, File, OpenOptions},
     io,
     net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener},
     os::unix::fs::OpenOptionsExt,
@@ -27,12 +27,12 @@ use uuid::Uuid;
 const RESPONSE_LIMIT: u64 = 4 << 20;
 const START_TIMEOUT: Duration = Duration::from_secs(12);
 
-struct Slot<'a> {
+pub(crate) struct Slot<'a> {
     docker: &'a Docker,
     name: String,
-    route: SocketAddr,
-    fingerprint: String,
-    health: String,
+    pub(crate) route: SocketAddr,
+    pub(crate) fingerprint: String,
+    pub(crate) health: String,
     workdir: PathBuf,
 }
 impl Drop for Slot<'_> {
@@ -51,15 +51,20 @@ impl Drop for Slot<'_> {
     }
 }
 
-impl RunStore {
-    pub fn serve_backend(&self, name: &str, limit: Option<usize>) -> io::Result<()> {
-        let selected = self.backend(name)?;
+pub(crate) struct RuntimeHost {
+    pub(crate) home: PathBuf,
+    _lock: File,
+    pub(crate) server: Server,
+    pub(crate) docker: Docker,
+    pub(crate) client: Client,
+}
+impl RuntimeHost {
+    pub(crate) fn open(runtime: &Path, owner: Uuid, port: u16) -> io::Result<Self> {
         if rustix::process::geteuid().as_raw() == 0 {
             return Err(invalid("local backend supervisor requires a non-root user"));
         }
-        let runtime = self.root().join("backend-runtime");
-        ensure_folder(&runtime)?;
-        let home = runtime.join(selected.id.to_string());
+        ensure_folder(runtime)?;
+        let home = runtime.join(owner.to_string());
         ensure_folder(&home)?;
         let lock = OpenOptions::new()
             .read(true)
@@ -69,11 +74,11 @@ impl RunStore {
             .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
             .open(home.join("supervisor.lock"))?;
         fs2::FileExt::try_lock_exclusive(&lock)?;
-        let bind = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), selected.public_port);
+        let bind = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
         let listener = TcpListener::bind(bind)?;
         let server = Server::from_listener(listener, None).map_err(io::Error::other)?;
         let docker = Docker::local(&home)?;
-        cleanup_orphans(&docker, &selected, &home)?;
+        cleanup_orphans(&docker, owner, &home)?;
         let client = Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
@@ -81,15 +86,47 @@ impl RunStore {
             .timeout(Duration::from_secs(2))
             .build()
             .map_err(io::Error::other)?;
+        Ok(Self {
+            home,
+            _lock: lock,
+            server,
+            docker,
+            client,
+        })
+    }
+}
+
+impl RunStore {
+    pub fn serve_backend(&self, name: &str, limit: Option<usize>) -> io::Result<()> {
+        let selected = self.backend(name)?;
+        let host = RuntimeHost::open(
+            &self.root().join("backend-runtime"),
+            selected.id,
+            selected.public_port,
+        )?;
         let route = RwLock::new(None);
         let done = AtomicBool::new(false);
         thread::scope(|scope| {
             let proxy = scope.spawn(|| {
-                let result = serve(&server, &client, selected.public_port, &route, &done, limit);
+                let result = serve(
+                    &host.server,
+                    &host.client,
+                    selected.public_port,
+                    &route,
+                    &done,
+                    limit,
+                );
                 done.store(true, Ordering::Release);
                 result
             });
-            let result = self.supervise_backend(&selected, &docker, &home, &client, &route, &done);
+            let result = self.supervise_backend(
+                &selected,
+                &host.docker,
+                &host.home,
+                &host.client,
+                &route,
+                &done,
+            );
             done.store(true, Ordering::Release);
             let serve_result = proxy
                 .join()
@@ -222,7 +259,7 @@ impl RunStore {
         Ok(())
     }
 
-    fn start_backend<'a>(
+    pub(crate) fn start_backend<'a>(
         &self,
         docker: &'a Docker,
         home: &Path,
@@ -348,8 +385,8 @@ impl RunStore {
     }
 }
 
-fn cleanup_orphans(docker: &Docker, state: &BackendState, home: &Path) -> io::Result<()> {
-    let filter = format!("label=org.ravel.backend={}", state.id);
+fn cleanup_orphans(docker: &Docker, owner: Uuid, home: &Path) -> io::Result<()> {
+    let filter = format!("label=org.ravel.backend={owner}");
     let listed = docker_run(
         docker,
         &[
@@ -404,6 +441,17 @@ fn serve(
     Ok(())
 }
 fn respond(request: Request, client: &Client, port: u16, backend: Option<SocketAddr>) {
+    respond_at(request, client, port, backend, None, false);
+}
+
+pub(crate) fn respond_at(
+    request: Request,
+    client: &Client,
+    port: u16,
+    backend: Option<SocketAddr>,
+    forwarded: Option<&str>,
+    not_found: bool,
+) {
     let hosts = request
         .headers()
         .iter()
@@ -416,8 +464,13 @@ fn respond(request: Request, client: &Client, port: u16, backend: Option<SocketA
             || host == format!("localhost:{port}")
             || host == format!("127.0.0.1:{port}")
     };
-    let path = request.url();
+    let raw = request.url();
+    let path = forwarded.unwrap_or(raw);
     if !valid_host
+        || !raw.starts_with('/')
+        || raw.starts_with("//")
+        || raw.len() > 4096
+        || raw.contains(['\\', '\r', '\n', '#'])
         || !path.starts_with('/')
         || path.starts_with("//")
         || path.len() > 4096
@@ -445,6 +498,12 @@ fn respond(request: Request, client: &Client, port: u16, backend: Option<SocketA
             return;
         }
     };
+    if not_found {
+        let _ = request.respond(
+            Response::from_string("No such Project service").with_status_code(StatusCode(404)),
+        );
+        return;
+    }
     let Some(backend) = backend else {
         let _ = request
             .respond(Response::from_string("No healthy backend").with_status_code(StatusCode(503)));
@@ -502,7 +561,7 @@ fn respond(request: Request, client: &Client, port: u16, backend: Option<SocketA
         }
     }
 }
-fn healthy(client: &Client, address: SocketAddr, path: &str) -> bool {
+pub(crate) fn healthy(client: &Client, address: SocketAddr, path: &str) -> bool {
     client
         .get(format!("http://{address}{path}"))
         .send()

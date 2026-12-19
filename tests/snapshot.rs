@@ -624,6 +624,57 @@ outputs=['index.html']
             cli(&dir, &["project", "rollout", "status", "no-downgrade"])["rollout"]["desired"]
                 .is_null()
         );
+        let backend_site = cli(
+            &dir,
+            &[
+                "project",
+                "rollout",
+                "init-backend",
+                "runtime",
+                "--port",
+                "49153",
+            ],
+        );
+        assert_eq!(backend_site["rollout"]["backend"], true);
+        let promote = [
+            "project",
+            "rollout",
+            "promote",
+            "runtime",
+            spec,
+            "--snapshot",
+            exact,
+            "--run",
+            run,
+        ];
+        refuse(
+            &promote,
+            "every backend rollout service needs a backend definition",
+        );
+        fs::write(
+            &service_spec,
+            format!("{header}{api}{backend}{web}{changed}"),
+        )
+        .unwrap();
+        let assigned = cli(&dir, &promote);
+        let accepted = cli(&dir, &["project", "rollout", "status", "runtime"]);
+        assert_eq!(accepted["rollout"]["desired"], assigned["generation"]["id"]);
+        assert!(accepted["rollout"]["serving"].is_null());
+        refuse(
+            &["project", "rollout", "serve", "runtime", "--requests", "0"],
+            "explicit trusted Docker",
+        );
+        refuse(
+            &[
+                "project",
+                "rollout",
+                "serve-backend",
+                "runtime",
+                "--requests",
+                "0",
+            ],
+            "explicit --trusted-docker",
+        );
         let invalid = backend.replace("/ready", "//external/");
         fs::write(&service_spec, format!("{header}{api}{invalid}{web}")).unwrap();
         refuse(&args, "portable");
