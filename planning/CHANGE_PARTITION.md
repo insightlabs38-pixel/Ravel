@@ -11,3 +11,12 @@ A split explicitly selects files from the net delta between the chosen Change re
 Both names and both immutable revisions are installed in one transaction. A name conflict or a failed partition installs neither. A file/directory transition must fit entirely in one partition; a split that would leave contradictory paths or drop unrepresented directory objects refuses rather than guessing. This is file partitioning, not hunk staging or automatic restacking of one output onto the other.
 
 The creation receipt and the exact generated Commit both bind each partition to its original frozen revision. `change source NAME` checks that derivation, including after the source advances. A subprocess exit between both inserts and database commit left neither output visible. Exact retry reopened both and independently recombining their disjoint edits rebuilt the original proposed Tree.
+
+## Combine disjoint revisions
+
+```sh
+ravel change combine EXACT_LEFT EXACT_RIGHT --into combined
+ravel change source combined
+```
+
+Combine starts with the same exact base for two distinct frozen Changes and creates a third Change whose proposal applies both net file deltas. It refuses overlapping file edits, incompatible file/directory structures, different bases, and empty deltas. It does not guess a merge resolution, advance either original, or read staged/working bytes. The new immutable Commit and creation receipt bind both source revision IDs; `change source` reports both. The integration fixture split and then independently combined a frozen mixed Change after its original revision had advanced. The resulting Tree exactly matched the frozen source, and a same-file overlap refused without creating a Change.

@@ -156,6 +156,75 @@ fn exact_change_split_retains_the_source_and_publishes_two_independent_partition
         "remainder"
     );
     assert!(json(call(root, &["change", "source", "mixed"]))["source"].is_null());
+    let joined = json(call(
+        root,
+        &[
+            "change",
+            "combine",
+            &left.current.id.to_string(),
+            &right.current.id.to_string(),
+            "--into",
+            "rejoined",
+            "--author-name",
+            "Split fixture",
+            "--author-email",
+            "fixture@example.test",
+        ],
+    ));
+    assert_eq!(joined["combined"]["paths"], 3);
+    let joined_change = reopened.change("rejoined").unwrap();
+    assert_eq!(joined_change.current.base, base);
+    let expected = reopened
+        .inspect_revision(&Revision::Commit(frozen.proposed))
+        .unwrap();
+    let actual = reopened
+        .inspect_revision(&Revision::Commit(joined_change.current.proposed))
+        .unwrap();
+    assert_eq!(actual.commit.root, expected.commit.root);
+    let proof = json(call(root, &["change", "source", "rejoined"]));
+    assert_eq!(proof["source"]["partition"], "combined");
+    assert_eq!(proof["source"]["revision"], left.current.id.to_string());
+    assert_eq!(
+        proof["source"]["other"]["revision"],
+        right.current.id.to_string()
+    );
+    assert_eq!(reopened.staged_entries().unwrap(), index_before);
+    assert_eq!(reopened.read_branch(&main).unwrap(), Some(base));
+
+    let overlap = reopened
+        .create_change("overlap", "same path", &Revision::Current)
+        .unwrap();
+    fs::write(root.join("docs"), b"other overlapping docs\n").unwrap();
+    let overlap = reopened
+        .revise_change(
+            "overlap",
+            RevisionCapture {
+                include: vec!["docs".parse().unwrap()],
+                remove: vec![],
+                author: person(),
+                message: "overlapping body".into(),
+                expected: overlap.current.id,
+            },
+        )
+        .unwrap();
+    let conflict = call(
+        root,
+        &[
+            "change",
+            "combine",
+            &left.current.id.to_string(),
+            &overlap.id.to_string(),
+            "--into",
+            "would-overlap",
+            "--author-name",
+            "Test",
+            "--author-email",
+            "test@example.test",
+        ],
+    );
+    assert!(!conflict.status.success());
+    assert!(String::from_utf8_lossy(&conflict.stderr).contains("both Changes edit docs"));
+    assert!(reopened.change("would-overlap").is_err());
     reopened.verify(true).unwrap();
 }
 

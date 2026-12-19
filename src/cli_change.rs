@@ -50,6 +50,17 @@ pub(super) enum ChangeCommand {
         #[arg(long)]
         author_email: Option<String>,
     },
+    /// Combine disjoint frozen Changes at the same exact base.
+    Combine {
+        left: ObjectId,
+        right: ObjectId,
+        #[arg(long)]
+        into: String,
+        #[arg(long)]
+        author_name: Option<String>,
+        #[arg(long)]
+        author_email: Option<String>,
+    },
     /// Explain the checked source revision of a derived Change, if present.
     Source { change: String },
     /// Inspect the current immutable revision of one Change.
@@ -215,16 +226,49 @@ pub(super) fn run(cli: &crate::Cli, command: &ChangeCommand) -> io::Result<()> {
                 )
             }
         }
+        ChangeCommand::Combine {
+            left,
+            right,
+            into,
+            author_name,
+            author_email,
+        } => {
+            let committer = crate::identity(author_name.as_deref(), author_email.as_deref())?;
+            let result = repo.combine_changes(into, *left, *right, committer)?;
+            if cli.json {
+                writeln!(
+                    out,
+                    "{}",
+                    json!({"schema":1,"combined":{
+                    "left":result.left.to_string(),"right":result.right.to_string(),
+                    "change":change_json(&result.change),"paths":result.paths}})
+                )
+            } else {
+                writeln!(
+                    out,
+                    "Combined {} and {} into {} ({} paths).",
+                    result.left, result.right, result.change.name, result.paths
+                )
+            }
+        }
         ChangeCommand::Source { change } => {
             let result = repo.change_source(change)?;
             if cli.json {
                 writeln!(out, "{}", json!({"schema":1,"source":result}))
             } else if let Some(source) = result {
-                writeln!(
-                    out,
-                    "{} partition of Change {} revision {}.",
-                    source.partition, source.change, source.revision
-                )
+                if let Some(other) = source.other {
+                    writeln!(
+                        out,
+                        "Combined exact Change revisions {} and {}.",
+                        source.revision, other.revision
+                    )
+                } else {
+                    writeln!(
+                        out,
+                        "{} partition of Change {} revision {}.",
+                        source.partition, source.change, source.revision
+                    )
+                }
             } else {
                 writeln!(out, "This Change was created directly.")
             }

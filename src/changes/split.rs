@@ -15,9 +15,9 @@ use rusqlite::{Transaction, TransactionBehavior, params};
 use std::{collections::BTreeSet, io};
 use uuid::Uuid;
 
-const TREE_ENTRY_BUDGET: usize = 100_000;
+pub(super) const TREE_ENTRY_BUDGET: usize = 100_000;
 const MAX_SELECTED: usize = 4096;
-const PATH_BYTE_BUDGET: usize = 16 << 20;
+pub(super) const PATH_BYTE_BUDGET: usize = 16 << 20;
 
 #[derive(Debug)]
 pub struct ChangeSplit {
@@ -44,6 +44,14 @@ pub struct ChangeSource {
     pub revision: String,
     pub created_revision: String,
     pub partition: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub other: Option<RelatedSource>,
+}
+
+#[derive(Debug, serde::Serialize)]
+pub struct RelatedSource {
+    pub change: Uuid,
+    pub revision: String,
 }
 
 impl Repository {
@@ -179,8 +187,8 @@ impl Repository {
         if read_revision(&tx, self.info().id, selected_revision)? != frozen {
             return Err(invalid("frozen Change revision changed before splitting"));
         }
-        insert_partition(&tx, &first, selected_revision)?;
-        insert_partition(&tx, &remainder, selected_revision)?;
+        insert_derived(&tx, &first, selected_revision)?;
+        insert_derived(&tx, &remainder, selected_revision)?;
         before_commit();
         tx.commit().map_err(sql_error)?;
         Ok(SplitReceipt {
@@ -240,15 +248,37 @@ impl Repository {
                 "split provenance does not match its exact revisions",
             ));
         }
-        let partition = ["first", "remainder"]
+        let (partition, other) = if let Some(partition) = ["first", "remainder"]
             .into_iter()
             .find(|&side| commit.message == source_message(from, side))
-            .ok_or_else(|| invalid("split provenance does not match its exact commit"))?;
+        {
+            (partition, None)
+        } else if let Some(right) = super::combine::second_source(&commit.message, from) {
+            let right = read_revision(&tx, self.info().id, right)?;
+            if right.change == predecessor.change
+                || right.change == child.change
+                || right.base != child.base
+            {
+                return Err(invalid(
+                    "combined Change provenance does not match both exact sources",
+                ));
+            }
+            (
+                "combined",
+                Some(RelatedSource {
+                    change: right.change,
+                    revision: right.id.to_string(),
+                }),
+            )
+        } else {
+            return Err(invalid("Change derivation does not match its exact commit"));
+        };
         Ok(Some(ChangeSource {
             change: predecessor.change,
             revision: from.to_string(),
             created_revision: created.to_string(),
             partition,
+            other,
         }))
     }
 }
@@ -257,7 +287,11 @@ fn source_message(revision: ObjectId, side: &str) -> Vec<u8> {
     format!("Split Change revision {revision} ({side})").into_bytes()
 }
 
-fn insert_partition(tx: &Transaction<'_>, change: &Change, source: ObjectId) -> io::Result<()> {
+pub(super) fn insert_derived(
+    tx: &Transaction<'_>,
+    change: &Change,
+    source: ObjectId,
+) -> io::Result<()> {
     if tx
         .execute(
             "INSERT INTO managed_changes(id,name,current) VALUES(?1,?2,?3) ON CONFLICT DO NOTHING",
@@ -268,7 +302,7 @@ fn insert_partition(tx: &Transaction<'_>, change: &Change, source: ObjectId) -> 
     {
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
-            "split Change name already exists",
+            "derived Change name already exists",
         ));
     }
     write_revision(tx, &change.current)?;
