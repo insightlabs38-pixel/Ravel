@@ -477,4 +477,44 @@ fn release_signature_binds_service_policy_and_exact_run_even_for_equal_artifacts
         status.serving.is_none(),
         "authorization is not server activation"
     );
+    #[cfg(feature = "backend")]
+    {
+        use ravel::project_release::ReleaseSpec;
+        let exact_runtime = format!(
+            "{content}[services.backend]\nschema=1\nimage='fixture/web@sha256:{}'\nargv=['serve']\ncontainer_port=8080\nhealth='/ready'\n",
+            "a".repeat(64)
+        );
+        let original = ReleaseSpec::parse(&exact_runtime).unwrap();
+        let modified = ReleaseSpec::parse(&exact_runtime.replace("8080", "8081")).unwrap();
+        let (statement, plan) = project
+            .release_statement(&selector, one, &original)
+            .unwrap();
+        let key = SigningKey::from_bytes(&[53; 32]);
+        let signed = signing::sign(&key, statement).unwrap();
+        assert!(
+            project
+                .verify_signed_release(&selector, one, &modified, &signed, &key.verifying_key())
+                .is_err()
+        );
+        project
+            .rollout_init_backend("exact-backend", 48972)
+            .unwrap();
+        assert!(
+            project
+                .rollout_status("exact-backend")
+                .unwrap()
+                .desired
+                .is_none()
+        );
+        let verified = project
+            .verify_signed_release(&selector, one, &original, &signed, &key.verifying_key())
+            .unwrap();
+        let generation = project
+            .rollout_promote_verified("exact-backend", None, verified)
+            .unwrap();
+        assert_eq!(generation.release, plan.id);
+        let observed = project.rollout_status("exact-backend").unwrap();
+        assert_eq!(observed.desired, Some(generation.id));
+        assert!(observed.serving.is_none());
+    }
 }
