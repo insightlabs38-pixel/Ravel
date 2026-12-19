@@ -3,7 +3,7 @@
 use crate::{
     format::{Kind, MetadataObject},
     object::ObjectId,
-    pool::RecordPopulation,
+    pool::{LoosePool, RecordPopulation},
     repository::Repository,
     selector::Revision,
 };
@@ -336,29 +336,17 @@ fn copy_local_objects_with(
     if needed.is_empty() || needed.len() > MAX_COUNT {
         return Err(invalid("local transfer object count exceeds bounds"));
     }
-    let workers = if provisional_clone && needed.len() >= 512 {
-        std::thread::available_parallelism()
-            .map_or(1, usize::from)
-            .min(4)
+    let mut total = 0;
+    if provisional_clone {
+        copy_private_pool_records(source.pool(), into.pool(), &needed, &mut total)?;
     } else {
-        1
-    };
-    let total = if workers > 1 {
-        populate_private_clone(source, into, &needed, workers)?
-    } else {
-        let mut total = 0;
-        let mut populate = |population: &mut RecordPopulation<'_>| {
-            copy_local_records(source, population, needed.iter(), |n| {
-                add_budget(&mut total, n)
-            })
-        };
-        if provisional_clone {
-            into.pool().populate_provisional(populate)?;
-        } else {
-            populate(&mut into.pool().record_population())?;
-        }
-        total
-    };
+        copy_local_records(
+            source.pool(),
+            &mut into.pool().record_population(),
+            needed.iter(),
+            |n| add_budget(&mut total, n),
+        )?;
+    }
     let mut received = closure(into, root)?;
     received.retain(|id, _| !previous.contains_key(id));
     if received != needed {
@@ -376,16 +364,16 @@ fn copy_local_objects_with(
 }
 
 fn copy_local_records<'a>(
-    source: &Repository,
+    source: &LoosePool,
     population: &mut RecordPopulation<'_>,
     records: impl Iterator<Item = (&'a ObjectId, &'a Kind)>,
     mut reserve: impl FnMut(u64) -> io::Result<()>,
 ) -> io::Result<()> {
     for (&id, &kind) in records {
         if kind == Kind::Blob {
-            population.copy_exact_blob(source.pool(), id, &mut reserve)?;
+            population.copy_exact_blob(source, id, &mut reserve)?;
         } else {
-            let object = source.pool().get_metadata(id, kind)?;
+            let object = source.get_metadata(id, kind)?;
             let encoded = object.canonical().map_err(io::Error::other)?;
             if encoded.len() as u64 > MAX_METADATA {
                 return Err(invalid("local transfer metadata exceeds decoded limit"));
@@ -397,14 +385,48 @@ fn copy_local_records<'a>(
     Ok(())
 }
 
+/// Copy a checked inventory into an unpublished pool only. All workers
+/// join and flush their distinct physical shards before the caller verifies
+/// the destination closure and makes it visible.
+pub(crate) fn copy_private_pool_records(
+    source: &LoosePool,
+    into: &LoosePool,
+    records: &BTreeMap<ObjectId, Kind>,
+    total: &mut u64,
+) -> io::Result<()> {
+    if records.is_empty() || records.len() > MAX_COUNT {
+        return Err(invalid("private transfer object count exceeds bounds"));
+    }
+    let workers = if records.len() >= 512 {
+        std::thread::available_parallelism()
+            .map_or(1, usize::from)
+            .min(4)
+    } else {
+        1
+    };
+    if workers <= 1 {
+        let mut charged = *total;
+        into.populate_provisional(|population| {
+            copy_local_records(source, population, records.iter(), |n| {
+                add_budget(&mut charged, n)
+            })
+        })?;
+        *total = charged;
+        return Ok(());
+    }
+    *total = populate_private_clone(source, into, records, workers, *total)?;
+    Ok(())
+}
+
 fn populate_private_clone(
-    source: &Repository,
-    into: &Repository,
+    source: &LoosePool,
+    into: &LoosePool,
     needed: &BTreeMap<ObjectId, Kind>,
     workers: usize,
+    already: u64,
 ) -> io::Result<u64> {
     use std::ops::Bound::{Excluded, Included, Unbounded};
-    let total = AtomicU64::new(0);
+    let total = AtomicU64::new(already);
     let prefix = |value: usize| {
         let mut bytes = [0; 32];
         bytes[0] = value as u8;
@@ -421,7 +443,7 @@ fn populate_private_clone(
                 Excluded(prefix(stop))
             },
         );
-        into.pool().populate_provisional(|population| {
+        into.populate_provisional(|population| {
             copy_local_records(source, population, needed.range(range), |n| {
                 total
                     .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |old| {
@@ -1294,6 +1316,33 @@ mod parallel_clone_tests {
     use super::*;
 
     #[test]
+    fn project_private_copy_charges_prior_components_before_installing_bytes() {
+        let t = tempfile::tempdir().unwrap();
+        let src = t.path().join("src");
+        let dst = t.path().join("dst");
+        fs::create_dir(&src).unwrap();
+        fs::create_dir(&dst).unwrap();
+        let source = LoosePool::open(&src).unwrap();
+        let destination = LoosePool::open(&dst).unwrap();
+        let payload = b"additional component payload";
+        let id = source
+            .put_blob(payload.as_slice(), payload.len() as u64)
+            .unwrap();
+        let records = BTreeMap::from([(id, Kind::Blob)]);
+        let mut total = MAX_BYTES - (payload.len() as u64 - 1);
+        assert!(copy_private_pool_records(&source, &destination, &records, &mut total).is_err());
+        assert!(!destination.contains_record(id).unwrap());
+        assert_eq!(total, MAX_BYTES - (payload.len() as u64 - 1));
+        total -= 1;
+        copy_private_pool_records(&source, &destination, &records, &mut total).unwrap();
+        assert_eq!(total, MAX_BYTES);
+        assert_eq!(
+            destination.verified_blob_length(id).unwrap(),
+            payload.len() as u64
+        );
+    }
+
+    #[test]
     fn private_copy_workers_share_exact_inventory_and_refuse_wrong_source_bytes() {
         let t = tempfile::tempdir().unwrap();
         let from = t.path().join("from");
@@ -1323,7 +1372,7 @@ mod parallel_clone_tests {
         needed.insert(tree_id, Kind::Tree);
         expected += tree.canonical().unwrap().len() as u64;
         assert_eq!(
-            populate_private_clone(&source, &destination, &needed, 4).unwrap(),
+            populate_private_clone(source.pool(), destination.pool(), &needed, 4, 0).unwrap(),
             expected
         );
         for (&id, &kind) in &needed {
@@ -1348,7 +1397,7 @@ mod parallel_clone_tests {
             .join(&broken[..2])
             .join(&broken[2..]);
         fs::write(payload, b"wrong physical bytes in a disposable fixture").unwrap();
-        assert!(populate_private_clone(&source, &incomplete, &needed, 4).is_err());
+        assert!(populate_private_clone(source.pool(), incomplete.pool(), &needed, 4, 0).is_err());
         assert_eq!(
             incomplete.read_branch(&"main".parse().unwrap()).unwrap(),
             None

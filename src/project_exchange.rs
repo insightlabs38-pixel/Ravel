@@ -695,12 +695,7 @@ pub(crate) fn restore_banked_component(
     let records = bundle::inventory_from_pool_for_emission(bank, &[selected.commit])?;
     restore_component_projection(selected, into, |repo, _| {
         let mut bytes = 0;
-        repo.pool().populate_provisional(|population| {
-            for (&id, &kind) in &records {
-                copy_bank_record(bank, population, id, kind, &mut bytes)?;
-            }
-            Ok(())
-        })?;
+        bundle::copy_private_pool_records(bank, repo.pool(), &records, &mut bytes)?;
         Ok((records, bytes))
     })
 }
@@ -803,12 +798,7 @@ pub(crate) fn restore_project_bank_checked(
             let location = target.area.join(repository.to_string());
             fs::create_dir(&location)?;
             let restored = Repository::initialize_restored(&location, repository, |repo| {
-                repo.pool().populate_provisional(|population| {
-                    for (&id, &kind) in &records {
-                        copy_bank_record(bank, population, id, kind, &mut target.bytes)?;
-                    }
-                    Ok(())
-                })?;
+                bundle::copy_private_pool_records(bank, repo.pool(), &records, &mut target.bytes)?;
                 if group.closure(repo)? != records {
                     return Err(invalid(
                         "Project bank restore differs from exact repository closure",
@@ -916,9 +906,12 @@ fn restore_from(
             let location = target.area.join(repository.to_string());
             fs::create_dir(&location)?;
             let repo = Repository::initialize_restored(&location, repository, |repo| {
-                let actual = repo.pool().populate_provisional(|pool| {
-                    bundle::read_records_into(pool, count, &mut reader, &mut target.bytes)
-                })?;
+                let actual = bundle::read_private_records(
+                    repo.pool(),
+                    count,
+                    &mut reader,
+                    &mut target.bytes,
+                )?;
                 if actual != group.closure(repo)? {
                     return Err(invalid(
                         "Project bundle members differ from the exact repository closure",
