@@ -100,3 +100,11 @@ precisely one body fetch; the distinct pair sees the same transferred
 bytes as the separate exports. A mutated private donor fails validation
 before any workspace can be published. This is a transfer-byte
 optimization, not a general latency claim.
+
+On [real RustFS](https://github.com/insightlabs38-pixel/Ravel/actions/runs/50529816184/job/155913570955),
+the shared pair also saved exactly 8,388,625 verified object bytes
+versus two one-mount controls. The distinct pair transferred the same
+bytes as its separate controls. Both output files matched independently,
+had distinct inodes, and changing one in the disposable export left the
+other unchanged. All eight provider cases passed. The run does not
+establish a WAN or whole-command speedup.
