@@ -12,3 +12,5 @@ Scratch needs enough free space for the restored objects and metadata. Use a pre
 A complete named-ref Project backup is created with `project bundle-refs` and checked with `project verify-bundle-refs`. Its restore drill reopens the recovered Project, compares every ref name and exact tip, and verifies the union of their native closure and retention rows in disposable scratch. Use `project restore-refs` to retain that archive's original ref names.
 
 Project thin increments can first be expanded with `project expand-bundle BASE DELTA --into FULL` and then independently checked with `project verify-bundle-refs FULL`. Expansion proves the exact target file, not its authority or native retention on its own. Keep the exact base archive alongside each increment.
+
+To rehearse the same thin recovery without staging a full reconstructed archive, use `project verify-bundle-refs DELTA --base BASE`. The dry-run checks the complete stream and every installed ref and retention row, then removes disposable state. Actual recovery uses `project restore-refs DELTA --base BASE --into NEW_DIRECTORY`; neither command changes the inputs.

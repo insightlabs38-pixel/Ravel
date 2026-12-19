@@ -38,3 +38,14 @@ If the Project is still local, use `ravel --at PROJECT project bundle-delta-live
 The two-repository offline restore fixture produced a 3,472-byte direct increment for the same 1,053,297-byte target. With the original sources moved away, both creation methods independently reconstructed the exact same byte sequence. A process exit before publication exposed no increment; retry worked without replacing existing files.
 
 On ext4, six interleaved optimized CLI pairs compared full target export plus file-based increment to direct creation. For 64 × 1 MiB with one edit, the median was 274.0→129.5 ms and staging avoided a 68.17 MB full target; direct output was 1.05 MB. For 1,024 × 4 KiB with eight edits it was 54.0→35.4 ms, and for 32 × 1 MiB with every file edited it was 328.0→133.0 ms. The full history is retained, so the all-edited workload can still borrow prior revisions. Exact target identities matched in all 18 pairs, and each corpus independently passed byte comparison and an offline deep restore check. Reproduce with `python3 scripts/project-delta-holdout.py RELEASE_BINARY SCRATCH_DIRECTORY`; raw rows are in `PROJECT_DELTA_LIVE_RESULTS.csv`.
+
+To recover or rehearse from the increment without writing a full archive first, use:
+
+```sh
+ravel project verify-bundle-refs next.rvdelta --base base.ravel
+ravel project restore-refs next.rvdelta --base base.ravel --into recovered
+```
+
+The streaming path uses the same bounded range/checksum reader as explicit expansion, then the same object, graph and ref-installation checks as ordinary full restore. A wrong base refuses before creating a Project. Bad data detected after staging, or a cut just before publishing readiness, can leave an incomplete directory; it cannot be opened as a Project. Retrying uses a new destination. Dry-run verification removes its scratch. Expansion is still available if a separate exact full archive is useful.
+
+Interleaved ext4 pairs compared expand-then-restore against direct restore of the same thin artifact, with independent deep verification after each timed run. One-edit 64 MiB history: 508→310 ms median (six of six faster); all-edited large-file control: 431→281 ms (six of six). The 1,024-small-file case was noisy (four of six faster), where fresh pool writes dominate. All exact receipts and both named refs matched. No claim of faster restoration for every corpus. Raw rows: `PROJECT_DELTA_RESTORE_RESULTS.csv`; rerun the same holdout with `--restore`.

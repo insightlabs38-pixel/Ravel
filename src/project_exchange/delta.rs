@@ -100,6 +100,10 @@ fn copy(size: u64, input: &mut impl Read, output: &mut impl Write) -> io::Result
 }
 
 fn verified_footer<R: Read>(mut input: HashReader<R>) -> io::Result<blake3::Hash> {
+    checked_footer(&mut input)
+}
+
+fn checked_footer<R: Read>(input: &mut HashReader<R>) -> io::Result<blake3::Hash> {
     let expected = input.hash.finalize();
     if read::<32>(&mut input.source)? != *expected.as_bytes()
         || input.source.read(&mut [0; 1])? != 0
@@ -483,77 +487,157 @@ impl<W: Write> ArchiveOutput for LiveDelta<'_, W> {
     }
 }
 
-pub fn expand(base: &Path, delta: &Path, into: &Path) -> io::Result<DeltaReceipt> {
-    require_new(into)?;
-    let mut base_file = open(base)?;
-    let base = scan(&mut base_file, false)?;
-    let mut delta = HashReader::new(BufReader::new(open(delta)?));
-    let mut magic = [0; MAGIC.len()];
-    delta.read_exact(&mut magic)?;
-    if magic != MAGIC {
-        return Err(invalid("not a supported Project increment"));
-    }
-    if read::<32>(&mut delta)? != *base.digest.as_bytes() {
-        return Err(invalid("Project increment requires the exact base backup"));
-    }
-    let target = blake3::Hash::from(read::<32>(&mut delta)?);
-    let mut staging = tempfile::NamedTempFile::new_in(parent(into))?;
-    let mut out = HashWriter::new(BufWriter::new(staging.as_file_mut()));
-    let mut segments = 0;
-    let mut size = 0u64;
-    let mut reused_segments = 0;
-    let mut reused_bytes = 0;
-    loop {
-        let tag = read::<1>(&mut delta)?[0];
-        if tag == 0 {
-            break;
+/// Produces a canonical full archive without staging its byte stream. The
+/// archive footer is exposed only after the delta and exact target verify.
+pub(super) struct Reconstructed {
+    source: BufReader<File>,
+    base: Archive,
+    delta: HashReader<BufReader<File>>,
+    target: blake3::Hash,
+    hash: blake3::Hasher,
+    segments: usize,
+    size: u64,
+    reused_segments: usize,
+    reused_bytes: u64,
+    pending: (bool, u64),
+    footer_at: Option<usize>,
+}
+
+impl Reconstructed {
+    pub(super) fn open(base: &Path, delta: &Path) -> io::Result<Self> {
+        let mut file = open(base)?;
+        let base = scan(&mut file, false)?;
+        let mut delta = HashReader::new(BufReader::new(open(delta)?));
+        let mut magic = [0; MAGIC.len()];
+        delta.read_exact(&mut magic)?;
+        if magic != MAGIC {
+            return Err(invalid("not a supported Project increment"));
         }
-        segments += 1;
-        if segments > MAX_SEGMENTS {
+        if read::<32>(&mut delta)? != *base.digest.as_bytes() {
+            return Err(invalid("Project increment requires the exact base backup"));
+        }
+        let target = blake3::Hash::from(read::<32>(&mut delta)?);
+        Ok(Self {
+            source: BufReader::new(file),
+            base,
+            delta,
+            target,
+            hash: blake3::Hasher::new(),
+            segments: 0,
+            size: 0,
+            reused_segments: 0,
+            reused_bytes: 0,
+            pending: (false, 0),
+            footer_at: None,
+        })
+    }
+
+    pub(super) fn project(&self) -> Uuid {
+        self.base.project
+    }
+
+    fn next(&mut self) -> io::Result<()> {
+        let tag = read::<1>(&mut self.delta)?[0];
+        if tag == 0 {
+            checked_footer(&mut self.delta)?;
+            if self.hash.finalize() != self.target {
+                return Err(invalid(
+                    "reconstructed Project backup differs from its exact target",
+                ));
+            }
+            self.footer_at = Some(0);
+            return Ok(());
+        }
+        self.segments += 1;
+        if self.segments > MAX_SEGMENTS {
             return Err(invalid("too many Project increment segments"));
         }
         let offset = match tag {
             1 => None,
-            2 => Some(u64::from_le_bytes(read(&mut delta)?)),
+            2 => Some(u64::from_le_bytes(read(&mut self.delta)?)),
             _ => return Err(invalid("invalid Project increment segment")),
         };
-        let len = u64::from_le_bytes(read(&mut delta)?);
-        size = size
+        let len = u64::from_le_bytes(read(&mut self.delta)?);
+        self.size = self
+            .size
             .checked_add(len)
             .filter(|n| len != 0 && *n <= MAX_WIRE)
             .ok_or_else(|| invalid("Project increment target exceeds its byte budget"))?;
         if let Some(offset) = offset {
             if offset
                 .checked_add(len)
-                .is_none_or(|end| end > base.body_len)
+                .is_none_or(|end| end > self.base.body_len)
             {
                 return Err(invalid("Project increment copies outside the base body"));
             }
-            base_file.seek(SeekFrom::Start(offset))?;
-            copy(len, &mut base_file, &mut out)?;
-            reused_segments += 1;
-            reused_bytes += len;
-        } else {
-            copy(len, &mut delta, &mut out)?;
+            self.source.seek(SeekFrom::Start(offset))?;
+            self.reused_segments += 1;
+            self.reused_bytes += len;
         }
+        self.pending = (offset.is_some(), len);
+        Ok(())
     }
-    verified_footer(delta)?;
-    if out.hash.finalize() != target {
-        return Err(invalid(
-            "reconstructed Project backup differs from its exact target",
-        ));
+}
+
+impl Read for Reconstructed {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if out.is_empty() {
+            return Ok(0);
+        }
+        if self.footer_at.is_none() && self.pending.1 == 0 {
+            self.next()?;
+        }
+        if let Some(start) = self.footer_at {
+            let footer = self.target.as_bytes();
+            let n = out.len().min(footer.len() - start);
+            out[..n].copy_from_slice(&footer[start..start + n]);
+            self.footer_at = Some(start + n);
+            return Ok(n);
+        }
+        let want = out
+            .len()
+            .min(self.pending.1.try_into().unwrap_or(usize::MAX));
+        let n = if self.pending.0 {
+            self.source.read(&mut out[..want])?
+        } else {
+            self.delta.read(&mut out[..want])?
+        };
+        if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "truncated Project archive record",
+            ));
+        }
+        self.pending.1 -= n as u64;
+        self.hash.update(&out[..n]);
+        Ok(n)
     }
+}
+
+pub fn expand(base: &Path, delta: &Path, into: &Path) -> io::Result<DeltaReceipt> {
+    require_new(into)?;
+    let mut reconstructed = Reconstructed::open(base, delta)?;
+    let mut staging = tempfile::NamedTempFile::new_in(parent(into))?;
+    let mut out = BufWriter::new(staging.as_file_mut());
+    io::copy(&mut reconstructed, &mut out)?;
     out.flush()?;
     drop(out);
-    staging.as_file_mut().write_all(target.as_bytes())?;
     let checked = scan(staging.as_file_mut(), false)?;
-    if checked.project != base.project || checked.body_len != size || checked.digest != target {
+    if checked.project != reconstructed.project()
+        || checked.body_len != reconstructed.size
+        || checked.digest != reconstructed.target
+    {
         return Err(invalid(
             "reconstructed Project backup does not match its declared identity",
         ));
     }
     persist(staging, into)?;
-    Ok(receipt(&base, &checked, reused_segments, reused_bytes))
+    Ok(receipt(
+        &reconstructed.base,
+        &checked,
+        reconstructed.reused_segments,
+        reconstructed.reused_bytes,
+    ))
 }
 
 fn receipt(

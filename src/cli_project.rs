@@ -98,15 +98,21 @@ pub(super) enum ProjectCommand {
         #[arg(long)]
         into: PathBuf,
     },
-    /// Deep-check a multi-ref Project archive in disposable scratch.
+    /// Deep-check a multi-ref Project archive or thin increment in disposable scratch.
     VerifyBundleRefs {
         input: PathBuf,
+        /// When INPUT is a thin increment, supply its exact base backup.
+        #[arg(long)]
+        base: Option<PathBuf>,
         #[arg(long)]
         scratch: Option<PathBuf>,
     },
-    /// Restore every published ref from a multi-ref bundle into a new directory.
+    /// Restore every published ref from a multi-ref backup into a new directory.
     RestoreRefs {
         input: PathBuf,
+        /// When INPUT is a thin increment, supply its exact base backup.
+        #[arg(long)]
+        base: Option<PathBuf>,
         #[arg(long)]
         into: PathBuf,
     },
@@ -309,12 +315,25 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
         let receipt = ravel::backup_verify::verify_project_archive(input, scratch.as_deref())?;
         return print_exchange(cli, &mut out, &receipt);
     }
-    if let ProjectCommand::RestoreRefs { input, into } = command {
-        let receipt = ravel::project_exchange::restore_ref_bundle(input, into)?;
+    if let ProjectCommand::RestoreRefs { input, base, into } = command {
+        let receipt = match base {
+            Some(base) => ravel::project_exchange::restore_ref_delta(base, input, into)?,
+            None => ravel::project_exchange::restore_ref_bundle(input, into)?,
+        };
         return print_exchange(cli, &mut out, &receipt);
     }
-    if let ProjectCommand::VerifyBundleRefs { input, scratch } = command {
-        let receipt = ravel::backup_verify::verify_project_ref_archive(input, scratch.as_deref())?;
+    if let ProjectCommand::VerifyBundleRefs {
+        input,
+        base,
+        scratch,
+    } = command
+    {
+        let receipt = match base {
+            Some(base) => {
+                ravel::backup_verify::verify_project_ref_delta(base, input, scratch.as_deref())?
+            }
+            None => ravel::backup_verify::verify_project_ref_archive(input, scratch.as_deref())?,
+        };
         return print_exchange(cli, &mut out, &receipt);
     }
     use ravel::project_exchange::delta;

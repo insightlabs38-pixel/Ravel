@@ -1939,6 +1939,75 @@ fn exact_project_backup_delta_reconstructs_and_restores_new_refs_without_source(
     let live_expanded = root.join("live-expanded.ravel");
     ravel::project_exchange::delta::expand(&base, &live, &live_expanded).unwrap();
     assert_eq!(fs::read(&live_expanded).unwrap(), expected_bytes);
+    let direct = root.join("direct-restore");
+    let checked = directory(root, "delta-verification");
+    let verified = cli(
+        root,
+        &[
+            "project",
+            "verify-bundle-refs",
+            live.to_str().unwrap(),
+            "--base",
+            base.to_str().unwrap(),
+            "--scratch",
+            checked.to_str().unwrap(),
+        ],
+    );
+    assert!(fs::read_dir(&checked).unwrap().next().is_none());
+    let restored_direct = cli(
+        root,
+        &[
+            "project",
+            "restore-refs",
+            live.to_str().unwrap(),
+            "--base",
+            base.to_str().unwrap(),
+            "--into",
+            direct.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(verified, restored_direct);
+    assert_eq!(
+        restored_direct["exchange"]["refs"],
+        serde_json::to_value(&expected.refs).unwrap()
+    );
+    assert_eq!(
+        Project::open(&direct)
+            .unwrap()
+            .verify_published_refs(true)
+            .unwrap()
+            .refs,
+        expected.refs
+    );
+
+    let invalid_destination = root.join("invalid-stream-destination");
+    assert!(
+        ravel::project_exchange::restore_ref_delta(&base, &corrupt, &invalid_destination).is_err()
+    );
+    assert!(Project::open(&invalid_destination).is_err());
+    let late_damage = root.join("late-damage.delta");
+    let mut damage = fs::read(&live).unwrap();
+    *damage.last_mut().unwrap() ^= 1;
+    fs::write(&late_damage, &damage).unwrap();
+    let late_destination = root.join("rejected-before-ready");
+    assert!(
+        ravel::project_exchange::restore_ref_delta(&base, &late_damage, &late_destination).is_err()
+    );
+    assert!(late_destination.is_dir());
+    assert!(Project::open(&late_destination).is_err());
+    assert!(
+        ravel::backup_verify::verify_project_ref_delta(&base, &late_damage, Some(&checked))
+            .is_err()
+    );
+    assert!(fs::read_dir(&checked).unwrap().next().is_none());
+    let wrong_destination = root.join("wrong-base-stream");
+    assert!(
+        ravel::project_exchange::restore_ref_delta(&wrong_base, &live, &wrong_destination).is_err()
+    );
+    assert!(!wrong_destination.exists());
+    assert!(ravel::project_exchange::restore_ref_delta(&base, &live, &direct).is_err());
+    assert!(Project::open(&direct).is_ok());
+
     let dest = root.join("restored");
     let actual = ravel::project_exchange::restore_ref_bundle(&reconstructed, &dest).unwrap();
     assert_eq!(actual.refs, expected.refs);

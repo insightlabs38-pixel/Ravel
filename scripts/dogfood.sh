@@ -179,7 +179,8 @@ mv "$app" "$home/source-away"
 mv "$assets" "$home/assets-away"
 "$binary" project expand-bundle "$home/base.ravel" "$home/target.delta" --into "$home/reconstructed.ravel" >/dev/null
 cmp "$home/target-away" "$home/reconstructed.ravel"
-"$binary" project restore-refs "$home/reconstructed.ravel" --into "$home/restore" >/dev/null
+"$binary" project verify-bundle-refs "$home/target.delta" --base "$home/base.ravel" --scratch "$home" >/dev/null
+"$binary" project restore-refs "$home/target.delta" --base "$home/base.ravel" --into "$home/restore" >/dev/null
 verified="$("$binary" --json --at "$home/restore" project doctor --all-refs --deep)"
 test "$(json_path verification.refs.main <<<"$verified")" = "$snapshot"
 test "$(json_path verification.refs.old <<<"$verified")" = "$baseline"

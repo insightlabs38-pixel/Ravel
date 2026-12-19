@@ -2,7 +2,9 @@
 use crate::{
     bundle::{BundleReceipt, restore},
     project::Project,
-    project_exchange::{ProjectExchangeReceipt, restore_ref_bundle, restore_snapshot_bundle},
+    project_exchange::{
+        ProjectExchangeReceipt, restore_ref_bundle, restore_ref_delta, restore_snapshot_bundle,
+    },
     repository::Repository,
 };
 use std::{io, path::Path};
@@ -91,9 +93,26 @@ pub fn verify_project_ref_archive(
     input: &Path,
     parent: Option<&Path>,
 ) -> io::Result<ProjectExchangeReceipt> {
+    verify_project_refs(parent, |destination| restore_ref_bundle(input, destination))
+}
+
+pub fn verify_project_ref_delta(
+    base: &Path,
+    input: &Path,
+    parent: Option<&Path>,
+) -> io::Result<ProjectExchangeReceipt> {
+    verify_project_refs(parent, |destination| {
+        restore_ref_delta(base, input, destination)
+    })
+}
+
+fn verify_project_refs(
+    parent: Option<&Path>,
+    restore: impl FnOnce(&Path) -> io::Result<ProjectExchangeReceipt>,
+) -> io::Result<ProjectExchangeReceipt> {
     let temp = scratch(parent)?;
     let destination = temp.path().join("project");
-    let receipt = restore_ref_bundle(input, &destination)?;
+    let receipt = restore(&destination)?;
     let project = Project::open(&destination)?;
     let checked = project.verify_published_refs(true)?;
     if checked.refs != receipt.refs

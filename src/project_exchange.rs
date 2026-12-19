@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet, btree_map::Entry},
     fs::{self, File},
-    io::{self, Read, Write},
+    io::{self, BufReader, Read, Write},
     path::Path,
 };
 use uuid::Uuid;
@@ -266,6 +266,38 @@ pub fn restore_ref_bundle(input: &Path, into: &Path) -> io::Result<ProjectExchan
     restore_with(input, into, None, None, || {})
 }
 
+/// Restore published refs from an exact base and increment without writing
+/// a reconstructed archive. The Project is not ready until both verify.
+pub fn restore_ref_delta(
+    base: &Path,
+    increment: &Path,
+    into: &Path,
+) -> io::Result<ProjectExchangeReceipt> {
+    restore_delta_with(base, increment, into, || {})
+}
+
+fn restore_delta_with(
+    base: &Path,
+    increment: &Path,
+    into: &Path,
+    before_ready: impl FnOnce(),
+) -> io::Result<ProjectExchangeReceipt> {
+    let source = delta::Reconstructed::open(base, increment)?;
+    let project = source.project();
+    restore_from(
+        BufReader::new(source),
+        into,
+        None,
+        |actual, _| {
+            if actual != project {
+                return Err(invalid("Project increment does not match its base Project"));
+            }
+            Ok(())
+        },
+        before_ready,
+    )
+}
+
 #[cfg(feature = "s3")]
 pub(crate) fn restore_bound_snapshot(
     input: &Path,
@@ -293,7 +325,30 @@ fn restore_with(
     if !fs::symlink_metadata(input)?.is_file() {
         return Err(invalid("Project exchange input is not an ordinary file"));
     }
-    let mut reader = HashReader::new(File::open(input)?);
+    restore_from(
+        File::open(input)?,
+        into,
+        reference,
+        |project, snapshot| {
+            if expected_identity.is_some_and(|expected| expected != (project, snapshot)) {
+                return Err(invalid(
+                    "Project bundle does not match the selected remote identity",
+                ));
+            }
+            Ok(())
+        },
+        before_ready,
+    )
+}
+
+fn restore_from(
+    source: impl Read,
+    into: &Path,
+    reference: Option<&BranchName>,
+    check_identity: impl FnOnce(Uuid, ObjectId) -> io::Result<()>,
+    before_ready: impl FnOnce(),
+) -> io::Result<ProjectExchangeReceipt> {
+    let mut reader = HashReader::new(source);
     let mut magic = vec![0; MAGIC.len()];
     reader.read_exact(&mut magic)?;
     if magic.as_slice()
@@ -318,11 +373,7 @@ fn restore_with(
     }
     let expected = input.roots()?;
     let head = input.head()?;
-    if expected_identity.is_some_and(|identity| identity != (input.project, head.id)) {
-        return Err(invalid(
-            "Project bundle does not match the selected remote identity",
-        ));
-    }
+    check_identity(input.project, head.id)?;
     let current = input
         .manifests
         .get(&head.manifest)
@@ -656,6 +707,18 @@ mod tests {
             return;
         };
         let into = std::env::var_os("RAVEL_RESTORE_CUT_INTO").unwrap();
+        if let Some(base) = std::env::var_os("RAVEL_RESTORE_CUT_DELTA_BASE") {
+            restore_delta_with(
+                Path::new(&base),
+                Path::new(&bundle),
+                Path::new(&into),
+                || {
+                    std::process::exit(71);
+                },
+            )
+            .unwrap();
+            panic!("increment restore did not reach the cut point");
+        }
         let reference = "main".parse().unwrap();
         restore_with(
             Path::new(&bundle),
@@ -672,6 +735,48 @@ mod tests {
         )
         .unwrap();
         panic!("restore did not reach the cut point");
+    }
+
+    #[test]
+    fn streamed_increment_restore_is_not_ready_at_the_publication_cut() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("source");
+        fs::create_dir(&root).unwrap();
+        let project = Project::initialize(&root, "stream-cut").unwrap();
+        let main = "main".parse().unwrap();
+        let token = project
+            .prepare_snapshot(&main, None, &BTreeMap::new())
+            .unwrap();
+        let snapshot = project.resume_snapshot(token.operation).unwrap();
+        let base = t.path().join("base");
+        project.write_ref_bundle(&main, &base).unwrap();
+        let old = "old".parse().unwrap();
+        project
+            .fork_snapshot(&old, &SnapshotSelector::Id(snapshot.id))
+            .unwrap();
+        let delta = t.path().join("thin");
+        project.write_ref_delta(&main, &base, &delta).unwrap();
+        let interrupted = t.path().join("interrupted");
+        let result = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "project_exchange::tests::project_restore_cut_child",
+            ])
+            .env("RAVEL_RESTORE_CUT_BUNDLE", &delta)
+            .env("RAVEL_RESTORE_CUT_INTO", &interrupted)
+            .env("RAVEL_RESTORE_CUT_DELTA_BASE", &base)
+            .status()
+            .unwrap();
+        assert_eq!(result.code(), Some(71));
+        assert!(interrupted.is_dir());
+        assert!(Project::open(&interrupted).is_err());
+        assert!(restore_ref_delta(&base, &delta, &interrupted).is_err());
+        let recovered = t.path().join("recovered");
+        let receipt = restore_ref_delta(&base, &delta, &recovered).unwrap();
+        assert_eq!(receipt.refs.len(), 2);
+        let installed = Project::open(&recovered).unwrap();
+        assert_eq!(installed.snapshot_ref(&old).unwrap(), Some(snapshot.id));
+        assert_eq!(installed.snapshot_ref(&main).unwrap(), Some(snapshot.id));
     }
 
     #[test]

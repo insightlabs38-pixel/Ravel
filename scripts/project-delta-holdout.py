@@ -1,17 +1,18 @@
 #!/usr/bin/env python3
-"""Interleave exact full+increment vs direct increment on a named filesystem."""
+"""Interleave exact Project backup or recovery paths on a named filesystem."""
 import argparse
 import csv
 import hashlib
 import json
 import pathlib
+import shutil
 import subprocess
 import sys
 import tempfile
 import time
 
 
-def compare(binary, directory, rounds, files, size, changed, report):
+def compare(binary, directory, rounds, files, size, changed, report, restoring):
     with tempfile.TemporaryDirectory(dir=directory) as temporary:
         root = pathlib.Path(temporary)
 
@@ -71,13 +72,14 @@ def compare(binary, directory, rounds, files, size, changed, report):
                     target.unlink()
             return elapsed, info["target_digest"], info["target_bytes"], bytes_out
 
-        for n in range(rounds):
-            if n % 2:
-                direct, old = exercise(True), exercise(False)
-            else:
-                old, direct = exercise(False), exercise(True)
-            assert old[1:3] == direct[1:3]
-            report.writerow((files, size, changed, n, old[0], direct[0], *old[2:], direct[3]))
+        if not restoring:
+            for n in range(rounds):
+                if n % 2:
+                    direct, old = exercise(True), exercise(False)
+                else:
+                    old, direct = exercise(False), exercise(True)
+                assert old[1:3] == direct[1:3]
+                report.writerow((files, size, changed, n, old[0], direct[0], *old[2:], direct[3]))
 
         direct, old = exercise(True, keep=True), exercise(False, keep=True)
         assert direct[1:3] == old[1:3]
@@ -89,7 +91,36 @@ def compare(binary, directory, rounds, files, size, changed, report):
             while chunk := a.read(1 << 20):
                 assert chunk == b.read(1 << 20)
             assert not b.read(1)
-        run(root, "project", "verify-bundle-refs", expanded, "--scratch", root)
+        verified = run(root, "project", "verify-bundle-refs", expanded, "--scratch", root)
+        expanded.unlink()
+
+        def recover(direct):
+            delta = root / "live.delta"
+            dest = root / "recovered"
+            start = time.perf_counter_ns()
+            if direct:
+                receipt = run(root, "project", "restore-refs", delta, "--base", base, "--into", dest)
+            else:
+                run(root, "project", "expand-bundle", base, delta, "--into", expanded)
+                receipt = run(root, "project", "restore-refs", expanded, "--into", dest)
+            elapsed = (time.perf_counter_ns() - start) // 1000
+            assert receipt == verified
+            assert run(dest, "project", "doctor", "--all-refs", "--deep")["verification"]["refs"] == receipt["exchange"]["refs"]
+            assert expanded.exists() == (not direct)
+            if not direct:
+                expanded.unlink()
+            shutil.rmtree(dest)
+            return elapsed
+
+        if restoring:
+            recover(False)
+            recover(True)
+            for n in range(rounds):
+                if n % 2:
+                    direct, old = recover(True), recover(False)
+                else:
+                    old, direct = recover(False), recover(True)
+                report.writerow((files, size, changed, n, old, direct, (root / "target.ravel").stat().st_size))
 
 
 def main():
@@ -97,16 +128,18 @@ def main():
     parser.add_argument("binary", type=pathlib.Path)
     parser.add_argument("scratch", type=pathlib.Path)
     parser.add_argument("--rounds", type=int, default=6)
+    parser.add_argument("--restore", action="store_true", help="compare restoring instead of creating")
     options = parser.parse_args()
     if not 1 <= options.rounds <= 30:
         parser.error("--rounds must be between 1 and 30")
     report = csv.writer(sys.stdout, lineterminator="\n")
-    report.writerow((
-        "files", "bytes_per_file", "changed", "round", "full_then_delta_us",
-        "direct_delta_us", "full_bytes", "file_delta_bytes", "live_delta_bytes",
-    ))
+    columns = ("files", "bytes_per_file", "changed", "round")
+    if options.restore:
+        report.writerow((*columns, "expand_then_restore_us", "direct_restore_us", "full_bytes"))
+    else:
+        report.writerow((*columns, "full_then_delta_us", "direct_delta_us", "full_bytes", "file_delta_bytes", "live_delta_bytes"))
     for files, size, changed in ((64, 1 << 20, 1), (1024, 4096, 8), (32, 1 << 20, 32)):
-        compare(options.binary.resolve(strict=True), options.scratch, options.rounds, files, size, changed, report)
+        compare(options.binary.resolve(strict=True), options.scratch, options.rounds, files, size, changed, report, options.restore)
 
 
 if __name__ == "__main__":
