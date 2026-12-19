@@ -19,7 +19,7 @@ Use `project-push --from SNAPSHOT --branch NAME [--expect OLD_SNAPSHOT]` in a Pr
 
 The Project profile writes missing native objects independently, then a deterministic inventory/header and one conditional named-ref update. A prior Project receipt can skip re-downloading one exact object only when the same immutable provider version, ETag and length are still present. Without a matching witness the actual bytes must be read back and compared; ETags are not treated as Ravel content digests. The provider namespace is trusted to honor conditional writes and report version metadata accurately. A clone independently verifies every fetched logical object and the exact Snapshot closure. Old whole-archive refs remain readable and may migrate at the same verified Snapshot; their old archives are not removed. No signature key or runtime state goes into the remote.
 
-The previous 64 MiB limit on an entire Project archive no longer applies to the bank profile. Project Blobs above 64 MiB and up to 512 MiB transfer through immutable 8 MiB parts in a separate namespace. A version-2 descriptor records their exact order; the native Blob ID and byte length stay unchanged. Prior part witnesses let an aligned single-part edit upload only the changed part and new metadata. Every restored part is checked, and the complete reassembled Blob must match its native identity before any Project destination is published. Project and selected-component restores authenticate each part before feeding one bounded reader directly into provisional native Blob storage. There is no extra whole-Blob transfer file. The final native length and identity are still checked separately; missing or corrupt trailing parts and a wrong complete Blob ID publish no Blob. The full Project restore still stages its verified object bank before exposing the destination. This is Ravel-level segmentation, not S3 Multipart Upload, and interrupted writes can leave unreferenced immutable parts. Existing v1 Project descriptors remain readable; older clients cannot read segmented descriptors. Aggregate Project budgets and the private destination-volume staging requirement remain. For provider protocol details, see [AWS conditional writes](https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html) and [S3 object entity tags](https://docs.aws.amazon.com/AmazonS3/latest/API/API_Object.html).
+The previous 64 MiB limit on an entire Project archive no longer applies to the bank profile. Project Blobs above 64 MiB and up to 512 MiB transfer through immutable 8 MiB parts in a separate namespace. A version-2 descriptor records their exact order; the native Blob ID and byte length stay unchanged. Prior part witnesses let an aligned single-part edit upload only the changed part and new metadata. Every restored part is checked, and the complete reassembled Blob must match its native identity before any Project destination is published. Project and selected-component restores authenticate each part before feeding one bounded reader directly into provisional native Blob storage. There is no extra whole-Blob transfer file. The final native length and identity are still checked separately; missing or corrupt trailing parts and a wrong complete Blob ID publish no Blob. The full Project restore always stages private verified state before exposing the destination. This is Ravel-level segmentation, not S3 Multipart Upload, and interrupted writes can leave unreferenced immutable parts. Existing v1 Project descriptors remain readable; older clients cannot read segmented descriptors. Aggregate Project budgets and the private destination-volume staging requirement remain. For provider protocol details, see [AWS conditional writes](https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html) and [S3 object entity tags](https://docs.aws.amazon.com/AmazonS3/latest/API/API_Object.html).
 
 ### Recover one component
 
@@ -241,3 +241,31 @@ and [build and corpus digests](../../research/exchange/S3_RAW_PROJECT_EXT4.meta)
 Reproduce with
 `python3 scripts/s3-raw-project-memory-holdout.py OLD NEW CORPUS SCRATCH`
 against the pinned disposable RustFS fixture.
+
+### Direct private restore for one native repository
+
+When the entire selected Snapshots' ancestry contains one native repository,
+a full S3 Project clone fills that repository's final private pool directly.
+It verifies the exact typed descriptor closure and every pinned commit/tree
+pair before marking the Project ready and publishing the directory without
+replacement. This does not change the provider format, recorded content or
+segmented resume policy. Project history with two or more native repository
+identities retains the verified donor-and-copy path and independent pools.
+
+On ext4 and pinned RustFS 1.1.0, the 63 MiB single-repository comparison
+accounted **259,168 → 130,120 Linux output blocks** in all six complete pairs
+after raw streaming was already enabled. A prior single-repository cohort
+reported the same block counts. That eliminates one staged payload rewrite;
+the counts are process output accounting, not measured physical SSD writes.
+The two-repository control delivered identical contents to different final
+inodes and accounted **149,200 blocks** in both arms. Every receipt agreed
+and every Project passed deep verification before separate materialization.
+Time improved in five of six single-repository pairs in each cohort, but
+controls varied; the supported result is the write reduction, not a stable
+latency multiplier.
+
+[Exact paired rows](../../research/exchange/S3_PROJECT_DIRECT_STAGE_EXT4.csv)
+and [build digests](../../research/exchange/S3_PROJECT_DIRECT_STAGE_EXT4.meta).
+Reproduce with
+`python3 scripts/s3-project-direct-stage-holdout.py OLD NEW CORPUS SCRATCH`
+against the disposable provider.

@@ -800,6 +800,56 @@ pub(crate) fn restore_component_projection(
     })
 }
 
+/// Populate the final private native pool directly when the entire selected
+/// history needs one repository. For multiple independent pools retain the
+/// verified donor strategy. Parse the authoritative header only once.
+#[cfg(feature = "s3")]
+pub(crate) fn restore_remote_project_bank(
+    data: &[u8],
+    (project, snapshot): (Uuid, ObjectId),
+    (into, reference): (&Path, &BranchName),
+    (expected, transferred): (&BTreeMap<ObjectId, Kind>, u64),
+    fill: impl FnOnce(&crate::pool::LoosePool) -> io::Result<()>,
+) -> io::Result<ProjectExchangeReceipt> {
+    let selection = checked_bank_header(data, project, snapshot)?;
+    let groups = selection.roots()?;
+    if groups.len() == 1 {
+        let (repository, group) = groups.into_iter().next().expect("one native repository");
+        let objects = budget(0, expected.len())?;
+        if transferred > bundle::MAX_BYTES {
+            return Err(invalid("Project bank exceeds the native transfer budget"));
+        }
+        return restore_project_directory(into, |stage, final_root| {
+            let mut target = RestoreTarget::create(stage, &selection)?;
+            let location = target.area.join(repository.to_string());
+            fs::create_dir(&location)?;
+            let repo =
+                Repository::initialize_bundle_restore(&location, Some(repository), |repo| {
+                    fill(repo.pool())?;
+                    if &group.closure(repo)? != expected {
+                        return Err(invalid(
+                            "direct Project bank differs from the exact verified closure",
+                        ));
+                    }
+                    group.verify(repo)
+                })?;
+            target.bytes = transferred;
+            target.objects = objects;
+            target.repositories.insert(repository, repo);
+            target.finish(final_root, &selection, Some(reference), || {})
+        });
+    }
+
+    let parent = into
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let temporary = tempfile::tempdir_in(parent)?;
+    let bank = crate::pool::LoosePool::open(temporary.path())?;
+    fill(&bank)?;
+    restore_project_selection_from_bank(selection, groups, &bank, into, reference, Some(expected))
+}
+
 pub(crate) fn restore_project_bank_checked(
     data: &[u8],
     bank: &crate::pool::LoosePool,
@@ -811,6 +861,17 @@ pub(crate) fn restore_project_bank_checked(
 ) -> io::Result<ProjectExchangeReceipt> {
     let selection = checked_bank_header(data, project, snapshot)?;
     let groups = selection.roots()?;
+    restore_project_selection_from_bank(selection, groups, bank, into, reference, expected_records)
+}
+
+fn restore_project_selection_from_bank(
+    selection: Selection,
+    groups: BTreeMap<Uuid, NativeGroup>,
+    bank: &crate::pool::LoosePool,
+    into: &Path,
+    reference: &BranchName,
+    expected_records: Option<&BTreeMap<ObjectId, Kind>>,
+) -> io::Result<ProjectExchangeReceipt> {
     let mut planned = BTreeMap::new();
     if let Some(expected) = expected_records {
         let mut observed = BTreeSet::new();

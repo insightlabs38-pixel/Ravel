@@ -6,7 +6,7 @@ use super::{
 };
 use crate::project_exchange::{
     ComponentPathExport, ComponentProjection, ProjectObjectTransfer, export_banked_component_paths,
-    restore_component_projection, restore_project_bank_checked, select_banked_component,
+    restore_component_projection, restore_remote_project_bank, select_banked_component,
     verify_project_bank_header,
 };
 use std::{cell::Cell, collections::VecDeque};
@@ -75,12 +75,16 @@ impl Descriptor {
             .ok_or_else(|| invalid("S3 Project descriptor omits or misstates a selected object"))
     }
 
-    fn inventory(&self, project: Uuid, snapshot: ObjectId) -> io::Result<BTreeMap<ObjectId, Kind>> {
+    fn inventory(
+        &self,
+        project: Uuid,
+        snapshot: ObjectId,
+    ) -> io::Result<(BTreeMap<ObjectId, Kind>, u64)> {
         let mut records = BTreeMap::new();
-        self.validate(project, snapshot, |id, kind| {
+        let budget = self.validate(project, snapshot, |id, kind| {
             records.insert(id, kind);
         })?;
-        Ok(records)
+        Ok((records, budget))
     }
 
     fn validate(
@@ -88,7 +92,7 @@ impl Descriptor {
         project: Uuid,
         snapshot: ObjectId,
         mut visit: impl FnMut(ObjectId, Kind),
-    ) -> io::Result<()> {
+    ) -> io::Result<u64> {
         if !matches!(self.schema, 1 | 2)
             || self.project != project
             || self.snapshot != snapshot.to_string()
@@ -152,7 +156,7 @@ impl Descriptor {
             visit(id, kind);
             previous = Some(id);
         }
-        Ok(())
+        Ok(bytes)
     }
 }
 
@@ -973,27 +977,20 @@ impl S3Remote {
             super::resume::require_independent_paths(into, path)?;
         }
         let descriptor = self.read_bank_descriptor(bank, project, snapshot)?;
-        let expected = descriptor.inventory(project, snapshot)?;
+        let (expected, transferred) = descriptor.inventory(project, snapshot)?;
         let cache = resume_dir
             .map(|path| PartStage::open(path, &ResumePin::new(self.id, project, snapshot, bank)))
             .transpose()?;
-        let parent = into
-            .parent()
-            .filter(|path| !path.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        let temporary = tempfile::tempdir_in(parent)?;
-        let staged = crate::pool::LoosePool::open(temporary.path())?;
-        staged.populate_provisional(|population| {
-            self.install_bank_rows(population, descriptor.records.iter(), cache.as_ref())
-        })?;
-        let result = restore_project_bank_checked(
+        let result = restore_remote_project_bank(
             descriptor.header.as_bytes(),
-            &staged,
-            into,
-            reference,
-            project,
-            snapshot,
-            Some(&expected),
+            (project, snapshot),
+            (into, reference),
+            (&expected, transferred),
+            |pool| {
+                pool.populate_provisional(|population| {
+                    self.install_bank_rows(population, descriptor.records.iter(), cache.as_ref())
+                })
+            },
         )?;
         Ok((result, cache.as_ref().map(PartStage::stats)))
     }

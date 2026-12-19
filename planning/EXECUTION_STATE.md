@@ -1,6 +1,6 @@
 # Ravel execution state
 
-## Checkpoint: 19 December 2026, 17:08 UTC
+## Checkpoint: 19 December 2026, 17:13 UTC
 
 - Code Olympics Endurance development ends **21 December 18:00 UTC**. Work in `develop` with one source writer. Leave earlier hosted runs and `main` alone. Releases, tags, and submission remain owner-controlled. ZeroS3 stays paused.
 - The approved H12 directive supplements v2.2. Finish original implementation, research and qualification ahead of X1–X6. Public README and guides belong to the release phase; operational help and engineering evidence stay current.
@@ -62,6 +62,8 @@
 - Standalone clone/fetch stream large ordinary raw S3 bodies into exact native staging. Real 63 MiB loopback clones used **78.35→16.22 MiB** peak process RSS and **446→315 ms** wall in six matched pairs; exact receipts and output. Smaller and segmented paths are unchanged. [Evidence](subsystems/exchange/S3_REMOTE.md#large-ordinary-blobs-in-standalone-clone-and-fetch).
 
 - The same exact raw transfer path now covers Project and selected-component receivers. Real 63 MiB cases cut peak RSS below **17 MiB** in both; full Project time was mixed, selected-component wall improved in five of six pairs. [Proof](subsystems/exchange/S3_REMOTE.md#large-raw-records-in-project-bank-receivers).
+
+- Single-repository S3 Project restores now write the verified final private pool directly. The exact 63 MiB fixture accounted **259,168→130,120** output blocks; the two-repository control retained independent copies and unchanged output counts. [Proof](subsystems/exchange/S3_REMOTE.md#direct-private-restore-for-one-native-repository).
 
 ## Next
 
