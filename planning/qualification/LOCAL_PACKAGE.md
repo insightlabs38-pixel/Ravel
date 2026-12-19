@@ -85,3 +85,39 @@ staging on packed single-revision and named-ref v17 receivers.
 The refusal left each database unchanged; the new binary verified each
 closure and found no staged change. The build was a private test candidate,
 not a tag, public archive, or submission.
+
+## Optional warm dependency cache
+
+When packaging several different revisions on one Linux host, set
+`RAVEL_PACKAGE_REUSE_DEPENDENCIES=1` and an explicit `CARGO_TARGET_DIR`
+to reuse Cargo dependencies for the same toolchain and profile. A
+separate advisory writer lease protects this cache. Each build cleans
+the Ravel crate before compiling the selected source, verifies its
+embedded revision before and after extraction, and runs the same
+protected Project dogfood. The archive retains the selected commit's
+timestamp. With no explicit cache, or without `flock`, the earlier
+revision-private recipe remains available and no shared cache is used.
+
+Observed on one Linux x86-64 toolchain, with the two complete checked
+revisions built in opposite order in independent cache roots:
+
+| Revision | Cold | With dependencies warm | Archive |
+| --- | ---: | ---: | ---: |
+| `4d5971e` | 306.6 s | 92.7 s / 95.0 s | 9,658,044 B |
+| `5d2ba2b` | 293.4 s | 103.9 s | 9,709,442 B |
+
+The warm archives matched both their cold counterparts and the
+earlier revision-private builds byte-for-byte. Each cache occupied
+633.0–633.9 MB, rather than retaining
+a separate dependency tree for each checked revision. A competing lock
+attempt was refused while an independent package writer held the lease.
+This is a repeated-revision caching option; a cold build still pays
+dependency compilation and warm builds still rebuild the application.
+[Raw proof](PACKAGE_CACHE_LINUX.csv).
+
+Reproduce the two cache-root comparison with
+`bash scripts/package-cache-holdout.sh RAVEL_GIT_ROOT REV_A REV_B DISPOSABLE_SCRATCH`.
+The package driver refuses a linked cache lease before building. The
+separate RustFS fixture verifies usable extraction space and the exact
+expanded size before executing a pinned download; a short extraction
+refuses instead of launching an incomplete binary.

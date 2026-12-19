@@ -40,10 +40,32 @@ mkdir "$d/source" "$d/content" "$d/proof"
 git -C "$root" archive "$rev" | tar -xf - -C "$d/source"
 host="$(rustc -vV | awk '/^host: /{print $2}')"
 export SOURCE_DATE_EPOCH="$epoch" RAVEL_PACKAGE_REVISION="$rev"
-cache="$(python3 -c 'import pathlib,sys;print(pathlib.Path(sys.argv[1]).resolve())' "${CARGO_TARGET_DIR:-$d/target}")"
-# A shared cache may have newer file clocks from another extracted revision.
-# Reuse package artifacts only within this exact revision and path policy.
-export CARGO_TARGET_DIR="$cache/ravel-package-path-map-v1/$rev"
+supplied_cache="${CARGO_TARGET_DIR:-}"
+cache="$(python3 -c 'import pathlib,sys;print(pathlib.Path(sys.argv[1]).resolve())' "${supplied_cache:-$d/target}")"
+reuse_dependency_cache=0
+if [[ -n "$supplied_cache" && "${RAVEL_PACKAGE_REUSE_DEPENDENCIES:-0}" == 1 ]] && command -v flock >/dev/null; then
+    key="$(rustc -vV | sha256sum | awk '{print $1}')"
+    cache_domain="$cache/ravel-package-dependencies-v2/$profile/$key"
+    mkdir -p "$cache_domain"
+    if [[ -L "$cache_domain/package.lock" ]]; then
+        printf '%s\n' 'The package cache lock must not be a symbolic link.' >&2
+        exit 1
+    fi
+    exec {package_lease}>>"$cache_domain/package.lock"
+    flock -x -w 600 "$package_lease" || {
+        printf '%s\n' 'Another package writer still holds this dependency cache.' >&2
+        exit 1
+    }
+    export CARGO_TARGET_DIR="$cache_domain/target"
+    # Build dependency bytes with one clock across exact source revisions.
+    # Tar timestamps still use the selected commit time below.
+    export SOURCE_DATE_EPOCH=0
+    reuse_dependency_cache=1
+else
+    # A caller cache may have newer clocks from another extracted revision.
+    # The fallback isolates all package artifacts by exact revision.
+    export CARGO_TARGET_DIR="$cache/ravel-package-path-map-v1/$rev"
+fi
 export RAVEL_PACKAGE_SOURCE_ROOT="$d/source"
 export RAVEL_PACKAGE_TARGET_ROOT="$CARGO_TARGET_DIR"
 export RAVEL_PACKAGE_REGISTRY_ROOT="$(python3 -c 'import pathlib,sys;print(pathlib.Path(sys.argv[1]).resolve())' "${CARGO_HOME:-$HOME/.cargo}/registry")"
@@ -66,6 +88,11 @@ exec "$compiler" "$@"
 WRAPPER
 chmod 0755 "$d/rustc-wrapper"
 export RUSTC_WRAPPER="$d/rustc-wrapper" RUSTC_WORKSPACE_WRAPPER=
+if [[ "$reuse_dependency_cache" == 1 ]]; then
+    # A clean project crate guarantees that older archive mtimes cannot
+    # silently reuse a newer revision. Third-party fingerprints stay warm.
+    (cd "$d/source"; cargo clean --release -p ravel)
+fi
 binary="$(
     cd "$d/source"
     cargo build --release --locked --bin ravel "${cargo_features[@]}" --message-format=json |

@@ -12,7 +12,22 @@ static_url='https://github.com/rustfs/rustfs/releases/download/1.1.0/rustfs-linu
 archive_sha='09ff3c593fea638645f071605716335203fc10c4fa6ee7b3855dc3be14819068'
 curl -fLsS --max-time 90 "$static_url" -o "$d/rustfs.zip"
 printf '%s  %s\n' "$archive_sha" "$d/rustfs.zip" | sha256sum -c -
+expanded_bytes="$(unzip -l "$d/rustfs.zip" rustfs | awk '$NF=="rustfs"{print $1}')"
+if [[ ! "$expanded_bytes" =~ ^[0-9]+$ ]]; then
+    printf '%s\n' 'The pinned RustFS archive does not contain one ordinary executable.' >&2
+    exit 1
+fi
+available="$(df -P -B1 "$d" | awk 'NR==2{print $4}')"
+if [[ "$available" =~ ^[0-9]+$ ]] && (( available < expanded_bytes )); then
+    printf 'RustFS needs %s bytes of temporary space after download; only %s are available.\n'         "$expanded_bytes" "$available" >&2
+    exit 1
+fi
 unzip -p "$d/rustfs.zip" rustfs > "$d/rustfs"
+if [[ "$(stat -c %s "$d/rustfs")" != "$expanded_bytes" ]]; then
+    printf '%s\n' 'The extracted RustFS executable has the wrong size; check temporary space.' >&2
+    exit 1
+fi
+rm -- "$d/rustfs.zip"
 chmod u+x "$d/rustfs"
 mkdir "$d/data" "$d/home"
 port="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')"
