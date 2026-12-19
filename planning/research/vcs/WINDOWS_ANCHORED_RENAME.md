@@ -1,13 +1,13 @@
 # Windows anchored directory rename probe
 
 The ordinary Rust capability-directory rename on Windows resolves full
-paths and uses replacing \`std::fs::rename\`. The existing fresh-directory
+paths and uses replacing `std::fs::rename`. The existing fresh-directory
 publisher uses a different no-replace path and is not a substitute for
 anchored worktree mutation.
 
 The fixture runs on stock Windows in a newly created scratch directory.
-It compares the documented Win32 \`FileRenameInfo\` directory-handle form
-and native \`FileRenameInformation\`, with Win32 absolute-path rename as
+It compares the documented Win32 `FileRenameInfo` directory-handle form
+and native `FileRenameInformation`, with Win32 absolute-path rename as
 a positive control only. Each method checks same-parent and cross-parent
 moves, and refusal with an occupied file, directory, case-folded name,
 or junction. Results include native and mapped errors; acceptance is not
@@ -18,7 +18,31 @@ assumed just because the API permits representing the destination.
 - [Microsoft: NtSetInformationFile access requirements](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/content/ntifs/nf-ntifs-ntsetinformationfile)
 
 Reproduce on an ordinary local NTFS Windows installation with
-\`python scripts/windows-anchored-rename-probe.py\`. This does not enable
+`python scripts/windows-anchored-rename-probe.py`. This does not enable
 any worktree operation. Even a passing primitive needs a safe Rust
 binding, anchored no-follow source acquisition, checks with open children
 and crash-recovery tests for the full file/directory journal before use.
+
+## Hosted native result
+
+The Windows Server 2022 runner executed all 18 cases and passed its
+ordinary Ravel test lane. The Win32 absolute positive control performed
+both empty moves and refused all four occupied destinations. Win32
+FileRenameInfo with a non-null parent handle returned Win32 error 87
+(invalid parameter) for every case on this runner. Native
+NtSetInformationFile performed the same-parent and cross-parent moves;
+all four occupied targets returned 0xc0000035, mapped to Win32 183, and
+both source bytes and existing names were preserved. This includes the
+case-folded alias and junction. These are concrete observations on this
+runner, not a general statement about Win32 support.
+
+[Native job](https://github.com/insightlabs38-pixel/Ravel/actions/runs/50524286244/job/155896277969)
+· [18 raw outcomes](WINDOWS_ANCHORED_RENAME_WINDOWS2022.jsonl)
+· [Go's published handle-relative native implementation](https://go.googlesource.com/go.git/+/bbfb5b2de012e4b85322f44d007eff3f46548af4/src/internal/syscall/windows/at_windows.go#368).
+
+Ravel still refuses in-place Windows file/directory transitions. The
+native call is evidence for a future safe binding, not a fallback to
+an ambient path or authority to change the unsafe-code policy. The
+next proof must hold or reject a rebound target parent, verify a source
+acquired with no-follow anchored semantics, exercise open children,
+and drive the actual journal's dirty-file and process-exit cases.
