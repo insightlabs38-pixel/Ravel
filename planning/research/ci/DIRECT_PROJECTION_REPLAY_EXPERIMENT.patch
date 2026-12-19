@@ -1,0 +1,442 @@
+--- a/src/isolated_tasks.rs
++++ b/src/isolated_tasks.rs
+@@ -240,6 +240,83 @@
+     Ok(())
+ }
+ 
++fn projection_hasher() -> blake3::Hasher {
++    let mut hash = blake3::Hasher::new();
++    hash.update(b"RAVEL\0ISOLATED-INPUTS\0v1\0");
++    hash
++}
++
++fn projection_path(hash: &mut blake3::Hasher, path: &str) {
++    hash.update(&(path.len() as u64).to_le_bytes());
++    hash.update(path.as_bytes());
++}
++
++fn projection_file(hash: &mut blake3::Hasher, executable: bool, bytes: &blake3::Hash) {
++    hash.update(b"F");
++    hash.update(&[u8::from(executable)]);
++    hash.update(bytes.as_bytes());
++}
++
++/// A conservative no-checkout projection for a single large ordinary
++/// non-executable file at the root of the already exact private source.
++/// Directory shapes, modes, and dependency staging retain the old path.
++pub(crate) fn replay_projection(
++    source: &Path,
++    task: &Task,
++    cancelled: &impl Fn() -> io::Result<bool>,
++) -> io::Result<Option<ObjectId>> {
++    const MIN_REPLAY_PROBE: u64 = 8 << 20;
++    let [name] = task.inputs.as_slice() else {
++        return Ok(None);
++    };
++    if task.directory.is_some() || name.contains('/') || !task.needs.is_empty() {
++        return Ok(None);
++    }
++    let root = Dir::open_ambient_dir(source, ambient_authority())?;
++    let observed = root.symlink_metadata(name)?;
++    if !observed.is_file() || observed.len() < MIN_REPLAY_PROBE || observed.len() > WORK_BYTES {
++        return Ok(None);
++    }
++    let mut options = OpenOptions::new();
++    options.read(true).follow(FollowSymlinks::No);
++    let mut file = root.open_with(name, &options)?.into_std();
++    let start = file.metadata()?;
++    if !start.is_file() || start.len() != observed.len() || start.permissions().mode() & 0o111 != 0
++    {
++        return Ok(None);
++    }
++    let opened = same_file::Handle::from_file(file.try_clone()?)?;
++    let mut buffer = [0; 64 << 10];
++    let mut remaining = start.len();
++    let mut bytes = blob_hasher(remaining);
++    let mut last = None;
++    while remaining != 0 {
++        let now = Instant::now();
++        if last.is_none_or(|then| now.duration_since(then) >= Duration::from_millis(100)) {
++            guard_cancel(cancelled)?;
++            last = Some(now);
++        }
++        let count = remaining.min(buffer.len() as u64) as usize;
++        file.read_exact(&mut buffer[..count])?;
++        bytes.update(&buffer[..count]);
++        remaining -= count as u64;
++    }
++    let end = file.metadata()?;
++    let current = same_file::Handle::from_file(root.open_with(name, &options)?.into_std())?;
++    if file.read(&mut [0])? != 0
++        || start.len() != end.len()
++        || start.modified()? != end.modified()?
++        || end.permissions().mode() & 0o111 != 0
++        || opened != current
++    {
++        return Ok(None);
++    }
++    let mut hash = projection_hasher();
++    projection_path(&mut hash, name);
++    projection_file(&mut hash, false, &bytes.finalize());
++    Ok(Some(ObjectId(*hash.finalize().as_bytes())))
++}
++
+ fn projection_identity(
+     dir: &Dir,
+     buffer: &mut [u8],
+@@ -267,8 +344,7 @@
+                 format!("{prefix}/{name}")
+             };
+             let meta = dir.symlink_metadata(name)?;
+-            hash.update(&(path.len() as u64).to_le_bytes());
+-            hash.update(path.as_bytes());
++            projection_path(hash, &path);
+             if meta.is_dir() {
+                 hash.update(b"D");
+                 visit(
+@@ -297,17 +373,18 @@
+                 if file.read(&mut [0])? != 0 {
+                     return Err(invalid("projected input changed before cache proof"));
+                 }
+-                hash.update(b"F");
+-                hash.update(&[u8::from(meta.permissions().mode() & 0o111 != 0)]);
+-                hash.update(bytes.finalize().as_bytes());
++                projection_file(
++                    hash,
++                    meta.permissions().mode() & 0o111 != 0,
++                    &bytes.finalize(),
++                );
+             } else {
+                 return Err(invalid("projected input is not ordinary"));
+             }
+         }
+         Ok(())
+     }
+-    let mut hash = blake3::Hasher::new();
+-    hash.update(b"RAVEL\0ISOLATED-INPUTS\0v1\0");
++    let mut hash = projection_hasher();
+     visit(dir, "", &mut hash, buffer, check)?;
+     Ok(ObjectId(*hash.finalize().as_bytes()))
+ }
+@@ -442,3 +519,63 @@
+ fn invalid(message: &'static str) -> io::Error {
+     io::Error::new(io::ErrorKind::InvalidData, message)
+ }
++
++#[cfg(test)]
++mod checkout_free_projection_tests {
++    use super::*;
++
++    #[test]
++    fn direct_projection_matches_private_checkout_for_large_exact_source() {
++        let tmp = tempfile::tempdir().unwrap();
++        let source = tmp.path().join("source");
++        let runs = tmp.path().join("runs");
++        let metadata = tmp.path().join("metadata");
++        for path in [&source, &runs, &metadata] {
++            std::fs::create_dir(path).unwrap();
++        }
++        let task = crate::pipeline::Pipeline::parse(
++            r#"
++schema=1
++name='direct-proof'
++isolated_jobs=2
++[[tasks]]
++name='build'
++argv=['/bin/sh','-c','cp payload out']
++inputs=['payload']
++outputs=['out']
++deterministic_host_cache=true
++"#,
++        )
++        .unwrap()
++        .tasks
++        .remove(0);
++        let file = source.join("payload");
++        std::fs::write(&file, vec![47; (8 << 20) + 13]).unwrap();
++        let store = RunStore::open(&metadata, true).unwrap();
++        let direct = replay_projection(&source, &task, &|| Ok(false))
++            .unwrap()
++            .unwrap();
++        let (_, copy) = prepare(&store, &source, &runs, &[], &task, &|| Ok(false)).unwrap();
++        assert_eq!(Some(direct), copy);
++        let mut changed = std::fs::OpenOptions::new()
++            .append(true)
++            .open(&file)
++            .unwrap();
++        changed.write_all(b"one edit").unwrap();
++        drop(changed);
++        let edited = replay_projection(&source, &task, &|| Ok(false))
++            .unwrap()
++            .unwrap();
++        assert_ne!(edited, direct);
++        let (_, copy) = prepare(&store, &source, &runs, &[], &task, &|| Ok(false)).unwrap();
++        assert_eq!(Some(edited), copy);
++        let mut perm = std::fs::metadata(&file).unwrap().permissions();
++        perm.set_mode(0o755);
++        std::fs::set_permissions(&file, perm).unwrap();
++        assert!(
++            replay_projection(&source, &task, &|| Ok(false))
++                .unwrap()
++                .is_none()
++        );
++    }
++}
+--- a/src/host_parallel.rs
++++ b/src/host_parallel.rs
+@@ -47,7 +47,7 @@
+         key: ObjectId,
+         hit: CacheHit,
+         artifact: Artifact,
+-        checkout: TempDir,
++        checkout: Option<TempDir>,
+     },
+ }
+ 
+@@ -85,6 +85,17 @@
+     if options.cache_scope.is_some() {
+         task_cache::ensure(&db)?;
+     }
++    // The fast probe is advisory and conservative. An empty local cache
++    // must not cause a speculative read before preparing a fresh checkout.
++    let direct_replay = options.cache_scope.is_some()
++        && store.cache_donor.is_none()
++        && db
++            .query_row("SELECT EXISTS(SELECT 1 FROM isolated_actions)", [], |r| {
++                r.get::<_, bool>(0)
++            })
++            .unwrap_or(false);
++    #[cfg(feature = "signing")]
++    let direct_replay = direct_replay && store.cache_capsules.is_none();
+     let tasks: Vec<&Task> = plan
+         .order
+         .iter()
+@@ -245,6 +256,7 @@
+                                 abort,
+                                 policy: plan.config,
+                                 cache: options.cache_scope,
++                                direct_replay,
+                                 docker: options.docker,
+                             };
+                             worker.run(task, i, &outputs)
+@@ -341,10 +353,23 @@
+                                 abort: &abort,
+                                 policy: plan.config,
+                                 cache: None,
++                                direct_replay: false,
+                                 docker: options.docker,
+                             };
+-                            worker
+-                                .execute_prepared(task, i, checkout)
++                            let prepared = match checkout {
++                                Some(checkout) => Ok(checkout),
++                                None => isolated_tasks::prepare(
++                                    store,
++                                    captured,
++                                    run,
++                                    &[],
++                                    task,
++                                    &|| worker.cancelled(),
++                                )
++                                .map(|(checkout, _)| checkout),
++                            };
++                            prepared
++                                .and_then(|checkout| worker.execute_prepared(task, i, checkout))
+                                 .map(|(outcome, checkout)| {
+                                     WorkerReceipt::Executed(
+                                         outcome,
+@@ -472,6 +497,7 @@
+     abort: &'a AtomicBool,
+     policy: ObjectId,
+     cache: Option<&'a str>,
++    direct_replay: bool,
+     docker: Option<&'a Docker>,
+ }
+ impl WorkerContext<'_> {
+@@ -486,6 +512,29 @@
+         outputs: &[DependencyOutput],
+     ) -> io::Result<WorkerReceipt> {
+         let cancelled = || self.cancelled();
++        if self.direct_replay && task.deterministic_host_cache && outputs.is_empty() {
++            if let (Some(scope), Ok(Some(input))) = (
++                self.cache,
++                isolated_tasks::replay_projection(self.source, task, &cancelled),
++            ) {
++                let key_for =
++                    || task_cache::action_key(task, input, outputs, self.policy, scope).ok();
++                if let Some(key) = key_for() {
++                    if let Lookup::Reusable(hit, artifact) =
++                        task_cache::lookup(self.store, key, &task.name)?
++                    {
++                        if key_for() == Some(key) {
++                            return Ok(WorkerReceipt::Reusable {
++                                key,
++                                hit,
++                                artifact,
++                                checkout: None,
++                            });
++                        }
++                    }
++                }
++            }
++        }
+         let (checkout, projection) =
+             isolated_tasks::prepare(self.store, self.source, self.run, outputs, task, &cancelled)?;
+         let key_for = || {
+@@ -508,7 +557,7 @@
+                         key,
+                         hit,
+                         artifact,
+-                        checkout,
++                        checkout: Some(checkout),
+                     });
+                 }
+                 Lookup::Reusable(_, _) => miss = Some(Miss::ActionChanged),
+--- /dev/null
++++ b/scripts/direct-projection-replay-holdout.py
+@@ -0,0 +1,145 @@
++#!/usr/bin/env python3
++"""Compare real trusted-host DAG replay using equally pinned private clones."""
++import csv
++import hashlib
++import json
++import os
++from pathlib import Path
++import shutil
++import subprocess
++import sys
++import tempfile
++import time
++
++stock, trial, asset, meter, scratch = [Path(arg).resolve(strict=True) for arg in sys.argv[1:6]]
++pairs = int(sys.argv[6])
++assert 9_000_000 < asset.stat().st_size < 18 << 20
++change = b"scope-fixture-edit\n"
++
++
++def digest(path):
++    with path.open("rb") as f:
++        return hashlib.file_digest(f, "sha256").hexdigest()
++
++
++binaries = (digest(stock), digest(trial))
++assert binaries[0] != binaries[1], "need two independently rebuilt executables"
++print("binaries", *binaries, "source bytes", asset.stat().st_size, file=sys.stderr)
++
++
++def argv(tool, at, *args):
++    return [tool, "--json", "--at", at, *args]
++
++
++def read(tool, at, *args):
++    return json.loads(subprocess.check_output(argv(tool, at, *args)))
++
++
++def timed(tool, at, *args):
++    start = time.perf_counter_ns()
++    p = subprocess.run([meter, *argv(tool, at, *args)], capture_output=True, text=True)
++    elapsed = time.perf_counter_ns() - start
++    assert p.returncode == 0, p.stderr
++    candidates = [line for line in p.stderr.splitlines() if line.startswith("ravel-holdout-usage:")]
++    assert len(candidates) == 1, p.stderr
++    _, rss, cpu = candidates[0].split(":")
++    return json.loads(p.stdout), elapsed, float(cpu), int(rss)
++
++
++def commit(at, *paths):
++    read(stock, at, "add", *paths)
++    return read(stock, at, "commit", "-m", "pinned replay fixture",
++                "--author-name", "Fixture", "--author-email", "fixture@example.test")["commit"]
++
++
++out = csv.writer(sys.stdout, lineterminator="\n")
++out.writerow(("phase", "pair", "implementation", "elapsed_ns", "cpu_s", "rss_kib",
++              "pinned_commit", "replayed_tasks", "payload_bytes", "join_artifact"))
++for pair in range(1, pairs + 1):
++    with tempfile.TemporaryDirectory(dir=scratch, prefix="direct-replay-native-") as td:
++        root = Path(td)
++        seed, remote, first, second = (root / name for name in ("seed","remote","first","second"))
++        seed.mkdir()
++        read(stock, seed, "init")
++        shutil.copyfile(asset, seed / "left")
++        shutil.copyfile(asset, seed / "right")
++        (seed/"join-config").write_text("concat")
++        (seed/"unrelated").write_text("first version")
++        (seed/"pipeline.toml").write_text("""schema=1
++name='exact-projection-replay'
++isolated_jobs=2
++[[tasks]]
++name='alpha'
++argv=['/bin/sh','-c','cp left alpha.bin']
++inputs=['left']
++outputs=['alpha.bin']
++deterministic_host_cache=true
++[[tasks]]
++name='beta'
++argv=['/bin/sh','-c','cp right beta.bin']
++inputs=['right']
++outputs=['beta.bin']
++deterministic_host_cache=true
++[[tasks]]
++name='join'
++needs=['alpha','beta']
++argv=['/bin/sh','-c','test "$(cat join-config)" = concat && cat alpha.bin beta.bin > result.bin']
++inputs=['join-config']
++outputs=['result.bin']
++deterministic_host_cache=true
++""")
++        base = commit(seed,"left","right","join-config","unrelated","pipeline.toml")
++        (seed/"unrelated").write_text("disjoint version")
++        disjoint = commit(seed,"unrelated")
++        with (seed/"left").open("ab") as f:
++            f.write(change)
++        edit = commit(seed,"left")
++        read(stock, root, "remote","init",remote)
++        read(stock, seed, "remote","push",remote)
++        for clone in (first,second):
++            result = read(stock, root,"remote","clone",remote,"--expect-head",edit,"--into",clone)
++            assert result["transfer"]["commit"] == edit
++
++        expected = (
++            ("cold",base,set()),
++            ("warm",base,{"alpha","beta","join"}),
++            ("disjoint",disjoint,{"alpha","beta","join"}),
++            ("edit",edit,{"beta"}),
++            ("edited-warm",edit,{"alpha","beta","join"}),
++        )
++        run_ids = {"prior": [], "direct": []}
++        for phase, pinned, replays in expected:
++            arms = (("prior",stock,first),("direct",trial,second))
++            if pair % 2 == 0:
++                arms = arms[::-1]
++            exact = None
++            for name, binary, at in arms:
++                result, wall, cpu, rss = timed(binary,at,"pipeline","run","pipeline.toml","--from",pinned,
++                                                "--trusted-host","--host-cache-scope","direct-replay-fixture")
++                run = result["run"]
++                assert run["state"]=="succeeded" and run["history"]==pinned, run
++                assert run["full_coverage"] == (not replays), run
++                assert {x["task"] for x in run.get("task_replays",[])}==replays, run
++                assert all(x["producer"] in run_ids[name] for x in run.get("task_replays",[])), run
++                assert run["id"] not in run_ids[name]
++                run_ids[name].append(run["id"])
++                usage = read(binary,at,"pipeline","artifacts",run["id"],"--usage")
++                joined = next(row["artifact"] for row in usage["artifacts"] if row["task"]=="join")
++                proof = (joined["id"],usage["usage"]["logical_output_bytes"],usage["usage"]["distinct_payloads"])
++                assert exact is None or exact==proof
++                exact = proof
++                dst = root/"exact-output"
++                if phase in ("cold","edit"):
++                    read(binary,at,"pipeline","export-artifact",joined["id"],"--into",dst)
++                    expected_bytes = hashlib.sha256()
++                    for i in range(2):
++                        with asset.open("rb") as stream:
++                            for buf in iter(lambda:stream.read(1<<20),b""):
++                                expected_bytes.update(buf)
++                        if i==0 and phase=="edit":
++                            expected_bytes.update(change)
++                    assert digest(dst/"result.bin")==expected_bytes.hexdigest()
++                    shutil.rmtree(dst)
++                out.writerow((phase,pair,name,wall,f"{cpu:.6f}",rss,pinned,len(replays),
++                              usage["usage"]["logical_output_bytes"],joined["id"]))
++                sys.stdout.flush()

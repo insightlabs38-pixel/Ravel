@@ -36,8 +36,11 @@ The R45 Project bisect freezes named endpoints and verifies each Run.
 Project queries now select exact published Change Set endpoints. Continue
 original storage lifecycle, portability and backup work before stretches.
 Atomic CI artifact export and memory-bounded selected S3 downloads are qualified. The optional ZeroS3 path passed exact Project restore across a normal restart.
-The runtime artifact pool is separate; current storage observations authorize no removal. H60: reassess candidate, real platforms/providers
-and defects. H66: aim for verified clean deliverables and accurate judging docs.
+Runtime artifact usage now reports exact Run references and observed physical
+footprint; it authorizes no removal. Checkout-free warm replay was held
+after matched real DAG tests. Next: measure grouped Tree/Commit layouts
+on verified histories before proposing a fenced native receiver. H60:
+reassess candidate, real platforms/providers and defects. H66: aim for verified clean deliverables and accurate judging docs.
 
 Run `bash scripts/qualify-local.sh --full`; use
 `bash scripts/package-local.sh REV NEW_ARCHIVE.tar.gz full` for a private
