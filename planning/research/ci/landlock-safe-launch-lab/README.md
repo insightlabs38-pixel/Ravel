@@ -41,3 +41,29 @@ TCP bind and connect denials with the parent's known working listener.
 That result does not imply isolation for any protocol not tested here,
 does not install a runtime provider and does not replace the qualified
 OCI path.
+
+### New Internet-family socket control
+
+The standalone `--socket-filter-fixture` checks one property: a trusted
+single-thread supervisor installs a seccomp filter refusing creation of
+new IPv4 and IPv6 sockets. The positive controls use only this fixture's
+loopback and the local IPC control still works. The combined
+`--inet-socket-fixture` requires the original filesystem and TCP policy
+plus that filter before starting the exact static child. Either
+installation failure refuses the launch.
+
+The current local runner passed the isolated socket check; required
+Landlock refused the combined launch before the child. Local static
+x86-64 binary SHA-256:
+`76af5741d47dfa27d98c7ffdb1188042f30e6628c0c597a0c54ae9384500a7a2`.
+The new combined result awaits the separate hosted kernel.
+
+See the [kernel seccomp documentation](https://docs.kernel.org/userspace-api/seccomp_filter.html)
+for its intentionally limited syscall-filtering scope; the Rust adapter
+uses the pinned [seccompiler library](https://github.com/rust-vmm/seccompiler).
+The [mainline Landlock guide](https://www.kernel.org/doc/html/next/userspace-api/landlock.html)
+documents pathname Unix socket controls from ABI 9 and UDP controls
+from ABI 10; the previously verified hosted kernel reported ABI 8.
+This experiment does not establish general network isolation, any
+claim about inherited or transferred descriptors, or an untrusted-task
+provider. No production dependency or default changes.

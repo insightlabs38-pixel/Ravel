@@ -26,7 +26,7 @@ jobs:
           cc -std=c11 -O2 -Wall -Wextra -Werror scripts/landlock-native-policy-probe.c -o "$RUNNER_TEMP/ravel-landlock-native-policy-probe"
           "$RUNNER_TEMP/ravel-landlock-native-policy-probe"
       - run: rustup toolchain install 1.85.1 --profile minimal
-      - name: Check strict filesystem and TCP policy across a static child launch
+      - name: Check strict filesystem and socket policies across a static child launch
         working-directory: planning/research/ci/landlock-safe-launch-lab
         env:
           RUSTFLAGS: -C target-feature=+crt-static
@@ -35,3 +35,5 @@ jobs:
           cargo +1.85.1 build --locked --release --target x86_64-unknown-linux-gnu
           "$CARGO_TARGET_DIR/x86_64-unknown-linux-gnu/release/ravel-landlock-safe-launch-lab"
           "$CARGO_TARGET_DIR/x86_64-unknown-linux-gnu/release/ravel-landlock-safe-launch-lab" --tcp-fixture
+          "$CARGO_TARGET_DIR/x86_64-unknown-linux-gnu/release/ravel-landlock-safe-launch-lab" --socket-filter-fixture
+          "$CARGO_TARGET_DIR/x86_64-unknown-linux-gnu/release/ravel-landlock-safe-launch-lab" --inet-socket-fixture
