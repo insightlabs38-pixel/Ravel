@@ -62,8 +62,8 @@ discarding the original. Prepared cancellation and completed cleanup use
 only recognized private entries. Older binaries cannot apply the shape or
 unlink its separately named private staging. This is not recursive
 overwrite, applying-phase rollback, or power-loss qualification.
-Structural changes during merge/replay and Windows branch switching still
-refuse; ordinary Windows regular-file add/replace/remove remains available.
+Windows topology and structural changes during replay, rebase and reversal
+still refuse; ordinary Windows regular-file add/replace/remove remains available.
 
 On Linux/ext4 the 311-commit Git import dogfood exercised simultaneous
 expansion and collapse, 192 sibling directories with a 96-descriptor
@@ -80,5 +80,27 @@ for a pending operation. Both shallow and deep checks accept a valid exact
 file/directory intent before mutation and after the backup cut, when the
 anchor may be absent. They still refuse substituted journal rows, even if
 the replacement Blob is valid and already present. The same regression
-failed on the prior implementation before any mutation; ordinary
-merge/replay or Windows topology support did not expand.
+failed on the prior implementation before any mutation. That verification
+fix did not expand which operations could change topology.
+
+
+### Ordinary topology merges
+
+An ordinary merge on Linux/macOS can now advance the active branch across
+the same recognized file/directory transitions. A fast-forward and a clean
+three-way merge keep the active name; an independent source ref is not
+rewritten. Disjoint changes carry forward, and incompatible path layout
+still refuses instead of inventing a resolution. Dirty old bytes and
+untracked directory members block the move; child-exit recovery shares the
+existing exact journal and no-replace staging. This is not authority to
+replace arbitrary worktree entries, and it does not enable topology changes
+during cherry-pick, rebase, undo or redo, or on Windows.
+
+On native Linux, both merge forms survived interrupted expansion and
+a subsequent fast-forward collapse. A real 294-commit Git-derived fixture
+produced the identical independent Git merge tree, preserved ordered parents,
+source ref and executable mode, and traversed 192 sibling directories with
+a 96-descriptor limit. The incumbent refused the shift and the new CLI
+refused an untracked occupant before continuing. Reproduce with
+`bash scripts/structural-merge-dogfood.sh OLD_RAVEL NEW_RAVEL RIPGREP_BARE SCRATCH`
+with `compat-holdout` at the pin checked by the script.

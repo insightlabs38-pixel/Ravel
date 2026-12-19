@@ -162,22 +162,17 @@ impl Repository {
                 }
             }
         }
-        let changes = crate::transition::between(
-            &self.tree_files(old_tip)?,
-            &self.tree_files(Some(new_tip))?,
-        )?;
-        self.preflight_changes(&changes)?;
         let (replay, replay_choices) = match replay {
             Some((source, choices)) => (Some(source), choices),
             None => (None, crate::replay::ReplayChoices::new()),
         };
-        let plan = SwitchPlan {
+        let mut plan = SwitchPlan {
             origin: origin.clone(),
             destination: origin.clone(),
             old_tip,
             new_tip,
             index_generation,
-            changes,
+            changes: Vec::new(),
             advance: true,
             stage_remove: false,
             reversal,
@@ -185,6 +180,8 @@ impl Repository {
             replay_choices,
             rebase,
         };
+        plan.changes = plan.derived_changes(self)?;
+        self.preflight_changes(&plan.changes)?;
         #[cfg(windows)]
         self.validate_windows_checkout(&plan)?;
         self.persist_plan(plan, merge)

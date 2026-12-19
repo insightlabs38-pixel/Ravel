@@ -175,6 +175,7 @@ impl Repository {
                 conflicts: Vec::new(),
             },
             &before,
+            false,
         )?;
         let unresolved: BTreeSet<_> = plan
             .conflicts
@@ -394,7 +395,7 @@ impl Repository {
         }
 
         let our_files = self.tree_files(ours)?;
-        self.three_way_plan(plan, &our_files)
+        self.three_way_plan(plan, &our_files, true)
     }
 
     /// Combine verified same-base file projections for a detached Change.
@@ -416,6 +417,7 @@ impl Repository {
             },
             left.1,
             merge_paths(base.1, left.1, right.1),
+            false,
         )?;
         if let Some(first) = plan.conflicts.first() {
             return Err(io::Error::new(
@@ -442,13 +444,19 @@ impl Repository {
         Ok((self.materialize_replayed_files(&plan.files)?, changes))
     }
 
-    fn three_way_plan(&self, plan: MergePlan, our_files: &Files) -> io::Result<MergePlan> {
+    fn three_way_plan(
+        &self,
+        plan: MergePlan,
+        our_files: &Files,
+        allow_worktree_topology: bool,
+    ) -> io::Result<MergePlan> {
         let base_files = self.tree_files(plan.base)?;
         let their_files = self.tree_files(Some(plan.theirs))?;
         self.three_way_nodes(
             plan,
             our_files,
             merge_paths(&base_files, our_files, &their_files),
+            allow_worktree_topology,
         )
     }
 
@@ -457,6 +465,7 @@ impl Repository {
         mut plan: MergePlan,
         our_files: &Files,
         nodes: impl IntoIterator<Item = (&'a RepoPath, ThreeNodes)>,
+        allow_worktree_topology: bool,
     ) -> io::Result<MergePlan> {
         let mut synthesized = 0;
         for (path, versions) in nodes {
@@ -505,7 +514,12 @@ impl Repository {
             }
         }
         if plan.conflicts.is_empty() {
-            crate::transition::between(our_files, &plan.files)?;
+            let planner = if allow_worktree_topology {
+                crate::transition::checkout_between
+            } else {
+                crate::transition::between
+            };
+            planner(our_files, &plan.files)?;
         }
         Ok(plan)
     }
@@ -583,7 +597,7 @@ impl Repository {
                 plan.files.insert(conflict.path, node);
             }
         }
-        crate::transition::between(&self.tree_files(plan.ours)?, &plan.files)?;
+        crate::transition::checkout_between(&self.tree_files(plan.ours)?, &plan.files)?;
         self.prepare_planned_merge(plan, Some(metadata), Some(operation))
     }
 
@@ -864,11 +878,12 @@ mod merge_scan_tests {
                     ),
                 )
             }),
+            false,
         )
         .unwrap()
     }
     fn invoke(repo: &Repository, base: &Files, ours: &Files, theirs: &Files) -> MergePlan {
-        repo.three_way_nodes(seed(), ours, merge_paths(base, ours, theirs))
+        repo.three_way_nodes(seed(), ours, merge_paths(base, ours, theirs), false)
             .unwrap()
     }
 

@@ -77,9 +77,16 @@ impl SwitchPlan {
         self.advance
     }
 
-    fn is_plain_switch(&self) -> bool {
-        self.origin != self.destination
-            && !self.advance
+    fn allows_topology(&self) -> bool {
+        // Ordinary switches change branch name; ordinary merges and pulls
+        // instead advance the active branch. Specialized replay/reversal
+        // operation proofs are still regular-file-only.
+        let ordinary_target = if self.advance {
+            self.origin == self.destination
+        } else {
+            self.origin != self.destination
+        };
+        ordinary_target
             && !self.stage_remove
             && self.reversal.is_none()
             && self.replay.is_none()
@@ -92,7 +99,7 @@ impl SwitchPlan {
         &self,
         repo: &Repository,
     ) -> io::Result<Vec<(RepoPath, Transition)>> {
-        let planner = if self.is_plain_switch() {
+        let planner = if self.allows_topology() {
             crate::transition::checkout_between
         } else {
             crate::transition::between

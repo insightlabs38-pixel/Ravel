@@ -991,6 +991,113 @@ mod tests {
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
+    fn ordinary_merge_advances_file_directory_topology_across_process_cuts() {
+        use crate::{format::MetadataObject, selector::Revision};
+        let make_author = || Identity {
+            name: b"Merge fixture".to_vec(),
+            email: b"merge@example.test".to_vec(),
+            seconds: 1,
+            offset_minutes: 0,
+        };
+        for three_way in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path();
+            let (repo, source, old, new) = expansion_fixture(root);
+            let main = "main".parse().unwrap();
+            let before = if three_way {
+                fs::write(root.join("extra"), b"independent history").unwrap();
+                repo.stage_files(vec!["extra".parse().unwrap()]).unwrap();
+                repo.commit_staged(&main, make_author(), b"independent edit".to_vec())
+                    .unwrap()
+            } else {
+                old
+            };
+            let target = Revision::Commit(new);
+            assert!(repo.plan_cherry_pick(&target, None).is_err());
+            fs::write(root.join("shape"), b"private dirt").unwrap();
+            assert!(
+                repo.prepare_merge(&target, Some((make_author(), b"merge tree".to_vec())))
+                    .is_err()
+            );
+            assert!(repo.pending_switch().unwrap().is_none());
+            assert_eq!(fs::read(root.join("shape")).unwrap(), b"private dirt");
+            fs::write(root.join("shape"), b"old file").unwrap();
+            let prepared = repo
+                .prepare_merge(&target, Some((make_author(), b"merge tree".to_vec())))
+                .unwrap();
+            let result = prepared.resulting_commit;
+            let operation = prepared.operation.unwrap();
+            cut(root, operation, "directory-backup", 0);
+            assert_eq!(repo.read_branch(&main).unwrap(), Some(before));
+            assert_eq!(repo.verify(true).unwrap().pending_worktree, Some(operation));
+            repo.apply_pending_switch(operation).unwrap();
+            assert_eq!(repo.read_branch(&main).unwrap(), Some(result));
+            assert_eq!(repo.current_branch().unwrap(), main);
+            assert_eq!(repo.read_branch(&source).unwrap(), Some(new));
+            assert_eq!(fs::read(root.join("shape/a")).unwrap(), b"exact text");
+            if three_way {
+                assert_eq!(
+                    repo.inspect_revision(&Revision::Commit(result))
+                        .unwrap()
+                        .commit
+                        .parents,
+                    [before, new]
+                );
+                assert_eq!(
+                    fs::read(root.join("extra")).unwrap(),
+                    b"independent history"
+                );
+            } else {
+                assert_eq!(result, new);
+            }
+            let mut next = repo
+                .inspect_revision(&Revision::Commit(old))
+                .unwrap()
+                .commit;
+            next.parents = vec![result];
+            next.message = b"collapse descendant".to_vec();
+            let collapse = repo
+                .pool()
+                .put_metadata(&MetadataObject::Commit(next))
+                .unwrap();
+            let target = Revision::Commit(collapse);
+            let foreign = root.join("shape/preserve");
+            fs::create_dir(&foreign).unwrap();
+            assert!(repo.prepare_merge(&target, None).is_err());
+            assert!(foreign.is_dir());
+            fs::remove_dir(foreign).unwrap();
+            let collapse_op = repo
+                .prepare_merge(&target, None)
+                .unwrap()
+                .operation
+                .unwrap();
+            let anchor = repo
+                .pending_switch()
+                .unwrap()
+                .unwrap()
+                .plan
+                .changes
+                .iter()
+                .position(|(path, _)| path.as_str() == "shape")
+                .unwrap();
+            cut(root, collapse_op, "directory-install", anchor);
+            assert_eq!(repo.read_branch(&main).unwrap(), Some(result));
+            assert_eq!(
+                repo.verify(true).unwrap().pending_worktree,
+                Some(collapse_op)
+            );
+            repo.apply_pending_switch(collapse_op).unwrap();
+            assert_eq!(repo.current_branch().unwrap(), main);
+            assert_eq!(repo.read_branch(&main).unwrap(), Some(collapse));
+            assert_eq!(repo.read_branch(&source).unwrap(), Some(new));
+            assert_eq!(fs::read(root.join("shape")).unwrap(), b"old file");
+            assert_eq!(fs::read(root.join("untouched")).unwrap(), b"keep");
+            assert!(repo.verify(true).unwrap().pending_worktree.is_none());
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
     fn expansion_never_overwrites_dirty_or_newly_occupied_anchor() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();

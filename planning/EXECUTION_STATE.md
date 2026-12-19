@@ -1,6 +1,6 @@
 # Ravel execution state
 
-## Checkpoint: 19 December 2026, 16:40 UTC
+## Checkpoint: 19 December 2026, 16:45 UTC
 
 - Code Olympics Endurance development ends **21 December 18:00 UTC**. Work in `develop` with one source writer. Leave earlier hosted runs and `main` alone. Releases, tags, and submission remain owner-controlled. ZeroS3 stays paused.
 - The approved H12 directive supplements v2.2. Finish original implementation, research and qualification ahead of X1–X6. Public README and guides belong to the release phase; operational help and engineering evidence stay current.
@@ -27,7 +27,7 @@
 
 - Wide native S3 controls (4 MiB and up) keep exact canonical checks without a full extra JSON copy. At 32,768 unique paths on pinned RustFS, selected byte receipts matched and median wall **91.1→63.9 ms** and CPU **64.3→47.9 ms** improved in all six comparisons; RSS changed modestly. Smaller controls are unchanged. [Real/isolated evidence](subsystems/exchange/S3_REMOTE.md#wide-native-project-controls).
 
-- Ordinary branch switches support both tracked file/directory directions on the native Unix no-replace path. Linux/ext4 real-Git round trip with 192 sibling directories under a 96-FD cap, 16 explicit process cuts, exact old-CLI refusal, and dirty/foreign-entry controls passed. Windows structural switches and structural merge/replay still refuse. Exact hosted macOS and both Linux jobs passed structural cuts; native Windows ordinary-file coverage passed.
+- Ordinary branch switches support both tracked file/directory directions on the native Unix no-replace path. Linux/ext4 real-Git round trip with 192 sibling directories under a 96-FD cap, 16 explicit process cuts, exact old-CLI refusal, and dirty/foreign-entry controls passed. Windows topology and structural replay still refuse. Exact hosted macOS and both Linux jobs passed structural cuts; native Windows ordinary-file coverage passed.
 
 - Scoped cache diagnostics preserve trust/replay/fresh-validation rules. Six rotated three-arm groups per input case kept all artifacts exact and replayed 5/3/0 tasks; the read-only report recorded 0/2/5 opt-in misses. Reports do not wait for an unrelated runtime DB writer. [Reproduction and scope](subsystems/ci/ISOLATED_DAG.md#inspecting-reuse-decisions).
 - The mixed Project rollout switches native static and pinned Docker routes together. [OCI at 54dcf7e](https://github.com/insightlabs38-pixel/Ravel/actions/runs/50502685147/job/155829300429) passed both old-route survival on failed rollout, viable preflight, healthy switch, eventual retirement and restart rollback.
@@ -54,6 +54,8 @@
 - Read-only verification now accepts exact pending topology switches and rejects a valid-but-substituted row before any recovery write. Both directions passed prepared, backup-cut and resumed checks; previous source reproduced the false refusal. [Scope](subsystems/vcs/WORKTREE_RECOVERY.md#switching-between-a-file-and-a-directory).
 
 - Explicit keyed JSON merges now combine independent fields inside one unchanged, ordered array. The real 35-row CMake preset holdout matches every value and original order; membership edits and conflicting fields still refuse. [Scope](subsystems/vcs/JSON_DIFF.md#explicit-keyed-ordered-arrays).
+
+- Ordinary Linux/macOS merge advances now use the same no-replace topology journal. A 294-commit real Git fixture independently matched the resulting tree, preserved both ordered parents and source ref, and exercised 192 sibling directories under 96 FDs. The native process-cut tests also cover fast-forward collapse. [Scope](subsystems/vcs/WORKTREE_RECOVERY.md#ordinary-topology-merges).
 
 ## Next
 
