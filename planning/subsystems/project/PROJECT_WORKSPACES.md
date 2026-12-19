@@ -31,3 +31,22 @@ The resulting Snapshot intent records its source workspace and remains only prep
 A workspace proposal uses exact committed heads from selected checkouts, keeps the original pins for omitted components, and still does not move owner refs. The complete Snapshot retains its usual verification and publication requirements. A missing omitted owner does not block provisioning the available selection, but this does not claim a complete Project materialization or permit publication without required data. This is component-level sparse provisioning, not individual path sparsity within a component.
 
 Six alternating ext4 pairs used an exact Ravel application fixture with an unrelated 8,340,501-byte previously built Ravel archive in a sibling repository. Selected provisioning took **46.6 ms versus 108.1 ms** full; allocated files fell from **16,916,480 to 118,784 bytes** (independent CAS plus checkout). Small control: 63.9→42.5 ms and 229,376→118,784 bytes. App content and verification matched; cuts after a staged member and after final root move both resumed the exact scope without overwriting edits. [Raw results](../../research/vcs/WRITABLE_COMPONENT_SELECTION_RESULTS.csv); reproduce with `python3 scripts/writable-components-holdout.py RAVEL EXT4_SCRATCH --asset REAL_LOCAL_ARCHIVE`.
+
+### Relocate an independent workspace
+
+Stop commands using the independent checkout, then run `project workspace
+move NAME --into NEW_DIRECTORY`. This moves the entire registered workspace
+within one filesystem and keeps its exact workspace ID, Snapshot, selected
+members, physical pool identities, committed refs, index and dirty bytes.
+Nothing is written to the component owners. The destination must be free;
+there is no replace, cross-volume copy, or adoption of an arbitrary
+already-moved directory.
+
+The Project records the exact old/new roots and member ownership before
+the move. Rerun the same command after an interruption. If the move has
+not occurred, `project workspace cancel-move NAME` releases its reservation
+without touching either directory. If it has moved, finish registration
+rather than cancelling it. Close and proposal commands refuse a pending
+move; proposal from the completed new root uses the usual protected
+Snapshot workflow. Local process-cut tests cover both sides of the move,
+an unrelated late occupant, dirty/staged preservation, and exact retry.

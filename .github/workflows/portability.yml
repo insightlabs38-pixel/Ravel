@@ -16,6 +16,7 @@ on:
       - 'tests/repository_archive.rs'
       - 'tests/bundle.rs'
       - 'src/project_writable_workspace.rs'
+      - 'src/project_writable_workspace/**'
       - 'src/snapshots.rs'
       - 'src/signing/output_capsule.rs'
       - 'src/checkout.rs'

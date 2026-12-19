@@ -71,12 +71,24 @@ pub(crate) fn registered_root(db: &Connection, id: Uuid) -> io::Result<Option<Pa
     .map(|p| p.map(PathBuf::from))
 }
 
+pub(crate) fn move_pending(db: &Connection, id: Uuid) -> io::Result<bool> {
+    if !table_exists(db, "project_workspace_moves")? {
+        return Ok(false);
+    }
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM project_workspace_moves WHERE id=?1)",
+        [id.to_string()],
+        |r| r.get(0),
+    )
+    .map_err(sql_error)
+}
+
 pub(crate) fn still_registered(
     db: &Connection,
     id: Uuid,
     snapshot: crate::object::ObjectId,
 ) -> io::Result<bool> {
-    if !table_exists(db, "project_workspace_roots")? {
+    if !table_exists(db, "project_workspace_roots")? || move_pending(db, id)? {
         return Ok(false);
     }
     db.query_row(
@@ -256,6 +268,7 @@ fn invalid(message: &'static str) -> io::Error {
 
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod provision {
+    mod relocation;
     use super::*;
     use crate::{
         bundle,
@@ -367,7 +380,13 @@ mod provision {
                     "Project composition changed since workspace provisioning",
                 ));
             }
+            let _lock = owner_lock(self, view.id)?;
             let db = self.connection()?;
+            if move_pending(&db, view.id)? {
+                return Err(conflict(
+                    "finish or cancel the writable workspace move before proposing",
+                ));
+            }
             let root = registered_root(&db, view.id)?
                 .ok_or_else(|| invalid("workspace has no independent writable checkouts"))?;
             let local = bindings(&db)?;
@@ -469,6 +488,11 @@ mod provision {
                 Err(error) if error.kind() == io::ErrorKind::NotFound => (),
                 Err(error) => return Err(error),
             }
+            if relocation::target_reserved(&tx, path)? {
+                return Err(conflict(
+                    "workspace destination is reserved by a pending move",
+                ));
+            }
             match fs::symlink_metadata(root) {
                 Ok(_) => {
                     return Err(io::Error::new(
@@ -522,23 +546,7 @@ mod provision {
                 inspect_root(&root, &claim)?;
                 return Ok(receipt(&claim, root));
             };
-            let meta = self.info().root.join(crate::project::METADATA);
-            let lock_dir = Dir::open_ambient_dir(&meta, ambient_authority())?;
-            let mut options = OpenOptions::new();
-            options
-                .read(true)
-                .write(true)
-                .create(true)
-                .follow(FollowSymlinks::No);
-            #[cfg(unix)]
-            options.custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32);
-            let owner = lock_dir
-                .open_with(format!("workspace-{}.lock", intent.id), &options)?
-                .into_std();
-            if !owner.metadata()?.is_file() {
-                return Err(invalid("workspace owner lock is not a regular file"));
-            }
-            fs2::FileExt::try_lock_exclusive(&owner)?;
+            let _lock = owner_lock(self, intent.id)?;
             let current = read_intent(&db, name)?
                 .ok_or_else(|| conflict("workspace claim was completed concurrently"))?;
             if current != intent {
@@ -612,6 +620,27 @@ mod provision {
             tx.commit().map_err(sql_error)?;
             Ok(receipt(&claim, intent.root))
         }
+    }
+
+    fn owner_lock(project: &Project, id: Uuid) -> io::Result<fs::File> {
+        let meta = project.info().root.join(crate::project::METADATA);
+        let lock_dir = Dir::open_ambient_dir(&meta, ambient_authority())?;
+        let mut options = OpenOptions::new();
+        options
+            .read(true)
+            .write(true)
+            .create(true)
+            .follow(FollowSymlinks::No);
+        #[cfg(unix)]
+        options.custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32);
+        let owner = lock_dir
+            .open_with(format!("workspace-{id}.lock"), &options)?
+            .into_std();
+        if !owner.metadata()?.is_file() {
+            return Err(invalid("workspace owner lock is not a regular file"));
+        }
+        fs2::FileExt::try_lock_exclusive(&owner)?;
+        Ok(owner)
     }
 
     fn provision_stage(
@@ -933,6 +962,135 @@ mod tests {
                 )
                 .unwrap()
         }
+    }
+
+    #[test]
+    fn writable_workspace_move_cut_child() {
+        let Some(root) = std::env::var_os("RAVEL_WORKSPACE_MOVE_TEST_PROJECT") else {
+            return;
+        };
+        let target = std::env::var_os("RAVEL_WORKSPACE_MOVE_TEST_TARGET").unwrap();
+        let point = std::env::var("RAVEL_WORKSPACE_MOVE_TEST_POINT").unwrap();
+        let project = Project::open(Path::new(&root)).unwrap();
+        project
+            .move_workspace_with("selected", Path::new(&target), |at| {
+                if at == point {
+                    std::process::exit(if at == "before-root" { 82 } else { 83 });
+                }
+            })
+            .unwrap();
+        panic!("did not reach isolated workspace move cut");
+    }
+
+    #[test]
+    fn workspace_move_preserves_partial_ownership_and_recovers_both_directory_boundaries() {
+        let f = Fixture::new();
+        let old = f.temp.path().join("old-checkout");
+        let new = f.temp.path().join("moved-checkout");
+        let original = f
+            .project
+            .provision_components(
+                "selected",
+                &SnapshotSelector::Id(f.snapshot.id),
+                &old,
+                &["app".into()],
+                false,
+            )
+            .unwrap();
+        assert!(!old.join("lib").exists());
+        let main: BranchName = "main".parse().unwrap();
+        let owner_tip = f.app.read_branch(&main).unwrap();
+        let checkout = Repository::open(&old.join("app")).unwrap();
+        let pool = checkout.info().pool_id;
+        let contributed = commit(&checkout, b"exact moved workspace contribution");
+        fs::write(
+            old.join("app/file"),
+            b"uncommitted after exact contribution",
+        )
+        .unwrap();
+        fs::write(old.join("app/staged"), b"staged separately").unwrap();
+        checkout
+            .stage_files(vec!["staged".parse().unwrap()])
+            .unwrap();
+        let staged = checkout.staged_entries().unwrap();
+        drop(checkout);
+
+        let cut = |at| {
+            Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "project_writable_workspace::tests::writable_workspace_move_cut_child",
+                ])
+                .env("RAVEL_WORKSPACE_MOVE_TEST_PROJECT", &f.project.info().root)
+                .env("RAVEL_WORKSPACE_MOVE_TEST_TARGET", &new)
+                .env("RAVEL_WORKSPACE_MOVE_TEST_POINT", at)
+                .status()
+                .unwrap()
+        };
+
+        assert_eq!(cut("before-root").code(), Some(82));
+        assert!(old.exists());
+        assert!(!new.exists());
+        fs::create_dir(&new).unwrap();
+        fs::write(new.join("other"), b"competing occupant").unwrap();
+        assert!(f.project.move_writable_workspace("selected", &new).is_err());
+        assert!(f.project.close_workspace("selected").is_err());
+        assert!(
+            f.project
+                .propose_workspace("selected", &main, f.snapshot.id)
+                .is_err()
+        );
+        assert_eq!(fs::read(new.join("other")).unwrap(), b"competing occupant");
+        f.project
+            .cancel_writable_workspace_move("selected")
+            .unwrap();
+        assert!(old.exists());
+        assert_eq!(fs::read(new.join("other")).unwrap(), b"competing occupant");
+        fs::remove_file(new.join("other")).unwrap();
+        fs::remove_dir(&new).unwrap();
+
+        assert_eq!(cut("after-root").code(), Some(83));
+        assert!(!old.exists());
+        assert!(new.exists());
+        assert!(
+            f.project
+                .cancel_writable_workspace_move("selected")
+                .is_err()
+        );
+        assert!(f.project.close_workspace("selected").is_err());
+        let relocated = f.project.move_writable_workspace("selected", &new).unwrap();
+        assert_eq!(relocated.id, original.id);
+        assert_eq!(relocated.snapshot, original.snapshot);
+        assert_eq!(relocated.components.len(), 1);
+        assert!(!new.join("lib").exists());
+        assert_eq!(
+            f.project
+                .move_writable_workspace("selected", &new)
+                .unwrap()
+                .id,
+            original.id
+        );
+        let checkout = Repository::open(&new.join("app")).unwrap();
+        assert_eq!(checkout.info().pool_id, pool);
+        assert_eq!(checkout.staged_entries().unwrap(), staged);
+        assert_eq!(
+            fs::read(new.join("app/file")).unwrap(),
+            b"uncommitted after exact contribution"
+        );
+        let pending = f
+            .project
+            .propose_workspace("selected", &main, f.snapshot.id)
+            .unwrap();
+        assert_eq!(pending.workspace_origin, Some(original.id));
+        assert!(
+            pending
+                .snapshot
+                .pins
+                .iter()
+                .any(|p| p.repository == f.app.info().id && p.commit == contributed)
+        );
+        assert_eq!(f.app.read_branch(&main).unwrap(), owner_tip);
+        assert_eq!(f.project.snapshot_ref(&main).unwrap(), Some(f.snapshot.id));
     }
 
     #[test]

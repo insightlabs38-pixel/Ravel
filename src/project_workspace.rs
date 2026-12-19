@@ -228,6 +228,12 @@ impl Project {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql_error)?;
         let view = read_view(&tx, Some(name))?;
+        if crate::project_writable_workspace::move_pending(&tx, view.id)? {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "finish or cancel the writable workspace move before closing",
+            ));
+        }
         tx.execute(
             "DELETE FROM active_project_workspace WHERE id=?1",
             [view.id.to_string()],

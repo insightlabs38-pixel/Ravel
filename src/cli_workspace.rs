@@ -51,6 +51,18 @@ pub(super) enum WorkspaceCommand {
     ResumeProvision {
         name: String,
     },
+    /// Move a registered independent checkout root without altering its files.
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    Move {
+        name: String,
+        #[arg(long)]
+        into: PathBuf,
+    },
+    /// Release a pending move only if the exact original root still exists.
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    CancelMove {
+        name: String,
+    },
     /// Prepare a Snapshot from exact committed independent checkout heads.
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     Propose {
@@ -92,6 +104,23 @@ pub(super) fn run(
         ),
         #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         WorkspaceCommand::ResumeProvision { name } => writable(cli, out, p.resume_workspace(name)?),
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        WorkspaceCommand::Move { name, into } => {
+            writable(cli, out, p.move_writable_workspace(name, into)?)
+        }
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        WorkspaceCommand::CancelMove { name } => {
+            p.cancel_writable_workspace_move(name)?;
+            if cli.json {
+                writeln!(out, "{}", json!({"schema":1,"cancelled_move":name}))
+            } else {
+                writeln!(
+                    out,
+                    "Cancelled workspace move for {name}; no files were changed."
+                )
+            }
+        }
+
         #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         WorkspaceCommand::Propose {
             name,
