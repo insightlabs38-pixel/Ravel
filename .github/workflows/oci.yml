@@ -9,6 +9,10 @@ on:
       - 'src/cli_pipeline.rs'
       - 'src/pipeline.rs'
       - 'tests/oci_runtime.rs'
+      - 'src/dev_env.rs'
+      - 'src/dev_spec.rs'
+      - 'src/cli_dev.rs'
+      - 'tests/dev_environment.rs'
   workflow_dispatch:
 permissions:
   contents: read
@@ -28,3 +32,5 @@ jobs:
       - run: rustup toolchain install 1.85.1 --profile minimal
       - run: docker pull "$RAVEL_OCI_TEST_IMAGE"
       - run: cargo +1.85.1 test --locked --test oci_runtime -- --ignored
+      - run: docker compose version
+      - run: cargo +1.85.1 test --locked --test dev_environment -- --ignored

@@ -1,0 +1,213 @@
+//! Bounded declarative local development services. The generated Compose
+//! document has no user-defined privileged flags, bind mounts or host network.
+use crate::{object::ObjectId, pipeline::valid_image, project_manifest::valid_name};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io,
+};
+
+const LIMIT: usize = 128 << 10;
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DevSpec {
+    pub schema: u8,
+    pub services: BTreeMap<String, Service>,
+}
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Service {
+    pub image: String,
+    pub argv: Vec<String>,
+    #[serde(default)]
+    pub needs: Vec<String>,
+    #[serde(default)]
+    pub environment: BTreeMap<String, String>,
+    #[serde(default)]
+    pub ports: Vec<DevPort>,
+    pub health: Option<Vec<String>>,
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DevPort {
+    pub target: u16,
+    pub host: Option<u16>,
+}
+
+impl DevSpec {
+    pub fn parse(data: &str) -> io::Result<Self> {
+        if data.len() > LIMIT {
+            return Err(invalid(
+                "development environment exceeds its definition limit",
+            ));
+        }
+        let mut spec: Self = toml::from_str(data).map_err(io::Error::other)?;
+        spec.validate()?;
+        Ok(spec)
+    }
+
+    pub fn identity(&self) -> io::Result<ObjectId> {
+        let mut model = self.clone();
+        model.validate()?;
+        let data = serde_json::to_vec(&model).map_err(io::Error::other)?;
+        if data.len() > LIMIT {
+            return Err(invalid(
+                "development environment exceeds its normalized limit",
+            ));
+        }
+        let mut h = blake3::Hasher::new();
+        h.update(b"RAVEL\0DEV-ENVIRONMENT\0v1\0");
+        h.update(&data);
+        Ok(ObjectId(*h.finalize().as_bytes()))
+    }
+
+    pub fn order(&self) -> io::Result<Vec<String>> {
+        let mut done = BTreeSet::new();
+        let mut ordered = Vec::new();
+        while ordered.len() < self.services.len() {
+            let next = self.services.iter().find(|(name, svc)| {
+                !done.contains(name.as_str())
+                    && svc.needs.iter().all(|need| done.contains(need.as_str()))
+            });
+            let Some((name, _)) = next else {
+                return Err(invalid("service dependency cycle or missing service"));
+            };
+            done.insert(name.as_str());
+            ordered.push(name.clone());
+        }
+        Ok(ordered)
+    }
+
+    fn validate(&mut self) -> io::Result<()> {
+        if self.schema != 1 || self.services.is_empty() || self.services.len() > 16 {
+            return Err(invalid(
+                "development environment requires schema 1 and 1–16 services",
+            ));
+        }
+        let mut host_ports = BTreeSet::new();
+        for (name, service) in &mut self.services {
+            if !valid_name(name)
+                || name.bytes().any(|b| b.is_ascii_uppercase())
+                || !valid_image(&service.image)
+                || !valid_argv(&service.argv)
+                || service
+                    .health
+                    .as_ref()
+                    .is_some_and(|argv| !valid_argv(argv))
+                || service.ports.len() > 16
+                || service.environment.len() > 64
+                || service.needs.len() > 16
+            {
+                return Err(invalid(
+                    "invalid service name, image digest, command or resource count",
+                ));
+            }
+            service.needs.sort_unstable();
+            if service.needs.windows(2).any(|pair| pair[0] == pair[1]) {
+                return Err(invalid("duplicate service dependency"));
+            }
+            let mut targets = BTreeSet::new();
+            for port in &service.ports {
+                if port.target == 0
+                    || !targets.insert(port.target)
+                    || port
+                        .host
+                        .is_some_and(|host| host < 1024 || !host_ports.insert(host))
+                {
+                    return Err(invalid("invalid or duplicate development port"));
+                }
+            }
+            service.ports.sort_unstable();
+            for (key, value) in &service.environment {
+                if key.is_empty()
+                    || key.len() > 128
+                    || key.as_bytes()[0].is_ascii_digit()
+                    || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                    || value.len() > 8192
+                    || value.contains('\0')
+                {
+                    return Err(invalid("invalid declared service environment value"));
+                }
+            }
+        }
+        self.order()?;
+        Ok(())
+    }
+
+    /// Render exact explicit policy; Compose files from users are never
+    /// passed through to Docker. Dollar signs are literals, not host lookups.
+    pub fn compose_document(&self, uid: u32, gid: u32) -> io::Result<Vec<u8>> {
+        if uid == 0 {
+            return Err(invalid("development services require a non-root identity"));
+        }
+        let mut model = self.clone();
+        model.validate()?;
+        let mut services = BTreeMap::new();
+        for (name, service) in &model.services {
+            let mut s = json!({
+                "image": service.image,
+                "entrypoint": [literal(&service.argv[0])],
+                "command": service.argv[1..].iter().map(|s| literal(s)).collect::<Vec<_>>(),
+                "environment": service.environment.iter().map(|(k,v)| (k,literal(v))).collect::<BTreeMap<_,_>>(),
+                "depends_on": service.needs.iter().map(|need| {
+                    let condition = if model.services[need].health.is_some() { "service_healthy" } else { "service_started" };
+                    (need, json!({"condition":condition}))
+                }).collect::<BTreeMap<_,_>>(),
+                "user": format!("{uid}:{gid}"),
+                "read_only": true,
+                "cap_drop": ["ALL"],
+                "security_opt": ["no-new-privileges:true"],
+                "cpus": 1.0,
+                "mem_limit": "512m",
+                "memswap_limit": "512m",
+                "pids_limit": 128,
+                "tmpfs": ["/tmp:rw,nosuid,nodev,size=32m,mode=1777"],
+                "logging": {"driver":"local","options":{"max-size":"1m","max-file":"2"}},
+                "stop_grace_period": "2s"
+            });
+            if let Some(health) = &service.health {
+                let test_cmd = std::iter::once(String::from("CMD"))
+                    .chain(health.iter().map(|s| literal(s)))
+                    .collect::<Vec<_>>();
+                s["healthcheck"] = json!({
+                    "test": test_cmd,
+                    "interval":"1s","timeout":"2s","retries":8
+                });
+            }
+            if !service.ports.is_empty() {
+                s["ports"] = Value::Array(
+                    service
+                        .ports
+                        .iter()
+                        .map(|p| {
+                            let mut info =
+                                json!({"target":p.target,"host_ip":"127.0.0.1","protocol":"tcp"});
+                            if let Some(host) = p.host {
+                                info["published"] = json!(host.to_string());
+                            }
+                            info
+                        })
+                        .collect(),
+                );
+            }
+            services.insert(name, s);
+        }
+        serde_json::to_vec(&json!({"services":services})).map_err(io::Error::other)
+    }
+}
+fn valid_argv(argv: &[String]) -> bool {
+    !argv.is_empty()
+        && !argv[0].trim().is_empty()
+        && argv.len() <= 64
+        && argv
+            .iter()
+            .all(|arg| arg.len() <= 8192 && !arg.contains('\0'))
+}
+fn literal(value: &str) -> String {
+    value.replace('$', "$$")
+}
+fn invalid(s: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, s)
+}

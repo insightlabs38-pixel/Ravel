@@ -2,6 +2,7 @@ mod cli_bundle;
 mod cli_change;
 mod cli_change_set;
 mod cli_deployment;
+mod cli_dev;
 mod cli_pipeline;
 mod cli_project;
 mod cli_remote;
@@ -143,7 +144,12 @@ enum Command {
         #[command(subcommand)]
         command: cli_deployment::DeployCommand,
     },
-    /// Inspect executable DAG definitions without granting execution trust.
+    /// Manage explicitly trusted multi-service development environments.
+    Dev {
+        #[command(subcommand)]
+        command: cli_dev::DevCommand,
+    },
+    /// Inspect, run and attest explicit pinned pipeline definitions.
     Pipeline {
         #[command(subcommand)]
         command: cli_pipeline::PipelineCommand,
@@ -344,6 +350,7 @@ fn main() -> ExitCode {
         Command::Bundle { command } => cli_bundle::run(&cli, command),
         Command::Remote { command } => cli_remote::run(&cli, command),
         Command::Project { command } => cli_project::run(&cli, command),
+        Command::Dev { command } => cli_dev::run(&cli, command),
         Command::Pipeline { command } => cli_pipeline::run(&cli, command),
         Command::Deploy { project, command } => cli_deployment::run(&cli, *project, command),
         Command::Change { command } => cli_change::run(&cli, command),
@@ -380,6 +387,7 @@ fn main() -> ExitCode {
         Command::Remote { .. } => "LOCAL_REMOTE",
         Command::Project { .. } => "PROJECT",
         Command::Pipeline { .. } => "PIPELINE",
+        Command::Dev { .. } => "DEV",
         Command::Deploy { .. } => "DEPLOY",
         Command::Change { .. } => "CHANGE",
         Command::Materialize { .. } => "MATERIALIZE",

@@ -5,6 +5,9 @@ pub mod changes;
 pub mod context;
 pub mod deployment;
 mod deployment_follow;
+#[cfg(unix)]
+pub mod dev_env;
+pub mod dev_spec;
 pub mod diff;
 pub mod format;
 pub mod git_exchange;

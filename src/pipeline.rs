@@ -187,7 +187,7 @@ impl Pipeline {
         Ok(())
     }
 }
-fn valid_image(image: &str) -> bool {
+pub(crate) fn valid_image(image: &str) -> bool {
     let Some((name, digest)) = image.split_once("@sha256:") else {
         return false;
     };

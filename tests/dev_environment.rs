@@ -1,0 +1,223 @@
+use ravel::dev_spec::DevSpec;
+
+fn example(image: &str) -> String {
+    format!(
+        r#"
+schema=1
+[services.dep]
+image='{image}'
+argv=['/bin/sh','-c','echo dep-ready; printf underlying > /tmp/index.html; exec httpd -f -p 8080 -h /tmp']
+health=['/bin/sh','-c','wget -q -O- http://127.0.0.1:8080 | grep -q underlying']
+
+[services.app]
+image='{image}'
+needs=['dep']
+argv=['/bin/sh','-c','echo app-ready; wget -q -O /tmp/index.html http://dep:8080; exec httpd -f -p 8080 -h /tmp']
+health=['/bin/sh','-c','wget -q -O- http://127.0.0.1:8080 | grep -q underlying']
+ports=[{{target=8080}}]
+[services.app.environment]
+LITERAL='$UNCHANGED'
+"#
+    )
+}
+
+#[test]
+fn strict_dev_definition_pins_images_and_renders_only_bounded_loopback_services() {
+    let image = format!("busybox@sha256:{}", "a".repeat(64));
+    let valid = example(&image);
+    let spec = DevSpec::parse(&valid).unwrap();
+    assert_eq!(spec.order().unwrap(), ["dep", "app"]);
+    assert!(spec.compose_document(0, 0).is_err());
+    let data = spec.compose_document(1000, 1000).unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&data).unwrap();
+    let app = &v["services"]["app"];
+    assert_eq!(app["ports"][0]["host_ip"], "127.0.0.1");
+    assert_eq!(app["ports"][0]["target"], 8080);
+    assert_eq!(app["depends_on"]["dep"]["condition"], "service_healthy");
+    assert_eq!(app["environment"]["LITERAL"], "$$UNCHANGED");
+    assert_eq!(app["user"], "1000:1000");
+    assert_eq!(app["read_only"], true);
+    assert!(app["volumes"].is_null());
+    assert!(app["privileged"].is_null());
+    assert!(DevSpec::parse(&valid.replace(&image, "busybox:latest")).is_err());
+    assert!(DevSpec::parse(&valid.replace("needs=['dep']", "needs=['app']")).is_err());
+    assert!(DevSpec::parse(&valid.replace("ports=[{target=8080}]", "privileged=true")).is_err());
+    assert!(
+        DevSpec::parse(&valid.replace("ports=[{target=8080}]", "ports=[{target=8080,host=80}]"))
+            .is_err()
+    );
+    assert_ne!(
+        spec.identity().unwrap(),
+        DevSpec::parse(&valid.replace("$UNCHANGED", "new"))
+            .unwrap()
+            .identity()
+            .unwrap()
+    );
+}
+
+#[cfg(target_os = "linux")]
+mod hosted {
+    use super::*;
+    use ravel::repository::Repository;
+    use std::{
+        fs,
+        io::{Read, Write},
+        net::{SocketAddr, TcpStream},
+        path::Path,
+        process::{Command, Output},
+        time::Duration,
+    };
+
+    fn cmd(root: &Path, args: &[&str]) -> Output {
+        Command::new(env!("CARGO_BIN_EXE_ravel"))
+            .arg("--at")
+            .arg(root)
+            .args(["--json", "dev"])
+            .args(args)
+            .output()
+            .unwrap()
+    }
+    fn success(root: &Path, args: &[&str]) -> serde_json::Value {
+        let out = cmd(root, args);
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).unwrap()
+    }
+    fn get(endpoint: SocketAddr) -> String {
+        let mut stream = TcpStream::connect_timeout(&endpoint, Duration::from_secs(3)).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        stream
+            .write_all(b"GET / HTTP/1.0\r\nHost: localhost\r\n\r\n")
+            .unwrap();
+        let mut data = String::new();
+        stream.read_to_string(&mut data).unwrap();
+        data
+    }
+    struct Stop<'a>(&'a Path);
+    impl Drop for Stop<'_> {
+        fn drop(&mut self) {
+            let _ = cmd(self.0, &["down", "demo"]);
+        }
+    }
+    fn image() -> String {
+        std::env::var("RAVEL_OCI_TEST_IMAGE").expect("preload the pinned Docker fixture")
+    }
+    fn service_id(status: &serde_json::Value, service: &str) -> String {
+        status["environment"]["services"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["Service"] == service)
+            .unwrap()["ID"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    }
+
+    #[test]
+    #[ignore = "requires Docker Compose and a preloaded trusted image"]
+    fn healthy_dependency_services_have_stable_loopback_access_and_explicit_lifecycle() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path();
+        Repository::initialize(root).unwrap();
+        let file = root.join("dev.toml");
+        let definition = example(&image());
+        fs::write(&file, &definition).unwrap();
+        let file = file.to_str().unwrap();
+        let _stop = Stop(root);
+        let valid = success(root, &["validate", file]);
+        assert_eq!(valid["started"], false);
+        assert!(!cmd(root, &["up", "demo", file]).status.success());
+        let up = success(root, &["up", "demo", file, "--trusted-docker"]);
+        assert_eq!(up["environment"]["desired"], "active");
+        assert_eq!(up["environment"]["services"].as_array().unwrap().len(), 2);
+        let old = service_id(&up, "app");
+        let port = success(root, &["port", "demo", "app", "8080"]);
+        let address: SocketAddr = port["address"].as_str().unwrap().parse().unwrap();
+        assert!(address.ip().is_loopback());
+        assert!(get(address).ends_with("underlying"));
+        let same = success(root, &["up", "demo", file, "--trusted-docker"]);
+        assert_eq!(service_id(&same, "app"), old);
+        assert_eq!(success(root, &["port", "demo", "app", "8080"]), port);
+        let shell = cmd(
+            root,
+            &[
+                "shell",
+                "demo",
+                "app",
+                "--",
+                "/bin/sh",
+                "-c",
+                "printf '%s' \"$LITERAL\"",
+            ],
+        );
+        assert!(
+            shell.status.success(),
+            "{}",
+            String::from_utf8_lossy(&shell.stderr)
+        );
+        assert_eq!(shell.stdout, b"$UNCHANGED");
+        let restarted = success(root, &["restart", "demo", "app"]);
+        assert_eq!(service_id(&restarted, "app"), old);
+        assert!(get(address).ends_with("underlying"));
+        fs::write(file, definition.replace("$UNCHANGED", "different")).unwrap();
+        assert!(
+            !cmd(root, &["up", "demo", file, "--trusted-docker"])
+                .status
+                .success()
+        );
+        assert_eq!(service_id(&success(root, &["status", "demo"]), "app"), old);
+        assert!(
+            success(root, &["logs", "demo", "app"])["log"]
+                .as_str()
+                .unwrap()
+                .contains("app-ready")
+        );
+        success(root, &["down", "demo"]);
+        let stopped = success(root, &["status", "demo"]);
+        assert_eq!(stopped["environment"]["desired"], "stopped");
+        assert_eq!(stopped["environment"]["services"], serde_json::json!([]));
+        assert!(
+            success(root, &["logs", "demo"])["log"]
+                .as_str()
+                .unwrap()
+                .contains("dep-ready")
+        );
+        assert!(TcpStream::connect_timeout(&address, Duration::from_secs(1)).is_err());
+    }
+
+    #[test]
+    #[ignore = "requires Docker Compose and a preloaded trusted image"]
+    fn failed_initial_start_cleans_the_partial_project() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path();
+        Repository::initialize(root).unwrap();
+        let file = root.join("broken.toml");
+        fs::write(&file,example(&image()).replace("echo app-ready; wget -q -O /tmp/index.html http://dep:8080; exec httpd -f -p 8080 -h /tmp","exit 29")).unwrap();
+        let file = file.to_str().unwrap();
+        let _stop = Stop(root);
+        let run = cmd(root, &["up", "demo", file, "--trusted-docker"]);
+        assert!(!run.status.success());
+        let stopped = success(root, &["status", "demo"]);
+        assert_eq!(stopped["environment"]["desired"], "stopped", "{stopped}");
+        let project: uuid::Uuid = stopped["environment"]["project"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        let filter = format!(
+            "label=com.docker.compose.project=ravel-{}",
+            project.simple()
+        );
+        let out = Command::new("docker")
+            .args(["container", "ls", "-aq", "--filter", &filter])
+            .output()
+            .unwrap();
+        assert!(out.status.success() && out.stdout.is_empty());
+    }
+}

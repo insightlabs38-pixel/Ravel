@@ -1,0 +1,13 @@
+schema = 1
+
+[services.seed]
+image = 'busybox@sha256:aa0fa572d0630601cc88d8f42cd617c4703cef2448bef4a1dbfdcd7c64c39e8a'
+argv = ['/bin/sh', '-c', 'printf "Ravel development service\n" > /tmp/index.html; exec httpd -f -p 8080 -h /tmp']
+health = ['/bin/wget', '-q', '-O', '/dev/null', 'http://127.0.0.1:8080/']
+
+[services.web]
+image = 'busybox@sha256:aa0fa572d0630601cc88d8f42cd617c4703cef2448bef4a1dbfdcd7c64c39e8a'
+needs = ['seed']
+argv = ['/bin/sh', '-c', 'wget -q -O /tmp/index.html http://seed:8080/; exec httpd -f -p 8080 -h /tmp']
+health = ['/bin/wget', '-q', '-O', '/dev/null', 'http://127.0.0.1:8080/']
+ports = [{target = 8080}]
