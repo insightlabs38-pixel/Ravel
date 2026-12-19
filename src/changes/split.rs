@@ -193,7 +193,6 @@ impl Repository {
                 committer: committer.clone(),
                 message: source_message(selected_revision, partition),
             }))?;
-            self.verify_commit_closure(next)?;
             let id = Uuid::new_v4();
             Ok(Change {
                 id,
@@ -210,6 +209,10 @@ impl Repository {
         };
         let first = make(first, &left, "first")?;
         let remainder = make(remainder, &right, "remainder")?;
+        // Both proposals are about to become durable roots of the same
+        // repository. Verify their union once while preserving each root's
+        // independent fallback at the walk budget and all payload checks.
+        self.verify_commit_pair(first.current.proposed, remainder.current.proposed)?;
         let mut db = database(&self.info().root.join(".ravel"), false)?;
         let tx = db
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -412,6 +415,55 @@ mod tests {
         repo.split_change_with("source", spec, hunks, || std::process::exit(78))
             .unwrap();
         panic!("split did not reach its transaction cut");
+    }
+
+    #[test]
+    fn split_refuses_an_unavailable_blob_in_either_partition() {
+        let scratch = tempfile::tempdir().unwrap();
+        let root = scratch.path();
+        let repo = Repository::initialize(root).unwrap();
+        let main = "main".parse().unwrap();
+        let files = || vec!["a".parse().unwrap(), "b".parse().unwrap()];
+        for name in ["a", "b"] {
+            fs::write(root.join(name), name).unwrap();
+        }
+        repo.stage_files(files()).unwrap();
+        repo.commit_staged(&main, person(), b"base".to_vec())
+            .unwrap();
+        let source = repo
+            .create_change("source", "source revision", &Revision::Current)
+            .unwrap();
+        fs::write(root.join("a"), b"left partition only").unwrap();
+        fs::write(root.join("b"), b"right partition only").unwrap();
+        let frozen = repo
+            .revise_change(
+                "source",
+                RevisionCapture {
+                    include: files(),
+                    remove: vec![],
+                    author: person(),
+                    message: "two verified changes".into(),
+                    expected: source.current.id,
+                },
+            )
+            .unwrap();
+        for contents in [b"left partition only".as_slice(), b"right partition only"] {
+            let text = crate::object::blob_id(contents).to_string();
+            let object = root
+                .join(".ravel/pool/objects")
+                .join(&text[..2])
+                .join(&text[2..]);
+            let unavailable = object.with_extension("held-fixture");
+            fs::rename(&object, &unavailable).unwrap();
+            let result = repo.split_change("source", request(frozen.id));
+            assert!(result.is_err());
+            assert!(repo.change("alpha").is_err());
+            assert!(repo.change("beta").is_err());
+            assert_eq!(repo.change("source").unwrap().current.id, frozen.id);
+            fs::rename(unavailable, object).unwrap();
+        }
+        let result = repo.split_change("source", request(frozen.id)).unwrap();
+        assert_eq!(result.source_revision, frozen.id);
     }
 
     #[test]

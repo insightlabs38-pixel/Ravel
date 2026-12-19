@@ -72,3 +72,12 @@ as an input, and verified both individual outputs and the entire
 rejoined materialized tree. The repository tip remained unchanged.
 [Exact evidence](../../research/vcs/CHANGE_HUNK_HOLDOUT.json) and
 [reproducer](../../../scripts/change-hunk-holdout.py).
+
+### Shared proof within one split
+
+Both proposed roots are deeply checked before either name is published.
+The ordinary verifier now reads their common ancestry once when it fits
+the joint work budget. On the 355-commit real-history fixture, process
+CPU fell from 203 to 120 ms for a file split and from 189 to 114 ms for a
+hunk split, with exact partition trees and unchanged atomicity. The
+tiny control was flat. [Reproduction and raw evidence](../../research/vcs/CHANGE_SPLIT_JOINT_VERIFY.md).
