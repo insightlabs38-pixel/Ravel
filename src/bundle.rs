@@ -413,14 +413,14 @@ pub(crate) fn closure_many(
     repo: &Repository,
     roots: &[ObjectId],
 ) -> io::Result<BTreeMap<ObjectId, Kind>> {
-    closure_inventory(repo, roots, |id| repo.pool().blob_envelope(id))
+    closure_inventory(repo.pool(), roots, |id| repo.pool().blob_envelope(id))
 }
 
 pub(crate) fn closure_verified(
     repo: &Repository,
     root: ObjectId,
 ) -> io::Result<BTreeMap<ObjectId, Kind>> {
-    closure_inventory(repo, &[root], |id| repo.pool().verify_blob(id))
+    closure_inventory(repo.pool(), &[root], |id| repo.pool().verify_blob(id))
 }
 
 /// Collect a typed inventory only for a provisional writer that fully verifies
@@ -429,11 +429,18 @@ pub(crate) fn closure_for_full_emission(
     repo: &Repository,
     roots: &[ObjectId],
 ) -> io::Result<BTreeMap<ObjectId, Kind>> {
-    closure_inventory(repo, roots, |_| Ok(()))
+    inventory_from_pool_for_emission(repo.pool(), roots)
+}
+
+pub(crate) fn inventory_from_pool_for_emission(
+    pool: &crate::pool::LoosePool,
+    roots: &[ObjectId],
+) -> io::Result<BTreeMap<ObjectId, Kind>> {
+    closure_inventory(pool, roots, |_| Ok(()))
 }
 
 fn closure_inventory(
-    repo: &Repository,
+    pool: &crate::pool::LoosePool,
     roots: &[ObjectId],
     check_blob: impl FnMut(ObjectId) -> io::Result<()>,
 ) -> io::Result<BTreeMap<ObjectId, Kind>> {
@@ -442,8 +449,8 @@ fn closure_inventory(
     }
     let mut values = BTreeMap::new();
     // All three callers share type, metadata, queue and tree-depth validation.
-    crate::verify::walk_with_blob_check(
-        repo,
+    crate::verify::walk_in_pool(
+        pool,
         roots.iter().map(|&id| (Kind::Commit, id)).collect(),
         |kind, id| match values.entry(id) {
             std::collections::btree_map::Entry::Vacant(entry) => {
@@ -469,7 +476,7 @@ fn read<const N: usize>(reader: &mut impl Read) -> io::Result<[u8; N]> {
     reader.read_exact(&mut bytes)?;
     Ok(bytes)
 }
-fn add_budget(total: &mut u64, bytes: u64) -> io::Result<()> {
+pub(crate) fn add_budget(total: &mut u64, bytes: u64) -> io::Result<()> {
     *total = total
         .checked_add(bytes)
         .ok_or_else(|| invalid("bundle byte count overflow"))?;

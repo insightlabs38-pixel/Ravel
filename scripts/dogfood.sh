@@ -199,7 +199,10 @@ cmp "$assets/footer" "$home/rollout-footer"
 "$binary" --at "$project" project snapshot fork old --from "$baseline" >/dev/null
 "$binary" --at "$project" remote init "$home/project-remote" >/dev/null
 project_id="$("$binary" --json --at "$project" remote project-push "$home/project-remote" --from "$baseline" | json_path project_transfer.project)"
-test "$("$binary" --json --at "$project" remote project-push "$home/project-remote" --from "$snapshot" --expect "$baseline" | json_path project_transfer.snapshot)" = "$snapshot"
+remote_project_update="$("$binary" --json --at "$project" remote project-push "$home/project-remote" --from "$snapshot" --expect "$baseline")"
+test "$(json_path project_transfer.snapshot <<<"$remote_project_update")" = "$snapshot"
+test "$(json_path project_transfer.object_transfer.verified_reused_records <<<"$remote_project_update")" -gt 0
+test "$(json_path project_transfer.object_transfer.copied_records <<<"$remote_project_update")" -gt 0
 if "$binary" --at "$project" remote project-push "$home/project-remote" --from "$baseline" --expect "$snapshot" >"$home/refusal" 2>&1; then
     printf '%s\n' 'Project remote unexpectedly accepted a non-fast-forward.' >&2
     exit 1

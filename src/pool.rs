@@ -292,6 +292,47 @@ impl LoosePool {
         read_metadata(&mut file, id, kind)
     }
 
+    pub(crate) fn contains_record(&self, id: ObjectId) -> io::Result<bool> {
+        let (shard, path) = self.location(id);
+        match fs::symlink_metadata(&shard) {
+            Ok(m) if m.is_dir() => (),
+            Ok(_) => return invalid("object location shard is not an ordinary directory"),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e),
+        }
+        match fs::symlink_metadata(&path) {
+            Ok(m) if m.is_file() => Ok(true),
+            Ok(_) => invalid("object location is not an ordinary file"),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Finish directory durability for verified names observed in a live
+    /// pool. Another writer may have linked one just before its own barrier.
+    pub(crate) fn flush_verified_shards(
+        &self,
+        ids: impl IntoIterator<Item = ObjectId>,
+    ) -> io::Result<()> {
+        let mut touched = [false; 256];
+        for id in ids {
+            touched[id.0[0] as usize] = true;
+        }
+        for (shard, hit) in touched.into_iter().enumerate() {
+            if hit {
+                sync_dir(&self.objects.join(format!("{shard:02x}")))?;
+            }
+        }
+        sync_dir(&self.objects)
+    }
+
+    pub(crate) fn verified_blob_length(&self, id: ObjectId) -> io::Result<u64> {
+        let mut file = self.open_object(id)?;
+        let (_, len, _) = envelope(&mut file, Kind::Blob, MAX_BLOB)?;
+        verify_blob_body(&mut file, id, len, &mut io::sink())?;
+        Ok(len)
+    }
+
     pub(crate) fn blob_envelope(&self, id: ObjectId) -> io::Result<()> {
         self.blob_length(id).map(|_| ())
     }

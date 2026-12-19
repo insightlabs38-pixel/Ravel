@@ -25,7 +25,7 @@ pub mod delta;
 
 const MAGIC: &[u8] = b"RAVEL-PROJECT-BUNDLE\x01";
 const REF_MAGIC: &[u8] = b"RAVEL-PROJECT-BUNDLE\x02";
-const MAX_HEADER: usize = 16 << 20;
+pub(crate) const MAX_HEADER: usize = 16 << 20;
 const MAX_OBJECTS: usize = 1_000_000;
 const MAX_REPOSITORIES: usize = 1024;
 
@@ -41,6 +41,16 @@ pub struct ProjectExchangeReceipt {
     pub primary_ref: Option<String>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub refs: BTreeMap<String, String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub object_transfer: Option<ProjectObjectTransfer>,
+}
+
+#[derive(Debug, Default, Serialize)]
+pub struct ProjectObjectTransfer {
+    pub copied_records: usize,
+    pub copied_bytes: u64,
+    pub verified_reused_records: usize,
+    pub verified_reused_bytes: u64,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -121,6 +131,80 @@ impl Project {
             refs: None,
         };
         write_bundle(&input, &bindings, into)
+    }
+
+    pub(crate) fn populate_remote_object_bank(
+        &self,
+        snapshot: ObjectId,
+        bank: &crate::pool::LoosePool,
+    ) -> io::Result<(Vec<u8>, ProjectExchangeReceipt)> {
+        let (snapshots, manifests, bindings) =
+            self.exchange_selection(&SnapshotSelector::Id(snapshot))?;
+        let selection = Selection {
+            project: self.info().id,
+            snapshots,
+            manifests,
+            refs: None,
+        };
+        let encoded = serde_json::to_vec(&selection.header()?).map_err(io::Error::other)?;
+        if encoded.len() > MAX_HEADER {
+            return Err(invalid("Project bank header exceeds byte limit"));
+        }
+        let groups = selection.roots()?;
+        let mut transfer = ProjectObjectTransfer::default();
+        let mut known = BTreeMap::new();
+        let mut bytes = 0;
+        let mut objects = 0;
+        let mut population = bank.record_population();
+        for (&repository, group) in &groups {
+            let source = bound_repository(&bindings, group.component, repository)?;
+            group.verify(&source)?;
+            let roots = group.trees.keys().copied().collect::<Vec<_>>();
+            let records = bundle::closure_for_full_emission(&source, &roots)?;
+            objects = budget(objects, records.len())?;
+            for (id, kind) in records {
+                let length = match known.entry(id) {
+                    std::collections::btree_map::Entry::Vacant(entry) => {
+                        let prior = bank.contains_record(id)?;
+                        let size = if prior {
+                            verified_bank_length(bank, id, kind)?
+                        } else {
+                            copy_bank_record(
+                                source.pool(),
+                                &mut population,
+                                id,
+                                kind,
+                                &mut transfer.copied_bytes,
+                            )?
+                        };
+                        if prior {
+                            transfer.verified_reused_records += 1;
+                            bundle::add_budget(&mut transfer.verified_reused_bytes, size)?;
+                        } else {
+                            transfer.copied_records += 1;
+                        }
+                        entry.insert((kind, size, prior));
+                        size
+                    }
+                    std::collections::btree_map::Entry::Occupied(entry) => {
+                        let &(actual, size, _) = entry.get();
+                        if kind != actual {
+                            return Err(invalid("inconsistent Project bank object kind"));
+                        }
+                        size
+                    }
+                };
+                bundle::add_budget(&mut bytes, length)?;
+            }
+        }
+        bank.flush_verified_shards(
+            known
+                .iter()
+                .filter_map(|(&id, &(_, _, reused))| reused.then_some(id)),
+        )?;
+        let mut receipt = selection.receipt(groups.len(), objects, bytes)?;
+        receipt.object_transfer = Some(transfer);
+        Ok((encoded, receipt))
     }
 
     pub fn write_ref_bundle(
@@ -315,6 +399,96 @@ pub(crate) fn restore_bound_snapshot(
     )
 }
 
+fn verified_bank_length(
+    pool: &crate::pool::LoosePool,
+    id: ObjectId,
+    kind: Kind,
+) -> io::Result<u64> {
+    if kind == Kind::Blob {
+        pool.verified_blob_length(id)
+    } else {
+        let object = pool.get_metadata(id, kind)?;
+        Ok(object.canonical().map_err(io::Error::other)?.len() as u64)
+    }
+}
+
+fn copy_bank_record(
+    source: &crate::pool::LoosePool,
+    target: &mut crate::pool::RecordPopulation<'_>,
+    id: ObjectId,
+    kind: Kind,
+    total: &mut u64,
+) -> io::Result<u64> {
+    if kind == Kind::Blob {
+        let mut length = 0;
+        target.copy_exact_blob(source, id, |size| {
+            length = size;
+            bundle::add_budget(total, size)
+        })?;
+        Ok(length)
+    } else {
+        let object = source.get_metadata(id, kind)?;
+        let size = object.canonical().map_err(io::Error::other)?.len() as u64;
+        if size > bundle::MAX_METADATA {
+            return Err(invalid("Project bank metadata exceeds decoded limit"));
+        }
+        bundle::add_budget(total, size)?;
+        target.put_metadata(&object, id)?;
+        Ok(size)
+    }
+}
+
+pub(crate) fn restore_bound_project_bank(
+    data: &[u8],
+    bank: &crate::pool::LoosePool,
+    into: &Path,
+    reference: &BranchName,
+    project: Uuid,
+    snapshot: ObjectId,
+) -> io::Result<ProjectExchangeReceipt> {
+    if data.is_empty() || data.len() > MAX_HEADER {
+        return Err(invalid("invalid Project bank header length"));
+    }
+    let selection = Selection::parse(
+        serde_json::from_slice(data).map_err(io::Error::other)?,
+        false,
+    )?;
+    if serde_json::to_vec(&selection.header()?).map_err(io::Error::other)? != data {
+        return Err(invalid("Project bank header is not canonical"));
+    }
+    let head = selection.head()?.id;
+    if (selection.project, head) != (project, snapshot) {
+        return Err(invalid(
+            "Project bank header does not match the requested Snapshot",
+        ));
+    }
+    let groups = selection.roots()?;
+    let mut target = RestoreTarget::create(into, &selection)?;
+    for (repository, group) in groups {
+        let roots = group.trees.keys().copied().collect::<Vec<_>>();
+        let records = bundle::inventory_from_pool_for_emission(bank, &roots)?;
+        target.objects = budget(target.objects, records.len())?;
+        let location = target.area.join(repository.to_string());
+        fs::create_dir(&location)?;
+        let restored = Repository::initialize_restored(&location, repository, |repo| {
+            repo.pool().populate_provisional(|population| {
+                for (&id, &kind) in &records {
+                    copy_bank_record(bank, population, id, kind, &mut target.bytes)?;
+                }
+                Ok(())
+            })?;
+            if group.closure(repo)? != records {
+                return Err(invalid(
+                    "Project bank restore differs from exact repository closure",
+                ));
+            }
+            group.verify(repo)
+        })?;
+        target.repositories.insert(repository, restored);
+    }
+    target.finish(into, &selection, Some(reference), || {})
+}
+
 pub(crate) fn restore_bound_snapshot_file(
     input: File,
     into: &Path,
@@ -397,17 +571,7 @@ fn restore_from(
     let expected = input.roots()?;
     let head = input.head()?;
     check_identity(input.project, head.id)?;
-    let current = input
-        .manifests
-        .get(&head.manifest)
-        .ok_or_else(|| invalid("missing current manifest"))?;
-    fs::create_dir(into)?;
-    let project = Project::initialize_as(into, &current.manifest.name, Some(input.project))?;
-    let area = project.info().root.join(METADATA).join("repositories");
-    fs::create_dir(&area)?;
-    let mut repositories = BTreeMap::new();
-    let mut bytes = 0;
-    let mut objects = 0;
+    let mut target = RestoreTarget::create(into, &input)?;
     for (repository, group) in expected {
         let checkpoint = Uuid::from_bytes(read(&mut reader)?);
         if checkpoint != repository {
@@ -416,12 +580,12 @@ fn restore_from(
             ));
         }
         let count = u32::from_le_bytes(read(&mut reader)?) as usize;
-        objects = budget(objects, count)?;
-        let location = area.join(repository.to_string());
+        target.objects = budget(target.objects, count)?;
+        let location = target.area.join(repository.to_string());
         fs::create_dir(&location)?;
         let repo = Repository::initialize_restored(&location, repository, |repo| {
-            let actual = repo.pool().populate_provisional(|target| {
-                bundle::read_records_into(target, count, &mut reader, &mut bytes)
+            let actual = repo.pool().populate_provisional(|pool| {
+                bundle::read_records_into(pool, count, &mut reader, &mut target.bytes)
             })?;
             if actual != group.closure(repo)? {
                 return Err(invalid(
@@ -430,7 +594,7 @@ fn restore_from(
             }
             group.verify(repo)
         })?;
-        repositories.insert(repository, repo);
+        target.repositories.insert(repository, repo);
     }
     let digest = reader.hash.finalize();
     let footer = read::<32>(&mut reader.source)?;
@@ -440,38 +604,87 @@ fn restore_from(
             "Project bundle checksum mismatch or trailing bytes",
         ));
     }
-    let single;
-    let refs = match (reference, &input.refs) {
-        (Some(reference), None) => {
-            single = [(reference.clone(), head.id)];
-            &single[..]
+    target.finish(into, &input, reference, before_ready)
+}
+
+struct RestoreTarget {
+    project: Project,
+    area: std::path::PathBuf,
+    repositories: BTreeMap<Uuid, Repository>,
+    objects: usize,
+    bytes: u64,
+}
+
+impl RestoreTarget {
+    fn create(into: &Path, input: &Selection) -> io::Result<Self> {
+        let head = input.head()?;
+        let current = input
+            .manifests
+            .get(&head.manifest)
+            .ok_or_else(|| invalid("missing current manifest"))?;
+        fs::create_dir(into)?;
+        let project = Project::initialize_as(into, &current.manifest.name, Some(input.project))?;
+        let area = project.info().root.join(METADATA).join("repositories");
+        fs::create_dir(&area)?;
+        Ok(Self {
+            project,
+            area,
+            repositories: BTreeMap::new(),
+            objects: 0,
+            bytes: 0,
+        })
+    }
+
+    fn finish(
+        self,
+        into: &Path,
+        input: &Selection,
+        reference: Option<&BranchName>,
+        before_ready: impl FnOnce(),
+    ) -> io::Result<ProjectExchangeReceipt> {
+        let Self {
+            project,
+            area,
+            repositories,
+            objects,
+            bytes,
+        } = self;
+        let head = input.head()?;
+        let single;
+        let refs = match (reference, &input.refs) {
+            (Some(reference), None) => {
+                single = [(reference.clone(), head.id)];
+                &single[..]
+            }
+            (None, Some(refs)) => &refs.heads,
+            _ => return Err(invalid("Project bundle ref mode disagrees with its header")),
+        };
+        project.install_exchange(
+            refs,
+            head.id,
+            &input.snapshots,
+            &input.manifests,
+            &repositories,
+        )?;
+        #[cfg(unix)]
+        {
+            File::open(&area)?.sync_all()?;
+            File::open(project.info().root.join(METADATA))?.sync_all()?;
         }
-        (None, Some(refs)) => &refs.heads,
-        _ => return Err(invalid("Project bundle ref mode disagrees with its header")),
-    };
-    project.install_exchange(
-        refs,
-        head.id,
-        &input.snapshots,
-        &input.manifests,
-        &repositories,
-    )?;
-    #[cfg(unix)]
-    {
-        File::open(&area)?.sync_all()?;
-        File::open(project.info().root.join(METADATA))?.sync_all()?;
+        before_ready();
+        project.mark_ready()?;
+        #[cfg(unix)]
+        {
+            let parent = into
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(Path::new("."));
+            File::open(parent)?.sync_all()?;
+        }
+        #[cfg(not(unix))]
+        let _ = (area, into);
+        input.receipt(repositories.len(), objects, bytes)
     }
-    before_ready();
-    project.mark_ready()?;
-    #[cfg(unix)]
-    {
-        let parent = into
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        File::open(parent)?.sync_all()?;
-    }
-    input.receipt(repositories.len(), objects, bytes)
 }
 
 impl Selection {
@@ -660,6 +873,7 @@ impl Selection {
             repositories,
             objects,
             object_bytes,
+            object_transfer: None,
             primary_ref: self.refs.as_ref().map(|r| r.primary.as_str().to_owned()),
             refs: self.refs.as_ref().map_or_else(BTreeMap::new, |r| {
                 r.heads

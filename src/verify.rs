@@ -378,6 +378,15 @@ pub(crate) fn walk_with(
 pub(crate) fn walk_with_blob_check(
     repo: &Repository,
     roots: Vec<(Kind, ObjectId)>,
+    visit: impl FnMut(Kind, ObjectId) -> io::Result<()>,
+    check_blob: impl FnMut(ObjectId) -> io::Result<()>,
+) -> io::Result<VerifiedObjects> {
+    walk_in_pool(repo.pool(), roots, visit, check_blob)
+}
+
+pub(crate) fn walk_in_pool(
+    pool: &crate::pool::LoosePool,
+    roots: Vec<(Kind, ObjectId)>,
     mut visit: impl FnMut(Kind, ObjectId) -> io::Result<()>,
     mut check_blob: impl FnMut(ObjectId) -> io::Result<()>,
 ) -> io::Result<VerifiedObjects> {
@@ -412,8 +421,7 @@ pub(crate) fn walk_with_blob_check(
             count.blobs += 1;
             continue;
         }
-        match repo
-            .pool()
+        match pool
             .get_metadata(id, kind)
             .map_err(|err| with_object(err, kind, id))?
         {

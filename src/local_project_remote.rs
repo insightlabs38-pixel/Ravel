@@ -2,10 +2,12 @@
 //! The containing remote directory's filesystem permissions own the trust boundary.
 use crate::{
     bundle::MAX_BYTES,
-    object::ObjectId,
-    pool::copy_hashed,
+    object::{ObjectId, blob_id},
+    pool::{LoosePool, copy_hashed},
     project::Project,
-    project_exchange::{ProjectExchangeReceipt, restore_bound_snapshot_file},
+    project_exchange::{
+        MAX_HEADER, ProjectExchangeReceipt, restore_bound_project_bank, restore_bound_snapshot_file,
+    },
     refs::BranchName,
     repository::{database, sql_error},
     snapshots::SnapshotSelector,
@@ -34,6 +36,13 @@ struct Head {
     snapshot: ObjectId,
     archive: ObjectId,
     generation: Uuid,
+    storage: Storage,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Storage {
+    WholeArchive = 1,
+    ObjectBank = 2,
 }
 
 #[derive(Serialize)]
@@ -85,36 +94,51 @@ impl LocalProjectStore {
             }
         }
 
-        let archives = self.root.join("archives");
-        let scratch = tempfile::Builder::new()
-            .prefix(".project-transfer-")
-            .tempdir_in(&archives)?;
-        let output = scratch.path().join("full.bundle");
-        let receipt = project.write_snapshot_bundle(&SnapshotSelector::Id(target), &output)?;
+        let bank = self.bank(true)?;
+        let headers = self.root.join("object-headers");
+        ensure_directory(&headers)?;
+        let (header, receipt) = project.populate_remote_object_bank(target, &bank)?;
         if receipt.project != project_id || receipt.snapshot != target.to_string() {
             return Err(invalid(
-                "Project archive receipt differs from pinned selection",
+                "Project bank receipt differs from pinned selection",
             ));
         }
-        let digest = digest(&mut ordinary_file(&output)?)?;
-        let key = archives.join(digest.to_string());
+        let digest = blob_id(&header);
+        let key = headers.join(digest.to_string());
         if let Some(same) = old.filter(|head| head.snapshot == target) {
-            if same.archive != digest {
-                return Err(invalid(
-                    "retained Project archive differs from pinned Snapshot",
-                ));
-            }
-            verify_archive(&key, digest)?;
-        } else {
-            match fs::hard_link(&output, &key) {
-                Ok(()) => (),
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                    verify_archive(&key, digest)?;
+            match same.storage {
+                Storage::WholeArchive => {
+                    // A v1 ref can migrate without changing its exact Snapshot.
+                    verify_archive(
+                        &self.root.join("archives").join(same.archive.to_string()),
+                        same.archive,
+                    )?;
                 }
-                Err(error) => return Err(error),
+                Storage::ObjectBank if same.archive != digest => {
+                    return Err(invalid(
+                        "retained Project bank header differs from pinned Snapshot",
+                    ));
+                }
+                Storage::ObjectBank => {
+                    if read_header(&key, same.archive)? != header {
+                        return Err(invalid(
+                            "retained Project bank header differs from exact output",
+                        ));
+                    }
+                }
             }
-            sync_directory(&archives)?;
         }
+        match crate::io::publish_new(&key, &header) {
+            Ok(()) => (),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                if read_header(&key, digest)? != header {
+                    return Err(invalid("Project bank header differs from exact output"));
+                }
+                sync_directory(&headers)?;
+            }
+            Err(error) => return Err(error),
+        }
+        sync_directory(&self.root)?;
         before_publish();
         let tx = db
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -134,17 +158,23 @@ impl LocalProjectStore {
                 return Err(invalid("filesystem Project ref count exceeds limit"));
             }
         }
-        if old.is_none_or(|head| head.snapshot != target) {
+        if old.is_none_or(|head| (head.snapshot, head.storage) != (target, Storage::ObjectBank)) {
             tx.execute(
-                "INSERT INTO project_refs(project,name,snapshot,archive,generation)
-                 VALUES(?1,?2,?3,?4,?5)
+                "INSERT INTO project_refs(project,name,snapshot,archive,generation,storage)
+                 VALUES(?1,?2,?3,?4,?5,?6)
                  ON CONFLICT(project,name) DO UPDATE
-                 SET snapshot=excluded.snapshot,archive=excluded.archive,generation=excluded.generation",
+                 SET snapshot=excluded.snapshot,archive=excluded.archive,
+                     generation=excluded.generation,storage=excluded.storage",
                 params![
-                    project_id.as_bytes().as_slice(), branch.as_str(), &target.0[..],
-                    &digest.0[..], Uuid::new_v4().as_bytes().as_slice(),
+                    project_id.as_bytes().as_slice(),
+                    branch.as_str(),
+                    &target.0[..],
+                    &digest.0[..],
+                    Uuid::new_v4().as_bytes().as_slice(),
+                    Storage::ObjectBank as u8,
                 ],
-            ).map_err(sql_error)?;
+            )
+            .map_err(sql_error)?;
         }
         tx.commit().map_err(sql_error)?;
         Ok(receipt)
@@ -160,12 +190,43 @@ impl LocalProjectStore {
         let db = self.read_connection()?;
         let selected = read_head(&db, project, branch)?
             .ok_or_else(|| missing("filesystem Project ref does not exist"))?;
-        let archive = self
-            .root
-            .join("archives")
-            .join(selected.archive.to_string());
-        let file = verify_archive(&archive, selected.archive)?;
-        restore_bound_snapshot_file(file, into, reference, project, selected.snapshot)
+        match selected.storage {
+            Storage::WholeArchive => {
+                let archive = self
+                    .root
+                    .join("archives")
+                    .join(selected.archive.to_string());
+                let file = verify_archive(&archive, selected.archive)?;
+                restore_bound_snapshot_file(file, into, reference, project, selected.snapshot)
+            }
+            Storage::ObjectBank => {
+                let headers = self.root.join("object-headers");
+                require_directory(&headers)?;
+                let header = read_header(
+                    &headers.join(selected.archive.to_string()),
+                    selected.archive,
+                )?;
+                restore_bound_project_bank(
+                    &header,
+                    &self.bank(false)?,
+                    into,
+                    reference,
+                    project,
+                    selected.snapshot,
+                )
+            }
+        }
+    }
+
+    fn bank(&self, create: bool) -> io::Result<LoosePool> {
+        let path = self.root.join("object-bank");
+        if create {
+            ensure_directory(&path)?;
+            LoosePool::open(&path)
+        } else {
+            require_directory(&path)?;
+            LoosePool::open_existing(&path)
+        }
     }
 
     pub(crate) fn list(&self, project: Uuid) -> io::Result<Vec<LocalProjectRef>> {
@@ -205,9 +266,7 @@ impl LocalProjectStore {
         let tx = db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql_error)?;
-        let version = tx
-            .query_row("PRAGMA user_version", [], |row| row.get::<_, u32>(0))
-            .map_err(sql_error)?;
+        let version = schema(&tx)?;
         if version == 0 {
             tx.execute_batch(
                 "CREATE TABLE project_refs (
@@ -216,12 +275,18 @@ impl LocalProjectStore {
                     snapshot BLOB NOT NULL CHECK(length(snapshot)=32),
                     archive BLOB NOT NULL CHECK(length(archive)=32),
                     generation BLOB NOT NULL CHECK(length(generation)=16),
+                    storage INTEGER NOT NULL CHECK(storage IN (1,2)),
                     PRIMARY KEY(project,name)
                  ) WITHOUT ROWID, STRICT;
-                 PRAGMA user_version=1;",
+                 PRAGMA user_version=2;",
             )
             .map_err(sql_error)?;
-        } else if version != 1 {
+        } else if version == 1 {
+            tx.execute_batch(
+                "ALTER TABLE project_refs ADD COLUMN storage INTEGER NOT NULL DEFAULT 1 CHECK(storage IN (1,2));
+                 PRAGMA user_version=2;",
+            ).map_err(sql_error)?;
+        } else if version != 2 {
             return Err(invalid("unsupported filesystem Project remote schema"));
         }
         tx.commit().map_err(sql_error)?;
@@ -245,42 +310,68 @@ impl LocalProjectStore {
             ));
         }
         let db = database(&self.root, false)?;
-        let version = db
-            .query_row("PRAGMA user_version", [], |row| row.get::<_, u32>(0))
-            .map_err(sql_error)?;
-        if version != 1 {
+        if !matches!(schema(&db)?, 1 | 2) {
             return Err(invalid("unsupported filesystem Project remote schema"));
         }
         Ok(db)
     }
 }
 
+fn schema(db: &Connection) -> io::Result<u32> {
+    db.query_row("PRAGMA user_version", [], |row| row.get::<_, u32>(0))
+        .map_err(sql_error)
+}
+
 fn read_head(db: &Connection, project: Uuid, branch: &BranchName) -> io::Result<Option<Head>> {
+    let sql = match schema(db)? {
+        1 => "SELECT snapshot,archive,generation,1 FROM project_refs WHERE project=?1 AND name=?2",
+        2 => {
+            "SELECT snapshot,archive,generation,storage FROM project_refs WHERE project=?1 AND name=?2"
+        }
+        _ => return Err(invalid("unsupported filesystem Project remote schema")),
+    };
     db.query_row(
-        "SELECT snapshot,archive,generation FROM project_refs WHERE project=?1 AND name=?2",
+        sql,
         params![project.as_bytes().as_slice(), branch.as_str()],
         |row| {
             Ok((
                 row.get::<_, Vec<u8>>(0)?,
                 row.get::<_, Vec<u8>>(1)?,
                 row.get::<_, Vec<u8>>(2)?,
+                row.get::<_, u8>(3)?,
             ))
         },
     )
     .optional()
     .map_err(sql_error)?
-    .map(|(snapshot, archive, generation)| {
+    .map(|(snapshot, archive, generation, storage)| {
         let generation = Uuid::from_slice(&generation).map_err(io::Error::other)?;
         if generation.is_nil() {
             return Err(invalid("invalid filesystem Project ref generation"));
         }
+        let storage = match storage {
+            1 => Storage::WholeArchive,
+            2 => Storage::ObjectBank,
+            _ => return Err(invalid("invalid filesystem Project ref storage kind")),
+        };
         Ok(Head {
             snapshot: decode_id(snapshot)?,
             archive: decode_id(archive)?,
             generation,
+            storage,
         })
     })
     .transpose()
+}
+
+fn read_header(path: &Path, expected: ObjectId) -> io::Result<Vec<u8>> {
+    let data = crate::io::read_bounded(ordinary_file(path)?, MAX_HEADER as u64)?;
+    if blob_id(&data) != expected {
+        return Err(invalid(
+            "filesystem Project bank header digest differs from ref",
+        ));
+    }
+    Ok(data)
 }
 
 fn decode_id(bytes: Vec<u8>) -> io::Result<ObjectId> {
@@ -385,7 +476,7 @@ mod tests {
                 seconds: 1829,
                 offset_minutes: 0,
             },
-            bytes.to_vec(),
+            b"exact Project remote fixture".to_vec(),
         )
         .unwrap();
     }
@@ -467,9 +558,13 @@ mod tests {
         remote
             .push_project(&project, &SnapshotSelector::Id(new), &deploy, Some(old))
             .unwrap();
-        remote
+        let repeated = remote
             .push_project(&project, &SnapshotSelector::Id(new), &deploy, Some(new))
+            .unwrap()
+            .object_transfer
             .unwrap();
+        assert_eq!(repeated.copied_records, 0);
+        assert!(repeated.verified_reused_records > 0);
         remote
             .push_project(&project, &SnapshotSelector::Id(new), &backup, None)
             .unwrap();
@@ -483,7 +578,9 @@ mod tests {
             read_head(&db, id, &backup).unwrap().unwrap().archive
         );
         assert_eq!(
-            fs::read_dir(store.root.join("archives")).unwrap().count(),
+            fs::read_dir(store.root.join("object-headers"))
+                .unwrap()
+                .count(),
             2
         );
         drop(db);
@@ -523,7 +620,10 @@ mod tests {
             assert_eq!(fs::read(dir.join("lib/f")).unwrap(), b"unchanged library");
         }
 
-        let selected = store.root.join("archives").join(head.archive.to_string());
+        let selected = store
+            .root
+            .join("object-headers")
+            .join(head.archive.to_string());
         let mut changed = fs::read(&selected).unwrap();
         *changed.last_mut().unwrap() ^= 1;
         fs::write(selected, changed).unwrap();
@@ -598,9 +698,13 @@ mod tests {
                 .snapshot,
             base.to_string()
         );
-        store
+        let retry = store
             .push(&project, &SnapshotSelector::Id(next), &main, Some(base))
+            .unwrap()
+            .object_transfer
             .unwrap();
+        assert_eq!(retry.copied_records, 0);
+        assert!(retry.verified_reused_records > 0);
         assert_eq!(store.list(id).unwrap()[0].snapshot, next.to_string());
         let restored = tmp.path().join("new-valid");
         assert_eq!(
@@ -650,6 +754,148 @@ mod tests {
                 .unwrap()
                 .snapshot,
             winner.to_string()
+        );
+    }
+    #[test]
+    fn object_bank_reuses_shared_payloads_and_refuses_bad_retained_content() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (project, app, lib) = fixture(tmp.path());
+        let id = project.info().id;
+        let shared = vec![61; 4 * 1024 * 1024];
+        commit(&app, &shared);
+        commit(&lib, &shared);
+        let root = tmp.path().join("remote");
+        LocalRemote::initialize(&root).unwrap();
+        let store = LocalProjectStore::open(&root);
+        let main: BranchName = "main".parse().unwrap();
+        let base = snapshot(&project, &main, None, false);
+        let first = store
+            .push(&project, &SnapshotSelector::Id(base), &main, None)
+            .unwrap();
+        let proof = first.object_transfer.unwrap();
+        assert!(proof.copied_bytes >= shared.len() as u64);
+        assert!(proof.copied_bytes < (shared.len() + 8192) as u64);
+        assert!(first.object_bytes >= 2 * shared.len() as u64);
+        assert_eq!(proof.verified_reused_records, 0);
+
+        commit(
+            &app,
+            b"one new native object rather than another full archive",
+        );
+        let next = snapshot(&project, &main, Some(base), true);
+        let second = store
+            .push(&project, &SnapshotSelector::Id(next), &main, Some(base))
+            .unwrap();
+        let proof = second.object_transfer.unwrap();
+        assert!(proof.copied_bytes < 8192);
+        assert!(proof.verified_reused_bytes >= shared.len() as u64);
+        assert!(proof.copied_records > 0 && proof.verified_reused_records > 0);
+        let good = tmp.path().join("before-wrong-content");
+        store.clone_to(id, &main, &main, &good).unwrap();
+
+        let hex = blob_id(&shared).to_string();
+        let bank_blob = store
+            .root
+            .join("object-bank/objects")
+            .join(&hex[..2])
+            .join(&hex[2..]);
+        let mut damaged = fs::read(&bank_blob).unwrap();
+        *damaged.last_mut().unwrap() ^= 1;
+        fs::write(&bank_blob, damaged).unwrap();
+        commit(&app, b"another exact descendant");
+        let later = snapshot(&project, &main, Some(next), true);
+        assert!(
+            store
+                .push(&project, &SnapshotSelector::Id(later), &main, Some(next))
+                .is_err()
+        );
+        assert_eq!(store.list(id).unwrap()[0].snapshot, next.to_string());
+        let rejected = tmp.path().join("wrong-content");
+        assert!(store.clone_to(id, &main, &main, &rejected).is_err());
+        assert!(!rejected.join(".ravel-project/READY").exists());
+        assert!(Project::open(&rejected).is_err());
+    }
+
+    #[test]
+    fn legacy_full_archive_ref_restores_and_migrates_without_changing_snapshot_identity() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (project, _, _) = fixture(tmp.path());
+        let id = project.info().id;
+        let main: BranchName = "main".parse().unwrap();
+        let snapshot = snapshot(&project, &main, None, false);
+        let root = tmp.path().join("remote");
+        LocalRemote::initialize(&root).unwrap();
+        let store = LocalProjectStore::open(&root);
+        let archives = store.root.join("archives");
+        ensure_directory(&store.root).unwrap();
+        ensure_directory(&archives).unwrap();
+        let bundle = archives.join("fixture.bundle");
+        project
+            .write_snapshot_bundle(&SnapshotSelector::Id(snapshot), &bundle)
+            .unwrap();
+        let archive = digest(&mut ordinary_file(&bundle).unwrap()).unwrap();
+        let keyed = archives.join(archive.to_string());
+        fs::rename(bundle, &keyed).unwrap();
+        let legacy = database(&store.root, true).unwrap();
+        legacy
+            .execute_batch(
+                "CREATE TABLE project_refs(
+               project BLOB NOT NULL CHECK(length(project)=16),
+               name TEXT NOT NULL CHECK(length(name) BETWEEN 1 AND 255),
+               snapshot BLOB NOT NULL CHECK(length(snapshot)=32),
+               archive BLOB NOT NULL CHECK(length(archive)=32),
+               generation BLOB NOT NULL CHECK(length(generation)=16),
+               PRIMARY KEY(project,name)
+             ) WITHOUT ROWID, STRICT;
+             PRAGMA user_version=1;",
+            )
+            .unwrap();
+        legacy
+            .execute(
+                "INSERT INTO project_refs VALUES(?1,?2,?3,?4,?5)",
+                params![
+                    id.as_bytes().as_slice(),
+                    main.as_str(),
+                    &snapshot.0[..],
+                    &archive.0[..],
+                    Uuid::new_v4().as_bytes().as_slice()
+                ],
+            )
+            .unwrap();
+        let old = read_head(&legacy, id, &main).unwrap().unwrap();
+        assert_eq!(old.storage, Storage::WholeArchive);
+        drop(legacy);
+        let old_location = tmp.path().join("old-clone");
+        assert_eq!(
+            store
+                .clone_to(id, &main, &main, &old_location)
+                .unwrap()
+                .snapshot,
+            snapshot.to_string()
+        );
+        let migration = store
+            .push(
+                &project,
+                &SnapshotSelector::Id(snapshot),
+                &main,
+                Some(snapshot),
+            )
+            .unwrap();
+        assert_eq!(migration.snapshot, snapshot.to_string());
+        assert!(migration.object_transfer.unwrap().copied_records > 0);
+        let upgraded = store.read_connection().unwrap();
+        let moved = read_head(&upgraded, id, &main).unwrap().unwrap();
+        assert_eq!(moved.storage, Storage::ObjectBank);
+        assert_eq!(moved.snapshot, old.snapshot);
+        assert_ne!(moved.generation, old.generation);
+        assert!(keyed.is_file());
+        let new_location = tmp.path().join("new-clone");
+        assert_eq!(
+            store
+                .clone_to(id, &main, &main, &new_location)
+                .unwrap()
+                .snapshot,
+            snapshot.to_string()
         );
     }
 }
