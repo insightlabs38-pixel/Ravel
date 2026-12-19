@@ -37,6 +37,17 @@ pub(super) enum PipelineCommand {
         #[arg(long, requires = "observed_from", value_name = "TASK=OUTPUT")]
         depfile: Vec<String>,
     },
+    /// Locate an observed regression on one repository first-parent path.
+    Bisect {
+        #[arg(long)]
+        good: Revision,
+        #[arg(long)]
+        bad: Revision,
+        #[arg(long)]
+        task: String,
+        #[arg(long = "run", required = true)]
+        runs: Vec<Uuid>,
+    },
     /// Run exact pinned source with an explicitly authorized provider.
     Run {
         #[command(flatten)]
@@ -383,6 +394,43 @@ pub(super) fn run(cli: &crate::Cli, c: &PipelineCommand) -> io::Result<()> {
                     plan.pipeline,
                     plan.order.join(" -> ")
                 )
+            }
+        }
+        PipelineCommand::Bisect {
+            good,
+            bad,
+            task,
+            runs,
+        } => {
+            let Source::Native(repo) = Source::context(cli, false)? else {
+                return Err(crate::cli_pipeline::bad(
+                    "repository bisect requires a native repository",
+                ));
+            };
+            let report = repo.bisect_evidence(good, bad, task, runs)?;
+            let mut out = io::stdout().lock();
+            if cli.json {
+                writeln!(
+                    out,
+                    "{}",
+                    json!({"schema":1,"bisect":report,"executed":false})
+                )
+            } else {
+                writeln!(
+                    out,
+                    "Repository bisect: {} ({} first-parent commits)",
+                    report.status, report.commits
+                )?;
+                for (label, id) in [
+                    ("Latest observed pass", report.latest_good),
+                    ("Earliest observed failure", report.earliest_bad),
+                    ("Next exact probe", report.next),
+                ] {
+                    if let Some(id) = id {
+                        writeln!(out, "{label}: {id}")?;
+                    }
+                }
+                Ok(())
             }
         }
         PipelineCommand::Impact {

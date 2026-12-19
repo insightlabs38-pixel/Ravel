@@ -31,7 +31,6 @@ pub(crate) fn projected_scope(id: ObjectId) -> serde_json::Value {
 
 pub struct RunStore {
     root: PathBuf,
-    #[cfg(unix)]
     read_only_runtime: bool,
     #[cfg(unix)]
     pub(crate) cache_donor: Option<(Uuid, Box<RunStore>)>,
@@ -89,7 +88,6 @@ impl RunStore {
         }
         let store = Self {
             root,
-            #[cfg(unix)]
             read_only_runtime: false,
             #[cfg(unix)]
             cache_donor: None,
@@ -140,11 +138,11 @@ impl RunStore {
         }
         Ok(store)
     }
-    #[cfg(unix)]
     pub(crate) fn open_read_only(metadata: &Path) -> io::Result<Self> {
         let store = Self {
             root: metadata.join("runtime"),
             read_only_runtime: true,
+            #[cfg(unix)]
             cache_donor: None,
         };
         if !matches!(version(&store.connection()?)?, 1..=4) {
@@ -542,7 +540,6 @@ impl RunStore {
         Ok(pipeline)
     }
     pub(crate) fn connection(&self) -> io::Result<Connection> {
-        #[cfg(unix)]
         if self.read_only_runtime {
             if !fs::symlink_metadata(&self.root)?.is_dir() {
                 return Err(invalid("read-only runtime is not an ordinary directory"));

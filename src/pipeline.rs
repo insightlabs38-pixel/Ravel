@@ -332,18 +332,23 @@ impl crate::repository::Repository {
         path: &RepoPath,
     ) -> io::Result<PipelinePlan> {
         let selected = self.inspect_revision(revision)?;
-        let mut h = blake3::Hasher::new();
-        h.update(b"RAVEL\0REPO-SOURCE-CONTENT\0\x01");
-        h.update(&selected.commit.root.0);
+
         from_tree(
             self,
             selected.commit.root,
             path,
             selected.id,
-            ObjectId(*h.finalize().as_bytes()),
+            repo_source_content(selected.commit.root),
         )
     }
 }
+pub(crate) fn repo_source_content(root: ObjectId) -> ObjectId {
+    let mut h = blake3::Hasher::new();
+    h.update(b"RAVEL\0REPO-SOURCE-CONTENT\0\x01");
+    h.update(&root.0);
+    ObjectId(*h.finalize().as_bytes())
+}
+
 impl crate::project::Project {
     pub fn pipeline_plan(
         &self,

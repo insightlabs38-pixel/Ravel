@@ -522,3 +522,120 @@ fn isolated_docker_graph_requires_one_provider_and_rejects_serial_cache_policy()
             .is_err()
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn repository_bisect_uses_exact_first_parent_runs_without_touching_workspace() {
+    let t = tempfile::tempdir().unwrap();
+    let repo = Repository::initialize(t.path()).unwrap();
+    let author = Identity {
+        name: b"Test".to_vec(),
+        email: b"test@example.test".to_vec(),
+        seconds: 1,
+        offset_minutes: 0,
+    };
+    let main = "main".parse().unwrap();
+    let override_path = t.path().join("fixture-override");
+    let pipeline = format!(
+        "{HEADER}[[tasks]]\nname='check'\nargv=['/bin/sh','-c','test -f \"$TEST_OVERRIDE\" || grep -qx good data']\ninputs=['data']\n[tasks.environment]\nTEST_OVERRIDE={:?}\n",
+        override_path.to_str().unwrap(),
+    );
+    fs::write(t.path().join("pipeline.toml"), &pipeline).unwrap();
+    repo.stage_files(vec!["pipeline.toml".parse().unwrap()])
+        .unwrap();
+    let commit = |name: &str, data: &str| {
+        fs::write(t.path().join(name), data).unwrap();
+        repo.stage_files(vec![name.parse().unwrap()]).unwrap();
+        repo.commit_staged(&main, author.clone(), b"fixture".to_vec())
+            .unwrap()
+            .to_string()
+    };
+    let first = commit("data", "good\n");
+    let second = commit("note", "unrelated");
+    let third = commit("data", "regression\n");
+    let fourth = commit("note", "edit after regression");
+    let out_of_range = commit("note", "one more edit");
+    let run = |rev: &str, focus: Option<&str>, succeeds| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_ravel"));
+        cmd.arg("--at").arg(t.path()).args([
+            "--json",
+            "pipeline",
+            "run",
+            "pipeline.toml",
+            "--from",
+            rev,
+            "--trusted-host",
+        ]);
+        if let Some(base) = focus {
+            cmd.args(["--focus-from", base]);
+        }
+        let output = cmd.output().unwrap();
+        assert_eq!(output.status.success(), succeeds, "{output:?}");
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()["run"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let good = run(&first, None, true);
+    let last_bad = run(&fourth, None, false);
+    let outside = run(&out_of_range, None, false);
+    let focused = run(&second, Some(&first), true);
+    let bisect = |from: &str, ids: &[&str]| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_ravel"));
+        cmd.arg("--at").arg(t.path()).args([
+            "--json", "pipeline", "bisect", "--good", from, "--bad", &fourth, "--task", "check",
+        ]);
+        for id in ids {
+            cmd.args(["--run", id]);
+        }
+        cmd.output().unwrap()
+    };
+    let report = |ids: &[&str]| {
+        let output = bisect(&first, ids);
+        assert!(output.status.success(), "{output:?}");
+        let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(result["executed"], false);
+        result["bisect"].clone()
+    };
+    fs::write(t.path().join("data"), b"uncommitted workspace bytes").unwrap();
+    let pending = report(&[&good, &last_bad]);
+    assert_eq!(pending["status"], "probe_needed");
+    assert_eq!(pending["next"], second);
+    assert_eq!(pending["commits"], 4);
+    let after_focus = report(&[&good, &last_bad, &focused]);
+    assert_eq!(after_focus["next"], third);
+    assert_eq!(after_focus["observations"][1]["inconclusive"][0], focused);
+    assert!(
+        !bisect(&first, &[&good, &last_bad, &outside])
+            .status
+            .success()
+    );
+    assert!(!bisect(&first, &[&good, &good]).status.success());
+    assert!(!bisect(&out_of_range, &[&good, &last_bad]).status.success());
+    let second_good = run(&second, None, true);
+    let first_bad = run(&third, None, false);
+    let boundary = report(&[&good, &last_bad, &first_bad, &second_good]);
+    assert_eq!(boundary["status"], "adjacent_observed_boundary");
+    assert_eq!(boundary["latest_good"], second);
+    assert_eq!(boundary["earliest_bad"], third);
+    assert_eq!(boundary["observations"][2]["commit"], third);
+    fs::write(override_path, b"exception").unwrap();
+    let third_passed_again = run(&third, None, true);
+    let flaky = report(&[
+        &good,
+        &last_bad,
+        &first_bad,
+        &second_good,
+        &third_passed_again,
+    ]);
+    assert_eq!(flaky["status"], "flaky");
+    assert!(flaky["next"].is_null());
+    assert_eq!(
+        repo.read_branch(&main).unwrap().unwrap().to_string(),
+        out_of_range
+    );
+    assert_eq!(
+        fs::read(t.path().join("data")).unwrap(),
+        b"uncommitted workspace bytes"
+    );
+}

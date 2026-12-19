@@ -458,7 +458,6 @@ pub(crate) fn database(metadata: &Path, create: bool) -> io::Result<Connection> 
     Ok(c)
 }
 
-#[cfg(unix)]
 pub(crate) fn database_read_only(metadata: &Path) -> io::Result<Connection> {
     for name in [
         DB,
