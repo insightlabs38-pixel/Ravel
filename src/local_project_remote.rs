@@ -6,8 +6,9 @@ use crate::{
     pool::{LoosePool, copy_hashed},
     project::Project,
     project_exchange::{
-        ComponentProjection, MAX_HEADER, ProjectExchangeReceipt, restore_banked_component,
-        restore_bound_project_bank, restore_bound_snapshot_file,
+        ComponentPathExport, ComponentProjection, MAX_HEADER, ProjectExchangeReceipt,
+        export_banked_component_paths, restore_banked_component, restore_bound_project_bank,
+        restore_bound_snapshot_file, select_banked_component,
     },
     refs::BranchName,
     repository::{database, sql_error},
@@ -226,26 +227,51 @@ impl LocalProjectStore {
         name: &str,
         into: &Path,
     ) -> io::Result<ComponentProjection> {
+        let (header, snapshot) = self.component_bank_header(project, branch, "component clone")?;
+        restore_banked_component(&header, &self.bank(false)?, project, snapshot, name, into)
+    }
+
+    pub(crate) fn export_component_paths(
+        &self,
+        project: Uuid,
+        branch: &BranchName,
+        name: &str,
+        paths: &[crate::path::RepoPath],
+        into: &Path,
+    ) -> io::Result<ComponentPathExport> {
+        let (header, snapshot) = self.component_bank_header(project, branch, "path export")?;
+        let selected = select_banked_component(&header, project, snapshot, name)?;
+        let bank = self.bank(false)?;
+        export_banked_component_paths(
+            selected,
+            paths,
+            into,
+            |id, kind| bank.get_metadata(id, kind),
+            |id, out| bank.copy_blob(id, out),
+        )
+    }
+
+    fn component_bank_header(
+        &self,
+        project: Uuid,
+        branch: &BranchName,
+        operation: &str,
+    ) -> io::Result<(Vec<u8>, ObjectId)> {
         let db = self.read_connection()?;
         let head = read_head(&db, project, branch)?
             .ok_or_else(|| missing("filesystem Project ref does not exist"))?;
         if head.storage != Storage::ObjectBank {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
-                "component clone requires an object-bank ref; republish the exact Snapshot to migrate its legacy archive",
+                format!(
+                    "{operation} requires an object-bank ref; republish the exact Snapshot to migrate its legacy archive"
+                ),
             ));
         }
         let headers = self.root.join("object-headers");
         require_directory(&headers)?;
         let header = read_header(&headers.join(head.archive.to_string()), head.archive)?;
-        restore_banked_component(
-            &header,
-            &self.bank(false)?,
-            project,
-            head.snapshot,
-            name,
-            into,
-        )
+        Ok((header, head.snapshot))
     }
 
     fn bank(&self, create: bool) -> io::Result<LoosePool> {
@@ -621,7 +647,32 @@ mod tests {
         native.materialize(&Revision::Current, &work).unwrap();
         assert_eq!(fs::read(work.join("f")).unwrap(), b"current application");
 
+        fs::remove_file(locate(b"older application")).unwrap();
+        let sparse = root.join("selected-files");
+        let paths = ["f".parse().unwrap()];
+        let exported = remote
+            .export_project_paths(project_id, &main, "app", &paths, &sparse)
+            .unwrap();
+        assert_eq!(exported.snapshot, selected.to_string());
+        assert_eq!(exported.materialized.commit, exact.id.to_string());
+        assert_eq!(exported.materialized.files, 1);
+        assert_eq!(fs::read(sparse.join("f")).unwrap(), b"current application");
+        assert!(!sparse.join(".ravel").exists());
+
         fs::remove_file(locate(b"current application")).unwrap();
+        let sparse_damaged = root.join("selected-file-missing");
+        assert!(
+            remote
+                .export_project_paths(project_id, &main, "app", &paths, &sparse_damaged)
+                .is_err()
+        );
+        assert!(!sparse_damaged.exists());
+        assert!(
+            remote
+                .export_project_paths(project_id, &main, "app", &paths, &sparse)
+                .is_err()
+        );
+        assert_eq!(fs::read(sparse.join("f")).unwrap(), b"current application");
         let damaged = root.join("corrupt-component");
         assert!(
             remote

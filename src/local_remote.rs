@@ -215,6 +215,19 @@ impl LocalRemote {
             .clone_component(project, branch, name, into)
     }
 
+    /// Export only the selected working files of one exact published component.
+    pub fn export_project_paths(
+        &self,
+        project: uuid::Uuid,
+        branch: &BranchName,
+        name: &str,
+        paths: &[crate::path::RepoPath],
+        into: &Path,
+    ) -> io::Result<crate::project_exchange::ComponentPathExport> {
+        LocalProjectStore::open(&self.root)
+            .export_component_paths(project, branch, name, paths, into)
+    }
+
     pub fn clone_project(
         &self,
         project: uuid::Uuid,

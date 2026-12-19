@@ -84,3 +84,12 @@ S3 fixtures remove unselected data and still export the required exact
 bytes; missing or damaged selected data fails closed. The RustFS lane
 exercises both a selected segmented file and a tiny sibling while omitting
 the segmented body.
+
+### Selected Project component paths
+
+`ravel remote project-export-paths REMOTE --project UUID --branch main --component app --select docs --into NEW_DIRECTORY`
+materializes just those exact component-relative paths. It checks the
+authenticated committed Project header and the selected native Commit, trees
+and Blob bytes. It does not load unselected component payloads or earlier
+revisions and does not create checkout metadata. Missing selected data or an
+occupied destination refuses without replacing anything.

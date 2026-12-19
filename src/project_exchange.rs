@@ -625,7 +625,6 @@ pub(crate) struct SelectedComponent {
     requires: Vec<String>,
 }
 
-#[cfg(feature = "s3")]
 #[derive(Debug, Serialize)]
 pub struct ComponentPathExport {
     pub project: Uuid,
@@ -636,7 +635,6 @@ pub struct ComponentPathExport {
     pub materialized: crate::materialize::Materialized,
 }
 
-#[cfg(feature = "s3")]
 pub(crate) fn export_banked_component_paths(
     selected: SelectedComponent,
     paths: &[crate::path::RepoPath],

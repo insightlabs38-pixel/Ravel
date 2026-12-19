@@ -50,6 +50,20 @@ pub(super) enum RemoteCommand {
         #[arg(long)]
         into: PathBuf,
     },
+    /// Export selected paths from one exact published Project component.
+    ProjectExportPaths {
+        path: PathBuf,
+        #[arg(long)]
+        project: uuid::Uuid,
+        #[arg(long, default_value = "main")]
+        branch: BranchName,
+        #[arg(long)]
+        component: String,
+        #[arg(long = "select", required = true)]
+        paths: Vec<ravel::path::RepoPath>,
+        #[arg(long)]
+        into: PathBuf,
+    },
     /// List the named refs for one Project on a filesystem remote.
     ProjectRefs {
         path: PathBuf,
@@ -148,6 +162,16 @@ pub(super) fn run(cli: &crate::Cli, c: &RemoteCommand) -> io::Result<()> {
             into,
         } => {
             json!({"schema":1,"projection":LocalRemote::open(path)?.clone_project_component(*project,branch,component,into)?})
+        }
+        RemoteCommand::ProjectExportPaths {
+            path,
+            project,
+            branch,
+            component,
+            paths,
+            into,
+        } => {
+            json!({"schema":1,"export":LocalRemote::open(path)?.export_project_paths(*project,branch,component,paths,into)?})
         }
         RemoteCommand::ProjectRefs { path, project } => {
             json!({"schema":1,"project_refs":LocalRemote::open(path)?.project_refs(*project)?})
