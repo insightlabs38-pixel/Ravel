@@ -2,6 +2,7 @@
 use crate::{
     backend_config::BackendGeneration,
     backend_runtime::{RuntimeHost, Slot, healthy, respond_at},
+    deployment_events::Wake,
     project::Project,
     run_store::RunStore,
 };
@@ -33,13 +34,16 @@ impl Project {
         };
         let route = RwLock::new(None);
         let done = AtomicBool::new(false);
+        let mut wake = Wake::register_project(&store, &initial.name)?;
+        let stop = wake.stop_notifier()?;
         thread::scope(|scope| {
             let proxy = scope.spawn(|| {
                 let result = serve(&host, initial.port, &route, &done, limit);
                 done.store(true, Ordering::Release);
+                stop();
                 result
             });
-            let result = supervisor.watch(&route, &done);
+            let result = supervisor.watch(&route, &done, &mut wake);
             done.store(true, Ordering::Release);
             let served = proxy
                 .join()
@@ -57,7 +61,14 @@ struct Supervisor<'a> {
     owner: Uuid,
 }
 impl<'a> Supervisor<'a> {
-    fn watch(&self, route: &RwLock<Option<Live<'a>>>, done: &AtomicBool) -> io::Result<()> {
+    fn watch(
+        &self,
+        route: &RwLock<Option<Live<'a>>>,
+        done: &AtomicBool,
+        wake: &mut Wake<'_>,
+    ) -> io::Result<()> {
+        const HEALTH: Duration = Duration::from_secs(2);
+        const FALLBACK: Duration = Duration::from_secs(10);
         let mut live = None;
         let mut serving = None;
         let initial = self.project.rollout_status(self.name)?;
@@ -68,62 +79,90 @@ impl<'a> Supervisor<'a> {
                     initial.desired,
                     Some(previous),
                     Some(candidate.clone()),
-                    None,
+                    initial.problem.as_deref(),
+                    initial.problem.as_deref(),
                 )? {
                     live = Some(candidate);
                     serving = Some(previous);
                 }
             }
         }
+        let db = self.store.connection()?;
+        let mut state = initial;
         let mut tried: Option<(Option<Uuid>, bool)> = None;
-        let mut checked = Instant::now();
-        let mut followed = checked - Duration::from_secs(1);
         let mut follow_error = None;
         let mut repaired = None;
+        let mut reconcile_due = Instant::now();
+        let mut health_due = Instant::now() + HEALTH;
+        let mut relevant = true;
+        let mut seen = None;
+        let mut wake_problem = None;
         while !done.load(Ordering::Acquire) {
-            if followed.elapsed() >= Duration::from_secs(1) {
+            let now = Instant::now();
+            if relevant || now >= reconcile_due {
+                // A change committed during potentially slow Docker work
+                // must be newer than the epoch this iteration consumed.
+                seen = Some(wake.epoch(&db)?);
                 self.project.background_refresh_project_follow(
                     self.store,
                     self.name,
                     &mut follow_error,
                 );
-                followed = Instant::now();
-            }
-            let state = self.project.rollout_status(self.name)?;
-            let wanted = state.desired;
-            if tried.is_none_or(|(generation, failed)| {
-                generation != wanted || (failed && state.problem.is_none())
-            }) {
-                let next = wanted
-                    .map(|generation| self.prepare(generation, live.as_deref(), done))
-                    .transpose();
-                match next {
-                    Ok(candidate) => {
-                        if self.observe(route, wanted, wanted, candidate.clone(), None)? {
-                            live = candidate;
-                            serving = wanted;
-                            tried = Some((wanted, false));
-                            repaired = None;
-                            checked = Instant::now();
+                state = self.project.rollout_status(self.name)?;
+                reconcile_due = Instant::now() + FALLBACK;
+                let wanted = state.desired;
+                if tried.is_none_or(|(generation, failed)| {
+                    generation != wanted || (failed && state.problem.is_none())
+                }) {
+                    let next = wanted
+                        .map(|generation| self.prepare(generation, live.as_deref(), done))
+                        .transpose();
+                    match next {
+                        Ok(candidate) => {
+                            if self.observe(
+                                route,
+                                wanted,
+                                wanted,
+                                candidate.clone(),
+                                None,
+                                state.problem.as_deref(),
+                            )? {
+                                live = candidate;
+                                serving = wanted;
+                                tried = Some((wanted, false));
+                                repaired = None;
+                                health_due = Instant::now() + HEALTH;
+                            }
                         }
-                    }
-                    Err(_) if done.load(Ordering::Acquire) => break,
-                    Err(error) => {
-                        if self.project.observe_runtime_rollout(
-                            self.store,
-                            self.name,
-                            wanted,
-                            serving,
-                            Some(&error.to_string()),
-                        )? {
-                            tried = Some((wanted, true));
+                        Err(_) if done.load(Ordering::Acquire) => break,
+                        Err(error) => {
+                            if self.project.observe_runtime_rollout(
+                                self.store,
+                                self.name,
+                                wanted,
+                                serving,
+                                Some(&error.to_string()),
+                                state.problem.as_deref(),
+                            )? {
+                                tried = Some((wanted, true));
+                            }
                         }
                     }
                 }
-            } else if checked.elapsed() >= Duration::from_secs(2) {
-                checked = Instant::now();
+            }
+            if Instant::now() >= health_due {
+                health_due = Instant::now() + HEALTH;
                 if let (Some(id), Some(active)) = (serving, live.as_deref()) {
                     if !self.all_ready(active) {
+                        // Reread only when an unhealthy route might change
+                        // status. Keep a concurrent retry or newer request.
+                        let current = self.project.rollout_status(self.name)?;
+                        if current.desired != state.desired {
+                            relevant = true;
+                            continue;
+                        }
+                        let wanted = current.desired;
+                        let previous_problem = current.problem.as_deref();
                         let rebuilt = if repaired == Some(id) {
                             Err(io::Error::other("automatic replacement already attempted"))
                         } else {
@@ -137,7 +176,8 @@ impl<'a> Supervisor<'a> {
                                     wanted,
                                     Some(id),
                                     Some(candidate.clone()),
-                                    state.problem.as_deref(),
+                                    previous_problem,
+                                    previous_problem,
                                 )? {
                                     live = Some(candidate);
                                 }
@@ -146,7 +186,14 @@ impl<'a> Supervisor<'a> {
                             Err(error) => {
                                 let problem =
                                     format!("observed Project backends lost readiness: {error}");
-                                if self.observe(route, wanted, Some(id), None, Some(&problem))? {
+                                if self.observe(
+                                    route,
+                                    wanted,
+                                    Some(id),
+                                    None,
+                                    Some(&problem),
+                                    previous_problem,
+                                )? {
                                     live = None;
                                     tried = Some((wanted, true));
                                 }
@@ -155,7 +202,35 @@ impl<'a> Supervisor<'a> {
                     }
                 }
             }
-            thread::sleep(Duration::from_millis(80));
+            let sleep_until = if live.is_some() {
+                health_due.min(reconcile_due)
+            } else {
+                reconcile_due
+            };
+            relevant = match wake.wait_until(
+                &db,
+                seen,
+                sleep_until.saturating_duration_since(Instant::now()),
+            ) {
+                Ok(signal) => {
+                    wake_problem = None;
+                    signal
+                }
+                Err(error) => {
+                    let problem = error.to_string();
+                    if wake_problem.as_ref() != Some(&problem) {
+                        eprintln!(
+                            "Project backend notification failed; reconciling: {}",
+                            problem.escape_debug()
+                        );
+                        wake_problem = Some(problem);
+                    }
+                    // A notification socket/lease fault is not a reason to
+                    // stop serving the last healthy generation.
+                    thread::sleep(Duration::from_millis(150));
+                    true
+                }
+            };
         }
         Ok(())
     }
@@ -173,14 +248,19 @@ impl<'a> Supervisor<'a> {
         serving: Option<Uuid>,
         candidate: Option<Live<'a>>,
         problem: Option<&str>,
+        previous_problem: Option<&str>,
     ) -> io::Result<bool> {
         let mut active = route
             .write()
             .map_err(|_| io::Error::other("Project backend routes unavailable"))?;
-        if !self
-            .project
-            .observe_runtime_rollout(self.store, self.name, desired, serving, problem)?
-        {
+        if !self.project.observe_runtime_rollout(
+            self.store,
+            self.name,
+            desired,
+            serving,
+            problem,
+            previous_problem,
+        )? {
             return Ok(false);
         }
         let old = std::mem::replace(&mut *active, candidate);

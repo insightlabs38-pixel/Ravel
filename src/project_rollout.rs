@@ -431,16 +431,18 @@ impl Project {
         desired: Option<Uuid>,
         serving: Option<Uuid>,
         problem: Option<&str>,
+        previous_problem: Option<&str>,
     ) -> io::Result<bool> {
         Ok(store
             .connection()?
             .execute(
-                "UPDATE project_rollouts SET serving=?1,problem=?2 WHERE name=?3 AND desired IS ?4",
+                "UPDATE project_rollouts SET serving=?1,problem=?2 WHERE name=?3 AND desired IS ?4 AND problem IS ?5",
                 params![
                     serving.map(|id| id.to_string()),
                     problem,
                     name,
-                    desired.map(|id| id.to_string())
+                    desired.map(|id| id.to_string()),
+                    previous_problem
                 ],
             )
             .map_err(sql_error)?
@@ -638,4 +640,43 @@ pub(crate) fn status(c: &Connection, name: &str) -> io::Result<ProjectRolloutSta
 
 fn invalid<T>(message: &str) -> io::Result<T> {
     Err(io::Error::new(io::ErrorKind::InvalidInput, message))
+}
+
+#[cfg(all(test, feature = "backend", unix))]
+mod backend_observation_tests {
+    use super::*;
+
+    #[test]
+    fn stale_backend_observation_cannot_replace_a_newer_problem_for_the_same_desired() {
+        let root = tempfile::tempdir().unwrap();
+        let project = Project::initialize(root.path(), "observer").unwrap();
+        project.rollout_init_backend("demo", 29003).unwrap();
+        let store = project.rollout_store(false).unwrap();
+        assert!(
+            project
+                .observe_runtime_rollout(&store, "demo", None, None, Some("earlier failure"), None)
+                .unwrap()
+        );
+        assert!(
+            project
+                .observe_runtime_rollout(
+                    &store,
+                    "demo",
+                    None,
+                    None,
+                    Some("later diagnostic"),
+                    Some("earlier failure")
+                )
+                .unwrap()
+        );
+        assert!(
+            !project
+                .observe_runtime_rollout(&store, "demo", None, None, None, Some("earlier failure"))
+                .unwrap()
+        );
+        assert_eq!(
+            project.rollout_status("demo").unwrap().problem.as_deref(),
+            Some("later diagnostic")
+        );
+    }
 }

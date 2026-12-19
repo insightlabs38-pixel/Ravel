@@ -88,6 +88,17 @@ impl<'a> Wake<'a> {
     }
 
     pub(crate) fn wait(&mut self, db: &Connection, seen: Option<i64>) -> io::Result<()> {
+        self.wait_until(db, seen, RECONCILE).map(|_| ())
+    }
+
+    /// A false result is a deadline; a true result merely requests a new
+    /// authority read. Project backend health may need an earlier deadline.
+    pub(crate) fn wait_until(
+        &mut self,
+        db: &Connection,
+        seen: Option<i64>,
+        timeout: Duration,
+    ) -> io::Result<bool> {
         if self.renewed.elapsed().as_secs() >= LEASE_SECONDS / 3 {
             let (listeners, _) = self.kind.names();
             db.execute(
@@ -105,10 +116,10 @@ impl<'a> Wake<'a> {
             // Observe races between reconciliation and sleeping without waiting
             // for fall-back when SQLite already contains a different epoch.
             if self.epoch(db)? != seen {
-                return Ok(());
+                return Ok(true);
             }
         }
-        self.receive(RECONCILE).map(|_| ())
+        self.receive(timeout)
     }
 
     pub(crate) fn receive(&self, timeout: Duration) -> io::Result<bool> {
@@ -375,6 +386,16 @@ mod tests {
                 let started = Instant::now();
                 wake.wait(&db, Some(0)).unwrap();
                 assert!(started.elapsed() < Duration::from_secs(2));
+                assert!(
+                    !wake
+                        .wait_until(&db, Some(1), Duration::from_millis(10))
+                        .unwrap()
+                );
+                wake.stop_notifier().unwrap()();
+                assert!(
+                    wake.wait_until(&db, Some(1), Duration::from_millis(250))
+                        .unwrap()
+                );
             }
 
             assert_eq!(

@@ -344,7 +344,7 @@ mod hosted {
             assert_eq!(body_at(fixed, "/api/"), format!("api:{suffix}"));
             assert_eq!(body_at(fixed, "/web/index.html"), format!("web:{suffix}"));
         };
-        let mut runner = Supervisor::start_project(&root, owner, 8);
+        let mut runner = Supervisor::start_project(&root, owner, 10);
         await_state(first.id, first.id, false);
         read("one");
         let label = format!("label=org.ravel.backend={owner}");
@@ -410,6 +410,12 @@ mod hosted {
                 &spec("['/bin/false']"),
             )
             .unwrap();
+        await_state(bad.id, first.id, true);
+        read("one");
+        assert!(project.rollout_retry("group", first.id).is_err());
+        let retry = project.rollout_retry("group", bad.id).unwrap();
+        assert_eq!(retry.desired, Some(bad.id));
+        assert!(retry.problem.is_none());
         await_state(bad.id, first.id, true);
         read("one");
         let exact_pipeline = store.receipt(next_run).unwrap().pipeline.parse().unwrap();

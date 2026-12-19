@@ -24,6 +24,7 @@ on:
       - 'src/backend_runtime.rs'
       - 'src/cli_backend.rs'
       - 'src/project_backend.rs'
+      - 'src/deployment_events.rs'
       - 'src/project_release.rs'
       - 'src/project_rollout.rs'
       - 'src/cli_project.rs'
