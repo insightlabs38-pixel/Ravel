@@ -46,7 +46,8 @@ pub fn verify_repository_chain(
     }
     let temp = scratch(parent)?;
     let destination = temp.path().join("repository");
-    let root = restore(base, &destination)?;
+    let root = restore(base, &destination)
+        .map_err(|error| io::Error::new(error.kind(), format!("base archive {base:?}: {error}")))?;
     let repo = Repository::open(&destination)?;
     let mut expected = root.commit.parse().map_err(io::Error::other)?;
     let mut receipts = Vec::with_capacity(increments.len());
@@ -54,11 +55,27 @@ pub fn verify_repository_chain(
         let reference = format!("archive-check-{:02}", n + 1)
             .parse()
             .map_err(io::Error::other)?;
-        let receipt = repo.receive_bundle(input, &reference, Some(expected))?;
+        let receipt = repo
+            .receive_bundle(input, &reference, Some(expected))
+            .map_err(|error| {
+                io::Error::new(
+                    error.kind(),
+                    format!(
+                        "increment {} of {} {input:?}: {error}",
+                        n + 1,
+                        increments.len()
+                    ),
+                )
+            })?;
         expected = receipt.commit.parse().map_err(io::Error::other)?;
         receipts.push(receipt);
     }
-    repo.verify(true)?;
+    repo.verify(true).map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!("final verification of restored archive chain at {expected}: {error}"),
+        )
+    })?;
     temp.close()?;
     Ok(VerifiedArchiveChain {
         base: root,

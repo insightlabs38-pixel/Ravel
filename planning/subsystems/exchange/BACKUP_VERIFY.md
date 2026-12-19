@@ -34,6 +34,15 @@ after a killed process. Other platforms keep the final-directory READY
 gate. These are process-exit and no-replacement guarantees, not a claim
 about power loss.
 
+A chain failure identifies the base archive, the exact numbered input
+(such as increment 3 of 3), or final verification of the restored
+head. It preserves the underlying error kind and does not change
+successful receipts, archives, or checks. A four-part actual CLI
+fixture rejected both a damaged last increment and an invalid base;
+scratch was empty after each attempt, and the preserved inputs
+verified again at the exact original head.
+[Receipt](../../research/exchange/ARCHIVE_CHAIN_DIAGNOSTICS.json).
+
 ### Compact single-revision native bundles
 
 Use `ravel bundle write --compact --into BACKUP`; `--base REV` also

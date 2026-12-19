@@ -1,0 +1,1 @@
+{"archive_parts": 4, "base_error": "BUNDLE", "binary_sha256": "cea005bdd8c47ce9ce6dfdce2901ada4630fd97aa275c37c912f5f0b89acdbf0", "exact_head": "872746b820796f589420300cf66731f84b1c27ccafac311fdf798876af4017e6", "input_bytes_unchanged": true, "late_error": "BUNDLE", "reported_failed_increment": 3, "scratch_empty_after_each_operation": true, "successful_retry": true}

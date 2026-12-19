@@ -1505,6 +1505,54 @@ mod compact_bundle_tests {
     }
 
     #[test]
+    fn backup_chain_diagnostics_identify_the_exact_failed_stage_and_clean_scratch() {
+        let t = tempfile::tempdir().unwrap();
+        let (repo, branch, author) = fixture(t.path());
+        let file = repo.info().root.join("data");
+        let mut revisions = Vec::new();
+        for n in 0..3 {
+            fs::write(&file, format!("chain content {n}")).unwrap();
+            repo.stage_files(vec!["data".parse().unwrap()]).unwrap();
+            let id = repo
+                .commit_staged(&branch, author.clone(), format!("commit {n}").into_bytes())
+                .unwrap();
+            revisions.push(Revision::Commit(id));
+        }
+        let base = t.path().join("base.ravel");
+        let first = t.path().join("first.delta");
+        let second = t.path().join("second.delta");
+        repo.write_compact_bundle_from(&revisions[0], None, &base)
+            .unwrap();
+        repo.write_bundle_from(&revisions[1], Some(&revisions[0]), &first)
+            .unwrap();
+        let expected = repo
+            .write_compact_bundle_from(&revisions[2], Some(&revisions[1]), &second)
+            .unwrap();
+        let work = t.path().join("verify-scratch");
+        fs::create_dir(&work).unwrap();
+        let verified =
+            crate::backup_verify::verify_repository_chain(&base, &[&first, &second], Some(&work))
+                .unwrap();
+        assert_eq!(verified.increments.len(), 2);
+        assert_eq!(verified.increments[1].commit, expected.commit);
+        let bytes = fs::read(&second).unwrap();
+        let bad = t.path().join("late-damaged.delta");
+        fs::write(&bad, &bytes[..bytes.len() - 1]).unwrap();
+        let rejected =
+            crate::backup_verify::verify_repository_chain(&base, &[&first, &bad], Some(&work))
+                .unwrap_err();
+        assert!(rejected.to_string().contains("increment 2 of 2"));
+        assert!(rejected.to_string().contains("late-damaged.delta"));
+        assert!(fs::read_dir(&work).unwrap().next().is_none());
+        let rejected = crate::backup_verify::verify_repository_chain(&bad, &[&first], Some(&work))
+            .unwrap_err();
+        assert!(rejected.to_string().contains("base archive"));
+        assert!(rejected.to_string().contains("late-damaged.delta"));
+        assert!(fs::read_dir(&work).unwrap().next().is_none());
+        assert_eq!(fs::read(&second).unwrap(), bytes);
+    }
+
+    #[test]
     fn compact_bundle_refuses_outer_and_inner_damage_before_publication() {
         let t = tempfile::tempdir().unwrap();
         let (repo, branch, author) = fixture(t.path());
