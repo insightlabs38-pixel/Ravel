@@ -29,6 +29,12 @@ pub struct WorkspaceView {
     pub snapshot: ObjectId,
     pub active: bool,
 }
+#[derive(Debug)]
+pub struct WorkspacePage {
+    pub workspaces: Vec<WorkspaceView>,
+    pub next_after: Option<String>,
+}
+
 #[derive(Debug, Serialize)]
 pub struct WorkspaceComponent {
     pub name: String,
@@ -155,27 +161,64 @@ impl Project {
         read_view(&self.connection()?, name)
     }
     pub fn workspaces(&self) -> io::Result<Vec<WorkspaceView>> {
+        let page = self.workspace_page(None, 1000)?;
+        if page.next_after.is_some() {
+            return Err(invalid(
+                "Project workspace listing exceeds its limit; use --limit and --after",
+            ));
+        }
+        Ok(page.workspaces)
+    }
+
+    /// Seek strictly after a name in the catalog's case-insensitive order.
+    /// Each page is coherent; separate calls do not freeze a mutable catalog.
+    pub fn workspace_page(&self, after: Option<&str>, limit: u16) -> io::Result<WorkspacePage> {
+        if !(1..=1000).contains(&limit) {
+            return Err(invalid("Project workspace page limit must be 1–1000"));
+        }
+        if after.is_some_and(|name| !crate::project_manifest::valid_name(name)) {
+            return Err(invalid("invalid Project workspace cursor"));
+        }
         let mut c = self.connection()?;
         let tx = c.transaction().map_err(sql_error)?;
         if version(&tx)? < 4 {
-            return Ok(Vec::new());
+            return Ok(WorkspacePage {
+                workspaces: Vec::new(),
+                next_after: None,
+            });
         }
-        let mut q = tx
-            .prepare(
-                "SELECT w.id,w.name,w.snapshot,
-                   EXISTS(SELECT 1 FROM active_project_workspace a WHERE a.id=w.id)
-                 FROM project_workspaces w ORDER BY w.name LIMIT 1001",
-            )
-            .map_err(sql_error)?;
-        let rows = q
-            .query_map([], view_row)
-            .map_err(sql_error)?
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(sql_error)?;
-        if rows.len() > 1000 {
-            return Err(invalid("Project workspace listing exceeds its limit"));
+        let sql = if after.is_some() {
+            "SELECT w.id,w.name,w.snapshot,
+                     EXISTS(SELECT 1 FROM active_project_workspace a WHERE a.id=w.id)
+                 FROM project_workspaces w WHERE w.name > ?2
+                 ORDER BY w.name LIMIT ?1"
+        } else {
+            "SELECT w.id,w.name,w.snapshot,
+                     EXISTS(SELECT 1 FROM active_project_workspace a WHERE a.id=w.id)
+                 FROM project_workspaces w ORDER BY w.name LIMIT ?1"
+        };
+        let mut q = tx.prepare(sql).map_err(sql_error)?;
+        let count = i64::from(limit) + 1;
+        let rows = match after {
+            Some(name) => q.query(params![count, name]),
+            None => q.query([count]),
         }
-        rows.into_iter().map(decode_view).collect()
+        .map_err(sql_error)?;
+        let (mut rows, mut workspaces) = (rows, Vec::new());
+        let mut next_after = None;
+        while let Some(row) = rows.next().map_err(sql_error)? {
+            if workspaces.len() == usize::from(limit) {
+                next_after = workspaces
+                    .last()
+                    .map(|view: &WorkspaceView| view.name.clone());
+                break;
+            }
+            workspaces.push(decode_view(view_row(row).map_err(sql_error)?)?);
+        }
+        Ok(WorkspacePage {
+            workspaces,
+            next_after,
+        })
     }
     pub fn select_workspace(&self, name: &str) -> io::Result<WorkspaceView> {
         let mut c = self.connection()?;

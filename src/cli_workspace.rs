@@ -21,7 +21,15 @@ pub(super) enum WorkspaceCommand {
     Status {
         name: Option<String>,
     },
-    List,
+    /// List local Project workspace views in case-insensitive name order.
+    List {
+        /// Return one page of 1–1000 views.
+        #[arg(long, value_parser = clap::value_parser!(u16).range(1..=1000))]
+        limit: Option<u16>,
+        /// Start strictly after this name, even if it has been closed.
+        #[arg(long, requires = "limit")]
+        after: Option<String>,
+    },
     Repin {
         name: String,
         #[arg(long)]
@@ -150,17 +158,27 @@ pub(super) fn run(
                 )
             }
         }
-        WorkspaceCommand::List => {
-            let rows = p.workspaces()?;
+        WorkspaceCommand::List { limit, after } => {
+            let (rows, next_after) = match limit {
+                Some(limit) => {
+                    let page = p.workspace_page(after.as_deref(), *limit)?;
+                    (page.workspaces, page.next_after)
+                }
+                None => (p.workspaces()?, None),
+            };
             if cli.json {
-                writeln!(
-                    out,
-                    "{}",
-                    json!({"schema":1,"workspaces":rows.iter().map(row).collect::<Vec<_>>()})
-                )
+                let mut result =
+                    json!({"schema":1,"workspaces":rows.iter().map(row).collect::<Vec<_>>()});
+                if limit.is_some() {
+                    result["next_after"] = json!(next_after);
+                }
+                writeln!(out, "{result}")
             } else {
                 for v in rows {
                     one(cli, out, &v)?;
+                }
+                if let (Some(limit), Some(name)) = (limit, next_after) {
+                    writeln!(out, "More views: use --limit {limit} --after {name}")?;
                 }
                 Ok(())
             }
