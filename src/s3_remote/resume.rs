@@ -1,5 +1,5 @@
-//! Explicit, bounded verified S3 Project part staging. A saved part may
-//! optimize transport only: the caller still checks the bank and native Blob.
+//! Explicit, bounded verified S3 part staging. Cache reuse optimizes transport
+//! only: callers still check exact descriptors, reconstructed Blobs and closure.
 use super::{ObjectId, PART, Uuid, blob_id, invalid};
 use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
 use cap_std::{
@@ -16,6 +16,7 @@ use std::{
 };
 
 const OWNER: &str = "project-resume.json";
+const REPOSITORY_OWNER: &str = "repository-resume.json";
 const LEASE: &str = "resume.lock";
 const PART_PREFIX: &str = "part-";
 const TEMP_PREFIX: &str = "pending-";
@@ -42,6 +43,30 @@ impl ResumePin {
             project,
             snapshot: snapshot.to_string(),
             bank: bank.to_string(),
+        }
+    }
+}
+
+#[derive(Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct RepositoryResumePin {
+    schema: u8,
+    remote: Uuid,
+    source: Uuid,
+    branch: String,
+    head: String,
+    generation: Uuid,
+}
+
+impl RepositoryResumePin {
+    pub(super) fn new(remote: Uuid, branch: &super::BranchName, tip: &super::RemoteRef) -> Self {
+        Self {
+            schema: 1,
+            remote,
+            source: tip.record.source,
+            branch: branch.as_str().to_owned(),
+            head: tip.head.to_string(),
+            generation: tip.record.generation,
         }
     }
 }
@@ -77,19 +102,35 @@ pub(super) fn require_independent_paths(into: &Path, stage: &Path) -> io::Result
     let into = slot(into)?;
     let stage = slot(stage)?;
     if into.starts_with(&stage) || stage.starts_with(&into) {
-        return Err(invalid(
-            "Project destination and resume directory must be separate",
-        ));
+        return Err(invalid("destination and resume directory must be separate"));
     }
     Ok(())
 }
 
 impl PartStage {
     pub(super) fn open(path: &Path, pin: &ResumePin) -> io::Result<Self> {
+        Self::open_pinned(path, OWNER, pin, "different exact Project Snapshot or bank")
+    }
+
+    pub(super) fn open_repository(path: &Path, pin: &RepositoryResumePin) -> io::Result<Self> {
+        Self::open_pinned(
+            path,
+            REPOSITORY_OWNER,
+            pin,
+            "different exact repository ref or generation",
+        )
+    }
+
+    fn open_pinned<P: serde::de::DeserializeOwned + Eq + Serialize>(
+        path: &Path,
+        owner: &str,
+        pin: &P,
+        mismatch: &str,
+    ) -> io::Result<Self> {
         if !cfg!(unix) {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
-                "Project S3 resume currently requires a private Unix directory",
+                "S3 resume currently requires a private Unix directory",
             ));
         }
         let parent_path = path
@@ -134,8 +175,8 @@ impl PartStage {
 
         // No lease creation in an unrelated, already populated directory.
         // A genuinely interrupted stage may have only its lock/temporary file.
-        let before = inventory(&directory)?;
-        if before.records > 0 && open_regular(&directory, OWNER)?.is_none() {
+        let before = inventory(&directory, owner)?;
+        if before.records > 0 && open_regular(&directory, owner)?.is_none() {
             return Err(invalid(
                 "resume directory has parts but no complete owner marker",
             ));
@@ -159,13 +200,14 @@ impl PartStage {
                 "resume directory changed while acquiring its lease",
             ));
         }
-        let actual = inventory(&directory)?;
-        if let Some(mut file) = open_regular(&directory, OWNER)? {
+        let actual = inventory(&directory, owner)?;
+        if let Some(mut file) = open_regular(&directory, owner)? {
             let bytes = crate::io::read_bounded(&mut file, MARKER_LIMIT)?;
-            let found: ResumePin = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
+            let found: P = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
             if &found != pin {
-                return Err(invalid(
-                    "resume directory belongs to a different exact Project Snapshot or bank",
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("resume directory belongs to a {mismatch}"),
                 ));
             }
         } else {
@@ -178,7 +220,7 @@ impl PartStage {
             if actual.entries >= RECORDS {
                 return Err(invalid("resume directory has no room for its owner marker"));
             }
-            publish_private(&directory, &root_sync, OWNER, &bytes)?;
+            publish_private(&directory, &root_sync, owner, &bytes)?;
         }
         Ok(Self {
             directory,
@@ -258,7 +300,7 @@ struct Inventory {
     bytes: u64,
 }
 
-fn inventory(dir: &Dir) -> io::Result<Inventory> {
+fn inventory(dir: &Dir, owner: &str) -> io::Result<Inventory> {
     let mut sum = Inventory::default();
     for row in dir.entries()? {
         let row = row?;
@@ -266,7 +308,7 @@ fn inventory(dir: &Dir) -> io::Result<Inventory> {
         let text = name
             .to_str()
             .ok_or_else(|| invalid("unexpected non-UTF-8 resume entry"))?;
-        if text == OWNER || text == LEASE {
+        if text == owner || text == LEASE {
             if !dir.symlink_metadata(&name)?.is_file() {
                 return Err(invalid("resume control is not an ordinary file"));
             }
@@ -600,6 +642,140 @@ mod tests {
             crate::pool::copy_hashed(&mut &file, &mut io::sink(), length).unwrap(),
             expected
         );
+    }
+
+    #[test]
+    fn repository_resume_cut_child() {
+        let Some(root) = std::env::var_os("RAVEL_TEST_REPOSITORY_RESUME_ROOT") else {
+            return;
+        };
+        let root = Path::new(&root);
+        read_provider_fixture(&root.join("provider"))
+            .clone_to_resuming(
+                &"main".parse().unwrap(),
+                &root.join("retry"),
+                &root.join("cache"),
+            )
+            .unwrap();
+        panic!("expected interruption after the second durable part");
+    }
+
+    #[test]
+    fn repository_clone_resumes_checked_parts_after_process_exit_and_refuses_wrong_stage() {
+        use std::io::Read;
+        let scope = tempfile::tempdir().unwrap();
+        let root = scope.path();
+        let source = root.join("source");
+        let provider = root.join("provider");
+        fs::create_dir(&source).unwrap();
+        fs::create_dir(&provider).unwrap();
+        let repo = Repository::initialize(&source).unwrap();
+        let remote = remote();
+        let branch = "main".parse().unwrap();
+        let data = source.join("body");
+        let mut file = File::create(&data).unwrap();
+        let mut hash = blob_hasher((8 * PART + 19) as u64);
+        let mut first_parts = Vec::new();
+        for value in [1, 2, 3, 3, 3, 3, 3, 3] {
+            let bytes = vec![value; PART];
+            if first_parts.len() < 2 {
+                first_parts.push(blob_id(&bytes));
+            }
+            file.write_all(&bytes).unwrap();
+            hash.update(&bytes);
+        }
+        file.write_all(&[7; 19]).unwrap();
+        hash.update(&[7; 19]);
+        drop(file);
+        repo.stage_files(vec!["body".parse().unwrap()]).unwrap();
+        let head = repo
+            .commit_staged(
+                &branch,
+                Identity {
+                    name: b"Resume fixture".to_vec(),
+                    email: b"resume@example.test".to_vec(),
+                    seconds: 1,
+                    offset_minutes: 0,
+                },
+                b"repository cut".to_vec(),
+            )
+            .unwrap();
+        remote
+            .push(&repo, &crate::selector::Revision::Current, &branch, None)
+            .unwrap();
+        let other_branch = "other".parse().unwrap();
+        remote
+            .push(
+                &repo,
+                &crate::selector::Revision::Current,
+                &other_branch,
+                None,
+            )
+            .unwrap();
+        store_provider_fixture(&remote, &provider);
+        drop(repo);
+        fs::remove_dir_all(source).unwrap();
+
+        let proc = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "s3_remote::resume::tests::repository_resume_cut_child",
+            ])
+            .env("RAVEL_TEST_REPOSITORY_RESUME_ROOT", root)
+            .env("RAVEL_TEST_PROJECT_RESUME_CUT", "1")
+            .output()
+            .unwrap();
+        assert_eq!(proc.status.code(), Some(96), "{proc:?}");
+        let cache = root.join("cache");
+        assert!(cache.join(REPOSITORY_OWNER).is_file());
+        assert!(!root.join("retry").exists());
+        let wrong = root.join("wrong-ref");
+        assert!(
+            remote
+                .clone_to_resuming(&other_branch, &wrong, &cache)
+                .is_err()
+        );
+        assert!(!wrong.exists());
+        let project = ResumePin::new(
+            remote.id,
+            Uuid::new_v4(),
+            blob_id(b"snapshot"),
+            blob_id(b"bank"),
+        );
+        assert!(PartStage::open(&cache, &project).is_err());
+        assert!(!cache.join(OWNER).exists());
+        for id in &first_parts {
+            let key = remote.part_key(*id).unwrap();
+            remote
+                .transport
+                .runtime
+                .block_on(remote.transport.store.delete(&key))
+                .unwrap();
+        }
+        let fresh = root.join("fresh");
+        assert!(remote.clone_to(&branch, &fresh).is_err());
+        assert!(!fresh.exists());
+        let damaged = cache.join(format!("part-{}", first_parts[0]));
+        fs::write(&damaged, vec![0; PART]).unwrap();
+        let retry = root.join("retry");
+        let err = remote
+            .clone_to_resuming(&branch, &retry, &cache)
+            .unwrap_err();
+        assert!(err.to_string().contains("saved S3 part does not match"));
+        assert!(!retry.exists());
+        fs::write(damaged, vec![1; PART]).unwrap();
+        let (result, stats) = remote.clone_to_resuming(&branch, &retry, &cache).unwrap();
+        assert_eq!(result.commit, head.to_string());
+        assert_eq!(stats.reused_bytes, (7 * PART) as u64);
+        assert_eq!(stats.fetched_bytes, (PART + 19) as u64);
+        let mut recovered = File::open(retry.join("body")).unwrap();
+        assert_eq!(
+            crate::pool::copy_hashed(&mut recovered, &mut io::sink(), (8 * PART + 19) as u64)
+                .unwrap(),
+            ObjectId(*hash.finalize().as_bytes())
+        );
+        assert_eq!(recovered.read(&mut [0]).unwrap(), 0);
+        Repository::open(&retry).unwrap().verify(true).unwrap();
     }
 
     #[test]

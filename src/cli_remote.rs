@@ -358,6 +358,9 @@ enum S3Command {
         branch: BranchName,
         #[arg(long)]
         into: PathBuf,
+        /// Save checked large-Blob parts in a private exact-ref Unix directory.
+        #[arg(long)]
+        resume_dir: Option<PathBuf>,
     },
     /// Download selected exact paths without cloning the remote graph.
     ExportPaths {
@@ -456,8 +459,17 @@ fn s3(cli: &crate::Cli, args: &S3Args) -> io::Result<serde_json::Value> {
         S3Command::Fetch { branch, into, base } => {
             json!({"schema":1, "transfer":remote.fetch(branch,&crate::repository_at(cli)?,into,*base)?})
         }
-        S3Command::Clone { branch, into } => {
-            json!({"schema":1, "transfer":remote.clone_to(branch,into)?})
+        S3Command::Clone {
+            branch,
+            into,
+            resume_dir,
+        } => {
+            if let Some(stage) = resume_dir {
+                let (transfer, stats) = remote.clone_to_resuming(branch, into, stage)?;
+                json!({"schema":1,"transfer":transfer,"resume_parts":stats})
+            } else {
+                json!({"schema":1, "transfer":remote.clone_to(branch,into)?})
+            }
         }
         S3Command::ExportPaths {
             branch,

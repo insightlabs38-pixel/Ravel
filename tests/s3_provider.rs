@@ -925,6 +925,51 @@ fn segmented_standalone_blob_transfers_only_one_edited_part_on_real_provider() {
         }
     };
     let old = t.path().join("old");
+    #[cfg(unix)]
+    let cache = t.path().join("parts");
+    #[cfg(unix)]
+    {
+        let (downloaded, first_read) = remote.clone_to_resuming(&branch, &old, &cache).unwrap();
+        assert_eq!(downloaded.commit, base.to_string());
+        assert_eq!(first_read.fetched_parts, 9);
+        assert_eq!(first_read.fetched_bytes, (64 << 20) + (512 << 10));
+        let repeated = t.path().join("resume-from-cache");
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_ravel"))
+            .args([
+                "--json",
+                "remote",
+                "s3",
+                "--endpoint",
+                &endpoint,
+                "--bucket",
+                &bucket,
+                "--prefix",
+                &prefix,
+                "clone",
+                "--into",
+            ])
+            .arg(&repeated)
+            .arg("--resume-dir")
+            .arg(&cache)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let response: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(response["transfer"]["commit"], base.to_string());
+        assert_eq!(response["resume_parts"]["fetched_bytes"], 0);
+        assert_eq!(
+            response["resume_parts"]["reused_bytes"],
+            first_read.fetched_bytes
+        );
+        assert_same(&repeated.join("payload"), &payload);
+        Repository::open(&repeated).unwrap().verify(true).unwrap();
+        println!(
+            "verified standalone resume: {} part bytes reused, 0 fetched",
+            first_read.fetched_bytes
+        );
+        fs::remove_dir_all(repeated).unwrap(); // Owned disposable test clone.
+    }
+    #[cfg(not(unix))]
     remote.clone_to(&branch, &old).unwrap();
     assert_same(&old.join("payload"), &payload);
     let mut file = fs::OpenOptions::new().write(true).open(&payload).unwrap();
@@ -936,6 +981,20 @@ fn segmented_standalone_blob_transfers_only_one_edited_part_on_real_provider() {
     let update = remote
         .push(&repo, &Revision::Commit(next), &branch, Some(base))
         .unwrap();
+    #[cfg(unix)]
+    {
+        let moved = t.path().join("moved-ref");
+        let error = remote
+            .clone_to_resuming(&branch, &moved, &cache)
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("different exact repository ref or generation")
+        );
+        assert!(!moved.exists());
+        fs::remove_dir_all(cache).unwrap(); // Owned disposable test stage.
+    }
     assert_eq!(update.objects, 3);
     assert!(update.payload_bytes > (512 << 10) && update.payload_bytes < (513 << 10));
     assert!(
@@ -956,8 +1015,13 @@ fn segmented_standalone_blob_transfers_only_one_edited_part_on_real_provider() {
     assert_eq!(old_repo.read_branch(&tracking).unwrap(), Some(next));
     assert_eq!(old_repo.read_branch(&branch).unwrap(), Some(base));
     assert!(old_repo.verify(true).is_ok());
+    drop(old_repo);
+    fs::remove_dir_all(old).unwrap(); // Owned disposable test clone.
     let restored = t.path().join("latest");
     remote.clone_to(&branch, &restored).unwrap();
+    assert_same(&restored.join("payload"), &payload);
+    assert!(Repository::open(&restored).unwrap().verify(true).is_ok());
+    fs::remove_dir_all(restored).unwrap(); // Owned disposable test clone.
     let selected = t.path().join("segmented-export");
     let (segment, bytes) = remote
         .export_paths(&branch, &["payload".parse().unwrap()], &selected)
@@ -1009,8 +1073,6 @@ fn segmented_standalone_blob_transfers_only_one_edited_part_on_real_provider() {
         b"only this tiny remote file"
     );
     eprintln!("S3 sparse exact bytes: segmented {bytes}; tiny {transferred}");
-    assert_same(&restored.join("payload"), &payload);
-    assert!(Repository::open(&restored).unwrap().verify(true).is_ok());
     eprintln!(
         "standalone initial/new object bytes: {}/{}; one changed 512 KiB tail part; exact local clone and incremental fetch",
         first.payload_bytes, update.payload_bytes

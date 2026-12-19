@@ -797,17 +797,50 @@ impl S3Remote {
             return Err(invalid("S3 fetch requires a new inactive branch"));
         }
         let tip = self.tip(branch)?;
-        let downloaded = self.materialize_objects(&tip, repo, base)?;
+        let downloaded = self.materialize_objects(&tip, repo, base, None)?;
         bundle::publish(repo, into, None, tip.head)?;
         Ok(downloaded)
     }
     pub fn clone_to(&self, branch: &BranchName, into: &Path) -> io::Result<BundleReceipt> {
+        Ok(self.clone_to_with_stage(branch, into, None)?.0)
+    }
+
+    /// Reuse only independently checked segmented parts from the exact
+    /// observed ref. The final repository is still privately built and verified.
+    pub fn clone_to_resuming(
+        &self,
+        branch: &BranchName,
+        into: &Path,
+        stage: &Path,
+    ) -> io::Result<(BundleReceipt, ResumePartStats)> {
+        let (receipt, stats) = self.clone_to_with_stage(branch, into, Some(stage))?;
+        Ok((
+            receipt,
+            stats.ok_or_else(|| invalid("repository clone lost its resume stage"))?,
+        ))
+    }
+
+    fn clone_to_with_stage(
+        &self,
+        branch: &BranchName,
+        into: &Path,
+        resume: Option<&Path>,
+    ) -> io::Result<(BundleReceipt, Option<ResumePartStats>)> {
+        use resume::{PartStage, RepositoryResumePin, require_independent_paths};
+        if let Some(stage) = resume {
+            require_independent_paths(into, stage)?;
+        }
         let tip = self.tip(branch)?;
         let scratch = crate::local_remote::clone_stage(into)?;
+        let stage = resume
+            .map(|path| {
+                PartStage::open_repository(path, &RepositoryResumePin::new(self.id, branch, &tip))
+            })
+            .transpose()?;
         let native = scratch.path().join("native");
         fs::create_dir(&native)?;
         let repo = Repository::initialize(&native)?;
-        let downloaded = self.materialize_objects(&tip, &repo, None)?;
+        let downloaded = self.materialize_objects(&tip, &repo, None, stage.as_ref())?;
         bundle::publish(
             &repo,
             &"main".parse().map_err(io::Error::other)?,
@@ -815,7 +848,7 @@ impl S3Remote {
             tip.head,
         )?;
         crate::local_remote::publish_complete_clone(&repo, tip.head, &scratch, into, || {})?;
-        Ok(downloaded)
+        Ok((downloaded, stage.as_ref().map(PartStage::stats)))
     }
     #[cfg(unix)]
     pub fn pull_fast_forward(
@@ -826,7 +859,7 @@ impl S3Remote {
         let tip = self.tip(branch)?;
         let active = repo.current_branch()?;
         let base = repo.read_branch(&active)?;
-        self.materialize_objects(&tip, repo, base)?;
+        self.materialize_objects(&tip, repo, base, None)?;
         if base != Some(tip.head) {
             let intent = repo.record_advance_intent(&active, base, tip.head)?;
             repo.apply_pending_switch(intent)?;
@@ -843,6 +876,7 @@ impl S3Remote {
         tip: &RemoteRef,
         repo: &Repository,
         base: Option<ObjectId>,
+        stage: Option<&resume::PartStage>,
     ) -> io::Result<BundleReceipt> {
         // Local base closure is independently verified before treating it as
         // already present. All downloaded bytes are checked by native identity.
@@ -884,7 +918,7 @@ impl S3Remote {
                 true,
                 |id, kind, data| {
                     let Some(data) = data else {
-                        self.install_repository_segments(repo, id, &mut bytes)?;
+                        self.install_repository_segments(repo, id, &mut bytes, stage)?;
                         received.insert(id, kind);
                         return Ok(());
                     };

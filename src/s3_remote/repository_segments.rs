@@ -95,9 +95,11 @@ impl S3Remote {
         repo: &Repository,
         id: ObjectId,
         total: &mut u64,
+        stage: Option<&PartStage>,
     ) -> io::Result<()> {
         let (len, reader) = self.repository_segment_reader(id, total)?;
-        repo.pool().put_blob_expected(reader, len, id)?;
+        repo.pool()
+            .put_blob_expected(reader.with_resume(stage), len, id)?;
         Ok(())
     }
 
@@ -295,7 +297,7 @@ mod tests {
         replace(&descriptor);
         assert_eq!(
             remote
-                .install_repository_segments(&repo, id, &mut 0)
+                .install_repository_segments(&repo, id, &mut 0, None)
                 .unwrap_err()
                 .to_string(),
             "invalid S3 repository segment descriptor",
@@ -305,7 +307,7 @@ mod tests {
         let mut over = MAX_TOTAL - 1;
         assert_eq!(
             remote
-                .install_repository_segments(&repo, id, &mut over)
+                .install_repository_segments(&repo, id, &mut over, None)
                 .unwrap_err()
                 .to_string(),
             "S3 transfer exceeds total byte limit",
@@ -313,7 +315,7 @@ mod tests {
         assert_eq!(over, MAX_TOTAL - 1);
         assert_eq!(
             remote
-                .install_repository_segments(&repo, id, &mut 0)
+                .install_repository_segments(&repo, id, &mut 0, None)
                 .unwrap_err()
                 .kind(),
             io::ErrorKind::NotFound,
@@ -326,7 +328,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             remote
-                .install_repository_segments(&repo, id, &mut 0)
+                .install_repository_segments(&repo, id, &mut 0, None)
                 .unwrap_err()
                 .to_string(),
             "S3 repository Blob part does not match its declared identity",
@@ -337,7 +339,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             remote
-                .install_repository_segments(&repo, id, &mut 0)
+                .install_repository_segments(&repo, id, &mut 0, None)
                 .unwrap_err()
                 .kind(),
             io::ErrorKind::NotFound,
@@ -347,7 +349,7 @@ mod tests {
             .put(&tail_key, b"?".to_vec(), PutMode::Create)
             .unwrap();
         let err = remote
-            .install_repository_segments(&repo, id, &mut 0)
+            .install_repository_segments(&repo, id, &mut 0, None)
             .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{err}");
         assert!(repo.pool().blob_length(id).is_err());

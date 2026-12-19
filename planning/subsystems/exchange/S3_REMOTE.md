@@ -161,3 +161,31 @@ and optional `--direct DIRECT_RAVEL`. The C helper isolates child RSS from
 Python's setup footprint. For shaped controls, build the optimized
 `canonical_descriptor_decode_holdout` lib test and run
 `python3 scripts/s3-descriptor-decode-holdout.py TEST_BINARY EXT4_SCRATCH`.
+
+### Resume standalone segmented clones
+
+On Unix, `remote s3 … clone --into NEW_REPOSITORY --resume-dir PRIVATE_DIRECTORY`
+can retain independently verified parts of standalone Blobs above 64 MiB.
+The private stage pins the remote UUID, source repository UUID, exact named
+ref head and its generation. It is not interchangeable with a Project stage.
+If the ref moves, use a new stage. The original one is not modified or deleted.
+
+Only segmented parts are reused. The remote ref, ordinary records and segment
+descriptors are still fetched. Every cached part is checked before reuse, then
+the full logical Blob and exact native closure are checked before publishing the
+new directory. The ordinary raw-first behavior, payload budgets and no-replace
+publication still apply. An invalid cached part refuses rather than skipping
+the check. This is not an offline clone or an integrity survey of remote parts.
+
+The same 64-part/512 MiB private budget and single-writer lease as the Project
+stage apply. JSON reports fetched and reused segmented part bytes separately
+from logical transfer size. There is no automatic cleanup; a successful
+restore leaves this explicitly chosen cache in place.
+
+A genuine process exit after two durable parts left no destination. A
+fresh clone refused two now-missing fixture parts, a corrupted cache
+refused, and retry with both exact parts restored the full Blob and
+verified native repository. On pinned RustFS 1.1.0, normal CLI repeat
+reused **67,633,152** exact segmented bytes and fetched zero part bytes.
+A changed named ref refused the old stage. The same provider test then
+rechecked the previous incremental push/fetch and selected export.
