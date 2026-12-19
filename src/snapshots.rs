@@ -70,7 +70,58 @@ type ExchangeSelection = (
     BTreeMap<ObjectId, ManifestVersion>,
     BTreeMap<Uuid, (Uuid, PathBuf)>,
 );
+pub(crate) struct SnapshotTrace<'a> {
+    db: &'a Connection,
+    bindings: BTreeMap<Uuid, (Uuid, PathBuf)>,
+    manifest: Option<ManifestVersion>,
+}
+
+impl SnapshotTrace<'_> {
+    pub(crate) fn get(&mut self, id: ObjectId) -> io::Result<Option<Snapshot>> {
+        let Some(row) = read_snapshot_row(self.db, id)? else {
+            return Ok(None);
+        };
+        let manifest = match self.manifest.take() {
+            Some(manifest) if manifest.id == row.manifest => manifest,
+            _ => load_manifest(self.db, row.manifest)?,
+        };
+        let exact = verify_snapshot_row(self.db, id, row, &manifest)?;
+        self.manifest = Some(manifest);
+        Ok(Some(exact))
+    }
+
+    pub(crate) fn manifest(&self, id: ObjectId) -> io::Result<&ManifestVersion> {
+        self.manifest
+            .as_ref()
+            .filter(|manifest| manifest.id == id)
+            .ok_or_else(|| invalid("historical Snapshot manifest is not loaded"))
+    }
+
+    pub(crate) fn bindings(&self) -> &BTreeMap<Uuid, (Uuid, PathBuf)> {
+        &self.bindings
+    }
+}
+
 impl Project {
+    pub(crate) fn with_snapshot_trace<T>(
+        &self,
+        selector: &SnapshotSelector,
+        walk: impl FnOnce(Snapshot, SnapshotTrace<'_>) -> io::Result<T>,
+    ) -> io::Result<T> {
+        let mut db = self.connection()?;
+        let tx = db.transaction().map_err(sql_error)?;
+        let id = snapshot_selection_id(&tx, selector)?;
+        let mut trace = SnapshotTrace {
+            db: &tx,
+            bindings: bindings(&tx)?,
+            manifest: None,
+        };
+        let selected = trace
+            .get(id)?
+            .ok_or_else(|| missing("Project Snapshot does not exist"))?;
+        walk(selected, trace)
+    }
+
     /// Prove the exact recorded parent chain within the caller's edge budget.
     /// Only a verified manifest is reused; each intermediate Snapshot is
     /// reassembled from its own stored pins before trusting its parent.

@@ -2156,3 +2156,115 @@ fn composed_snapshot_diff_reviews_exact_mounts_across_independent_pools() {
         Some(newer.parse().unwrap())
     );
 }
+
+#[test]
+fn project_blame_attributes_composed_lines_across_independent_pinned_repositories() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path();
+    let old_path = directory(root, "independent-a");
+    let new_path = directory(root, "independent-b");
+    let prior = Repository::initialize(&old_path).unwrap();
+    let replacement = Repository::initialize(&new_path).unwrap();
+    let project_path = directory(root, "project");
+    let project = Project::initialize(&project_path, "snapshot-blame").unwrap();
+    native(&prior, b"same first\nbefore\n");
+    native(&replacement, b"same first\nafter\n");
+    add(&project, &prior, "src");
+    let first = cli(&project_path, &["project", "snapshot", "create"])["snapshot"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    native(&prior, b"same first\nafter\n");
+    let second = cli(
+        &project_path,
+        &["project", "snapshot", "create", "--pin", "src=@"],
+    )["snapshot"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    project.remove_component("src").unwrap();
+    add(&project, &replacement, "src");
+    let third = cli(&project_path, &["project", "snapshot", "create"])["snapshot"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    fs::write(new_path.join("f"), b"dirty worktree, not Snapshot\n").unwrap();
+    let args = ["project", "snapshot", "blame", "src/f", "--from", &third];
+    let body = cli(&project_path, &args);
+    let lineage = &body["blame"];
+    assert_eq!(lineage["snapshot"], third);
+    assert_eq!(lineage["complete"], true);
+    assert_eq!(lineage["inspected_snapshots"], 3);
+    assert_eq!(
+        lineage["lines"][0]["origin"],
+        serde_json::json!({"snapshot":first,"line":1})
+    );
+    assert_eq!(
+        lineage["lines"][1]["origin"],
+        serde_json::json!({"snapshot":second,"line":2})
+    );
+    assert_eq!(lineage["lines"][1]["text"], "after\n");
+
+    let id = ravel::object::blob_id(b"same first\nafter\n").to_string();
+    let old_blob = old_path
+        .join(".ravel/pool/objects")
+        .join(&id[..2])
+        .join(&id[2..]);
+    let payload = fs::read(&old_blob).unwrap();
+    let mut corrupt = payload.clone();
+    *corrupt.last_mut().unwrap() ^= 1;
+    fs::write(&old_blob, corrupt).unwrap();
+    let rejected = Command::new(env!("CARGO_BIN_EXE_ravel"))
+        .arg("--at")
+        .arg(&project_path)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(!rejected.status.success());
+    fs::write(old_blob, payload).unwrap();
+    assert_eq!(cli(&project_path, &args), body);
+
+    fs::rename(&old_path, old_path.with_extension("away")).unwrap();
+    let partial = cli(&project_path, &args)["blame"].clone();
+    assert_eq!(partial["complete"], false);
+    assert_eq!(
+        partial["boundary"],
+        "historical repository or tree unavailable"
+    );
+    assert!(partial["lines"][0]["origin"].is_null());
+    assert!(partial["lines"][1]["origin"].is_null());
+    assert_eq!(
+        project.snapshot_ref(&"main".parse().unwrap()).unwrap(),
+        Some(third.parse().unwrap())
+    );
+}
+
+#[test]
+fn project_blame_cache_distinguishes_relative_paths_under_moved_mounts() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path();
+    let repo_path = directory(root, "component");
+    let repo = Repository::initialize(&repo_path).unwrap();
+    fs::create_dir(repo_path.join("sub")).unwrap();
+    fs::write(repo_path.join("sub/f"), b"same line\nold relative path\n").unwrap();
+    repo.stage_files(vec!["sub/f".parse().unwrap()]).unwrap();
+    native(&repo, b"same line\nnew relative path\n");
+    let project_path = directory(root, "project");
+    let project = Project::initialize(&project_path, "blame-moving-mount").unwrap();
+    add(&project, &repo, "app");
+    let first = cli(&project_path, &["project", "snapshot", "create"])["snapshot"].clone();
+    let captured = project.manifest().unwrap();
+    let mut next = captured.manifest;
+    next.components[0].mount = "app/sub".into();
+    project.apply_manifest(captured.id, next).unwrap();
+    let moved = cli(&project_path, &["project", "snapshot", "create"])["snapshot"].clone();
+    let report = cli(
+        &project_path,
+        &["project", "snapshot", "blame", "app/sub/f"],
+    )["blame"]
+        .clone();
+    assert_eq!(report["complete"], true);
+    assert_eq!(report["lines"][0]["origin"]["snapshot"], first["id"]);
+    assert_eq!(report["lines"][1]["origin"]["snapshot"], moved["id"]);
+    assert_eq!(report["lines"][1]["text"], "new relative path\n");
+}

@@ -63,9 +63,7 @@ impl Repository {
         limit: usize,
         follow_renames: bool,
     ) -> io::Result<Blame> {
-        if !(1..=MAX_HISTORIES).contains(&limit) {
-            return Err(invalid("blame history limit must be 1–4096 commits"));
-        }
+        validate_limit(limit)?;
         let selected = self.inspect_revision(revision)?;
         let mut tip = selected.id;
         let mut commit = selected.commit;
@@ -73,22 +71,11 @@ impl Repository {
         let mut current_path = path.clone();
         let mut current_node = tracked_blob(self, commit.root, &current_path)?
             .ok_or_else(|| invalid("blame requires an ordinary file in its selected revision"))?;
-        let mut current = self
+        let current = self
             .content(current_node.1)?
             .ok_or_else(|| invalid("blame input exceeds its text byte limit"))?;
-        let mut rows = text_lines(&current)
-            .ok_or_else(|| invalid("blame requires bounded UTF-8 text"))?
-            .into_iter()
-            .enumerate()
-            .map(|(n, line)| BlameLine {
-                line: n + 1,
-                text: line.into(),
-                origin: None,
-            })
-            .collect::<Vec<_>>();
-        let mut pending = (0..rows.len()).map(Some).collect::<Vec<_>>();
+        let mut lineage = Lineage::new(current)?;
         let mut inspected = 1;
-        let mut left = ALIGNMENT_WORK;
         let mut rename_work = RENAME_WORK;
         let mut followed_renames = 0;
         let mut origin_paths = if follow_renames {
@@ -97,16 +84,11 @@ impl Repository {
             Vec::new()
         };
         let boundary = loop {
-            if pending.iter().all(Option::is_none) {
+            if lineage.is_resolved() {
                 break None;
             }
             let Some(parent) = commit.parents.first().copied() else {
-                assign_remaining(
-                    &mut rows,
-                    &pending,
-                    tip,
-                    follow_renames.then_some(followed_renames),
-                );
+                lineage.birth(tip, follow_renames.then_some(followed_renames));
                 break None;
             };
             if inspected == limit {
@@ -151,12 +133,7 @@ impl Repository {
                     }
                     // A creation/recreation or a non-ordinary entry begins a
                     // new lifetime unless there is an exact rename proof.
-                    assign_remaining(
-                        &mut rows,
-                        &pending,
-                        tip,
-                        follow_renames.then_some(followed_renames),
-                    );
+                    lineage.birth(tip, follow_renames.then_some(followed_renames));
                     break None;
                 }
             };
@@ -164,34 +141,11 @@ impl Repository {
                 let Some(previous) = self.content(old_node.1)? else {
                     break Some("historical file exceeds the text byte limit");
                 };
-                let (Some(old), Some(new)) = (text_lines(&previous), text_lines(&current)) else {
-                    break Some("historical file is not bounded UTF-8 text");
-                };
-                let charge = (old.len() + 1).saturating_mul(new.len() + 1).min(1_000_000);
-                let Some(remaining) = left.checked_sub(charge) else {
-                    break Some("alignment work limit reached");
-                };
-                left = remaining;
-                let delta = compare_review_lines(Some(&previous), Some(&current), true);
-                let Some(aligned) = inherited(&old, &new, delta) else {
-                    break Some("exact line alignment exceeds the diff limit");
-                };
-                let mut older_pending = vec![None; old.len()];
-                for (n, index) in pending.into_iter().enumerate() {
-                    if let Some(index) = index {
-                        if let Some(origin) = aligned[n] {
-                            older_pending[origin] = Some(index);
-                        } else {
-                            rows[index].origin = Some(Origin {
-                                commit: tip.to_string(),
-                                line: n + 1,
-                                path_index: follow_renames.then_some(followed_renames),
-                            });
-                        }
-                    }
+                if let Err(reason) =
+                    lineage.advance(previous, tip, follow_renames.then_some(followed_renames))
+                {
+                    break Some(reason);
                 }
-                pending = older_pending;
-                current = previous;
             }
             current_node = old_node;
             commit = older;
@@ -205,8 +159,122 @@ impl Repository {
             origin_paths,
             complete: boundary.is_none(),
             boundary,
-            lines: rows,
+            lines: lineage
+                .rows
+                .into_iter()
+                .map(|row| BlameLine {
+                    line: row.line,
+                    text: row.text,
+                    origin: row.origin.map(|origin| Origin {
+                        commit: origin.id.to_string(),
+                        line: origin.line,
+                        path_index: origin.path_index,
+                    }),
+                })
+                .collect(),
         })
+    }
+}
+
+pub(crate) fn validate_limit(limit: usize) -> io::Result<()> {
+    if !(1..=MAX_HISTORIES).contains(&limit) {
+        return Err(invalid("blame history limit must be 1–4096 revisions"));
+    }
+    Ok(())
+}
+
+pub(crate) struct Attribution {
+    pub(crate) id: ObjectId,
+    pub(crate) line: usize,
+    pub(crate) path_index: Option<usize>,
+}
+
+pub(crate) struct TrackedLine {
+    pub(crate) line: usize,
+    pub(crate) text: String,
+    pub(crate) origin: Option<Attribution>,
+}
+
+/// The same bounded alignment and partial-history rules serve native Commit
+/// and composed Project Snapshot attribution, with separate identity domains.
+pub(crate) struct Lineage {
+    pub(crate) rows: Vec<TrackedLine>,
+    current: Vec<u8>,
+    pending: Vec<Option<usize>>,
+    left: usize,
+}
+
+impl Lineage {
+    pub(crate) fn new(current: Vec<u8>) -> io::Result<Self> {
+        let rows = text_lines(&current)
+            .ok_or_else(|| invalid("blame requires bounded UTF-8 text"))?
+            .into_iter()
+            .enumerate()
+            .map(|(n, line)| TrackedLine {
+                line: n + 1,
+                text: line.into(),
+                origin: None,
+            })
+            .collect::<Vec<_>>();
+        let pending = (0..rows.len()).map(Some).collect();
+        Ok(Self {
+            rows,
+            current,
+            pending,
+            left: ALIGNMENT_WORK,
+        })
+    }
+
+    pub(crate) fn is_resolved(&self) -> bool {
+        self.pending.iter().all(Option::is_none)
+    }
+
+    pub(crate) fn birth(&mut self, id: ObjectId, path_index: Option<usize>) {
+        for (n, row) in self.pending.iter().enumerate() {
+            if let Some(row) = row {
+                self.rows[*row].origin = Some(Attribution {
+                    id,
+                    line: n + 1,
+                    path_index,
+                });
+            }
+        }
+    }
+
+    pub(crate) fn advance(
+        &mut self,
+        previous: Vec<u8>,
+        id: ObjectId,
+        path_index: Option<usize>,
+    ) -> Result<(), &'static str> {
+        let (Some(old), Some(new)) = (text_lines(&previous), text_lines(&self.current)) else {
+            return Err("historical file is not bounded UTF-8 text");
+        };
+        let charge = (old.len() + 1).saturating_mul(new.len() + 1).min(1_000_000);
+        self.left = self
+            .left
+            .checked_sub(charge)
+            .ok_or("alignment work limit reached")?;
+        let delta = compare_review_lines(Some(&previous), Some(&self.current), true);
+        let aligned =
+            inherited(&old, &new, delta).ok_or("exact line alignment exceeds the diff limit")?;
+        let mut older_pending = vec![None; old.len()];
+        for (n, index) in self.pending.iter().copied().enumerate() {
+            if let Some(index) = index {
+                if let Some(origin) = aligned[n] {
+                    older_pending[origin] = Some(index);
+                } else {
+                    self.rows[index].origin = Some(Attribution {
+                        id,
+                        line: n + 1,
+                        path_index,
+                    });
+                }
+            }
+        }
+        self.pending = older_pending;
+        self.current = previous;
+        Ok(())
     }
 }
 
@@ -263,24 +331,6 @@ fn text_lines(input: &[u8]) -> Option<Vec<&str>> {
         Some(lines)
     } else {
         None
-    }
-}
-
-fn assign_remaining(
-    rows: &mut [BlameLine],
-    pending: &[Option<usize>],
-    tip: ObjectId,
-    path_index: Option<usize>,
-) {
-    let commit = tip.to_string();
-    for (n, row) in pending.iter().enumerate() {
-        if let Some(row) = row {
-            rows[*row].origin = Some(Origin {
-                commit: commit.clone(),
-                line: n + 1,
-                path_index,
-            });
-        }
     }
 }
 

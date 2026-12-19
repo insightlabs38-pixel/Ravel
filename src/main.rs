@@ -924,19 +924,24 @@ fn blame(
         } else {
             write!(out, "{commit} {source:>5} {:>5} | ", line.line)?;
         }
-        for c in line.text.chars() {
-            if c.is_control() && !matches!(c, '\n' | '\t') {
-                write!(out, "\\u{{{:x}}}", u32::from(c))?;
-            } else {
-                write!(out, "{c}")?;
-            }
-        }
-        if !line.text.ends_with('\n') {
-            writeln!(out)?;
-        }
+        print_blame_text(&mut out, &line.text)?;
     }
     if let Some(boundary) = report.boundary {
         writeln!(out, "Unresolved lines (?): {boundary}.")?;
+    }
+    Ok(())
+}
+
+fn print_blame_text(out: &mut impl Write, text: &str) -> io::Result<()> {
+    for c in text.chars() {
+        if c.is_control() && !matches!(c, '\n' | '\t') {
+            write!(out, "\\u{{{:x}}}", u32::from(c))?;
+        } else {
+            write!(out, "{c}")?;
+        }
+    }
+    if !text.ends_with('\n') {
+        writeln!(out)?;
     }
     Ok(())
 }

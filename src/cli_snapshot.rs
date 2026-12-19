@@ -76,6 +76,14 @@ pub(super) enum SnapshotCommand {
         #[arg(long, default_value_t = 50)]
         limit: usize,
     },
+    /// Attribute lines at one composed path to exact first-parent Snapshots.
+    Blame {
+        path: ravel::path::RepoPath,
+        #[arg(long, default_value = "main")]
+        from: SnapshotSelector,
+        #[arg(long, default_value_t = 512)]
+        limit: usize,
+    },
     /// Compare files across the exact composed trees of published Snapshots.
     Diff {
         from: SnapshotSelector,
@@ -270,6 +278,41 @@ pub(super) fn run(
             } else {
                 for value in values {
                     writeln!(out, "{} ({} components)", value.id, value.pins.len())?;
+                }
+                Ok(())
+            }
+        }
+        SnapshotCommand::Blame { path, from, limit } => {
+            let result = project.blame_snapshot(from, path, *limit)?;
+            if cli.json {
+                #[derive(serde::Serialize)]
+                struct Output {
+                    schema: u8,
+                    blame: ravel::project_blame::SnapshotBlame,
+                }
+                serde_json::to_writer(
+                    &mut *out,
+                    &Output {
+                        schema: 1,
+                        blame: result,
+                    },
+                )
+                .map_err(io::Error::other)?;
+                writeln!(out)
+            } else {
+                for line in result.lines {
+                    let origin = line.origin.as_ref();
+                    let snapshot = origin
+                        .and_then(|pin| pin.snapshot.get(..12))
+                        .unwrap_or("????????????");
+                    let source = origin
+                        .map(|pin| pin.line.to_string())
+                        .unwrap_or_else(|| "?".into());
+                    write!(out, "{snapshot} {source:>5} {:>5} | ", line.line)?;
+                    crate::print_blame_text(out, &line.text)?;
+                }
+                if let Some(boundary) = result.boundary {
+                    writeln!(out, "Unresolved lines (?): {boundary}.")?;
                 }
                 Ok(())
             }

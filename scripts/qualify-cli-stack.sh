@@ -8,6 +8,7 @@ ulimit -s 1024
 "$binary" --version >/dev/null
 "$binary" pack verify --help >/dev/null
 "$binary" project snapshot diff --help >/dev/null
+"$binary" project snapshot blame --help >/dev/null
 "$binary" project workspace materialize --help >/dev/null
 "$binary" pipeline run --help >/dev/null
 "$binary" dev status --help >/dev/null

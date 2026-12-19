@@ -116,6 +116,10 @@ published_diff="$("$binary" --json --at "$project" project snapshot diff "$basel
 test "$(json_path diff.to <<<"$published_diff")" = "$snapshot"
 test "$(json_path diff.paths.0.path <<<"$published_diff")" = 'app/page'
 test "$(json_path diff.paths.1.path <<<"$published_diff")" = 'assets/footer'
+published_blame="$("$binary" --json --at "$project" project snapshot blame app/page --from "$snapshot")"
+test "$(json_path blame.complete <<<"$published_blame")" = True
+test "$(json_path blame.lines.0.origin.snapshot <<<"$published_blame")" = "$snapshot"
+
 
 test "$("$binary" --json --at "$app" query 'ancestors(@)' | json_path query.total)" = 1
 

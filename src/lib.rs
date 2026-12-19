@@ -49,6 +49,7 @@ pub mod project;
 #[cfg(all(feature = "backend", unix))]
 mod project_backend;
 pub mod project_bisect;
+pub mod project_blame;
 pub mod project_diff;
 pub mod project_exchange;
 pub mod project_follow;
