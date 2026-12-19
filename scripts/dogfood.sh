@@ -97,6 +97,11 @@ test "$(json_path blame.lines.0.origin.line <<<"$blame")" = 1
 printf '%s\n' '<h1>Ravel verified site</h1>' >"$home/original-page"
 cmp "$home/original-page" "$home/handoff-files/page"
 cmp "$app/pipeline.toml" "$home/handoff-files/pipeline.toml"
+"$binary" --at "$app" remote init "$home/handoff-remote" >/dev/null
+"$binary" --at "$app" remote push "$home/handoff-remote" --from "$app_base" >/dev/null
+"$binary" --at "$app" remote clone "$home/handoff-remote" --into "$home/remote-clone" >/dev/null
+"$binary" --at "$home/remote-clone" verify --deep >/dev/null
+cmp "$home/original-page" "$home/remote-clone/page"
 if "$binary" --at "$project" project snapshot resume "$proposal" >"$home/refusal" 2>&1; then
     printf '%s\n' 'Protected publication unexpectedly accepted a proposal without evidence.' >&2
     exit 1

@@ -63,6 +63,21 @@ impl RecordPopulation<'_> {
             .put_blob_with_id(source, len, Some(expected), &mut self.publication)
     }
 
+    pub(crate) fn copy_exact_blob(
+        &mut self,
+        source: &LoosePool,
+        expected: ObjectId,
+        budget: impl FnOnce(u64) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let mut file = source.open_object(expected)?;
+        let (_, decoded, _) = envelope(&mut file, Kind::Blob, MAX_BLOB)?;
+        budget(decoded)?;
+        // The existing expected-ID importer checks bytes and exact EOF on
+        // this same handle before publishing any verified loose object.
+        self.put_blob(file, decoded, expected)?;
+        Ok(())
+    }
+
     pub(crate) fn store_imported_blob(
         &mut self,
         source: impl Read,

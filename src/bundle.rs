@@ -173,9 +173,93 @@ fn apply(
     Ok(receipt)
 }
 
-pub(crate) fn import_objects(repo: &Repository, input: &Path) -> io::Result<BundleReceipt> {
-    let (reader, source, root, base, count) = header(input)?;
-    ingest(repo, reader, source, root, base, count)
+/// Use the same exact closure and byte budget as a bundle, but keep the
+/// filesystem-to-filesystem transfer in the two verified native pools.
+pub(crate) fn copy_local_objects(
+    source: &Repository,
+    into: &Repository,
+    root: ObjectId,
+    base: Option<ObjectId>,
+) -> io::Result<BundleReceipt> {
+    copy_local_objects_with(source, into, root, base, false)
+}
+
+/// Only while initializing an independently provisioned private clone pool.
+pub(crate) fn copy_provisional_clone_objects(
+    source: &Repository,
+    into: &Repository,
+    root: ObjectId,
+) -> io::Result<BundleReceipt> {
+    copy_local_objects_with(source, into, root, None, true)
+}
+
+fn copy_local_objects_with(
+    source: &Repository,
+    into: &Repository,
+    root: ObjectId,
+    base: Option<ObjectId>,
+    provisional_clone: bool,
+) -> io::Result<BundleReceipt> {
+    let mut needed = if base.is_none() {
+        closure_for_full_emission(source, &[root])?
+    } else {
+        closure(source, root)?
+    };
+    let previous = if let Some(base) = base {
+        if source.commit_merge_bases(base, root)?.as_slice() != [base] || base == root {
+            return Err(invalid(
+                "incremental transfer requires a strict ancestor base",
+            ));
+        }
+        let source_base = closure(source, base)?;
+        let into_base = closure_verified(into, base)?;
+        if source_base != into_base {
+            return Err(invalid("local transfer base inventories differ"));
+        }
+        needed.retain(|id, _| !source_base.contains_key(id));
+        into_base
+    } else {
+        BTreeMap::new()
+    };
+    if needed.is_empty() || needed.len() > MAX_COUNT {
+        return Err(invalid("local transfer object count exceeds bounds"));
+    }
+    let mut total = 0;
+    let mut populate = |population: &mut RecordPopulation<'_>| {
+        for (&id, &kind) in &needed {
+            if kind == Kind::Blob {
+                population.copy_exact_blob(source.pool(), id, |len| add_budget(&mut total, len))?;
+            } else {
+                let object = source.pool().get_metadata(id, kind)?;
+                let encoded = object.canonical().map_err(io::Error::other)?;
+                if encoded.len() as u64 > MAX_METADATA {
+                    return Err(invalid("local transfer metadata exceeds decoded limit"));
+                }
+                add_budget(&mut total, encoded.len() as u64)?;
+                population.put_metadata(&object, id)?;
+            }
+        }
+        Ok(())
+    };
+    if provisional_clone {
+        into.pool().populate_provisional(populate)?;
+    } else {
+        populate(&mut into.pool().record_population())?;
+    }
+    let mut received = closure(into, root)?;
+    received.retain(|id, _| !previous.contains_key(id));
+    if received != needed {
+        return Err(invalid(
+            "installed local transfer inventory differs from exact closure",
+        ));
+    }
+    Ok(BundleReceipt {
+        commit: root.to_string(),
+        source_repository: source.info().id,
+        objects: needed.len(),
+        base: base.map(|id| id.to_string()),
+        payload_bytes: total,
+    })
 }
 
 pub(crate) fn publish(

@@ -1,5 +1,5 @@
 //! A local filesystem remote. Filesystem permissions are its trust boundary.
-//! Transfers are native immutable object bundles; refs move only by CAS.
+//! Transfers copy verified native objects directly; refs move only by CAS.
 use crate::{
     bundle::{self, BundleReceipt},
     object::ObjectId,
@@ -62,6 +62,17 @@ impl LocalRemote {
         branch: &BranchName,
         expected: Option<ObjectId>,
     ) -> io::Result<BundleReceipt> {
+        self.push_with(source, revision, branch, expected, || {})
+    }
+
+    fn push_with(
+        &self,
+        source: &Repository,
+        revision: &Revision,
+        branch: &BranchName,
+        expected: Option<ObjectId>,
+        before_publish: impl FnOnce(),
+    ) -> io::Result<BundleReceipt> {
         if source.info().root == self.store.info().root {
             return Err(invalid("remote store cannot publish to itself"));
         }
@@ -79,17 +90,8 @@ impl LocalRemote {
                 payload_bytes: 0,
             });
         }
-        let scratch = tempfile::tempdir_in(&self.root)?;
-        let path = scratch.path().join("push.bundle");
-        let write = source.write_bundle_from(
-            &Revision::Commit(head),
-            expected.map(Revision::Commit).as_ref(),
-            &path,
-        )?;
-        let receipt = bundle::import_objects(&self.store, &path)?;
-        if receipt.commit != head.to_string() || receipt.objects != write.objects {
-            return Err(invalid("remote receipt differs from transferred bundle"));
-        }
+        let receipt = bundle::copy_local_objects(source, &self.store, head, expected)?;
+        before_publish();
         bundle::publish(&self.store, branch, expected, head)?;
         Ok(receipt)
     }
@@ -104,28 +106,43 @@ impl LocalRemote {
             return Err(invalid("remote store cannot fetch to itself"));
         }
         let remote = self.tip(branch)?;
-        let scratch = tempfile::tempdir()?;
-        let path = scratch.path().join("fetch.bundle");
-        self.store.write_bundle_from(
-            &Revision::Commit(remote),
-            base.map(Revision::Commit).as_ref(),
-            &path,
-        )?;
-        destination.receive_bundle(&path, into, base)
+        if destination.current_branch()? == *into || destination.read_branch(into)?.is_some() {
+            return Err(invalid("fetch requires a new inactive branch"));
+        }
+        let receipt = bundle::copy_local_objects(&self.store, destination, remote, base)?;
+        bundle::publish(destination, into, None, remote)?;
+        Ok(receipt)
     }
     pub fn clone_to(&self, branch: &BranchName, into: &Path) -> io::Result<BundleReceipt> {
+        self.clone_with(branch, into, || {})
+    }
+
+    fn clone_with(
+        &self,
+        branch: &BranchName,
+        into: &Path,
+        before_ref: impl FnOnce(),
+    ) -> io::Result<BundleReceipt> {
         let tip = self.tip(branch)?;
         let parent = into
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
         let scratch = tempfile::tempdir_in(parent)?;
-        let path = scratch.path().join("clone.bundle");
         let native = scratch.path().join("native");
-        self.store.write_bundle(&Revision::Commit(tip), &path)?;
-        let receipt = bundle::restore(&path, &native)?;
-        materialize_verified_clone(&Repository::open(&native)?, tip, into)?;
-        Ok(receipt)
+        fs::create_dir(&native)?;
+        let mut receipt = None;
+        let repo = Repository::initialize_restored(&native, uuid::Uuid::new_v4(), |repo| {
+            receipt = Some(bundle::copy_provisional_clone_objects(
+                &self.store,
+                repo,
+                tip,
+            )?);
+            before_ref();
+            bundle::publish(repo, &"main".parse().map_err(io::Error::other)?, None, tip)
+        })?;
+        materialize_verified_clone(&repo, tip, into)?;
+        receipt.ok_or_else(|| invalid("clone completed without a transfer receipt"))
     }
     #[cfg(unix)]
     pub fn pull_fast_forward(
@@ -139,14 +156,7 @@ impl LocalRemote {
         if base == Some(tip) {
             return Ok(tip);
         }
-        let scratch = tempfile::tempdir()?;
-        let path = scratch.path().join("pull.bundle");
-        self.store.write_bundle_from(
-            &Revision::Commit(tip),
-            base.map(Revision::Commit).as_ref(),
-            &path,
-        )?;
-        bundle::import_objects(destination, &path)?;
+        bundle::copy_local_objects(&self.store, destination, tip, base)?;
         // Use the original base as the CAS bound, rather than recomputing a
         // fresh merge that might absorb a competing local change.
         let operation = destination.record_advance_intent(&active, base, tip)?;
@@ -177,4 +187,184 @@ fn invalid(s: &'static str) -> io::Error {
 }
 fn stale(s: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::WouldBlock, s)
+}
+
+#[cfg(test)]
+mod transfer_interruption_tests {
+    use super::*;
+    use crate::format::Identity;
+    use std::process::Command;
+
+    fn commit(repo: &Repository, file: &str, data: &[u8]) -> ObjectId {
+        fs::write(repo.info().root.join(file), data).unwrap();
+        repo.stage_files(vec![file.parse().unwrap()]).unwrap();
+        repo.commit_staged(
+            &"main".parse().unwrap(),
+            Identity {
+                name: b"Fixture".to_vec(),
+                email: b"fixture@example.test".to_vec(),
+                seconds: 901,
+                offset_minutes: 0,
+            },
+            b"local push process cut".to_vec(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn direct_push_child() {
+        let Some(source) = std::env::var_os("RAVEL_LOCAL_PUSH_CUT_SOURCE") else {
+            return;
+        };
+        let target = std::env::var_os("RAVEL_LOCAL_PUSH_CUT_REMOTE").unwrap();
+        let base = std::env::var("RAVEL_LOCAL_PUSH_CUT_BASE")
+            .unwrap()
+            .parse()
+            .unwrap();
+        let remote = LocalRemote::open(Path::new(&target)).unwrap();
+        let repo = Repository::open(Path::new(&source)).unwrap();
+        remote
+            .push_with(
+                &repo,
+                &Revision::Current,
+                &"main".parse().unwrap(),
+                Some(base),
+                || {
+                    std::process::exit(85);
+                },
+            )
+            .unwrap();
+        panic!("did not reach local push publication boundary");
+    }
+
+    #[test]
+    fn direct_push_can_reuse_installed_objects_after_a_cut_without_advancing_the_ref() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("source");
+        fs::create_dir(&source).unwrap();
+        let repo = Repository::initialize(&source).unwrap();
+        let before = commit(&repo, "base", b"retained base");
+        let root = tmp.path().join("remote");
+        let remote = LocalRemote::initialize(&root).unwrap();
+        let main = "main".parse().unwrap();
+        remote
+            .push(&repo, &Revision::Commit(before), &main, None)
+            .unwrap();
+        let after = commit(&repo, "incoming", &vec![19; 128 * 1024]);
+        let cut = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "local_remote::transfer_interruption_tests::direct_push_child",
+            ])
+            .env("RAVEL_LOCAL_PUSH_CUT_SOURCE", &source)
+            .env("RAVEL_LOCAL_PUSH_CUT_REMOTE", &root)
+            .env("RAVEL_LOCAL_PUSH_CUT_BASE", before.to_string())
+            .status()
+            .unwrap();
+        assert_eq!(cut.code(), Some(85));
+        assert_eq!(remote.branches().unwrap(), vec![(main.clone(), before)]);
+        remote.store.verify_commit_closure(after).unwrap();
+        let children: std::collections::BTreeSet<_> = fs::read_dir(&root)
+            .unwrap()
+            .map(|item| item.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            children,
+            ["REMOTE".to_owned(), "data".to_owned()]
+                .into_iter()
+                .collect()
+        );
+        let reopened = LocalRemote::open(&root).unwrap();
+        let retry = reopened
+            .push(&repo, &Revision::Commit(after), &main, Some(before))
+            .unwrap();
+        assert_eq!(retry.commit, after.to_string());
+        assert_eq!(reopened.branches().unwrap(), vec![(main, after)]);
+        reopened.store.verify(true).unwrap();
+    }
+    #[test]
+    fn direct_push_never_replaces_a_competing_verified_ref() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("source");
+        fs::create_dir(&source).unwrap();
+        let repo = Repository::initialize(&source).unwrap();
+        let before = commit(&repo, "base", b"base retained by both paths");
+        let remote = LocalRemote::initialize(&tmp.path().join("remote")).unwrap();
+        let main = "main".parse().unwrap();
+        let other = "other".parse().unwrap();
+        remote
+            .push(&repo, &Revision::Commit(before), &main, None)
+            .unwrap();
+        let intended = commit(&repo, "intended", b"intended");
+        let winner = commit(&repo, "other", b"independent ref publication");
+        remote
+            .push(&repo, &Revision::Commit(winner), &other, None)
+            .unwrap();
+        let error = remote
+            .push_with(
+                &repo,
+                &Revision::Commit(intended),
+                &main,
+                Some(before),
+                || bundle::publish(&remote.store, &main, Some(before), winner).unwrap(),
+            )
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(remote.store.read_branch(&main).unwrap(), Some(winner));
+        assert_eq!(remote.store.read_branch(&other).unwrap(), Some(winner));
+        assert_eq!(repo.read_branch(&main).unwrap(), Some(winner));
+    }
+    #[test]
+    fn local_clone_child() {
+        let Some(remote) = std::env::var_os("RAVEL_LOCAL_CLONE_CUT_REMOTE") else {
+            return;
+        };
+        let into = std::env::var_os("RAVEL_LOCAL_CLONE_CUT_OUTPUT").unwrap();
+        let remote = LocalRemote::open(Path::new(&remote)).unwrap();
+        remote
+            .clone_with(&"main".parse().unwrap(), Path::new(&into), || {
+                std::process::exit(86);
+            })
+            .unwrap();
+        panic!("did not reach provisional local clone boundary");
+    }
+
+    #[test]
+    fn interrupted_grouped_clone_never_exposes_unready_native_data() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("source");
+        fs::create_dir(&source).unwrap();
+        let repo = Repository::initialize(&source).unwrap();
+        let head = commit(&repo, "source", b"exact clone source");
+        let remote_root = tmp.path().join("remote");
+        let remote = LocalRemote::initialize(&remote_root).unwrap();
+        let main = "main".parse().unwrap();
+        remote
+            .push(&repo, &Revision::Commit(head), &main, None)
+            .unwrap();
+        let output = tmp.path().join("clone");
+        let cut = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "local_remote::transfer_interruption_tests::local_clone_child",
+            ])
+            .env("RAVEL_LOCAL_CLONE_CUT_REMOTE", &remote_root)
+            .env("RAVEL_LOCAL_CLONE_CUT_OUTPUT", &output)
+            .status()
+            .unwrap();
+        assert_eq!(cut.code(), Some(86));
+        assert!(!output.exists());
+        assert_eq!(
+            remote.clone_to(&main, &output).unwrap().commit,
+            head.to_string()
+        );
+        let fresh = Repository::open(&output).unwrap();
+        assert_eq!(fresh.read_branch(&main).unwrap(), Some(head));
+        assert_ne!(fresh.info().id, repo.info().id);
+        assert_eq!(
+            fs::read(output.join("source")).unwrap(),
+            b"exact clone source"
+        );
+        fresh.verify(true).unwrap();
+    }
 }
