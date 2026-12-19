@@ -310,6 +310,43 @@ fn equal_artifact_bytes_do_not_make_distinct_run_provenance_interchangeable() {
             .is_err()
     );
 
+    #[cfg(feature = "backend")]
+    {
+        use ravel::backend_config::BackendSpec;
+        let definition = BackendSpec::parse(
+            r#"
+            schema=1
+            image='busybox@sha256:aa0fa572d0630601cc88d8f42cd617c4703cef2448bef4a1dbfdcd7c64c39e8a'
+            argv=['/bin/httpd']
+            container_port=8080
+            health='/'
+        "#,
+        )
+        .unwrap();
+        store.create_backend("compiled", 48975).unwrap();
+        let a = store
+            .publish_backend("compiled", None, one.id, "build", &definition)
+            .unwrap();
+        let b = store
+            .publish_backend("compiled", Some(a.id), two.id, "build", &definition)
+            .unwrap();
+        let (original, evidence) = store
+            .backend_statement(repo.info().id, "compiled", a.id)
+            .unwrap();
+        let (other, _) = store
+            .backend_statement(repo.info().id, "compiled", b.id)
+            .unwrap();
+        assert_eq!(a.runtime, b.runtime);
+        assert_ne!(original, other);
+        let proof = signing::sign(&key, original.clone()).unwrap();
+        assert!(proof.verify(&original, &key.verifying_key()).is_ok());
+        assert!(proof.verify(&other, &key.verifying_key()).is_err());
+        let output = serde_json::to_value(evidence).unwrap();
+        assert_eq!(output["profile"], "backend");
+        assert_eq!(output["runtime"], a.runtime);
+        assert!(output.get("spec").is_none());
+        assert!(store.backend("compiled").unwrap().serving.is_none());
+    }
     let id = store
         .artifact(first.artifact.parse().unwrap())
         .unwrap()
@@ -598,4 +635,86 @@ fn release_signature_binds_service_policy_and_exact_run_even_for_equal_artifacts
         assert_eq!(observed.desired, Some(generation.id));
         assert!(observed.serving.is_none());
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn signed_tag_is_exact_for_its_name_and_survives_named_repository_recovery() {
+    use ravel::{format::Identity, repository::Repository};
+    use std::{fs, path::Path, process::Command};
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("source");
+    fs::create_dir(&source).unwrap();
+    let repo = Repository::initialize(&source).unwrap();
+    let who = Identity {
+        name: b"Fixture".to_vec(),
+        email: b"fixture@example.test".to_vec(),
+        seconds: 1,
+        offset_minutes: 0,
+    };
+    fs::write(source.join("build"), b"release input").unwrap();
+    repo.stage_files(vec!["build".parse().unwrap()]).unwrap();
+    let tip = repo
+        .commit_staged(&"main".parse().unwrap(), who.clone(), b"release".to_vec())
+        .unwrap();
+    let tag = repo
+        .create_tag(
+            &"release/v1".parse().unwrap(),
+            tip,
+            Some((who, b"release note".to_vec())),
+        )
+        .unwrap();
+    repo.create_tag(&"other/v1".parse().unwrap(), tip, None)
+        .unwrap();
+    let seed = temp.path().join("seed");
+    let public = temp.path().join("public");
+    let proof = temp.path().join("tag.sig.json");
+    signing::generate(&seed, &public).unwrap();
+    let run = |root: &Path, args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_ravel"))
+            .args(["--at"])
+            .arg(root)
+            .args(["--json", "signature"])
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let result = run(
+        &source,
+        &[
+            "sign-tag",
+            "release/v1",
+            "--private",
+            seed.to_str().unwrap(),
+            "--into",
+            proof.to_str().unwrap(),
+        ],
+    );
+    assert!(result.status.success(), "{result:?}");
+    let result: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(result["statement"]["kind"], "repository_tag");
+    assert_eq!(result["evidence"]["id"], tag.id.to_string());
+    assert_eq!(result["evidence"]["target"], tip.to_string());
+    let verify = |repo: &Path, name| {
+        run(
+            repo,
+            &[
+                "verify-tag",
+                name,
+                "--public",
+                public.to_str().unwrap(),
+                "--signature",
+                proof.to_str().unwrap(),
+            ],
+        )
+    };
+    assert!(!verify(&source, "other/v1").status.success());
+    let archive = temp.path().join("archive");
+    repo.archive_refs(&archive).unwrap();
+    drop(repo);
+    fs::rename(source, temp.path().join("source-offline")).unwrap();
+    let restored = temp.path().join("restored");
+    ravel::repository_archive::restore_refs(&archive, &restored).unwrap();
+    assert!(verify(&restored, "release/v1").status.success());
+    assert!(!verify(&restored, "other/v1").status.success());
 }

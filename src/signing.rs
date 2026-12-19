@@ -21,6 +21,7 @@ const DOMAIN: &[u8] = b"RAVEL\0DETACHED-STATEMENT\0ED25519\0v1\0";
 #[serde(rename_all = "snake_case")]
 pub enum SubjectKind {
     Commit,
+    RepositoryTag,
     ProjectSnapshot,
     RunOutput,
     ProjectRelease,
@@ -60,6 +61,42 @@ pub struct RunOutputEvidence {
     pub projected_inputs: Option<String>,
 }
 
+#[derive(Debug, Serialize)]
+pub struct TagEvidence {
+    pub name: String,
+    pub id: String,
+    pub target: String,
+    pub annotated: bool,
+}
+
+impl crate::repository::Repository {
+    pub fn tag_statement(
+        &self,
+        name: &crate::tags::TagName,
+    ) -> io::Result<(Statement, TagEvidence)> {
+        let db = crate::repository::database(&self.info().root.join(".ravel"), false)?;
+        let tag = crate::tags::read_tag(self, &db, name)?;
+        self.verify_commit_closure(tag.target)?;
+        let evidence = TagEvidence {
+            name: tag.name.as_str().to_owned(),
+            id: tag.id.to_string(),
+            target: tag.target.to_string(),
+            annotated: tag.annotation.is_some(),
+        };
+        let mut hash = blake3::Hasher::new();
+        hash.update(b"RAVEL\0EXACT-REPOSITORY-TAG\0v1\0");
+        hash.update(&serde_json::to_vec(&evidence).map_err(io::Error::other)?);
+        Ok((
+            Statement::new(
+                SubjectKind::RepositoryTag,
+                self.info().id,
+                ObjectId(*hash.finalize().as_bytes()),
+            ),
+            evidence,
+        ))
+    }
+}
+
 /// Exact deployment history, not a statement about current traffic or health.
 #[derive(Debug, Serialize)]
 #[serde(tag = "profile", rename_all = "snake_case")]
@@ -69,6 +106,15 @@ pub enum DeploymentEvidence {
         port: u16,
         generation: Uuid,
         previous: Option<Uuid>,
+        output: RunOutputEvidence,
+    },
+    #[cfg(feature = "backend")]
+    Backend {
+        backend: Uuid,
+        name: String,
+        port: u16,
+        generation: Uuid,
+        runtime: String,
         output: RunOutputEvidence,
     },
     Project {
@@ -182,6 +228,36 @@ impl crate::run_store::RunStore {
             port: deployment.port,
             generation: selected.id,
             previous: selected.previous,
+            output,
+        };
+        Ok((evidence.statement(scope)?, evidence))
+    }
+
+    /// Verify frozen runtime configuration and the full Run providing its artifact.
+    #[cfg(feature = "backend")]
+    pub fn backend_statement(
+        &self,
+        scope: Uuid,
+        name: &str,
+        id: Uuid,
+    ) -> io::Result<(Statement, DeploymentEvidence)> {
+        let backend = self.backend(name)?;
+        let generation = self.backend_generation(id, backend.id)?;
+        let (_, output) = self.output_statement(scope, generation.run, &generation.task)?;
+        if !output.full_coverage
+            || output.artifact != generation.artifact
+            || output.history != generation.source
+        {
+            return Err(invalid(
+                "backend generation disagrees with its exact full Run output",
+            ));
+        }
+        let evidence = DeploymentEvidence::Backend {
+            backend: backend.id,
+            name: backend.name,
+            port: backend.public_port,
+            generation: generation.id,
+            runtime: generation.runtime,
             output,
         };
         Ok((evidence.statement(scope)?, evidence))

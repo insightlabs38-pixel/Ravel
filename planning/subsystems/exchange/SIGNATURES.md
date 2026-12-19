@@ -21,3 +21,17 @@ With the signing profile, `ravel project rollout promote-signed NAME SPEC --snap
 
 
 Use `ravel signature sign-deployment NAME --generation EXACT_UUID --private SEED --into FILE` for a standalone static deployment and add `--project` for a coherent Project rollout. `verify-deployment` takes the same generation plus `--public PUB --signature FILE`. Verification reconstructs the exact successful full Run and verified artifact output. For a Project it reconstructs the exact Snapshot and release plan, including service definitions and dependencies. The signature also binds the destination profile, stored name, port and previous generation; even a rollback to identical release bytes has a new identity. Neither command changes a rollout or claims anything about present serving health, authorization or external state. Retain the local runtime records, artifact bytes and selected public key to verify later.
+
+`ravel signature sign-tag NAME --private SEED --into FILE` signs the exact
+native tag name, immutable Tag or Commit ID, Commit target, and repository
+scope. Verify using `verify-tag NAME --public PUB --signature FILE`.
+Another lightweight alias to identical content cannot substitute. A named-ref
+repository backup restores this scope, so keep the detached signature and
+trusted public key separately if the original repository is lost. This is
+native detached evidence, not support for importing signed Git annotations.
+
+Add `--backend` to `sign-deployment` or `verify-deployment` for a
+standalone Docker-backed service. This records its frozen runtime fingerprint
+and exact full Run output, not its current health or literal runtime config.
+Use `--backend --project` only if that standalone service lives inside the
+Project's runtime store; `--project` alone selects a coherent Project rollout.
