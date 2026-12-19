@@ -50,3 +50,20 @@ rather than cancelling it. Close and proposal commands refuse a pending
 move; proposal from the completed new root uses the usual protected
 Snapshot workflow. Local process-cut tests cover both sides of the move,
 an unrelated late occupant, dirty/staged preservation, and exact retry.
+
+### Inventory large view catalogs
+
+The workspace list resolves names, exact Snapshot IDs and active selection
+in one bounded read transaction without opening owners. It still refuses
+more than 1,000 entries and reports malformed rows instead of silently
+dropping them. The same row decoder serves named and active lookups.
+
+Ten alternating CLI pairs per size used a Project over a 355-commit real
+Ravel Git history and a separate library, with two exact historical pins.
+All 100 sorted inventories, active selections and IDs matched. The 1,001
+entry case refused in both versions. Warm ext4 median wall time was
+6.42→4.52 ms for 256 views and 12.75→7.35 ms for 1,000; both won 10/10.
+The 8-view control was 3.66→3.62 ms, with mixed individual pairs.
+[Raw evidence](../../research/project/WORKSPACE_VIEW_LIST_EXT4.csv).
+Reproduce with scripts/project-workspace-list-holdout.py BASE NEW GIT
+PIN OPAQUE_FILE SCRATCH.

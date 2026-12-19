@@ -161,20 +161,21 @@ impl Project {
             return Ok(Vec::new());
         }
         let mut q = tx
-            .prepare("SELECT name FROM project_workspaces ORDER BY name LIMIT 1001")
+            .prepare(
+                "SELECT w.id,w.name,w.snapshot,
+                   EXISTS(SELECT 1 FROM active_project_workspace a WHERE a.id=w.id)
+                 FROM project_workspaces w ORDER BY w.name LIMIT 1001",
+            )
             .map_err(sql_error)?;
-        let names = q
-            .query_map([], |r| r.get::<_, String>(0))
+        let rows = q
+            .query_map([], view_row)
             .map_err(sql_error)?
             .collect::<rusqlite::Result<Vec<_>>>()
             .map_err(sql_error)?;
-        if names.len() > 1000 {
+        if rows.len() > 1000 {
             return Err(invalid("Project workspace listing exceeds its limit"));
         }
-        names
-            .iter()
-            .map(|name| read_view(&tx, Some(name)))
-            .collect()
+        rows.into_iter().map(decode_view).collect()
     }
     pub fn select_workspace(&self, name: &str) -> io::Result<WorkspaceView> {
         let mut c = self.connection()?;
@@ -476,18 +477,21 @@ pub(crate) fn read_view(c: &Connection, name: Option<&str>) -> io::Result<Worksp
             FROM project_workspaces w WHERE name=?1",vec![name]),
         None=>("SELECT w.id,w.name,w.snapshot,1 FROM project_workspaces w JOIN active_project_workspace a ON a.id=w.id",vec![]),
     };
-    let (id, name, snapshot, active) = c
-        .query_row(sql, rusqlite::params_from_iter(args), |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get(1)?,
-                r.get::<_, Vec<u8>>(2)?,
-                r.get(3)?,
-            ))
-        })
+    let row = c
+        .query_row(sql, rusqlite::params_from_iter(args), view_row)
         .optional()
         .map_err(sql_error)?
         .ok_or_else(|| missing("Project workspace does not exist or none is selected"))?;
+    decode_view(row)
+}
+
+type ViewRow = (String, String, Vec<u8>, bool);
+
+fn view_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ViewRow> {
+    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+}
+
+fn decode_view((id, name, snapshot, active): ViewRow) -> io::Result<WorkspaceView> {
     Ok(WorkspaceView {
         id: id.parse().map_err(io::Error::other)?,
         name,
