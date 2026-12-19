@@ -155,3 +155,5 @@
 - Q32 Project doctor verifies one selected Snapshot ancestry, bindings, exact durable retention rows and native objects. On restored data after moving original roots, tests distinguish a same-length bad Blob (deep only) from a missing historical pin (both). Six Snapshot tests and strict lint passed; four-platform smoke requested on this checkpoint. Raw Blob pack checkpoint also passed hosted CI (50423516066).
 
 - D28 coherent static rollout now serves service-prefixed routes from one verified Project generation over a single loopback listener. Desired pointer CAS, restart with a corrupt candidate preserving both routes, completed promotion, and explicit entire-generation rollback passed a real subprocess/HTTP fixture. Seven Snapshot tests passed and strict lint passed. Mutable data, manual migration and dynamic service promotion are not part of this profile.
+
+- One-command dogfood now verifies both static hosting modes, two coherent service routes built from one immutable Snapshot, and exact deep verification after restoring with both original repositories moved away. The extended script passed locally; hosted CI proceeds independently.
