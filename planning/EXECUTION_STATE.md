@@ -1,10 +1,10 @@
 # Ravel execution state
 
-## Checkpoint: 19 December 2026, 17:31 UTC
+## Checkpoint: 19 December 2026, 17:56 UTC
 
 - Code Olympics Endurance development ends **21 December 18:00 UTC**. Work in `develop` with one source writer. Leave earlier hosted runs and `main` alone. Releases, tags, and submission remain owner-controlled. ZeroS3 stays paused.
 - The approved H12 directive supplements v2.2. Finish original implementation, research and qualification ahead of X1–X6. Public README and guides belong to the release phase; operational help and engineering evidence stay current.
-- Resume from the actual remote HEAD and exact receipts, not this timestamp. The latest clean combined Linux gate and private build are exact `1564fbf`.
+- Resume from the actual remote HEAD and exact receipts, not this timestamp. The latest clean combined Linux gate and private build are exact `0b4cc19`.
 
 ## Proven product path
 
@@ -70,7 +70,7 @@
 - Explicit Project history intervals now verify through the named ancestor without traversing older rows. The 320-Snapshot real Git-derived CLI fixture returned identical complete JSON; last-four median wall **8.32→4.06 ms**, full-range control flat. [Proof](subsystems/project/PROJECT_HISTORY.md).
 - S3 branch listing can target one explicit Project UUID without touching standalone refs or downloading content. Native tests check scope and wrong-Project rejection; the actual RustFS CLI fixture checks that default standalone and Project heads remain independent. [Scope](subsystems/exchange/S3_REMOTE.md#list-an-explicit-project-namespace).
 
-- Exact `1564fbf` is the latest verified private Linux x86-64 full build: **460 passed, zero failed**, plus strict lint and 1 MiB stack. The extracted binary matched all 80 Project history receipts; hosted RustFS passed at the same source. [Package proof](qualification/LOCAL_PACKAGE.md#current-private-full-build).
+- Exact `1564fbf` was a verified private Linux x86-64 full build: **460 passed, zero failed**, plus strict lint and 1 MiB stack. The extracted binary matched all 80 Project history receipts; hosted RustFS passed at the same source. [Package proof](qualification/LOCAL_PACKAGE.md#earlier-private-full-build-1564fbf).
 
 - Native `.ravelignore` can express one literal basename at any depth. The real Git-derived monorepo fixture matched 96 expanded path rules exactly and covered all 1,100 output roots with one rule, without hiding tracked edits or changing explicit staging. [Proof](subsystems/vcs/WORKTREE_IGNORE.md#monorepo-holdout).
 
@@ -81,6 +81,8 @@
 - Multi-repository Linux S3 restores can adopt a checked large Blob only when exactly one native pool owns it. Disjoint 24 MiB pairs accounted **198,360→100,040** output blocks; three controls kept identical counts, and shared files kept separate inodes. [Exact proof](subsystems/exchange/S3_REMOTE.md#exclusive-large-objects-in-a-multi-repository-restore).
 
 - CI task logs have an exact bounded tail. An actual 1.04 MB stream returned the last three lines in 43 bytes, preserving the full-stream default. [Evidence](subsystems/ci/RUNTIME_DIAGNOSTICS.md#inspect-just-the-end-of-a-task-log).
+
+- Exact `0b4cc19` is the latest verified private Linux x86-64 full build: **469 passed, zero failed**. The unpacked binary repeated protected Project workflows and 40 exact log-tail checks. Git checkout also passed independent Windows, macOS and both Linux jobs on its corrected source. [Package digest and provider scope](qualification/LOCAL_PACKAGE.md#current-private-full-build).
 
 ## Next
 

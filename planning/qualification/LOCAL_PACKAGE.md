@@ -18,6 +18,21 @@ script from that revision rather than expect an unstamped binary to qualify.
 
 ## Current private full build
 
+Exact Linux x86-64 source `0b4cc1940b7b6b305b20f2eef0be5512ecf6311fec8e9d9d624f568057e777e5`:
+9,923,515 bytes; SHA-256
+`1e659814998bea0a6b8e96d84f80cf447659aca61bd06b613d09c36a1363dc0e`.
+The clean combined all-feature gate passed **469 tests, zero failed**,
+with 61 dedicated provider or measurement ignores. Strict lint, formatting,
+the 1 MiB main-stack proof, protected CI, watch, coherent rollout, and
+exact thin restore passed. The unpacked binary carried the exact source
+stamp, matched all 40 retained task-log suffixes from the native CLI
+fixture, and exposed the new populated Git and Project S3 routes.
+The independent [Windows Git mode qualification](https://github.com/insightlabs38-pixel/Ravel/actions/runs/50518711725/job/155878982366)
+passed both Git input formats; structural worktree transitions are still
+not qualified on Windows. This is a private Linux candidate, not a release.
+
+## Earlier private full build: 1564fbf
+
 Exact Linux x86-64 source `1564fbfa3bd57e2ae24d46fd9fed7c5ef1889a5bb95b4d49c5025bdc88f0d75f`:
 9,885,891 bytes; SHA-256
 `6ecd57d81835d45b178d70e3f0a3c19c7897918ff94643e4b5c0396b3ff3f523`.
