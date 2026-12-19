@@ -47,3 +47,12 @@ Reproduce with the exact `62cf38e` full archive
 (SHA-256 `635dd4916d2a769a0bde6fe03e76e51010af04186e8215a91b524a2b1cb61131`),
 `RAVEL_STATIC_CORPUS` and `RAVEL_STATIC_BENCH_DIR` set:
 `cargo test --locked --release --all-features --lib real_static_asset_composition_holdout -- --ignored --nocapture`.
+
+### Several routes from the same verified Artifact
+
+A composition verifies and decodes an identical immutable manifest once.
+Each route still has its own path checks and counts in full against the
+existing logical budget. A new load rechecks the stored manifest. With 32
+routes from the same small Artifact, actual protected promotion used
+14.03 → 9.10 ms process CPU in all eight pairs; all served bytes and release
+identities matched. See [holdout and limits](../../research/deployment/PREVIEW_MANIFEST_REUSE.md).

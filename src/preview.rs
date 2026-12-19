@@ -42,7 +42,10 @@ impl StaticSite {
         )?;
         let pool = LoosePool::open_existing(&store.root().join("artifact-pool"))?;
         let mut files = BTreeMap::new();
-        copy_files(&pool, artifact, None, &mut files, None)?;
+        for entry in artifact.entries {
+            let body = load_body(&pool, &entry.blob, entry.bytes, None)?;
+            files.insert(entry.path, body);
+        }
         Ok(Self {
             artifact: id,
             files,
@@ -66,7 +69,8 @@ impl StaticSite {
         let mut files = BTreeMap::new();
         let mut prefixes = std::collections::BTreeSet::new();
         let mut remaining = MAX_SITE;
-        let mut manifests = Vec::new();
+        let mut mounts = Vec::new();
+        let mut manifests = BTreeMap::new();
         for (name, artifact) in services {
             if !crate::project_manifest::valid_name(&name)
                 || !prefixes.insert(name.to_ascii_lowercase())
@@ -75,33 +79,49 @@ impl StaticSite {
                     "invalid or duplicate static service route",
                 ));
             }
-            let manifest = store.artifact(artifact)?;
-            charge(
-                &mut remaining,
-                &manifest,
-                "combined static release exceeds memory budget",
-            )?;
-            if !manifest
-                .entries
-                .iter()
-                .any(|entry| entry.path == "index.html")
-            {
-                return Err(io::Error::other(
-                    "static service artifact has no index.html",
-                ));
+            match manifests.entry(artifact) {
+                std::collections::btree_map::Entry::Vacant(slot) => {
+                    let manifest = store.artifact(artifact)?;
+                    let before = remaining;
+                    charge(
+                        &mut remaining,
+                        &manifest,
+                        "combined static release exceeds memory budget",
+                    )?;
+                    if !manifest
+                        .entries
+                        .iter()
+                        .any(|entry| entry.path == "index.html")
+                    {
+                        return Err(io::Error::other(
+                            "static service artifact has no index.html",
+                        ));
+                    }
+                    slot.insert((manifest, before - remaining));
+                }
+                std::collections::btree_map::Entry::Occupied(slot) => {
+                    // A duplicate immutable manifest still incurs its route's
+                    // full logical byte charge.
+                    remaining = remaining.checked_sub(slot.get().1).ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "combined static release exceeds memory budget",
+                        )
+                    })?;
+                }
             }
-            manifests.push((name, manifest));
+            mounts.push((name, artifact));
         }
-        if manifests.is_empty() {
+        if mounts.is_empty() {
             return Err(io::Error::other("static release has no verified routes"));
         }
         let pool = LoosePool::open_existing(&store.root().join("artifact-pool"))?;
         let mut verified = BTreeMap::new();
-        for (name, manifest) in manifests {
-            copy_files(
+        for (name, artifact) in mounts {
+            mount_files(
                 &pool,
-                manifest,
-                Some(&name),
+                &manifests[&artifact].0,
+                &name,
                 &mut files,
                 if SHARE { Some(&mut verified) } else { None },
             )?;
@@ -278,53 +298,54 @@ fn charge(remaining: &mut u64, artifact: &Artifact, message: &'static str) -> io
     Ok(())
 }
 
-fn copy_files(
+fn mount_files(
     pool: &LoosePool,
-    artifact: Artifact,
-    mount: Option<&str>,
+    artifact: &Artifact,
+    mount: &str,
     files: &mut BTreeMap<String, StaticBody>,
     mut verified: Option<&mut BTreeMap<ObjectId, Arc<Vec<u8>>>>,
 ) -> io::Result<()> {
-    for entry in artifact.entries {
-        let path = if let Some(name) = mount {
-            let path = format!("{name}/{}", entry.path);
-            let _: RepoPath = path.parse().map_err(io::Error::other)?;
-            path
-        } else {
-            entry.path
-        };
-        let digest = entry.blob.parse().map_err(io::Error::other)?;
-        let read_body = || {
-            let mut bytes = Vec::with_capacity(entry.bytes as usize);
-            pool.copy_blob_sized(digest, entry.bytes, &mut bytes)?;
-            Ok::<_, io::Error>(bytes)
-        };
-        let body = match verified
-            .as_deref_mut()
-            .filter(|_| entry.bytes >= SHARE_STATIC_BODY)
-        {
-            // Retain only exact verified bytes within one composition. The
-            // manifest's logical byte charge and each declared length remain
-            // independent even when two routes use the same physical bytes.
-            Some(bodies) => match bodies.entry(digest) {
-                std::collections::btree_map::Entry::Occupied(cached) => {
-                    if cached.get().len() as u64 != entry.bytes {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "static body length does not match its manifest",
-                        ));
-                    }
-                    StaticBody::Shared(cached.get().clone())
-                }
-                std::collections::btree_map::Entry::Vacant(slot) => {
-                    StaticBody::Shared(slot.insert(Arc::new(read_body()?)).clone())
-                }
-            },
-            None => StaticBody::Inline(read_body()?),
-        };
+    for entry in &artifact.entries {
+        let path = format!("{mount}/{}", entry.path);
+        let _: RepoPath = path.parse().map_err(io::Error::other)?;
+        let body = load_body(pool, &entry.blob, entry.bytes, verified.as_deref_mut())?;
         files.insert(path, body);
     }
     Ok(())
+}
+
+fn load_body(
+    pool: &LoosePool,
+    blob: &str,
+    size: u64,
+    verified: Option<&mut BTreeMap<ObjectId, Arc<Vec<u8>>>>,
+) -> io::Result<StaticBody> {
+    let digest = blob.parse().map_err(io::Error::other)?;
+    let read_body = || {
+        let mut bytes = Vec::with_capacity(size as usize);
+        pool.copy_blob_sized(digest, size, &mut bytes)?;
+        Ok::<_, io::Error>(bytes)
+    };
+    Ok(match verified.filter(|_| size >= SHARE_STATIC_BODY) {
+        // Retain only exact verified bytes within one composition. The
+        // manifest's logical byte charge and each declared length remain
+        // independent even when two routes use the same physical bytes.
+        Some(bodies) => match bodies.entry(digest) {
+            std::collections::btree_map::Entry::Occupied(cached) => {
+                if cached.get().len() as u64 != size {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "static body length does not match its manifest",
+                    ));
+                }
+                StaticBody::Shared(cached.get().clone())
+            }
+            std::collections::btree_map::Entry::Vacant(slot) => {
+                StaticBody::Shared(slot.insert(Arc::new(read_body()?)).clone())
+            }
+        },
+        None => StaticBody::Inline(read_body()?),
+    })
 }
 
 fn request_path(url: &str) -> Option<String> {
@@ -450,14 +471,7 @@ mod limits {
         let mut paths = BTreeMap::new();
         let mut verified = BTreeMap::new();
         for name in ["docs", "download"] {
-            copy_files(
-                &pool,
-                manifest(),
-                Some(name),
-                &mut paths,
-                Some(&mut verified),
-            )
-            .unwrap();
+            mount_files(&pool, &manifest(), name, &mut paths, Some(&mut verified)).unwrap();
         }
         assert_eq!(paths.len(), 4);
         assert_eq!(verified.len(), 1);
@@ -471,10 +485,10 @@ mod limits {
         let parts = paths["docs/asset.bin"].bytes();
         assert_eq!(parts.as_ptr(), paths["download/asset.bin"].bytes().as_ptr());
         assert!(
-            copy_files(
+            mount_files(
                 &pool,
-                artifact(vec![entry("asset.bin", id, size + 1)]),
-                Some("wrong"),
+                &artifact(vec![entry("asset.bin", id, size + 1)]),
+                "wrong",
                 &mut paths,
                 Some(&mut verified)
             )
@@ -493,10 +507,10 @@ mod limits {
         std::fs::write(object, damaged).unwrap();
         let mut new_generation = BTreeMap::new();
         assert!(
-            copy_files(
+            mount_files(
                 &pool,
-                manifest(),
-                Some("fresh"),
+                &manifest(),
+                "fresh",
                 &mut BTreeMap::new(),
                 Some(&mut new_generation)
             )
@@ -504,6 +518,207 @@ mod limits {
         );
         assert!(new_generation.is_empty());
         assert_eq!(paths["docs/asset.bin"].bytes(), bytes.as_slice());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn repeated_manifest_mounts_remain_independently_charged_and_generation_local() {
+        let root = tempfile::tempdir().unwrap();
+        let donor = root.path().join("donor");
+        std::fs::create_dir(&donor).unwrap();
+        let metadata = root.path().join("metadata");
+        std::fs::create_dir(&metadata).unwrap();
+        let pool = LoosePool::open(&donor).unwrap();
+        let store = RunStore::open(&metadata, true).unwrap();
+        let data = vec![41; 1 << 20];
+        let body = pool.put_blob(data.as_slice(), data.len() as u64).unwrap();
+        let rows = vec![entry("index.html", body, data.len() as u64)];
+        let id = crate::artifacts::identity(&rows).unwrap();
+        store
+            .import_cache_artifact_from_pool(
+                &pool,
+                &Artifact {
+                    id: id.to_string(),
+                    entries: rows,
+                },
+            )
+            .unwrap();
+        let routes = |n| (0..n).map(move |i| (format!("mount-{i}"), id));
+        let initial = StaticSite::compose(&store, id, routes(32)).unwrap();
+        for i in 0..32 {
+            assert_eq!(
+                initial
+                    .response_body(&format!("/mount-{i}/index.html"))
+                    .unwrap()
+                    .0,
+                data
+            );
+        }
+        let too_much = StaticSite::compose(&store, id, routes(33)).err().unwrap();
+        assert_eq!(too_much.kind(), io::ErrorKind::InvalidInput);
+        assert!(too_much.to_string().contains("memory budget"));
+        let db = store.connection().unwrap();
+        db.execute(
+            "UPDATE artifacts SET manifest='{}' WHERE id=?1",
+            [&id.0[..]],
+        )
+        .unwrap();
+        assert!(StaticSite::compose(&store, id, routes(2)).is_err());
+        assert_eq!(
+            initial.response_body("/mount-0/index.html").unwrap().0,
+            data
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "native SQLite and ext4 static composition A/B"]
+    fn repeated_manifest_composition_holdout() {
+        use std::{fs, hint::black_box, path::PathBuf};
+        let scratch = PathBuf::from(std::env::var_os("RAVEL_STATIC_BENCH_DIR").unwrap());
+        let root = tempfile::tempdir_in(scratch).unwrap();
+        let metadata = root.path().join("metadata");
+        let donor = root.path().join("donor");
+        fs::create_dir(&metadata).unwrap();
+        fs::create_dir(&donor).unwrap();
+        let pool = LoosePool::open(&donor).unwrap();
+        let store = RunStore::open(&metadata, true).unwrap();
+        let render = |variant: usize, count: usize, size: usize| {
+            let index = format!("<!doctype html><title>Build {variant}</title>");
+            let page = pool.put_blob(index.as_bytes(), index.len() as u64).unwrap();
+            let bytes = vec![variant as u8; size];
+            let id = pool.put_blob(bytes.as_slice(), size as u64).unwrap();
+            let mut rows = (0..count)
+                .map(|i| {
+                    entry(
+                        &format!("assets/section_{i:03}/sample.bin"),
+                        id,
+                        size as u64,
+                    )
+                })
+                .collect::<Vec<_>>();
+            rows.push(entry("index.html", page, index.len() as u64));
+            let id = crate::artifacts::identity(&rows).unwrap();
+            store
+                .import_cache_artifact_from_pool(
+                    &pool,
+                    &Artifact {
+                        id: id.to_string(),
+                        entries: rows,
+                    },
+                )
+                .unwrap();
+            id
+        };
+        for (family, count, size, services, shared) in [
+            ("dense-repeated", 63, 64 << 10, 8, true),
+            ("tiny-one", 1, 32, 1, true),
+            ("tiny-repeated", 1, 32, 32, true),
+            ("wide-distinct", 63, 32, 8, false),
+            ("wide-one", 127, 32, 1, true),
+        ] {
+            let shared_id = render(77, count, size);
+            let services = (0..services)
+                .map(|i| {
+                    let id = if shared {
+                        shared_id
+                    } else {
+                        render(i, count, size)
+                    };
+                    (format!("route-{i}"), id)
+                })
+                .collect::<Vec<_>>();
+            let measure = |cache: bool| {
+                let start = Instant::now();
+                let site = if cache {
+                    StaticSite::compose(&store, ObjectId([0; 32]), services.clone())
+                } else {
+                    baseline_manifest_compose(&store, ObjectId([0; 32]), services.clone())
+                }
+                .unwrap();
+                let ms = start.elapsed().as_secs_f64() * 1000.0;
+                let site = black_box(site);
+                let mut digest = blake3::Hasher::new();
+                assert_eq!(site.files.len(), services.len() * (count + 1));
+                for (i, (name, _)) in services.iter().enumerate() {
+                    let v = if shared { 77 } else { i };
+                    let title = format!("<!doctype html><title>Build {v}</title>");
+                    let href = format!("/{name}/index.html");
+                    assert_eq!(site.response_body(&href).unwrap().0, title.as_bytes());
+                    for j in 0..count {
+                        let href = format!("/{name}/assets/section_{j:03}/sample.bin");
+                        let body = site.response_body(&href).unwrap().0;
+                        assert_eq!(body.len(), size);
+                        assert!(body.iter().all(|&b| b == v as u8));
+                        digest.update(body);
+                    }
+                }
+                (ms, digest.finalize())
+            };
+            assert_eq!(measure(false).1, measure(true).1);
+            for round in 0..16 {
+                let order = if round % 2 == 0 {
+                    [false, true]
+                } else {
+                    [true, false]
+                };
+                let a = measure(order[0]);
+                let b = measure(order[1]);
+                assert_eq!(a.1, b.1);
+                for (cached, (ms, digest)) in order.into_iter().zip([a, b]) {
+                    println!("manifest,{family},{round},{cached},{ms:.4},{digest}");
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    fn baseline_manifest_compose(
+        store: &RunStore,
+        id: ObjectId,
+        services: impl IntoIterator<Item = (String, ObjectId)>,
+    ) -> io::Result<StaticSite> {
+        let mut files = BTreeMap::new();
+        let mut prefixes = std::collections::BTreeSet::new();
+        let mut remaining = MAX_SITE;
+        let mut manifests = Vec::new();
+        for (name, artifact) in services {
+            if !crate::project_manifest::valid_name(&name)
+                || !prefixes.insert(name.to_ascii_lowercase())
+            {
+                return Err(io::Error::other(
+                    "invalid or duplicate static service route",
+                ));
+            }
+            let manifest = store.artifact(artifact)?;
+            charge(
+                &mut remaining,
+                &manifest,
+                "combined static release exceeds memory budget",
+            )?;
+            if !manifest
+                .entries
+                .iter()
+                .any(|entry| entry.path == "index.html")
+            {
+                return Err(io::Error::other(
+                    "static service artifact has no index.html",
+                ));
+            }
+            manifests.push((name, manifest));
+        }
+        if manifests.is_empty() {
+            return Err(io::Error::other("static release has no verified routes"));
+        }
+        let pool = LoosePool::open_existing(&store.root().join("artifact-pool"))?;
+        let mut verified = BTreeMap::new();
+        for (name, manifest) in manifests {
+            mount_files(&pool, &manifest, &name, &mut files, Some(&mut verified))?;
+        }
+        Ok(StaticSite {
+            artifact: id,
+            files,
+        })
     }
 
     #[cfg(unix)]
