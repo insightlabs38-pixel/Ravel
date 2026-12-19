@@ -12,6 +12,7 @@ pub mod change_sets;
 pub mod changes;
 pub mod context;
 pub mod deployment;
+mod deployment_events;
 mod deployment_follow;
 #[cfg(unix)]
 pub mod dev_env;

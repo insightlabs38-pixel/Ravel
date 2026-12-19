@@ -496,7 +496,11 @@ fn finish_from(
     {
         return Err(io::Error::other("Run terminal state changed"));
     }
-    tx.commit().map_err(crate::repository::sql_error)
+    tx.commit().map_err(crate::repository::sql_error)?;
+    if state == "succeeded" {
+        crate::deployment_events::run_committed(&c, id);
+    }
+    Ok(())
 }
 
 pub(crate) type Execution = (bool, Option<i32>, Option<String>);

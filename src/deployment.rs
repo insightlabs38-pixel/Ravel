@@ -3,10 +3,14 @@ use crate::{object::ObjectId, preview::StaticSite, repository::sql_error, run_st
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::Serialize;
 use std::{
-    io,
+    io::{self, Write},
     net::SocketAddr,
+    sync::{
+        Arc, RwLock,
+        atomic::{AtomicBool, Ordering},
+    },
     thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
 use uuid::Uuid;
 
@@ -139,6 +143,7 @@ impl RunStore {
         )
         .map_err(sql_error)?;
         tx.commit().map_err(sql_error)?;
+        crate::deployment_events::desired_committed(&c, &current.name);
         Ok(Generation {
             id,
             artifact: artifact.to_string(),
@@ -161,76 +166,108 @@ impl RunStore {
                 "deployment listener does not match configured loopback port",
             ));
         }
-        listener.set_nonblocking(true)?;
-        let mut observed = None;
-        let mut live = match startup.serving {
-            Some(id) => load_generation(self, &c, name, id)
+        if requests == Some(0) {
+            return Ok(());
+        }
+        listener.set_nonblocking(false)?;
+        let mut wake = crate::deployment_events::Wake::register(self, &startup.name)?;
+        let stop = wake.stop_notifier()?;
+        let stopped = AtomicBool::new(false);
+        let mut c = c;
+        let initial = startup.serving.and_then(|id| {
+            load_generation(self, &c, &startup.name, id)
                 .ok()
-                .map(|site| (id, site)),
-            None => None,
+                .map(|site| (id, Arc::new(site)))
+        });
+        let live = RwLock::new(initial);
+        let mut observed = None;
+        // Establish the first actual serving view before accepting any request.
+        // A publication made during this work gets a higher durable epoch.
+        let first_epoch = wake.epoch(&c)?;
+        self.reconcile_site(&mut c, &startup.name, &live, &mut observed)?;
+        thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                let mut seen = Some(first_epoch);
+                while !stopped.load(Ordering::Acquire) {
+                    if wake.wait(&c, seen).is_err() {
+                        thread::sleep(Duration::from_millis(100));
+                    }
+                    if stopped.load(Ordering::Acquire) {
+                        break;
+                    }
+                    // Capture the epoch *before* rebuilding; do not mark
+                    // concurrent changes as consumed using a post-load read.
+                    seen = wake.epoch(&c).ok();
+                    if self
+                        .reconcile_site(&mut c, &startup.name, &live, &mut observed)
+                        .is_err()
+                    {
+                        // On a transient runtime database failure, preserve the
+                        // last in-memory site and reconcile again on the fallback.
+                        seen = None;
+                    }
+                }
+            });
+            let result = serve(listener, requests, &live);
+            stopped.store(true, Ordering::Release);
+            stop();
+            worker
+                .join()
+                .map_err(|_| io::Error::other("deployment reconciler panicked"))?;
+            result
+        })
+    }
+
+    fn reconcile_site(
+        &self,
+        c: &mut Connection,
+        name: &str,
+        live: &Serving,
+        observed: &mut Option<Option<Uuid>>,
+    ) -> io::Result<()> {
+        let (state, preloaded) = self
+            .refresh_deployment_with_site(c, name)
+            .or_else(|_| read(c, name).map(|desired| (desired, None)))?;
+        if *observed == Some(state.desired) {
+            return Ok(());
+        }
+        let next = match (state.desired, preloaded) {
+            (Some(id), Some(site)) => Ok(Some((id, Arc::new(site)))),
+            (Some(id), None) => {
+                load_generation(self, c, name, id).map(|site| Some((id, Arc::new(site))))
+            }
+            (None, _) => Ok(None),
         };
-        let mut last = Instant::now() - Duration::from_secs(1);
-        let mut count = 0;
-        let mut follow_checked = Instant::now() - Duration::from_secs(1);
-        while requests.is_none_or(|limit| count < limit) {
-            if follow_checked.elapsed() >= Duration::from_millis(500) {
-                // A failed intent never interrupts already verified serving.
-                let _ = self.refresh_deployment(name);
-                follow_checked = Instant::now();
+        let mut serving = live
+            .write()
+            .map_err(|_| io::Error::other("serving state poisoned"))?;
+        let (id, problem) = match &next {
+            Ok(next) => (next.as_ref().map(|pair| pair.0), None),
+            Err(error) => (serving.as_ref().map(|pair| pair.0), Some(error.to_string())),
+        };
+        // A concurrent promotion/rollback cannot be overwritten by an
+        // older verification. Requests cannot observe between this CAS and
+        // the in-memory switch. Already accepted streams keep their Arc.
+        if c.execute(
+            "UPDATE deployments SET serving=?1,error=?2 WHERE name=?3 AND desired IS ?4",
+            params![
+                id.map(|v| v.to_string()),
+                problem,
+                name,
+                state.desired.map(|v| v.to_string())
+            ],
+        )
+        .map_err(sql_error)?
+            == 1
+        {
+            if let Ok(next) = next {
+                *serving = next;
             }
-            if last.elapsed() >= Duration::from_millis(100) {
-                let state = read(&c, name)?;
-                if state.desired != observed {
-                    let outcome = state
-                        .desired
-                        .map(|id| load_generation(self, &c, name, id).map(|site| (id, site)))
-                        .transpose();
-                    match outcome {
-                        Ok(next) => {
-                            live = next;
-                            c.execute(
-                                "UPDATE deployments SET serving=?1,error=NULL WHERE name=?2",
-                                params![live.as_ref().map(|(id, _)| id.to_string()), name],
-                            )
-                            .map_err(sql_error)?;
-                        }
-                        Err(e) => {
-                            c.execute(
-                                "UPDATE deployments SET serving=?1,error=?2 WHERE name=?3",
-                                params![
-                                    live.as_ref().map(|(id, _)| id.to_string()),
-                                    e.to_string(),
-                                    name
-                                ],
-                            )
-                            .map_err(sql_error)?;
-                        }
-                    }
-                    observed = state.desired;
-                }
-                last = Instant::now();
-            }
-            match listener.accept() {
-                Ok((mut connection, _)) => {
-                    let _ = connection.set_nonblocking(false);
-                    if let Some((_, site)) = &live {
-                        let _ = site.respond(&mut connection);
-                    } else {
-                        use std::io::Write;
-                        let _ = connection.set_write_timeout(Some(Duration::from_secs(1)));
-                        let _=connection.write_all(b"HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
-                    }
-                    count += 1;
-                }
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    thread::sleep(Duration::from_millis(20))
-                }
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => (),
-                Err(e) => return Err(e),
-            }
+            *observed = Some(state.desired);
         }
         Ok(())
     }
+
     pub fn bind_deployment(&self, name: &str) -> io::Result<std::net::TcpListener> {
         StaticSite::listen(SocketAddr::from((
             [127, 0, 0, 1],
@@ -238,6 +275,37 @@ impl RunStore {
         )))
     }
 }
+type Serving = RwLock<Option<(Uuid, Arc<StaticSite>)>>;
+
+fn serve(
+    listener: std::net::TcpListener,
+    requests: Option<usize>,
+    live: &Serving,
+) -> io::Result<()> {
+    let mut count = 0;
+    while requests.is_none_or(|limit| count < limit) {
+        match listener.accept() {
+            Ok((mut connection, _)) => {
+                let site = live
+                    .read()
+                    .map_err(|_| io::Error::other("serving state poisoned"))?
+                    .as_ref()
+                    .map(|(_, site)| Arc::clone(site));
+                if let Some(site) = site {
+                    let _ = site.respond(&mut connection);
+                } else {
+                    let _ = connection.set_write_timeout(Some(Duration::from_secs(1)));
+                    let _ = connection.write_all(b"HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+                }
+                count += 1;
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => (),
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
 fn load_generation(
     store: &RunStore,
     c: &Connection,

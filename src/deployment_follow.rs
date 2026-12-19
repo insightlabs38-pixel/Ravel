@@ -49,11 +49,7 @@ impl RunStore {
             ));
         }
         let name = current.name;
-        ensure_run_sequence(&tx)?;
-        tx.execute_batch("CREATE TABLE IF NOT EXISTS deployment_follows(
-            name TEXT PRIMARY KEY REFERENCES deployments(name),pipeline BLOB NOT NULL CHECK(length(pipeline)=32),task TEXT NOT NULL,
-            cursor INTEGER NOT NULL,last_run TEXT REFERENCES runs(id),problem TEXT
-        ) WITHOUT ROWID, STRICT;").map_err(sql_error)?;
+        ensure_follow(&tx)?;
         let high: i64 = tx
             .query_row(
                 "SELECT COALESCE(MAX(sequence),0) FROM ordered_runs",
@@ -79,13 +75,21 @@ impl RunStore {
     }
 
     pub fn refresh_deployment(&self, name: &str) -> io::Result<Deployment> {
-        let initial = self.deployment(name)?;
-        let Some(follow) = self.deployment_follow(&initial.name)? else {
-            return Ok(initial);
+        self.refresh_deployment_with_site(&mut self.connection()?, name)
+            .map(|(status, _)| status)
+    }
+
+    pub(crate) fn refresh_deployment_with_site(
+        &self,
+        c: &mut Connection,
+        name: &str,
+    ) -> io::Result<(Deployment, Option<StaticSite>)> {
+        let initial = crate::deployment::read(c, name)?;
+        let Some(follow) = rule(c, &initial.name)? else {
+            return Ok((initial, None));
         };
         let pipeline: ObjectId = follow.pipeline.parse().map_err(io::Error::other)?;
-        let mut c = self.connection()?;
-        let coverage = if crate::run_store::version(&c)? >= 3 {
+        let coverage = if crate::run_store::version(c)? >= 3 {
             " AND runs.impact IS NULL"
         } else {
             ""
@@ -122,7 +126,7 @@ impl RunStore {
             }
         };
         let Some((sequence, run, raw)) = candidate else {
-            return Ok(initial);
+            return Ok((initial, None));
         };
         let artifact = ObjectId(
             raw.try_into()
@@ -130,7 +134,7 @@ impl RunStore {
         );
         let verified = StaticSite::load(self, artifact).and_then(|site| {
             if site.has_index() {
-                Ok(())
+                Ok(site)
             } else {
                 Err(invalid("artifact lacks index.html"))
             }
@@ -155,12 +159,14 @@ impl RunStore {
             )
             .map_err(sql_error)?;
         if advanced != 1 || initial.desired != current.desired {
-            return Ok(current);
+            return Ok((current, None));
         }
-        if verified.is_ok() {
-            let same = match current.desired {
+        let mut next = current;
+        let mut promoted = None;
+        if let Ok(site) = verified {
+            let same = match next.desired {
                 Some(id) => {
-                    crate::deployment::generation(&tx, &current.name, id)?.artifact
+                    crate::deployment::generation(&tx, &next.name, id)?.artifact
                         == artifact.to_string()
                 }
                 None => false,
@@ -171,9 +177,9 @@ impl RunStore {
                     "INSERT INTO static_generations VALUES(?1,?2,?3,?4,?5,?6)",
                     params![
                         id.to_string(),
-                        current.name,
+                        next.name,
                         &artifact.0[..],
-                        current.desired.map(|v| v.to_string()),
+                        next.desired.map(|v| v.to_string()),
                         run,
                         follow.task
                     ],
@@ -181,15 +187,28 @@ impl RunStore {
                 .map_err(sql_error)?;
                 tx.execute(
                     "UPDATE deployments SET desired=?1 WHERE name=?2",
-                    params![id.to_string(), current.name],
+                    params![id.to_string(), next.name],
                 )
                 .map_err(sql_error)?;
+                next.desired = Some(id);
+                promoted = Some(site);
             }
         }
         tx.commit().map_err(sql_error)?;
-        self.deployment(&initial.name)
+        if promoted.is_some() {
+            crate::deployment_events::desired_committed(c, &next.name);
+        }
+        Ok((next, promoted))
     }
 }
+pub(crate) fn ensure_follow(c: &Connection) -> io::Result<()> {
+    ensure_run_sequence(c)?;
+    c.execute_batch("CREATE TABLE IF NOT EXISTS deployment_follows(
+        name TEXT PRIMARY KEY REFERENCES deployments(name),pipeline BLOB NOT NULL CHECK(length(pipeline)=32),task TEXT NOT NULL,
+        cursor INTEGER NOT NULL,last_run TEXT REFERENCES runs(id),problem TEXT
+    ) WITHOUT ROWID, STRICT;").map_err(sql_error)
+}
+
 pub(crate) fn ensure_run_sequence(c: &Connection) -> io::Result<()> {
     c.execute_batch("CREATE TABLE IF NOT EXISTS ordered_runs(sequence INTEGER PRIMARY KEY,run TEXT NOT NULL UNIQUE REFERENCES runs(id)) STRICT;").map_err(sql_error)
 }

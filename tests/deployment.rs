@@ -526,3 +526,110 @@ fn protected_publication_requires_exact_proposal_run_not_content_equivalence() {
         revert.snapshot
     );
 }
+
+#[test]
+fn follow_publishes_after_commit_while_http_is_busy_and_failed_runs_keep_healthy_bytes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let repo = Repository::initialize(root).unwrap();
+    fs::write(root.join("pipeline.toml"),
+        b"schema=1\nname='site'\n[[tasks]]\nname='web'\nargv=['/bin/sh','-c','test ! -e fail && cp page index.html']\noutputs=['index.html']\n").unwrap();
+    let cli = |args: &[&str]| {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_ravel"))
+            .arg("--at")
+            .arg(root)
+            .arg("--json")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap()
+    };
+    let stage = |body: &[u8], fail: bool| {
+        fs::write(root.join("page"), body).unwrap();
+        let mut paths = vec!["page".parse().unwrap(), "pipeline.toml".parse().unwrap()];
+        if fail {
+            fs::write(root.join("fail"), b"break the build").unwrap();
+            paths.push("fail".parse().unwrap());
+        }
+        repo.stage_files(paths).unwrap();
+        repo.commit_staged(
+            &"main".parse().unwrap(),
+            Identity {
+                name: b"A".to_vec(),
+                email: b"a@example.test".to_vec(),
+                seconds: 1,
+                offset_minutes: 0,
+            },
+            body.to_vec(),
+        )
+        .unwrap();
+    };
+    let store = RunStore::open(&root.join(".ravel"), true).unwrap();
+    stage(b"healthy first", false);
+    let initial = cli(&["pipeline", "run", "pipeline.toml", "--trusted-host"]);
+    assert_eq!(initial["run"]["state"], "succeeded");
+    let pipeline = initial["run"]["pipeline"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let run = initial["run"]["id"].as_str().unwrap().parse().unwrap();
+    let listener = StaticSite::listen(([127, 0, 0, 1], 0).into()).unwrap();
+    let addr = listener.local_addr().unwrap();
+    store.create_deployment("demo", addr.port()).unwrap();
+    let generation = store.promote("demo", None, run, "web").unwrap();
+    store.follow_deployment("demo", pipeline, "web").unwrap();
+    let supervisor = RunStore::open(&root.join(".ravel"), false).unwrap();
+    let server = thread::spawn(move || supervisor.supervise("DEMO", listener, Some(4)));
+    assert!(get(addr).ends_with("healthy first"));
+
+    // This accepted request is deliberately waiting for the rest of its HTTP
+    // request. Publication must not wait for the one-second read deadline.
+    let mut slow = TcpStream::connect(addr).unwrap();
+    slow.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n")
+        .unwrap();
+    thread::sleep(Duration::from_millis(70));
+    stage(b"healthy second", false);
+    let second = cli(&["pipeline", "run", "pipeline.toml", "--trusted-host"]);
+    assert_eq!(second["run"]["state"], "succeeded");
+    let started = Instant::now();
+    let serving = loop {
+        let status = store.deployment("demo").unwrap();
+        if let Some(serving) = status.serving.filter(|id| *id != generation.id) {
+            break serving;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "no local completion wake"
+        );
+        thread::sleep(Duration::from_millis(5));
+    };
+    assert!(
+        started.elapsed() < Duration::from_millis(650),
+        "waiting HTTP request blocked lifecycle"
+    );
+    slow.write_all(b"\r\n").unwrap();
+    let mut read = String::new();
+    slow.read_to_string(&mut read).unwrap();
+    assert!(read.ends_with("healthy first"));
+    assert!(get(addr).ends_with("healthy second"));
+
+    stage(b"must not replace", true);
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_ravel"))
+        .arg("--at")
+        .arg(root)
+        .arg("--json")
+        .args(["pipeline", "run", "pipeline.toml", "--trusted-host"])
+        .output()
+        .unwrap();
+    let failed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(failed["run"]["state"], "failed");
+    assert_eq!(store.deployment("demo").unwrap().desired, Some(serving));
+    assert!(get(addr).ends_with("healthy second"));
+    server.join().unwrap().unwrap();
+}

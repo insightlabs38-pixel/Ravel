@@ -11,6 +11,7 @@ on:
       - 'tests/checkout_portable.rs'
       - 'src/merge.rs'
       - 'src/merge_state.rs'
+      - 'src/deployment_events.rs'
       - 'tests/merge_portable.rs'
   workflow_dispatch:
 permissions:
