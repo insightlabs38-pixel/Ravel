@@ -269,6 +269,23 @@ impl LoosePool {
         staging.write_all(&header(BLOB_KIND, RAW, len, len))?;
         let id = copy_hashed(&mut source, staging.as_file_mut(), len)?;
         require_identity(expected, id)?;
+        match self.open_object(id) {
+            Ok(mut existing) => {
+                // The source was consumed and the existing durable payload
+                // must still verify. This temporary copy will never publish;
+                // a data flush or verification read of it proves nothing.
+                verify_blob_bytes(&mut existing, id, Some(len), &mut io::sink())?;
+                staging.close()?;
+                if publication.immediate() {
+                    sync_dir(&self.objects)?;
+                }
+                let (shard, _) = self.location(id);
+                publication.barrier(id, &shard)?;
+                return Ok(id);
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+            Err(error) => return Err(error),
+        }
         staging.as_file_mut().sync_all()?;
         staging.as_file_mut().rewind()?;
         verify_blob_bytes(staging.as_file_mut(), id, None, &mut io::sink())?;
@@ -752,6 +769,35 @@ fn require_identity(expected: Option<ObjectId>, actual: ObjectId) -> io::Result<
 #[cfg(test)]
 mod expected_publication_tests {
     use super::*;
+
+    #[test]
+    fn large_loose_duplicate_verifies_both_input_and_retained_storage() {
+        let temporary = tempfile::tempdir().unwrap();
+        let repo = crate::repository::Repository::initialize(temporary.path()).unwrap();
+        let pool = repo.pool();
+        let body = vec![31; SMALL_BLOB + 12345];
+        let len = body.len() as u64;
+        let expected = pool.put_blob(body.as_slice(), len).unwrap();
+        let (_, path) = pool.location(expected);
+        let on_disk = fs::read(&path).unwrap();
+        assert_eq!(pool.put_blob(body.as_slice(), len).unwrap(), expected);
+        assert_eq!(fs::read(&path).unwrap(), on_disk);
+        assert!(pool.put_blob(&body[..body.len() - 1], len).is_err());
+        let mut longer = body.clone();
+        longer.push(17);
+        assert!(pool.put_blob(longer.as_slice(), len).is_err());
+        let mut changed = body.clone();
+        changed[0] ^= 9;
+        assert!(
+            pool.put_blob_expected(changed.as_slice(), len, expected)
+                .is_err()
+        );
+        let mut data = on_disk;
+        data[HEADER + 1] ^= 1;
+        fs::write(&path, &data).unwrap();
+        assert!(pool.put_blob(body.as_slice(), len).is_err());
+        assert_eq!(fs::read(path).unwrap(), data);
+    }
 
     #[test]
     fn replayed_tree_reuses_only_verified_canonical_metadata() {

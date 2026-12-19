@@ -1,6 +1,6 @@
 # Ravel execution state
 
-## Checkpoint: 19 December 2026, 15:57 UTC
+## Checkpoint: 19 December 2026, 16:11 UTC
 
 - Code Olympics Endurance development ends **21 December 18:00 UTC**. Work in `develop` with one source writer. Leave earlier hosted runs and `main` alone. Releases, tags, and submission remain owner-controlled. ZeroS3 stays paused.
 - The approved H12 directive supplements v2.2. Finish original implementation, research and qualification ahead of X1–X6. Public README and guides belong to the release phase; operational help and engineering evidence stay current.
@@ -15,6 +15,9 @@
 - Live packs are additive and verified. Opt-in v17 packed restore publishes a fresh repository only after exact closure and compatibility checks. No in-place loose retirement, global reader fencing, or authority to reclaim stored data.
 
 ## Exact evidence
+
+- Restaging known large loose objects avoids flushing and rereading an unused temp copy, keeping exact source/storage verification and both live directory barriers. Real 22.98 MB repeated staging **81.24→51.74 ms** and mixed edits **89.14→57.03 ms**; separate small control is mixed. [Reproduction and limits](research/storage/LARGE_DUPLICATE_STAGE.md).
+- Scoped staging reuses prepared index statements. The 8,192-path empty-index fixture used **143.01→112.11 ms** process CPU with exact receipts; the 128-path control is mixed. Actual Windows CLI scoped deletions passed [native portability](https://github.com/insightlabs38-pixel/Ravel/actions/runs/50507700566/job/155844825851).
 
 - Wide verified materialization preserves all alias and scope checks. Selecting one of 8,192 already-folded names used **11.50→8.97 ms** and **7.42→5.40 ms** process CPU in all six matched Linux/ext4 comparisons. Real Git source, mixed Unicode, late Unicode and dense controls all kept exact materialized receipts. [Evidence](research/vcs/WIDE_MATERIALIZATION.md).
 
@@ -40,5 +43,5 @@
 
 ## Next
 
-- Next: finish scoped staging and materialization hosted checks, then measure large duplicate Blob writes and continue original portability/storage depth. The 256 KiB S3 output-buffer prototype was held; optional warm packaging reproduced both known private archives byte-for-byte.
+- Next: exact native/real S3 gates for large duplicate writes, a larger independent Git round trip, and the next combined checkpoint. The 256 KiB S3 output-buffer prototype was held; optional warm packaging reproduced both known private archives byte-for-byte.
 - Continue original storage lifecycle, portability and backup depth before X1–X6. No unrelated ref promotion. Use `bash scripts/qualify-local.sh --full` for combined Linux and `bash scripts/package-local.sh REV NEW_ARCHIVE.tar.gz full` for an exact private candidate.

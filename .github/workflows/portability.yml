@@ -42,6 +42,8 @@ on:
       - 'src/deployment_events.rs'
       - 'src/preview.rs'
       - 'src/pack_catalog.rs'
+      - 'src/pool.rs'
+      - 'tests/pool_small.rs'
       - 'src/pack_catalog/**'
       - 'src/blob_pack.rs'
       - 'src/blob_pack/**'
