@@ -40,7 +40,32 @@ mkdir "$d/source" "$d/content" "$d/proof"
 git -C "$root" archive "$rev" | tar -xf - -C "$d/source"
 host="$(rustc -vV | awk '/^host: /{print $2}')"
 export SOURCE_DATE_EPOCH="$epoch" RAVEL_PACKAGE_REVISION="$rev"
-export CARGO_TARGET_DIR="$(python3 -c 'import pathlib,sys;print(pathlib.Path(sys.argv[1]).resolve())' "${CARGO_TARGET_DIR:-$d/target}")"
+cache="$(python3 -c 'import pathlib,sys;print(pathlib.Path(sys.argv[1]).resolve())' "${CARGO_TARGET_DIR:-$d/target}")"
+# A shared cache may have newer file clocks from another extracted revision.
+# Reuse package artifacts only within this exact revision and path policy.
+export CARGO_TARGET_DIR="$cache/ravel-package-path-map-v1/$rev"
+export RAVEL_PACKAGE_SOURCE_ROOT="$d/source"
+export RAVEL_PACKAGE_TARGET_ROOT="$CARGO_TARGET_DIR"
+export RAVEL_PACKAGE_REGISTRY_ROOT="$(python3 -c 'import pathlib,sys;print(pathlib.Path(sys.argv[1]).resolve())' "${CARGO_HOME:-$HOME/.cargo}/registry")"
+cat > "$d/rustc-wrapper" <<'WRAPPER'
+#!/usr/bin/env bash
+set -euo pipefail
+compiler=$1
+shift
+for arg; do
+    if [[ "$arg" == --crate-name ]]; then
+        mapped=(
+            "--remap-path-prefix=$RAVEL_PACKAGE_SOURCE_ROOT=/ravel/build/source"
+            "--remap-path-prefix=$RAVEL_PACKAGE_TARGET_ROOT=/ravel/build/target"
+            "--remap-path-prefix=$RAVEL_PACKAGE_REGISTRY_ROOT=/ravel/build/registry"
+        )
+        exec "$compiler" "$@" "${mapped[@]}"
+    fi
+done
+exec "$compiler" "$@"
+WRAPPER
+chmod 0755 "$d/rustc-wrapper"
+export RUSTC_WRAPPER="$d/rustc-wrapper" RUSTC_WORKSPACE_WRAPPER=
 binary="$(
     cd "$d/source"
     cargo build --release --locked --bin ravel "${cargo_features[@]}" --message-format=json |
@@ -104,7 +129,8 @@ for name in ("ravel", "QUICKSTART.md"):
     data = (directory / name).read_bytes()
     files[name] = {"bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()}
 manifest = {"schema": 1, "revision": rev, "target": host, "compiler": pathlib.Path(compiler).read_text().strip(),
-            "profile": "release-" + profile, "features": features.split(",") if features else [], "files": files}
+            "profile": "release-" + profile, "features": features.split(",") if features else [],
+            "build_path_policy": "stable-linux-paths-v1", "files": files}
 (directory / "manifest.json").write_text(json.dumps(manifest, sort_keys=True, indent=2) + "\n")
 PY
 tar --sort=name --mtime="@$epoch" --owner=0 --group=0 --numeric-owner --format=gnu -cf - -C "$d/content" ravel | gzip -n > "$d/candidate.tar.gz"
@@ -115,6 +141,7 @@ root = pathlib.Path(sys.argv[1])
 manifest = json.loads((root / "manifest.json").read_text())
 assert manifest["revision"] == sys.argv[2]
 assert manifest["profile"] == "release-" + sys.argv[3]
+assert manifest["build_path_policy"] == "stable-linux-paths-v1"
 assert manifest["features"] == (sys.argv[4].split(",") if sys.argv[4] else [])
 for name, expected in manifest["files"].items():
     data = (root / name).read_bytes()
