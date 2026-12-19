@@ -5,7 +5,7 @@ use crate::{
     pipeline::{Pipeline, PipelinePlan},
     repository::{database, sql_error},
 };
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::Serialize;
 use std::{
     fs, io,
@@ -113,6 +113,23 @@ impl RunStore {
         impact: Option<&Impact>,
         retry_of: Option<Uuid>,
     ) -> io::Result<Uuid> {
+        let id = Uuid::new_v4();
+        let mut c = self.connection()?;
+        let tx = c
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sql_error)?;
+        Self::insert_execution(&tx, id, plan, impact, retry_of)?;
+        tx.commit().map_err(sql_error)?;
+        Ok(id)
+    }
+
+    pub(crate) fn insert_execution(
+        tx: &Transaction<'_>,
+        id: Uuid,
+        plan: &PipelinePlan,
+        impact: Option<&Impact>,
+        retry_of: Option<Uuid>,
+    ) -> io::Result<()> {
         if plan.definition.identity()? != plan.pipeline || plan.definition.order()? != plan.order {
             return Err(invalid("Run plan does not match its pipeline identity"));
         }
@@ -120,11 +137,6 @@ impl RunStore {
             .map(serde_json::to_string)
             .transpose()
             .map_err(io::Error::other)?;
-        let id = Uuid::new_v4();
-        let mut c = self.connection()?;
-        let tx = c
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_error)?;
         if let Some(prior) = retry_of {
             if impact.is_some() {
                 return Err(invalid("cannot combine retry and focused coverage"));
@@ -176,7 +188,7 @@ impl RunStore {
             )
             .map_err(sql_error)?;
         }
-        crate::deployment_follow::ensure_run_sequence(&tx)?;
+        crate::deployment_follow::ensure_run_sequence(tx)?;
         tx.execute("INSERT INTO ordered_runs(run) VALUES(?1)", [id.to_string()])
             .map_err(sql_error)?;
         for (i, name) in plan.order.iter().enumerate() {
@@ -186,8 +198,7 @@ impl RunStore {
             )
             .map_err(sql_error)?;
         }
-        tx.commit().map_err(sql_error)?;
-        Ok(id)
+        Ok(())
     }
     pub fn receipt(&self, id: Uuid) -> io::Result<RunReceipt> {
         let mut c = self.connection()?;

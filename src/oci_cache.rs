@@ -70,7 +70,7 @@ impl RunStore {
         producer: Uuid,
         artifact: ObjectId,
     ) -> io::Result<RunReceipt> {
-        let run = self.record(plan)?;
+        let run = Uuid::new_v4();
         let mut db = self.connection()?;
         let tx = db
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -84,6 +84,7 @@ impl RunStore {
         }
         let coverage =
             serde_json::json!({"cache_of":producer,"action_key":key.to_string()}).to_string();
+        Self::insert_execution(&tx, run, plan, None, None)?;
         if tx.execute("UPDATE attempts SET state='succeeded',reason='verified Docker cache replay' WHERE run=?1 AND task=?2 AND attempt=1 AND state='queued'",
             params![run.to_string(),name]).map_err(sql_error)? != 1 {
             return Err(invalid("planned cache replay changed before publication"));
@@ -199,4 +200,76 @@ fn lookup(c: &Connection, key: ObjectId, task: &str) -> io::Result<Option<(Uuid,
 }
 fn invalid(s: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, s)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{pipeline::Pipeline, run_store::RunStore};
+
+    #[test]
+    fn replay_publishes_run_sequence_attempt_and_provenance_together() {
+        // Exercise the receipt transaction with a local producer; real provider
+        // qualification separately covers Docker identity and isolation.
+        let root = tempfile::tempdir().unwrap();
+        let store = RunStore::open(root.path(), true).unwrap();
+        let definition = Pipeline::parse(
+            "schema=1\nname='receipt'\n[[tasks]]\nname='build'\nargv=['sh','-c','printf exact > out']\noutputs=['out']",
+        ).unwrap();
+        let plan = PipelinePlan {
+            history: ObjectId([1; 32]),
+            content: ObjectId([2; 32]),
+            config: ObjectId([3; 32]),
+            pipeline: definition.identity().unwrap(),
+            order: definition.order().unwrap(),
+            definition,
+        };
+        let producer = store
+            .run_trusted_host(&plan, |p| fs::create_dir_all(p))
+            .unwrap();
+        assert_eq!(producer.state, "succeeded");
+        let produced = store.run_artifacts(producer.id).unwrap();
+        let artifact = produced[0].1.id.parse::<ObjectId>().unwrap();
+        let key = ObjectId([4; 32]);
+        let c = store.connection().unwrap();
+        ensure(&c).unwrap();
+        let stale = store
+            .replay_verified(&plan, key, producer.id, artifact)
+            .unwrap_err();
+        assert_eq!(stale.kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(store.recent(10).unwrap().len(), 1);
+        c.execute(
+            "INSERT INTO oci_action_cache VALUES(?1,?2,'build',?3)",
+            params![&key.0[..], producer.id.to_string(), &artifact.0[..]],
+        )
+        .unwrap();
+        c.execute_batch(
+            "CREATE TRIGGER fixture_reject BEFORE INSERT ON artifact_provenance
+            BEGIN SELECT RAISE(ABORT,'fixture cut'); END;",
+        )
+        .unwrap();
+        assert!(
+            store
+                .replay_verified(&plan, key, producer.id, artifact)
+                .unwrap_err()
+                .to_string()
+                .contains("fixture cut")
+        );
+        assert_eq!(store.recent(10).unwrap().len(), 1);
+        for table in ["ordered_runs", "attempts", "artifact_provenance"] {
+            let count: usize = c
+                .query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(count, 1, "{table}");
+        }
+        c.execute_batch("DROP TRIGGER fixture_reject;").unwrap();
+        let replayed = store
+            .replay_verified(&plan, key, producer.id, artifact)
+            .unwrap();
+        assert_eq!(replayed.state, "succeeded");
+        assert_eq!(replayed.cache_of, Some(producer.id));
+        assert!(!replayed.full_coverage);
+        assert_eq!(store.run_artifacts(replayed.id).unwrap(), produced);
+        assert!(!store.root().join(replayed.id.to_string()).exists());
+    }
 }
