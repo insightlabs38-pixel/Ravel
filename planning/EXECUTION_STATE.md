@@ -45,7 +45,8 @@ passed. Initial packed-clone publication now matches exact inventory
 during the full verification walk. Writable Project proof reuse was held
 after the paired controls showed higher peak memory. Bound-pool
 diagnostics are now available from doctor --storage and qualified in
-the private package. Next: development log lifecycle. The
+the private package. Development startup logs are attempt-bound;
+exact real Compose qualification is pending. The
 private metadata-index reconstruction proved exact recovery without
 changing live formats; small-record read coalescing was held. H60:
 reassess candidate, real platforms/providers and defects. H66: aim for

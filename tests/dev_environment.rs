@@ -192,6 +192,25 @@ mod hosted {
                 .contains("dep-ready")
         );
         assert!(TcpStream::connect_timeout(&address, Duration::from_secs(1)).is_err());
+
+        // Make a distinct stopped-generation attempt after a successful
+        // environment already produced logs. Only the new attempt belongs
+        // to the new Stopped result, even when startup never reached Ready.
+        let broken = definition.replace(
+            "echo app-ready; wget -q -O /tmp/index.html http://dep:8080; exec httpd -f -p 8080 -h /tmp",
+            "echo second-generation-failed; exit 29",
+        );
+        fs::write(file, broken).unwrap();
+        let retry = cmd(root, &["up", "demo", file, "--trusted-docker"]);
+        assert!(!retry.status.success());
+        assert_eq!(
+            success(root, &["status", "demo"])["environment"]["desired"],
+            "stopped"
+        );
+        let after = success(root, &["logs", "demo"]);
+        let log = after["log"].as_str().unwrap();
+        assert!(log.contains("second-generation-failed"), "{log}");
+        assert!(!log.contains("app-ready"), "{log}");
     }
 
     #[test]
@@ -201,13 +220,21 @@ mod hosted {
         let root = t.path();
         Repository::initialize(root).unwrap();
         let file = root.join("broken.toml");
-        fs::write(&file,example(&image()).replace("echo app-ready; wget -q -O /tmp/index.html http://dep:8080; exec httpd -f -p 8080 -h /tmp","exit 29")).unwrap();
+        fs::write(&file,example(&image()).replace("echo app-ready; wget -q -O /tmp/index.html http://dep:8080; exec httpd -f -p 8080 -h /tmp","echo first-generation-failed; exit 29")).unwrap();
         let file = file.to_str().unwrap();
         let _stop = Stop(root);
         let run = cmd(root, &["up", "demo", file, "--trusted-docker"]);
         assert!(!run.status.success());
         let stopped = success(root, &["status", "demo"]);
         assert_eq!(stopped["environment"]["desired"], "stopped", "{stopped}");
+        let captured = success(root, &["logs", "demo"]);
+        assert!(
+            captured["log"]
+                .as_str()
+                .unwrap()
+                .contains("first-generation-failed"),
+            "{captured}"
+        );
         let project: uuid::Uuid = stopped["environment"]["project"]
             .as_str()
             .unwrap()

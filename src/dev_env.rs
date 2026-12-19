@@ -43,6 +43,23 @@ struct State {
     phase: Phase,
 }
 
+const LOG_MAGIC: &[u8; 8] = b"RVDLOG1\n";
+const LOG_HEADER: usize = LOG_MAGIC.len() + 16;
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LogAttempt {
+    project: Uuid,
+    identity: String,
+    id: Uuid,
+}
+
+impl LogAttempt {
+    fn belongs_to(&self, state: &State) -> bool {
+        self.project == state.project && self.identity == state.identity && !self.id.is_nil()
+    }
+}
+
 #[derive(Serialize)]
 pub struct DevStatus {
     pub project: Uuid,
@@ -119,10 +136,17 @@ impl DevEnv {
         let gid = rustix::process::getegid().as_raw();
         let compose = state.spec.compose_document(uid, gid)?;
         let previously_active = state.phase == Phase::Active;
-        if !previously_active {
+        let attempt = if previously_active {
+            None
+        } else {
+            // A stopped environment starts a new attempt even when its
+            // configuration is byte-identical. A durable Starting intent
+            // resumes the same attempt after interruption.
+            let attempt = self.ensure_log_attempt(&state, state.phase == Phase::Stopped)?;
             state.phase = Phase::Starting;
             self.persist(&state)?;
-        }
+            Some(attempt)
+        };
         self.write("compose.json", &compose)?;
         self.write("empty.env", b"")?;
         let args = [
@@ -140,8 +164,11 @@ impl DevEnv {
             .run(&docker, &state, &args, Duration::from_secs(30))
             .and_then(|_| self.confirm_loopback(&docker, &state));
         if let Err(e) = ready {
-            if !previously_active
-                && self
+            if let Some(attempt) = &attempt {
+                // Read bounded diagnostics while the failed services still
+                // exist. Logging never substitutes for startup or cleanup.
+                let _ = self.capture_attempt_log(&docker, &state, attempt);
+                if self
                     .run(
                         &docker,
                         &state,
@@ -149,9 +176,10 @@ impl DevEnv {
                         Duration::from_secs(20),
                     )
                     .is_ok()
-            {
-                state.phase = Phase::Stopped;
-                self.persist(&state)?;
+                {
+                    state.phase = Phase::Stopped;
+                    self.persist(&state)?;
+                }
             }
             return Err(e);
         }
@@ -179,13 +207,8 @@ impl DevEnv {
         } else {
             self.check_document(&state)?;
         }
-        if let Ok(logs) = self.run(
-            &docker,
-            &state,
-            &["logs", "--no-color", "--tail", "50"],
-            Duration::from_secs(10),
-        ) {
-            self.write("last.log", &logs)?;
+        if let Ok(attempt) = self.ensure_log_attempt(&state, false) {
+            let _ = self.capture_attempt_log(&docker, &state, &attempt);
         }
         self.run(
             &docker,
@@ -217,7 +240,7 @@ impl DevEnv {
                     "only the combined last log is available after shutdown",
                 ));
             }
-            return crate::io::read_bounded(File::open(self.root.join("last.log"))?, CAP as u64);
+            return self.stopped_log(&state);
         }
         self.check_document(&state)?;
         let mut args = vec!["logs", "--no-color", "--tail", "50"];
@@ -230,6 +253,85 @@ impl DevEnv {
             &args,
             Duration::from_secs(10),
         )
+    }
+
+    fn recorded_log_attempt(&self) -> io::Result<Option<LogAttempt>> {
+        let file = match crate::io::open_regular_nofollow(&self.root.join("log-attempt.json")) {
+            Ok(file) => file,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let row = crate::io::read_bounded(file, 512)?;
+        serde_json::from_slice::<LogAttempt>(&row)
+            .map(Some)
+            .map_err(io::Error::other)
+    }
+
+    fn ensure_log_attempt(&self, state: &State, new: bool) -> io::Result<LogAttempt> {
+        if !new {
+            if let Some(current) = self
+                .recorded_log_attempt()?
+                .filter(|row| row.belongs_to(state))
+            {
+                return Ok(current);
+            }
+        }
+        let attempt = LogAttempt {
+            project: state.project,
+            identity: state.identity.clone(),
+            id: Uuid::new_v4(),
+        };
+        self.write(
+            "log-attempt.json",
+            &serde_json::to_vec(&attempt).map_err(io::Error::other)?,
+        )?;
+        Ok(attempt)
+    }
+
+    fn capture_attempt_log(
+        &self,
+        docker: &Docker,
+        state: &State,
+        attempt: &LogAttempt,
+    ) -> io::Result<()> {
+        if !attempt.belongs_to(state) {
+            return Err(invalid(
+                "development log attempt is for a different environment",
+            ));
+        }
+        let logs = self.run(
+            docker,
+            state,
+            &["logs", "--no-color", "--tail", "50"],
+            Duration::from_secs(10),
+        )?;
+        self.write("last-capture.log", &framed_log(attempt.id, &logs))?;
+        // Retain the previous plain-file interface for older readers.
+        let _ = self.write("last.log", &logs);
+        Ok(())
+    }
+
+    fn stopped_log(&self, state: &State) -> io::Result<Vec<u8>> {
+        let Some(attempt) = self.recorded_log_attempt()? else {
+            let legacy = crate::io::open_regular_nofollow(&self.root.join("last.log"))?;
+            return crate::io::read_bounded(legacy, CAP as u64);
+        };
+        if !attempt.belongs_to(state) {
+            return Err(invalid(
+                "no saved logs match the current development attempt",
+            ));
+        }
+        let file = match crate::io::open_regular_nofollow(&self.root.join("last-capture.log")) {
+            Ok(file) => file,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                return Err(invalid(
+                    "no saved logs match the current development attempt",
+                ));
+            }
+            Err(e) => return Err(e),
+        };
+        let bytes = crate::io::read_bounded(file, CAP as u64)?;
+        checked_log_frame(attempt.id, &bytes).map(<[u8]>::to_vec)
     }
 
     pub fn port(&self, service: &str, target: u16) -> io::Result<String> {
@@ -491,6 +593,28 @@ impl DevEnv {
     }
 }
 
+fn framed_log(attempt: Uuid, bytes: &[u8]) -> Vec<u8> {
+    let tail = &bytes[bytes.len().saturating_sub(CAP - LOG_HEADER)..];
+    let mut framed = Vec::with_capacity(LOG_HEADER + tail.len());
+    framed.extend_from_slice(LOG_MAGIC);
+    framed.extend_from_slice(attempt.as_bytes());
+    framed.extend_from_slice(tail);
+    framed
+}
+
+fn checked_log_frame(attempt: Uuid, bytes: &[u8]) -> io::Result<&[u8]> {
+    if bytes.len() < LOG_HEADER
+        || bytes.len() > CAP
+        || !bytes.starts_with(LOG_MAGIC)
+        || &bytes[LOG_MAGIC.len()..LOG_HEADER] != attempt.as_bytes()
+    {
+        return Err(invalid(
+            "no saved logs match the current development attempt",
+        ));
+    }
+    Ok(&bytes[LOG_HEADER..])
+}
+
 fn summary(state: &State, services: Vec<Value>) -> DevStatus {
     let desired = match state.phase {
         Phase::Starting => "starting",
@@ -590,4 +714,58 @@ impl Drop for Process {
 }
 fn invalid(s: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, s)
+}
+
+#[cfg(test)]
+mod log_attempt_tests {
+    use super::*;
+
+    #[test]
+    fn stopped_log_never_returns_a_different_attempts_saved_output() {
+        let folder = tempfile::tempdir().unwrap();
+        let env = DevEnv::open(folder.path(), "fixture", true).unwrap();
+        let spec = DevSpec::parse(&format!(
+            "schema=1\n[services.app]\nimage='busybox@sha256:{}'\nargv=['/bin/true']\n",
+            "a".repeat(64),
+        ))
+        .unwrap();
+        let state = State {
+            project: Uuid::new_v4(),
+            identity: spec.identity().unwrap().to_string(),
+            spec,
+            phase: Phase::Stopped,
+        };
+        env.write("last.log", b"legacy output").unwrap();
+        assert_eq!(env.stopped_log(&state).unwrap(), b"legacy output");
+        let first = env.ensure_log_attempt(&state, true).unwrap();
+        assert_eq!(env.ensure_log_attempt(&state, false).unwrap().id, first.id);
+        env.write("last-capture.log", &framed_log(first.id, b"first attempt"))
+            .unwrap();
+        assert_eq!(env.stopped_log(&state).unwrap(), b"first attempt");
+        let second = env.ensure_log_attempt(&state, true).unwrap();
+        assert_ne!(second.id, first.id);
+        assert!(env.stopped_log(&state).is_err());
+        env.write(
+            "last-capture.log",
+            &framed_log(second.id, b"second attempt"),
+        )
+        .unwrap();
+        assert_eq!(env.stopped_log(&state).unwrap(), b"second attempt");
+        assert_eq!(env.ensure_log_attempt(&state, false).unwrap().id, second.id);
+    }
+
+    #[test]
+    fn captured_log_is_bounded_and_retains_the_tail() {
+        let attempt = Uuid::new_v4();
+        let mut original = vec![7; CAP];
+        original[CAP - 3..].copy_from_slice(b"end");
+        let capture = framed_log(attempt, &original);
+        assert_eq!(capture.len(), CAP);
+        assert_eq!(
+            checked_log_frame(attempt, &capture).unwrap(),
+            &original[LOG_HEADER..]
+        );
+        assert!(checked_log_frame(Uuid::new_v4(), &capture).is_err());
+        assert!(checked_log_frame(attempt, &capture[..LOG_HEADER - 1]).is_err());
+    }
 }
