@@ -104,3 +104,25 @@ The reservations are released before the walk and physical scan, so
 an object published immediately afterward can appear in this list. It
 is unsuitable as an eviction, garbage-collection or removal authority.
 The command neither changes references nor removes any object.
+
+### Named files outside the observed pack catalog
+
+`pool audit` reports apparent file bytes, Unix allocated bytes, and the
+largest ordinary canonically named pack observed outside the captured
+catalog. Symlinks, nonregular entries or failed stats are unavailable;
+noncanonical names still count as ordinary unregistered directory entries
+but not as named pack bytes. This is a stat-only observation, not proof
+that a file is a valid pack. It is never opened, registered, or removed.
+
+A writer can publish a new pack after the catalog is captured; such a
+pack can legitimately appear in the observation until the next audit.
+No reclaimable estimate or retirement authority follows from these fields.
+
+An ext4 CLI fixture copied real raw/compact packs from an independent
+disposable pool. Across six interleaved pairs per shallow/deep mode the
+new fields matched both files exactly (20,055,341 apparent and 20,062,208
+allocated bytes); prior fields and file hashes were unchanged. The real
+pack was never made available through the recipient catalog. This is
+diagnostic coverage, not a latency claim. See the
+[raw rows](../../research/storage/PACKED_UNLISTED_OBSERVATION_EXT4.csv)
+and `python3 scripts/packed-unlisted-observation-holdout.py BASE TRIAL ASSET SCRATCH`.

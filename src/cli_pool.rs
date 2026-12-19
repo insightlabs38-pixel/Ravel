@@ -129,6 +129,34 @@ pub(super) fn run(cli: &crate::Cli, command: &PoolCommand) -> io::Result<()> {
                 packed.retained_packed_only_observed,
                 packed.physical.unregistered_entries
             )?;
+            if let Some(unlisted) = &packed.physical.unlisted_named_packs {
+                writeln!(
+                    out,
+                    "Outside the captured catalog: {} ordinary named pack files, {} file bytes; {} named entries unavailable or nonregular (not a removal estimate).",
+                    unlisted.ordinary_files, unlisted.file_bytes, unlisted.unavailable_entries
+                )?;
+                if let Some(bytes) = unlisted.allocated_bytes {
+                    writeln!(
+                        out,
+                        "Unlisted ordinary named packs: {bytes} allocated bytes."
+                    )?;
+                }
+                if let Some(file) = &unlisted.largest {
+                    if let Some(blocks) = file.allocated_bytes {
+                        writeln!(
+                            out,
+                            "Largest observed unlisted pack: {} ({} allocated bytes, {} file bytes).",
+                            file.name, blocks, file.file_bytes,
+                        )?;
+                    } else {
+                        writeln!(
+                            out,
+                            "Largest observed unlisted pack: {} ({} file bytes).",
+                            file.name, file.file_bytes
+                        )?;
+                    }
+                }
+            }
             if let Some(roles) = &packed.physical.packed_route_roles {
                 writeln!(
                     out,

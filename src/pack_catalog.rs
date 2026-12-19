@@ -735,10 +735,86 @@ pub struct PackedInventory {
     pub catalog_file_bytes: u64,
     pub allocated_committed_and_catalog_bytes: Option<u64>,
     pub unregistered_entries: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unlisted_named_packs: Option<UnlistedNamedPacks>,
     #[serde(skip_serializing_if = "is_zero")]
     pub relocated_blobs: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub packed_route_roles: Option<PackedRouteRoles>,
+}
+
+/// Physical stat observations outside the captured catalog, not pack validity
+/// or permission to retire a file. A publication can race the observation.
+#[derive(Debug, Serialize)]
+pub struct UnlistedNamedPacks {
+    pub ordinary_files: usize,
+    pub unavailable_entries: usize,
+    pub file_bytes: u64,
+    pub allocated_bytes: Option<u64>,
+    pub largest: Option<UnlistedPackFile>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct UnlistedPackFile {
+    pub name: String,
+    pub file_bytes: u64,
+    pub allocated_bytes: Option<u64>,
+}
+
+impl UnlistedPackFile {
+    fn size_for_rank(&self) -> u64 {
+        self.allocated_bytes.unwrap_or(self.file_bytes)
+    }
+}
+
+impl UnlistedNamedPacks {
+    fn new() -> Self {
+        Self {
+            ordinary_files: 0,
+            unavailable_entries: 0,
+            file_bytes: 0,
+            allocated_bytes: cfg!(unix).then_some(0),
+            largest: None,
+        }
+    }
+
+    fn observe(&mut self, directory: &cap_std::fs::Dir, name: &str) -> io::Result<()> {
+        let ordinary = directory
+            .symlink_metadata(name)
+            .ok()
+            .filter(|meta| meta.is_file());
+        let Some(meta) = ordinary else {
+            // Nothing outside the committed catalog authorizes us to
+            // follow a link, open a payload, or claim its actual bytes.
+            self.unavailable_entries += 1;
+            return Ok(());
+        };
+        #[cfg(unix)]
+        let allocated = {
+            use cap_std::fs::MetadataExt;
+            meta.blocks().checked_mul(512)
+        };
+        #[cfg(not(unix))]
+        let allocated = None;
+        self.ordinary_files += 1;
+        self.file_bytes = add_bytes(self.file_bytes, meta.len())?;
+        self.allocated_bytes = self
+            .allocated_bytes
+            .zip(allocated)
+            .and_then(|(a, b)| a.checked_add(b));
+        let size = allocated.unwrap_or(meta.len());
+        if self.largest.as_ref().is_none_or(|current| {
+            size > current.size_for_rank()
+                || (size == current.size_for_rank() && name < current.name.as_str())
+        }) {
+            self.largest = Some(UnlistedPackFile {
+                name: name.to_owned(),
+                file_bytes: meta.len(),
+                allocated_bytes: allocated,
+            });
+        }
+        Ok(())
+    }
 }
 
 /// Exact record spans for one observed locator snapshot, not removal eligibility.
@@ -987,7 +1063,18 @@ fn inventory_with(
             }
             Some(name) if registered.contains(name) => (),
             Some(staging::SHELF) if entry.file_type()?.is_dir() => (),
-            _ => totals.unregistered_entries += 1,
+            observed => {
+                totals.unregistered_entries += 1;
+                if let Some(name) = observed.filter(|name| {
+                    name.strip_suffix(".pack")
+                        .is_some_and(|stem| stem.parse::<ObjectId>().is_ok())
+                }) {
+                    totals
+                        .unlisted_named_packs
+                        .get_or_insert_with(UnlistedNamedPacks::new)
+                        .observe(directory, name)?;
+                }
+            }
         }
     }
     totals.distinct_blobs = snapshot.locators.len();
@@ -1079,22 +1166,78 @@ mod survey_tests {
         let directory =
             cap_std::fs::Dir::open_ambient_dir(&path, cap_std::ambient_authority()).unwrap();
         let retained = [first, second].into_iter().collect();
+        let mut late = None;
         let (at_snapshot, count) = inventory_with(&directory, &path, true, &retained, || {
             // Still in the scan call, but no SQLite read transaction may
             // block this distinct writer from committing its new generation.
-            assert_eq!(pool.attach_blob_pack(&new).unwrap().newly_registered, 1);
+            let admitted = pool.attach_blob_pack(&new).unwrap();
+            assert_eq!(admitted.newly_registered, 1);
+            late = Some(admitted);
         })
         .unwrap();
         assert_eq!(at_snapshot.committed_files, 1);
         assert_eq!(at_snapshot.distinct_blobs, 1);
         assert_eq!(at_snapshot.unregistered_entries, 1);
+        let late = late.unwrap();
+        let unlisted = at_snapshot.unlisted_named_packs.unwrap();
+        assert_eq!(unlisted.ordinary_files, 1);
+        assert_eq!(unlisted.file_bytes, late.bytes);
+        assert_eq!(
+            unlisted.largest.unwrap().name,
+            format!("{}.pack", late.pack)
+        );
         assert_eq!(count, 1);
         let (next, count) = inventory(&directory, &path, true, &retained).unwrap();
         assert_eq!(next.committed_files, 2);
         assert_eq!(next.record_copies, 3);
         assert_eq!(next.distinct_blobs, 2);
         assert_eq!(next.unregistered_entries, 0);
+        assert!(next.unlisted_named_packs.is_none());
         assert_eq!(count, 2);
+    }
+
+    #[test]
+    fn unlisted_named_pack_reports_bytes_without_adopting_or_reading_payloads() {
+        let tmp = tempfile::tempdir().unwrap();
+        let wanted = tmp.path().join("audit");
+        let donor = tmp.path().join("elsewhere");
+        fs::create_dir(&wanted).unwrap();
+        fs::create_dir(&donor).unwrap();
+        let first = LoosePool::open(&wanted).unwrap();
+        let second = LoosePool::open(&donor).unwrap();
+        let bytes = vec![90; (4 << 20) + 13];
+        let blob = second
+            .put_blob(bytes.as_slice(), bytes.len() as u64)
+            .unwrap();
+        let pack = tmp.path().join("trusted-actual.pack");
+        BlobPack::write(&second, vec![blob], &pack).unwrap();
+        let advertised = second.attach_blob_pack(&pack).unwrap();
+        let pack_name = format!("{}.pack", advertised.pack);
+        let path = wanted.join("packs");
+        fs::create_dir_all(&path).unwrap();
+        fs::copy(donor.join("packs").join(&pack_name), path.join(&pack_name)).unwrap();
+        fs::write(path.join("noise.pack"), b"not a canonical filename").unwrap();
+        let unavailable = format!("{}.pack", "f".repeat(64));
+        fs::create_dir(path.join(unavailable)).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&pack, path.join(format!("{}.pack", "a".repeat(64)))).unwrap();
+        let directory =
+            cap_std::fs::Dir::open_ambient_dir(&path, cap_std::ambient_authority()).unwrap();
+        let retained = [blob].into_iter().collect();
+        for deep in [false, true] {
+            let (report, captured) = inventory(&directory, &path, deep, &retained).unwrap();
+            assert_eq!(captured, 0);
+            assert_eq!(report.committed_files, 0);
+            assert_eq!(report.unregistered_entries, 3 + usize::from(cfg!(unix)));
+            let unlisted = report.unlisted_named_packs.unwrap();
+            assert_eq!(unlisted.ordinary_files, 1);
+            assert_eq!(unlisted.unavailable_entries, 1 + usize::from(cfg!(unix)));
+            assert_eq!(unlisted.file_bytes, advertised.bytes);
+            assert_eq!(unlisted.largest.unwrap().name, pack_name);
+        }
+        assert!(first.verify_blob(blob).is_err());
+        assert!(path.join(pack_name).is_file());
+        assert!(!path.join("state.sqlite").exists());
     }
 
     #[test]
