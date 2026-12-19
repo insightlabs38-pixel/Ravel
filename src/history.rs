@@ -142,7 +142,6 @@ impl Repository {
         }
     }
 
-    #[cfg(unix)]
     pub(crate) fn materialize_files(
         &self,
         files: &crate::transition::Files,

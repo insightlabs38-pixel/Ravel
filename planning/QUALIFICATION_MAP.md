@@ -1,0 +1,14 @@
+# Qualification map
+
+Run the locked default test suite and integrated local workflow with `bash scripts/qualify-local.sh` (Unix, Rust 1.85.1, Bash, Python 3, curl). The workflow exercises two repositories, exact Project Snapshot inputs despite dirty working bytes, static and coherent Project routes, and a deep restore after moving both source repositories away.
+
+| Evidence | Observed scope |
+| --- | --- |
+| Hosted portability 50426556512, `3251377` | Linux x86_64/ARM64, macOS and Windows at the clean cherry-pick checkpoint. Windows qualifies read-only replay preview and its other supported core operations, not writable Unix checkout/replay. |
+| Hosted real Docker 50423215251, `1447d39` | Pinned OCI execution, isolation profile, actual cancellation/interruption, exact cached output signing, Compose and single-service backend. Docker was absent on the development computer; this was a separate hosted runner. |
+| Hosted RustFS 50427060741, `3483831` | Native repository/Project transfer, exact conditional writes, multi-batch push/fetch, and independent native clone/restore. This is a real loopback provider fixture, not an AWS or WAN qualification. |
+| Hosted fast CI 50424631043, `0c015be` | The one-command default path completed on a clean hosted checkout, without cancelling independent jobs. |
+
+No public release or submission has been made. The later hosted jobs qualify their own exact commits, not future code. Local `deploy` and `project rollout` are loopback-only. The static multi-service generation path does not imply coordinated dynamic backend rollout. Raw Blob packs are opt-in interchange with no live catalog or reclamation. Sparse export is a fresh subset, not a live sparse checkout. In-place rebase, interactive cherry-pick conflict recovery, production remote partial replication, and final release packaging are still open.
+
+The later combined checkpoint `e844957` passed 154 local all-feature tests, strict lint and format, and the default one-command workflow. Its newer hosted matrix (50427916886) passed Linux and macOS but failed Windows compilation because the CAS-only tree builder unnecessarily had a Unix guard. The follow-up makes that helper portable without enabling writable checkout on Windows. Its new matrix, not the earlier run, must verify offline stack replay there.
