@@ -1,5 +1,34 @@
 # Qualification map
 
+`bash scripts/qualify-local.sh` runs the locked default suite and protected
+local workflow. Use `--full` for all optional features and local tests.
+Docker and RustFS use separate real provider lanes. A green earlier
+checkpoint does not substitute for an exact later build.
+
+| Current evidence | Supported scope |
+| --- | --- |
+| `f287a48` full local | 376 passed, 0 failed, 52 dedicated ignores; 1 MiB CLI stack and protected Project CI/watch, exact rollout and thin restore. |
+| `f287a48` portability 50483814162 | Linux x86-64/ARM64, macOS and Windows passed. Native Windows directly exercised writable workspace relocation cuts and compact/late-corruption Project restore. |
+| `4185fac` real Docker 50484187334 | Pre-start policy read-back, isolated/focused native provider tasks, real cancellation/interruption, Compose and backend; 12 OCI, 2 Dev and 2 Backend passed. Linux loopback provider only. |
+| `57a4bc1` RustFS 50482852143 | Six real-provider cases, including a verified selected segmented Blob and a tiny sparse export without the large sibling payload. Not AWS/WAN qualification. |
+| `19b5ee1` signing 50483658520 | Exact hosted signing lane passed; portable local capsules do not imply public key trust. |
+| Exact private `f287a48` Linux x86-64 full archive | Extracted executable passed protected dogfood and separately moved an independent workspace, then restored compact full and thin backups with originals offline. |
+
+The latest ordinary Windows operations include journaled regular-file
+transitions, merge/replay/reversal and clean staged removal; provider
+execution and special worktree modes have separate boundaries. Sparse
+remote export is a verified fresh subset, not a lazy remote checkout.
+The pack catalog is additive and verifies retained roots; production
+loose retirement and garbage reclamation are not authorized by its
+advisory scans. Local services remain loopback by default. Public release,
+tagging, final submission and broader distribution remain owner-controlled.
+
+## Historical checkpoints
+
+The notes below describe the exact earlier revisions at the time tested.
+Their narrower platform and feature limitations are historical, not a
+substitute for the current evidence above.
+
 Run the locked default test suite and integrated local workflow with `bash scripts/qualify-local.sh` (Unix, Rust 1.85.1, Bash, Python 3, curl). Pass `--full` to compile all optional features and run their local, non-provider tests in the same command. Real Docker and RustFS checks remain separate. The workflow exercises a local Git handoff, two repositories, exact Project Snapshot inputs despite dirty working bytes, static and coherent Project routes, and a deep restore after moving both source repositories away.
 
 | Evidence | Observed scope |

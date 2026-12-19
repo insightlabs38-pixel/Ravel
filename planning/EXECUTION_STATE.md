@@ -1,6 +1,6 @@
 # Ravel execution state
 
-## Checkpoint: 19 December 2026, 11:33 UTC
+## Checkpoint: 19 December 2026, 11:59 UTC
 
 - Code Olympics Endurance. Work began after the official start. Authoritative branch is `develop`; preserve `main` and all prior CI runs. No public tag, release, or submission without owner approval. Judged work ends **21 December 18:00 UTC**.
 - One source writer. Resume from the actual remote head and the first incomplete verified task; never infer completion from local artifacts. Ravel work does not write to ZeroS3.
@@ -16,6 +16,9 @@
 
 ## Latest exact qualification
 
+- `f287a48`: combined Linux 376 passed, 0 failed, 52 dedicated ignores, 1 MiB stack and protected dogfood. Four hosted platforms passed, with native Windows relocation cuts and compact/thin recovery observed. This exact full Linux archive was delivered and independently rechecked after unpacking.
+- `4185fac`: hosted Docker passed 12 OCI, 2 Dev and 2 Backend cases with pre-start task configuration verification. `57a4bc1` passed all six real RustFS cases, including segmented and sparse standalone export.
+
 - `7ad26ff`: 369 passed, 0 failed, 51 dedicated ignores; 1 MiB stack and combined protected CI/watch, deployment and thin restore passed. Coordinated Change Set replay passed a real mid-candidate child cut, exact retry and protected three-component integration without moving member refs. This gate also includes typed Snapshot sets and pipeline DAG merge.
 - `426d25f`: full local gate 362 passed, 0 failed, 51 dedicated ignores; 1 MiB stack and protected workflow including exact thin restore passed. Whole Project full, incremental and bank restores prepare exact final bindings in a private directory. Linux cut, same-path retry, late collision and source-offline materialization passed. All four hosted portability jobs and RustFS passed; native Windows ran the cut/retry/collision tests.
 - `6ed29d0`: fresh wide raw, compact and named native archives restore 4.68→2.33 s, 4.92→2.24 s and 5.30→2.04 s across all 18 paired ext4 trials with independently verified exact histories. Small restores remain serial. See [bounded restore](research/exchange/PARALLEL_RESTORE.md).
@@ -27,7 +30,7 @@
 - `2f0407b`: exact Docker suite confirmed readiness, failed-candidate retention and recovery after killing the published-Snapshot probe; both prior live routes remained intact.
 - `eecf6b8`: 341 passed, 0 failed, 50 dedicated ignores, integrated dogfood and stack; default CI, signing, OCI and all four portability jobs passed. Native Windows ran offline signed-capsule restore with no source runtime. Independent writable Windows workspaces passed in `619197a`.
 - `da30250`: real OCI private workers overlapped, joined exact artifacts, and recovered two active containers after the runner was killed. Focused or replay-only evidence never authorizes publication.
-- Latest delivered private archive is `426d25f`. Its unpacked Linux executable passed protected dogfood and a compact backup round trip for 242 Git commits and 3,221 objects (exact SHA-256 refs and strict fsck). Public release, submission and `main` are still owner-controlled.
+- Latest delivered private archive is `f287a48`. Its unpacked Linux executable passed protected dogfood, writable workspace relocation, and exact full/compact thin Project offline recovery. The preceding `426d25f` also round-tripped all 242 commits and 3,221 objects through exact SHA-256 Git refs. Public release, submission and `main` are still owner-controlled.
 
 ## Next actions
 
