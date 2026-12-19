@@ -263,6 +263,10 @@ fn wide_push_round_trips_multiple_batches_and_exact_incremental_content() {
         0
     );
 
+    let tracking_root = fixture.path().join("tracking");
+    remote.clone_to(&branch, &tracking_root).unwrap();
+    let tracking = Repository::open(&tracking_root).unwrap();
+
     for (i, path) in paths.iter().take(25).enumerate() {
         fs::write(work.join(path), format!("new object {i}")).unwrap();
     }
@@ -285,6 +289,21 @@ fn wide_push_round_trips_multiple_batches_and_exact_incremental_content() {
         27
     );
     assert_eq!(remote.branches().unwrap(), [(branch.clone(), head)]);
+    let inactive = "incoming".parse().unwrap();
+    assert_eq!(
+        remote
+            .fetch(&branch, &tracking, &inactive, Some(base))
+            .unwrap()
+            .objects,
+        27
+    );
+    assert_eq!(tracking.read_branch(&inactive).unwrap(), Some(head));
+    assert_eq!(tracking.read_branch(&branch).unwrap(), Some(base));
+    assert_eq!(
+        fs::read(tracking_root.join("item-000")).unwrap(),
+        b"wide object 0"
+    );
+
     let restored = fixture.path().join("restore");
     remote.clone_to(&branch, &restored).unwrap();
     for path in &paths {
