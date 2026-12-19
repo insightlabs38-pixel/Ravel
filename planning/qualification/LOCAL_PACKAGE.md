@@ -18,6 +18,17 @@ script from that revision rather than expect an unstamped binary to qualify.
 
 ## Current private full build
 
+Exact Linux x86-64 source `ef765274b7d55371ed102cd0a8a64d53d9ac055918475454f0cdfb4e98d94eda`: 10,020,737 bytes; SHA-256
+`2e38338d2e26afe4496add50d5984885d6fbde357ee573b2aa501bfb2df7cf27`. The combined all-feature gate passed **496 tests,
+zero failed**, with 64 dedicated ignores. Strict lint, formatting,
+the 1 MiB CLI stack and the protected Project workflow passed.
+Independently unpacked Linux checks verified detached-source Git import,
+atomic whole and selected Project materialization, exact workspace
+catalogs, and published Change Set queries with the owning repositories
+offline. This is a private build, not a release.
+
+## Earlier private full build: dd9cfe6
+
 Exact Linux x86-64 source `dd9cfe6a66185aa0eaac8802447ec47bb1399468e9f95ccfca33a70a036b12e6`: 10,022,948 bytes; SHA-256
 `1a542f588a74c92becfcf7ea366acecd52084b6fe5659a85508585f0b32e78ee`. The combined all-feature gate passed **492 tests,
 zero failed**, with 64 dedicated ignores. Strict lint, formatting,

@@ -10,9 +10,9 @@ README, install/command guides and demo belong to the release phase.
 
 ## Current checkpoint
 
-- **Known-good package: `dd9cfe6`.** Full Linux: 492 passed, zero failed and
+- **Known-good package: `ef76527`.** Full Linux: 496 passed, zero failed and
   64 dedicated ignores; strict lint, 1 MiB stack and protected Project workflow.
-  Packed clone, observed transfer, Git inspection and guarded repack passed from the extracted CLI.
+  Detached Git, atomic exports, workspace inventory and exact offline Change Set queries passed from the extracted CLI.
   [Exact digest and earlier builds](qualification/LOCAL_PACKAGE.md).
 - **Remote workspace:** verified local/S3 plain Project workspace export
   materializes selected exact pins with optional dependencies; the
@@ -32,9 +32,9 @@ README, install/command guides and demo belong to the release phase.
 
 ## Next
 
-The exact R45 Project bisect freezes named endpoints while verifying every
-Run; managed Changes can be selected in native history queries. Continue original storage lifecycle, portability and backup work without
-starting stretch batches. H60: reassess candidate, real platforms/providers
+The R45 Project bisect freezes named endpoints and verifies each Run.
+Project queries now select exact published Change Set endpoints. Continue
+original storage lifecycle, portability and backup work before stretches. H60: reassess candidate, real platforms/providers
 and defects. H66: aim for verified clean deliverables and accurate judging docs.
 
 Run `bash scripts/qualify-local.sh --full`; use
