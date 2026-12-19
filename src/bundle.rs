@@ -110,6 +110,29 @@ fn restore_with(
             "incremental bundle needs an existing repository with its exact base",
         ));
     }
+    restore_new(
+        into,
+        |target| {
+            let mut receipt = None;
+            let repo = Repository::initialize_bundle_restore(target, None, |repo| {
+                let completed = ingest(repo, reader, source, root, None, count, true)?;
+                publish(repo, &"main".parse().map_err(io::Error::other)?, None, root)?;
+                restore_cut("before-ready");
+                receipt = Some(completed);
+                Ok(())
+            })?;
+            drop(repo);
+            receipt.ok_or_else(|| io::Error::other("bundle restore completed without a receipt"))
+        },
+        before_publish,
+    )
+}
+
+pub(crate) fn restore_new<T>(
+    into: &Path,
+    build: impl FnOnce(&Path) -> io::Result<T>,
+    before_publish: impl FnOnce(),
+) -> io::Result<T> {
     match fs::symlink_metadata(into) {
         Ok(_) => {
             return Err(io::Error::new(
@@ -133,15 +156,7 @@ fn restore_with(
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     let target = into;
     fs::create_dir(target)?;
-    let mut receipt = None;
-    let repo = Repository::initialize_bundle_restore(target, |repo| {
-        let completed = ingest(repo, reader, source, root, None, count, true)?;
-        publish(repo, &"main".parse().map_err(io::Error::other)?, None, root)?;
-        restore_cut("before-ready");
-        receipt = Some(completed);
-        Ok(())
-    })?;
-    drop(repo);
+    let receipt = build(target)?;
     before_publish();
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
@@ -159,7 +174,7 @@ fn restore_with(
     File::open(parent)?.sync_all()?;
     #[cfg(not(unix))]
     let _ = parent;
-    receipt.ok_or_else(|| io::Error::other("bundle restore completed without a receipt"))
+    Ok(receipt)
 }
 
 fn restore_cut(_point: &str) {
@@ -188,10 +203,7 @@ impl Repository {
 }
 type Header = (HashReader<File>, Uuid, ObjectId, Option<ObjectId>, usize);
 fn header(input: &Path) -> io::Result<Header> {
-    if !fs::symlink_metadata(input)?.is_file() {
-        return Err(invalid("bundle input must be an ordinary file"));
-    }
-    let mut reader = HashReader::new(File::open(input)?);
+    let mut reader = HashReader::new(crate::io::open_regular_nofollow(input)?);
     let mut magic = vec![0; MAGIC.len()];
     reader.read_exact(&mut magic)?;
     let incremental = magic == b"RAVEL-BUNDLE\x02";

@@ -1,0 +1,146 @@
+use ravel::{format::Identity, repository::Repository, selector::Revision};
+use std::{fs, path::Path, process::Command};
+
+fn cli(root: &Path, args: &[&str], ok: bool) -> serde_json::Value {
+    let out = Command::new(env!("CARGO_BIN_EXE_ravel"))
+        .args(["--json", "--at"])
+        .arg(root)
+        .arg("bundle")
+        .args(args)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.success(), ok, "{out:?}");
+    if ok {
+        serde_json::from_slice(&out.stdout).unwrap()
+    } else {
+        serde_json::Value::Null
+    }
+}
+
+#[test]
+fn named_repo_backup_preserves_exact_history_tags_and_scope_without_workspace_bytes() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let source = root.join("original");
+    fs::create_dir(&source).unwrap();
+    let repo = Repository::initialize(&source).unwrap();
+    let id = repo.info().id;
+    let branch = "main".parse().unwrap();
+    let side = "feature/portable".parse().unwrap();
+    let who = || Identity {
+        name: b"Exact Author".to_vec(),
+        email: b"author@example.test".to_vec(),
+        seconds: 2,
+        offset_minutes: 0,
+    };
+    let commit = |branch, content: &[u8]| {
+        fs::write(source.join("file"), content).unwrap();
+        repo.stage_files(vec!["file".parse().unwrap()]).unwrap();
+        repo.commit_staged(branch, who(), content.to_vec()).unwrap()
+    };
+    let common = commit(&branch, b"base");
+    repo.compare_and_set_branch(&side, None, common).unwrap();
+    assert!(repo.switch_identical(&side).unwrap());
+    let later = commit(&side, b"feature content");
+    let note = repo
+        .create_tag(
+            &"archive/v1".parse().unwrap(),
+            common,
+            Some((who(), b"exact annotation".to_vec())),
+        )
+        .unwrap();
+    repo.create_tag(&"feature/portable".parse().unwrap(), later, None)
+        .unwrap();
+    fs::write(source.join("staged"), b"not part of a published history").unwrap();
+    repo.stage_files(vec!["staged".parse().unwrap()]).unwrap();
+    fs::write(source.join("file"), b"dirty working file").unwrap();
+    let full = root.join("history.ravel");
+    let encoded = cli(
+        &source,
+        &["write-refs", "--into", full.to_str().unwrap()],
+        true,
+    );
+    let bytes = fs::read(&full).unwrap();
+    let repeated = root.join("repeated.ravel");
+    repo.archive_refs(&repeated).unwrap();
+    assert_eq!(bytes, fs::read(&repeated).unwrap());
+    assert_eq!(encoded["archive"]["repository"], id.to_string());
+    assert_eq!(encoded["archive"]["active_branch"], "feature/portable");
+    assert_eq!(encoded["archive"]["default_branch"], "main");
+    let old_pool = repo.info().pool_id;
+    drop(repo);
+    fs::rename(&source, root.join("source-offline")).unwrap();
+
+    let checked = cli(
+        root,
+        &[
+            "verify-refs",
+            full.to_str().unwrap(),
+            "--scratch",
+            root.to_str().unwrap(),
+        ],
+        true,
+    );
+    assert_eq!(checked["archive"], encoded["archive"]);
+    assert_eq!(checked["verified_in_scratch"], true);
+    let destination = root.join("recovered");
+    let recovered = cli(
+        root,
+        &[
+            "restore-refs",
+            full.to_str().unwrap(),
+            "--into",
+            destination.to_str().unwrap(),
+        ],
+        true,
+    );
+    assert_eq!(recovered["archive"], encoded["archive"]);
+    let repo = Repository::open(&destination).unwrap();
+    assert_eq!(repo.info().id, id);
+    assert_ne!(repo.info().pool_id, old_pool);
+    assert_eq!(repo.info().default_branch, "main");
+    assert_eq!(repo.current_branch().unwrap(), side);
+    assert_eq!(repo.read_branch(&branch).unwrap(), Some(common));
+    assert_eq!(repo.read_branch(&side).unwrap(), Some(later));
+    assert_eq!(repo.inspect_revision(&Revision::Current).unwrap().id, later);
+    let tags = repo.tags().unwrap();
+    assert_eq!(tags[0].name.as_str(), "archive/v1");
+    assert_eq!(tags[0].id, note.id);
+    assert_eq!(
+        tags[0].annotation.as_ref().unwrap().message,
+        b"exact annotation"
+    );
+    assert_eq!(tags[1].name.as_str(), "feature/portable");
+    assert_eq!(tags[1].target, later);
+    assert!(tags[1].annotation.is_none());
+    #[cfg(unix)]
+    {
+        let alias = root.join("linked-archive");
+        std::os::unix::fs::symlink(&full, &alias).unwrap();
+        cli(root, &["verify-refs", alias.to_str().unwrap()], false);
+    }
+    assert_eq!(repo.verify(true).unwrap().staged, 0);
+    assert!(!destination.join("staged").exists());
+    assert!(!destination.join("file").exists());
+
+    let broken = root.join("corrupt.ravel");
+    let mut bytes = bytes;
+    *bytes.last_mut().unwrap() ^= 1;
+    fs::write(&broken, bytes).unwrap();
+    let absent = root.join("must-not-publish");
+    cli(
+        root,
+        &[
+            "restore-refs",
+            broken.to_str().unwrap(),
+            "--into",
+            absent.to_str().unwrap(),
+        ],
+        false,
+    );
+    assert!(Repository::open(&absent).is_err());
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    assert!(!absent.exists());
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    assert!(Repository::initialize(&absent).is_err());
+}

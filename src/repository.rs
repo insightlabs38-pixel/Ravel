@@ -109,9 +109,16 @@ impl Repository {
 
     pub(crate) fn initialize_bundle_restore(
         root: &Path,
+        identity: Option<Uuid>,
         populate: impl FnOnce(&Self) -> io::Result<()>,
     ) -> io::Result<Self> {
-        Self::initialize_at_with(root, None, None, Initialization::BundleRestore, populate)
+        Self::initialize_at_with(
+            root,
+            identity,
+            None,
+            Initialization::BundleRestore,
+            populate,
+        )
     }
 
     fn initialize_at(

@@ -77,6 +77,7 @@ mod project_writable_workspace;
 pub mod refs;
 pub mod replay;
 pub mod repository;
+pub mod repository_archive;
 pub mod restore;
 pub mod run_store;
 #[cfg(feature = "s3")]

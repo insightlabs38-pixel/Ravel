@@ -36,6 +36,23 @@ pub(super) enum BundleCommand {
         #[arg(long, requires = "base")]
         then: Vec<PathBuf>,
     },
+    /// Write the exact named branches and tags to an independent recovery archive.
+    WriteRefs {
+        #[arg(long)]
+        into: PathBuf,
+    },
+    /// Restore an archive's repository identity, branch names and tags.
+    RestoreRefs {
+        input: PathBuf,
+        #[arg(long)]
+        into: PathBuf,
+    },
+    /// Rehearse restoring every archived native ref in disposable scratch.
+    VerifyRefs {
+        input: PathBuf,
+        #[arg(long)]
+        scratch: Option<PathBuf>,
+    },
     /// Restore a native bundle into a fresh repository.
     Restore {
         input: PathBuf,
@@ -44,6 +61,41 @@ pub(super) enum BundleCommand {
     },
 }
 pub(super) fn run(cli: &crate::Cli, command: &BundleCommand) -> io::Result<()> {
+    if let Some((receipt, verified)) = match command {
+        BundleCommand::WriteRefs { into } => {
+            Some((crate::repository_at(cli)?.archive_refs(into)?, false))
+        }
+        BundleCommand::RestoreRefs { input, into } => {
+            Some((ravel::repository_archive::restore_refs(input, into)?, false))
+        }
+        BundleCommand::VerifyRefs { input, scratch } => Some((
+            ravel::repository_archive::verify_refs(input, scratch.as_deref())?,
+            true,
+        )),
+        _ => None,
+    } {
+        let mut out = io::stdout().lock();
+        return if cli.json {
+            writeln!(
+                out,
+                "{}",
+                json!({"schema":1,"archive":receipt,"verified_in_scratch":verified})
+            )
+        } else {
+            writeln!(
+                out,
+                "Repository {}: {} named refs, {} verified objects{}.",
+                receipt.repository,
+                receipt.refs.len(),
+                receipt.objects,
+                if verified {
+                    " checked in disposable scratch"
+                } else {
+                    ""
+                }
+            )
+        };
+    }
     if let BundleCommand::Verify {
         input,
         scratch,
@@ -86,6 +138,9 @@ pub(super) fn run(cli: &crate::Cli, command: &BundleCommand) -> io::Result<()> {
             branch,
             expect_base,
         } => crate::repository_at(cli)?.receive_bundle(input, branch, *expect_base)?,
+        BundleCommand::WriteRefs { .. }
+        | BundleCommand::RestoreRefs { .. }
+        | BundleCommand::VerifyRefs { .. } => unreachable!(),
         BundleCommand::Restore { input, into } => ravel::bundle::restore(input, into)?,
         BundleCommand::Verify { input, scratch, .. } => {
             ravel::backup_verify::verify_repository_archive(input, scratch.as_deref())?

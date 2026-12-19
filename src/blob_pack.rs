@@ -6,13 +6,6 @@ use crate::{
     repository::Repository,
     selector::Revision,
 };
-use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt};
-#[cfg(unix)]
-use cap_std::fs::OpenOptionsExt;
-use cap_std::{
-    ambient_authority,
-    fs::{Dir, OpenOptions},
-};
 use serde::Serialize;
 use std::{
     collections::BTreeSet,
@@ -680,23 +673,7 @@ fn read<const N: usize>(file: &mut impl Read) -> io::Result<[u8; N]> {
 }
 
 pub(crate) fn open_pack_file(path: &Path) -> io::Result<File> {
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let dir = Dir::open_ambient_dir(parent, ambient_authority())?;
-    let name = path
-        .file_name()
-        .ok_or_else(|| io::Error::other("missing Blob pack filename"))?;
-    let mut opts = OpenOptions::new();
-    opts.read(true).follow(FollowSymlinks::No);
-    #[cfg(unix)]
-    opts.custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32);
-    let file = dir.open_with(name, &opts)?.into_std();
-    if !file.metadata()?.is_file() {
-        return invalid("Blob pack is not a regular file");
-    }
-    Ok(file)
+    crate::io::open_regular_nofollow(path)
 }
 
 fn read_header(file: &mut impl Read, limit: usize) -> io::Result<(PackEncoding, usize)> {
