@@ -18,6 +18,8 @@ use std::{
 use uuid::Uuid;
 
 pub(crate) mod compact;
+mod packed_restore;
+pub use packed_restore::{PackedRestoreReceipt, restore_packed};
 
 const MAGIC: &[u8] = b"RAVEL-BUNDLE\x01";
 const MAX_COUNT: usize = 1_000_000;
@@ -529,12 +531,7 @@ fn ingest(
             &mut total,
         )?
     };
-    let expected = reader.hash.finalize();
-    let footer = read::<32>(&mut reader.source)?;
-    let mut trailing = [0];
-    if expected.as_bytes() != &footer || reader.source.read(&mut trailing)? != 0 {
-        return Err(invalid("bundle checksum mismatch or trailing bytes"));
-    }
+    finish_archive(reader)?;
     if let Some(base) = base {
         if repo.commit_merge_bases(base, root)?.as_slice() != [base] || base == root {
             return Err(invalid("bundle target does not extend its declared base"));
@@ -553,6 +550,16 @@ fn ingest(
         payload_bytes: total,
     })
 }
+fn finish_archive(mut reader: HashReader<impl Read>) -> io::Result<()> {
+    let expected = reader.hash.finalize();
+    let footer = read::<32>(&mut reader.source)?;
+    let mut trailing = [0];
+    if expected.as_bytes() != &footer || reader.source.read(&mut trailing)? != 0 {
+        return Err(invalid("bundle checksum mismatch or trailing bytes"));
+    }
+    Ok(())
+}
+
 pub(crate) fn write_records(
     repo: &Repository,
     objects: &BTreeMap<ObjectId, Kind>,

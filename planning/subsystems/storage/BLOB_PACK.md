@@ -58,7 +58,7 @@ In eight interleaved production-library trials on ext4, production v2 reduced 24
 
 `ravel pack attach PATH` copies one raw or compact Blob pack to the selected repository's native pool (including a bound shared pool). It verifies every record and derives the immutable filename before publication, then atomically admits the exact Blob locator in SQLite. A crash before that transaction can leave an unindexed immutable pack but no partial catalog. Attaching the same verified bytes resumes that interrupted installation. Ordinary reads prefer a present loose file, fall back only for an absent Blob, and still verify the full logical ID. Damage in the selected loose or registered packed representation is not hidden by duplicates. An older live reader keeps its open handle while new packs are added. Neither refs nor any loose records are changed.
 
-Shared pool inventories report loose-file counts and a separate committed packed census; unseen-object estimates are still suppressed when packs exist. Until globally frozen roots, relocation, and legacy-reader fencing are qualified, there is no retirement, reclamation, or production packed-only ref command. Pack-only storage in the holdout is a **disposable fixture**, not a user migration recommendation.
+Shared pool inventories report loose-file counts and a separate committed packed census; unseen-object estimates are still suppressed when packs exist. Globally frozen roots and live migration authority are not qualified; there is no retirement or reclamation command for an existing pool. Pack-only storage in the original holdout is a **disposable fixture**, not a user migration recommendation. Fresh, independently restored repositories have a separate fenced publication path below.
 
 In four alternating optimized ext4 CLI trials on three retained Ravel source histories, the disposable packed-only pool used **4.92→3.76 MB** including catalog and ordinary metadata (23% less). Adding 512 noisy small records and four high-entropy 4 MiB objects gave **24.13→20.81 MB** (14% less). Every deep-verification receipt, full exported bundle byte hash, and materialized tree matched. Source-history medians were **8.6→8.3 ms** for deep verification and **19.6→17.7 ms** for bundle writing, but each won only two of four pairs; mixed and materialization timings varied too. No general speed or cold-cache win is claimed. [Raw CLI trials](../../research/storage/LIVE_PACK_RESULTS.csv); reproduce with `scripts/live-pack-holdout.py RAVEL GIT_ROOT EXT4_SCRATCH`.
 
@@ -123,3 +123,31 @@ here. The reported byte counts are file lengths, not an allocated-space
 estimate. Cleanup can be retried after a partial filesystem error. Only
 disposable fixtures are used for process cuts and staged-file deletion;
 this is not a power-loss or general reclamation claim.
+
+## Fresh packed receivers
+
+`ravel bundle restore FULL --into NEW_DIRECTORY --packed` verifies the
+complete full bundle and builds a compact Blob pack inside private staging.
+The receiver itself gets only ordinary Commit/Tree metadata and the checked
+pack catalog. It deep-verifies its entire exact history with its own catalog
+before publishing the main ref, readiness and then the directory.
+No existing repository, archives, shared pool, or prior loose copies are
+edited. Incremental bundles and bundles with no Blob are refused by this
+explicit layout. Standard restore remains the default.
+
+The new repository has a v17 compatibility floor before it can be opened.
+A distinct exact prior v16 executable opened the ordinary restore but
+refused both verification and attempted staging on the fresh packed
+receiver; the new executable confirmed its metadata and index were
+unchanged. Existing repositories are not bumped merely by opening them.
+New local writes can add loose records; re-exporting a mixed repository as
+an ordinary full bundle permits rehydrating the complete exact history.
+
+Real subprocess exits after pack attachment, after the fence/ref but before
+readiness, and before directory publication left no visible destination.
+Fresh retry passed. A process loss can leave an abandoned private temporary
+directory beside the destination; this is not an automatic cleanup or a
+power-loss claim. Temporary storage includes the privately unpacked archive
+and a candidate pack before publication. The method does not fence old
+processes already using an existing repository and is not an in-place
+retirement procedure.

@@ -17,6 +17,7 @@ on:
       - 'src/repository_archive.rs'
       - 'tests/repository_archive.rs'
       - 'tests/bundle.rs'
+      - 'tests/packed_restore.rs'
       - 'src/project_writable_workspace.rs'
       - 'src/project_writable_workspace/**'
       - 'src/snapshots.rs'

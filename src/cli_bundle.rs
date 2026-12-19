@@ -64,9 +64,37 @@ pub(super) enum BundleCommand {
         input: PathBuf,
         #[arg(long)]
         into: PathBuf,
+        /// Publish a fresh verified repository with packed-only restored Blob records.
+        #[arg(long)]
+        packed: bool,
     },
 }
 pub(super) fn run(cli: &crate::Cli, command: &BundleCommand) -> io::Result<()> {
+    if let BundleCommand::Restore {
+        input,
+        into,
+        packed: true,
+    } = command
+    {
+        let receipt = ravel::bundle::restore_packed(input, into)?;
+        let mut out = io::stdout().lock();
+        return if cli.json {
+            writeln!(
+                out,
+                "{}",
+                json!({
+                    "schema":1, "bundle":receipt.bundle, "pack":receipt.pack,
+                    "minimum_repository_schema":receipt.minimum_repository_schema,
+                })
+            )
+        } else {
+            writeln!(
+                out,
+                "{}: restored {} objects with {} Blob records in a verified pack.",
+                receipt.bundle.commit, receipt.bundle.objects, receipt.pack.entries
+            )
+        };
+    }
     if let Some((receipt, verified)) = match command {
         BundleCommand::WriteRefs { into, compact } => {
             let repo = crate::repository_at(cli)?;
@@ -163,7 +191,7 @@ pub(super) fn run(cli: &crate::Cli, command: &BundleCommand) -> io::Result<()> {
         BundleCommand::WriteRefs { .. }
         | BundleCommand::RestoreRefs { .. }
         | BundleCommand::VerifyRefs { .. } => unreachable!(),
-        BundleCommand::Restore { input, into } => ravel::bundle::restore(input, into)?,
+        BundleCommand::Restore { input, into, .. } => ravel::bundle::restore(input, into)?,
         BundleCommand::Verify { input, scratch, .. } => {
             ravel::backup_verify::verify_repository_archive(input, scratch.as_deref())?
         }
