@@ -75,3 +75,17 @@ real 10 MB archive twice and seven additional bytes. Both reported
 20,152,513 logical bytes, 10,076,260 unique payload bytes, two observed
 files and 10,088,448 allocated bytes. Reproduce with
 `python3 scripts/run-artifact-usage-holdout.py RAVEL OPAQUE_SAMPLE SCRATCH`.
+
+A [native fan-out/fan-in proof](../../research/ci/DAG_ARTIFACT_FOOTPRINT.json)
+captured the same 10 MB archive in independent producers and joined both
+outputs. A warm rerun and a disjoint source edit each reused all three
+tasks with separate Run receipts and no growth in the two retained
+payload files (30,244,864 allocated bytes). Changing one producer's
+input reran it and the dependent join, reused the other producer, and
+left four retained files (60,489,728 allocated bytes). The revised
+Run's own observed allocation was only 40,329,216 bytes: the rest
+belongs to the union of recorded outputs, not to that Run alone.
+The first and revised joins were materialized and verified byte-for-byte.
+This is storage and provenance evidence, not a timing comparison or
+retention permission. Reproduce with
+`python3 scripts/artifact-cache-footprint-holdout.py RAVEL OPAQUE_SAMPLE SCRATCH`.
