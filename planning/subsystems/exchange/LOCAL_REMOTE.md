@@ -120,3 +120,21 @@ bounded metadata workers took the packed clone from 4.003 to
 comparisons favored the packed path with workers. The tiny control
 was slower and larger than ordinary cloning. Exact older v16
 refused both reading and staging on the new packed receiver.
+
+### Bind a standalone restore to its observed Commit
+
+`ravel remote list PATH` reports the named standalone Commit heads.
+Use that exact ID with `--expect-head COMMIT` on ordinary or packed
+`remote clone` or on `remote export-paths`. If the named ref has
+advanced before it is observed, the operation refuses before reading
+its bodies or creating a destination. It never silently selects the
+old Commit. With or without the guard, subsequent work uses the one
+Commit observed for that invocation. Project selections use their
+separate `--expect-snapshot` guard.
+
+The [independent moving-head receipt](../../research/exchange/STANDALONE_REMOTE_EXPECT_HEAD.json)
+used a real 355-commit Git-derived source. With the current payload
+temporarily unavailable, an older expectation refused ordinary,
+packed and sparse reads without a destination or stage. Restoring
+the same payload let all three exact-head requests verify independently
+across 356 native commits.

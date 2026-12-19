@@ -1000,7 +1000,17 @@ impl S3Remote {
         Ok(downloaded)
     }
     pub fn clone_to(&self, branch: &BranchName, into: &Path) -> io::Result<BundleReceipt> {
-        Ok(self.clone_to_with_stage(branch, into, None)?.0)
+        self.clone_to_at(branch, None, into)
+    }
+
+    /// Clone only the optionally pinned Commit observed on the named ref.
+    pub fn clone_to_at(
+        &self,
+        branch: &BranchName,
+        expected: Option<ObjectId>,
+        into: &Path,
+    ) -> io::Result<BundleReceipt> {
+        Ok(self.clone_to_with_stage(branch, expected, into, None)?.0)
     }
 
     /// Reuse only independently checked segmented parts from the exact
@@ -1011,7 +1021,18 @@ impl S3Remote {
         into: &Path,
         stage: &Path,
     ) -> io::Result<(BundleReceipt, ResumePartStats)> {
-        let (receipt, stats) = self.clone_to_with_stage(branch, into, Some(stage))?;
+        self.clone_to_resuming_at(branch, None, into, stage)
+    }
+
+    /// Refuse a stale expected Commit before opening any recovery state.
+    pub fn clone_to_resuming_at(
+        &self,
+        branch: &BranchName,
+        expected: Option<ObjectId>,
+        into: &Path,
+        stage: &Path,
+    ) -> io::Result<(BundleReceipt, ResumePartStats)> {
+        let (receipt, stats) = self.clone_to_with_stage(branch, expected, into, Some(stage))?;
         Ok((
             receipt,
             stats.ok_or_else(|| invalid("repository clone lost its resume stage"))?,
@@ -1021,6 +1042,7 @@ impl S3Remote {
     fn clone_to_with_stage(
         &self,
         branch: &BranchName,
+        expected: Option<ObjectId>,
         into: &Path,
         resume: Option<&Path>,
     ) -> io::Result<(BundleReceipt, Option<ResumePartStats>)> {
@@ -1029,6 +1051,7 @@ impl S3Remote {
             require_independent_paths(into, stage)?;
         }
         let tip = self.tip(branch)?;
+        crate::local_remote::require_remote_commit(tip.head, expected)?;
         let scratch = crate::local_remote::clone_stage(into)?;
         let stage = resume
             .map(|path| {

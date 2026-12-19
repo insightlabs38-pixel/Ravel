@@ -131,6 +131,9 @@ pub(super) enum RemoteCommand {
         path: PathBuf,
         #[arg(long, default_value = "main")]
         branch: BranchName,
+        /// Refuse if the named ref no longer points to this exact Commit.
+        #[arg(long)]
+        expect_head: Option<ObjectId>,
         #[arg(long)]
         into: PathBuf,
         /// Publish a fresh packed layout that requires the packed repository reader.
@@ -142,6 +145,9 @@ pub(super) enum RemoteCommand {
         path: PathBuf,
         #[arg(long, default_value = "main")]
         branch: BranchName,
+        /// Refuse if the named ref no longer points to this exact Commit.
+        #[arg(long)]
+        expect_head: Option<ObjectId>,
         #[arg(long = "select", required = true)]
         paths: Vec<ravel::path::RepoPath>,
         #[arg(long)]
@@ -295,25 +301,27 @@ pub(super) fn run(cli: &crate::Cli, c: &RemoteCommand) -> io::Result<()> {
         RemoteCommand::Clone {
             path,
             branch,
+            expect_head,
             into,
             packed,
         } => {
             let remote = LocalRemote::open(path)?;
             if *packed {
-                let packed = remote.clone_to_packed(branch, into)?;
+                let packed = remote.clone_to_packed_at(branch, *expect_head, into)?;
                 json!({"schema":1,"transfer":packed.bundle,"pack":packed.pack,
                     "minimum_repository_schema":packed.minimum_repository_schema})
             } else {
-                json!({"schema":1,"transfer":remote.clone_to(branch,into)?})
+                json!({"schema":1,"transfer":remote.clone_to_at(branch,*expect_head,into)?})
             }
         }
         RemoteCommand::ExportPaths {
             path,
             branch,
+            expect_head,
             paths,
             into,
         } => {
-            json!({"schema":1,"export":LocalRemote::open(path)?.export_paths(branch,paths,into)?})
+            json!({"schema":1,"export":LocalRemote::open(path)?.export_paths_at(branch,paths,*expect_head,into)?})
         }
         RemoteCommand::Pull { path, branch } => {
             #[cfg(unix)]
@@ -538,6 +546,9 @@ enum S3Command {
     Clone {
         #[arg(long, default_value = "main")]
         branch: BranchName,
+        /// Refuse if the named ref no longer points to this exact Commit.
+        #[arg(long)]
+        expect_head: Option<ObjectId>,
         #[arg(long)]
         into: PathBuf,
         /// Save checked large-Blob parts in a private exact-ref Unix directory.
@@ -548,6 +559,9 @@ enum S3Command {
     ExportPaths {
         #[arg(long, default_value = "main")]
         branch: BranchName,
+        /// Refuse if the named ref no longer points to this exact Commit.
+        #[arg(long)]
+        expect_head: Option<ObjectId>,
         #[arg(long = "select", required = true)]
         paths: Vec<ravel::path::RepoPath>,
         #[arg(long)]
@@ -707,22 +721,25 @@ fn s3(cli: &crate::Cli, args: &S3Args) -> io::Result<serde_json::Value> {
         }
         S3Command::Clone {
             branch,
+            expect_head,
             into,
             resume_dir,
         } => {
             if let Some(stage) = resume_dir {
-                let (transfer, stats) = remote.clone_to_resuming(branch, into, stage)?;
+                let (transfer, stats) =
+                    remote.clone_to_resuming_at(branch, *expect_head, into, stage)?;
                 json!({"schema":1,"transfer":transfer,"resume_parts":stats})
             } else {
-                json!({"schema":1, "transfer":remote.clone_to(branch,into)?})
+                json!({"schema":1, "transfer":remote.clone_to_at(branch,*expect_head,into)?})
             }
         }
         S3Command::ExportPaths {
             branch,
+            expect_head,
             paths,
             into,
         } => {
-            let (export, bytes) = remote.export_paths(branch, paths, into)?;
+            let (export, bytes) = remote.export_paths_at(branch, paths, *expect_head, into)?;
             json!({"schema":1,"export":export,"native_bytes_read":bytes})
         }
         S3Command::Pull { branch } => {

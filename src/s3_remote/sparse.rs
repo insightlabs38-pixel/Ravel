@@ -19,7 +19,19 @@ impl S3Remote {
         paths: &[RepoPath],
         into: &Path,
     ) -> io::Result<(Materialized, u64)> {
+        self.export_paths_at(branch, paths, None, into)
+    }
+
+    /// Export paths only from the optional exact Commit observed on the ref.
+    pub fn export_paths_at(
+        &self,
+        branch: &BranchName,
+        paths: &[RepoPath],
+        expected: Option<ObjectId>,
+        into: &Path,
+    ) -> io::Result<(Materialized, u64)> {
         let tip = self.tip(branch)?;
+        crate::local_remote::require_remote_commit(tip.head, expected)?;
         let transferred = Cell::new(0);
         let objects = Cell::new(0);
         let output = bundle::restore_new(

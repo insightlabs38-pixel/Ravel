@@ -357,3 +357,14 @@ Run `python3 scripts/s3-project-validate-once-holdout.py OLD NEW RIPGREP_BARE SC
 against a disposable provider. Executable SHA-256:
 `13e94c569c9a0a641b483ef658295299680a05419e8f7554f820c80e70b50e65` and
 `f1e262094a7a1c972a78f7f95b6ab13bcff5688ff896c464119a0ac4e43f8267`.
+
+### Bind standalone clone, resume or sparse export to an exact head
+
+Use the exact Commit reported by standalone `remote s3 list` as
+`--expect-head COMMIT` on `remote s3 clone` or `remote s3 export-paths`.
+An already moved ref refuses before fetching payloads or creating
+a destination. For clone with `--resume-dir`, a mismatch also refuses
+before opening that directory. The normal independent resume
+validation still pins its exact observed ref generation and checks
+every retained part; a matching Commit is not permission to reuse
+an unrelated stage. The default without the flag is unchanged.

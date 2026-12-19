@@ -1232,8 +1232,24 @@ fn segmented_standalone_blob_transfers_only_one_edited_part_on_real_provider() {
     assert!(old_repo.verify(true).is_ok());
     drop(old_repo);
     fs::remove_dir_all(old).unwrap(); // Owned disposable test clone.
+    let refused = t.path().join("old-head-destination");
+    let untouched_stage = t.path().join("unopened-stale-stage");
+    for failure in [
+        remote
+            .clone_to_at(&branch, Some(base), &refused)
+            .unwrap_err(),
+        remote
+            .clone_to_resuming_at(&branch, Some(base), &refused, &untouched_stage)
+            .unwrap_err(),
+        remote
+            .export_paths_at(&branch, &["payload".parse().unwrap()], Some(base), &refused)
+            .unwrap_err(),
+    ] {
+        assert_eq!(failure.kind(), std::io::ErrorKind::WouldBlock);
+    }
+    assert!(!refused.exists() && !untouched_stage.exists());
     let restored = t.path().join("latest");
-    remote.clone_to(&branch, &restored).unwrap();
+    remote.clone_to_at(&branch, Some(next), &restored).unwrap();
     assert_same(&restored.join("payload"), &payload);
     assert!(Repository::open(&restored).unwrap().verify(true).is_ok());
     fs::remove_dir_all(restored).unwrap(); // Owned disposable test clone.
@@ -1265,6 +1281,8 @@ fn segmented_standalone_blob_transfers_only_one_edited_part_on_real_provider() {
             "--prefix",
             &prefix,
             "export-paths",
+            "--expect-head",
+            &leaf.to_string(),
             "--select",
             "small",
             "--into",

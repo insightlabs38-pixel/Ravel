@@ -128,17 +128,30 @@ impl LocalRemote {
         paths: &[RepoPath],
         into: &Path,
     ) -> io::Result<Materialized> {
-        self.export_paths_with(branch, paths, into, || {})
+        self.export_paths_at(branch, paths, None, into)
+    }
+
+    /// Read paths only from the optional exact Commit observed on the named ref.
+    pub fn export_paths_at(
+        &self,
+        branch: &BranchName,
+        paths: &[RepoPath],
+        expected: Option<ObjectId>,
+        into: &Path,
+    ) -> io::Result<Materialized> {
+        self.export_paths_with(branch, paths, expected, into, || {})
     }
 
     fn export_paths_with(
         &self,
         branch: &BranchName,
         paths: &[RepoPath],
+        expected: Option<ObjectId>,
         into: &Path,
         before_publish: impl FnOnce(),
     ) -> io::Result<Materialized> {
         let tip = self.tip(branch)?;
+        require_remote_commit(tip, expected)?;
         bundle::restore_new(
             into,
             |private| self.store.materialize_private_paths(tip, paths, private),
@@ -147,7 +160,17 @@ impl LocalRemote {
     }
 
     pub fn clone_to(&self, branch: &BranchName, into: &Path) -> io::Result<BundleReceipt> {
-        self.clone_with(branch, into, || {}, || {})
+        self.clone_to_at(branch, None, into)
+    }
+
+    /// Clone the exact Commit observed on the ref, refusing a stale expectation.
+    pub fn clone_to_at(
+        &self,
+        branch: &BranchName,
+        expected: Option<ObjectId>,
+        into: &Path,
+    ) -> io::Result<BundleReceipt> {
+        self.clone_with(branch, expected, into, || {}, || {})
     }
 
     /// Construct an independent packed working clone; no source pool or ref
@@ -157,12 +180,24 @@ impl LocalRemote {
         branch: &BranchName,
         into: &Path,
     ) -> io::Result<bundle::PackedRestoreReceipt> {
+        self.clone_to_packed_at(branch, None, into)
+    }
+
+    /// Publish a packed clone only for the optional exact Commit expectation.
+    pub fn clone_to_packed_at(
+        &self,
+        branch: &BranchName,
+        expected: Option<ObjectId>,
+        into: &Path,
+    ) -> io::Result<bundle::PackedRestoreReceipt> {
         if !cfg!(any(target_os = "linux", target_os = "macos", windows)) {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "packed clone requires atomic new-directory publication",
             ));
         }
+        let tip = self.tip(branch)?;
+        require_remote_commit(tip, expected)?;
         match fs::symlink_metadata(into) {
             Ok(_) => {
                 return Err(io::Error::new(
@@ -173,7 +208,6 @@ impl LocalRemote {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error),
         }
-        let tip = self.tip(branch)?;
         let scratch = clone_stage(into)?;
         let native = scratch.path().join("native");
         fs::create_dir(&native)?;
@@ -194,11 +228,13 @@ impl LocalRemote {
     fn clone_with(
         &self,
         branch: &BranchName,
+        expected: Option<ObjectId>,
         into: &Path,
         before_ref: impl FnOnce(),
         before_visible: impl FnOnce(),
     ) -> io::Result<BundleReceipt> {
         let tip = self.tip(branch)?;
+        require_remote_commit(tip, expected)?;
         let scratch = clone_stage(into)?;
         let native = scratch.path().join("native");
         fs::create_dir(&native)?;
@@ -369,6 +405,19 @@ impl LocalRemote {
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "remote branch does not exist"))
     }
 }
+pub(crate) fn require_remote_commit(
+    actual: ObjectId,
+    expected: Option<ObjectId>,
+) -> io::Result<()> {
+    if let Some(expected) = expected.filter(|expected| *expected != actual) {
+        return Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            format!("remote repository ref points to Commit {actual}, expected {expected}"),
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn clone_stage(into: &Path) -> io::Result<tempfile::TempDir> {
     tempfile::Builder::new()
         .prefix(".ravel-clone-")
@@ -477,7 +526,7 @@ mod transfer_interruption_tests {
         let repo = Repository::initialize(&path).unwrap();
         let previous = b"older content";
         let omitted = b"irrelevant sibling";
-        commit(&repo, "keep", previous);
+        let earlier = commit(&repo, "keep", previous);
         commit(&repo, "omitted", omitted);
         let head = commit(&repo, "keep", b"exact selected content");
         let main = "main".parse().unwrap();
@@ -496,6 +545,22 @@ mod transfer_interruption_tests {
             )
             .unwrap();
         }
+        let stale = t.path().join("refused-old-head");
+        let missing_path = vec!["omitted".parse().unwrap()];
+        for failure in [
+            remote
+                .clone_to_at(&main, Some(earlier), &stale)
+                .unwrap_err(),
+            remote
+                .clone_to_packed_at(&main, Some(earlier), &stale)
+                .unwrap_err(),
+            remote
+                .export_paths_at(&main, &missing_path, Some(earlier), &stale)
+                .unwrap_err(),
+        ] {
+            assert_eq!(failure.kind(), io::ErrorKind::WouldBlock);
+        }
+        assert!(!stale.exists());
         let output = t.path().join("output");
         let cut = Command::new(std::env::current_exe().unwrap())
             .args([
@@ -510,10 +575,11 @@ mod transfer_interruption_tests {
         assert_eq!(cut.code(), Some(81));
         assert!(!output.exists());
         let late = t.path().join("late-path");
-        let refused = remote.export_paths_with(&main, &["keep".parse().unwrap()], &late, || {
-            fs::create_dir(&late).unwrap();
-            fs::write(late.join("owner"), b"late occupant").unwrap();
-        });
+        let refused =
+            remote.export_paths_with(&main, &["keep".parse().unwrap()], None, &late, || {
+                fs::create_dir(&late).unwrap();
+                fs::write(late.join("owner"), b"late occupant").unwrap();
+            });
         assert!(refused.is_err());
         assert_eq!(fs::read(late.join("owner")).unwrap(), b"late occupant");
         assert!(!late.join("keep").exists());
@@ -524,7 +590,7 @@ mod transfer_interruption_tests {
                 .is_err()
         );
         let result = remote
-            .export_paths(&main, &["keep".parse().unwrap()], &output)
+            .export_paths_at(&main, &["keep".parse().unwrap()], Some(head), &output)
             .unwrap();
         assert_eq!(result.commit, head.to_string());
         assert_eq!(result.files, 1);
@@ -766,6 +832,7 @@ mod transfer_interruption_tests {
         remote
             .clone_with(
                 &"main".parse().unwrap(),
+                None,
                 Path::new(&into),
                 || {
                     if std::env::var_os("RAVEL_LOCAL_FINAL_CLONE_CUT").is_none() {
@@ -867,6 +934,7 @@ mod transfer_interruption_tests {
         let late = remote
             .clone_with(
                 &branch,
+                None,
                 &output,
                 || {},
                 || {
