@@ -10,10 +10,10 @@ README, install/command guides and demo belong to the release phase.
 
 ## Current checkpoint
 
-- **Known-good package: `a977bce`.** Full Linux: 506 passed, zero failed,
-  65 dedicated ignores. Strict lint, protected Project dogfood and
-  installed exact selected RustFS exports and optional ZeroS3 exchange passed.
-  [Exact digest and earlier builds](qualification/LOCAL_PACKAGE.md).
+- **Known-good package: `46eb0b9`.** Full Linux: 509 passed, zero failed,
+  65 dedicated ignores. Strict lint, 1 MiB, protected Project dogfood and
+  installed exact 571-file Project restore passed. Eight real hosted
+  RustFS tests also passed. [Exact digest and earlier builds](qualification/LOCAL_PACKAGE.md).
 - **Remote workspace:** verified local/S3 plain Project workspace export
   materializes selected exact pins with optional dependencies; the
   [native matrix](https://github.com/insightlabs38-pixel/Ravel/actions/runs/50529054434)
@@ -40,8 +40,8 @@ Runtime artifact usage now reports exact Run references and observed physical
 footprint; it authorizes no removal. Checkout-free warm replay was held
 after matched real DAG tests. Large fresh filesystem packed clones now
 group native metadata and declare a new-reader floor. The exact CLI
-controls and independent offline Project restore passed. Next: full
-integrated package qualification and native platform readback. H60:
+controls and independent installed offline Project restore passed. Next:
+native platform readback and narrow small-record read qualification. H60:
 reassess candidate, real platforms/providers and defects. H66: aim for
 verified clean deliverables and accurate judging docs.
 

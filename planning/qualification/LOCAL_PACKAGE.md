@@ -18,6 +18,21 @@ script from that revision rather than expect an unstamped binary to qualify.
 
 ## Current private full build
 
+Exact Linux x86-64 source `46eb0b98f7d323942a7e84855649d34555fb262f3b6156e9c0619d318c9710e5`:
+10,074,486 bytes, SHA-256
+`de4119c858186ccd5603f57e775810b9fe9f742afffa63b8cd8ae9416dd45b23`.
+Full qualification passed **509 tests, zero failed** with 65 dedicated
+ignores; strict lint, format, 1 MiB CLI stack and protected native
+Project dogfood passed. The unpacked binary independently used a
+grouped packed clone as one of two component repositories, committed
+an ordinary loose successor and restored all 571 exact files from a
+45,427,847-byte base plus 3,485-byte thin increment while both
+originals were offline. [Installed receipt](GROUPED_CLONE_INSTALLED_PROJECT.json).
+The [same-source hosted RustFS lane](https://github.com/insightlabs38-pixel/Ravel/actions/runs/50551736327/job/155982134208)
+separately passed all eight real-provider tests. No public release.
+
+## Earlier private full build: a977bce
+
 Exact Linux x86-64 source `a977bce72150074e35bfb0131dde34652f4e80809cb7d94e940539f6227a0048`: 10,076,253 bytes;
 SHA-256 `07653a1ebbe4b29c544d6336518510bb8d70fc23c17b4281b72570ea2ddbad04`. Full qualification passed **506 tests, zero
 failed**, with 65 dedicated ignores. Strict lint, formatting,

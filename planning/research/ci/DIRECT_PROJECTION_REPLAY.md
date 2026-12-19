@@ -42,4 +42,4 @@ source, executable or artifact checks.
 Apply to the exact source, separately clean and build each optimized
 variant, then run
 `python3 scripts/direct-projection-replay-holdout.py BASE TRIAL ARCHIVE NATIVE_METER EXT4_SCRATCH 6`.
-The opaque fixture was the [v16 full archive](../../qualification/LOCAL_PACKAGE.md#current-private-full-build).
+The opaque fixture was the [v16 full archive](../../qualification/LOCAL_PACKAGE.md#earlier-private-full-build-a977bce).
