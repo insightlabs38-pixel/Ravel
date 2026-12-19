@@ -8,6 +8,8 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+env:
+  GIT_DEFAULT_HASH: sha256
 jobs:
   windows:
     runs-on: windows-2022
@@ -15,6 +17,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          fetch-depth: 0
           persist-credentials: false
       - name: Check bounded source and target handles in disposable fixtures
         run: python scripts/windows-native-rename-binding-probe.py
