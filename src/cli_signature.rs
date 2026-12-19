@@ -48,6 +48,30 @@ pub(super) enum SignatureCommand {
         #[arg(long)]
         into: PathBuf,
     },
+    SignOutput {
+        #[arg(long)]
+        run: uuid::Uuid,
+        #[arg(long)]
+        task: String,
+        #[arg(long)]
+        project: bool,
+        #[arg(long)]
+        private: PathBuf,
+        #[arg(long)]
+        into: PathBuf,
+    },
+    VerifyOutput {
+        #[arg(long)]
+        run: uuid::Uuid,
+        #[arg(long)]
+        task: String,
+        #[arg(long)]
+        project: bool,
+        #[arg(long)]
+        public: PathBuf,
+        #[arg(long)]
+        signature: PathBuf,
+    },
     VerifySnapshot {
         snapshot: SnapshotSelector,
         #[arg(long)]
@@ -96,6 +120,30 @@ pub(super) fn run(cli: &crate::Cli, command: &SignatureCommand) -> io::Result<()
             signed.write(into)?;
             json!({"schema":1,"statement":signed.statement,"public_key_id":signed.public_key_id})
         }
+        SignatureCommand::SignOutput {
+            run,
+            task,
+            project,
+            private,
+            into,
+        } => {
+            let (subject, evidence) = output(cli, *project, *run, task)?;
+            let signed = signing::sign(&signing::read_private(private)?, subject)?;
+            signed.write(into)?;
+            json!({"schema":1,"statement":signed.statement,"evidence":evidence,"public_key_id":signed.public_key_id})
+        }
+        SignatureCommand::VerifyOutput {
+            run,
+            task,
+            project,
+            public,
+            signature,
+        } => {
+            let (subject, evidence) = output(cli, *project, *run, task)?;
+            let key = signing::read_public(public)?;
+            DetachedSignature::read(signature)?.verify(&subject, &key)?;
+            json!({"schema":1,"verified":true,"statement":subject,"evidence":evidence,"public_key_id":signing::fingerprint(&key)})
+        }
         SignatureCommand::VerifySnapshot {
             snapshot,
             public,
@@ -140,4 +188,19 @@ fn project_snapshot(cli: &crate::Cli, selector: &SnapshotSelector) -> io::Result
         project.info().id,
         picked.id,
     ))
+}
+
+fn output(
+    cli: &crate::Cli,
+    is_project: bool,
+    run: uuid::Uuid,
+    task: &str,
+) -> io::Result<(Statement, signing::RunOutputEvidence)> {
+    use crate::cli_pipeline::Source;
+    let source = Source::context(cli, is_project)?;
+    let scope = match &source {
+        Source::Native(repo) => repo.info().id,
+        Source::Project(project) => project.info().id,
+    };
+    ravel::run_store::RunStore::open(&source.metadata(), false)?.output_statement(scope, run, task)
 }

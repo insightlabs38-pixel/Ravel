@@ -180,21 +180,26 @@ impl RunStore {
         }
         Ok(value)
     }
+    pub fn verify_artifact(&self, id: ObjectId) -> io::Result<Artifact> {
+        let artifact = self.artifact(id)?;
+        let pool = LoosePool::open_existing(&self.root().join("artifact-pool"))?;
+        verify_payloads(&pool, &artifact)?;
+        Ok(artifact)
+    }
     pub fn materialize_artifact(&self, id: ObjectId, into: &Path) -> io::Result<Artifact> {
         use std::io::Write;
         let value = self.artifact(id)?;
         let pool = LoosePool::open_existing(&self.root().join("artifact-pool"))?;
-        for item in &value.entries {
-            let id = item.blob.parse().map_err(io::Error::other)?;
-            if pool.blob_length(id)? != item.bytes {
-                return Err(invalid("artifact payload length mismatch"));
-            }
-            if item.mode == Mode::Executable as u8 && !cfg!(unix) {
-                return Err(invalid(
-                    "cannot preserve executable artifact on this platform",
-                ));
-            }
-            pool.verify_blob(id)?;
+        verify_payloads(&pool, &value)?;
+        if !cfg!(unix)
+            && value
+                .entries
+                .iter()
+                .any(|item| item.mode == Mode::Executable as u8)
+        {
+            return Err(invalid(
+                "cannot preserve executable artifact on this platform",
+            ));
         }
         fs::create_dir(into)?;
         let cap = Dir::open_ambient_dir(into, ambient_authority())?;
@@ -238,6 +243,17 @@ impl RunStore {
         Ok(value)
     }
 }
+fn verify_payloads(pool: &LoosePool, artifact: &Artifact) -> io::Result<()> {
+    for item in &artifact.entries {
+        let id = item.blob.parse().map_err(io::Error::other)?;
+        if pool.blob_length(id)? != item.bytes {
+            return Err(invalid("artifact payload length mismatch"));
+        }
+        pool.verify_blob(id)?;
+    }
+    Ok(())
+}
+
 fn schema(c: &rusqlite::Connection) -> io::Result<bool> {
     c.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='artifacts' AND type='table')",

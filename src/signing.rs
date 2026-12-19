@@ -22,6 +22,7 @@ const DOMAIN: &[u8] = b"RAVEL\0DETACHED-STATEMENT\0ED25519\0v1\0";
 pub enum SubjectKind {
     Commit,
     ProjectSnapshot,
+    RunOutput,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -38,6 +39,73 @@ pub struct DetachedSignature {
     pub statement: Statement,
     pub public_key_id: String,
     pub signature: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct RunOutputEvidence {
+    pub run: Uuid,
+    pub task: String,
+    pub attempt: u32,
+    pub history: String,
+    pub content: String,
+    pub pipeline: String,
+    pub config: String,
+    pub full_coverage: bool,
+    pub artifact: String,
+}
+
+impl crate::run_store::RunStore {
+    pub fn output_statement(
+        &self,
+        scope: Uuid,
+        run: Uuid,
+        task: &str,
+    ) -> io::Result<(Statement, RunOutputEvidence)> {
+        let selected = self.receipt(run)?;
+        if selected.state != "succeeded" {
+            return Err(invalid("output evidence requires a successful Run"));
+        }
+        let matched: Vec<_> = self
+            .run_artifacts(run)?
+            .into_iter()
+            .filter(|(name, _)| name == task)
+            .collect();
+        let attempts: Vec<_> = selected
+            .attempts
+            .iter()
+            .filter(|row| row.task == task && row.state == "succeeded")
+            .collect();
+        if matched.len() != 1 || attempts.len() != 1 {
+            return Err(invalid(
+                "output evidence requires one unambiguous successful task attempt and artifact",
+            ));
+        }
+        let id: ObjectId = matched[0].1.id.parse().map_err(io::Error::other)?;
+        self.verify_artifact(id)?;
+        let evidence = RunOutputEvidence {
+            run,
+            task: task.into(),
+            attempt: attempts[0].attempt,
+            history: selected.history,
+            content: selected.content,
+            pipeline: selected.pipeline,
+            config: selected.config,
+            full_coverage: selected.full_coverage,
+            artifact: id.to_string(),
+        };
+        let bytes = serde_json::to_vec(&evidence).map_err(io::Error::other)?;
+        let mut h = blake3::Hasher::new();
+        h.update(b"RAVEL\0EXACT-RUN-OUTPUT\0v1\0");
+        h.update(&bytes);
+        Ok((
+            Statement::new(
+                SubjectKind::RunOutput,
+                scope,
+                ObjectId(*h.finalize().as_bytes()),
+            ),
+            evidence,
+        ))
+    }
 }
 
 impl Statement {

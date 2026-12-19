@@ -219,3 +219,79 @@ fn restored_project_keeps_detached_attestation_scope_but_new_history_needs_a_new
     assert_eq!(receipt["verified"], true);
     assert_eq!(receipt["statement"]["object"], first.id.to_string());
 }
+
+#[cfg(unix)]
+#[test]
+fn equal_artifact_bytes_do_not_make_distinct_run_provenance_interchangeable() {
+    use ravel::{
+        format::Identity, repository::Repository, run_store::RunStore, selector::Revision,
+    };
+    use std::fs;
+    let t = tempfile::tempdir().unwrap();
+    let repo = Repository::initialize(t.path()).unwrap();
+    fs::write(t.path().join("pipeline.toml"),
+        "schema=1\nname='fixture'\n[[tasks]]\nname='build'\nargv=['cp','source','output']\noutputs=['output']\n").unwrap();
+    fs::write(t.path().join("source"), "same artifact").unwrap();
+    repo.stage_files(vec![
+        "pipeline.toml".parse().unwrap(),
+        "source".parse().unwrap(),
+    ])
+    .unwrap();
+    let root = repo
+        .commit_staged(
+            &"main".parse().unwrap(),
+            Identity {
+                name: b"A".to_vec(),
+                email: b"a@example.test".to_vec(),
+                seconds: 1,
+                offset_minutes: 0,
+            },
+            b"fixture".to_vec(),
+        )
+        .unwrap();
+    let store = RunStore::open(&t.path().join(".ravel"), true).unwrap();
+    let plan = repo
+        .pipeline_plan(&Revision::Commit(root), &"pipeline.toml".parse().unwrap())
+        .unwrap();
+    let run = || {
+        store
+            .run_trusted_host(&plan, |into| {
+                repo.materialize(&Revision::Commit(root), into).map(|_| ())
+            })
+            .unwrap()
+    };
+    let one = run();
+    let two = run();
+    let (statement, first) = store
+        .output_statement(repo.info().id, one.id, "build")
+        .unwrap();
+    let (unrelated, second) = store
+        .output_statement(repo.info().id, two.id, "build")
+        .unwrap();
+    assert_eq!(first.artifact, second.artifact);
+    assert_eq!(first.history, second.history);
+    assert_ne!(statement, unrelated);
+    let key = SigningKey::from_bytes(&[11; 32]);
+    let envelope = signing::sign(&key, statement.clone()).unwrap();
+    assert!(envelope.verify(&statement, &key.verifying_key()).is_ok());
+    assert!(envelope.verify(&unrelated, &key.verifying_key()).is_err());
+    let id = store
+        .artifact(first.artifact.parse().unwrap())
+        .unwrap()
+        .entries[0]
+        .blob
+        .clone();
+    let payload = store
+        .root()
+        .join("artifact-pool/objects")
+        .join(&id[..2])
+        .join(&id[2..]);
+    let mut raw = fs::read(&payload).unwrap();
+    *raw.last_mut().unwrap() ^= 1;
+    fs::write(&payload, raw).unwrap();
+    assert!(
+        store
+            .output_statement(repo.info().id, one.id, "build")
+            .is_err()
+    );
+}
