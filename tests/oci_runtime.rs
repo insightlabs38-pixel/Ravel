@@ -886,6 +886,87 @@ fn simultaneous_oci(root: &Path, child: &mut Child) -> (String, [String; 2]) {
 
 #[test]
 #[ignore = "requires local Docker and a preloaded trusted digest"]
+fn repository_bisect_never_labels_reserved_docker_status() {
+    let t = fixture(
+        "check",
+        "['/bin/sh','-c','case $(cat input) in frozen) exit 0;; reserved) exit 125;; *) exit 7;; esac']",
+        "",
+    );
+    let repo = Repository::open(t.path()).unwrap();
+    let branch = "main".parse().unwrap();
+    let good = repo.read_branch(&branch).unwrap().unwrap().to_string();
+    let commit_input = |input: &[u8]| {
+        fs::write(t.path().join("input"), input).unwrap();
+        repo.stage_files(vec!["input".parse().unwrap()]).unwrap();
+        repo.commit_staged(
+            &branch,
+            Identity {
+                name: b"Test".to_vec(),
+                email: b"test@example.test".to_vec(),
+                seconds: 1,
+                offset_minutes: 0,
+            },
+            b"repository probe fixture".to_vec(),
+        )
+        .unwrap()
+        .to_string()
+    };
+    let reserved = commit_input(b"reserved");
+    let bad = commit_input(b"failed");
+    fs::write(t.path().join("input"), b"working file never read").unwrap();
+    let run = |rev: &str, expected_success| {
+        let out = cli(t.path())
+            .args(["run", "pipeline.toml", "--from", rev, "--docker"])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.success(), expected_success, "{out:?}");
+        let receipt = json(&out)["run"].clone();
+        assert_removed(&name(&receipt));
+        receipt["id"].as_str().unwrap().to_owned()
+    };
+    let passed = run(&good, true);
+    let failed = run(&bad, false);
+    let out = cli(t.path())
+        .args([
+            "bisect",
+            "--good",
+            &good,
+            "--bad",
+            &bad,
+            "--task",
+            "check",
+            "--run",
+            &passed,
+            "--run",
+            &failed,
+            "--probe",
+            "docker",
+            "--pipeline",
+            "pipeline.toml",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let result = json(&out);
+    assert_eq!(result["probes"]["stop"], "only_inconclusive_candidates");
+    assert_eq!(result["probes"]["runs"].as_array().unwrap().len(), 1);
+    let middle = &result["bisect"]["observations"][1];
+    assert_eq!(middle["commit"], reserved);
+    assert_eq!(middle["inconclusive"][0], result["probes"]["runs"][0]);
+    assert_eq!(middle["failed"], serde_json::json!([]));
+    let id = result["probes"]["runs"][0].as_str().unwrap();
+    let status = cli(t.path()).args(["status", id]).output().unwrap();
+    assert!(status.status.success(), "{status:?}");
+    assert_removed(&name(&json(&status)["run"]));
+    assert_eq!(repo.read_branch(&branch).unwrap().unwrap().to_string(), bad);
+    assert_eq!(
+        fs::read(t.path().join("input")).unwrap(),
+        b"working file never read"
+    );
+}
+
+#[test]
+#[ignore = "requires local Docker and a preloaded trusted digest"]
 fn isolated_oci_workers_overlap_without_shared_mutable_paths_and_export_exact_join() {
     let t = isolated_docker_fixture(4);
     let refused = cli(t.path())

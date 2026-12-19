@@ -1,6 +1,6 @@
 # Ravel execution state
 
-## Checkpoint: 19 December 2026, 16:23 UTC
+## Checkpoint: 19 December 2026, 16:31 UTC
 
 - Code Olympics Endurance development ends **21 December 18:00 UTC**. Work in `develop` with one source writer. Leave earlier hosted runs and `main` alone. Releases, tags, and submission remain owner-controlled. ZeroS3 stays paused.
 - The approved H12 directive supplements v2.2. Finish original implementation, research and qualification ahead of X1–X6. Public README and guides belong to the release phase; operational help and engineering evidence stay current.
@@ -44,6 +44,10 @@
 - [Qualification map](qualification/QUALIFICATION_MAP.md) records earlier exact milestones and provider/platform boundaries. The [deferred ideas](backlog/IDEAS.md) are not shipped capabilities.
 
 - Explicit deep frozen pool audits can report the largest unseen loose files with a bounded exact ranking. The real two-member dogfood independently matched on-disk sizes without changing any object; a late-publication test demonstrates why the report grants no reclamation authority. [Scope and reproduction](subsystems/storage/SHARED_POOL.md).
+
+- Exact closure verification reuses only a codec context for bounded metadata frames. Real ripgrep process CPU **30.55→22.78 ms** in all ten matched pairs with identical receipts. [Evidence](research/storage/METADATA_WALK_DECODER.md).
+
+- Standalone first-parent bisect now supports budgeted explicit Unix probes, with exact frozen provider/config and resumable Run IDs. A 315-commit Git-derived fixture found the injected boundary in five fresh Runs without touching the dirty checkout. Local trusted-host qualification passed; the actual OCI test is a separate hosted gate. [Evidence](subsystems/project/PROJECT_BISECT.md#standalone-repositories).
 
 ## Next
 

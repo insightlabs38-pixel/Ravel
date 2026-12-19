@@ -19,6 +19,16 @@ pub(super) enum ProbeProvider {
     Docker,
 }
 
+#[cfg(unix)]
+impl From<ProbeProvider> for ravel::project_bisect::BisectProvider {
+    fn from(provider: ProbeProvider) -> Self {
+        match provider {
+            ProbeProvider::TrustedHost => Self::TrustedHost,
+            ProbeProvider::Docker => Self::Docker,
+        }
+    }
+}
+
 #[derive(Subcommand)]
 pub(super) enum ProjectCommand {
     /// Initialize a Project without converting any repository.
@@ -407,7 +417,7 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
             let (report, fresh) = if let Some(provider) = probe {
                 #[cfg(unix)]
                 {
-                    use ravel::project_bisect::{BisectProbeSpec, BisectProvider};
+                    use ravel::project_bisect::BisectProbeSpec;
                     let result = project.bisect_probe(
                         good,
                         bad,
@@ -420,10 +430,7 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
                             path: pipeline
                                 .as_ref()
                                 .ok_or_else(|| invalid("probe needs a pipeline file"))?,
-                            provider: match provider {
-                                ProbeProvider::TrustedHost => BisectProvider::TrustedHost,
-                                ProbeProvider::Docker => BisectProvider::Docker,
-                            },
+                            provider: (*provider).into(),
                             budget: probe_budget.unwrap_or(4),
                         },
                     )?;

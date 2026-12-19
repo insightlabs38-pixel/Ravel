@@ -38,4 +38,32 @@ ravel --json pipeline bisect --good EARLY_COMMIT --bad LATE_COMMIT \
 ravel --json pipeline run pipeline.toml --from NEXT_COMMIT --trusted-host
 ```
 
-The standalone command reads Run receipts from its own repository, checks the exact Commit and its content independently, then locates an observed pass/fail boundary on the bad Commit's first-parent path. Side parents are not linearized; select a separate bracket on that path to investigate merge inputs. The path is capped at 4,096 commits and each request admits up to 256 explicit Run IDs. Use a separate, explicitly authorized command to run a probe. The report never executes tasks, switches branches, moves refs, or uses staged/working bytes. Replay, focused work and inconsistent or incomplete evidence cannot establish a boundary.
+The standalone command reads Run receipts from its own repository, checks the exact Commit and its content independently, then locates an observed pass/fail boundary on the bad Commit's first-parent path. Side parents are not linearized; select a separate bracket on that path to investigate merge inputs. The path is capped at 4,096 commits and each request admits up to 256 explicit Run IDs. This form never executes tasks, switches branches, moves refs, or uses staged/working bytes. Replayed, focused, or incomplete evidence cannot establish a boundary.
+
+On Unix, explicitly authorize bounded standalone probes with the same provider and
+tracked pipeline path as the endpoint Runs:
+
+```sh
+ravel --json pipeline bisect --good EARLY_COMMIT --bad LATE_COMMIT \
+  --task test --run KNOWN_PASS --run KNOWN_FAILURE \
+  --probe trusted-host --pipeline ci.toml --probe-budget 4
+```
+
+Use `trusted-host` only for trusted code, or use `docker` for pinned OCI evidence.
+Both endpoints and the first-parent path are frozen once. Every additional Run
+uses privately materialized committed bytes and the same exact configuration,
+not just an equivalent parsed task definition. A missing or changed pipeline
+stops without executing that point. Additional Run IDs can be passed as
+`--run` on a later call; once the observed boundary is adjacent, rerunning the
+search with the same evidence starts nothing. Inconclusive candidates are not
+automatically repeated. This does not move refs or touch the user's worktree.
+
+The standalone hostile-mode boundary remains explicit: workspace pipelines
+refuse worktrees containing an unsupported symlink mode. The real dogfood
+kept ripgrep's original symlink in its historical commit and removed it only
+from the controlled probe interval. The 315-commit repository located the
+injected pass/fail boundary over 25 candidates with five fresh Runs, including
+two in the first budget-limited invocation. A final repeated report started
+nothing and preserved a dirty local file. Reproduce with
+`python3 scripts/repository-bisect-dogfood.py RAVEL RIPGREP_BARE SCRATCH`
+using the pinned `compat-holdout` branch.

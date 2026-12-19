@@ -1,4 +1,4 @@
-//! Read-only Project regression search over explicit recorded local Run evidence.
+//! Regression search over exact local Run evidence, with explicitly authorized probes.
 use crate::{
     project::{METADATA, Project},
     project_manifest::valid_name,
@@ -117,6 +117,16 @@ pub enum BisectProvider {
 }
 
 #[cfg(unix)]
+impl BisectProvider {
+    fn name(self) -> &'static str {
+        match self {
+            Self::TrustedHost => "trusted_host",
+            Self::Docker => "docker",
+        }
+    }
+}
+
+#[cfg(unix)]
 pub struct BisectProbeSpec<'a> {
     pub component: &'a str,
     pub path: &'a crate::path::RepoPath,
@@ -126,8 +136,8 @@ pub struct BisectProbeSpec<'a> {
 
 #[cfg(unix)]
 #[derive(Debug, Serialize)]
-pub struct BisectProbes {
-    pub report: BisectReport,
+pub struct BisectProbes<R = BisectReport> {
+    pub report: R,
     pub runs: Vec<Uuid>,
     pub stop: &'static str,
 }
@@ -155,9 +165,7 @@ impl Project {
         let bad = SnapshotSelector::Id(self.resolve_snapshot(bad)?.id);
         let mut evidence = prior.to_vec();
         let mut report = self.bisect_evidence(&good, &bad, task, &evidence)?;
-        let docker = spec.provider == BisectProvider::Docker;
-        let provider = if docker { "docker" } else { "trusted_host" };
-        if report.provider != provider {
+        if report.provider != spec.provider.name() {
             return invalid("bisect provider must match the explicit original Run evidence");
         }
 
@@ -176,28 +184,18 @@ impl Project {
                 break "only_inconclusive_candidates";
             }
             let exact = SnapshotSelector::Id(next.parse().map_err(io::Error::other)?);
-            let plan = match self.pipeline_plan(&exact, spec.component, spec.path) {
-                Ok(plan) => plan,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => break "pipeline_missing",
-                Err(error) => return Err(error),
+            let run = match run_exact_probe(
+                &metadata,
+                spec.provider,
+                (&report.pipeline, &report.config),
+                self.pipeline_plan(&exact, spec.component, spec.path),
+                |destination| self.materialize_snapshot(&exact, destination).map(|_| ()),
+            )? {
+                Probe::Run(id) => id,
+                Probe::Stop(reason) => break reason,
             };
-            if report.pipeline != plan.pipeline.to_string()
-                || report.config != plan.config.to_string()
-                || plan.definition.uses_oci() != docker
-            {
-                break "pipeline_changed";
-            }
-            let store = RunStore::open(&metadata, true)?;
-            let materialize = |destination: &std::path::Path| {
-                self.materialize_snapshot(&exact, destination).map(|_| ())
-            };
-            let run = if docker {
-                store.run_local_docker(&plan, materialize)?
-            } else {
-                store.run_trusted_host(&plan, materialize)?
-            };
-            fresh.push(run.id);
-            evidence.push(run.id);
+            fresh.push(run);
+            evidence.push(run);
             report = self.bisect_evidence(&good, &bad, task, &evidence)?;
         };
         Ok(BisectProbes {
@@ -206,6 +204,43 @@ impl Project {
             stop,
         })
     }
+}
+
+#[cfg(unix)]
+enum Probe {
+    Run(Uuid),
+    Stop(&'static str),
+}
+
+#[cfg(unix)]
+fn run_exact_probe(
+    metadata: &std::path::Path,
+    provider: BisectProvider,
+    (pipeline, config): (&str, &str),
+    plan: io::Result<crate::pipeline::PipelinePlan>,
+    materialize: impl FnOnce(&std::path::Path) -> io::Result<()>,
+) -> io::Result<Probe> {
+    let plan = match plan {
+        Ok(plan) => plan,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Ok(Probe::Stop("pipeline_missing"));
+        }
+        Err(error) => return Err(error),
+    };
+    let docker = provider == BisectProvider::Docker;
+    if pipeline != plan.pipeline.to_string()
+        || config != plan.config.to_string()
+        || plan.definition.uses_oci() != docker
+    {
+        return Ok(Probe::Stop("pipeline_changed"));
+    }
+    let store = RunStore::open(metadata, true)?;
+    let run = if docker {
+        store.run_local_docker(&plan, materialize)?
+    } else {
+        store.run_trusted_host(&plan, materialize)?
+    };
+    Ok(Probe::Run(run.id))
 }
 
 /// Advisory search over one explicit first-parent path. Merged side
@@ -240,9 +275,22 @@ impl crate::repository::Repository {
         task: &str,
         ids: &[Uuid],
     ) -> io::Result<CommitBisectReport> {
-        if !valid_name(task) || !(2..=256).contains(&ids.len()) {
-            return invalid("repository bisect needs a valid task and 2–256 explicit Run IDs");
-        }
+        check_repo_evidence(task, ids)?;
+        repo_evidence(
+            &self.info().root.join(".ravel"),
+            &self.bisect_range(good, bad)?,
+            task,
+            ids,
+        )
+    }
+
+    /// Freeze both selectors in one read transaction, then verify this path
+    /// once. Exact Commit and content IDs are reused only within this search.
+    fn bisect_range(
+        &self,
+        good: &crate::selector::Revision,
+        bad: &crate::selector::Revision,
+    ) -> io::Result<Vec<(String, String)>> {
         let metadata = self.info().root.join(".ravel");
         let mut db = crate::repository::database_read_only(&metadata)?;
         let read = db.transaction().map_err(crate::repository::sql_error)?;
@@ -273,48 +321,130 @@ impl crate::repository::Repository {
             })?;
         }
         range.reverse();
-        let known: BTreeMap<_, _> = range
-            .iter()
-            .enumerate()
-            .map(|(i, (id, _))| (id.as_str(), i))
-            .collect();
-        let evidence = read_evidence(&metadata, task, ids, |run| {
-            let at = *known.get(run.history.as_str()).ok_or_else(|| {
-                io::Error::other("bisect Run is outside the exact first-parent path")
-            })?;
-            if range[at].1 != run.content {
-                return invalid("bisect Run content does not match its Commit");
+        Ok(range)
+    }
+
+    /// Use the same pinned fresh-execution checks as Project bisect. Never
+    /// switch the author's checkout or turn skipped observations into labels.
+    #[cfg(unix)]
+    pub fn bisect_probe(
+        &self,
+        good: &crate::selector::Revision,
+        bad: &crate::selector::Revision,
+        task: &str,
+        prior: &[Uuid],
+        spec: RepositoryBisectProbe<'_>,
+    ) -> io::Result<BisectProbes<CommitBisectReport>> {
+        if !(1..=12).contains(&spec.budget)
+            || prior.len().saturating_add(usize::from(spec.budget)) > 256
+        {
+            return invalid(
+                "repository bisect needs a 1–12 Run budget within the 256-evidence limit",
+            );
+        }
+        check_repo_evidence(task, prior)?;
+        let metadata = self.info().root.join(".ravel");
+        let range = self.bisect_range(good, bad)?;
+        let mut evidence = prior.to_vec();
+        let mut report = repo_evidence(&metadata, &range, task, &evidence)?;
+        if report.provider != spec.provider.name() {
+            return invalid("bisect provider must match the explicit original Run evidence");
+        }
+        let mut fresh = Vec::new();
+        let stop = loop {
+            let Some(next) = report.next.as_deref() else {
+                break "no_next_probe";
+            };
+            if fresh.len() == usize::from(spec.budget) {
+                break "budget_reached";
             }
-            Ok(at)
-        })?;
-        let Evidence {
-            pipeline,
-            config,
-            docker,
-            ordered,
-        } = evidence;
-        let result = boundary(range.len(), &ordered);
-        Ok(CommitBisectReport {
-            status: result.status,
-            task: task.into(),
-            pipeline,
-            config,
-            provider: if docker { "docker" } else { "trusted_host" },
-            commits: range.len(),
-            latest_good: result.latest_good.map(|i| range[i].0.clone()),
-            earliest_bad: result.earliest_bad.map(|i| range[i].0.clone()),
-            next: result.next.map(|i| range[i].0.clone()),
-            observations: ordered
-                .into_values()
-                .map(|o| CommitObservation {
-                    commit: o.snapshot,
-                    passed: o.passed,
-                    failed: o.failed,
-                    inconclusive: o.inconclusive,
-                })
-                .collect(),
+            if report.observations.iter().any(|seen| seen.commit == next) {
+                break "only_inconclusive_candidates";
+            }
+            let exact = crate::selector::Revision::Commit(next.parse().map_err(io::Error::other)?);
+            let run = match run_exact_probe(
+                &metadata,
+                spec.provider,
+                (&report.pipeline, &report.config),
+                self.pipeline_plan(&exact, spec.path),
+                |destination| self.materialize(&exact, destination).map(|_| ()),
+            )? {
+                Probe::Run(id) => id,
+                Probe::Stop(reason) => break reason,
+            };
+            fresh.push(run);
+            evidence.push(run);
+            report = repo_evidence(&metadata, &range, task, &evidence)?;
+        };
+        Ok(BisectProbes {
+            report,
+            runs: fresh,
+            stop,
         })
     }
+}
+
+#[cfg(unix)]
+pub struct RepositoryBisectProbe<'a> {
+    pub path: &'a crate::path::RepoPath,
+    pub provider: BisectProvider,
+    pub budget: u8,
+}
+
+fn check_repo_evidence(task: &str, ids: &[Uuid]) -> io::Result<()> {
+    if !valid_name(task) || !(2..=256).contains(&ids.len()) {
+        return invalid("repository bisect needs a valid task and 2–256 explicit Run IDs");
+    }
+    Ok(())
+}
+
+fn repo_evidence(
+    metadata: &std::path::Path,
+    range: &[(String, String)],
+    task: &str,
+    ids: &[Uuid],
+) -> io::Result<CommitBisectReport> {
+    let known: BTreeMap<_, _> = range
+        .iter()
+        .enumerate()
+        .map(|(i, (id, _))| (id.as_str(), i))
+        .collect();
+    let evidence = read_evidence(metadata, task, ids, |run| {
+        let at = *known
+            .get(run.history.as_str())
+            .ok_or_else(|| io::Error::other("bisect Run is outside the exact first-parent path"))?;
+        if range[at].1 != run.content {
+            return invalid("bisect Run content does not match its Commit");
+        }
+        Ok(at)
+    })?;
+    let Evidence {
+        pipeline,
+        config,
+        docker,
+        ordered,
+    } = evidence;
+    let result = boundary(range.len(), &ordered);
+    Ok(CommitBisectReport {
+        status: result.status,
+        task: task.into(),
+        pipeline,
+        config,
+        provider: if docker { "docker" } else { "trusted_host" },
+        commits: range.len(),
+        latest_good: result.latest_good.map(|i| range[i].0.clone()),
+        earliest_bad: result.earliest_bad.map(|i| range[i].0.clone()),
+        next: result.next.map(|i| range[i].0.clone()),
+        observations: ordered
+            .into_values()
+            .map(|o| CommitObservation {
+                commit: o.snapshot,
+                passed: o.passed,
+                failed: o.failed,
+                inconclusive: o.inconclusive,
+            })
+            .collect(),
+    })
 }
 
 struct Evidence {

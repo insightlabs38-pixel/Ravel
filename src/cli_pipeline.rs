@@ -57,6 +57,15 @@ pub(super) enum PipelineCommand {
         task: String,
         #[arg(long = "run", required = true)]
         runs: Vec<Uuid>,
+        /// Execute additional exact probes under the provider recorded in the endpoint Runs.
+        #[arg(long, requires = "pipeline", value_enum)]
+        probe: Option<crate::cli_project::ProbeProvider>,
+        /// Tracked pipeline path, relative to the repository root.
+        #[arg(long, requires = "probe")]
+        pipeline: Option<RepoPath>,
+        /// Maximum additional Runs; default 4, maximum 12.
+        #[arg(long, requires = "probe", value_parser = clap::value_parser!(u8).range(1..=12))]
+        probe_budget: Option<u8>,
     },
     /// Run exact pinned source with an explicitly authorized provider.
     Run {
@@ -497,18 +506,61 @@ pub(super) fn run(cli: &crate::Cli, c: &PipelineCommand) -> io::Result<()> {
         }
         PipelineCommand::Bisect {
             good,
-            bad,
+            bad: bad_revision,
             task,
             runs,
+            probe,
+            pipeline,
+            probe_budget,
         } => {
             let Source::Native(repo) = Source::context(cli, false)? else {
                 return Err(crate::cli_pipeline::bad(
                     "repository bisect requires a native repository",
                 ));
             };
-            let report = repo.bisect_evidence(good, bad, task, runs)?;
+            let (report, fresh) = if let Some(provider) = probe {
+                #[cfg(unix)]
+                {
+                    use ravel::project_bisect::RepositoryBisectProbe;
+                    let result = repo.bisect_probe(
+                        good,
+                        bad_revision,
+                        task,
+                        runs,
+                        RepositoryBisectProbe {
+                            path: pipeline
+                                .as_ref()
+                                .ok_or_else(|| bad("probe requires a pipeline file"))?,
+                            provider: (*provider).into(),
+                            budget: probe_budget.unwrap_or(4),
+                        },
+                    )?;
+                    (result.report, Some((result.runs, result.stop)))
+                }
+                #[cfg(not(unix))]
+                {
+                    let _ = (provider, pipeline, probe_budget);
+                    return Err(io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        "repository bisect probe execution is not qualified on this platform",
+                    ));
+                }
+            } else {
+                (
+                    repo.bisect_evidence(good, bad_revision, task, runs)?,
+                    None::<(Vec<Uuid>, &'static str)>,
+                )
+            };
             let mut out = io::stdout().lock();
             if cli.json {
+                if let Some((runs, stop)) = fresh {
+                    return writeln!(
+                        out,
+                        "{}",
+                        json!({"schema":1,"bisect":report,
+                            "executed":!runs.is_empty(),"probes":{"runs":runs,"stop":stop}})
+                    );
+                }
                 writeln!(
                     out,
                     "{}",
@@ -527,6 +579,12 @@ pub(super) fn run(cli: &crate::Cli, c: &PipelineCommand) -> io::Result<()> {
                 ] {
                     if let Some(id) = id {
                         writeln!(out, "{label}: {id}")?;
+                    }
+                }
+                if let Some((runs, stop)) = fresh {
+                    writeln!(out, "Probe stop: {stop}")?;
+                    for id in runs {
+                        writeln!(out, "Run: {id}")?;
                     }
                 }
                 Ok(())

@@ -541,8 +541,16 @@ fn repository_bisect_uses_exact_first_parent_runs_without_touching_workspace() {
         override_path.to_str().unwrap(),
     );
     fs::write(t.path().join("pipeline.toml"), &pipeline).unwrap();
-    repo.stage_files(vec!["pipeline.toml".parse().unwrap()])
-        .unwrap();
+    fs::write(
+        t.path().join("alternate.toml"),
+        format!("# identical plan, distinct configuration bytes\n{pipeline}"),
+    )
+    .unwrap();
+    repo.stage_files(vec![
+        "pipeline.toml".parse().unwrap(),
+        "alternate.toml".parse().unwrap(),
+    ])
+    .unwrap();
     let commit = |name: &str, data: &str| {
         fs::write(t.path().join(name), data).unwrap();
         repo.stage_files(vec![name.parse().unwrap()]).unwrap();
@@ -602,6 +610,67 @@ fn repository_bisect_uses_exact_first_parent_runs_without_touching_workspace() {
     assert_eq!(pending["status"], "probe_needed");
     assert_eq!(pending["next"], second);
     assert_eq!(pending["commits"], 4);
+    let probe = |provider: &str, path: &str, ids: &[&str]| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_ravel"));
+        cmd.arg("--at").arg(t.path()).args([
+            "--json",
+            "pipeline",
+            "bisect",
+            "--good",
+            &first,
+            "--bad",
+            &fourth,
+            "--task",
+            "check",
+            "--probe",
+            provider,
+            "--pipeline",
+            path,
+            "--probe-budget",
+            "1",
+        ]);
+        for id in ids {
+            cmd.args(["--run", id]);
+        }
+        cmd.output().unwrap()
+    };
+    let decode = |output: std::process::Output| {
+        assert!(output.status.success(), "{output:?}");
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()
+    };
+    assert!(
+        !probe("docker", "pipeline.toml", &[&good, &last_bad])
+            .status
+            .success()
+    );
+    let missing = decode(probe("trusted-host", "missing.toml", &[&good, &last_bad]));
+    assert_eq!(missing["executed"], false);
+    assert_eq!(missing["probes"]["stop"], "pipeline_missing");
+    let changed = decode(probe("trusted-host", "alternate.toml", &[&good, &last_bad]));
+    assert_eq!(changed["executed"], false);
+    assert_eq!(changed["probes"]["stop"], "pipeline_changed");
+    let first_probe = decode(probe("trusted-host", "pipeline.toml", &[&good, &last_bad]));
+    assert_eq!(first_probe["executed"], true);
+    assert_eq!(first_probe["probes"]["stop"], "budget_reached");
+    assert_eq!(first_probe["bisect"]["latest_good"], second);
+    assert_eq!(first_probe["bisect"]["next"], third);
+    let second_good = first_probe["probes"]["runs"][0].as_str().unwrap();
+    let next_probe = decode(probe(
+        "trusted-host",
+        "pipeline.toml",
+        &[&good, &last_bad, second_good],
+    ));
+    assert_eq!(next_probe["probes"]["stop"], "no_next_probe");
+    assert_eq!(next_probe["bisect"]["earliest_bad"], third);
+    let first_bad = next_probe["probes"]["runs"][0].as_str().unwrap();
+    let done = decode(probe(
+        "trusted-host",
+        "pipeline.toml",
+        &[&good, &last_bad, second_good, first_bad],
+    ));
+    assert_eq!(done["executed"], false);
+    assert_eq!(done["probes"]["runs"], serde_json::json!([]));
+
     let after_focus = report(&[&good, &last_bad, &focused]);
     assert_eq!(after_focus["next"], third);
     assert_eq!(after_focus["observations"][1]["inconclusive"][0], focused);
@@ -612,9 +681,7 @@ fn repository_bisect_uses_exact_first_parent_runs_without_touching_workspace() {
     );
     assert!(!bisect(&first, &[&good, &good]).status.success());
     assert!(!bisect(&out_of_range, &[&good, &last_bad]).status.success());
-    let second_good = run(&second, None, true);
-    let first_bad = run(&third, None, false);
-    let boundary = report(&[&good, &last_bad, &first_bad, &second_good]);
+    let boundary = report(&[&good, &last_bad, first_bad, second_good]);
     assert_eq!(boundary["status"], "adjacent_observed_boundary");
     assert_eq!(boundary["latest_good"], second);
     assert_eq!(boundary["earliest_bad"], third);
@@ -624,8 +691,8 @@ fn repository_bisect_uses_exact_first_parent_runs_without_touching_workspace() {
     let flaky = report(&[
         &good,
         &last_bad,
-        &first_bad,
-        &second_good,
+        first_bad,
+        second_good,
         &third_passed_again,
     ]);
     assert_eq!(flaky["status"], "flaky");
