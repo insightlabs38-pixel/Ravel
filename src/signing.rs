@@ -52,6 +52,8 @@ pub struct RunOutputEvidence {
     pub config: String,
     pub full_coverage: bool,
     pub artifact: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_of: Option<Uuid>,
 }
 
 impl crate::run_store::RunStore {
@@ -92,6 +94,7 @@ impl crate::run_store::RunStore {
             config: selected.config,
             full_coverage: selected.full_coverage,
             artifact: id.to_string(),
+            cache_of: selected.cache_of,
         };
         let bytes = serde_json::to_vec(&evidence).map_err(io::Error::other)?;
         let mut h = blake3::Hasher::new();

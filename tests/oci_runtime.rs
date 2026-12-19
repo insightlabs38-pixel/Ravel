@@ -332,6 +332,26 @@ fn deterministic_cache_reuses_verified_bytes_but_not_full_execution_evidence() {
         read(&replay)["artifacts"][0]["artifact"]["id"]
     );
 
+    #[cfg(feature = "signing")]
+    {
+        let original_run = origin.parse().unwrap();
+        let replay_run = replay["run"]["id"].as_str().unwrap().parse().unwrap();
+        let scope = uuid::Uuid::new_v4();
+        let (original_statement, original) = store
+            .output_statement(scope, original_run, "build")
+            .unwrap();
+        let (replay_statement, copied) =
+            store.output_statement(scope, replay_run, "build").unwrap();
+        assert_eq!(original.artifact, copied.artifact);
+        assert_eq!(original.cache_of, None);
+        assert_eq!(copied.cache_of, Some(original_run));
+        assert!(!copied.full_coverage);
+        assert_ne!(original_statement, replay_statement);
+        let original_json = serde_json::to_value(&original).unwrap();
+        assert!(!original_json.as_object().unwrap().contains_key("cache_of"));
+        assert_eq!(serde_json::to_value(&copied).unwrap()["cache_of"], origin);
+    }
+
     repo.stage_files(vec!["input".parse().unwrap()]).unwrap();
     let changed = repo
         .commit_staged(

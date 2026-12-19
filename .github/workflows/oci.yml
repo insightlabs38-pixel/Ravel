@@ -7,6 +7,7 @@ on:
       - 'src/oci.rs'
       - 'src/host_run.rs'
       - 'src/oci_cache.rs'
+      - 'src/signing.rs'
       - 'src/cli_pipeline.rs'
       - 'src/pipeline.rs'
       - 'tests/oci_runtime.rs'
@@ -36,7 +37,7 @@ jobs:
           persist-credentials: false
       - run: rustup toolchain install 1.85.1 --profile minimal
       - run: docker pull "$RAVEL_OCI_TEST_IMAGE"
-      - run: cargo +1.85.1 test --locked --test oci_runtime -- --ignored
+      - run: cargo +1.85.1 test --locked --features signing --test oci_runtime -- --ignored
       - run: docker compose version
       - run: cargo +1.85.1 test --locked --test dev_environment -- --ignored
       - run: cargo +1.85.1 test --locked --features backend --test backend_service -- --ignored
