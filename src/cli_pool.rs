@@ -73,6 +73,16 @@ pub(super) fn run(cli: &crate::Cli, command: &PoolCommand) -> io::Result<()> {
                 packed.retained_packed_only_observed,
                 packed.physical.unregistered_entries
             )?;
+            if let Some(roles) = &packed.physical.packed_route_roles {
+                writeln!(
+                    out,
+                    "Packed record bytes by route: both {}, active only {}, legacy only {}, neither {} (not a removal estimate).",
+                    roles.active_and_legacy.framed_bytes,
+                    roles.active_only.framed_bytes,
+                    roles.legacy_only.framed_bytes,
+                    roles.neither.framed_bytes
+                )?;
+            }
             if packed.physical.relocated_blobs != 0 {
                 writeln!(
                     out,

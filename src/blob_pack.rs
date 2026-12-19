@@ -307,8 +307,18 @@ impl BlobPack {
         self.entries.is_empty()
     }
 
-    pub(crate) fn indexed_ids(&self) -> impl Iterator<Item = ObjectId> + '_ {
-        self.entries.iter().map(|entry| entry.id)
+    /// Index-validated framing spans, including each record header and encoded body.
+    pub(crate) fn indexed_spans(&self) -> impl Iterator<Item = (ObjectId, u64)> + '_ {
+        let endpoints = self
+            .entries
+            .iter()
+            .skip(1)
+            .map(|entry| entry.offset)
+            .chain(std::iter::once(self.data_end));
+        self.entries
+            .iter()
+            .zip(endpoints)
+            .map(|(entry, end)| (entry.id, end - entry.offset))
     }
 
     pub(crate) fn into_ids(self) -> impl Iterator<Item = ObjectId> {

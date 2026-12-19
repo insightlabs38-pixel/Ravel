@@ -363,6 +363,35 @@ pub struct PackedInventory {
     pub unregistered_entries: usize,
     #[serde(skip_serializing_if = "is_zero")]
     pub relocated_blobs: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub packed_route_roles: Option<PackedRouteRoles>,
+}
+
+/// Exact record spans for one observed locator snapshot, not removal eligibility.
+#[derive(Debug, Default, Eq, PartialEq, Serialize)]
+pub struct PackedRouteRoles {
+    pub active_and_legacy: PackedRole,
+    pub active_only: PackedRole,
+    pub legacy_only: PackedRole,
+    pub neither: PackedRole,
+}
+#[derive(Debug, Default, Eq, PartialEq, Serialize)]
+pub struct PackedRole {
+    pub records: usize,
+    pub framed_bytes: u64,
+}
+impl PackedRouteRoles {
+    fn add(&mut self, legacy: bool, active: bool, bytes: u64) -> io::Result<()> {
+        let role = match (legacy, active) {
+            (true, true) => &mut self.active_and_legacy,
+            (false, true) => &mut self.active_only,
+            (true, false) => &mut self.legacy_only,
+            (false, false) => &mut self.neither,
+        };
+        role.records += 1;
+        role.framed_bytes = add_bytes(role.framed_bytes, bytes)?;
+        Ok(())
+    }
 }
 fn is_zero(value: &usize) -> bool {
     *value == 0
@@ -499,6 +528,10 @@ fn inventory_with(
         allocated_committed_and_catalog_bytes: cfg!(unix).then_some(0),
         ..PackedInventory::default()
     };
+    let record_count: usize = snapshot.packs.iter().map(|pack| pack.count).sum();
+    if record_count != snapshot.locators.len() || !snapshot.routes.is_empty() {
+        totals.packed_route_roles = Some(PackedRouteRoles::default());
+    }
     let mut registered = BTreeSet::new();
     let mut options = OpenOptions::new();
     options.read(true).follow(FollowSymlinks::No);
@@ -524,7 +557,7 @@ fn inventory_with(
         if deep {
             pack.verify_catalog_identity(id)?;
         }
-        for object in pack.indexed_ids() {
+        for (object, span) in pack.indexed_spans() {
             let Some((owner, seen)) = snapshot.locators.get_mut(&object) else {
                 return invalid("packed locator omits an indexed Blob");
             };
@@ -532,10 +565,19 @@ fn inventory_with(
                 return invalid("packed locator disagrees with first registered pack contents");
             }
             *seen = true;
-            if let Some((target, seen)) = snapshot.routes.get_mut(&object) {
+            let legacy = *owner == seq;
+            let active = if let Some((target, seen)) = snapshot.routes.get_mut(&object) {
                 if *target == seq {
                     *seen = true;
+                    true
+                } else {
+                    false
                 }
+            } else {
+                legacy
+            };
+            if let Some(roles) = &mut totals.packed_route_roles {
+                roles.add(legacy, active, span)?;
             }
         }
         add_blocks(&mut totals, &meta);
@@ -678,5 +720,90 @@ mod survey_tests {
         assert_eq!(next.distinct_blobs, 2);
         assert_eq!(next.unregistered_entries, 0);
         assert_eq!(count, 2);
+    }
+
+    #[test]
+    fn physical_record_spans_separate_legacy_current_and_unrouted_copies() {
+        let temp = tempfile::tempdir().unwrap();
+        let pool = LoosePool::open(temp.path()).unwrap();
+        let a = pool.put_blob(&b"first"[..], 5).unwrap();
+        let b = pool.put_blob(&b"second"[..], 6).unwrap();
+        let c = pool.put_blob(&b"third"[..], 5).unwrap();
+        let d = pool.put_blob(&b"other"[..], 5).unwrap();
+        let input = [
+            (vec![a, b], "a.pack"),
+            (vec![b, c], "b.pack"),
+            (vec![d], "d.pack"),
+        ];
+        let ids: Vec<ObjectId> = input
+            .into_iter()
+            .map(|(records, name)| {
+                let path = temp.path().join(name);
+                BlobPack::write(&pool, records, &path).unwrap();
+                pool.attach_blob_pack(&path).unwrap().pack.parse().unwrap()
+            })
+            .collect();
+        let path = temp.path().join("packs");
+        let dir = cap_std::fs::Dir::open_ambient_dir(&path, cap_std::ambient_authority()).unwrap();
+        let retained = [a, b, c, d].into_iter().collect();
+        let before = inventory(&dir, &path, true, &retained).unwrap().0;
+        let before = before.packed_route_roles.unwrap();
+        assert_eq!(
+            before.active_and_legacy,
+            PackedRole {
+                records: 4,
+                framed_bytes: 181
+            }
+        );
+        assert_eq!(
+            before.neither,
+            PackedRole {
+                records: 1,
+                framed_bytes: 46
+            }
+        );
+        assert_eq!(before.active_only.records, 0);
+        assert_eq!(before.legacy_only.records, 0);
+
+        pool.repack_blobs(&ids[..2], crate::blob_pack::PackEncoding::Raw)
+            .unwrap();
+        let deep = inventory(&dir, &path, true, &retained).unwrap().0;
+        let shallow = inventory(&dir, &path, false, &retained).unwrap().0;
+        assert_eq!(deep.packed_route_roles, shallow.packed_route_roles);
+        let roles = deep.packed_route_roles.unwrap();
+        assert_eq!(
+            roles.active_and_legacy,
+            PackedRole {
+                records: 1,
+                framed_bytes: 45
+            }
+        );
+        assert_eq!(
+            roles.active_only,
+            PackedRole {
+                records: 3,
+                framed_bytes: 136
+            }
+        );
+        assert_eq!(
+            roles.legacy_only,
+            PackedRole {
+                records: 3,
+                framed_bytes: 136
+            }
+        );
+        assert_eq!(
+            roles.neither,
+            PackedRole {
+                records: 1,
+                framed_bytes: 46
+            }
+        );
+        assert_eq!(deep.committed_files, 4);
+        assert_eq!(deep.record_copies, 8);
+        assert_eq!(
+            deep.committed_pack_file_bytes,
+            45 + 136 + 136 + 46 + 4 * 52 + 8 * 40
+        );
     }
 }
