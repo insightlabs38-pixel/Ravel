@@ -9,6 +9,7 @@ on:
       - 'src/checkout.rs'
       - 'tests/checkout_portable.rs'
       - 'src/merge.rs'
+      - 'src/merge_state.rs'
       - 'tests/merge_portable.rs'
   workflow_dispatch:
 permissions:

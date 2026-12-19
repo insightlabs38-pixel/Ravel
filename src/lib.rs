@@ -34,7 +34,7 @@ mod local_project_remote;
 pub mod local_remote;
 pub mod materialize;
 pub mod merge;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub mod merge_state;
 pub mod object;
 #[cfg(unix)]
