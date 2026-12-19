@@ -47,13 +47,25 @@ fn replay_stack_publishes_one_new_branch_and_exact_provenance_or_nothing() {
     let step1 = create(b"a1", b"b0", vec![base], b"first");
     let step2 = create(b"a2", b"b0", vec![step1], b"second");
     let bad = create(b"a1", b"b-source", vec![step1], b"conflicting second");
+    let both1 = create(
+        b"a1",
+        b"b-source-one",
+        vec![base],
+        b"first conflicting delta",
+    );
+    let both2 = create(
+        b"a2",
+        b"b-source-two",
+        vec![both1],
+        b"second conflicting delta",
+    );
     let onto = create(b"a0", b"b-destination", vec![base], b"other base");
     let main = "main".parse().unwrap();
     let original = "original".parse().unwrap();
     repo.compare_and_set_branch(&main, None, onto).unwrap();
     repo.compare_and_set_branch(&original, None, step2).unwrap();
     fs::write(root.join("a"), b"dirty active worktree").unwrap();
-    let run = |tip: ObjectId, name: &str| {
+    let run_with = |tip: ObjectId, name: &str, choices: &[String]| {
         Command::new(env!("CARGO_BIN_EXE_ravel"))
             .arg("--json")
             .arg("--at")
@@ -73,9 +85,15 @@ fn replay_stack_publishes_one_new_branch_and_exact_provenance_or_nothing() {
                 "--committer-email",
                 "replayer@example.test",
             ])
+            .args(
+                choices
+                    .iter()
+                    .flat_map(|choice| ["--resolve", choice.as_str()]),
+            )
             .output()
             .unwrap()
     };
+    let run = |tip, name| run_with(tip, name, &[]);
     let events_before = repo.operations(100).unwrap().len();
     let failed = run(bad, "conflicted");
     assert!(!failed.status.success(), "{failed:?}");
@@ -154,5 +172,86 @@ fn replay_stack_publishes_one_new_branch_and_exact_provenance_or_nothing() {
             .is_some()
     );
     assert_eq!(reopened.operations(100).unwrap().len(), count + 3);
+    let first_choice = format!("{both1}:b=base");
+    let second_choice = format!("{both2}:b=theirs");
+    let untouched_events = reopened.operations(100).unwrap().len();
+    for (n, choices) in [
+        vec![first_choice.clone()],
+        vec![format!("{both1}:a=base"), second_choice.clone()],
+        vec![
+            first_choice.clone(),
+            first_choice.clone(),
+            second_choice.clone(),
+        ],
+        vec![
+            format!("{base}:b=ours"),
+            first_choice.clone(),
+            second_choice.clone(),
+        ],
+        vec![format!("{step1}:b=ours")],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let name = format!("refused-{n}");
+        let revision = if n == 4 { step2 } else { both2 };
+        assert!(!run_with(revision, &name, &choices).status.success());
+        assert!(
+            reopened
+                .read_branch(&name.parse().unwrap())
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(reopened.operations(100).unwrap().len(), untouched_events);
+    }
+    let resolved = run_with(both2, "resolved", &[second_choice, first_choice]);
+    assert!(resolved.status.success(), "{resolved:?}");
+    let receipt: serde_json::Value = serde_json::from_slice(&resolved.stdout).unwrap();
+    let rows = receipt["stack"]["steps"].as_array().unwrap();
+    assert_eq!(
+        rows[0]["resolutions"],
+        serde_json::json!([{"path":"b","choice":"base"}])
+    );
+    assert_eq!(
+        rows[1]["resolutions"],
+        serde_json::json!([{"path":"b","choice":"theirs"}])
+    );
+    for row in rows {
+        let operation: uuid::Uuid = row["operation"].as_str().unwrap().parse().unwrap();
+        let choices = reopened.replay_choices(operation).unwrap();
+        assert_eq!(choices.len(), 1);
+        assert_eq!(
+            serde_json::to_value(choices.values().next().unwrap()).unwrap(),
+            row["resolutions"][0]["choice"]
+        );
+        assert_eq!(
+            reopened
+                .replay_provenance(operation)
+                .unwrap()
+                .unwrap()
+                .commit
+                .to_string(),
+            row["source"]
+        );
+    }
+    let first_resolved = Revision::Commit(rows[0]["result"].as_str().unwrap().parse().unwrap());
+    let final_resolved = Revision::Commit(rows[1]["result"].as_str().unwrap().parse().unwrap());
+    let first_export = root.join("resolved-first");
+    let final_export = root.join("resolved-final");
+    reopened
+        .materialize(&first_resolved, &first_export)
+        .unwrap();
+    reopened
+        .materialize(&final_resolved, &final_export)
+        .unwrap();
+    assert_eq!(fs::read(first_export.join("b")).unwrap(), b"b0");
+    assert_eq!(fs::read(final_export.join("a")).unwrap(), b"a2");
+    assert_eq!(fs::read(final_export.join("b")).unwrap(), b"b-source-two");
+    assert_eq!(fs::read(root.join("a")).unwrap(), b"dirty active worktree");
+    assert_eq!(reopened.read_branch(&main).unwrap(), Some(onto));
+    assert_eq!(
+        reopened.operations(100).unwrap().len(),
+        untouched_events + 3
+    );
     reopened.verify(true).unwrap();
 }

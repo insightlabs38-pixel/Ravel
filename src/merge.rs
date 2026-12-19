@@ -204,13 +204,12 @@ impl Repository {
         }))
     }
 
-    #[cfg(unix)]
-    fn resolve_replay_choices(
+    pub(crate) fn resolve_replay_choices(
         &self,
         candidate: CherryPickPlan,
         choices: &crate::replay::ReplayChoices,
     ) -> io::Result<(MergePlan, bool)> {
-        use crate::merge_state::Choice;
+        use crate::replay::Choice;
         let mut plan = candidate.plan;
         if choices.len() != plan.conflicts.len() {
             return Err(io::Error::new(

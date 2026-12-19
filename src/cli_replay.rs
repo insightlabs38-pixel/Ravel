@@ -1,10 +1,8 @@
 use clap::Args;
-#[cfg(unix)]
 use ravel::object::ObjectId;
 use ravel::{replay::ReplaySource, selector::Revision};
 use serde_json::json;
 use std::io;
-#[cfg(unix)]
 use std::io::Write;
 #[cfg(unix)]
 use uuid::Uuid;
@@ -56,25 +54,7 @@ pub(super) fn run(cli: &crate::Cli, args: &CherryPickArgs) -> io::Result<()> {
         )?;
         let mut choices = ravel::replay::ReplayChoices::new();
         for item in &args.choices {
-            let (path, value) = item.rsplit_once('=').ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "replay choice must be PATH=ours|theirs|base",
-                )
-            })?;
-            use ravel::merge_state::Choice;
-            let choice = match value {
-                "ours" => Choice::Ours,
-                "theirs" => Choice::Theirs,
-                "base" => Choice::Base,
-                _ => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "unknown replay conflict choice",
-                    ));
-                }
-            };
-            let path = path.parse().map_err(io::Error::other)?;
+            let (path, choice) = parse_choice(item)?;
             if choices.insert(path, choice).is_some() {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
@@ -174,6 +154,95 @@ fn outcome(
         writeln!(out, "Cherry-pick {phase}: {commit}")
     } else {
         writeln!(out, "Cherry-pick {phase}.")
+    }
+}
+
+#[derive(Args)]
+pub(super) struct ReplayStackArgs {
+    #[arg(long)]
+    base: Revision,
+    #[arg(long)]
+    source: Revision,
+    #[arg(long)]
+    onto: Revision,
+    #[arg(long)]
+    into: ravel::refs::BranchName,
+    #[arg(long)]
+    committer_name: Option<String>,
+    #[arg(long)]
+    committer_email: Option<String>,
+    /// Resolve an exact conflict with SOURCE_ID:PATH=ours|theirs|base.
+    #[arg(long = "resolve")]
+    choices: Vec<String>,
+}
+
+fn parse_choice(item: &str) -> io::Result<(ravel::path::RepoPath, ravel::replay::Choice)> {
+    use ravel::replay::Choice;
+    let (path, value) = item.rsplit_once('=').ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "replay choice must be PATH=ours|theirs|base",
+        )
+    })?;
+    let choice = match value {
+        "ours" => Choice::Ours,
+        "theirs" => Choice::Theirs,
+        "base" => Choice::Base,
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "unknown replay conflict choice",
+            ));
+        }
+    };
+    Ok((path.parse().map_err(io::Error::other)?, choice))
+}
+
+pub(super) fn run_stack(cli: &crate::Cli, args: &ReplayStackArgs) -> io::Result<()> {
+    let mut choices = ravel::stack_replay::StackChoices::new();
+    for input in &args.choices {
+        let (source, choice) = input.split_once(':').ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "stack choice must include exact SOURCE_ID:PATH=side",
+            )
+        })?;
+        let source: ObjectId = source.parse().map_err(io::Error::other)?;
+        let (path, choice) = parse_choice(choice)?;
+        if choices
+            .entry(source)
+            .or_default()
+            .insert(path, choice)
+            .is_some()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "duplicate choice for this source and path",
+            ));
+        }
+    }
+    let result = crate::repository_at(cli)?.replay_stack_with_choices(
+        &args.base,
+        &args.source,
+        &args.onto,
+        &args.into,
+        crate::identity(
+            args.committer_name.as_deref(),
+            args.committer_email.as_deref(),
+        )?,
+        choices,
+    )?;
+    let mut out = io::stdout().lock();
+    if cli.json {
+        writeln!(out, "{}", json!({"schema":1,"stack":result}))
+    } else {
+        writeln!(
+            out,
+            "Replayed {} commits to {} at {} without changing the working tree.",
+            result.steps.len(),
+            result.branch,
+            result.head
+        )
     }
 }
 
