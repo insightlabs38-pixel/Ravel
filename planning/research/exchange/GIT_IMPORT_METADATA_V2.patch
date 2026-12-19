@@ -1,0 +1,212 @@
+--- a/src/git_exchange.rs
++++ b/src/git_exchange.rs
+@@ -574,10 +574,61 @@
+     bytes: u64,
+ }
+ 
++/// A verified canonical Git Commit with still-unmapped native parents.
++struct PreparedGitCommit {
++    tree: GitId,
++    parents: Vec<GitId>,
++    native: Commit,
++}
++
++impl PreparedGitCommit {
++    fn prepare(raw: &gix::Object<'_>) -> io::Result<Self> {
++        let decoded = raw.try_to_commit_ref().map_err(git_err)?;
++        check_git_commit_headers(raw.id, &decoded)?;
++        let tree = decoded.tree();
++        let parents: Vec<_> = decoded.parents().collect();
++        // Only identity/message fields are used in the exact Git roundtrip.
++        // Resolve native object identifiers after all dependencies are installed.
++        let native = Commit {
++            root: ObjectId([0; 32]),
++            parents: Vec::new(),
++            author: from_signature(decoded.author().map_err(git_err)?)?,
++            committer: from_signature(decoded.committer().map_err(git_err)?)?,
++            message: decoded.message.to_vec(),
++        };
++        exact(&raw.data, &git_commit(&native, tree, parents.clone()))?;
++        Ok(Self {
++            tree,
++            parents,
++            native,
++        })
++    }
++
++    fn children(&self) -> impl Iterator<Item = (GitId, GitKind)> + '_ {
++        std::iter::once((self.tree, GitKind::Tree))
++            .chain(self.parents.iter().copied().map(|id| (id, GitKind::Commit)))
++    }
++
++    fn resolve(mut self, reader: &ImportReader<'_, '_>) -> io::Result<MetadataObject> {
++        self.native.root = reader.mapped(self.tree, Kind::Tree)?;
++        self.native.parents = self
++            .parents
++            .iter()
++            .map(|&id| reader.mapped(id, Kind::Commit))
++            .collect::<io::Result<_>>()?;
++        Ok(MetadataObject::Commit(self.native))
++    }
++}
++
+ impl ImportReader<'_, '_> {
+     fn translate(&mut self, start: GitId, kind: GitKind) -> io::Result<Imported> {
+         let mut pending = vec![(start, kind, false)];
+         let mut active = HashSet::new();
++        // Unlike holding Gitoxide buffers, a small prepared Commit lets
++        // the object library reuse its read buffer for the next lookup.
++        const MAX_PREPARED_BYTES: usize = 1 << 20;
++        let mut prepared: HashMap<GitId, (PreparedGitCommit, usize)> = HashMap::new();
++        let mut in_flight = 0;
+         while let Some((id, expected, finalizing)) = pending.pop() {
+             if let Some(existing) = self.map.get(&id) {
+                 if existing.kind != native_kind(expected) {
+@@ -590,6 +641,22 @@
+             {
+                 return Err(invalid("Git graph exceeds import work budget"));
+             }
++            if finalizing {
++                if let Some((commit, account)) = prepared.remove(&id) {
++                    in_flight -= account;
++                    let object = commit.resolve(self)?;
++                    let native = self.pool.store_imported_metadata(&object)?;
++                    self.map.insert(
++                        id,
++                        Imported {
++                            id: native,
++                            kind: Kind::Commit,
++                        },
++                    );
++                    active.remove(&id);
++                    continue;
++                }
++            }
+             let raw = read_git_object(self.git, id, expected)?;
+             if let Some(limit) = self.limits.total_bytes.filter(|_| !finalizing) {
+                 self.bytes = self
+@@ -626,7 +693,20 @@
+                     return Err(invalid("Git graph contains a cycle"));
+                 }
+                 pending.push((id, expected, true));
+-                let children = git_children(raw)?;
++                let children = if expected == GitKind::Commit
++                    && raw.data.len() <= 32 << 10
++                    && prepared.len() < 2048
++                    && in_flight + raw.data.len() * 2 + 256 <= MAX_PREPARED_BYTES
++                {
++                    let accounted = raw.data.len() * 2 + 256;
++                    let prepared_commit = PreparedGitCommit::prepare(&raw)?;
++                    let children = prepared_commit.children().collect::<Vec<_>>();
++                    prepared.insert(id, (prepared_commit, accounted));
++                    in_flight += accounted;
++                    children
++                } else {
++                    git_children(raw)?
++                };
+                 if pending.len() + children.len() > self.limits.objects {
+                     return Err(invalid("Git dependency queue exceeds budget"));
+                 }
+@@ -654,27 +734,7 @@
+ 
+     fn finalize(&mut self, raw: gix::Object<'_>) -> io::Result<ObjectId> {
+         let item = match raw.kind {
+-            GitKind::Commit => {
+-                let object = raw.try_into_commit().map_err(git_err)?;
+-                let decoded = object.decode().map_err(git_err)?;
+-                check_git_commit_headers(object.id, &decoded)?;
+-                let author = from_signature(decoded.author().map_err(git_err)?)?;
+-                let committer = from_signature(decoded.committer().map_err(git_err)?)?;
+-                let tree = decoded.tree();
+-                let parents: Vec<_> = decoded.parents().collect();
+-                let native = Commit {
+-                    root: self.mapped(tree, Kind::Tree)?,
+-                    parents: parents
+-                        .iter()
+-                        .map(|&id| self.mapped(id, Kind::Commit))
+-                        .collect::<io::Result<_>>()?,
+-                    author,
+-                    committer,
+-                    message: decoded.message.to_vec(),
+-                };
+-                exact(&object.data, &git_commit(&native, tree, parents))?;
+-                MetadataObject::Commit(native)
+-            }
++            GitKind::Commit => PreparedGitCommit::prepare(&raw)?.resolve(self)?,
+             GitKind::Tree => {
+                 let object = raw.try_into_tree().map_err(git_err)?;
+                 let tree = object.decode().map_err(git_err)?;
+--- /dev/null
++++ b/scripts/git-import-verified-metadata-holdout.py
+@@ -0,0 +1,71 @@
++#!/usr/bin/env python3
++"""Compare full Git migration with independently checked native and Git ref IDs."""
++import argparse
++import csv
++import hashlib
++from pathlib import Path
++import runpy
++import shutil
++import subprocess
++import sys
++import tempfile
++
++helpers = runpy.run_path(str(Path(__file__).with_name("packed-restore-holdout.py")))
++argv, execute, timed, digest = (helpers[k] for k in ("argv", "execute", "timed", "digest"))
++p = argparse.ArgumentParser(description=__doc__)
++for name in ("baseline", "candidate", "ripgrep_bare", "scratch"):
++    p.add_argument(name, type=lambda s: Path(s).resolve(strict=True))
++p.add_argument("--rounds", type=int, default=6)
++a = p.parse_args()
++assert a.rounds >= 4 and digest(a.baseline) != digest(a.candidate)
++pin = "4ee6dbe422f05025a26388a8a863ba4b99e43bb7"
++def git(root, *cmd):
++    return subprocess.check_output(["git", "-C", root, *cmd], text=True).strip()
++assert git(a.ripgrep_bare, "rev-parse", "compat-holdout") == pin
++out = csv.writer(sys.stdout, lineterminator="\n")
++out.writerow(("case", "commits", "pair", "arm", "ns", "cpu_s", "rss_kib", "git_tip"))
++with tempfile.TemporaryDirectory(dir=a.scratch, prefix="ravel-git-metadata-") as d:
++    top = Path(d)
++    def old(at, *cmd):
++        return execute(argv(a.baseline, at, *cmd))
++    source = top / "reference-native"
++    old(top, "git", "import", a.ripgrep_bare, "--branch", "compat-holdout", "--into", source)
++    sha256 = top / "sha256.git"
++    old(source, "git", "export", "--into", sha256, "--algorithm", "sha256")
++    git(sha256, "repack", "-ad")
++    assert git(sha256, "rev-parse", "--show-object-format") == "sha256"
++    opaque = top / "opaque"
++    subprocess.run(["git", "clone", "--quiet", "--single-branch", "--no-tags",
++                    "-b", "compat-holdout", a.ripgrep_bare, opaque], check=True)
++    (opaque / "opaque.bin").write_bytes(hashlib.shake_256(
++        b"opaque data outside the retained metadata class").digest(16 << 20))
++    git(opaque, "add", "opaque.bin")
++    git(opaque, "-c", "core.hooksPath=/dev/null", "-c", "user.name=Fixture",
++        "-c", "user.email=fixture@example.test", "-c", "commit.gpgsign=false",
++        "commit", "-m", "Append an opaque control file")
++    git(opaque, "repack", "-ad")
++    for case, git_root in (("ripgrep-sha1", a.ripgrep_bare), ("ripgrep-sha256", sha256),
++                           ("opaque", opaque)):
++        tip = git(git_root, "rev-parse", "compat-holdout")
++        commits = int(git(git_root, "rev-list", "--count", tip))
++        expected = None
++        for pair in range(a.rounds):
++            variants = (("old", a.baseline), ("new", a.candidate))
++            for arm, exe in (variants if pair % 2 == 0 else variants[::-1]):
++                dest, back = top / "migrated", top / "roundtrip.git"
++                report, wall, cpu, rss = timed(argv(exe, top, "git", "import", git_root,
++                                                   "--branch", "compat-holdout", "--into", dest))
++                source_pin = execute(argv(exe, dest, "git", "map", tip))
++                verified = execute(argv(exe, dest, "verify", "--deep"))["verification"]
++                exact = (report, source_pin, verified)
++                if expected is None:
++                    expected = exact
++                assert exact == expected and verified["objects"]["commits"] == commits
++                algo = report["import"]["algorithm"]
++                execute(argv(exe, dest, "git", "export", "--into", back, "--algorithm", algo))
++                assert git(back, "rev-parse", "compat-holdout") == tip
++                git(back, "fsck", "--strict", "--no-progress")
++                out.writerow((case, commits, pair, arm, wall, cpu, rss, tip))
++                sys.stdout.flush()
++                shutil.rmtree(dest)
++                shutil.rmtree(back)

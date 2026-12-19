@@ -30,3 +30,21 @@ this larger change on selected-component evidence.
 [Patch](S3_PROJECT_ONE_PASS_FULL.patch) and [raw pairs](S3_PROJECT_ONE_PASS_FULL.csv).
 Apply the prototype to the same source above and run
 `scripts/s3-project-validate-once-holdout.py` against an isolated provider.
+
+## Compact prepared Git Commit plans
+
+A narrower follow-up retained only typed, canonical Commit fields and
+released each Gitoxide read buffer immediately. It left other metadata
+and opaque Blob handling unchanged. Twelve focused migration integration
+cases, four private process-cut tests, strict checks, and all 72 real
+paired measurements reproduced exact native receipts and independent Git
+roundtrips. On ext4, SHA-256 median wall time fell 2.19→1.97 s in four of
+six pairs, but SHA-1 median wall was flat. In tmpfs the SHA-256 control
+went 125→166 ms (only one of six faster), and the opaque ext4 control
+used more CPU. Keep the normal migration pipeline; profile the exact
+read/decoder/durability split before another retention design.
+
+[Patch](GIT_IMPORT_METADATA_V2.patch), [ext4](GIT_IMPORT_METADATA_V2_EXT4.csv),
+and [tmpfs](GIT_IMPORT_METADATA_V2_TMPFS.csv). Use the same exact source
+and script as V1. Measured V2 Linux executable SHA-256:
+`4531d134a65151a1bdd4835870b4c3598a5e46e1d1266b47f7750f2e8c358ceb`.
