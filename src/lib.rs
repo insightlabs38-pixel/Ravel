@@ -17,6 +17,7 @@ pub mod format;
 pub mod git_exchange;
 pub mod graph;
 pub mod history;
+pub mod history_query;
 #[cfg(unix)]
 pub mod host_run;
 pub mod impact;

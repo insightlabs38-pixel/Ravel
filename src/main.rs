@@ -174,6 +174,12 @@ enum Command {
         #[command(subcommand)]
         command: cli_pipeline::PipelineCommand,
     },
+    /// Evaluate a bounded commit-set expression over pinned repository history.
+    Query {
+        expression: String,
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+    },
     /// Coordinate independent native repositories in a Project.
     Project {
         #[command(subcommand)]
@@ -370,6 +376,7 @@ fn main() -> ExitCode {
         Command::Git { command } => git_exchange(&cli, command),
         Command::Bundle { command } => cli_bundle::run(&cli, command),
         Command::Remote { command } => cli_remote::run(&cli, command),
+        Command::Query { expression, limit } => query_history(&cli, expression, *limit),
         Command::Project { command } => cli_project::run(&cli, command),
         #[cfg(feature = "backend")]
         Command::Backend { project, command } => cli_backend::run(&cli, *project, command),
@@ -410,6 +417,7 @@ fn main() -> ExitCode {
         Command::Bundle { .. } => "BUNDLE",
         Command::Remote { .. } => "LOCAL_REMOTE",
         Command::Project { .. } => "PROJECT",
+        Command::Query { .. } => "HISTORY_QUERY",
         Command::Pipeline { .. } => "PIPELINE",
         #[cfg(feature = "backend")]
         Command::Backend { .. } => "BACKEND",
@@ -1673,5 +1681,26 @@ fn switch_result(
         writeln!(out, "switched to {}", branch.as_str())
     } else {
         writeln!(out, "already on {}", branch.as_str())
+    }
+}
+
+fn query_history(cli: &Cli, expression: &str, limit: usize) -> io::Result<()> {
+    let result = repository_at(cli)?.query_history(expression, limit)?;
+    let mut out = io::stdout().lock();
+    if cli.json {
+        writeln!(out, "{}", serde_json::json!({"schema":1,"query":result}))
+    } else {
+        for row in &result.commits {
+            writeln!(out, "{}  {}", row.id, row.subject.escape_debug())?;
+        }
+        if result.commits.len() < result.total {
+            writeln!(
+                out,
+                "Showing {} of {} matching commits",
+                result.commits.len(),
+                result.total
+            )?;
+        }
+        Ok(())
     }
 }
