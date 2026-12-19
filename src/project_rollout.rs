@@ -36,8 +36,15 @@ pub struct ProjectGeneration {
     pub previous: Option<Uuid>,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum Promotion {
+    Manual,
+    Latest,
+    Follow(crate::project_follow::Witness),
+}
+
 impl Project {
-    fn rollout_store(&self, create: bool) -> io::Result<RunStore> {
+    pub(crate) fn rollout_store(&self, create: bool) -> io::Result<RunStore> {
         RunStore::open(&self.info().root.join(METADATA), create)
     }
 
@@ -146,7 +153,7 @@ impl Project {
         spec: &ReleaseSpec,
     ) -> io::Result<ProjectGeneration> {
         let plan = self.release_plan(selector, run, spec)?;
-        self.rollout_activate(name, expected, &plan.id, &plan.evidence, false)
+        self.rollout_activate(name, expected, &plan.id, &plan.evidence, Promotion::Manual)
     }
 
     /// Select the newest full success for one pinned Snapshot and pipeline.
@@ -169,7 +176,8 @@ impl Project {
                 )
             })?;
         let plan = self.release_plan(&SnapshotSelector::Id(snapshot.id), run, spec)?;
-        let generation = self.rollout_activate(name, expected, &plan.id, &plan.evidence, true)?;
+        let generation =
+            self.rollout_activate(name, expected, &plan.id, &plan.evidence, Promotion::Latest)?;
         Ok((generation, run))
     }
 
@@ -185,7 +193,7 @@ impl Project {
         if plan.evidence.project != self.info().id {
             return invalid("signed release belongs to a different Project");
         }
-        self.rollout_activate(name, expected, &plan.id, &plan.evidence, false)
+        self.rollout_activate(name, expected, &plan.id, &plan.evidence, Promotion::Manual)
     }
 
     pub fn rollout_rollback(
@@ -196,16 +204,16 @@ impl Project {
     ) -> io::Result<ProjectGeneration> {
         let c = self.rollout_store(false)?.connection()?;
         let (release, evidence) = generation(&c, name, target)?;
-        self.rollout_activate(name, Some(expected), &release, &evidence, false)
+        self.rollout_activate(name, Some(expected), &release, &evidence, Promotion::Manual)
     }
 
-    fn rollout_activate(
+    pub(crate) fn rollout_activate(
         &self,
         name: &str,
         expected: Option<Uuid>,
         release: &str,
         evidence: &ReleaseEvidence,
-        reuse_unchanged: bool,
+        promotion: Promotion,
     ) -> io::Result<ProjectGeneration> {
         let store = self.rollout_store(false)?;
         let mut db = store.connection()?;
@@ -231,7 +239,13 @@ impl Project {
                 "Project rollout desired generation changed",
             ));
         }
-        if let Some(existing) = current.desired.filter(|_| reuse_unchanged) {
+        if let Promotion::Follow(witness) = promotion {
+            crate::project_follow::check_witness(&tx, &current.name, expected, witness)?;
+        }
+        if let Some(existing) = current
+            .desired
+            .filter(|_| !matches!(promotion, Promotion::Manual))
+        {
             let matched: Option<Option<String>> = tx.query_row(
                 "SELECT previous FROM project_generations WHERE id=?1 AND rollout=?2 AND release=?3",
                 params![existing.to_string(), current.name, release], |row| row.get(0),
@@ -240,6 +254,9 @@ impl Project {
                 let previous = previous
                     .map(|id| id.parse().map_err(io::Error::other))
                     .transpose()?;
+                if let Promotion::Follow(witness) = promotion {
+                    crate::project_follow::mark_seen(&tx, &current.name, existing, witness)?;
+                }
                 tx.commit().map_err(sql_error)?;
                 return Ok(ProjectGeneration {
                     id: existing,
@@ -265,6 +282,9 @@ impl Project {
             params![id.to_string(), current.name],
         )
         .map_err(sql_error)?;
+        if let Promotion::Follow(witness) = promotion {
+            crate::project_follow::mark_seen(&tx, &current.name, id, witness)?;
+        }
         tx.commit().map_err(sql_error)?;
         Ok(ProjectGeneration {
             id,
@@ -293,7 +313,13 @@ impl Project {
         let mut tried: Option<(Option<Uuid>, bool)> = None;
         let mut served = 0usize;
         let mut checked = std::time::Instant::now() - Duration::from_secs(1);
+        let mut followed = checked;
+        let mut follow_error = None;
         while limit.is_none_or(|n| served < n) {
+            if followed.elapsed() >= Duration::from_secs(1) {
+                self.background_refresh_project_follow(&store, name, &mut follow_error);
+                followed = std::time::Instant::now();
+            }
             if checked.elapsed() >= Duration::from_millis(100) {
                 let current = status(&c, name)?;
                 let desired = current.desired;
@@ -562,7 +588,7 @@ fn generation(c: &Connection, name: &str, id: Uuid) -> io::Result<(String, Relea
     ))
 }
 
-fn status(c: &Connection, name: &str) -> io::Result<ProjectRolloutStatus> {
+pub(crate) fn status(c: &Connection, name: &str) -> io::Result<ProjectRolloutStatus> {
     let (name, port, desired, serving, problem): (
         String,
         u16,

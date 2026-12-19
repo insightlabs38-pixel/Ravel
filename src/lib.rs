@@ -49,6 +49,7 @@ pub mod project;
 mod project_backend;
 pub mod project_bisect;
 pub mod project_exchange;
+pub mod project_follow;
 pub mod project_history;
 pub mod project_manifest;
 mod project_pin;

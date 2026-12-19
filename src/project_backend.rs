@@ -77,8 +77,18 @@ impl<'a> Supervisor<'a> {
         }
         let mut tried: Option<(Option<Uuid>, bool)> = None;
         let mut checked = Instant::now();
+        let mut followed = checked - Duration::from_secs(1);
+        let mut follow_error = None;
         let mut repaired = None;
         while !done.load(Ordering::Acquire) {
+            if followed.elapsed() >= Duration::from_secs(1) {
+                self.project.background_refresh_project_follow(
+                    self.store,
+                    self.name,
+                    &mut follow_error,
+                );
+                followed = Instant::now();
+            }
             let state = self.project.rollout_status(self.name)?;
             let wanted = state.desired;
             if tried.is_none_or(|(generation, failed)| {

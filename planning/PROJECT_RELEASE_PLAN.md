@@ -25,3 +25,9 @@ With the optional backend feature, a service may carry a strict `[services.backe
 This command only emits a plan. It does not build, release, open ports, run migrations, or change desired state.
 
 For an operator-driven rollout, `project rollout promote-latest NAME SPEC --snapshot REV --pipeline EXACT_PIPELINE` selects the newest recorded full success for that exact published Snapshot and pipeline. It does not accept a newer cache replay/focused Run or substitute older same-content history. Pass `--expect CURRENT_GENERATION` after the first promotion. Repeating the exact plan keeps its generation unchanged. This is explicit unsigned promotion, not an alternative to a signed-promotion requirement.
+
+### Follow an exact release policy
+
+`project rollout follow NAME SPEC --ref main --pipeline EXACT_PIPELINE --expect CURRENT_GENERATION` explicitly arms automatic unsigned promotion while that rollout's local supervisor is running. The rule retains the validated spec, not a working-file path, and selects the newest full success for the exact published Snapshot on the selected ref. For a rollout with no desired generation yet, omit `--expect`. A focused/cache Run cannot move the rollout. Use `follow-status NAME` to see the last candidate and any admission problem.
+
+Manual promotion or rollback fences the policy when it changes desired state. Re-arm with the new expected generation to resume, or use `unfollow NAME` to stop following without changing either pointer. An unchanged exact release does not create another generation. This is not a signature policy, an implicit service start, or a guarantee that a published Project ref cannot change during admission: the approved candidate is always pinned to a single exact Snapshot.

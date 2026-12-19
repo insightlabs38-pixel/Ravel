@@ -6,7 +6,10 @@ use ravel::{
 };
 use std::{
     fs,
+    io::{Read, Write},
+    net::{Ipv4Addr, TcpListener, TcpStream},
     process::{Command, Output},
+    time::{Duration, Instant},
 };
 
 #[test]
@@ -90,13 +93,13 @@ fn latest_rollout_selects_exact_full_run_not_newer_cache_and_reuses_unchanged_pl
     let pipeline = earlier["pipeline"].as_str().unwrap();
 
     let spec = temp.path().join("services.toml");
-    fs::write(
-        &spec,
-        "schema=1\nmigration='none'\n[[services]]\nname='site'\ntask='page'\n",
-    )
-    .unwrap();
+    let release_definition = "schema=1\nmigration='none'\n[[services]]\nname='site'\ntask='page'\n";
+    fs::write(&spec, release_definition).unwrap();
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let port = listener.local_addr().unwrap().port().to_string();
+    drop(listener);
     reply(call(&[
-        "project", "rollout", "init", "site", "--port", "49155",
+        "project", "rollout", "init", "site", "--port", &port,
     ]));
     let promote = |pipeline: &str, expect: Option<&str>| {
         let mut args = vec![
@@ -135,4 +138,154 @@ fn latest_rollout_selects_exact_full_run_not_newer_cache_and_reuses_unchanged_pl
     assert_eq!(newer_promotion["run"], newer["id"]);
     assert_ne!(newer_promotion["generation"]["id"], first_generation);
     assert!(!promote(pipeline, Some(first_generation)).status.success());
+
+    let start = newer_promotion["generation"]["id"].as_str().unwrap();
+    let follow = reply(call(&[
+        "project",
+        "rollout",
+        "follow",
+        "site",
+        spec.to_str().unwrap(),
+        "--pipeline",
+        pipeline,
+        "--expect",
+        start,
+    ]));
+    assert_eq!(follow["follow"]["paused"], false);
+    project.refresh_rollout_follow("site").unwrap();
+    assert_eq!(
+        project
+            .rollout_status("site")
+            .unwrap()
+            .desired
+            .unwrap()
+            .to_string(),
+        start
+    );
+    fs::write(&spec, b"dirty release spec is not consulted").unwrap();
+    let third = reply(call(&["project", "snapshot", "create"]));
+    let third = third["snapshot"]["id"].as_str().unwrap();
+    let cached = run(third, true);
+    assert_eq!(cached["full_coverage"], false);
+    project.refresh_rollout_follow("site").unwrap();
+    assert_eq!(
+        project
+            .rollout_status("site")
+            .unwrap()
+            .desired
+            .unwrap()
+            .to_string(),
+        start
+    );
+    let third_run = run(third, false);
+
+    struct Server(std::process::Child);
+    impl Drop for Server {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let mut server = Server(
+        Command::new(env!("CARGO_BIN_EXE_ravel"))
+            .arg("--at")
+            .arg(&root)
+            .args(["project", "rollout", "serve", "site", "--requests", "1"])
+            .spawn()
+            .unwrap(),
+    );
+    let deadline = Instant::now() + Duration::from_secs(9);
+    let automatic = loop {
+        let current = project.rollout_status("site").unwrap();
+        if let Some(id) = current.desired.filter(|id| id.to_string() != start) {
+            if current.serving == Some(id) {
+                break id;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Project follow never served a new exact candidate: {current:?}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert_eq!(
+        project
+            .rollout_follow_status("site")
+            .unwrap()
+            .unwrap()
+            .last_run
+            .unwrap()
+            .to_string(),
+        third_run["id"].as_str().unwrap()
+    );
+    let mut socket = TcpStream::connect(format!("127.0.0.1:{port}")).unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    socket
+        .write_all(b"GET /site/index.html HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .unwrap();
+    let mut response = String::new();
+    socket.read_to_string(&mut response).unwrap();
+    assert!(response.starts_with("HTTP/1.1 200"));
+    assert!(response.ends_with("identical output"));
+    assert!(server.0.wait().unwrap().success());
+    let manual = project
+        .rollout_rollback("site", automatic, first_generation.parse().unwrap())
+        .unwrap();
+    assert!(
+        project
+            .rollout_follow_status("site")
+            .unwrap()
+            .unwrap()
+            .paused
+    );
+    let fourth = reply(call(&["project", "snapshot", "create"]));
+    run(fourth["snapshot"]["id"].as_str().unwrap(), false);
+    project.refresh_rollout_follow("site").unwrap();
+    assert_eq!(
+        project.rollout_status("site").unwrap().desired,
+        Some(manual.id)
+    );
+    fs::write(&spec, release_definition).unwrap();
+    let wrong_fence = call(&[
+        "project",
+        "rollout",
+        "follow",
+        "site",
+        spec.to_str().unwrap(),
+        "--pipeline",
+        pipeline,
+        "--expect",
+        &automatic.to_string(),
+    ]);
+    assert!(!wrong_fence.status.success());
+    assert!(
+        project
+            .rollout_follow_status("site")
+            .unwrap()
+            .unwrap()
+            .paused
+    );
+    let reset = reply(call(&[
+        "project",
+        "rollout",
+        "follow",
+        "site",
+        spec.to_str().unwrap(),
+        "--pipeline",
+        pipeline,
+        "--expect",
+        &manual.id.to_string(),
+    ]));
+    assert_eq!(reset["follow"]["paused"], false);
+    project.refresh_rollout_follow("site").unwrap();
+    let fourth_id = project.rollout_status("site").unwrap().desired.unwrap();
+    assert_ne!(fourth_id, manual.id);
+    assert!(project.unfollow_rollout("site").unwrap());
+    assert!(project.rollout_follow_status("site").unwrap().is_none());
+    assert_eq!(
+        project.rollout_status("site").unwrap().desired,
+        Some(fourth_id)
+    );
 }

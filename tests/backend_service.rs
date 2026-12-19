@@ -290,11 +290,12 @@ mod hosted {
         };
         let image = std::env::var("RAVEL_OCI_TEST_IMAGE").unwrap();
         let good = "['/bin/httpd','-f','-p','8080','-h','/artifact']";
-        let spec = |web| {
-            ReleaseSpec::parse(&format!(
-            "schema=1\nmigration='none'\n[[services]]\nname='api'\ntask='api'\n[services.backend]\nschema=1\nimage='{image}'\ncontainer_port=8080\nhealth='/'\nargv={good}\n[[services]]\nname='web'\ntask='web'\nrequires=['api']\n[services.backend]\nschema=1\nimage='{image}'\ncontainer_port=8080\nhealth='/'\nargv={web}\n",
-        )).unwrap()
+        let spec_text = |web| {
+            format!(
+                "schema=1\nmigration='none'\n[[services]]\nname='api'\ntask='api'\n[services.backend]\nschema=1\nimage='{image}'\ncontainer_port=8080\nhealth='/'\nargv={good}\n[[services]]\nname='web'\ntask='web'\nrequires=['api']\n[services.backend]\nschema=1\nimage='{image}'\ncontainer_port=8080\nhealth='/'\nargv={web}\n",
+            )
         };
+        let spec = |web| ReleaseSpec::parse(&spec_text(web)).unwrap();
         let fixed = port();
         assert!(
             project
@@ -411,22 +412,51 @@ mod hosted {
             .unwrap();
         await_state(bad.id, first.id, true);
         read("one");
-        let good_generation = project
-            .rollout_promote(
+        let exact_pipeline = store.receipt(next_run).unwrap().pipeline.parse().unwrap();
+        project
+            .follow_rollout(
                 "group",
+                &main,
+                exact_pipeline,
+                &spec_text(good),
                 Some(bad.id),
-                &SnapshotSelector::Id(next),
-                next_run,
-                &spec(good),
             )
             .unwrap();
-        await_state(good_generation.id, good_generation.id, false);
+        let deadline = Instant::now() + Duration::from_secs(45);
+        let good_generation = loop {
+            let status = project.rollout_status("group").unwrap();
+            if let Some(good) = status.desired.filter(|id| *id != bad.id) {
+                if status.serving == Some(good) && status.problem.is_none() {
+                    break good;
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "follow did not activate both backends: {status:?}"
+            );
+            thread::sleep(Duration::from_millis(70));
+        };
+        assert_eq!(
+            project
+                .rollout_follow_status("group")
+                .unwrap()
+                .unwrap()
+                .last_run,
+            Some(next_run)
+        );
         read("two");
         runner.finished();
         drop(runner);
         let rollback = project
-            .rollout_rollback("group", good_generation.id, first.id)
+            .rollout_rollback("group", good_generation, first.id)
             .unwrap();
+        assert!(
+            project
+                .rollout_follow_status("group")
+                .unwrap()
+                .unwrap()
+                .paused
+        );
         let mut restarted = Supervisor::start_project(&root, owner, 2);
         await_state(rollback.id, rollback.id, false);
         read("one");

@@ -154,6 +154,24 @@ pub(super) enum RolloutCommand {
         #[arg(long)]
         expect: Option<uuid::Uuid>,
     },
+    /// Follow one published Project ref and exact pipeline while the supervisor is running.
+    Follow {
+        name: String,
+        input: PathBuf,
+        #[arg(long = "ref", default_value = "main")]
+        reference: ravel::refs::BranchName,
+        #[arg(long)]
+        pipeline: ObjectId,
+        #[arg(long)]
+        expect: Option<uuid::Uuid>,
+    },
+    FollowStatus {
+        name: String,
+    },
+    /// Stop automatic promotion without changing the desired or serving generation.
+    Unfollow {
+        name: String,
+    },
     /// Promote only after verifying the exact release against an independently trusted key.
     #[cfg(feature = "signing")]
     PromoteSigned {
@@ -369,6 +387,35 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
                 } else {
                     print_generation(cli, &mut out, &generation)?;
                     writeln!(out, "Verified full Run {run}")
+                }
+            }
+            RolloutCommand::Follow {
+                name,
+                input,
+                reference,
+                pipeline,
+                expect,
+            } => {
+                let raw = ravel::io::read_bounded(File::open(input)?, 64 << 10)?;
+                let source = std::str::from_utf8(&raw).map_err(io::Error::other)?;
+                let configured =
+                    project.follow_rollout(name, reference, *pipeline, source, *expect)?;
+                print_project_follow(cli, &mut out, Some(configured))
+            }
+            RolloutCommand::FollowStatus { name } => {
+                print_project_follow(cli, &mut out, project.rollout_follow_status(name)?)
+            }
+            RolloutCommand::Unfollow { name } => {
+                let removed = project.unfollow_rollout(name)?;
+                if cli.json {
+                    writeln!(out, "{}", json!({"schema":1,"removed":removed}))
+                } else if removed {
+                    writeln!(
+                        out,
+                        "Stopped following; desired generation was not changed."
+                    )
+                } else {
+                    writeln!(out, "No Project rollout follow rule.")
                 }
             }
             #[cfg(feature = "signing")]
@@ -603,6 +650,33 @@ fn print_rollout(
         }
         Ok(())
     }
+}
+
+fn print_project_follow(
+    cli: &crate::Cli,
+    out: &mut impl Write,
+    follow: Option<ravel::project_follow::ProjectRolloutFollow>,
+) -> io::Result<()> {
+    if cli.json {
+        return writeln!(out, "{}", json!({"schema":1,"follow":follow}));
+    }
+    let Some(follow) = follow else {
+        return writeln!(out, "No Project rollout follow rule.");
+    };
+    let state = if follow.paused {
+        "paused after an explicit desired-generation change"
+    } else {
+        "armed"
+    };
+    writeln!(
+        out,
+        "{} using pipeline {} ({state})",
+        follow.reference, follow.pipeline
+    )?;
+    if let Some(problem) = follow.problem {
+        writeln!(out, "Candidate not promoted: {}", problem.escape_debug())?;
+    }
+    Ok(())
 }
 
 fn print_generation(

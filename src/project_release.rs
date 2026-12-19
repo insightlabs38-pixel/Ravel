@@ -72,6 +72,13 @@ pub struct ReleaseService {
 }
 
 impl ReleaseSpec {
+    pub(crate) fn validate_automatic(&self) -> io::Result<()> {
+        if self.migration != Migration::None {
+            return invalid("automatic Project rollout follow does not handle manual migrations");
+        }
+        self.ordered().map(|_| ())
+    }
+
     pub fn parse(text: &str) -> io::Result<Self> {
         if text.len() > 64 << 10 {
             return invalid("Project release specification exceeds 64 KiB");
