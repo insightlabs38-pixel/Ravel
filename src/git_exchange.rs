@@ -26,6 +26,7 @@ use uuid::Uuid;
 const MAX_OBJECT_BYTES: u64 = 64 << 20;
 const MAX_OBJECTS: usize = 1_000_000;
 const MAX_REFS: usize = 10_000;
+const EXPORT_INCOMPLETE: &str = "RAVEL-EXPORT-INCOMPLETE";
 
 #[derive(Clone, Copy)]
 struct ImportLimits {
@@ -318,6 +319,7 @@ fn open_local(path: &Path) -> io::Result<gix::Repository> {
         Err(e) => return Err(e),
     };
     for name in [
+        EXPORT_INCOMPLETE,
         "commondir",
         "shallow",
         "objects/info/alternates",
@@ -933,9 +935,23 @@ struct NativeRef {
     kind: Kind,
 }
 
+#[derive(Clone, Copy, Default)]
+pub struct GitExportOptions {
+    /// Also flush exported Git payload files and directory entries before publication.
+    pub durable: bool,
+}
+
 pub fn export(source: &Repository, into: &Path) -> io::Result<GitExport> {
+    export_with_options(source, into, GitExportOptions::default())
+}
+
+pub fn export_with_options(
+    source: &Repository,
+    into: &Path,
+    options: GitExportOptions,
+) -> io::Result<GitExport> {
     let (head, refs) = read_native_refs(source)?;
-    export_refs(source, into, &head, refs, None)
+    export_refs_with(source, into, &head, refs, None, options, || {})
 }
 
 /// Export one exact Commit and its ancestors under a single new branch.
@@ -945,8 +961,18 @@ pub fn export_revision(
     branch: &BranchName,
     into: &Path,
 ) -> io::Result<GitExport> {
+    export_revision_with_options(source, revision, branch, into, GitExportOptions::default())
+}
+
+pub fn export_revision_with_options(
+    source: &Repository,
+    revision: &Revision,
+    branch: &BranchName,
+    into: &Path,
+    options: GitExportOptions,
+) -> io::Result<GitExport> {
     let pinned = source.inspect_revision(revision)?.id;
-    export_refs(
+    export_refs_with(
         source,
         into,
         branch,
@@ -956,21 +982,54 @@ pub fn export_revision(
             kind: Kind::Commit,
         }],
         Some(pinned),
+        options,
+        || {},
     )
 }
 
-fn export_refs(
+fn export_refs_with(
     source: &Repository,
     into: &Path,
     head: &BranchName,
     refs: Vec<NativeRef>,
     source_revision: Option<ObjectId>,
+    options: GitExportOptions,
+    before_publish: impl FnOnce(),
 ) -> io::Result<GitExport> {
     crate::verify::walk(source, refs.iter().map(|r| (r.kind, r.id)).collect(), true)?;
-    fs::create_dir(into)?;
-    gix::init_bare(into).map_err(git_err)?;
+    if into.file_name().is_none() {
+        return Err(invalid("Git export requires a new destination directory"));
+    }
+    let parent = into
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    match fs::symlink_metadata(into) {
+        Ok(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "Git export destination already exists",
+            ));
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+        Err(error) => return Err(error),
+    }
+
+    // A same-filesystem exclusive rename makes the finished archive visible
+    // at once, without replacing even an empty competing directory.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let staging = tempfile::Builder::new()
+        .prefix(".ravel-git-export-")
+        .tempdir_in(parent)?;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let bare = staging.path().join("bare");
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let bare = into.to_path_buf();
+
+    fs::create_dir(&bare)?;
+    gix::init_bare(&bare).map_err(git_err)?;
     let git = gix::open_opts(
-        into,
+        &bare,
         gix::open::Options::isolated()
             .open_path_as_is(true)
             .config_overrides(["core.logAllRefUpdates=false"]),
@@ -981,7 +1040,7 @@ fn export_refs(
             "fresh Git repository did not initialize in baseline SHA-1 format",
         ));
     }
-    let marker = into.join("RAVEL-EXPORT-INCOMPLETE");
+    let marker = bare.join(EXPORT_INCOMPLETE);
     crate::io::publish_new(
         &marker,
         b"Ravel Git export has not published all objects and refs.\n",
@@ -1033,17 +1092,88 @@ fn export_refs(
             ));
         }
     }
+    // A successful ref readback does not show whether the translated loose
+    // objects exist; validate all expected names before advertising output.
+    let objects = bare.join("objects");
+    for (id, _) in writer.map.values() {
+        let hex = id.to_string();
+        let path = objects.join(&hex[..2]).join(&hex[2..]);
+        if !fs::symlink_metadata(path)?.is_file() {
+            return Err(invalid("Git export loose object is not an ordinary file"));
+        }
+    }
+    // Gitoxide publishes object names without flushing every payload. Keep
+    // that fast default; archival callers may request a full output barrier.
+    if options.durable {
+        sync_export_tree(&bare)?;
+    }
+    let count = writer.map.len();
+    drop(writer);
+    drop(git);
+    before_publish();
     fs::remove_file(marker)?;
     #[cfg(unix)]
-    fs::File::open(into)?.sync_all()?;
+    fs::File::open(&bare)?.sync_all()?;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    rustix::fs::renameat_with(
+        rustix::fs::CWD,
+        &bare,
+        rustix::fs::CWD,
+        into,
+        rustix::fs::RenameFlags::NOREPLACE,
+    )?;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    staging.close()?;
+    #[cfg(unix)]
+    fs::File::open(parent)?.sync_all()?;
+    #[cfg(not(unix))]
+    let _ = parent;
     Ok(GitExport {
         algorithm: "sha1",
         head: head.as_str().to_owned(),
         branches,
         tags,
-        objects: writer.map.len(),
+        objects: count,
         source_revision: source_revision.map(|id| id.to_string()),
     })
+}
+
+fn sync_export_tree(root: &Path) -> io::Result<()> {
+    fn visit(dir: &Path, depth: usize, budget: &mut usize) -> io::Result<()> {
+        if depth > 140 {
+            return Err(invalid("Git export directory depth exceeds budget"));
+        }
+        for item in fs::read_dir(dir)? {
+            let item = item?;
+            *budget = budget
+                .checked_sub(1)
+                .ok_or_else(|| invalid("Git export directory entries exceed budget"))?;
+            let kind = item.file_type()?;
+            if kind.is_dir() {
+                visit(&item.path(), depth + 1, budget)?;
+            } else if kind.is_file() {
+                // FlushFileBuffers requires a write-capable handle on Windows.
+                #[cfg(windows)]
+                fs::OpenOptions::new()
+                    .write(true)
+                    .open(item.path())?
+                    .sync_all()?;
+                #[cfg(not(windows))]
+                fs::File::open(item.path())?.sync_all()?;
+            } else {
+                return Err(invalid(
+                    "Git export contains an unexpected nonordinary entry",
+                ));
+            }
+        }
+        #[cfg(unix)]
+        fs::File::open(dir)?.sync_all()?;
+        Ok(())
+    }
+    // At most 128 components per portable ref name, 256 object shards, and
+    // only the known fresh Git administrative skeleton beyond those entries.
+    let mut budget = MAX_OBJECTS + 128 * MAX_REFS + 1024;
+    visit(root, 0, &mut budget)
 }
 
 pub fn mapped_object(repo: &Repository, oid: &str) -> io::Result<Option<(ObjectId, Kind)>> {
@@ -1447,5 +1577,141 @@ mod unpublished_import_tests {
             read_source_refs(&open_local(&git).unwrap()).unwrap()
                 == read_source_refs(&open_local(&exported).unwrap()).unwrap()
         );
+    }
+}
+
+#[cfg(test)]
+mod export_publication_tests {
+    use super::*;
+    use std::process::Command;
+
+    fn fixture(root: &Path) -> (Repository, ObjectId) {
+        fs::create_dir(root).unwrap();
+        let repo = Repository::initialize(root).unwrap();
+        fs::write(
+            root.join("tracked"),
+            b"bare export from a verified commit\n",
+        )
+        .unwrap();
+        repo.stage_files(vec!["tracked".parse().unwrap()]).unwrap();
+        let tip = repo
+            .commit_staged(
+                &"main".parse().unwrap(),
+                Identity {
+                    name: b"Publication Fixture".to_vec(),
+                    email: b"fixture@example.test".to_vec(),
+                    seconds: 5678,
+                    offset_minutes: 0,
+                },
+                b"git cut fixture".to_vec(),
+            )
+            .unwrap();
+        (repo, tip)
+    }
+
+    #[test]
+    fn export_publish_cut_child() {
+        let Some(native) = std::env::var_os("RAVEL_GIT_EXPORT_CUT_SOURCE") else {
+            return;
+        };
+        let into = std::env::var_os("RAVEL_GIT_EXPORT_CUT_DESTINATION").unwrap();
+        let repo = Repository::open(Path::new(&native)).unwrap();
+        let (head, refs) = read_native_refs(&repo).unwrap();
+        export_refs_with(
+            &repo,
+            Path::new(&into),
+            &head,
+            refs,
+            None,
+            GitExportOptions { durable: true },
+            || {
+                std::process::exit(83);
+            },
+        )
+        .unwrap();
+        panic!("export publication boundary not reached");
+    }
+
+    #[test]
+    fn git_output_cut_does_not_offer_an_incomplete_source() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("source");
+        let (repo, tip) = fixture(&root);
+        let output = tmp.path().join("out.git");
+        let cut = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "git_exchange::export_publication_tests::export_publish_cut_child",
+            ])
+            .env("RAVEL_GIT_EXPORT_CUT_SOURCE", &root)
+            .env("RAVEL_GIT_EXPORT_CUT_DESTINATION", &output)
+            .status()
+            .unwrap();
+        assert_eq!(cut.code(), Some(83));
+
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let leftover = {
+            assert!(!output.exists());
+            let stage = fs::read_dir(tmp.path())
+                .unwrap()
+                .map(Result::unwrap)
+                .find(|entry| {
+                    entry
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with(".ravel-git-export-")
+                })
+                .unwrap();
+            stage.path().join("bare")
+        };
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let leftover = output.clone();
+        assert!(leftover.join(EXPORT_INCOMPLETE).is_file());
+        // The Git refs are already present in the interruption fixture.
+        let git = gix::open_opts(&leftover, gix::open::Options::isolated()).unwrap();
+        assert_eq!(read_source_refs(&git).unwrap().branch.len(), 1);
+        let not_opened = tmp.path().join("should-not-be-created");
+        let error = import(&leftover, &not_opened).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+        assert!(!not_opened.exists());
+
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let retry = output;
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let retry = tmp.path().join("retry.git");
+        export_with_options(&repo, &retry, GitExportOptions { durable: true }).unwrap();
+        assert!(!retry.join(EXPORT_INCOMPLETE).exists());
+        let native = tmp.path().join("roundtrip");
+        import(&retry, &native).unwrap();
+        let reopened = Repository::open(&native).unwrap();
+        assert_eq!(
+            reopened.read_branch(&"main".parse().unwrap()).unwrap(),
+            Some(tip)
+        );
+        reopened.verify(true).unwrap();
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn atomic_git_publish_does_not_replace_a_racing_empty_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (repo, _) = fixture(&tmp.path().join("source"));
+        let output = tmp.path().join("competing.git");
+        let (head, refs) = read_native_refs(&repo).unwrap();
+        let error = export_refs_with(
+            &repo,
+            &output,
+            &head,
+            refs,
+            None,
+            GitExportOptions::default(),
+            || {
+                fs::create_dir(&output).unwrap();
+            },
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read_dir(&output).unwrap().count(), 0);
+        assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 2);
     }
 }

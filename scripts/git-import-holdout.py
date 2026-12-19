@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare exact Git import and real directory barriers on a native filesystem."""
+"""Compare exact Git exchange and real durability costs on a native filesystem."""
 import argparse
 import csv
 import hashlib
@@ -85,18 +85,57 @@ def bench(binaries, scratch, rounds):
                         sys.stdout.flush()
 
 
+def bench_export(binaries, scratch, rounds, durable=False):
+    writer = csv.writer(sys.stdout)
+    writer.writerow(("family", "round", "variant", "milliseconds"))
+    variants = list(binaries)
+    with tempfile.TemporaryDirectory(prefix="ravel-git-export-holdout-", dir=scratch) as tmp:
+        root = Path(tmp)
+        for family, files, size in (("small", 1536, 1024), ("large", 12, 1048576)):
+            source = root / family
+            refs, head = fixture(source, files, size)
+            repo = root / f"{family}-native"
+            run(binaries["before"], "git", "import", source, "--into", repo)
+            expected_report = None
+            for index in range(rounds):
+                order = variants[:: 1 if index % 2 == 0 else -1]
+                with tempfile.TemporaryDirectory(prefix="pair-", dir=root) as pair:
+                    for variant in order:
+                        exported = Path(pair) / f"{variant}.git"
+                        start = time.perf_counter_ns()
+                        flags = ["--durable"] if durable and variant == "after" else []
+                        report = run(binaries[variant], "--at", repo, "git", "export", "--into", exported, *flags)
+                        elapsed = time.perf_counter_ns() - start
+                        if expected_report is None:
+                            expected_report = report
+                        if (report != expected_report
+                                or run("git", "show-ref", cwd=exported) != refs
+                                or run("git", "symbolic-ref", "HEAD", cwd=exported) != head):
+                            raise RuntimeError(f"{family}: export receipt or exact refs changed")
+                        run("git", "fsck", "--strict", cwd=exported)
+                        writer.writerow((family, index + 1, variant, f"{elapsed / 1e6:.3f}"))
+                        sys.stdout.flush()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("before", type=Path)
     parser.add_argument("after", type=Path)
     parser.add_argument("scratch", type=Path)
     parser.add_argument("--rounds", type=int, default=6)
+    parser.add_argument("--export", action="store_true", help="time fresh bare export instead of import")
+    parser.add_argument("--durable", action="store_true", help="enable durable export on the after binary")
     args = parser.parse_args()
     if args.rounds < 2:
         parser.error("at least two rounds are required to reverse order")
+    if args.durable and not args.export:
+        parser.error("--durable requires --export")
     try:
-        bench({"before": args.before.resolve(), "after": args.after.resolve()},
-              args.scratch.resolve(), args.rounds)
+        binaries = {"before": args.before.resolve(), "after": args.after.resolve()}
+        if args.export:
+            bench_export(binaries, args.scratch.resolve(), args.rounds, args.durable)
+        else:
+            bench(binaries, args.scratch.resolve(), args.rounds)
     except subprocess.CalledProcessError as error:
         sys.stderr.buffer.write(error.stderr)
         raise

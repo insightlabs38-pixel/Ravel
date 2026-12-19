@@ -346,6 +346,9 @@ enum GitCommand {
         /// Name the single exported branch (defaults to main).
         #[arg(long, requires = "from")]
         branch: Option<ravel::refs::BranchName>,
+        /// Also flush all exported payload files before publishing (slower).
+        #[arg(long)]
+        durable: bool,
     },
     /// Look up the native object corresponding to an imported SHA-1 Git ID.
     Map { id: String },
@@ -1145,18 +1148,25 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
                 Ok(())
             }
         }
-        GitCommand::Export { into, from, branch } => {
+        GitCommand::Export {
+            into,
+            from,
+            branch,
+            durable,
+        } => {
             let repo = repository_at(cli)?;
+            let options = git_exchange::GitExportOptions { durable: *durable };
             let report = if let Some(revision) = from {
                 let default = "main".parse().map_err(io::Error::other)?;
-                git_exchange::export_revision(
+                git_exchange::export_revision_with_options(
                     &repo,
                     revision,
                     branch.as_ref().unwrap_or(&default),
                     into,
+                    options,
                 )?
             } else {
-                git_exchange::export(&repo, into)?
+                git_exchange::export_with_options(&repo, into, options)?
             };
             if cli.json {
                 writeln!(out, "{}", json!({"schema":1,"export":report}))
