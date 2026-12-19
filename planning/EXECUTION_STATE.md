@@ -16,14 +16,15 @@
 
 ## Exact evidence
 
-- `8025f43`: clean archive full Linux gate **382 passed, 0 failed, 52 independent ignores**, 1 MiB stack and the protected workflow through thin restore. Hosted OCI **12 + 2 + 2** passed, including real Docker exact Project regression probes and reserved-status handling (50486323828). The exact portability/CI jobs are separate.
+- `8025f43`: clean archive full Linux gate **382 passed, 0 failed, 52 independent ignores**, 1 MiB stack and the protected workflow through thin restore. Hosted default CI and all four native platforms passed, including Windows refusal of unsupported probe execution. Hosted OCI **12 + 2 + 2** passed, including real Docker exact Project regression probes and reserved-status handling (50486323828).
 - `6cdde17`: wide private Project population restore 7.24→4.14 s raw, 7.56→3.43 s compact, 7.99→3.86 s local bank on ext4; 17/18 pairs faster, matching independent deep receipts. Four-platform portability, CI, signing and RustFS passed. [Evidence](research/exchange/PROJECT_PRIVATE_POPULATION.md).
 - `6691c17`: one fewer decode/open per distinct Project Commit pin, exact verification receipts and dense paired tests. `ce1f12d`: static schema-generated completions tested in core/full, real Bash, Zsh syntax and 1 MiB stack.
-- Exact `f287a48` remains the latest privately delivered Linux x86-64 package. A subsequent recipe building that source in two independent clean roots produced byte-identical archives with separately tested extracted binaries. [Build proof](qualification/LOCAL_PACKAGE.md). This does not claim cross-toolchain reproducibility.
+- `4720671`: warm packed locators no longer wait on unrelated cold opens; controlled mixed ext4 p99.9 457→55 µs (same-binary boundary model, 8/8), without changing retention. `0986b93` and `897e2dd`: exact selected Project paths over real RustFS and filesystem banks, with omitted data left unread.
+- Exact `8025f43` is the latest privately delivered Linux x86-64 full package, with extracted workflow and manifest checks passed. The path-normalized recipe was separately shown to produce byte-identical archives of `f287a48` in two clean roots on the same host and toolchain. [Build proof](qualification/LOCAL_PACKAGE.md).
 - [Qualification map](qualification/QUALIFICATION_MAP.md) records platform/provider boundaries and earlier exact milestones.
 
 ## Next
 
-- Finish current native packed read contention holdout while keeping the old reader/lifecycle guarantees. Don’t mistake the measured blocking result for safe retirement.
+- Finish the native ZIP candidate on Windows and macOS and keep the tested Linux recipe. Don’t mistake an additive packed-read improvement or an advisory census for safe retirement.
 - Keep storage frontier, portability, and backup qualification ahead of X1–X6. Unproven and tradeoff-driven designs belong in [IDEAS](backlog/IDEAS.md).
 - Pin a fresh full release candidate as significant integrated changes land. Use `bash scripts/qualify-local.sh --full` and `bash scripts/package-local.sh REV NEW_ARCHIVE.tar.gz full`. Report exact independent provider, platform and build evidence.

@@ -9,6 +9,8 @@ checkpoint does not substitute for an exact later build.
 | --- | --- |
 | `8025f43` clean full local | 382 passed, 0 failed, 52 dedicated ignores; 1 MiB stack, exact Project CI/watch, coherent rollout and thin restore. Same exact source as the milestone archive. |
 | `8025f43` real Docker 50486323828 | 12 OCI, 2 Dev, 2 Backend passed; the bounded historical probe treated the reserved container exit as inconclusive and did not retry it. |
+| `8025f43` portability 50486323827 | Linux x86-64/ARM64, macOS and Windows passed. Actual native Windows ran static CLI completion, refused unsupported historical probe execution without creating runtime state, and passed offline signed capsule restore. |
+| Exact private `8025f43` Linux x86-64 full archive | 9,533,591 bytes; SHA-256 `8a7a7251047f28edf6ddcf945c2ebf4ecfdc817c66f6ad9f77794d62c2875e18`. Its extracted binary verified the manifest, passed the protected workflow, and generated Bash/Zsh completion with valid syntax. |
 | `6cdde17` portability 50485446990 and S3 50485447029 | Four native platforms and real RustFS passed with the bounded private Project restore path. |
 | `f287a48` full local | 376 passed, 0 failed, 52 dedicated ignores; 1 MiB CLI stack and protected Project CI/watch, exact rollout and thin restore. |
 | `f287a48` portability 50483814162 | Linux x86-64/ARM64, macOS and Windows passed. Native Windows directly exercised writable workspace relocation cuts and compact/late-corruption Project restore. |
