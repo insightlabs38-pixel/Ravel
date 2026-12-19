@@ -81,6 +81,22 @@ pub(super) enum RemoteCommand {
         #[arg(long)]
         into: PathBuf,
     },
+    /// Export selected exact component trees into one fresh plain workspace.
+    ProjectExportWorkspace {
+        path: PathBuf,
+        #[arg(long)]
+        project: uuid::Uuid,
+        #[arg(long, default_value = "main")]
+        branch: BranchName,
+        #[arg(long = "component", required = true)]
+        components: Vec<String>,
+        #[arg(long)]
+        include_dependencies: bool,
+        #[arg(long)]
+        expect_snapshot: Option<ObjectId>,
+        #[arg(long)]
+        into: PathBuf,
+    },
     /// List the named refs for one Project on a filesystem remote.
     ProjectRefs {
         path: PathBuf,
@@ -201,6 +217,24 @@ pub(super) fn run(cli: &crate::Cli, c: &RemoteCommand) -> io::Result<()> {
         } => {
             json!({"schema":1,"export":LocalRemote::open(path)?.export_project_paths_at(*project,branch,component,paths,*expect_snapshot,into)?})
         }
+        RemoteCommand::ProjectExportWorkspace {
+            path,
+            project,
+            branch,
+            components,
+            include_dependencies,
+            expect_snapshot,
+            into,
+        } => {
+            let selection = ravel::project_exchange::RemoteWorkspaceSelection {
+                components,
+                include_dependencies: *include_dependencies,
+                expect_snapshot: *expect_snapshot,
+            };
+            let export = LocalRemote::open(path)?
+                .export_project_workspace(*project, branch, &selection, into)?;
+            json!({"schema":1,"workspace_export":export})
+        }
         RemoteCommand::ProjectRefs { path, project } => {
             json!({"schema":1,"project_refs":LocalRemote::open(path)?.project_refs(*project)?})
         }
@@ -261,6 +295,13 @@ pub(super) fn run(cli: &crate::Cli, c: &RemoteCommand) -> io::Result<()> {
             "Transferred {} objects for {}",
             transfer["objects"],
             transfer["commit"].as_str().unwrap_or_default()
+        )
+    } else if let Some(workspace) = result.get("workspace_export") {
+        writeln!(
+            out,
+            "Exported {} components of Snapshot {} into a plain directory",
+            workspace["components"].as_array().map_or(0, Vec::len),
+            workspace["snapshot"].as_str().unwrap_or_default()
         )
     } else if let Some(inventory) = result.get("inventory") {
         writeln!(
@@ -396,6 +437,21 @@ enum S3Command {
         #[arg(long)]
         into: PathBuf,
     },
+    /// Export selected exact component trees into one fresh plain workspace.
+    ProjectExportWorkspace {
+        #[arg(long)]
+        project: uuid::Uuid,
+        #[arg(long, default_value = "main")]
+        branch: BranchName,
+        #[arg(long = "component", required = true)]
+        components: Vec<String>,
+        #[arg(long)]
+        include_dependencies: bool,
+        #[arg(long)]
+        expect_snapshot: Option<ObjectId>,
+        #[arg(long)]
+        into: PathBuf,
+    },
     List {
         /// List Snapshot heads for this exact Project ID rather than repository branches.
         #[arg(long)]
@@ -524,6 +580,24 @@ fn s3(cli: &crate::Cli, args: &S3Args) -> io::Result<serde_json::Value> {
             )?;
             json!({"schema":1,"export":export,
                 "transferred_object_bytes":object_bytes,
+                "transferred_descriptor_bytes":descriptor_bytes})
+        }
+        S3Command::ProjectExportWorkspace {
+            project,
+            branch,
+            components,
+            include_dependencies,
+            expect_snapshot,
+            into,
+        } => {
+            let selection = ravel::project_exchange::RemoteWorkspaceSelection {
+                components,
+                include_dependencies: *include_dependencies,
+                expect_snapshot: *expect_snapshot,
+            };
+            let (export, object_bytes, descriptor_bytes) =
+                remote.export_project_workspace(*project, branch, &selection, into)?;
+            json!({"schema":1,"workspace_export":export,"transferred_object_bytes":object_bytes,
                 "transferred_descriptor_bytes":descriptor_bytes})
         }
         S3Command::List { project } => {

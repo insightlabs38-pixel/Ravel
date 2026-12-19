@@ -735,9 +735,207 @@ pub struct ComponentPathExport {
     pub materialized: crate::materialize::Materialized,
 }
 
+/// Explicit selected composition for a fresh working export, not a live Project.
+pub struct RemoteWorkspaceSelection<'a> {
+    pub components: &'a [String],
+    pub include_dependencies: bool,
+    pub expect_snapshot: Option<ObjectId>,
+}
+
+pub(crate) struct SelectedBankWorkspace {
+    project: Uuid,
+    snapshot: ObjectId,
+    content: ObjectId,
+    components: Vec<(String, SelectedComponent)>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct RemoteWorkspaceExport {
+    pub project: Uuid,
+    pub snapshot: String,
+    pub source_content: String,
+    pub scope: &'static str,
+    pub components: Vec<RemoteWorkspaceExportComponent>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct RemoteWorkspaceExportComponent {
+    pub mount: String,
+    #[serde(flatten)]
+    pub selection: ComponentPathExport,
+}
+
+pub(crate) fn select_banked_workspace(
+    header: &[u8],
+    project: Uuid,
+    snapshot: ObjectId,
+    request: &RemoteWorkspaceSelection<'_>,
+) -> io::Result<SelectedBankWorkspace> {
+    if request.components.is_empty() || request.components.len() > 1024 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "select 1–1024 Project components",
+        ));
+    }
+    let input = checked_bank_header(header, project, snapshot)?;
+    let head = input.head()?;
+    let manifest = input
+        .manifests
+        .get(&head.manifest)
+        .ok_or_else(|| invalid("Project bank lacks its current manifest"))?;
+    let rows = &manifest.manifest.components;
+    let by_name: BTreeMap<_, _> = rows.iter().map(|row| (row.name.as_str(), row)).collect();
+    let by_id: BTreeMap<_, _> = rows.iter().map(|row| (row.id, row)).collect();
+    let pins: BTreeMap<_, _> = head.pins.iter().map(|pin| (pin.component, pin)).collect();
+    let mut chosen = BTreeSet::new();
+    let mut pending = Vec::new();
+    for name in request.components {
+        let named = by_name.get(name.as_str()).copied();
+        let identified = name
+            .parse::<Uuid>()
+            .ok()
+            .and_then(|id| by_id.get(&id).copied());
+        if named
+            .zip(identified)
+            .is_some_and(|(name, id)| name.id != id.id)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "component name is ambiguous with another component ID",
+            ));
+        }
+        let row = named.or(identified).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("selected component {name:?} is absent from this Snapshot"),
+            )
+        })?;
+        if !chosen.insert(row.id) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "selected component is repeated by name or identity",
+            ));
+        }
+        pending.push(row);
+    }
+    if request.include_dependencies {
+        let mut i = 0;
+        while i < pending.len() {
+            for dependency in &pending[i].requires {
+                let row = by_id
+                    .get(dependency)
+                    .ok_or_else(|| invalid("Project bank dependency is absent"))?;
+                if chosen.insert(row.id) {
+                    pending.push(row);
+                }
+            }
+            i += 1;
+        }
+    }
+    let mut components = pending
+        .into_iter()
+        .map(|row| {
+            let pin = pins
+                .get(&row.id)
+                .ok_or_else(|| invalid("Project bank workspace component has no pin"))?;
+            if pin.repository != row.repository {
+                return Err(invalid(
+                    "Project bank workspace repository disagrees with pin",
+                ));
+            }
+            // This is an export, not a retained native repository or a release-plan
+            // receipt. Dependencies have already been resolved into the selected set.
+            Ok((
+                row.mount.clone(),
+                SelectedComponent {
+                    project,
+                    snapshot,
+                    component: row.id,
+                    name: row.name.clone(),
+                    repository: row.repository,
+                    commit: pin.commit,
+                    tree: pin.tree,
+                    requires: Vec::new(),
+                },
+            ))
+        })
+        .collect::<io::Result<Vec<_>>>()?;
+    components.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    Ok(SelectedBankWorkspace {
+        project,
+        snapshot,
+        content: head.content,
+        components,
+    })
+}
+
+pub(crate) fn export_banked_workspace(
+    selected: SelectedBankWorkspace,
+    into: &Path,
+    mut populate: impl FnMut(SelectedComponent, &Path) -> io::Result<ComponentPathExport>,
+) -> io::Result<RemoteWorkspaceExport> {
+    if !cfg!(any(target_os = "linux", target_os = "macos", windows)) {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "remote workspace export requires atomic directory publication",
+        ));
+    }
+    let mut exported = Vec::with_capacity(selected.components.len());
+    bundle::restore_new(
+        into,
+        |stage| {
+            #[cfg(unix)]
+            let mut mount_parents = BTreeSet::new();
+            for (mount, component) in selected.components {
+                let destination = stage.join(&mount);
+                let parent = destination
+                    .parent()
+                    .ok_or_else(|| invalid("missing workspace mount parent"))?;
+                fs::create_dir_all(parent)?;
+                let selection = populate(component, &destination)?;
+                #[cfg(unix)]
+                mount_parents.extend(
+                    parent
+                        .ancestors()
+                        .take_while(|path| path.starts_with(stage))
+                        .map(Path::to_path_buf),
+                );
+                exported.push(RemoteWorkspaceExportComponent { mount, selection });
+            }
+            #[cfg(unix)]
+            {
+                let mut dirs: Vec<_> = mount_parents.into_iter().collect();
+                dirs.sort_unstable_by_key(|path| std::cmp::Reverse(path.components().count()));
+                for dir in dirs {
+                    crate::pool::sync_dir(&dir)?;
+                }
+            }
+            Ok(())
+        },
+        || bundle::restore_cut("before-workspace-export"),
+    )?;
+    Ok(RemoteWorkspaceExport {
+        project: selected.project,
+        snapshot: selected.snapshot.to_string(),
+        source_content: selected.content.to_string(),
+        scope: "verified_working_export",
+        components: exported,
+    })
+}
+
 pub(crate) fn export_banked_component_paths(
     selected: SelectedComponent,
     paths: &[crate::path::RepoPath],
+    into: &Path,
+    metadata: impl FnMut(ObjectId, Kind) -> io::Result<crate::format::MetadataObject>,
+    blob: impl FnMut(ObjectId, &mut File) -> io::Result<()>,
+) -> io::Result<ComponentPathExport> {
+    export_banked_component(selected, Some(paths), into, metadata, blob)
+}
+
+pub(crate) fn export_banked_component(
+    selected: SelectedComponent,
+    paths: Option<&[crate::path::RepoPath]>,
     into: &Path,
     mut metadata: impl FnMut(ObjectId, Kind) -> io::Result<crate::format::MetadataObject>,
     blob: impl FnMut(ObjectId, &mut File) -> io::Result<()>,
@@ -757,14 +955,24 @@ pub(crate) fn export_banked_component_paths(
                     "selected Project Commit disagrees with its Snapshot pin",
                 ));
             }
-            crate::materialize::materialize_private_paths(
-                selected.commit,
-                selected.tree,
-                paths,
-                stage,
-                |id| metadata(id, Kind::Tree),
-                blob,
-            )
+            if let Some(paths) = paths {
+                crate::materialize::materialize_private_paths(
+                    selected.commit,
+                    selected.tree,
+                    paths,
+                    stage,
+                    |id| metadata(id, Kind::Tree),
+                    blob,
+                )
+            } else {
+                crate::materialize::materialize_private_tree(
+                    selected.commit,
+                    selected.tree,
+                    stage,
+                    |id| metadata(id, Kind::Tree),
+                    blob,
+                )
+            }
         },
         || {},
     )?;

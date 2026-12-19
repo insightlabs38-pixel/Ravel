@@ -267,6 +267,55 @@ impl LocalProjectStore {
         )
     }
 
+    pub(crate) fn export_workspace(
+        &self,
+        project: Uuid,
+        branch: &BranchName,
+        request: &crate::project_exchange::RemoteWorkspaceSelection<'_>,
+        into: &Path,
+    ) -> io::Result<crate::project_exchange::RemoteWorkspaceExport> {
+        let (header, snapshot) = self.component_bank_header(
+            project,
+            branch,
+            request.expect_snapshot,
+            "workspace export",
+        )?;
+        let selected =
+            crate::project_exchange::select_banked_workspace(&header, project, snapshot, request)?;
+        let bank = self.bank(false)?;
+        let bytes = std::cell::Cell::new(0);
+        let objects = std::cell::Cell::new(0usize);
+        let charge_object = || {
+            let count = objects.get();
+            if count >= 1_000_000 {
+                return Err(invalid(
+                    "remote workspace export exceeds its object operation budget",
+                ));
+            }
+            objects.set(count + 1);
+            Ok(())
+        };
+        crate::project_exchange::export_banked_workspace(selected, into, |component, stage| {
+            crate::project_exchange::export_banked_component(
+                component,
+                None,
+                stage,
+                |id, kind| {
+                    charge_object()?;
+                    bank.get_metadata(id, kind)
+                },
+                |id, output| {
+                    charge_object()?;
+                    let len = bank.blob_length(id)?;
+                    let mut transferred = bytes.get();
+                    crate::bundle::add_budget(&mut transferred, len)?;
+                    bytes.set(transferred);
+                    bank.copy_blob_sized(id, len, output)
+                },
+            )
+        })
+    }
+
     fn component_bank_header(
         &self,
         project: Uuid,
@@ -594,6 +643,169 @@ mod tests {
             .prepare_snapshot(branch, expected, &overrides)
             .unwrap();
         project.resume_snapshot(pending.operation).unwrap().id
+    }
+
+    #[test]
+    fn remote_workspace_export_cut_child() {
+        let Some(remote) = std::env::var_os("RAVEL_WORKSPACE_EXPORT_CUT_REMOTE") else {
+            return;
+        };
+        let remote = LocalRemote::open(Path::new(&remote)).unwrap();
+        let id = std::env::var("RAVEL_WORKSPACE_EXPORT_CUT_PROJECT")
+            .unwrap()
+            .parse()
+            .unwrap();
+        let snapshot = std::env::var("RAVEL_WORKSPACE_EXPORT_CUT_SNAPSHOT")
+            .unwrap()
+            .parse()
+            .unwrap();
+        let target = std::env::var_os("RAVEL_WORKSPACE_EXPORT_CUT_TARGET").unwrap();
+        remote
+            .export_project_workspace(
+                id,
+                &"main".parse().unwrap(),
+                &crate::project_exchange::RemoteWorkspaceSelection {
+                    components: &["app".to_owned()],
+                    include_dependencies: true,
+                    expect_snapshot: Some(snapshot),
+                },
+                Path::new(&target),
+            )
+            .unwrap();
+        panic!("workspace export did not reach the publication cut");
+    }
+
+    #[test]
+    fn remote_workspace_subset_exports_dependencies_without_partial_publication() {
+        let scratch = tempfile::tempdir().unwrap();
+        let root = scratch.path();
+        let branch = "main".parse().unwrap();
+        let location = root.join("project");
+        fs::create_dir(&location).unwrap();
+        let project = Project::initialize(&location, "selected-bank").unwrap();
+        let repositories = ["assets", "app", "docs"].map(|name| {
+            let path = root.join(name);
+            fs::create_dir(&path).unwrap();
+            let repo = Repository::initialize(&path).unwrap();
+            commit(&repo, name.as_bytes());
+            repo
+        });
+        for (i, (name, mount)) in [
+            ("assets", "shared/assets"),
+            ("app", "modules/app"),
+            ("docs", "docs"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            project
+                .add_component(
+                    &repositories[i],
+                    ComponentSpec {
+                        name: name.into(),
+                        mount: mount.into(),
+                        role: "source".into(),
+                        requires: if name == "app" {
+                            vec!["assets".into()]
+                        } else {
+                            vec![]
+                        },
+                    },
+                )
+                .unwrap();
+        }
+        let id = project.info().id;
+        let snapshot = snapshot(&project, &branch, None, false);
+        let directory = root.join("remote");
+        let remote = LocalRemote::initialize(&directory).unwrap();
+        remote
+            .push_project(&project, &SnapshotSelector::Id(snapshot), &branch, None)
+            .unwrap();
+        for (i, repo) in repositories.into_iter().enumerate() {
+            fs::rename(&repo.info().root, root.join(format!("offline-{i}"))).unwrap();
+        }
+        let bank = directory.join(STORE).join("object-bank/objects");
+        let object = |data: &[u8]| {
+            let text = blob_id(data).to_string();
+            bank.join(&text[..2]).join(&text[2..])
+        };
+        fs::remove_file(object(b"docs")).unwrap();
+        let asset = object(b"assets");
+        let saved = root.join("offline-asset-blob");
+        fs::rename(&asset, &saved).unwrap();
+
+        let app = vec!["app".into()];
+        let mut request = crate::project_exchange::RemoteWorkspaceSelection {
+            components: &app,
+            include_dependencies: false,
+            expect_snapshot: Some(snapshot),
+        };
+        let only = root.join("only-app");
+        let receipt = remote
+            .export_project_workspace(id, &branch, &request, &only)
+            .unwrap();
+        assert_eq!(receipt.scope, "verified_working_export");
+        assert_eq!(receipt.snapshot, snapshot.to_string());
+        assert_eq!(receipt.components.len(), 1);
+        assert_eq!(fs::read(only.join("modules/app/f")).unwrap(), b"app");
+        assert!(!only.join("shared").exists() && !only.join(".ravel").exists());
+
+        let combined = root.join("app-with-dependency");
+        request.include_dependencies = true;
+        assert!(
+            remote
+                .export_project_workspace(id, &branch, &request, &combined)
+                .is_err()
+        );
+        assert!(
+            !combined.exists(),
+            "the staged app escaped when its dependency failed"
+        );
+        fs::rename(saved, asset).unwrap();
+
+        let cut = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "local_project_remote::tests::remote_workspace_export_cut_child",
+            ])
+            .env("RAVEL_TEST_BUNDLE_CUT", "before-workspace-export")
+            .env("RAVEL_WORKSPACE_EXPORT_CUT_REMOTE", &directory)
+            .env("RAVEL_WORKSPACE_EXPORT_CUT_PROJECT", id.to_string())
+            .env("RAVEL_WORKSPACE_EXPORT_CUT_SNAPSHOT", snapshot.to_string())
+            .env("RAVEL_WORKSPACE_EXPORT_CUT_TARGET", &combined)
+            .status()
+            .unwrap();
+        assert_eq!(cut.code(), Some(81));
+        assert!(!combined.exists());
+
+        let result = remote
+            .export_project_workspace(id, &branch, &request, &combined)
+            .unwrap();
+        assert_eq!(result.components.len(), 2);
+        assert_eq!(fs::read(combined.join("modules/app/f")).unwrap(), b"app");
+        assert_eq!(
+            fs::read(combined.join("shared/assets/f")).unwrap(),
+            b"assets"
+        );
+        assert!(!combined.join("docs").exists() && !combined.join(".ravel").exists());
+        let app_id = result.components[0].selection.component.to_string();
+        let aliases = vec!["app".to_owned(), app_id];
+        let request = crate::project_exchange::RemoteWorkspaceSelection {
+            components: &aliases,
+            include_dependencies: false,
+            expect_snapshot: Some(snapshot),
+        };
+        let duplicate = root.join("duplicate");
+        assert!(
+            remote
+                .export_project_workspace(id, &branch, &request, &duplicate)
+                .is_err()
+        );
+        assert!(!duplicate.exists());
+        assert_eq!(
+            remote.project_refs(id).unwrap()[0].snapshot,
+            snapshot.to_string()
+        );
     }
 
     #[test]

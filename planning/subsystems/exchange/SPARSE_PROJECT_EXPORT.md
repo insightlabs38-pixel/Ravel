@@ -53,3 +53,28 @@ works with a matching legacy whole-archive Snapshot. The real moving-ref
 test rejected a stale full restore before reading the bank and then
 deep-verified both independent repositories after an exact full restore.
 [Full receipt](../../research/exchange/PROJECT_BANK_EXPECT_FULL_RESTORE.json).
+
+### Export several exact working trees together
+
+```sh
+ravel --json remote project-export-workspace PATH --project UUID --branch NAME \
+  --expect-snapshot EXACT_ID --component app --include-dependencies \
+  --into NEW_DIRECTORY
+```
+
+The S3 command accepts the same selection after its explicit remote options.
+Repeat `--component` for exact names or IDs. The optional dependency
+closure comes from the one already verified source manifest. A repeated
+component is an error even if spelled once by name and once by ID.
+Unselected trees and historical payloads are not read. Selected working
+files are verified and published together at a new directory on platforms
+with atomic no-replace directory moves. The result is only a plain
+working export; it does not install any stores, Project refs or remote
+fallbacks.
+
+The local proof used a 355-commit donor. Selecting only the app left the
+asset subtree absent; including its dependency reproduced the exact
+9,924,645-byte asset and both mounts with the source repositories offline.
+A missing dependency and an actual process exit immediately before
+publication both left the destination absent. The same delivery then
+succeeded by exact retry. [Receipt](../../research/exchange/PROJECT_BANK_WORKSPACE_EXPORT.json).

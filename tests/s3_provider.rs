@@ -740,7 +740,7 @@ fn real_s3_component_projection_recovers_selected_small_or_segmented_repo() {
     big.write_all(b"last incomplete part").unwrap();
     drop(big);
     let asset_tip = commit(&assets, "large", b"segmented");
-    for (repo, name) in [(&app, "app"), (&assets, "assets")] {
+    for (repo, name) in [(&assets, "assets"), (&app, "app")] {
         project
             .add_component(
                 repo,
@@ -748,7 +748,11 @@ fn real_s3_component_projection_recovers_selected_small_or_segmented_repo() {
                     name: name.into(),
                     mount: name.into(),
                     role: "source".into(),
-                    requires: vec![],
+                    requires: if name == "app" {
+                        vec!["assets".into()]
+                    } else {
+                        vec![]
+                    },
                 },
             )
             .unwrap();
@@ -820,6 +824,78 @@ fn real_s3_component_projection_recovers_selected_small_or_segmented_repo() {
         .unwrap_err();
     assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
     assert!(!stale.exists());
+
+    let selected = temp.path().join("small-working-workspace");
+    let names = vec!["app".to_owned()];
+    let (workspace, transferred, header) = remote
+        .export_project_workspace(
+            project.info().id,
+            &branch,
+            &ravel::project_exchange::RemoteWorkspaceSelection {
+                components: &names,
+                include_dependencies: false,
+                expect_snapshot: Some(snapshot.id),
+            },
+            &selected,
+        )
+        .unwrap();
+    assert_eq!(workspace.scope, "verified_working_export");
+    assert_eq!(workspace.components.len(), 1);
+    assert_eq!(workspace.snapshot, snapshot.id.to_string());
+    assert!(transferred < 2048 && header > 0);
+    assert_eq!(
+        fs::read(selected.join("app/app")).unwrap(),
+        b"published app"
+    );
+    assert!(!selected.join("assets").exists() && !selected.join(".ravel").exists());
+
+    let dependencies = temp.path().join("workspace-with-dependencies");
+    let cli = std::process::Command::new(env!("CARGO_BIN_EXE_ravel"))
+        .args([
+            "--json",
+            "remote",
+            "s3",
+            "--endpoint",
+            &endpoint,
+            "--bucket",
+            &bucket,
+            "--prefix",
+            &prefix,
+            "project-export-workspace",
+            "--project",
+            &project.info().id.to_string(),
+            "--component",
+            "app",
+            "--include-dependencies",
+            "--expect-snapshot",
+            &snapshot.id.to_string(),
+            "--into",
+        ])
+        .arg(&dependencies)
+        .output()
+        .unwrap();
+    assert!(cli.status.success(), "{cli:?}");
+    let described: serde_json::Value = serde_json::from_slice(&cli.stdout).unwrap();
+    let workspace = &described["workspace_export"];
+    assert_eq!(workspace["snapshot"], snapshot.id.to_string());
+    assert_eq!(workspace["components"].as_array().unwrap().len(), 2);
+    assert_eq!(workspace["components"][0]["name"], "app");
+    assert_eq!(workspace["components"][1]["name"], "assets");
+    assert!(described["transferred_object_bytes"].as_u64().unwrap() > (64 << 20));
+    assert_eq!(
+        fs::read(dependencies.join("app/app")).unwrap(),
+        b"published app"
+    );
+    let mut asset = fs::File::open(dependencies.join("assets/large")).unwrap();
+    let mut chunk = vec![0; PART];
+    for group in 0..8u8 {
+        asset.read_exact(&mut chunk).unwrap();
+        assert!(chunk.iter().all(|&value| value == group));
+    }
+    chunk.clear();
+    asset.read_to_end(&mut chunk).unwrap();
+    assert_eq!(chunk, b"last incomplete part");
+    assert!(!dependencies.join(".ravel").exists());
 
     let began = Instant::now();
     let app_out = temp.path().join("application-only");

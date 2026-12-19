@@ -252,6 +252,17 @@ impl LocalRemote {
             .export_component_paths(project, branch, name, paths, expected, into)
     }
 
+    /// Export selected verified working files, not a writable Project or clone.
+    pub fn export_project_workspace(
+        &self,
+        project: uuid::Uuid,
+        branch: &BranchName,
+        request: &crate::project_exchange::RemoteWorkspaceSelection<'_>,
+        into: &Path,
+    ) -> io::Result<crate::project_exchange::RemoteWorkspaceExport> {
+        LocalProjectStore::open(&self.root).export_workspace(project, branch, request, into)
+    }
+
     pub fn clone_project(
         &self,
         project: uuid::Uuid,

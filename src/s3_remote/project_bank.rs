@@ -5,11 +5,25 @@ use super::{
     *,
 };
 use crate::project_exchange::{
-    ComponentPathExport, ComponentProjection, ProjectObjectTransfer, export_banked_component_paths,
+    ComponentPathExport, ComponentProjection, ProjectObjectTransfer, RemoteWorkspaceExport,
+    RemoteWorkspaceSelection, SelectedComponent, export_banked_component, export_banked_workspace,
     restore_component_projection, restore_remote_project_bank, select_banked_component,
-    verify_project_bank_header,
+    select_banked_workspace, verify_project_bank_header,
 };
 use std::{cell::Cell, collections::VecDeque};
+
+#[derive(Default)]
+struct SparseBudget {
+    objects: Cell<usize>,
+    bytes: Cell<u64>,
+}
+
+impl SparseBudget {
+    fn reserve(&self, amount: u64) -> io::Result<()> {
+        super::sparse::sparse_charge_object(&self.objects)?;
+        super::sparse::sparse_charge_bytes(&self.bytes, amount)
+    }
+}
 
 const MAX_BANK_OBJECTS: usize = 131_072;
 const MAX_WITNESS: usize = 1024;
@@ -729,19 +743,52 @@ impl S3Remote {
         expected: Option<ObjectId>,
         into: &Path,
     ) -> io::Result<(ComponentPathExport, u64, usize)> {
-        use crate::object::blob_hasher;
-        use std::io::Write;
         let (snapshot, bank) =
             self.selected_bank_head(project, reference, expected, "path export")?;
         let (descriptor, descriptor_bytes) = self.load_bank_descriptor(bank, project, snapshot)?;
         let selected =
             select_banked_component(descriptor.header.as_bytes(), project, snapshot, name)?;
-        let objects = Cell::new(0);
-        let transferred = Cell::new(0);
-        let reserve = |amount| -> io::Result<()> {
-            super::sparse::sparse_charge_object(&objects)?;
-            super::sparse::sparse_charge_bytes(&transferred, amount)
-        };
+        let budget = SparseBudget::default();
+        let result =
+            self.export_project_component(&descriptor, &budget, selected, Some(paths), into)?;
+        Ok((result, budget.bytes.get(), descriptor_bytes))
+    }
+
+    /// Export a subset of verified current working files. No Project refs are created.
+    pub fn export_project_workspace(
+        &self,
+        project: Uuid,
+        reference: &BranchName,
+        request: &RemoteWorkspaceSelection<'_>,
+        into: &Path,
+    ) -> io::Result<(RemoteWorkspaceExport, u64, usize)> {
+        let (snapshot, bank) = self.selected_bank_head(
+            project,
+            reference,
+            request.expect_snapshot,
+            "workspace export",
+        )?;
+        let (descriptor, descriptor_bytes) = self.load_bank_descriptor(bank, project, snapshot)?;
+        let selected =
+            select_banked_workspace(descriptor.header.as_bytes(), project, snapshot, request)?;
+        let budget = SparseBudget::default();
+        let export = export_banked_workspace(selected, into, |component, stage| {
+            self.export_project_component(&descriptor, &budget, component, None, stage)
+        })?;
+        Ok((export, budget.bytes.get(), descriptor_bytes))
+    }
+
+    fn export_project_component(
+        &self,
+        descriptor: &Descriptor,
+        budget: &SparseBudget,
+        selected: SelectedComponent,
+        paths: Option<&[crate::path::RepoPath]>,
+        into: &Path,
+    ) -> io::Result<ComponentPathExport> {
+        use crate::object::blob_hasher;
+        use std::io::Write;
+        let reserve = |amount| budget.reserve(amount);
         let read = |id: ObjectId, bytes: u64| -> io::Result<Vec<u8>> {
             let key = self.transport.key(&format!("objects/{id}"))?;
             let data = self
@@ -755,7 +802,7 @@ impl S3Remote {
             }
             Ok(data.bytes)
         };
-        let result = export_banked_component_paths(
+        export_banked_component(
             selected,
             paths,
             into,
@@ -798,8 +845,7 @@ impl S3Remote {
                     Ok(())
                 }
             },
-        )?;
-        Ok((result, transferred.get(), descriptor_bytes))
+        )
     }
 
     /// Clone precisely one native repository pin of a published Project.

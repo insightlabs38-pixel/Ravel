@@ -13,7 +13,7 @@ import tempfile
 tool, source, scratch, opaque = [Path(x).resolve(strict=True) for x in sys.argv[1:5]]
 revision = sys.argv[5]
 mode = sys.argv[6] if len(sys.argv) == 7 else None
-assert mode in {None, "--moving-ref", "--full-moving-ref"}
+assert mode in {None, "--moving-ref", "--full-moving-ref", "--workspace"}
 check_move = mode is not None
 check_full = mode == "--full-moving-ref"
 
@@ -152,6 +152,29 @@ with tempfile.TemporaryDirectory(dir=scratch, prefix="ravel-bank-inventory-") as
             assert checked["refs"] == {"main": snapshot["id"]}
             assert checked["repositories"] == 2
 
+        if mode == "--workspace":
+            core = root / "selected-workspace"
+            cli = ("remote", "project-export-workspace", str(remote), "--project",
+                   snapshot["project"], "--branch", "published", "--component", "app",
+                   "--expect-snapshot", snapshot["id"])
+            receipt = call(root, *cli, "--into", str(core))["workspace_export"]
+            assert receipt["scope"] == "verified_working_export"
+            assert receipt["snapshot"] == snapshot["id"] and receipt["source_content"] == snapshot["content"]
+            assert [row["name"] for row in receipt["components"]] == ["app"]
+            assert not (core / "assets").exists() and not (core / ".ravel").exists()
+            assert (core / "apps/core/described-head.txt").read_bytes() == b"exact new Project selection\n"
+            expected_file = subprocess.check_output(["git", "-C", donor, "show", f"{revision}:Cargo.toml"])
+            assert (core / "apps/core/Cargo.toml").read_bytes() == expected_file
+            assert not (core / "apps/core/.ravel").exists()
+            full = root / "dependency-workspace"
+            both = call(root, *cli, "--include-dependencies", "--into", str(full))["workspace_export"]
+            assert sorted(row["name"] for row in both["components"]) == ["app", "assets"]
+            assert (full / "assets/original.tar.gz").read_bytes() == opaque.read_bytes()
+            assert (full / "apps/core/Cargo.toml").read_bytes() == expected_file
+            repos = sorted(row["repository"] for row in both["components"])
+            assert len(repos) == 2 and repos[0] != repos[1]
+            assert not (full / ".ravel").exists()
+
     print(json.dumps({"git_source": revision, "native_commits": source_stats["commits"],
                       "exact_manifest": inventory["manifest"], "component_count": len(rows),
                       "head": inventory["snapshot"], "header_bytes": len(header_bytes),
@@ -159,6 +182,7 @@ with tempfile.TemporaryDirectory(dir=scratch, prefix="ravel-bank-inventory-") as
                       "same_descriptor_after_restore": True,
                       "moving_ref_guard_checked": check_move,
                       "full_restore_guard_checked": check_full,
+                      "workspace_dependency_closure_checked": mode == "--workspace",
                       "exact_inventory_sha256": hashlib.sha256(json.dumps(
                           inventory, sort_keys=True).encode()).hexdigest(),
                       "origins_and_object_bank_offline": True}, sort_keys=True))

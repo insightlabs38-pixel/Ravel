@@ -295,6 +295,24 @@ pub(crate) fn materialize_private_paths(
     )
 }
 
+pub(crate) fn materialize_private_tree(
+    commit: ObjectId,
+    tree: ObjectId,
+    private: &Path,
+    tree_reader: impl FnMut(ObjectId) -> io::Result<MetadataObject>,
+    blob_writer: impl FnMut(ObjectId, &mut fs::File) -> io::Result<()>,
+) -> io::Result<Materialized> {
+    let manifest = Manifest::collect_from(tree, None, tree_reader)?;
+    write_materialized(
+        commit,
+        manifest,
+        private,
+        true,
+        MaterializeRoot::Private,
+        blob_writer,
+    )
+}
+
 #[derive(Clone, Copy)]
 enum MaterializeRoot {
     Create,
