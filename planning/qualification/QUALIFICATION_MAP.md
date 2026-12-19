@@ -7,6 +7,11 @@ checkpoint does not substitute for an exact later build.
 
 | Current evidence | Supported scope |
 | --- | --- |
+| `ba0e8f6` clean full local | 397 passed, 0 failed, 53 dedicated ignores. Includes native patch preimage/checksum/rename tests and actual SQLite cut-and-retry; 1 MiB stack and protected Project CI/watch/rollout/thin restore. |
+| `000316f` CI 50491006436, RustFS 50491006487, portability 50491006523 | Exact ordinary CI, four native hosts and real S3-compatible provider all passed following replay Tree reuse. |
+| Exact private `000316f` Linux x86-64 full archive | 9,597,932 bytes; SHA-256 `a17624c00c80dc6221553baa50959a34076ec414b515ec378deb9f5844889eea`. Verified extracted member hashes, protected Project proof and v16 rebase verification; known older v15 executable refused v16 without opening it for use. |
+| `61b4433` clean full local and portability 50489961135 | 390 Linux passes with 53 dedicated ignores; actual Windows linear rebase, wrong-choice refusal and real process recovery cuts in native job 155790221285; all four hosts passed. |
+| `644c341` native ZIP 50488365907 | Actual macOS/Windows archives passed manifest, unpacked checkout and deep clone. No artifact uploaded or released. |
 | `8025f43` clean full local | 382 passed, 0 failed, 52 dedicated ignores; 1 MiB stack, exact Project CI/watch, coherent rollout and thin restore. Same exact source as the milestone archive. |
 | `8025f43` real Docker 50486323828 | 12 OCI, 2 Dev, 2 Backend passed; the bounded historical probe treated the reserved container exit as inconclusive and did not retry it. |
 | `8025f43` portability 50486323827 | Linux x86-64/ARM64, macOS and Windows passed. Actual native Windows ran static CLI completion, refused unsupported historical probe execution without creating runtime state, and passed offline signed capsule restore. |
