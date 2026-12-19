@@ -38,3 +38,10 @@ The native decomposition is
 Stock was exact full package 71018a3; the candidate build reports its
 preview source hash. Focused all-features preview, deployment (4),
 Snapshot (19), strict Clippy, minimal features and formatting passed.
+
+The separately acquired repeat (ten pairs per case) strengthened the
+small-artifact alias result: **11.16 → 6.69 ms CPU**, 10/10 faster, and
+**13.81 → 9.23 ms wall**, 10/10. The wider repeated case was only
+9.44 → 9.18 ms CPU (6/10) and one tiny mount was flat. Claim the repeatable
+many-alias win, not a general wide-release speedup. The separate
+[repeat receipts](PREVIEW_MANIFEST_CLI_REPEAT.csv) record every pair.
