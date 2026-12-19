@@ -136,13 +136,25 @@ pub fn restore_snapshot_bundle(
     into: &Path,
     reference: &BranchName,
 ) -> io::Result<ProjectExchangeReceipt> {
-    restore_with(input, into, reference, || {})
+    restore_with(input, into, reference, None, || {})
+}
+
+#[cfg(feature = "s3")]
+pub(crate) fn restore_bound_snapshot(
+    input: &Path,
+    into: &Path,
+    reference: &BranchName,
+    project: Uuid,
+    snapshot: ObjectId,
+) -> io::Result<ProjectExchangeReceipt> {
+    restore_with(input, into, reference, Some((project, snapshot)), || {})
 }
 
 fn restore_with(
     input: &Path,
     into: &Path,
     reference: &BranchName,
+    expected_identity: Option<(Uuid, ObjectId)>,
     before_ready: impl FnOnce(),
 ) -> io::Result<ProjectExchangeReceipt> {
     if !fs::symlink_metadata(input)?.is_file() {
@@ -170,6 +182,11 @@ fn restore_with(
         .snapshots
         .last()
         .ok_or_else(|| invalid("missing Snapshot"))?;
+    if expected_identity.is_some_and(|identity| identity != (input.project, head.id)) {
+        return Err(invalid(
+            "Project bundle does not match the selected remote identity",
+        ));
+    }
     let current = input
         .manifests
         .get(&head.manifest)
@@ -403,6 +420,7 @@ mod tests {
             Path::new(&bundle),
             Path::new(&into),
             &"main".parse().unwrap(),
+            None,
             || {
                 std::process::exit(71);
             },

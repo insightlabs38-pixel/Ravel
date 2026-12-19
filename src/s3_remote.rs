@@ -3,10 +3,13 @@
 use crate::{
     bundle::{self, BundleReceipt},
     format::{Kind, MetadataObject, Mode},
-    object::ObjectId,
+    object::{ObjectId, blob_id},
+    project::Project,
+    project_exchange::{ProjectExchangeReceipt, restore_bound_snapshot},
     refs::BranchName,
     repository::Repository,
     selector::Revision,
+    snapshots::SnapshotSelector,
 };
 use futures_util::StreamExt;
 use object_store::{
@@ -53,6 +56,14 @@ struct RefRecord {
     generation: Uuid,
     source: Uuid,
     head: String,
+}
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct ProjectRef {
+    generation: Uuid,
+    project: Uuid,
+    snapshot: String,
+    bundle: String,
 }
 struct RemoteRef {
     record: RefRecord,
@@ -422,6 +433,143 @@ impl S3Remote {
             transferred,
             transferred_bytes,
         ))
+    }
+
+    pub fn push_project(
+        &self,
+        project: &Project,
+        source: &SnapshotSelector,
+        branch: &BranchName,
+        expected: Option<ObjectId>,
+    ) -> io::Result<ProjectExchangeReceipt> {
+        let id = project.info().id;
+        let old = self.read_project_ref(id, branch)?;
+        let previous = old
+            .as_ref()
+            .map(|(r, _)| r.snapshot.parse::<ObjectId>().map_err(io::Error::other))
+            .transpose()?;
+        if previous != expected {
+            return Err(stale("S3 Project ref does not match the expected Snapshot"));
+        }
+        let target = project.resolve_snapshot(source)?;
+        if let Some(base) = expected {
+            let (history, _, _) = project.exchange_selection(&SnapshotSelector::Id(target.id))?;
+            if !history.iter().any(|snapshot| snapshot.id == base) {
+                return Err(stale(
+                    "S3 Project publish requires a fast-forward of exact Snapshot ancestry",
+                ));
+            }
+        }
+        let scratch = tempfile::tempdir()?;
+        let bundle = scratch.path().join("project.bundle");
+        let receipt = project.write_snapshot_bundle(&SnapshotSelector::Id(target.id), &bundle)?;
+        let payload = crate::io::read_bounded(fs::File::open(&bundle)?, MAX_OBJECT as u64)?;
+        let archive = blob_id(&payload);
+        let key = self.transport.key(&format!("project-bundles/{archive}"))?;
+        let new_head = previous != Some(target.id);
+        if !new_head
+            && old
+                .as_ref()
+                .is_some_and(|(row, _)| row.bundle != archive.to_string())
+        {
+            return Err(invalid(
+                "S3 Project ref does not name the deterministic local archive",
+            ));
+        }
+        if new_head {
+            self.transport.require_conditional_puts()?;
+        }
+        let got = self.transport.get(&key, MAX_OBJECT)?;
+        match got {
+            Some(data) if data.bytes == payload => {}
+            Some(_) => {
+                return Err(invalid(
+                    "existing S3 Project bundle differs from its content identity",
+                ));
+            }
+            None if !new_head => return Err(invalid("S3 Project ref has no verified bundle")),
+            None => {
+                match self.transport.put(&key, payload, PutMode::Create) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                    Err(e) => return Err(e),
+                }
+                let verified = self
+                    .transport
+                    .get(&key, MAX_OBJECT)?
+                    .ok_or_else(|| missing("S3 Project bundle disappeared before publication"))?;
+                if blob_id(&verified.bytes) != archive {
+                    return Err(invalid("S3 Project bundle did not round-trip exactly"));
+                }
+            }
+        }
+        if new_head {
+            let mode = match old {
+                Some((_, version)) if version.e_tag.is_some() => PutMode::Update(version),
+                Some(_) => return Err(invalid("S3 Project ref has no ETag for compare-and-swap")),
+                None => PutMode::Create,
+            };
+            let key = self
+                .transport
+                .key(&format!("projects/{id}/refs/{}", branch.as_str()))?;
+            let record = ProjectRef {
+                generation: Uuid::new_v4(),
+                project: id,
+                snapshot: target.id.to_string(),
+                bundle: archive.to_string(),
+            };
+            self.transport.put(&key, encode(&record)?, mode)?;
+        }
+        Ok(receipt)
+    }
+
+    pub fn clone_project(
+        &self,
+        project: Uuid,
+        branch: &BranchName,
+        into: &Path,
+        reference: &BranchName,
+    ) -> io::Result<ProjectExchangeReceipt> {
+        let (row, _) = self
+            .read_project_ref(project, branch)?
+            .ok_or_else(|| missing("S3 Project ref does not exist"))?;
+        let bundle: ObjectId = row.bundle.parse().map_err(io::Error::other)?;
+        let snapshot: ObjectId = row.snapshot.parse().map_err(io::Error::other)?;
+        let key = self.transport.key(&format!("project-bundles/{bundle}"))?;
+        let bytes = self
+            .transport
+            .get(&key, MAX_OBJECT)?
+            .ok_or_else(|| missing("S3 Project bundle is missing"))?
+            .bytes;
+        if blob_id(&bytes) != bundle {
+            return Err(invalid("S3 Project bundle does not match its digest"));
+        }
+        let scratch = tempfile::tempdir()?;
+        let file = scratch.path().join("project.bundle");
+        fs::write(&file, bytes)?;
+        restore_bound_snapshot(&file, into, reference, project, snapshot)
+    }
+
+    fn read_project_ref(
+        &self,
+        project: Uuid,
+        branch: &BranchName,
+    ) -> io::Result<Option<(ProjectRef, UpdateVersion)>> {
+        let key = self
+            .transport
+            .key(&format!("projects/{project}/refs/{}", branch.as_str()))?;
+        let Some(raw) = self.transport.get(&key, MAX_CONTROL)? else {
+            return Ok(None);
+        };
+        let row: ProjectRef = decode(&raw.bytes)?;
+        if row.project != project
+            || row.generation.is_nil()
+            || row.snapshot.parse::<ObjectId>().is_err()
+            || row.bundle.parse::<ObjectId>().is_err()
+        {
+            return Err(invalid("invalid S3 Project ref record"));
+        }
+        Ok(Some((row, raw.version)))
     }
 
     pub fn fetch(
@@ -812,6 +960,50 @@ mod tests {
         assert_eq!(retry.objects, 0);
         assert_eq!(retry.payload_bytes, 0);
         assert_eq!(remote.branches().unwrap(), [(branch, head)]);
+    }
+
+    #[test]
+    fn s3_project_restore_requires_archive_identity_to_match_the_remote_pointer() {
+        let t = tempfile::tempdir().unwrap();
+        let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let remote = S3Remote::create(transport(&objects)).unwrap();
+        let root = t.path().join("source");
+        fs::create_dir(&root).unwrap();
+        let project = Project::initialize(&root, "known").unwrap();
+        let branch: BranchName = "main".parse().unwrap();
+        let first = project
+            .prepare_snapshot(&branch, None, &BTreeMap::new())
+            .unwrap();
+        let first = project.resume_snapshot(first.operation).unwrap();
+        remote
+            .push_project(&project, &SnapshotSelector::Id(first.id), &branch, None)
+            .unwrap();
+        let (mut row, _) = remote
+            .read_project_ref(project.info().id, &branch)
+            .unwrap()
+            .unwrap();
+        let other = project
+            .prepare_snapshot(&branch, Some(first.id), &BTreeMap::new())
+            .unwrap();
+        let other = project.resume_snapshot(other.operation).unwrap();
+        // Test fixture binds a legitimate archive to the wrong history:
+        // archive checksum alone must not authorize a different Snapshot.
+        row.snapshot = other.id.to_string();
+        let pointer = remote
+            .transport
+            .key(&format!("projects/{}/refs/main", project.info().id))
+            .unwrap();
+        remote
+            .transport
+            .put(&pointer, encode(&row).unwrap(), PutMode::Overwrite)
+            .unwrap();
+        let destination = t.path().join("rejected");
+        assert!(
+            remote
+                .clone_project(project.info().id, &branch, &destination, &branch)
+                .is_err()
+        );
+        assert!(!destination.exists());
     }
 
     #[test]

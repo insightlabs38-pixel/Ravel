@@ -106,4 +106,111 @@ fn actual_endpoint_round_trips_and_proves_conditional_ref_updates() {
         assert_eq!(fs::read(local.join("data")).unwrap(), b"newer");
     }
     assert!(clone.verify(true).is_ok());
+
+    let project_root = t.path().join("project");
+    fs::create_dir(&project_root).unwrap();
+    let project = ravel::project::Project::initialize(&project_root, "release").unwrap();
+    project
+        .add_component(
+            &repo,
+            ravel::project::ComponentSpec {
+                name: "app".into(),
+                mount: "app".into(),
+                role: "source".into(),
+                requires: vec![],
+            },
+        )
+        .unwrap();
+    let first = project
+        .prepare_snapshot(
+            &main,
+            None,
+            &std::collections::BTreeMap::from([("app".into(), Revision::Commit(base))]),
+        )
+        .unwrap();
+    let first = project.resume_snapshot(first.operation).unwrap();
+    let pushed = remote
+        .push_project(
+            &project,
+            &ravel::snapshots::SnapshotSelector::Id(first.id),
+            &main,
+            None,
+        )
+        .unwrap();
+    assert_eq!(pushed.snapshot, first.id.to_string());
+    let second = project
+        .prepare_snapshot(
+            &main,
+            Some(first.id),
+            &std::collections::BTreeMap::from([("app".into(), Revision::Commit(head))]),
+        )
+        .unwrap();
+    let second = project.resume_snapshot(second.operation).unwrap();
+    let source_snapshot = ravel::snapshots::SnapshotSelector::Id(second.id);
+    assert!(
+        remote
+            .push_project(&project, &source_snapshot, &main, None)
+            .is_err()
+    );
+    let pushed = remote
+        .push_project(&project, &source_snapshot, &main, Some(first.id))
+        .unwrap();
+    assert_eq!(pushed.snapshots, 2);
+    assert!(
+        remote
+            .push_project(
+                &project,
+                &ravel::snapshots::SnapshotSelector::Id(first.id),
+                &main,
+                Some(second.id)
+            )
+            .is_err()
+    );
+    assert_eq!(remote.branches().unwrap(), [(main.clone(), head)]);
+
+    fs::rename(&source, t.path().join("native-away")).unwrap();
+    let recovered = t.path().join("project-clone");
+    let project_id = project.info().id.to_string();
+    let incoming = std::process::Command::new(env!("CARGO_BIN_EXE_ravel"))
+        .args([
+            "--json",
+            "remote",
+            "s3",
+            "--endpoint",
+            &endpoint,
+            "--bucket",
+            &bucket,
+            "--prefix",
+            &prefix,
+            "project-clone",
+            "--project",
+            &project_id,
+            "--reference",
+            "restored",
+            "--into",
+        ])
+        .arg(&recovered)
+        .output()
+        .unwrap();
+    assert!(
+        incoming.status.success(),
+        "{}",
+        String::from_utf8_lossy(&incoming.stderr)
+    );
+    let incoming: serde_json::Value = serde_json::from_slice(&incoming.stdout).unwrap();
+    assert_eq!(
+        incoming["project_transfer"]["snapshot"],
+        second.id.to_string()
+    );
+    let restored = ravel::project::Project::open(&recovered).unwrap();
+    let old = t.path().join("old-snapshot");
+    let new = t.path().join("new-snapshot");
+    restored
+        .materialize_snapshot(&ravel::snapshots::SnapshotSelector::Id(first.id), &old)
+        .unwrap();
+    restored
+        .materialize_snapshot(&"restored".parse().unwrap(), &new)
+        .unwrap();
+    assert_eq!(fs::read(old.join("app/data")).unwrap(), b"older");
+    assert_eq!(fs::read(new.join("app/data")).unwrap(), b"newer");
 }

@@ -104,6 +104,12 @@ pub(super) fn run(cli: &crate::Cli, c: &RemoteCommand) -> io::Result<()> {
     let mut out = io::stdout().lock();
     if cli.json {
         writeln!(out, "{result}")
+    } else if let Some(receipt) = result.get("project_transfer") {
+        writeln!(
+            out,
+            "Transferred Project {} through Snapshot {}",
+            receipt["project"], receipt["snapshot"]
+        )
     } else if let Some(transfer) = result.get("transfer") {
         writeln!(
             out,
@@ -154,6 +160,26 @@ pub(super) struct S3Args {
 enum S3Command {
     /// Exercise both conditional write guards, then initialize a new prefix.
     Init,
+    /// Publish an exact Project Snapshot history by conditional ref update.
+    ProjectPush {
+        #[arg(long, default_value = "main")]
+        from: ravel::snapshots::SnapshotSelector,
+        #[arg(long, default_value = "main")]
+        branch: BranchName,
+        #[arg(long)]
+        expect: Option<ObjectId>,
+    },
+    /// Restore a verified Project archive from a remote ref into a new directory.
+    ProjectClone {
+        #[arg(long)]
+        project: uuid::Uuid,
+        #[arg(long, default_value = "main")]
+        branch: BranchName,
+        #[arg(long)]
+        into: PathBuf,
+        #[arg(long, default_value = "main")]
+        reference: BranchName,
+    },
     List,
     /// Upload the exact verified closure before advancing the expected remote head.
     Push {
@@ -200,6 +226,27 @@ fn s3(cli: &crate::Cli, args: &S3Args) -> io::Result<serde_json::Value> {
     let remote = S3Remote::open(&config)?;
     Ok(match &args.command {
         S3Command::Init => unreachable!(),
+        S3Command::ProjectPush {
+            from,
+            branch,
+            expect,
+        } => {
+            let at = cli
+                .at
+                .clone()
+                .map(Ok)
+                .unwrap_or_else(std::env::current_dir)?;
+            let project = crate::cli_project::project_at(&at)?;
+            json!({"schema":1,"project_transfer":remote.push_project(&project,from,branch,*expect)?})
+        }
+        S3Command::ProjectClone {
+            project,
+            branch,
+            into,
+            reference,
+        } => {
+            json!({"schema":1,"project_transfer":remote.clone_project(*project,branch,into,reference)?})
+        }
         S3Command::List => {
             let rows: Vec<_> = remote
                 .branches()?

@@ -14,6 +14,7 @@ on:
       - 'src/pool.rs'
       - 'src/repository.rs'
       - 'src/shared_pool.rs'
+      - 'src/project_exchange.rs'
       - 'tests/s3_provider.rs'
   workflow_dispatch:
 permissions:
