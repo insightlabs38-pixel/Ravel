@@ -51,6 +51,13 @@ pub(super) enum ProjectCommand {
         #[command(subcommand)]
         command: crate::cli_snapshot::SnapshotCommand,
     },
+    /// Verify one published Snapshot ancestry, its bindings and exact native retention.
+    Doctor {
+        #[arg(default_value = "main")]
+        snapshot: ravel::snapshots::SnapshotSelector,
+        #[arg(long)]
+        deep: bool,
+    },
     /// Verify one full Run and show a coherent multi-service release plan without deploying.
     ReleasePlan {
         input: PathBuf,
@@ -136,6 +143,18 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
     match command {
         ProjectCommand::Init { .. } | ProjectCommand::Restore { .. } => {
             Err(invalid("expected an existing Project"))
+        }
+        ProjectCommand::Doctor { snapshot, deep } => {
+            let report = project.verify_snapshot(snapshot, *deep)?;
+            if cli.json {
+                writeln!(out, "{}", json!({"schema":1,"verification":report}))
+            } else {
+                writeln!(
+                    out,
+                    "{}: {} Snapshots, {} retained pins in {} repositories",
+                    report.snapshot, report.snapshots, report.pins, report.repositories
+                )
+            }
         }
         ProjectCommand::ReleasePlan {
             input,

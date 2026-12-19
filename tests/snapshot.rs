@@ -622,3 +622,78 @@ outputs=['index.html']
     fs::write(loose, packed).unwrap();
     refuse(&args, "object identity");
 }
+
+#[test]
+fn project_doctor_checks_restored_history_bytes_and_exact_retention() {
+    let tmp = tempfile::tempdir().unwrap();
+    let source = Repository::initialize(&directory(tmp.path(), "repo")).unwrap();
+    let first = native(&source, b"first-v1");
+    let dir = directory(tmp.path(), "project");
+    let p = Project::initialize(&dir, "diagnostics").unwrap();
+    add(&p, &source, "app");
+    cli(&dir, &["project", "snapshot", "create"]);
+    native(&source, b"second-v2");
+    let expected = cli(&dir, &["project", "snapshot", "create", "--pin", "app=@"]);
+    let snapshot = expected["snapshot"]["id"].as_str().unwrap();
+    let bundle = tmp.path().join("selection.ravel");
+    p.write_snapshot_bundle(&"main".parse().unwrap(), &bundle)
+        .unwrap();
+    fs::rename(&source.info().root, tmp.path().join("original-away")).unwrap();
+    let restored = tmp.path().join("restore");
+    ravel::project_exchange::restore_snapshot_bundle(
+        &bundle,
+        &restored,
+        &"restored".parse().unwrap(),
+    )
+    .unwrap();
+    let args = ["project", "doctor", "restored"];
+    let quick = cli(&restored, &args);
+    assert_eq!(quick["verification"]["snapshot"], snapshot);
+    assert_eq!(quick["verification"]["snapshots"], 2);
+    assert_eq!(quick["verification"]["pins"], 2);
+    assert_eq!(quick["verification"]["repositories"], 1);
+    assert_eq!(quick["verification"]["objects"]["blobs"], 2);
+    let deep = ["project", "doctor", "restored", "--deep"];
+    assert_eq!(cli(&restored, &deep)["verification"]["deep"], true);
+
+    let db_path = restored
+        .join(".ravel-project")
+        .join("repositories")
+        .join(source.info().id.to_string())
+        .join(".ravel");
+    let blob = ravel::object::blob_id(b"first-v1").to_string();
+    let stored = db_path
+        .join("pool")
+        .join("objects")
+        .join(&blob[..2])
+        .join(&blob[2..]);
+    let original = fs::read(&stored).unwrap();
+    let mut altered = original.clone();
+    *altered.last_mut().unwrap() ^= 1;
+    fs::write(&stored, altered).unwrap();
+    let refusal = |args: &[&str], text: &str| {
+        let output = Command::new(env!("CARGO_BIN_EXE_ravel"))
+            .arg("--at")
+            .arg(&restored)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{args:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(text), "{stderr}");
+    };
+    assert_eq!(cli(&restored, &args), quick);
+    refusal(&deep, "object identity");
+    fs::write(&stored, original).unwrap();
+    let conn = rusqlite::Connection::open(db_path.join("state.sqlite")).unwrap();
+    let first_bytes = first.to_string();
+    assert_eq!(
+        conn.execute(
+            "DELETE FROM project_pins WHERE lower(hex(commit_id))=?1",
+            [&first_bytes]
+        )
+        .unwrap(),
+        1
+    );
+    refusal(&args, "missing or different Project pin retention");
+}

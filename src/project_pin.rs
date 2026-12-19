@@ -88,6 +88,48 @@ impl Repository {
         tx.commit().map_err(sql_error)
     }
 
+    pub(crate) fn verify_project_pin_rows(
+        &self,
+        project: Uuid,
+        pins: &[(Uuid, Pin)],
+    ) -> io::Result<()> {
+        let mut db = database(&self.info().root.join(".ravel"), false)?;
+        let tx = db.transaction().map_err(sql_error)?;
+        if schema(&tx)? < 11 {
+            return Err(invalid("repository has no Project pin retention table"));
+        }
+        let mut receipt = tx.prepare(
+            "SELECT commit_id,tree_id FROM project_pins WHERE project=?1 AND operation=?2 AND component=?3"
+        ).map_err(sql_error)?;
+        let project = project.to_string();
+        for (operation, pin) in pins {
+            if self.info().id != pin.repository {
+                return Err(invalid(
+                    "Project pin retention belongs to a different repository",
+                ));
+            }
+            let found: Option<(Vec<u8>, Vec<u8>)> = receipt
+                .query_row(
+                    params![project, operation.to_string(), pin.component.to_string()],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()
+                .map_err(sql_error)?;
+            if !found.is_some_and(|(commit, tree)| {
+                commit.as_slice() == pin.commit.0 && tree.as_slice() == pin.tree.0
+            }) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "missing or different Project pin retention for commit {} in repository {}",
+                        pin.commit, pin.repository
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn has_project_pin(
         &self,
         project: Uuid,
