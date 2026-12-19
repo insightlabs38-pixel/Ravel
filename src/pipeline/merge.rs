@@ -129,16 +129,27 @@ fn combine(base: &Pipeline, ours: &Pipeline, theirs: &Pipeline) -> Combination {
         match choose(x, y, z) {
             Ok(Some(item)) => selected.push(item.clone()),
             Ok(None) => (),
-            Err(()) => conflicts.push(conflict(
-                format!("task.{key}"),
-                if x.is_none() {
-                    "both_added"
-                } else if y.is_none() || z.is_none() {
-                    "delete_modify"
-                } else {
-                    "overlapping_task"
-                },
-            )),
+            Err(()) => match (x, y, z) {
+                (Some(x), Some(y), Some(z)) if same_execution(x, y) && same_execution(x, z) => {
+                    let mark = conflicts.len();
+                    let env = merge_environment(key, x, y, z, &mut conflicts);
+                    if conflicts.len() == mark {
+                        let mut task = x.clone();
+                        task.environment = env;
+                        selected.push(task);
+                    }
+                }
+                _ => conflicts.push(conflict(
+                    format!("task.{key}"),
+                    if x.is_none() {
+                        "both_added"
+                    } else if y.is_none() || z.is_none() {
+                        "delete_modify"
+                    } else {
+                        "overlapping_task"
+                    },
+                )),
+            },
         }
     }
     if !conflicts.is_empty() {
@@ -170,6 +181,76 @@ fn combine(base: &Pipeline, ours: &Pipeline, theirs: &Pipeline) -> Combination {
     }
 }
 
+// Keep command, provider, inputs, cache policy and any future task
+// attribute atomic. Only literal env values get independent key alignment.
+fn same_execution(base: &Task, side: &Task) -> bool {
+    let Task {
+        name,
+        argv,
+        needs,
+        directory,
+        timeout_seconds,
+        environment: _,
+        outputs,
+        inputs,
+        image,
+        deterministic_cache,
+        deterministic_host_cache,
+    } = base;
+    name == &side.name
+        && argv == &side.argv
+        && needs == &side.needs
+        && directory == &side.directory
+        && *timeout_seconds == side.timeout_seconds
+        && outputs == &side.outputs
+        && inputs == &side.inputs
+        && image == &side.image
+        && *deterministic_cache == side.deterministic_cache
+        && *deterministic_host_cache == side.deterministic_host_cache
+}
+
+fn merge_environment(
+    task: &str,
+    base: &Task,
+    ours: &Task,
+    theirs: &Task,
+    conflicts: &mut Vec<PipelineMergeConflict>,
+) -> BTreeMap<String, String> {
+    let keys: BTreeSet<_> = base
+        .environment
+        .keys()
+        .chain(ours.environment.keys())
+        .chain(theirs.environment.keys())
+        .collect();
+    let mut merged = BTreeMap::new();
+    let mut folded = BTreeSet::new();
+    for key in keys {
+        if !folded.insert(key.to_ascii_uppercase()) {
+            conflicts.push(conflict(
+                format!("task.{task}.environment"),
+                "ambiguous_environment_key",
+            ));
+            return BTreeMap::new();
+        }
+        let value = choose(
+            base.environment.get(key),
+            ours.environment.get(key),
+            theirs.environment.get(key),
+        );
+        match value {
+            Ok(Some(value)) => {
+                merged.insert(key.clone(), value.clone());
+            }
+            Ok(None) => {}
+            Err(()) => conflicts.push(conflict(
+                format!("task.{task}.environment.{key}"),
+                "overlapping_environment_value",
+            )),
+        }
+    }
+    merged
+}
+
 fn tasks(input: &[Task]) -> BTreeMap<&str, &Task> {
     input
         .iter()
@@ -181,5 +262,82 @@ fn conflict(subject: impl Into<String>, reason: &'static str) -> PipelineMergeCo
         subject: subject.into(),
         reason,
         detail: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn fixture(command: &str, env: &str) -> Pipeline {
+        Pipeline::parse(&format!(
+            "schema=1\nname='build'\n[[tasks]]\nname='compile'\nargv=['{command}']\n[tasks.environment]\n{env}"
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn aligned_literal_environment_values_merge_exactly_in_both_directions() {
+        let base = fixture(
+            "cc",
+            "FIRST='old'\nSECOND='old'\nREMOVE='legacy'\nKEEP='base'\n",
+        );
+        let ours = fixture("cc", "FIRST='new'\nSECOND='old'\nKEEP='base'\n");
+        let theirs = fixture(
+            "cc",
+            "FIRST='old'\nSECOND='new'\nREMOVE='legacy'\nKEEP='base'\nADDED='true'\n",
+        );
+        let wanted = fixture(
+            "cc",
+            "FIRST='new'\nSECOND='new'\nKEEP='base'\nADDED='true'\n",
+        );
+        for (left, right) in [(&ours, &theirs), (&theirs, &ours)] {
+            let (merged, issues) = combine(&base, left, right);
+            assert!(issues.is_empty(), "{issues:?}");
+            assert_eq!(
+                merged,
+                Some((wanted.identity().unwrap(), wanted.canonical().unwrap()))
+            );
+        }
+    }
+
+    #[test]
+    fn conflicting_values_hide_values_and_changed_execution_remains_atomic() {
+        let base = fixture("cc", "FIRST='old-literal'\nSECOND='keep'\n");
+        let ours = fixture("cc", "SECOND='keep'\n");
+        let theirs = fixture("cc", "FIRST='other-literal'\nSECOND='keep'\n");
+        let (merged, issues) = combine(&base, &ours, &theirs);
+        assert!(merged.is_none());
+        assert_eq!(issues.len(), 1);
+        assert_eq!(issues[0].subject, "task.compile.environment.FIRST");
+        assert_eq!(issues[0].reason, "overlapping_environment_value");
+        assert!(issues[0].detail.is_none());
+        let command = fixture("c++", "FIRST='old-literal'\nSECOND='keep'\n");
+        let (merged, issues) = combine(&base, &ours, &command);
+        assert!(merged.is_none());
+        assert_eq!(issues.len(), 1);
+        assert_eq!(issues[0].reason, "overlapping_task");
+    }
+    #[test]
+    fn case_aliases_and_merged_environment_budget_remain_refusals() {
+        use std::fmt::Write;
+
+        let base = fixture("cc", "KEPT='yes'\n");
+        let ours = fixture("cc", "KEPT='yes'\nTARGET='one'\n");
+        let theirs = fixture("cc", "KEPT='yes'\ntarget='two'\n");
+        let (merged, issues) = combine(&base, &ours, &theirs);
+        assert!(merged.is_none());
+        assert_eq!(issues[0].reason, "ambiguous_environment_key");
+
+        let mut left = String::new();
+        let mut right = String::new();
+        for n in 0..100 {
+            writeln!(left, "LEFT{n}='l'").unwrap();
+            writeln!(right, "RIGHT{n}='r'").unwrap();
+        }
+        let ours = fixture("cc", &left);
+        let theirs = fixture("cc", &right);
+        let (merged, issues) = combine(&base, &ours, &theirs);
+        assert!(merged.is_none());
+        assert_eq!(issues[0].reason, "invalid_combination");
     }
 }
