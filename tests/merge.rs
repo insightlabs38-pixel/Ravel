@@ -79,13 +79,13 @@ fn merge_plan_combines_text_and_modes_but_leaves_conflicts_and_worktree_intact()
     assert_eq!(plan.base, Some(base));
     assert_eq!(plan.ours, Some(ours));
     assert_eq!(plan.theirs, theirs);
-    let text = "text".parse().unwrap();
-    assert_eq!(plan.synthesized[&text], b"ONE\ntwo\nTHREE\n");
+    let text = "text";
+    assert_eq!(plan.synthesized[text], b"ONE\ntwo\nTHREE\n");
     assert!(
-        repo.pool().verify_blob(plan.files[&text].1).is_err(),
+        repo.pool().verify_blob(plan.files[text].1).is_err(),
         "planning must not write the generated content"
     );
-    assert_eq!(plan.files[&"mode".parse().unwrap()].0, Mode::Executable);
+    assert_eq!(plan.files["mode"].0, Mode::Executable);
     assert_eq!(
         plan.conflicts
             .iter()

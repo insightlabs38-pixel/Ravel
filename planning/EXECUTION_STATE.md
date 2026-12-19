@@ -296,3 +296,6 @@
 
 - Exact d78a893 passed real tracked Docker watcher (50440030451), portability (50440030445), and default CI (50440030484). The private optimized full Linux archive passed its unpacked checksum and integrated workflow, without release or upload.
 - C05 linear worktree transition planning keeps existing fail-closed path checks and sorted exact results, avoiding a separate union tree and repeated exact directory-prefix work. On 32,768 fixture paths, optimized median 44.0 to 33.6 ms flat and 351.5 to 82.1 ms nested, faster all 16 comparisons, 3,211 exact transitions each. Legacy result/error differential, affected transition tests and strict lint retained; no checkout-time claim.
+
+- Exact 9593f3c completed hosted default CI (50440195456) and all four portability jobs (50440195454) for resolved offline stacks.
+- Transition checkpoint bab73b5's focused tests passed, but the first all-target lint exposed ambiguous inference in existing merge fixture lookups after RepoPath gained borrowed string lookup. The fixture now exercises its string-key access directly; all-target all-feature strict lint and the merge/transition suites passed. No production or assertion coverage changed in this follow-up.
