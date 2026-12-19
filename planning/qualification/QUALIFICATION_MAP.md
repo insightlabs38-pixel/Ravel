@@ -7,7 +7,8 @@ checkpoint does not substitute for an exact later build.
 
 | Current evidence | Supported scope |
 | --- | --- |
-| Exact `d69d06c` full native Linux gate and private full archive | 498 passed, zero failed, 65 dedicated ignores; strict lint, 1 MiB, protected Project dogfood and two installed RustFS push/reconcile/clone proofs. [Archive digest](LOCAL_PACKAGE.md#current-private-full-build). |
+| Exact `5e730c9` full Linux gate and private candidate | 501 passed, zero failed, 65 dedicated ignores; strict lint, 1 MiB and protected Project dogfood. Installed RustFS, pack inventory and sparse exact local workspace proofs. [Archive digest](LOCAL_PACKAGE.md#current-private-full-build). |
+| Exact `d69d06c` full native Linux gate and private full archive | 498 passed, zero failed, 65 dedicated ignores; strict lint, 1 MiB, protected Project dogfood and two installed RustFS push/reconcile/clone proofs. [Archive digest](LOCAL_PACKAGE.md#earlier-private-full-build-d69d06c). |
 | Exact `ef76527` full native Linux gate and private full archive | 496 passed, zero failed, 64 dedicated ignores; strict lint, 1 MiB, protected Project dogfood and four independent unpacked CLI proofs. [Archive digest](LOCAL_PACKAGE.md#earlier-private-full-build-ef76527). |
 | Exact `ef76527` native matrix 50538035540 | Linux x86-64, Linux ARM64, macOS and Windows passed. [Windows](https://github.com/insightlabs38-pixel/Ravel/actions/runs/50538035540/job/155939282994) ran the atomic export cuts, managed Change Set and workspace inventory. |
 | Exact `2bacc25` S3 qualification 50538969397 | [Real RustFS](https://github.com/insightlabs38-pixel/Ravel/actions/runs/50538969397/job/155942227327) passed eight provider tests with the shared owned upload payload, including segmented exact readback/reuse. |

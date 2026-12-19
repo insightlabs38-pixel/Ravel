@@ -18,6 +18,18 @@ script from that revision rather than expect an unstamped binary to qualify.
 
 ## Current private full build
 
+Exact Linux x86-64 source `5e730c97e9691524877ce32ee0e2415c24b9523d5a09c5708d5f5da5ebfd7eba`: 10,042,138 bytes; SHA-256
+`779a1f10ff31d2a469896b5edce5e4885888ac133a74cc754cc7603df9aa1810`. The combined all-feature gate passed **501 tests, zero
+failed**, with 65 dedicated ignores. Strict lint, formatting, the
+1 MiB CLI stack and the protected Project workflow passed. The installed
+binary independently pushed, reconciled and deep-restored segmented
+and many-small-object Repository fixtures on RustFS. It also matched
+actual pack file allocation and exported only exact requested Project
+paths with an unrelated owner offline. This is a private candidate,
+not a release.
+
+## Earlier private full build: d69d06c
+
 Exact Linux x86-64 source `d69d06c261e6acfe43ee646db2bae33c0c6f851cfaa9cabc492be0c27799d960`: 10,027,534 bytes; SHA-256
 `47b2f0e46bf21a7a78ea15bf01af313bd20b14545c7ff1d487fe8d13a8c3ad29`. The combined all-feature gate passed **498 tests,
 zero failed**, with 65 dedicated ignores. Strict lint, formatting,
