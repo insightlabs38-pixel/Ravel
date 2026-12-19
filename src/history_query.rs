@@ -1,5 +1,6 @@
 //! A bounded repository commit-set language over the existing typed selectors.
 use crate::{
+    changes::{load_change, read_revision},
     format::Mode,
     history::load_commit,
     object::ObjectId,
@@ -22,6 +23,9 @@ const MAX_WORK: usize = 1_000_000;
 
 enum Expr {
     Anchor(Revision),
+    Change(String),
+    ChangeBase(String),
+    ChangeRevision(ObjectId),
     Ancestors(Box<Expr>),
     Parents(Box<Expr>),
     Union(Box<Expr>, Box<Expr>),
@@ -70,6 +74,13 @@ impl<'a> Parser<'a> {
         let expression = match symbol.as_str() {
             "ancestors" => Expr::Ancestors(Box::new(self.expr(depth + 1)?)),
             "parents" => Expr::Parents(Box::new(self.expr(depth + 1)?)),
+            "change" => Expr::Change(self.token()?),
+            "change_base" => Expr::ChangeBase(self.token()?),
+            "change_revision" => Expr::ChangeRevision(
+                self.token()?
+                    .parse()
+                    .map_err(|_| invalid("change_revision needs an exact Change Revision ID"))?,
+            ),
             "touches" => {
                 let path: RepoPath = self.token()?.parse().map_err(io::Error::other)?;
                 self.expect(',')?;
@@ -216,8 +227,19 @@ impl Eval<'_> {
         match expression {
             Expr::Anchor(revision) => {
                 let id = resolve(self.repo, self.snapshot, revision)?;
-                self.node(id)?;
-                Ok(Set::from([id]))
+                self.select(id)
+            }
+            Expr::Change(name) | Expr::ChangeBase(name) => {
+                let current = load_change(self.snapshot, self.repo.info().id, name)?.current;
+                self.select(if matches!(expression, Expr::ChangeBase(_)) {
+                    current.base
+                } else {
+                    current.proposed
+                })
+            }
+            Expr::ChangeRevision(id) => {
+                let exact = read_revision(self.snapshot, self.repo.info().id, *id)?;
+                self.select(exact.proposed)
             }
             Expr::Parents(input) => {
                 let input = self.run(input)?;
@@ -314,6 +336,11 @@ impl Eval<'_> {
             }
         }
     }
+    fn select(&mut self, id: ObjectId) -> io::Result<Set> {
+        self.node(id)?;
+        Ok(Set::from([id]))
+    }
+
     fn ancestors(&mut self, mut set: Set) -> io::Result<Set> {
         let mut pending: Vec<_> = set.iter().copied().collect();
         while let Some(id) = pending.pop() {

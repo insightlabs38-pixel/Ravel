@@ -134,3 +134,93 @@ fn query_returns_all_maximal_common_ancestors_in_a_criss_cross_history() {
             .is_err()
     );
 }
+
+#[test]
+fn query_projects_exact_managed_revisions_into_ordinary_commit_sets() {
+    use ravel::changes::RevisionCapture;
+
+    let t = tempfile::tempdir().unwrap();
+    let repo = Repository::initialize(t.path()).unwrap();
+    let base = record(&repo, &[("source", b"base")], b"baseline");
+    let ambient = record(&repo, &[("outside", b"unrelated")], b"ordinary");
+    let initial = repo
+        .create_change("speedup", "scoped proposal", &Revision::Commit(base))
+        .unwrap();
+    let ids = |pattern: &str| {
+        repo.query_history(pattern, 50)
+            .unwrap()
+            .commits
+            .into_iter()
+            .map(|row| row.id.parse::<ObjectId>().unwrap())
+            .collect::<BTreeSet<_>>()
+    };
+    assert!(ids("range(change_base(speedup),change(speedup))").is_empty());
+    let revise = |from, value: &[u8]| {
+        fs::write(t.path().join("source"), value).unwrap();
+        repo.revise_change(
+            "speedup",
+            RevisionCapture {
+                include: vec!["source".parse().unwrap()],
+                remove: vec![],
+                author: Identity {
+                    name: b"A".to_vec(),
+                    email: b"a@example.test".to_vec(),
+                    seconds: 10,
+                    offset_minutes: 0,
+                },
+                message: "captured scoped work".into(),
+                expected: from,
+            },
+        )
+        .unwrap()
+    };
+    let first = revise(initial.current.id, b"first proposal");
+    let revised = revise(first.id, b"second proposal");
+    repo.rename_change("speedup", "tuned").unwrap();
+    fs::write(t.path().join("source"), b"uncaptured user bytes").unwrap();
+    assert_eq!(ids("change_base(tuned)"), BTreeSet::from([base]));
+    assert_eq!(
+        ids(&format!("change({})", initial.id)),
+        BTreeSet::from([revised.proposed])
+    );
+    assert_eq!(
+        ids(&format!("change_revision({})", first.id)),
+        BTreeSet::from([first.proposed])
+    );
+    assert_eq!(
+        ids("touches(source,range(change_base(tuned),change(tuned)))"),
+        BTreeSet::from([first.proposed, revised.proposed])
+    );
+    assert_eq!(
+        ids(&format!("union(change_revision({}),branch:main)", first.id)),
+        BTreeSet::from([first.proposed, ambient])
+    );
+    assert_eq!(ids("branch:main"), BTreeSet::from([ambient]));
+    assert_eq!(
+        fs::read(t.path().join("source")).unwrap(),
+        b"uncaptured user bytes"
+    );
+    for bad in [
+        "change(speedup)".into(),
+        "change_revision(tuned)".into(),
+        format!("change_revision({})", revised.proposed),
+    ] {
+        assert!(repo.query_history(&bad, 50).is_err(), "{bad}");
+    }
+    let run = Command::new(env!("CARGO_BIN_EXE_ravel"))
+        .arg("--at")
+        .arg(t.path())
+        .args([
+            "--json",
+            "query",
+            "intersect(ancestors(branch:main),ancestors(change(tuned)))",
+            "--limit",
+            "1",
+        ])
+        .output()
+        .unwrap();
+    assert!(run.status.success(), "{run:?}");
+    let value: serde_json::Value = serde_json::from_slice(&run.stdout).unwrap();
+    assert_eq!(value["query"]["total"], 1);
+    assert_eq!(value["query"]["commits"][0]["id"], base.to_string());
+}
