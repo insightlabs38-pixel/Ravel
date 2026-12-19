@@ -7,6 +7,8 @@ on:
       - '.github/workflows/portability.yml'
       - 'src/local_project_remote.rs'
       - 'src/bundle.rs'
+      - 'src/git_exchange.rs'
+      - 'tests/git_exchange.rs'
       - 'src/repository.rs'
       - 'src/repository_archive.rs'
       - 'tests/repository_archive.rs'

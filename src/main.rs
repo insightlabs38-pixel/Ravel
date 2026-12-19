@@ -314,7 +314,7 @@ enum ExchangeCommand {
 
 #[derive(Subcommand)]
 enum GitCommand {
-    /// Import complete local SHA-1 history into a new native repository.
+    /// Import complete local SHA-1 or SHA-256 history into a new native repository.
     Import {
         source: PathBuf,
         #[arg(long)]
@@ -351,11 +351,14 @@ enum GitCommand {
         /// Name the single exported branch (defaults to main).
         #[arg(long, requires = "from")]
         branch: Option<ravel::refs::BranchName>,
+        /// Git object format of the new repository (sha1 or sha256).
+        #[arg(long, default_value = "sha1")]
+        algorithm: ravel::git_exchange::GitAlgorithm,
         /// Also flush all exported payload files before publishing (slower).
         #[arg(long)]
         durable: bool,
     },
-    /// Look up the native object corresponding to an imported SHA-1 Git ID.
+    /// Look up a full SHA-1 or SHA-256 Git object ID from import.
     Map { id: String },
 }
 
@@ -1256,10 +1259,14 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
             into,
             from,
             branch,
+            algorithm,
             durable,
         } => {
             let repo = repository_at(cli)?;
-            let options = git_exchange::GitExportOptions { durable: *durable };
+            let options = git_exchange::GitExportOptions {
+                durable: *durable,
+                algorithm: *algorithm,
+            };
             let report = if let Some(revision) = from {
                 let default = "main".parse().map_err(io::Error::other)?;
                 git_exchange::export_revision_with_options(

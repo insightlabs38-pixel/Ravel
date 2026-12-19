@@ -58,13 +58,17 @@ fn cli(root: &Path, args: &[&str]) -> serde_json::Value {
 }
 
 fn source(temp: &Path, name: &str) -> PathBuf {
+    source_with_algorithm(temp, name, "sha1")
+}
+
+fn source_with_algorithm(temp: &Path, name: &str, algorithm: &str) -> PathBuf {
     let root = temp.join(name);
     fs::create_dir(&root).unwrap();
     git(
         &root,
         &[
             "init",
-            "--object-format=sha1",
+            &format!("--object-format={algorithm}"),
             "--initial-branch=main",
             "-q",
         ],
@@ -80,12 +84,21 @@ fn source(temp: &Path, name: &str) -> PathBuf {
 
 #[test]
 fn packed_git_round_trip_preserves_exact_refs_ordered_merge_parents_and_metadata() {
+    packed_roundtrip("sha1");
+}
+
+#[test]
+fn packed_sha256_uses_libgitoxide_and_preserves_the_exact_repository_history() {
+    packed_roundtrip("sha256");
+}
+
+fn packed_roundtrip(algorithm: &str) {
     if !external_git() {
         eprintln!("Git executable unavailable: independent packed round-trip was not exercised.");
         return;
     }
     let temp = tempfile::tempdir().unwrap();
-    let from = source(temp.path(), "source");
+    let from = source_with_algorithm(temp.path(), "source", algorithm);
     let initial = git(&from, &["rev-parse", "HEAD"]);
     git(&from, &["tag", "base"]);
     git(&from, &["branch", "topic"]);
@@ -107,16 +120,18 @@ fn packed_git_round_trip_preserves_exact_refs_ordered_merge_parents_and_metadata
     git(&from, &["gc", "--prune=now"]);
 
     let into = temp.path().join("native");
-    let result = cli(
-        &from,
-        &[
-            "git",
-            "import",
-            from.to_str().unwrap(),
-            "--into",
-            into.to_str().unwrap(),
-        ],
-    );
+    let result = Command::new(env!("CARGO_BIN_EXE_ravel"))
+        .args(["--json", "git", "import"])
+        .arg(&from)
+        .arg("--into")
+        .arg(&into)
+        .env("PATH", temp.path().join("no-git-executable"))
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{result:?}");
+    let result: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(result["import"]["algorithm"], algorithm);
+    assert_eq!(merged.len(), if algorithm == "sha256" { 64 } else { 40 });
     assert_eq!(result["import"]["head"], "trunk");
     assert_eq!(result["import"]["branches"], 2);
     assert_eq!(result["import"]["tags"], 2);
@@ -166,12 +181,52 @@ fn packed_git_round_trip_preserves_exact_refs_ordered_merge_parents_and_metadata
     let exported = temp.path().join("exported.git");
     let export = cli(
         &into,
-        &["git", "export", "--into", exported.to_str().unwrap()],
+        &[
+            "git",
+            "export",
+            "--algorithm",
+            algorithm,
+            "--into",
+            exported.to_str().unwrap(),
+        ],
     );
     assert_eq!(export["export"]["head"], "trunk");
+    assert_eq!(export["export"]["algorithm"], algorithm);
+    assert_eq!(
+        git(&exported, &["rev-parse", "--show-object-format"]),
+        algorithm
+    );
+    let check = ravel::git_exchange::check_roundtrip(&from, None, Some(temp.path())).unwrap();
+    assert!(check.exact_ref_roundtrip);
+    assert_eq!(check.selection.algorithm, algorithm);
     assert_eq!(git(&exported, &["show-ref", "--heads", "--tags"]), refs);
     assert_eq!(git(&exported, &["rev-parse", "HEAD"]), merged);
     git(&exported, &["fsck", "--full", "--strict"]);
+    if algorithm == "sha256" {
+        let legacy = temp.path().join("default-format.git");
+        let report = cli(
+            &into,
+            &["git", "export", "--into", legacy.to_str().unwrap()],
+        );
+        assert_eq!(report["export"]["algorithm"], "sha1");
+        assert_eq!(git(&legacy, &["rev-parse", "--show-object-format"]), "sha1");
+        let compare = ravel::git_exchange::compare_branch(
+            &repo,
+            &"branch:trunk".parse().unwrap(),
+            &legacy,
+            &"trunk".parse().unwrap(),
+            Some(temp.path()),
+        )
+        .unwrap();
+        assert_eq!(
+            compare.relation,
+            ravel::git_exchange::GitHistoryRelation::Equal
+        );
+        assert_eq!(compare.git_tip.len(), 40);
+        assert_eq!(compare.native_tip, merged_native);
+        git(&legacy, &["fsck", "--full", "--strict"]);
+    }
+
     assert_eq!(
         git(&from, &["show-ref", "--heads", "--tags"]),
         refs,
@@ -184,6 +239,8 @@ fn packed_git_round_trip_preserves_exact_refs_ordered_merge_parents_and_metadata
         &[
             "git",
             "export",
+            "--algorithm",
+            algorithm,
             "--from",
             &left_native,
             "--branch",
@@ -232,6 +289,22 @@ fn packed_git_round_trip_preserves_exact_refs_ordered_merge_parents_and_metadata
         .is_err()
     );
     assert!(!absent.exists());
+}
+
+#[test]
+fn sha256_compat_mapping_is_not_silently_interpreted_as_single_format() {
+    if !external_git() {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let source = source_with_algorithm(temp.path(), "mixed-format", "sha256");
+    git(
+        &source,
+        &["config", "extensions.compatObjectFormat", "sha1"],
+    );
+    let into = temp.path().join("must-not-open");
+    assert!(ravel::git_exchange::import(&source, &into).is_err());
+    assert!(!into.exists());
 }
 
 #[test]

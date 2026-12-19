@@ -1,12 +1,12 @@
-# Local Git exchange baseline
+# Local Git exchange
 
-Use `ravel git import SOURCE --into NEW_DIRECTORY`, then `ravel --at NEW_DIRECTORY verify --deep`. Import stores complete selected local branch and tag histories and their exact SHA-1 to native object map; `git map FULL_SHA1` displays a mapping. It does not populate the working tree. Use `ravel --at NATIVE git export --into NEW_BARE_DIRECTORY` for the reverse direction. Both destination paths must be new. To export only one Commit and its reachable ancestry as a new branch, use `git export --from REV --branch handoff --into NEW_DIRECTORY`. The default branch for this mode is `main`. It omits other branches, tag refs and dirty working bytes; an invalid revision refuses before creating a destination.
+Use `ravel git import SOURCE --into NEW_DIRECTORY`, then `ravel --at NEW_DIRECTORY verify --deep`. Import stores complete selected local branch and tag histories and their exact Git-to-native object map; `git map FULL_GIT_ID` displays a mapping in either supported format. It does not populate the working tree. Use `ravel --at NATIVE git export --into NEW_BARE_DIRECTORY` for the reverse direction. New exports still default to SHA-1; use `--algorithm sha256` to create a SHA-256 Git repository. Both destination paths must be new. To export only one Commit and its reachable ancestry as a new branch, use `git export --from REV --branch handoff --into NEW_DIRECTORY`. The default branch for this mode is `main`. It omits other branches, tag refs and dirty working bytes; an invalid revision refuses before creating a destination.
 
-The Rust Gitoxide adapter operates on objects and refs locally and does not run Git, checkout, hooks, filters, fetches, or submodules. It handles canonical trees, ordinary and executable files, symlink objects (not symlink materialization), binary blobs, branch refs, unsigned annotated/lightweight tags of Commits, ordered merge parents, exact identity fields, and canonical timezone/date encodings. Nonlocal refs are counted as ignored. The initial adapter accepts complete SHA-1 histories only, up to 64 MiB per decoded object and bounded ref/graph counts. Linked worktrees, detached/unborn HEAD, shallow/partial repos, alternates, history replacement refs, Git links, signed or unrepresentable metadata, and nonportable entry names are rejected. This is not a remote bridge. The adapter does not claim byte-reproducing Git pack compression or persistent Git reflogs.
+The Rust Gitoxide adapter operates on objects and refs locally and does not run Git, checkout, hooks, filters, fetches, or submodules. It handles canonical trees, ordinary and executable files, symlink objects (not symlink materialization), binary blobs, branch refs, unsigned annotated/lightweight tags of Commits, ordered merge parents, exact identity fields, and canonical timezone/date encodings. Nonlocal refs are counted as ignored. The adapter accepts complete local SHA-1 and SHA-256 histories, up to 64 MiB per decoded object and bounded ref/graph counts. Linked worktrees, detached/unborn HEAD, shallow/partial or mixed-format repositories, alternates, history replacement refs, Git links, signed or unrepresentable metadata, and nonportable entry names are rejected. This is not a remote bridge. The adapter does not claim byte-reproducing Git pack compression or persistent Git reflogs.
 
 Import verifies and syncs every object, then commits refs and mappings together before it marks the repository ready. The new repository is not openable before that marker. If translation fails or the process is interrupted, any files left in the destination are incomplete; ordinary `ravel init` will not promote them. Inspect the failure and retry into a new destination. On Linux and macOS, export stages the bare repository privately, checks loose object names and reads back the exact refs, then publishes with a same-filesystem no-replace rename. A process interruption before publication leaves no final directory; a hidden staging directory may remain. On other platforms, an interrupted result can remain at the requested path with an incomplete marker; Ravel refuses it as an import source. Existing destinations are never replaced. The default does not flush every Git payload file. Use `git export --durable` to flush those files before publication (also the directories on Unix); this is slower and does not claim protection against every power-loss or filesystem failure.
 
-The independent packed fixture tests exact Git refs on both sides, a real two-parent merge, annotated and lightweight tags, differing timezone offsets, executable mode, binary bytes and `git fsck --full --strict`. The separate fixture removes Git from PATH and still round-trips through the Rust adapter.
+The independent packed fixtures in both formats test exact Git refs on both sides, a real two-parent merge, annotated and lightweight tags, differing timezone offsets, executable mode, binary bytes and `git fsck --full --strict`. The separate fixture removes Git from PATH and still round-trips through the Rust adapter.
 
 ## Local performance receipts
 
@@ -23,7 +23,7 @@ The real input pack was approximately 1,000 KiB; its 58 nonlocal refs were count
 
 Use `ravel git import SOURCE --branch portable/topic --into NATIVE` to select exactly one local branch and its complete history. The native default branch adopts that name, and unrelated branch and tag objects are not imported. This can import an ordinary branch even if an unselected side branch has unsupported Git objects; it does not relax the rules for the selected history or allow unsupported Git administrative layouts.
 
-`ravel git check SOURCE [--branch NAME] [--scratch DIRECTORY]` performs actual import, deep native verification, and reverse export, comparing the exact Git HEAD and selected branch/tag IDs. The disposable check accepts up to 65,536 translated objects and 512 MiB of decoded input; the ordinary import's existing bounds are unchanged. Scratch is removed afterward on success or refusal. No existing checkout, ref, or destination is changed. The adapter still uses its local Rust implementation without launching Git or contacting a remote.
+`ravel git check SOURCE [--branch NAME] [--scratch DIRECTORY]` performs actual import, deep native verification, and reverse export in the source algorithm, comparing the exact Git HEAD and selected branch/tag IDs. The disposable check accepts up to 65,536 translated objects and 512 MiB of decoded input; the ordinary import's existing bounds are unchanged. Scratch is removed afterward on success or refusal. No existing checkout, ref, or destination is changed. The adapter still uses its local Rust implementation without launching Git or contacting a remote.
 
 ### Fresh import durability and ext4 comparison
 
@@ -38,3 +38,21 @@ Run `python3 scripts/git-import-holdout.py BEFORE AFTER EXT4_SCRATCH` with optim
 The command translates the selected Git branch in disposable scratch with the same limits as `git check`; use `--scratch DIRECTORY` to choose the parent. Both commit graphs are inspected independently. This is an ancestry comparison, not a replacement for deep verification of native file data. The independent Git fixtures cover two merge bases, divergent/ahead/equal/unrelated histories, and corruption of the native copy of a shared commit.
 
 Four alternating optimized ext4 pairs per fixture kept the default staged export close to the old direct writer: 163→155 ms for 1,536 small files and 417→447 ms for the 12 MiB control. Per-payload flushing was costly (small files 128 ms→1.22 s, 12 MiB 429→545 ms versus separate matched baseline runs), so it is explicit, not the default. Each timed output was checked independently for exact receipts, refs, symbolic HEAD and strict Git fsck. Add `--export` or `--export --durable` to the holdout script; raw results are in GIT_EXPORT_PUBLICATION_RESULTS.csv.
+
+### SHA-256 compatibility
+
+The adapter uses [Gitoxide 0.85](https://raw.githubusercontent.com/GitoxideLabs/gitoxide/gix-v0.85.0/gix/Cargo.toml)
+on the same pinned Rust 1.85.1 toolchain. SHA-256 imports use an algorithm-specific
+map without changing existing SHA-1 maps or native object formats. Mixed-format
+compatibility mappings are refused rather than treated as primary object IDs;
+see [Git's repository format specification](https://git-scm.com/docs/hash-function-transition).
+Unsigned packed SHA-256 tags, merge order, published refs, and executable modes
+passed independent Git strict checks; no Git executable was on PATH for the
+adapter import test. Default SHA-1 export of the same native history also
+passed strict fsck and compared equal on native ancestry.
+
+A read-only round-trip at exact Ravel `develop` commit
+`f06fce587c9e7888f640a29a3fef2999fedb0a2856711e2a1b3d3dc955f1ba74`
+selected 219 commits and mapped 2,888 objects. Native deep verification passed
+and the SHA-256 Git branch tip was reproduced exactly.
+[Recorded receipt](../../research/exchange/GIT_SHA256_RAVEL_RECEIPT.json).

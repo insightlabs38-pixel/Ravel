@@ -1,0 +1,22 @@
+{
+  "check": {
+    "exact_ref_roundtrip": true,
+    "selection": {
+      "algorithm": "sha256",
+      "branches": 1,
+      "head": "develop",
+      "ignored_refs": 3,
+      "mapped_objects": 2888,
+      "tags": 0,
+      "worktree_materialized": false
+    },
+    "verified_native_objects": {
+      "blobs": 1567,
+      "commits": 219,
+      "tags": 0,
+      "trees": 1102
+    }
+  },
+  "schema": 1,
+  "source_commit": "f06fce587c9e7888f640a29a3fef2999fedb0a2856711e2a1b3d3dc955f1ba74"
+}

@@ -42,6 +42,62 @@ const DISPOSABLE_CHECK: ImportLimits = ImportLimits {
     total_bytes: Some(512 << 20),
 };
 
+/// Supported local Git repository object-name formats. Native IDs are independent.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum GitAlgorithm {
+    #[default]
+    Sha1,
+    Sha256,
+}
+impl GitAlgorithm {
+    fn from_hash(kind: gix::hash::Kind) -> io::Result<Self> {
+        match kind {
+            gix::hash::Kind::Sha1 => Ok(Self::Sha1),
+            gix::hash::Kind::Sha256 => Ok(Self::Sha256),
+            _ => Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "unsupported Git object format",
+            )),
+        }
+    }
+
+    fn hash(self) -> gix::hash::Kind {
+        match self {
+            Self::Sha1 => gix::hash::Kind::Sha1,
+            Self::Sha256 => gix::hash::Kind::Sha256,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Sha1 => "sha1",
+            Self::Sha256 => "sha256",
+        }
+    }
+
+    fn map_table(self) -> &'static str {
+        match self {
+            Self::Sha1 => "git_map_v1",
+            Self::Sha256 => "git_map_sha256_v1",
+        }
+    }
+}
+
+impl std::str::FromStr for GitAlgorithm {
+    type Err = io::Error;
+
+    fn from_str(value: &str) -> io::Result<Self> {
+        match value {
+            "sha1" => Ok(Self::Sha1),
+            "sha256" => Ok(Self::Sha256),
+            _ => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Git format must be sha1 or sha256",
+            )),
+        }
+    }
+}
+
 #[derive(Debug, Serialize)]
 pub struct GitImport {
     pub algorithm: &'static str,
@@ -102,6 +158,7 @@ fn is_zero(total: &usize) -> bool {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct SourceRefs {
+    algorithm: GitAlgorithm,
     head: BranchName,
     branch: BTreeMap<String, GitId>,
     tag: BTreeMap<String, GitId>,
@@ -204,7 +261,7 @@ fn import_selection_with(
         Ok(())
     })?;
     let report = GitImport {
-        algorithm: "sha1",
+        algorithm: refs.algorithm.name(),
         head: refs.head.as_str().to_owned(),
         branches: refs.branch.len(),
         tags: refs.tag.len(),
@@ -291,9 +348,20 @@ fn check_limited(
     let repo = Repository::open(&restored)?;
     let verified_native_objects = repo.verify(true)?.objects;
     let exported = temp.path().join("git");
-    export(&repo, &exported)?;
+    export_with_options(
+        &repo,
+        &exported,
+        GitExportOptions {
+            algorithm: refs.algorithm,
+            ..GitExportOptions::default()
+        },
+    )?;
     let observed = read_source_refs(&open_local(&exported)?)?;
-    if observed.head != refs.head || observed.branch != refs.branch || observed.tag != refs.tag {
+    if observed.algorithm != refs.algorithm
+        || observed.head != refs.head
+        || observed.branch != refs.branch
+        || observed.tag != refs.tag
+    {
         return Err(invalid(
             "Git check did not preserve the exact selected heads and tags",
         ));
@@ -354,10 +422,15 @@ fn open_local(path: &Path) -> io::Result<gix::Repository> {
             .config_overrides(["core.useReplaceRefs=false"]),
     )
     .map_err(git_err)?;
-    if repo.object_hash() != gix::hash::Kind::Sha1 {
+    GitAlgorithm::from_hash(repo.object_hash())?;
+    if repo
+        .config_snapshot()
+        .string("extensions.compatObjectFormat")
+        .is_some()
+    {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
-            "baseline Git exchange only accepts complete SHA-1 repositories",
+            "mixed-format Git repositories are unsupported",
         ));
     }
     if repo.is_shallow()
@@ -423,6 +496,7 @@ fn read_source_refs(repo: &gix::Repository) -> io::Result<SourceRefs> {
         .ok_or_else(|| invalid("Git HEAD must select a local branch"))?;
     let head = head.parse().map_err(io::Error::other)?;
     let mut result = SourceRefs {
+        algorithm: GitAlgorithm::from_hash(repo.object_hash())?,
         head,
         branch: BTreeMap::new(),
         tag: BTreeMap::new(),
@@ -758,22 +832,37 @@ fn publish_fresh_import(
         ));
     }
     crate::operations::ensure_schema(&tx)?;
-    tx.execute_batch(
-        "CREATE TABLE git_map_v1(
-            algorithm TEXT NOT NULL CHECK(algorithm='sha1'), git_id BLOB NOT NULL CHECK(length(git_id)=20),
-            native_id BLOB NOT NULL CHECK(length(native_id)=32), kind INTEGER NOT NULL CHECK(kind BETWEEN 1 AND 4),
+    let algorithm = refs.algorithm;
+    let table = algorithm.map_table();
+    let name = algorithm.name();
+    let width = match algorithm {
+        GitAlgorithm::Sha1 => 20,
+        GitAlgorithm::Sha256 => 32,
+    };
+    tx.execute_batch(&format!(
+        "CREATE TABLE {table}(
+            algorithm TEXT NOT NULL CHECK(algorithm='{name}'),
+            git_id BLOB NOT NULL CHECK(length(git_id)={width}),
+            native_id BLOB NOT NULL CHECK(length(native_id)=32),
+            kind INTEGER NOT NULL CHECK(kind BETWEEN 1 AND 4),
             PRIMARY KEY(algorithm,git_id)
         ) WITHOUT ROWID, STRICT;"
-    ).map_err(sql_error)?;
+    ))
+    .map_err(sql_error)?;
     {
         let mut insert = tx
-            .prepare("INSERT INTO git_map_v1 VALUES('sha1',?1,?2,?3)")
+            .prepare(&format!("INSERT INTO {table} VALUES(?1,?2,?3,?4)"))
             .map_err(sql_error)?;
         let mut entries: Vec<_> = map.iter().collect();
         entries.sort_unstable_by_key(|(id, _)| **id);
         for (git, value) in entries {
             insert
-                .execute(params![git.as_slice(), &value.id.0[..], value.kind as u8])
+                .execute(params![
+                    name,
+                    git.as_slice(),
+                    &value.id.0[..],
+                    value.kind as u8
+                ])
                 .map_err(sql_error)?;
         }
     }
@@ -939,6 +1028,8 @@ struct NativeRef {
 pub struct GitExportOptions {
     /// Also flush exported Git payload files and directory entries before publication.
     pub durable: bool,
+    /// Matching Git object format; default remains SHA-1 for compatibility.
+    pub algorithm: GitAlgorithm,
 }
 
 pub fn export(source: &Repository, into: &Path) -> io::Result<GitExport> {
@@ -1027,7 +1118,15 @@ fn export_refs_with(
     let bare = into.to_path_buf();
 
     fs::create_dir(&bare)?;
-    gix::init_bare(&bare).map_err(git_err)?;
+    gix::create::into(
+        &bare,
+        gix::create::Kind::Bare,
+        gix::create::Options {
+            object_hash: Some(options.algorithm.hash()),
+            ..gix::create::Options::default()
+        },
+    )
+    .map_err(git_err)?;
     let git = gix::open_opts(
         &bare,
         gix::open::Options::isolated()
@@ -1035,9 +1134,9 @@ fn export_refs_with(
             .config_overrides(["core.logAllRefUpdates=false"]),
     )
     .map_err(git_err)?;
-    if git.object_hash() != gix::hash::Kind::Sha1 {
+    if git.object_hash() != options.algorithm.hash() {
         return Err(invalid(
-            "fresh Git repository did not initialize in baseline SHA-1 format",
+            "fresh Git repository did not initialize in the selected object format",
         ));
     }
     let marker = bare.join(EXPORT_INCOMPLETE);
@@ -1129,7 +1228,7 @@ fn export_refs_with(
     #[cfg(not(unix))]
     let _ = parent;
     Ok(GitExport {
-        algorithm: "sha1",
+        algorithm: options.algorithm.name(),
         head: head.as_str().to_owned(),
         branches,
         tags,
@@ -1179,14 +1278,13 @@ fn sync_export_tree(root: &Path) -> io::Result<()> {
 pub fn mapped_object(repo: &Repository, oid: &str) -> io::Result<Option<(ObjectId, Kind)>> {
     use rusqlite::OptionalExtension;
     let id = GitId::from_hex(oid.as_bytes()).map_err(git_err)?;
-    if id.kind() != gix::hash::Kind::Sha1 {
-        return Err(invalid("expected full SHA-1 Git object ID"));
-    }
+    let algorithm = GitAlgorithm::from_hash(id.kind())?;
+    let table = algorithm.map_table();
     let db = database(&repo.info().root.join(".ravel"), false)?;
     if !db
         .query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='git_map_v1' AND type='table')",
-            [],
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name=?1 AND type='table')",
+            [table],
             |r| r.get::<_, bool>(0),
         )
         .map_err(sql_error)?
@@ -1194,8 +1292,8 @@ pub fn mapped_object(repo: &Repository, oid: &str) -> io::Result<Option<(ObjectI
         return Ok(None);
     }
     db.query_row(
-        "SELECT native_id,kind FROM git_map_v1 WHERE algorithm='sha1' AND git_id=?1",
-        [id.as_slice()],
+        &format!("SELECT native_id,kind FROM {table} WHERE algorithm=?1 AND git_id=?2"),
+        params![algorithm.name(), id.as_slice()],
         |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, u8>(1)?)),
     )
     .optional()
@@ -1623,7 +1721,10 @@ mod export_publication_tests {
             &head,
             refs,
             None,
-            GitExportOptions { durable: true },
+            GitExportOptions {
+                durable: true,
+                ..GitExportOptions::default()
+            },
             || {
                 std::process::exit(83);
             },
@@ -1679,7 +1780,15 @@ mod export_publication_tests {
         let retry = output;
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         let retry = tmp.path().join("retry.git");
-        export_with_options(&repo, &retry, GitExportOptions { durable: true }).unwrap();
+        export_with_options(
+            &repo,
+            &retry,
+            GitExportOptions {
+                durable: true,
+                ..GitExportOptions::default()
+            },
+        )
+        .unwrap();
         assert!(!retry.join(EXPORT_INCOMPLETE).exists());
         let native = tmp.path().join("roundtrip");
         import(&retry, &native).unwrap();
