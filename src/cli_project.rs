@@ -143,6 +143,17 @@ pub(super) enum RolloutCommand {
         #[arg(long)]
         expect: Option<uuid::Uuid>,
     },
+    /// Promote the newest full success for one exact Snapshot and explicitly selected pipeline.
+    PromoteLatest {
+        name: String,
+        input: PathBuf,
+        #[arg(long)]
+        snapshot: ravel::snapshots::SnapshotSelector,
+        #[arg(long)]
+        pipeline: ObjectId,
+        #[arg(long)]
+        expect: Option<uuid::Uuid>,
+    },
     /// Promote only after verifying the exact release against an independently trusted key.
     #[cfg(feature = "signing")]
     PromoteSigned {
@@ -335,6 +346,30 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
                 let spec = ravel::project_release::ReleaseSpec::parse(text)?;
                 let generation = project.rollout_promote(name, *expect, snapshot, *run, &spec)?;
                 print_generation(cli, &mut out, &generation)
+            }
+            RolloutCommand::PromoteLatest {
+                name,
+                input,
+                snapshot,
+                pipeline,
+                expect,
+            } => {
+                let raw = ravel::io::read_bounded(File::open(input)?, 64 << 10)?;
+                let spec = ravel::project_release::ReleaseSpec::parse(
+                    std::str::from_utf8(&raw).map_err(io::Error::other)?,
+                )?;
+                let (generation, run) =
+                    project.rollout_promote_latest(name, *expect, snapshot, *pipeline, &spec)?;
+                if cli.json {
+                    writeln!(
+                        out,
+                        "{}",
+                        json!({"schema":1,"generation":generation,"run":run})
+                    )
+                } else {
+                    print_generation(cli, &mut out, &generation)?;
+                    writeln!(out, "Verified full Run {run}")
+                }
             }
             #[cfg(feature = "signing")]
             RolloutCommand::PromoteSigned {

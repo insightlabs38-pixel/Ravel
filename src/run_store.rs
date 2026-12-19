@@ -292,6 +292,32 @@ impl RunStore {
             .collect()
     }
 
+    /// Newest recorded full success for the exact source and intended pipeline.
+    pub(crate) fn latest_full_success(
+        &self,
+        history: ObjectId,
+        content: ObjectId,
+        pipeline: ObjectId,
+    ) -> io::Result<Option<Uuid>> {
+        let c = self.connection()?;
+        if version(&c)? < 3 || !c.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='ordered_runs')",
+            [], |row| row.get::<_, bool>(0),
+        ).map_err(sql_error)? {
+            return Ok(None);
+        }
+        c.query_row(
+            "SELECT runs.id FROM ordered_runs JOIN runs ON runs.id=ordered_runs.run
+             WHERE runs.history=?1 AND runs.content=?2 AND runs.pipeline=?3
+               AND runs.state='succeeded' AND runs.impact IS NULL
+               AND EXISTS(SELECT 1 FROM attempts WHERE attempts.run=runs.id)
+               AND NOT EXISTS(SELECT 1 FROM attempts WHERE attempts.run=runs.id AND attempts.state<>'succeeded')
+             ORDER BY ordered_runs.sequence DESC LIMIT 1",
+            params![&history.0[..], &content.0[..], &pipeline.0[..]],
+            |row| row.get::<_, String>(0),
+        ).optional().map_err(sql_error)?.map(|id| id.parse().map_err(io::Error::other)).transpose()
+    }
+
     pub fn request_cancel(&self, id: Uuid) -> io::Result<bool> {
         let c = self.connection()?;
         if version(&c)? < 2 {

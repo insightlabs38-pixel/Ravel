@@ -146,7 +146,31 @@ impl Project {
         spec: &ReleaseSpec,
     ) -> io::Result<ProjectGeneration> {
         let plan = self.release_plan(selector, run, spec)?;
-        self.rollout_activate(name, expected, &plan.id, &plan.evidence)
+        self.rollout_activate(name, expected, &plan.id, &plan.evidence, false)
+    }
+
+    /// Select the newest full success for one pinned Snapshot and pipeline.
+    pub fn rollout_promote_latest(
+        &self,
+        name: &str,
+        expected: Option<Uuid>,
+        selector: &SnapshotSelector,
+        pipeline: ObjectId,
+        spec: &ReleaseSpec,
+    ) -> io::Result<(ProjectGeneration, Uuid)> {
+        let snapshot = self.resolve_snapshot(selector)?;
+        let store = self.rollout_store(false)?;
+        let run = store
+            .latest_full_success(snapshot.id, snapshot.content, pipeline)?
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "no successful full Run for this exact Snapshot and pipeline",
+                )
+            })?;
+        let plan = self.release_plan(&SnapshotSelector::Id(snapshot.id), run, spec)?;
+        let generation = self.rollout_activate(name, expected, &plan.id, &plan.evidence, true)?;
+        Ok((generation, run))
     }
 
     /// Activate only the exact local plan that has passed detached signature verification.
@@ -161,7 +185,7 @@ impl Project {
         if plan.evidence.project != self.info().id {
             return invalid("signed release belongs to a different Project");
         }
-        self.rollout_activate(name, expected, &plan.id, &plan.evidence)
+        self.rollout_activate(name, expected, &plan.id, &plan.evidence, false)
     }
 
     pub fn rollout_rollback(
@@ -172,7 +196,7 @@ impl Project {
     ) -> io::Result<ProjectGeneration> {
         let c = self.rollout_store(false)?.connection()?;
         let (release, evidence) = generation(&c, name, target)?;
-        self.rollout_activate(name, Some(expected), &release, &evidence)
+        self.rollout_activate(name, Some(expected), &release, &evidence, false)
     }
 
     fn rollout_activate(
@@ -181,6 +205,7 @@ impl Project {
         expected: Option<Uuid>,
         release: &str,
         evidence: &ReleaseEvidence,
+        reuse_unchanged: bool,
     ) -> io::Result<ProjectGeneration> {
         let store = self.rollout_store(false)?;
         let mut db = store.connection()?;
@@ -205,6 +230,23 @@ impl Project {
                 io::ErrorKind::WouldBlock,
                 "Project rollout desired generation changed",
             ));
+        }
+        if let Some(existing) = current.desired.filter(|_| reuse_unchanged) {
+            let matched: Option<Option<String>> = tx.query_row(
+                "SELECT previous FROM project_generations WHERE id=?1 AND rollout=?2 AND release=?3",
+                params![existing.to_string(), current.name, release], |row| row.get(0),
+            ).optional().map_err(sql_error)?;
+            if let Some(previous) = matched {
+                let previous = previous
+                    .map(|id| id.parse().map_err(io::Error::other))
+                    .transpose()?;
+                tx.commit().map_err(sql_error)?;
+                return Ok(ProjectGeneration {
+                    id: existing,
+                    release: release.into(),
+                    previous,
+                });
+            }
         }
         let id = Uuid::new_v4();
         tx.execute(
