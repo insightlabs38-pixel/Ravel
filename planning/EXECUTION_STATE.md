@@ -1,6 +1,6 @@
 # Ravel execution state
 
-## Checkpoint: 19 December 2026, 08:20 UTC
+## Checkpoint: 19 December 2026, 08:24 UTC
 
 - Code Olympics Endurance. Work began after the official start. Authoritative branch is `develop`; preserve `main` and all prior CI runs. No public tag, release, or submission without owner approval. Judged work ends **21 December 18:00 UTC**.
 - One source writer. Resume from the actual remote head and the first incomplete verified task; never infer completion from local artifacts. Ravel work does not write to ZeroS3.
@@ -12,9 +12,11 @@
 2. Model C: independent repositories and Project manifests, stable Changes, frozen proposals, Change Sets and exact published Snapshot pins. Prepare/resume validates durable repository receipts and refuses stale publication. Reviews and line provenance operate on immutable snapshots, including multiple pools.
 3. Snapshot → protected CI → verified artifacts → immutable deployment. A real local watch creates an exact Run once. An unchanged component stays pinned; failure/rollback keeps prior healthy content. Static hosting requires no Docker. Optional OCI/provider capabilities have separate gates and trust boundaries.
 4. Exchange and recovery: local SHA-1 Git import/export/check/divergence; deterministic native bundles with fail-closed repository restoration and a coherent named-ref archive for branches and tags, local filesystem transfers, raw/optional compact Blob packs, exact named-ref Project backup/change-only increments and offline restoration. Optional S3 uses explicit endpoint and conditional publication. No implicit network or hash-algorithm conversion in ordinary native operations.
-5. Provenance/operations: optional native signing (including exact historical static and Project deployment generations), deep doctor, bounded Project CI impact and evidence-based bisect. Scope and unsupported cases are stated in subsystem notes.
+5. Provenance/operations: optional native signing (including exact historical static and Project deployment generations), deep doctor, read-only local runtime diagnosis, bounded Project CI impact and evidence-based bisect. Scope and unsupported cases are stated in subsystem notes.
 
 ## Latest exact qualification
+
+- `3f61d20`: exact full local gate 308 passed, 0 failed, 44 dedicated ignores; 1 MiB CLI check and exact two-repository dogfood passed.
 
 - `04cfcf5`: exact full Linux gate 293 pass, 0 fail, 41 dedicated ignores; integrated dogfood and strict lint. All four portability jobs passed, including real Windows pool-pointer cuts. Private Linux full package was verified after unpacking.
 

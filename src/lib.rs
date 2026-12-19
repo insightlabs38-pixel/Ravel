@@ -80,6 +80,7 @@ pub mod repository;
 pub mod repository_archive;
 pub mod restore;
 pub mod run_store;
+pub mod runtime_doctor;
 #[cfg(feature = "s3")]
 pub mod s3_remote;
 pub mod selector;

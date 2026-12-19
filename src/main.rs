@@ -64,6 +64,9 @@ enum LocalCommand {
     Doctor {
         #[arg(long)]
         deep: bool,
+        /// Report recorded CI and deployment state without starting or probing anything.
+        #[arg(long, conflicts_with = "deep")]
+        runtime: bool,
     },
     /// Initialize a native repository in an existing directory.
     Init {
@@ -473,7 +476,13 @@ fn main() -> ExitCode {
         Command::Local(LocalCommand::Pool { command }) => cli_pool::run(&cli, command),
         Command::Local(LocalCommand::Pack { command }) => cli_pack::run(&cli, command),
         Command::Local(LocalCommand::Verify { deep })
-        | Command::Local(LocalCommand::Doctor { deep }) => verify(&cli, *deep),
+        | Command::Local(LocalCommand::Doctor {
+            deep,
+            runtime: false,
+        }) => verify(&cli, *deep),
+        Command::Local(LocalCommand::Doctor { runtime: true, .. }) => {
+            repository_at(&cli).and_then(|repo| runtime_doctor(&cli, &repo.info().root, false))
+        }
         Command::Local(LocalCommand::Add { paths }) => add(&cli, paths.clone()),
         Command::Local(LocalCommand::Rm { cached, paths }) => rm(&cli, *cached, paths.clone()),
         Command::Local(LocalCommand::Unstage { paths }) => unstage(&cli, paths.clone()),
@@ -718,6 +727,59 @@ fn init(cli: &Cli, pool: Option<&std::path::Path>) -> io::Result<()> {
             repo.info().default_branch
         )
     }
+}
+
+fn runtime_doctor(cli: &Cli, root: &std::path::Path, project: bool) -> io::Result<()> {
+    let report = ravel::runtime_doctor::RuntimeDiagnosis::inspect(root, project)?;
+    let mut out = io::stdout().lock();
+    if cli.json {
+        return writeln!(
+            out,
+            "{}",
+            json!({"schema":1,"runtime":report,"live_probe":false})
+        );
+    }
+    if !report.initialized {
+        return writeln!(
+            out,
+            "No local runtime has been initialized. Nothing was started."
+        );
+    }
+    if report.runs.is_empty() && report.deployments.is_empty() {
+        return writeln!(
+            out,
+            "No Runs or deployments are recorded. Nothing was started."
+        );
+    }
+    if !report.runs.is_empty() {
+        writeln!(
+            out,
+            "Recorded Runs{}: {:?}",
+            if report.run_sample_truncated {
+                " (bounded sample)"
+            } else {
+                ""
+            },
+            report.runs
+        )?;
+    }
+    for row in report.deployments {
+        writeln!(
+            out,
+            "{} on loopback port {}: {} ({:?})",
+            row.name,
+            row.port,
+            row.recorded_status.label(),
+            row.profile
+        )?;
+        if let Some(action) = row.recorded_status.next_step() {
+            writeln!(out, "  {action}")?;
+        }
+        if let Some(problem) = row.problem {
+            writeln!(out, "  Recorded problem: {}", problem.escape_debug())?;
+        }
+    }
+    writeln!(out, "This is recorded state, not a live health probe.")
 }
 
 fn verify(cli: &Cli, deep: bool) -> io::Result<()> {

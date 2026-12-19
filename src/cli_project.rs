@@ -70,6 +70,9 @@ pub(super) enum ProjectCommand {
         all_refs: bool,
         #[arg(long)]
         deep: bool,
+        /// Report recorded CI and rollout state without starting or probing anything.
+        #[arg(long, conflicts_with_all = ["snapshot", "all_refs", "deep"])]
+        runtime: bool,
     },
     /// Verify one full Run and show a coherent multi-service release plan without deploying.
     ReleasePlan {
@@ -384,6 +387,9 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
                 }
                 Ok(())
             }
+        }
+        ProjectCommand::Doctor { runtime: true, .. } => {
+            crate::runtime_doctor(cli, &project.info().root, true)
         }
         ProjectCommand::Doctor {
             all_refs: true,
