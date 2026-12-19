@@ -13,6 +13,9 @@ const MAX_TASKS: usize = 256;
 pub struct Pipeline {
     pub schema: u16,
     pub name: String,
+    /// Explicit trusted-host parallel DAG with an independent checkout per task.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub isolated_jobs: Option<u8>,
     pub tasks: Vec<Task>,
 }
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -115,6 +118,10 @@ impl Pipeline {
                 h.update(&[u8::from(task.deterministic_host_cache)]);
             }
         }
+        if let Some(jobs) = model.isolated_jobs {
+            h.update(b"RAVEL\0ISOLATED-HOST-DAG\0v1\0");
+            h.update(&[jobs]);
+        }
         Ok(ObjectId(*h.finalize().as_bytes()))
     }
     pub fn order(&self) -> io::Result<Vec<String>> {
@@ -131,6 +138,19 @@ impl Pipeline {
         }
         if !valid_name(&self.name) || self.tasks.is_empty() || self.tasks.len() > MAX_TASKS {
             return Err(invalid("invalid pipeline name or task count"));
+        }
+        if let Some(jobs) = self.isolated_jobs {
+            if !(2..=8).contains(&jobs)
+                || self.uses_oci()
+                || self
+                    .tasks
+                    .iter()
+                    .any(|task| task.deterministic_cache || task.deterministic_host_cache)
+            {
+                return Err(invalid(
+                    "isolated_jobs must be 2–8 for a trusted-host DAG without a task cache profile",
+                ));
+            }
         }
         // An OCI DAG can never dispatch a task on the host, even if the
         // author omitted an image on only one task.

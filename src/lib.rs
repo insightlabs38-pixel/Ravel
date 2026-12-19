@@ -23,10 +23,14 @@ pub mod graph;
 pub mod history;
 pub mod history_query;
 #[cfg(unix)]
+mod host_parallel;
+#[cfg(unix)]
 pub mod host_run;
 pub mod impact;
 pub mod index;
 pub mod io;
+#[cfg(unix)]
+mod isolated_tasks;
 pub mod journal;
 pub mod json_diff;
 pub mod json_merge;

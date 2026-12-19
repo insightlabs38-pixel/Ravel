@@ -102,6 +102,32 @@ cmp "$app/pipeline.toml" "$home/handoff-files/pipeline.toml"
 "$binary" --at "$app" remote clone "$home/handoff-remote" --into "$home/remote-clone" >/dev/null
 "$binary" --at "$home/remote-clone" verify --deep >/dev/null
 cmp "$home/original-page" "$home/remote-clone/page"
+mkdir "$home/isolated-ci"
+"$binary" --at "$home/isolated-ci" init >/dev/null
+cat >"$home/isolated-ci/dag.toml" <<'DAG'
+schema=1
+name='local-dag'
+isolated_jobs=2
+[[tasks]]
+name='alpha'
+argv=['/bin/sh','-c','printf alpha > alpha.txt']
+outputs=['alpha.txt']
+[[tasks]]
+name='beta'
+argv=['/bin/sh','-c','printf beta > beta.txt']
+outputs=['beta.txt']
+[[tasks]]
+name='join'
+needs=['alpha','beta']
+argv=['/bin/sh','-c','cat alpha.txt beta.txt > combined.txt']
+outputs=['combined.txt']
+DAG
+"$binary" --at "$home/isolated-ci" add dag.toml >/dev/null
+"$binary" --at "$home/isolated-ci" commit -m 'Exact isolated DAG' --author-name 'Example User' --author-email 'example@example.test' >/dev/null
+dag_run="$("$binary" --json --at "$home/isolated-ci" pipeline run dag.toml --trusted-host | json_path run.id)"
+joined="$("$binary" --json --at "$home/isolated-ci" pipeline artifacts "$dag_run" | json_path artifacts.2.artifact.id)"
+"$binary" --at "$home/isolated-ci" pipeline export-artifact "$joined" --into "$home/combined-artifact" >/dev/null
+test "$(cat "$home/combined-artifact/combined.txt")" = alphabeta
 if "$binary" --at "$project" project snapshot resume "$proposal" >"$home/refusal" 2>&1; then
     printf '%s\n' 'Protected publication unexpectedly accepted a proposal without evidence.' >&2
     exit 1

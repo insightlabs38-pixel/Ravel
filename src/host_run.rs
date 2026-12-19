@@ -150,6 +150,12 @@ impl RunStore {
             RunScope::Focused(impact) => Some(impact),
             _ => None,
         };
+        if plan.definition.isolated_jobs.is_some() && impact.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "isolated task scheduling requires a full Run",
+            ));
+        }
         let (id, run, lock) = self.begin_owned_execution(plan, scope, retry_of, watch)?;
         #[cfg(test)]
         if std::env::var_os("RAVEL_TEST_RUN_BEFORE_START").is_some() {
@@ -194,6 +200,16 @@ impl RunStore {
             return Err(io::Error::new(error.kind(), format!("Run {id}: {error}")));
         }
         let def = self.definition(id)?;
+        if let Some(jobs) = def.isolated_jobs {
+            use crate::host_parallel::Outcome;
+            match crate::host_parallel::schedule(self, &def, plan, &captured, &run, id, jobs)? {
+                Outcome::Succeeded => finish(self, id, "succeeded", None)?,
+                Outcome::Failed => finish(self, id, "failed", None)?,
+                Outcome::Cancelled => finish(self, id, "cancelled", Some("cancelled by request"))?,
+            }
+            fs2::FileExt::unlock(&lock)?;
+            return self.receipt(id);
+        }
         let docker = if def.uses_oci() {
             match Docker::local(&run) {
                 Ok(provider) => Some(provider),
@@ -406,7 +422,7 @@ impl RunStore {
     }
 }
 
-fn attempt(
+pub(crate) fn attempt(
     c: &rusqlite::Connection,
     id: Uuid,
     task: &str,
@@ -458,8 +474,8 @@ fn finish_from(
     tx.commit().map_err(crate::repository::sql_error)
 }
 
-type Execution = (bool, Option<i32>, Option<String>);
-fn execute(
+pub(crate) type Execution = (bool, Option<i32>, Option<String>);
+pub(crate) fn execute(
     task: &Task,
     root: &Dir,
     source: &Path,

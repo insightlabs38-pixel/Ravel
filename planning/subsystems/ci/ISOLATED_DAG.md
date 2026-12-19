@@ -1,0 +1,9 @@
+# Bounded isolated host DAGs
+
+A trusted-host Pipeline can set `isolated_jobs = 2` through `8` to run up to that many dependency-ready tasks in independent mutable checkouts. The setting is part of the normalized pipeline identity. Existing pipelines still execute in serial against their shared checkout. This is a full Run mode; it does not pretend to isolate a process from the host, enable OCI tasks, or silently reinterpret a focused run or a cache profile.
+
+Each task starts from the pinned materialized source and receives only its immediate dependencies' verified output artifacts. Artifacts are restored at the producing task's relative output locations. A collision with differing bytes or an incompatible file/directory fails before a command runs; identical records can be shared without ambiguity. Parallel sibling writes are not visible to each other. A failed task blocks its dependants, not independent work. Cancellation stops active process groups through the existing executor and prevents queued dependants from launching. Logs and original fresh-execution receipts remain intact for protected CI and deployment.
+
+Tests use real simultaneous commands, immutable staged inputs, a fan-in artifact, a failing branch, disagreeing outputs, and cancellation with two active children. The standard dogfood also executes the CLI path and verifies the exported combined artifact.
+
+`python3 scripts/parallel-dag-holdout.py RAVEL EXT4_SCRATCH` ran four alternating optimized CLI pairs per family with four compiler tasks and one deterministic GNU archive task. The four-job median was **11.59→3.15 s** for native C compilation and **525→233 ms** for the 24 MiB checkout-control fixture. All eight pairs were faster and produced the same verified per-task and joined artifact IDs. These are local ext4 and compiler receipts, not a universal speed claim. [Raw runs](../../research/ci/ISOLATED_DAG_RESULTS.csv) include both families.
