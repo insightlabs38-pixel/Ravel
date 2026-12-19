@@ -50,6 +50,10 @@ def digest(path):
     with path.open("rb") as f:
         return hashlib.file_digest(f, "sha256").hexdigest()
 
+tested = [digest(base), digest(trial)]
+assert len(set(tested)) == 2, "comparison requires two independently built executables"
+print("binary sha256", tested, file=sys.stderr)
+
 
 with tempfile.TemporaryDirectory(prefix="two-part-project-cli-", dir=cli_scratch) as tmp:
     root = Path(tmp)
