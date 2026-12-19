@@ -71,6 +71,7 @@ pub mod transition;
 mod validation;
 pub mod verify;
 pub mod workspace;
+mod worktree_ignore;
 
 #[cfg(unix)]
 mod checkout;

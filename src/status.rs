@@ -6,7 +6,9 @@ use crate::{
     path::RepoPath,
     refs::{BranchName, read_branch},
     repository::{Repository, database, sql_error},
+    worktree_ignore::IgnoreRules,
 };
+use cap_fs_ext::DirExt;
 use cap_std::{ambient_authority, fs::Dir};
 use serde::Serialize;
 use std::{
@@ -25,6 +27,7 @@ pub enum Change {
     Deleted,
     TypeChanged,
     Untracked,
+    Ignored,
 }
 
 impl Change {
@@ -35,6 +38,7 @@ impl Change {
             Self::Deleted => 'D',
             Self::TypeChanged => 'T',
             Self::Untracked => '?',
+            Self::Ignored => '!',
         }
     }
 }
@@ -48,7 +52,7 @@ pub struct PathStatus {
 
 impl Repository {
     pub fn status(&self, branch: &BranchName, untracked: bool) -> io::Result<Vec<PathStatus>> {
-        self.status_at(Some(branch), untracked)
+        self.status_at(Some(branch), untracked, false)
             .map(|(_, paths)| paths)
     }
 
@@ -56,17 +60,22 @@ impl Repository {
         self.observe_workspace(untracked).map(|(_, paths)| paths)
     }
 
+    pub fn workspace_status_including_ignored(&self) -> io::Result<Vec<PathStatus>> {
+        self.status_at(None, true, true).map(|(_, paths)| paths)
+    }
+
     pub(crate) fn observe_workspace(
         &self,
         untracked: bool,
     ) -> io::Result<(Option<ObjectId>, Vec<PathStatus>)> {
-        self.status_at(None, untracked)
+        self.status_at(None, untracked, false)
     }
 
     fn status_at(
         &self,
         branch: Option<&BranchName>,
         untracked: bool,
+        show_ignored: bool,
     ) -> io::Result<(Option<ObjectId>, Vec<PathStatus>)> {
         let _worktree = self.lock_worktree(false)?;
         let mut db = database(&self.info().root.join(".ravel"), false)?;
@@ -90,6 +99,11 @@ impl Repository {
             staged_by_path.insert(record.path, (record.mode, record.id));
         }
         let working_root = Dir::open_ambient_dir(&self.info().root, ambient_authority())?;
+        let rules = if untracked {
+            IgnoreRules::load(&working_root)?
+        } else {
+            IgnoreRules::default()
+        };
         let mut entries = BTreeMap::new();
         for path in committed
             .keys()
@@ -102,14 +116,15 @@ impl Repository {
             let baseline = committed.get(path).copied();
             if removed.contains(path) {
                 match working_root.symlink_metadata(path.to_native()) {
-                    Ok(_) => {
-                        entries.insert(
-                            path.clone(),
-                            (
-                                Some(Change::Deleted),
-                                untracked.then_some(Change::Untracked),
-                            ),
-                        );
+                    Ok(meta) => {
+                        let working = if !untracked {
+                            None
+                        } else if rules.matches(path.as_str(), meta.is_dir()) {
+                            show_ignored.then_some(Change::Ignored)
+                        } else {
+                            Some(Change::Untracked)
+                        };
+                        entries.insert(path.clone(), (Some(Change::Deleted), working));
                     }
                     Err(e)
                         if e.kind() == io::ErrorKind::NotFound
@@ -135,7 +150,15 @@ impl Repository {
         }
         if untracked {
             let mut visited = 0;
-            scan_untracked(&working_root, "", 0, &mut visited, &mut entries)?;
+            scan_untracked(
+                &working_root,
+                "",
+                0,
+                &mut visited,
+                &mut entries,
+                &rules,
+                show_ignored,
+            )?;
         }
         Ok((
             tip,
@@ -277,6 +300,8 @@ fn scan_untracked(
     depth: u16,
     visited: &mut usize,
     entries: &mut BTreeMap<RepoPath, (Option<Change>, Option<Change>)>,
+    rules: &IgnoreRules,
+    show_ignored: bool,
 ) -> io::Result<()> {
     if depth >= 256 {
         return invalid("working path exceeds depth limit");
@@ -302,16 +327,25 @@ fn scan_untracked(
         }
         let joined = join(prefix, name);
         let path: RepoPath = joined.parse().map_err(io::Error::other)?;
-        if child.file_type()?.is_dir() {
+        let directory = child.file_type()?.is_dir();
+        if directory {
             if let Some((_, work)) = entries.get_mut(&path) {
                 *work = Some(Change::TypeChanged);
             }
+        }
+        if rules.matches(path.as_str(), directory) {
+            if show_ignored {
+                entries.entry(path).or_insert((None, Some(Change::Ignored)));
+            }
+        } else if directory {
             scan_untracked(
-                &root.open_dir(Path::new(name))?,
+                &root.open_dir_nofollow(Path::new(name))?,
                 &joined,
                 depth + 1,
                 visited,
                 entries,
+                rules,
+                show_ignored,
             )?;
         } else {
             entries

@@ -99,6 +99,9 @@ enum Command {
     Status {
         #[arg(long)]
         tracked_only: bool,
+        /// Report paths hidden by the root .ravelignore, without walking ignored directories.
+        #[arg(long, conflicts_with = "tracked_only")]
+        ignored: bool,
     },
     /// Compare working, staged, or committed files.
     Diff {
@@ -425,7 +428,10 @@ fn main() -> ExitCode {
         Command::Branch { name, from } => branch(&cli, name.as_ref(), from.as_ref()),
         Command::Switch(args) => switch(&cli, args),
         Command::Restore { path, from } => restore(&cli, path, from.as_ref()),
-        Command::Status { tracked_only } => status(&cli, *tracked_only),
+        Command::Status {
+            tracked_only,
+            ignored,
+        } => status(&cli, *tracked_only, *ignored),
     };
     let code = match cli.command {
         Command::Root => "ROOT_DISCOVERY",
@@ -1458,9 +1464,13 @@ fn diff(
     Ok(())
 }
 
-fn status(cli: &Cli, tracked_only: bool) -> io::Result<()> {
+fn status(cli: &Cli, tracked_only: bool, show_ignored: bool) -> io::Result<()> {
     let repo = repository_at(cli)?;
-    let status = repo.workspace_status(!tracked_only)?;
+    let status = if show_ignored {
+        repo.workspace_status_including_ignored()?
+    } else {
+        repo.workspace_status(!tracked_only)?
+    };
     let mut out = io::stdout().lock();
     if cli.json {
         writeln!(out, "{}", json!({"schema":1,"paths":status}))

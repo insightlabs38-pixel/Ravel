@@ -45,3 +45,111 @@ fn status_does_not_follow_a_replacement_of_a_staged_ancestor() {
     let entries = repo.status(&main, false).unwrap();
     assert_eq!(entries[0].working, Some(Change::TypeChanged));
 }
+
+#[test]
+fn native_ignore_prunes_only_untracked_paths_and_explains_ignored_roots() {
+    use ravel::format::Identity;
+    use std::process::Command;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let repo = Repository::initialize(root).unwrap();
+    let branch = "main".parse().unwrap();
+    fs::create_dir(root.join("cache")).unwrap();
+    fs::create_dir(root.join("sub")).unwrap();
+    fs::write(root.join("cache/tracked"), b"old").unwrap();
+    repo.stage_files(vec!["cache/tracked".parse().unwrap()])
+        .unwrap();
+    repo.commit_staged(
+        &branch,
+        Identity {
+            name: b"A".to_vec(),
+            email: b"a@example.test".to_vec(),
+            seconds: 1,
+            offset_minutes: 0,
+        },
+        b"base".to_vec(),
+    )
+    .unwrap();
+    fs::write(
+        root.join(".ravelignore"),
+        "# portable literals\ncache/\n/build.log\n",
+    )
+    .unwrap();
+    fs::write(root.join("cache/tracked"), b"new").unwrap();
+    fs::write(root.join("cache/generated"), b"ignore").unwrap();
+    fs::write(root.join("build.log"), b"ignore").unwrap();
+    fs::write(root.join("sub/build.log"), b"not ignored").unwrap();
+    let paths = repo.workspace_status(true).unwrap();
+    assert!(
+        paths
+            .iter()
+            .any(|v| v.path == "cache/tracked" && v.working == Some(Change::Modified))
+    );
+    assert!(
+        paths
+            .iter()
+            .any(|v| v.path == "sub/build.log" && v.working == Some(Change::Untracked))
+    );
+    assert!(
+        !paths
+            .iter()
+            .any(|v| v.path == "cache/generated" || v.path == "build.log")
+    );
+    let show = Command::new(env!("CARGO_BIN_EXE_ravel"))
+        .arg("--json")
+        .arg("--at")
+        .arg(root)
+        .args(["status", "--ignored"])
+        .output()
+        .unwrap();
+    assert!(show.status.success(), "{show:?}");
+    let result: serde_json::Value = serde_json::from_slice(&show.stdout).unwrap();
+    let rows = result["paths"].as_array().unwrap();
+    assert!(
+        rows.iter()
+            .any(|v| v["path"] == "cache" && v["working"] == "ignored")
+    );
+    assert!(
+        rows.iter()
+            .any(|v| v["path"] == "build.log" && v["working"] == "ignored")
+    );
+    assert!(!rows.iter().any(|v| v["path"] == "cache/generated"));
+
+    repo.stage_removals(&branch, vec!["cache/tracked".parse().unwrap()])
+        .unwrap();
+    let ordinary = repo.workspace_status(true).unwrap();
+    let removed = ordinary.iter().find(|v| v.path == "cache/tracked").unwrap();
+    assert_eq!(removed.staged, Some(Change::Deleted));
+    assert_eq!(removed.working, None);
+    let shown = repo.workspace_status_including_ignored().unwrap();
+    let removed = shown.iter().find(|v| v.path == "cache/tracked").unwrap();
+    assert_eq!(removed.staged, Some(Change::Deleted));
+    assert_eq!(removed.working, Some(Change::Ignored));
+
+    fs::write(root.join(".ravelignore"), "*.log\n").unwrap();
+    assert!(
+        repo.workspace_status(true)
+            .unwrap_err()
+            .to_string()
+            .contains("literal portable")
+    );
+    assert_eq!(repo.workspace_status(false).unwrap().len(), 1);
+    assert!(root.join("cache/generated").is_file());
+}
+
+#[cfg(unix)]
+#[test]
+fn native_ignore_does_not_follow_a_symlink_configuration() {
+    let root = tempfile::tempdir().unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let repo = Repository::initialize(root.path()).unwrap();
+    fs::write(elsewhere.path().join("secret-config"), "do-not-read\n").unwrap();
+    std::os::unix::fs::symlink(
+        elsewhere.path().join("secret-config"),
+        root.path().join(".ravelignore"),
+    )
+    .unwrap();
+    let err = repo.workspace_status(true).unwrap_err();
+    assert!(err.to_string().contains("ordinary root file"));
+    assert!(repo.workspace_status(false).unwrap().is_empty());
+}
