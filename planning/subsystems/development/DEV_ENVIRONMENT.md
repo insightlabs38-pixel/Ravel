@@ -37,3 +37,9 @@ under the same exact local environment. The native log-receipt tests
 cover the bounded tail and same-configuration stale-output refusal.
 The real Compose lane qualifies failed first starts and failed
 replacements after an earlier successful shutdown.
+
+The native recovery fixture exits the owning process both after replacing
+the log marker and after persisting the Starting intent. In either case
+reopening refuses the old capture. The hosted interruption fixture holds
+readiness inside an owned test container, kills the Ravel starter, then
+checks the resumed attempt, original container, loopback output and cleanup.

@@ -120,6 +120,153 @@ mod hosted {
             .to_owned()
     }
 
+    struct Starter(std::process::Child);
+    impl Drop for Starter {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    fn local_docker() -> Command {
+        let binary = ["/usr/bin/docker", "/usr/local/bin/docker"]
+            .into_iter()
+            .find(|path| Path::new(path).is_file())
+            .expect("test requires Ravel's supported local Docker provider");
+        let mut command = Command::new(binary);
+        command
+            .env_clear()
+            .arg("--host=unix:///var/run/docker.sock");
+        command
+    }
+
+    fn owned_app(project: uuid::Uuid, include_stopped: bool) -> Option<String> {
+        let project = format!(
+            "label=com.docker.compose.project=ravel-{}",
+            project.simple()
+        );
+        let out = local_docker()
+            .args([
+                "container",
+                "ls",
+                if include_stopped { "-aq" } else { "-q" },
+                "--no-trunc",
+                "--filter",
+                &project,
+                "--filter",
+                "label=com.docker.compose.service=app",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let text = String::from_utf8(out.stdout).unwrap();
+        let id = text.trim();
+        if id.is_empty() {
+            return None;
+        }
+        assert_eq!(id.len(), 64, "expected one full owned container ID");
+        assert!(id.bytes().all(|b| b.is_ascii_hexdigit()));
+        Some(id.to_owned())
+    }
+
+    #[test]
+    #[ignore = "requires Docker Compose and a preloaded trusted image"]
+    fn interrupted_start_reuses_the_durable_attempt_and_existing_container() {
+        use std::process::Stdio;
+        use std::time::Instant;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        Repository::initialize(root).unwrap();
+        let file = root.join("resume.toml");
+        fs::write(
+            &file,
+            format!(
+                r#"
+schema=1
+[services.app]
+image='{}'
+argv=['/bin/sh','-c','echo interrupted-attempt-ready; printf resumed > /tmp/index.html; exec httpd -f -p 8080 -h /tmp']
+health=['/bin/sh','-c','test -f /tmp/ravel-resume-ready']
+ports=[{{target=8080}}]
+"#,
+                image()
+            ),
+        )
+        .unwrap();
+        let file = file.to_str().unwrap();
+        let state_dir = root.join(".ravel/dev/demo");
+        let phase = || -> serde_json::Value {
+            serde_json::from_slice(&fs::read(state_dir.join("state.json")).unwrap()).unwrap()
+        };
+        let read_attempt = || fs::read(state_dir.join("log-attempt.json")).unwrap();
+        let _stop = Stop(root);
+        let mut starter = Starter(
+            Command::new(env!("CARGO_BIN_EXE_ravel"))
+                .arg("--at")
+                .arg(root)
+                .args(["--json", "dev", "up", "demo", file, "--trusted-docker"])
+                .stdout(Stdio::null())
+                .stderr(Stdio::inherit())
+                .spawn()
+                .unwrap(),
+        );
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let state_path = state_dir.join("state.json");
+        let (project, original_id) = loop {
+            assert!(
+                starter.0.try_wait().unwrap().is_none(),
+                "starter exited too early"
+            );
+            assert!(Instant::now() < deadline, "owned container did not start");
+            if state_path.is_file() {
+                let current = phase();
+                assert_eq!(current["phase"], "starting");
+                let project = current["project"]
+                    .as_str()
+                    .unwrap()
+                    .parse::<uuid::Uuid>()
+                    .unwrap();
+                if let Some(id) = owned_app(project, false) {
+                    break (project, id);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        };
+        let original_attempt = read_attempt();
+        starter.0.kill().unwrap();
+        assert!(!starter.0.wait().unwrap().success());
+        assert_eq!(phase()["phase"], "starting");
+        let ready = local_docker()
+            .args(["exec", &original_id, "touch", "/tmp/ravel-resume-ready"])
+            .output()
+            .unwrap();
+        assert!(
+            ready.status.success(),
+            "{}",
+            String::from_utf8_lossy(&ready.stderr)
+        );
+        let current = success(root, &["up", "demo", file, "--trusted-docker"]);
+        assert_eq!(current["environment"]["desired"], "active");
+        assert_eq!(read_attempt(), original_attempt);
+        assert_eq!(
+            owned_app(project, false).as_deref(),
+            Some(original_id.as_str())
+        );
+        let port = success(root, &["port", "demo", "app", "8080"]);
+        let address: SocketAddr = port["address"].as_str().unwrap().parse().unwrap();
+        assert!(get(address, "resumed startup").ends_with("resumed"));
+        success(root, &["down", "demo"]);
+        let captured = success(root, &["logs", "demo"]);
+        let log = captured["log"].as_str().unwrap();
+        assert_eq!(log.matches("interrupted-attempt-ready").count(), 1, "{log}");
+        assert_eq!(owned_app(project, true), None);
+    }
+
     #[test]
     #[ignore = "requires Docker Compose and a preloaded trusted image"]
     fn healthy_dependency_services_have_stable_loopback_access_and_explicit_lifecycle() {

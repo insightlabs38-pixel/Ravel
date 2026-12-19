@@ -755,6 +755,85 @@ mod log_attempt_tests {
     }
 
     #[test]
+    fn log_marker_cut_child() {
+        let Some(root) = std::env::var_os("RAVEL_TEST_DEV_LOG_CUT_ROOT") else {
+            return;
+        };
+        let persist = std::env::var_os("RAVEL_TEST_DEV_LOG_CUT_INTENT").is_some();
+        let env = DevEnv::open(Path::new(&root), "fixture", false).unwrap();
+        let mut state = env.state().unwrap();
+        env.ensure_log_attempt(&state, true).unwrap();
+        if persist {
+            state.phase = Phase::Starting;
+            env.persist(&state).unwrap();
+        }
+        std::process::exit(if persist { 87 } else { 86 });
+    }
+
+    #[test]
+    fn interrupted_log_attempt_never_labels_old_capture_as_new() {
+        use std::process::Command;
+        let spec = DevSpec::parse(&format!(
+            "schema=1\n[services.app]\nimage='busybox@sha256:{}'\nargv=['/bin/true']\n",
+            "a".repeat(64),
+        ))
+        .unwrap();
+        for persist in [false, true] {
+            let folder = tempfile::tempdir().unwrap();
+            let env = DevEnv::open(folder.path(), "fixture", true).unwrap();
+            let old = State {
+                project: Uuid::new_v4(),
+                identity: spec.identity().unwrap().to_string(),
+                spec: spec.clone(),
+                phase: Phase::Stopped,
+            };
+            let original = env.ensure_log_attempt(&old, true).unwrap();
+            env.write("last-capture.log", &framed_log(original.id, b"old capture"))
+                .unwrap();
+            env.persist(&old).unwrap();
+            drop(env);
+            let mut child = Command::new(std::env::current_exe().unwrap());
+            child
+                .args([
+                    "--exact",
+                    "dev_env::log_attempt_tests::log_marker_cut_child",
+                ])
+                .env("RAVEL_TEST_DEV_LOG_CUT_ROOT", folder.path())
+                .env_remove("RAVEL_TEST_DEV_LOG_CUT_INTENT");
+            if persist {
+                child.env("RAVEL_TEST_DEV_LOG_CUT_INTENT", "1");
+            }
+            let result = child.output().unwrap();
+            assert_eq!(
+                result.status.code(),
+                Some(if persist { 87 } else { 86 }),
+                "{result:?}"
+            );
+
+            let recovered = DevEnv::open(folder.path(), "fixture", false).unwrap();
+            let observed = recovered.state().unwrap();
+            let epoch = recovered.recorded_log_attempt().unwrap().unwrap();
+            assert_ne!(epoch.id, original.id);
+            assert!(epoch.belongs_to(&observed));
+            assert_eq!(
+                observed.phase,
+                if persist {
+                    Phase::Starting
+                } else {
+                    Phase::Stopped
+                }
+            );
+            assert!(recovered.stopped_log(&observed).is_err());
+            if persist {
+                assert_eq!(
+                    recovered.ensure_log_attempt(&observed, false).unwrap().id,
+                    epoch.id
+                );
+            }
+        }
+    }
+
+    #[test]
     fn captured_log_is_bounded_and_retains_the_tail() {
         let attempt = Uuid::new_v4();
         let mut original = vec![7; CAP];
