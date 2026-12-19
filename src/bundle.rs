@@ -17,8 +17,8 @@ use uuid::Uuid;
 
 const MAGIC: &[u8] = b"RAVEL-BUNDLE\x01";
 const MAX_COUNT: usize = 1_000_000;
-const MAX_BYTES: u64 = 2 << 30;
-const MAX_METADATA: u64 = 64 << 20;
+pub(crate) const MAX_BYTES: u64 = 2 << 30;
+pub(crate) const MAX_METADATA: u64 = 64 << 20;
 
 #[derive(Debug, Serialize)]
 pub struct BundleReceipt {

@@ -13,3 +13,18 @@ Use `ravel project bundle-refs --primary main --into history.ravel` to capture a
 Run `ravel project verify-bundle-refs history.ravel` to check it in disposable scratch. `ravel project restore-refs history.ravel --into recovered` restores all original names and exact tips in one new Project. The new Project is not ready until object closure, the archive checksum and its complete ref table are verified and installed. The single-ref version remains unchanged and is still used by S3. This is a full offline backup, not incremental transfer or a backup of local runtime state.
 
 In the three-ref validation fixture (two diverged heads plus an alias for their shared ancestor), the combined archive was 3,150,183 bytes versus 6,298,379 bytes for three independent single-ref files. It restored all three after the original repositories were moved away. This comparison measures archive size for that fixture, not a general compression or speed claim.
+
+## Thin backup files
+
+After taking two named-ref backups of the same logical Project, store a thin increment instead of a second full transfer:
+
+```sh
+ravel project bundle-delta base.ravel next.ravel --into next.rvdelta
+ravel project expand-bundle base.ravel next.rvdelta --into expanded.ravel
+ravel project verify-bundle-refs expanded.ravel
+ravel project restore-refs expanded.ravel --into recovered
+```
+
+The increment borrows byte-identical native records from the exact base file and coalesces neighboring borrowed spans. Expansion verifies the base and increment, checks ranges and total size, and publishes only a byte-exact v2 archive after a structural check. It leaves every input untouched, refuses an occupied destination, and cannot install a ref. The independent deep dry-run or restore verifies object and retention semantics. These commands need the local base file; they are not incremental S3 push or an in-place restore. Staging still needs space for the full reconstructed backup.
+
+In the two-repository recovery fixture, expansion reconstructed a 1,053,297-byte target from a 3,463-byte increment with both real source repositories and the original target moved away. The fixture retained its exact old and new refs, refused a different valid base, and rejected a corrupted increment or out-of-bounds copy without leaving a published output. Savings depend on how much history is shared.

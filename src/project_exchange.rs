@@ -20,6 +20,8 @@ use std::{
 };
 use uuid::Uuid;
 
+pub mod delta;
+
 const MAGIC: &[u8] = b"RAVEL-PROJECT-BUNDLE\x01";
 const REF_MAGIC: &[u8] = b"RAVEL-PROJECT-BUNDLE\x02";
 const MAX_HEADER: usize = 16 << 20;

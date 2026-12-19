@@ -1653,3 +1653,167 @@ fn project_ref_archive_restores_divergent_refs_and_shared_closure_offline() {
     assert!(Project::open(&absent).is_err());
     assert!(ravel::project_exchange::restore_ref_bundle(&archive, &dest).is_err());
 }
+
+#[test]
+fn exact_project_backup_delta_reconstructs_and_restores_new_refs_without_source() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path();
+    let app_path = directory(root, "large-app");
+    let source = directory(root, "delta-project");
+    let lib_path = directory(root, "retained-library");
+    let app = Repository::initialize(&app_path).unwrap();
+    let project = Project::initialize(&source, "delta").unwrap();
+    let lib = Repository::initialize(&lib_path).unwrap();
+    native(&lib, b"library is unchanged across both backup revisions");
+    add(&project, &app, "app");
+    add(&project, &lib, "lib");
+    let author = Identity {
+        name: b"Backup tester".to_vec(),
+        email: b"backups@example.test".to_vec(),
+        seconds: 1,
+        offset_minutes: 0,
+    };
+    let mut paths = Vec::new();
+    for n in 0..8 {
+        let name = format!("stable-{n}");
+        fs::write(app_path.join(&name), vec![n; 128 << 10]).unwrap();
+        paths.push(name.parse().unwrap());
+    }
+    fs::write(app_path.join("notes"), b"first").unwrap();
+    paths.push("notes".parse().unwrap());
+    app.stage_files(paths).unwrap();
+    app.commit_staged(
+        &"main".parse().unwrap(),
+        author.clone(),
+        b"first source version".to_vec(),
+    )
+    .unwrap();
+    let first = cli(&source, &["project", "snapshot", "create"])["snapshot"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let main = "main".parse().unwrap();
+    let base = root.join("base.ravel");
+    project.write_ref_bundle(&main, &base).unwrap();
+    fs::write(app_path.join("notes"), b"second explicit content").unwrap();
+    app.stage_files(vec!["notes".parse().unwrap()]).unwrap();
+    app.commit_staged(&main, author, b"small revision".to_vec())
+        .unwrap();
+    let second = cli(
+        &source,
+        &["project", "snapshot", "create", "--pin", "app=@"],
+    )["snapshot"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    project
+        .fork_snapshot(&"kept".parse().unwrap(), &first.parse().unwrap())
+        .unwrap();
+    let target = root.join("target.ravel");
+    let expected = project.write_ref_bundle(&main, &target).unwrap();
+    let expected_bytes = fs::read(&target).unwrap();
+    let delta = root.join("increment.ravel");
+    let receipt = cli(
+        root,
+        &[
+            "project",
+            "bundle-delta",
+            base.to_str().unwrap(),
+            target.to_str().unwrap(),
+            "--into",
+            delta.to_str().unwrap(),
+        ],
+    );
+    let delta_bytes = fs::read(&delta).unwrap();
+    eprintln!(
+        "project backup delta: full={} increment={}",
+        expected_bytes.len(),
+        delta_bytes.len()
+    );
+    assert!(delta_bytes.len() * 20 < expected_bytes.len());
+    assert!(receipt["delta"]["reused_bytes"].as_u64().unwrap() >= 1 << 20);
+    let repeat = root.join("repeat.delta");
+    cli(
+        root,
+        &[
+            "project",
+            "bundle-delta",
+            base.to_str().unwrap(),
+            target.to_str().unwrap(),
+            "--into",
+            repeat.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(fs::read(&repeat).unwrap(), delta_bytes);
+
+    let absent = root.join("refused.ravel");
+    assert!(ravel::project_exchange::delta::expand(&target, &delta, &absent).is_err());
+    assert!(!absent.exists());
+    let corrupt = root.join("damage.delta");
+    let mut malformed = delta_bytes.clone();
+    let last = malformed.len() - 1;
+    malformed[last] ^= 1;
+    fs::write(&corrupt, &malformed).unwrap();
+    assert!(ravel::project_exchange::delta::expand(&base, &corrupt, &absent).is_err());
+    assert!(!absent.exists());
+    let mut malformed = delta_bytes.clone();
+    let start = b"RAVEL-PROJECT-DELTA\x01".len() + 64;
+    assert_eq!(malformed[start], 1);
+    let prefix = u64::from_le_bytes(malformed[start + 1..start + 9].try_into().unwrap()) as usize;
+    let mut next = start + 9 + prefix;
+    while malformed[next] == 1 {
+        let len = u64::from_le_bytes(malformed[next + 1..next + 9].try_into().unwrap()) as usize;
+        next += 9 + len;
+    }
+    assert_eq!(malformed[next], 2);
+    malformed[next + 1..next + 9].copy_from_slice(&u64::MAX.to_le_bytes());
+    let footer = malformed.len() - 32;
+    let sum = blake3::hash(&malformed[..footer]);
+    malformed[footer..].copy_from_slice(sum.as_bytes());
+    fs::write(&corrupt, malformed).unwrap();
+    let err = ravel::project_exchange::delta::expand(&base, &corrupt, &absent).unwrap_err();
+    assert!(err.to_string().contains("outside the base"));
+    assert!(!absent.exists());
+
+    for path in [&source, &app_path, &lib_path, &target] {
+        fs::rename(path, path.with_extension("offline")).unwrap();
+    }
+    let reconstructed = root.join("expanded.ravel");
+    assert_eq!(
+        cli(
+            root,
+            &[
+                "project",
+                "expand-bundle",
+                base.to_str().unwrap(),
+                delta.to_str().unwrap(),
+                "--into",
+                reconstructed.to_str().unwrap()
+            ]
+        ),
+        receipt
+    );
+    assert_eq!(fs::read(&reconstructed).unwrap(), expected_bytes);
+    assert!(ravel::project_exchange::delta::expand(&base, &delta, &reconstructed).is_err());
+    assert_eq!(fs::read(&reconstructed).unwrap(), expected_bytes);
+    let dest = root.join("restored");
+    let actual = ravel::project_exchange::restore_ref_bundle(&reconstructed, &dest).unwrap();
+    assert_eq!(actual.refs, expected.refs);
+    assert_eq!(actual.repositories, 2);
+    let restored = Project::open(&dest).unwrap();
+    assert_eq!(
+        restored.snapshot_ref(&main).unwrap(),
+        Some(second.parse().unwrap())
+    );
+    assert_eq!(
+        restored.snapshot_ref(&"kept".parse().unwrap()).unwrap(),
+        Some(first.parse().unwrap())
+    );
+    assert_eq!(
+        restored
+            .verify_snapshot(&"main".parse().unwrap(), true)
+            .unwrap()
+            .snapshots,
+        2
+    );
+}

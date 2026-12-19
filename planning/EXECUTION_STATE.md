@@ -299,3 +299,5 @@
 
 - Exact 9593f3c completed hosted default CI (50440195456) and all four portability jobs (50440195454) for resolved offline stacks.
 - Transition checkpoint bab73b5's focused tests passed, but the first all-target lint exposed ambiguous inference in existing merge fixture lookups after RepoPath gained borrowed string lookup. The fixture now exercises its string-key access directly; all-target all-feature strict lint and the merge/transition suites passed. No production or assertion coverage changed in this follow-up.
+
+- I15/Q31 thin named-ref Project backups reuse exact archive records through a sorted incremental scan and coalesce adjacent borrowed spans. A two-repository fixture reconstructed a 1,053,297-byte full archive from a 3,463-byte increment without the original repositories or target file, then deeply restored both exact named tips. Wrong base, occupied output, altered footer and out-of-bounds range refused without publishing a damaged file. Native bundle/Snapshot suites and all-target lint passed. This is local artifact expansion, not incremental S3.

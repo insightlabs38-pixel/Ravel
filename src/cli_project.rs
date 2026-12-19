@@ -108,6 +108,20 @@ pub(super) enum ProjectCommand {
         #[arg(long)]
         into: PathBuf,
     },
+    /// Write a compact increment from two exact multi-ref Project backup files.
+    BundleDelta {
+        base: PathBuf,
+        target: PathBuf,
+        #[arg(long)]
+        into: PathBuf,
+    },
+    /// Reconstruct an exact full backup file from its base and increment.
+    ExpandBundle {
+        base: PathBuf,
+        delta: PathBuf,
+        #[arg(long)]
+        into: PathBuf,
+    },
     /// Deep-check a portable Project archive without keeping a restored workspace.
     VerifyBundle {
         input: PathBuf,
@@ -293,10 +307,36 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
         let receipt = ravel::backup_verify::verify_project_ref_archive(input, scratch.as_deref())?;
         return print_exchange(cli, &mut out, &receipt);
     }
+    use ravel::project_exchange::delta;
+    let delta_receipt = match command {
+        ProjectCommand::BundleDelta { base, target, into } => {
+            Some(delta::create(base, target, into)?)
+        }
+        ProjectCommand::ExpandBundle { base, delta, into } => {
+            Some(delta::expand(base, delta, into)?)
+        }
+        _ => None,
+    };
+    if let Some(receipt) = delta_receipt {
+        return if cli.json {
+            writeln!(out, "{}", json!({"schema":1,"delta":receipt}))
+        } else {
+            writeln!(
+                out,
+                "Project {}: {} reused spans, {} target bytes ({}).",
+                receipt.project,
+                receipt.reused_segments,
+                receipt.target_bytes,
+                receipt.target_digest
+            )
+        };
+    }
     let project = project_at(&at)?;
     match command {
         ProjectCommand::Init { .. }
         | ProjectCommand::Restore { .. }
+        | ProjectCommand::BundleDelta { .. }
+        | ProjectCommand::ExpandBundle { .. }
         | ProjectCommand::RestoreRefs { .. }
         | ProjectCommand::VerifyBundleRefs { .. }
         | ProjectCommand::VerifyBundle { .. } => Err(invalid("expected an existing Project")),
