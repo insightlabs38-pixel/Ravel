@@ -1,3 +1,4 @@
+# Qualification point: reused Project restore metadata with exact readiness and pin validation.
 # Qualification point: deep diagnosis of every Project ref and shared closure.
 # Qualification point: exact composed Change Set review across manifest changes.
 # Qualification point: selected local Git import and disposable exact round-trip.

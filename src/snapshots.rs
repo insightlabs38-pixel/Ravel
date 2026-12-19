@@ -106,6 +106,14 @@ impl Project {
             .map_err(sql_error)?;
         create_schema(&tx)?;
         let mut written = BTreeSet::new();
+        let mut registered = BTreeSet::new();
+        let mut bound = BTreeSet::new();
+        let mut snapshot_insert = tx.prepare(
+            "INSERT INTO snapshots(id,manifest,parent,content,pin_count,operation) VALUES(?1,?2,?3,?4,?5,?6)"
+        ).map_err(sql_error)?;
+        let mut pin_insert = tx.prepare(
+            "INSERT INTO snapshot_pins(snapshot,component,repository,commit_id,tree_id) VALUES(?1,?2,?3,?4,?5)"
+        ).map_err(sql_error)?;
         let mut retained: BTreeMap<Uuid, Vec<(Uuid, Pin)>> = BTreeMap::new();
         for snapshot in history {
             let manifest = manifests
@@ -120,30 +128,50 @@ impl Project {
                     "restored Snapshot ancestry is disconnected or duplicated",
                 ));
             }
-            crate::project::advance_manifest(&tx, &manifest.manifest)?;
+            if registered.insert(manifest.id)
+                && crate::project::register_manifest(&tx, &manifest.manifest)? != manifest.id
+            {
+                return Err(invalid("restored manifest identity does not match"));
+            }
             let op = Uuid::new_v4();
-            tx.execute(
-                "INSERT INTO snapshots(id,manifest,parent,content,pin_count,operation) VALUES(?1,?2,?3,?4,?5,?6)",
-                params![&snapshot.id.0[..], &snapshot.manifest.0[..], parent.map(|id| id.0.to_vec()),
-                        &snapshot.content.0[..], snapshot.pins.len(), op.to_string()],
-            ).map_err(sql_error)?;
+            snapshot_insert
+                .execute(params![
+                    &snapshot.id.0[..],
+                    &snapshot.manifest.0[..],
+                    parent.as_ref().map(|id| &id.0[..]),
+                    &snapshot.content.0[..],
+                    snapshot.pins.len(),
+                    op.to_string()
+                ])
+                .map_err(sql_error)?;
             for (component, pin) in manifest.manifest.components.iter().zip(&snapshot.pins) {
                 let repo = repositories
                     .get(&pin.repository)
                     .ok_or_else(|| invalid("missing restored repository"))?;
                 retained.entry(pin.repository).or_default().push((op, *pin));
-                crate::project::write_binding(&tx, component, repo)?;
-                tx.execute(
-                    "INSERT INTO snapshot_pins(snapshot,component,repository,commit_id,tree_id) VALUES(?1,?2,?3,?4,?5)",
-                    params![&snapshot.id.0[..], pin.component.to_string(), pin.repository.to_string(), &pin.commit.0[..], &pin.tree.0[..]],
-                ).map_err(sql_error)?;
+                if bound.insert(component.id) {
+                    crate::project::write_binding(&tx, component, repo)?;
+                }
+                pin_insert
+                    .execute(params![
+                        &snapshot.id.0[..],
+                        pin.component.to_string(),
+                        pin.repository.to_string(),
+                        &pin.commit.0[..],
+                        &pin.tree.0[..]
+                    ])
+                    .map_err(sql_error)?;
             }
-            if read_snapshot(&tx, snapshot.id)?.as_ref() != Some(snapshot) {
+            let stored = read_snapshot_row(&tx, snapshot.id)?
+                .ok_or_else(|| invalid("missing restored Snapshot row"))?;
+            if verify_snapshot_row(&tx, snapshot.id, stored, manifest)? != *snapshot {
                 return Err(invalid(
                     "restored Snapshot differs from its verified selection",
                 ));
             }
         }
+        drop(snapshot_insert);
+        drop(pin_insert);
         for (id, pins) in retained {
             repositories
                 .get(&id)

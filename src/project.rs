@@ -468,7 +468,7 @@ fn insert_manifest(tx: &Transaction<'_>, m: &Manifest) -> io::Result<ObjectId> {
     Ok(digest)
 }
 
-pub(crate) fn advance_manifest(tx: &Transaction<'_>, m: &Manifest) -> io::Result<ObjectId> {
+pub(crate) fn register_manifest(tx: &Transaction<'_>, m: &Manifest) -> io::Result<ObjectId> {
     for c in &m.components {
         tx.execute(
             "INSERT INTO component_identity(id,repository) VALUES(?1,?2) ON CONFLICT DO NOTHING",
@@ -488,7 +488,11 @@ pub(crate) fn advance_manifest(tx: &Transaction<'_>, m: &Manifest) -> io::Result
             ));
         }
     }
-    let id = insert_manifest(tx, m)?;
+    insert_manifest(tx, m)
+}
+
+pub(crate) fn advance_manifest(tx: &Transaction<'_>, m: &Manifest) -> io::Result<ObjectId> {
+    let id = register_manifest(tx, m)?;
     tx.execute(
         "UPDATE project SET manifest=?1 WHERE singleton=1",
         [&id.0[..]],
