@@ -1,0 +1,383 @@
+--- a/src/s3_remote/repository_segments.rs
++++ b/src/s3_remote/repository_segments.rs
+@@ -145,24 +145,32 @@
+             })
+     }
+ 
+-    pub(super) fn fetch_checked_part(
++    fn stream_checked_part(
+         &self,
+         id: ObjectId,
+         bytes: usize,
+         owner: SegmentOwner,
+-    ) -> io::Result<Vec<u8>> {
+-        let part = self.fetch_part_body(id, bytes, owner)?;
+-        if part.len() != bytes || blob_id(&part) != id {
+-            return Err(invalid(match owner {
+-                SegmentOwner::Repository => {
+-                    "S3 repository Blob part does not match its declared identity"
+-                }
+-                SegmentOwner::Project => {
+-                    "S3 Project Blob part does not match its declared identity"
+-                }
+-            }));
++    ) -> io::Result<impl io::Read + '_> {
++        if bytes == 0 || bytes > PART {
++            return Err(invalid("invalid S3 Blob part size"));
+         }
+-        Ok(part)
++        let response = self
++            .transport
++            .runtime
++            .block_on(self.transport.start_get(&self.part_key(id)?))?
++            .ok_or_else(|| {
++                missing(match owner {
++                    SegmentOwner::Repository => "S3 repository Blob part is missing",
++                    SegmentOwner::Project => "S3 Project Blob part is missing",
++                })
++            })?;
++        let (declared, reader) = self.transport.raw_blob_reader(response)?;
++        if declared != bytes as u64 {
++            return Err(invalid(
++                "S3 Blob part differs from its exact declared length",
++            ));
++        }
++        Ok(with_exact_part_identity(reader, id, declared))
+     }
+ }
+ 
+@@ -187,13 +195,66 @@
+     Project,
+ }
+ 
++// Used only when the caller verifies the complete typed Blob and owns an
++// unpublished output. Even the last part must reach checked EOF.
++fn with_exact_part_identity(mut input: impl io::Read, id: ObjectId, size: u64) -> impl io::Read {
++    let mut hash = crate::object::blob_hasher(size);
++    let mut remaining = size;
++    let mut failed = false;
++    let mut done = false;
++    BlockingRead(move |out: &mut [u8]| {
++        if out.is_empty() || done {
++            return Ok(0);
++        }
++        if failed {
++            return Err(invalid("cannot read a failed S3 Blob part"));
++        }
++        let n = match input.read(out) {
++            Ok(n) => n,
++            Err(error) => {
++                failed = error.kind() != io::ErrorKind::Interrupted;
++                return Err(error);
++            }
++        };
++        if n == 0 {
++            if remaining != 0 || hash.finalize().as_bytes() != &id.0 {
++                failed = true;
++                return Err(invalid("S3 Blob part does not match its declared identity"));
++            }
++            done = true;
++            return Ok(0);
++        }
++        let Some(left) = remaining.checked_sub(n as u64) else {
++            failed = true;
++            return Err(invalid("S3 Blob part exceeds its declared length"));
++        };
++        remaining = left;
++        hash.update(&out[..n]);
++        Ok(n)
++    })
++}
++
++enum SegmentBody<'a> {
++    Staged(io::Cursor<Vec<u8>>),
++    Stream(Box<dyn io::Read + 'a>),
++}
++
++impl io::Read for SegmentBody<'_> {
++    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
++        match self {
++            Self::Staged(input) => input.read(out),
++            Self::Stream(input) => input.read(out),
++        }
++    }
++}
++
+ pub(super) struct SegmentReader<'a> {
+     remote: &'a S3Remote,
+     cache: Option<&'a PartStage>,
+     owner: SegmentOwner,
+     remaining: u64,
+     parts: std::vec::IntoIter<ObjectId>,
+-    current: io::Cursor<Vec<u8>>,
++    current: Option<SegmentBody<'a>>,
+ }
+ 
+ impl<'a> SegmentReader<'a> {
+@@ -215,7 +276,7 @@
+             owner,
+             remaining: bytes,
+             parts: parts.into_iter(),
+-            current: io::Cursor::new(Vec::new()),
++            current: None,
+         })
+     }
+ }
+@@ -232,29 +293,38 @@
+         if out.is_empty() {
+             return Ok(0);
+         }
+-        let n = self.current.read(out)?;
+-        if n != 0 || self.remaining == 0 {
+-            return Ok(n);
+-        }
+-        self.current = io::Cursor::new(Vec::new());
+-        let &id = self
+-            .parts
+-            .as_slice()
+-            .first()
+-            .ok_or_else(|| invalid("incomplete S3 Blob part inventory"))?;
+-        let bytes = self.remaining.min(PART as u64) as usize;
+-        let part = match self.cache {
+-            Some(cache) => cache.fetch(id, bytes, || {
+-                self.remote.fetch_part_body(id, bytes, self.owner)
+-            })?,
+-            None => self.remote.fetch_checked_part(id, bytes, self.owner)?,
+-        };
+-        // Advance only when the whole part checked successfully. Retried
+-        // short/Interrupted reads cannot skip a remote part.
+-        let _ = self.parts.next();
+-        self.remaining -= bytes as u64;
+-        self.current = io::Cursor::new(part);
+-        self.current.read(out)
++        loop {
++            if let Some(input) = self.current.as_mut() {
++                let n = input.read(out)?;
++                if n != 0 {
++                    return Ok(n);
++                }
++                // This can only succeed at checked EOF for the prior part.
++                self.current = None;
++            }
++            if self.remaining == 0 {
++                return Ok(0);
++            }
++            let &id = self
++                .parts
++                .as_slice()
++                .first()
++                .ok_or_else(|| invalid("incomplete S3 Blob part inventory"))?;
++            let bytes = self.remaining.min(PART as u64) as usize;
++            let body = match self.cache {
++                Some(cache) => {
++                    SegmentBody::Staged(io::Cursor::new(cache.fetch(id, bytes, || {
++                        self.remote.fetch_part_body(id, bytes, self.owner)
++                    })?))
++                }
++                None => SegmentBody::Stream(Box::new(
++                    self.remote.stream_checked_part(id, bytes, self.owner)?,
++                )),
++            };
++            let _ = self.parts.next();
++            self.remaining -= bytes as u64;
++            self.current = Some(body);
++        }
+     }
+ }
+ 
+@@ -263,6 +333,33 @@
+     use super::*;
+ 
+     #[test]
++    fn checked_part_requires_eof_and_retries_interrupted_reads_without_skipping() {
++        let data = b"complete part";
++        let mut bytes = io::Cursor::new(data);
++        let mut interrupted = true;
++        let source = BlockingRead(move |out: &mut [u8]| {
++            if std::mem::take(&mut interrupted) {
++                return Err(io::Error::from(io::ErrorKind::Interrupted));
++            }
++            bytes.read(out)
++        });
++        use std::io::Read;
++        let mut good = with_exact_part_identity(source, blob_id(data), data.len() as u64);
++        let mut output = Vec::new();
++        good.read_to_end(&mut output).unwrap();
++        assert_eq!(output, data);
++        for body in [
++            b"complete pard".as_slice(),
++            b"complete".as_slice(),
++            b"complete part!".as_slice(),
++        ] {
++            let mut bad = with_exact_part_identity(body, blob_id(data), data.len() as u64);
++            assert!(bad.read_to_end(&mut Vec::new()).is_err());
++            assert!(bad.read(&mut [0]).is_err());
++        }
++    }
++
++    #[test]
+     fn segmented_repository_checks_bounds_parts_and_reconstructed_identity_before_install() {
+         let remote = S3Remote {
+             transport: Transport {
+--- a/src/s3_remote/project_bank.rs
++++ b/src/s3_remote/project_bank.rs
+@@ -1115,10 +1115,9 @@
+             if !row.parts.is_empty() {
+                 let row = expected.next().expect("peeked row");
+                 let id = row.id.parse().map_err(io::Error::other)?;
+-                // Authenticate each bounded part before streaming its bytes
+-                // into the one provisional native Blob. The pool still
+-                // checks the exact complete length and identity before
+-                // persisting it; no whole-object transfer spool is needed.
++                // Every part must reach checked EOF, including a final
++                // streamed part. Only the private native writer sees in-flight
++                // bytes; it still verifies the complete Blob before publishing.
+                 let reader = self.project_segment_reader(row, cache)?;
+                 if population.put_blob(reader, row.bytes, id)? != id {
+                     return Err(invalid("segmented Blob has incorrect logical identity"));
+--- /dev/null
++++ b/scripts/s3-whole-segment-stream-holdout.py
+@@ -0,0 +1,143 @@
++#!/usr/bin/env python3
++"""Compare complete native clones from independent exact RustFS publications."""
++import csv
++import hashlib
++import json
++import os
++from pathlib import Path
++import shutil
++import subprocess
++import sys
++import tempfile
++import time
++import uuid
++from urllib.parse import urlsplit
++
++base, trial, asset = [Path(s).resolve(strict=True) for s in sys.argv[1:4]]
++pair = int(sys.argv[4])
++cli_scratch = Path(os.environ["RAVEL_S3_SEGMENT_BENCH_SCRATCH"]).resolve(strict=True)
++endpoint = os.environ["RAVEL_SEGMENT_REAL_LOOPBACK"]
++parsed = urlsplit(endpoint)
++assert (parsed.scheme, parsed.hostname, parsed.username, parsed.password) == (
++    "http", "127.0.0.1", None, None)
++assert parsed.port and os.environ["RAVEL_S3_TEST_BUCKET"] == "ravel-fixture"
++size = (72 << 20) + 17
++part = 8 << 20
++
++
++def argv(binary, root, *args):
++    return [binary, "--json", "--at", root, *args]
++
++
++def cli(binary, root, *args):
++    return json.loads(subprocess.check_output(argv(binary, root, *args), text=True))
++
++
++def timed(binary, root, args):
++    meter = Path(os.environ["RAVEL_HOLDOUT_CHILD_USAGE"]).resolve(strict=True)
++    now = time.perf_counter_ns()
++    proc = subprocess.run([meter, *argv(binary, root, *args)], capture_output=True)
++    elapsed = time.perf_counter_ns() - now
++    error = proc.stderr.decode()
++    assert proc.returncode == 0, error
++    usage = [line for line in error.splitlines() if line.startswith("ravel-holdout-usage:")]
++    assert len(usage) == 1, error
++    _, rss, cpu = usage[0].split(":")
++    return json.loads(proc.stdout), elapsed, float(cpu), int(rss)
++
++
++def digest(path):
++    with path.open("rb") as f:
++        return hashlib.file_digest(f, "sha256").hexdigest()
++
++tested = [digest(base), digest(trial)]
++assert len(set(tested)) == 2, "comparison requires two independently built executables"
++print("binary sha256", tested, file=sys.stderr)
++
++
++with tempfile.TemporaryDirectory(prefix="whole-segment-stream-", dir=cli_scratch) as tmp:
++    root = Path(tmp)
++    app, lib, project = [root / n for n in ("app", "lib", "project")]
++    for directory in (app, lib, project):
++        directory.mkdir()
++    who = ("--author-name", "Bench", "--author-email", "bench@example.test")
++    cli(base, app, "init")
++    cli(base, lib, "init")
++    with (app / "payload").open("wb") as out, asset.open("rb") as data:
++        left, index = size, 0
++        while left:
++            n = min(left, part)
++            data.seek(index * 12317)
++            sample = data.read(n)
++            assert len(sample) == n
++            out.write(sample)
++            left -= n
++            index += 1
++    (lib / "note").write_bytes(b"independent exact component\n")
++    expected = {"payload": digest(app / "payload"), "note": digest(lib / "note")}
++    for source, path in ((app, "payload"), (lib, "note")):
++        cli(base, source, "add", path)
++        cli(base, source, "commit", "-m", "initial input", *who)
++    cli(base, project, "project", "init", "segments")
++    for name, location in (("app", app), ("lib", lib)):
++        cli(base, project, "project", "component", "add", name, "--mount", name, "--repo", location)
++    snap = cli(base, project, "project", "snapshot", "create")["snapshot"]["id"]
++    assert digest(app / "payload") == expected["payload"]
++    prefix = str(uuid.uuid4())
++    remote = ("remote", "s3", "--endpoint", endpoint, "--bucket", "ravel-fixture", "--prefix", prefix)
++    cli(base, project, *remote, "init")
++    receipt = cli(base, project, *remote, "project-push", "--from", snap)["project_transfer"]
++    project_id = receipt["project"]
++    assert receipt["snapshot"] == snap
++    repo = cli(base, app, *remote, "push")["transfer"]
++    repo_id = repo["commit"]
++    small_prefix = "small/" + str(uuid.uuid4())
++    small_remote = ("remote", "s3", "--endpoint", endpoint, "--bucket", "ravel-fixture", "--prefix", small_prefix)
++    cli(base, lib, *small_remote, "init")
++    small = cli(base, lib, *small_remote, "push")["transfer"]
++    small_id = small["commit"]
++
++    out = csv.writer(sys.stdout, lineterminator="\n")
++    if pair == 1:
++        out.writerow(("family", "pair", "implementation", "elapsed_ns", "cpu_s",
++                      "rss_kib", "native_receipt"))
++    into = root/"cloned"
++    files = root/"verified-files"
++    for family in ("project", "repository-large", "repository-small"):
++        arms = (("buffered", base), ("streamed", trial))
++        if pair % 2 == 0:
++            arms = arms[::-1]
++        exact = None
++        for label, binary in arms:
++            if family == "project":
++                args = (*remote, "project-clone", "--project", project_id, "--expect-snapshot", snap)
++            elif family == "repository-large":
++                args = (*remote, "clone", "--expect-head", repo_id)
++            else:
++                args = (*small_remote, "clone", "--expect-head", small_id)
++            outcome, elapsed, cpu, rss = timed(binary, root, (*args, "--into", into))
++            if family == "project":
++                result = outcome["project_transfer"]
++                assert result["snapshot"] == snap and result["repositories"] == 2
++                dry = cli(binary, into, "project", "doctor", "--all-refs", "--deep")
++                assert dry["verification"]["snapshots"] == 1
++                cli(binary, into, "project", "workspace", "create", "native", "--from", "main")
++                cli(binary, into, "project", "workspace", "materialize", "native", "--into", files)
++                assert digest(files/"app/payload") == expected["payload"]
++                assert digest(files/"lib/note") == expected["note"]
++                shutil.rmtree(files)
++            else:
++                result = outcome["transfer"]
++                large = family == "repository-large"
++                assert result["commit"] == (repo_id if large else small_id)
++                verify = cli(binary, into, "verify", "--deep")
++                assert verify["verification"]["objects"]["commits"] == 1
++                name = "payload" if large else "note"
++                assert digest(into/name) == expected[name]
++            assert exact is None or exact == result
++            exact = result
++            proof = hashlib.sha256(json.dumps(result, sort_keys=True).encode()).hexdigest()
++            out.writerow((family,pair,label,elapsed,f"{cpu:.6f}",rss,proof))
++            sys.stdout.flush()
++            shutil.rmtree(into)
++    assert digest(app/"payload") == expected["payload"]
