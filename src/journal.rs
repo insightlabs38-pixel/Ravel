@@ -51,6 +51,31 @@ impl Repository {
         merge: Option<Uuid>,
         reversal: Option<(Uuid, OperationKind)>,
     ) -> io::Result<Uuid> {
+        self.record_advance_with(origin, old_tip, new_tip, merge, reversal, None)
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn record_replay_intent(
+        &self,
+        origin: &BranchName,
+        old_tip: Option<ObjectId>,
+        new_tip: ObjectId,
+        replay: crate::replay::ReplaySource,
+    ) -> io::Result<Uuid> {
+        let _worktree = self.lock_worktree(true)?;
+        self.record_advance_with(origin, old_tip, new_tip, None, None, Some(replay))
+    }
+
+    #[cfg(unix)]
+    fn record_advance_with(
+        &self,
+        origin: &BranchName,
+        old_tip: Option<ObjectId>,
+        new_tip: ObjectId,
+        merge: Option<Uuid>,
+        reversal: Option<(Uuid, OperationKind)>,
+        replay: Option<crate::replay::ReplaySource>,
+    ) -> io::Result<Uuid> {
         let mut db = database(&self.info().root.join(".ravel"), false)?;
         let tx = db.transaction().map_err(sql_error)?;
         if merge.is_some() {
@@ -92,6 +117,7 @@ impl Repository {
             changes,
             advance: true,
             reversal,
+            replay,
         };
         self.persist_plan(plan, merge)
     }
@@ -116,6 +142,9 @@ impl Repository {
         ensure_idle(&tx)?;
         validate_tips(&tx, &plan)?;
         ensure_journal_schema(&tx)?;
+        if plan.replay.is_some() {
+            crate::replay::ensure_schema(&tx)?;
+        }
         let operation = merge.unwrap_or_else(Uuid::new_v4);
         if plan.advance {
             migrate_executor(&tx)?;
@@ -166,6 +195,9 @@ impl Repository {
             }],
         )
         .map_err(sql_error)?;
+        if let Some(replay) = plan.replay {
+            crate::replay::record_intent(&tx, operation, replay)?;
+        }
         let mut insert = tx
             .prepare("INSERT INTO switch_paths VALUES(?1,?2,?3,?4,?5,?6,?7)")
             .map_err(sql_error)?;
@@ -313,6 +345,10 @@ pub(crate) fn read_pending_switch(tx: &Connection) -> io::Result<Option<PendingS
     if path_count == 0 || changes.len() != path_count {
         return invalid("switch journal path count does not match");
     }
+    let replay = crate::replay::read_intent(tx, &operation)?;
+    if replay.is_some() && (advance != 1 || related.is_some() || reversal.is_some()) {
+        return invalid("replay provenance cannot belong to a switch or reversal");
+    }
     Ok(Some(PendingSwitch {
         operation: Uuid::parse_str(&operation).map_err(io::Error::other)?,
         applying: match phase {
@@ -343,6 +379,7 @@ pub(crate) fn read_pending_switch(tx: &Connection) -> io::Result<Option<PendingS
                 )),
                 _ => return invalid("invalid reversal receipt in switch journal"),
             },
+            replay,
             changes,
         },
     }))
@@ -448,6 +485,7 @@ fn record_completion(
     ).map_err(sql_error)?;
     let (related, kind) = match plan.reversal {
         Some((related, kind)) => (Some(related), kind),
+        None if plan.replay.is_some() => (None, OperationKind::Commit),
         None if plan.advance => (None, OperationKind::Merge),
         None => (None, OperationKind::Switch),
     };
@@ -463,6 +501,9 @@ fn record_completion(
             related,
         },
     )?;
+    if let Some(replay) = plan.replay {
+        crate::replay::record_completed(tx, operation, replay)?;
+    }
     Ok(())
 }
 
@@ -473,6 +514,11 @@ pub(crate) fn begin_apply(repo: &Repository, pending: &PendingSwitch) -> io::Res
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(sql_error)?;
     validate_tips(&tx, &pending.plan)?;
+    if crate::replay::read_intent(&tx, &pending.operation.to_string())?
+        != pending.plan.replay_source()
+    {
+        return invalid("replay source changed since reconciliation");
+    }
     migrate_executor(&tx)?;
     if tx
         .execute(
@@ -494,6 +540,11 @@ pub(crate) fn finish_apply(repo: &Repository, pending: &PendingSwitch) -> io::Re
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(sql_error)?;
     validate_tips(&tx, &pending.plan)?;
+    if crate::replay::read_intent(&tx, &pending.operation.to_string())?
+        != pending.plan.replay_source()
+    {
+        return invalid("replay source changed since reconciliation");
+    }
     let operation = pending.operation.to_string();
     if tx
         .execute(

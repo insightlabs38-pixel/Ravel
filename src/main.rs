@@ -10,6 +10,7 @@ mod cli_pipeline;
 mod cli_pool;
 mod cli_project;
 mod cli_remote;
+mod cli_replay;
 #[cfg(feature = "signing")]
 mod cli_signature;
 mod cli_snapshot;
@@ -227,6 +228,8 @@ enum Command {
     },
     /// Merge a commit or recover a pending merge.
     Merge(MergeArgs),
+    /// Replay one clean commit delta, or recover its exact prepared operation.
+    CherryPick(cli_replay::CherryPickArgs),
     /// Preview replaying one commit without changing branches or working files.
     CherryPickPlan {
         source: ravel::selector::Revision,
@@ -393,6 +396,7 @@ fn main() -> ExitCode {
         ),
         Command::MergeBase { left, right } => merge_base(&cli, left, right),
         Command::Merge(args) => merge(&cli, args),
+        Command::CherryPick(args) => cli_replay::run(&cli, args),
         Command::CherryPickPlan { source, mainline } => cherry_pick_plan(&cli, source, *mainline),
         Command::Op { command } => operation(&cli, command),
         Command::Git { command } => git_exchange(&cli, command),
@@ -437,6 +441,7 @@ fn main() -> ExitCode {
         Command::Log { .. } => "LOG",
         Command::MergeBase { .. } => "MERGE_BASE",
         Command::Merge(_) => "MERGE",
+        Command::CherryPick(_) => "CHERRY_PICK",
         Command::CherryPickPlan { .. } => "CHERRY_PICK_PLAN",
         Command::Op { .. } => "OPERATION",
         Command::Git { .. } => "GIT_EXCHANGE",
@@ -885,14 +890,23 @@ fn operation(cli: &Cli, command: &OpCommand) -> io::Result<()> {
             let found = repo.operation(*id)?.ok_or_else(|| {
                 io::Error::new(io::ErrorKind::NotFound, "operation does not exist")
             })?;
+            let replay = repo.replay_provenance(*id)?;
             if cli.json {
+                let mut value = operation_json(&found);
+                if let Some(replay) = replay {
+                    value["replay"] = cli_replay::replay_json(replay);
+                }
                 writeln!(
                     io::stdout().lock(),
                     "{}",
-                    json!({"schema":1,"operation":operation_json(&found)})
+                    json!({"schema":1,"operation":value})
                 )
             } else {
-                print_operations(cli, &[found])
+                print_operations(cli, &[found])?;
+                if let Some(replay) = replay {
+                    writeln!(io::stdout().lock(), "Replayed source {}", replay.commit)?;
+                }
+                Ok(())
             }
         }
         _ => reverse_operation(cli, &repo, command),
@@ -1102,9 +1116,11 @@ fn merge_conflict_json(c: &ravel::merge::Conflict) -> serde_json::Value {
 fn merge_unix(cli: &Cli, args: &MergeArgs, repo: &Repository) -> io::Result<()> {
     use ravel::{merge::StartedMerge, merge_state::Choice};
     let draft = repo.pending_merge()?;
-    let intent = repo
-        .pending_switch()?
-        .filter(|p| p.plan.advances_branch() && p.plan.reversal_kind().is_none());
+    let intent = repo.pending_switch()?.filter(|p| {
+        p.plan.advances_branch()
+            && p.plan.reversal_kind().is_none()
+            && p.plan.replay_source().is_none()
+    });
     if args.message.is_some() && args.target.is_none() && !args.proceed {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,

@@ -94,4 +94,93 @@ fn replay_preview_uses_source_parent_and_never_applies_a_merge_or_worktree_write
     assert_eq!(repo.read_branch(&branch).unwrap(), Some(destination));
     assert_eq!(fs::read(root.join("a")).unwrap(), b"unrelated dirty bytes");
     assert!(!root.join("b").exists());
+
+    #[cfg(unix)]
+    {
+        let apply = || {
+            Command::new(env!("CARGO_BIN_EXE_ravel"))
+                .arg("--json")
+                .arg("--at")
+                .arg(root)
+                .args([
+                    "cherry-pick",
+                    &source.to_string(),
+                    "--committer-name",
+                    "C",
+                    "--committer-email",
+                    "c@example.test",
+                ])
+                .output()
+                .unwrap()
+        };
+        assert!(!apply().status.success());
+        assert_eq!(repo.read_branch(&branch).unwrap(), Some(destination));
+        assert!(repo.pending_switch().unwrap().is_none());
+        fs::write(root.join("a"), b"before").unwrap();
+        let completed = apply();
+        assert!(completed.status.success(), "{completed:?}");
+        let receipt: serde_json::Value = serde_json::from_slice(&completed.stdout).unwrap();
+        let new = receipt["commit"]
+            .as_str()
+            .unwrap()
+            .parse::<ObjectId>()
+            .unwrap();
+        let op = receipt["operation"].as_str().unwrap().parse().unwrap();
+        let reopened = Repository::open(root).unwrap();
+        assert_eq!(reopened.current_branch().unwrap(), branch);
+        assert_eq!(reopened.read_branch(&branch).unwrap(), Some(new));
+        assert_eq!(fs::read(root.join("a")).unwrap(), b"picked");
+        assert!(!root.join("b").exists(), "unrelated deletion must survive");
+        let applied = reopened
+            .inspect_revision(&ravel::selector::Revision::Commit(new))
+            .unwrap()
+            .commit;
+        assert_eq!(applied.parents, vec![destination]);
+        assert_eq!(applied.author, who);
+        assert_eq!(applied.committer.name, b"C");
+        let record = reopened.replay_provenance(op).unwrap().unwrap();
+        assert_eq!(record.commit, source);
+        assert_eq!(record.parent, Some(source_parent));
+        let show = Command::new(env!("CARGO_BIN_EXE_ravel"))
+            .arg("--json")
+            .arg("--at")
+            .arg(root)
+            .args(["op", "show", &op.to_string()])
+            .output()
+            .unwrap();
+        assert!(show.status.success(), "{show:?}");
+        let shown: serde_json::Value = serde_json::from_slice(&show.stdout).unwrap();
+        assert_eq!(shown["operation"]["replay"]["source"], source.to_string());
+        assert_eq!(shown["operation"]["kind"], "commit");
+        assert_eq!(reopened.verify(true).unwrap().objects.commits, 5);
+        let unchanged = apply();
+        assert!(unchanged.status.success(), "{unchanged:?}");
+        let unchanged: serde_json::Value = serde_json::from_slice(&unchanged.stdout).unwrap();
+        assert_eq!(unchanged["phase"], "unchanged");
+        assert_eq!(reopened.read_branch(&branch).unwrap(), Some(new));
+        let undo = Command::new(env!("CARGO_BIN_EXE_ravel"))
+            .arg("--json")
+            .arg("--at")
+            .arg(root)
+            .args([
+                "op",
+                "undo",
+                &op.to_string(),
+                "--author-name",
+                "D",
+                "--author-email",
+                "d@example.test",
+            ])
+            .output()
+            .unwrap();
+        assert!(undo.status.success(), "{undo:?}");
+        assert_eq!(fs::read(root.join("a")).unwrap(), b"before");
+        assert_eq!(
+            reopened.replay_provenance(op).unwrap().unwrap().commit,
+            source
+        );
+        fs::write(root.join("b"), b"working after schema migration").unwrap();
+        reopened.stage_files(vec!["b".parse().unwrap()]).unwrap();
+        assert_eq!(reopened.verify(true).unwrap().staged, 1);
+    }
 }

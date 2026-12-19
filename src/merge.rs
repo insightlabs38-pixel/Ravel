@@ -118,6 +118,16 @@ impl Repository {
             (_, Some(_)) => return Err(invalid("mainline is only valid for a merge source")),
             (_, None) => return Err(invalid("a merge source needs an explicit mainline parent")),
         };
+        self.plan_replay_exact(branch, ours, theirs, base)
+    }
+
+    fn plan_replay_exact(
+        &self,
+        branch: BranchName,
+        ours: Option<ObjectId>,
+        theirs: ObjectId,
+        base: Option<ObjectId>,
+    ) -> io::Result<CherryPickPlan> {
         let before = self.tree_files(ours)?;
         let plan = self.three_way_plan(
             MergePlan {
@@ -144,6 +154,95 @@ impl Repository {
             .cloned()
             .collect();
         Ok(CherryPickPlan { plan, changed })
+    }
+
+    /// Prepare a clean replay with one destination parent and exact source provenance.
+    #[cfg(unix)]
+    pub fn prepare_cherry_pick(
+        &self,
+        target: &Revision,
+        mainline: Option<usize>,
+        committer: crate::format::Identity,
+    ) -> io::Result<Option<crate::replay::PreparedReplay>> {
+        use crate::format::{Commit, MetadataObject};
+        if committer.name.is_empty() || committer.email.is_empty() {
+            return Err(invalid("cherry-pick requires a committer name and email"));
+        }
+        let candidate = self.plan_cherry_pick(target, mainline)?;
+        let plan = candidate.plan;
+        if !plan.conflicts.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                format!(
+                    "cherry-pick has {} unresolved path(s); no files were changed",
+                    plan.conflicts.len()
+                ),
+            ));
+        }
+        if candidate.changed.is_empty() {
+            return Ok(None);
+        }
+        let source = crate::history::load_commit(self, plan.theirs)?;
+        self.verify_commit_closure(plan.theirs)?;
+        for (path, bytes) in &plan.synthesized {
+            if self.pool().put_blob(bytes.as_slice(), bytes.len() as u64)? != plan.files[path].1 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "replay entry does not match its promised identity",
+                ));
+            }
+        }
+        let result = self.pool().put_metadata(&MetadataObject::Commit(Commit {
+            root: self.materialize_files(&plan.files)?,
+            parents: plan.ours.into_iter().collect(),
+            author: source.author,
+            committer,
+            message: source.message,
+        }))?;
+        let source = crate::replay::ReplaySource {
+            commit: plan.theirs,
+            parent: plan.base,
+        };
+        let operation = self.record_replay_intent(&plan.branch, plan.ours, result, source)?;
+        Ok(Some(crate::replay::PreparedReplay {
+            operation,
+            resulting_commit: result,
+            source,
+        }))
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn verify_replay_intent(
+        &self,
+        pending: &crate::workspace::SwitchPlan,
+        replay: crate::replay::ReplaySource,
+    ) -> io::Result<()> {
+        let source = crate::history::load_commit(self, replay.commit)?;
+        if !match replay.parent {
+            Some(parent) => source.parents.contains(&parent),
+            None => source.parents.is_empty(),
+        } {
+            return Err(invalid("recorded replay parent is not a source parent"));
+        }
+        let plan = self.plan_replay_exact(
+            pending.origin.clone(),
+            pending.old_tip,
+            replay.commit,
+            replay.parent,
+        )?;
+        let applied = crate::history::load_commit(self, pending.new_tip)?;
+        if !plan.plan.conflicts.is_empty()
+            || plan.changed.is_empty()
+            || applied.parents != pending.old_tip.into_iter().collect::<Vec<_>>()
+            || applied.author != source.author
+            || applied.message != source.message
+            || self.tree_files(Some(pending.new_tip))? != plan.plan.files
+        {
+            return Err(invalid(
+                "replay journal differs from its exact source delta and destination",
+            ));
+        }
+        Ok(())
     }
 
     fn plan_merge_pinned(

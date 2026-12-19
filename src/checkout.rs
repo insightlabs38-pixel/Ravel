@@ -45,6 +45,9 @@ impl Repository {
             };
         };
         let plan = &pending.plan;
+        if let Some(replay) = plan.replay_source() {
+            self.verify_replay_intent(plan, replay)?;
+        }
         if plan.advances_branch() {
             if let Some(old) = plan.old_tip {
                 if self.commit_merge_bases(old, plan.new_tip)?.as_slice() != [old] {
@@ -618,6 +621,92 @@ mod tests {
             assert!(!root.join("a-added").exists());
             assert_eq!(fs::read(root.join("b-replace")).unwrap(), b"topic");
             assert_eq!(fs::read(root.join("c-remove")).unwrap(), b"remove");
+        }
+    }
+
+    #[test]
+    fn clean_replay_preserves_exact_source_and_atomic_receipt_across_process_cuts() {
+        use crate::selector::Revision;
+        for tag in ["backup", "before-commit", "after-commit"] {
+            let fixture = tempfile::tempdir().unwrap();
+            let root = fixture.path();
+            let repo = Repository::initialize(root).unwrap();
+            let main = "main".parse().unwrap();
+            let pick = "pick".parse().unwrap();
+            let mut who = Identity {
+                name: b"Original".to_vec(),
+                email: b"original@example.test".to_vec(),
+                seconds: 1,
+                offset_minutes: 0,
+            };
+            fs::write(root.join("p"), b"before").unwrap();
+            repo.stage_files(vec!["p".parse().unwrap()]).unwrap();
+            let base = repo
+                .commit_staged(&main, who.clone(), b"base".to_vec())
+                .unwrap();
+            fs::write(root.join("p"), b"after").unwrap();
+            repo.stage_files(vec!["p".parse().unwrap()]).unwrap();
+            let source = repo
+                .commit_staged(&main, who.clone(), b"source".to_vec())
+                .unwrap();
+            repo.compare_and_set_branch(&pick, None, base).unwrap();
+            let select = repo.record_switch_intent(&pick).unwrap();
+            repo.apply_pending_switch(select).unwrap();
+            fs::write(root.join("unrelated"), b"keep").unwrap();
+            who.name = b"New Committer".to_vec();
+            let prepared = repo
+                .prepare_cherry_pick(&Revision::Commit(source), None, who)
+                .unwrap()
+                .unwrap();
+            let result = prepared.resulting_commit;
+            assert_ne!(result, source);
+            assert_eq!(
+                repo.pending_switch().unwrap().unwrap().plan.replay_source(),
+                Some(prepared.source)
+            );
+            if tag == "backup" {
+                let mut db = crate::repository::database(&root.join(".ravel"), false).unwrap();
+                db.execute(
+                    "DELETE FROM replay_intents WHERE operation=?1",
+                    [prepared.operation.to_string()],
+                )
+                .unwrap();
+                assert!(
+                    repo.apply_pending_switch(prepared.operation)
+                        .unwrap_err()
+                        .to_string()
+                        .contains("missing its exact source")
+                );
+                assert_eq!(fs::read(root.join("p")).unwrap(), b"before");
+                assert_eq!(repo.read_branch(&pick).unwrap(), Some(base));
+                let tx = db.transaction().unwrap();
+                crate::replay::record_intent(&tx, prepared.operation, prepared.source).unwrap();
+                tx.commit().unwrap();
+            }
+            cut(root, prepared.operation, tag, 0);
+            let reopened = Repository::open(root).unwrap();
+            let observed = reopened.replay_provenance(prepared.operation).unwrap();
+            if tag == "after-commit" {
+                assert_eq!(observed, Some(prepared.source));
+                assert_eq!(reopened.read_branch(&pick).unwrap(), Some(result));
+            } else {
+                assert!(observed.is_none());
+                assert_eq!(reopened.read_branch(&pick).unwrap(), Some(base));
+            }
+            reopened.apply_pending_switch(prepared.operation).unwrap();
+            assert_eq!(
+                reopened.replay_provenance(prepared.operation).unwrap(),
+                Some(prepared.source)
+            );
+            assert_eq!(reopened.read_branch(&pick).unwrap(), Some(result));
+            assert_eq!(reopened.read_branch(&main).unwrap(), Some(source));
+            assert!(reopened.pending_switch().unwrap().is_none());
+            assert_eq!(fs::read(root.join("p")).unwrap(), b"after");
+            assert_eq!(fs::read(root.join("unrelated")).unwrap(), b"keep");
+            let op = reopened.operation(prepared.operation).unwrap().unwrap();
+            assert_eq!(op.kind, crate::operations::OperationKind::Commit);
+            assert_eq!(op.before, Some(base));
+            assert_eq!(op.after, result);
         }
     }
 

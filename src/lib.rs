@@ -53,6 +53,7 @@ pub mod project_rollout;
 pub mod project_verify;
 pub mod project_workspace;
 pub mod refs;
+pub mod replay;
 pub mod repository;
 pub mod restore;
 pub mod run_store;

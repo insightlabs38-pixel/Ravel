@@ -252,7 +252,7 @@ impl Repository {
     }
 }
 
-fn change_schema(tx: &Transaction<'_>) -> io::Result<()> {
+pub(crate) fn change_schema(tx: &Transaction<'_>) -> io::Result<()> {
     crate::project_pin::ensure_pin_schema(tx)?;
     if schema(tx)? < 12 {
         tx.execute_batch(

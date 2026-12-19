@@ -235,6 +235,22 @@ impl Repository {
                 }
             }
         }
+        if version >= 13 {
+            let mut q = tx.prepare("SELECT source FROM replay_provenance UNION ALL SELECT source FROM replay_intents")
+                .map_err(sql_error)?;
+            let mut rows = q.query([]).map_err(sql_error)?;
+            while let Some(row) = rows.next().map_err(sql_error)? {
+                retained_records += 1;
+                if retained_records > OBJECT_BUDGET {
+                    return Err(invalid("verification exceeds replay retention budget"));
+                }
+                root(
+                    &mut roots,
+                    Kind::Commit,
+                    decode_id(row.get(0).map_err(sql_error)?)?,
+                )?;
+            }
+        }
         let mut project_pins = 0;
         if version >= 11 {
             let mut q = tx
