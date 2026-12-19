@@ -188,10 +188,7 @@ impl SharedPool {
                 return Err(invalid("shared pool inventory exceeds its budget"));
             }
             let prefix = shard.file_name();
-            let Some(prefix) = prefix
-                .to_str()
-                .filter(|name| name.len() == 2 && is_hex(name))
-            else {
+            let Some(prefix) = prefix.to_str().and_then(|name| hex_byte(name.as_bytes())) else {
                 unexpected += 1;
                 continue;
             };
@@ -206,17 +203,20 @@ impl SharedPool {
                     return Err(invalid("shared pool inventory exceeds its budget"));
                 }
                 let suffix = entry.file_name();
-                let id: Option<ObjectId> = suffix
+                let Some(id) = suffix
                     .to_str()
-                    .filter(|name| name.len() == 62 && is_hex(name))
-                    .and_then(|name| format!("{prefix}{name}").parse().ok());
+                    .and_then(|name| audit_object_id(prefix, name))
+                else {
+                    unexpected += 1;
+                    continue;
+                };
                 let meta = entry.metadata()?;
-                if !meta.is_file() || id.is_none() {
+                if !meta.is_file() {
                     unexpected += 1;
                     continue;
                 }
                 physical_objects += 1;
-                if id.is_some_and(|id| retained.contains(&id)) {
+                if retained.contains(&id) {
                     retained_present += 1;
                 }
                 file_bytes = file_bytes
@@ -321,9 +321,30 @@ impl SharedPool {
         Ok(())
     }
 }
-fn is_hex(s: &str) -> bool {
-    s.bytes()
-        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+fn hex_byte(pair: &[u8]) -> Option<u8> {
+    fn nibble(byte: u8) -> Option<u8> {
+        match byte {
+            b'0'..=b'9' => Some(byte - b'0'),
+            b'a'..=b'f' => Some(byte - b'a' + 10),
+            _ => None,
+        }
+    }
+    let [high, low] = pair else {
+        return None;
+    };
+    Some((nibble(*high)? << 4) | nibble(*low)?)
+}
+
+fn audit_object_id(prefix: u8, suffix: &str) -> Option<ObjectId> {
+    if suffix.len() != 62 {
+        return None;
+    }
+    let mut raw = [0; 32];
+    raw[0] = prefix;
+    for (field, pair) in raw[1..].iter_mut().zip(suffix.as_bytes().chunks_exact(2)) {
+        *field = hex_byte(pair)?;
+    }
+    Some(ObjectId(raw))
 }
 fn require_member(c: &rusqlite::Connection, repository: Uuid, root: &str) -> io::Result<()> {
     let stored: Option<String> = c
@@ -353,4 +374,36 @@ fn nonempty_parent(into: &Path) -> &Path {
 }
 fn invalid(s: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, s)
+}
+
+#[cfg(test)]
+mod audit_names {
+    use super::*;
+    use std::fmt::Write;
+
+    #[test]
+    fn split_names_match_canonical_object_ids_and_refuse_invalid_bytes() {
+        for byte in 0..=255u8 {
+            let prefix = format!("{byte:02x}");
+            let mut suffix = String::with_capacity(62);
+            for other in 0..31 {
+                write!(suffix, "{:02x}", byte.wrapping_add(other)).unwrap();
+            }
+            assert_eq!(
+                audit_object_id(hex_byte(prefix.as_bytes()).unwrap(), &suffix),
+                Some(format!("{prefix}{suffix}").parse::<ObjectId>().unwrap())
+            );
+        }
+        assert_eq!(hex_byte(b"Aa"), None);
+        assert_eq!(hex_byte(b"a"), None);
+        assert_eq!(hex_byte(b"000"), None);
+        for bad in [
+            "0".repeat(61),
+            "0".repeat(63),
+            "G0".repeat(31),
+            "é".repeat(31),
+        ] {
+            assert_eq!(audit_object_id(0, &bad), None);
+        }
+    }
 }

@@ -136,3 +136,23 @@ fn shared_pool_audit_observes_staged_roots_and_never_suggests_deletion_when_memb
     assert_eq!(degraded.physical_objects, 2);
     one.pool().verify_blob(orphan).unwrap();
 }
+
+#[cfg(unix)]
+#[test]
+fn shared_pool_inventory_never_counts_objects_through_filesystem_links() {
+    use std::os::unix::fs::symlink;
+    let t = tempfile::tempdir().unwrap();
+    let pool = SharedPool::initialize(&t.path().join("pool")).unwrap();
+    let other = folder(t.path(), "unrelated");
+    let outside = other.join("0".repeat(62));
+    fs::write(&outside, b"not in the shared pool").unwrap();
+    let objects = pool.root().join("objects");
+    symlink(other, objects.join("aa")).unwrap();
+    fs::create_dir(objects.join("bb")).unwrap();
+    symlink(outside, objects.join("bb").join("1".repeat(62))).unwrap();
+    let report = pool.audit(false).unwrap();
+    assert_eq!(report.unexpected_entries, 2);
+    assert_eq!(report.physical_objects, 0);
+    assert_eq!(report.object_file_bytes, 0);
+    assert!(report.objects_unseen_in_observed_roots.is_none());
+}
