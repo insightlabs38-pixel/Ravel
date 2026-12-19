@@ -11,6 +11,7 @@ use std::{
 use uuid::Uuid;
 
 const READY: &[u8] = b"RAVEL-REPOSITORY 1\n";
+pub(crate) const MAX_REPOSITORY_SCHEMA: u32 = 15;
 const DB: &str = "state.sqlite";
 const LOCK: &str = "init.lock";
 const DEFAULT_BRANCH: &str = "main";
@@ -166,7 +167,7 @@ impl Repository {
                 )
                 .map_err(sql_error)?;
             }
-            1..=14 => (),
+            1..=MAX_REPOSITORY_SCHEMA => (),
             _ => return invalid("unknown SQLite repository schema version"),
         }
         txn.commit().map_err(sql_error)?;
@@ -210,7 +211,7 @@ impl Repository {
         let version: u32 = connection
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .map_err(sql_error)?;
-        if !matches!(version, 1..=14) {
+        if !matches!(version, 1..=MAX_REPOSITORY_SCHEMA) {
             return invalid("unknown SQLite repository schema version");
         }
         let info = load_info(&connection, root, pool_id)?;

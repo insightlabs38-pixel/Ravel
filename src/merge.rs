@@ -164,21 +164,28 @@ impl Repository {
         mainline: Option<usize>,
         committer: crate::format::Identity,
     ) -> io::Result<Option<crate::replay::PreparedReplay>> {
+        self.prepare_cherry_pick_with_choices(
+            target,
+            mainline,
+            committer,
+            crate::replay::ReplayChoices::new(),
+        )
+    }
+
+    #[cfg(unix)]
+    pub fn prepare_cherry_pick_with_choices(
+        &self,
+        target: &Revision,
+        mainline: Option<usize>,
+        committer: crate::format::Identity,
+        choices: crate::replay::ReplayChoices,
+    ) -> io::Result<Option<crate::replay::PreparedReplay>> {
         if committer.name.is_empty() || committer.email.is_empty() {
             return Err(invalid("cherry-pick requires a committer name and email"));
         }
         let candidate = self.plan_cherry_pick(target, mainline)?;
-        let plan = candidate.plan;
-        if !plan.conflicts.is_empty() {
-            return Err(io::Error::new(
-                io::ErrorKind::WouldBlock,
-                format!(
-                    "cherry-pick has {} unresolved path(s); no files were changed",
-                    plan.conflicts.len()
-                ),
-            ));
-        }
-        if candidate.changed.is_empty() {
+        let (plan, empty) = self.resolve_replay_choices(candidate, &choices)?;
+        if empty {
             return Ok(None);
         }
         let source = crate::history::load_commit(self, plan.theirs)?;
@@ -188,12 +195,56 @@ impl Repository {
             commit: plan.theirs,
             parent: plan.base,
         };
-        let operation = self.record_replay_intent(&plan.branch, plan.ours, result, source)?;
+        let operation =
+            self.record_replay_intent(&plan.branch, plan.ours, result, source, choices)?;
         Ok(Some(crate::replay::PreparedReplay {
             operation,
             resulting_commit: result,
             source,
         }))
+    }
+
+    #[cfg(unix)]
+    fn resolve_replay_choices(
+        &self,
+        candidate: CherryPickPlan,
+        choices: &crate::replay::ReplayChoices,
+    ) -> io::Result<(MergePlan, bool)> {
+        use crate::merge_state::Choice;
+        let mut plan = candidate.plan;
+        if choices.len() != plan.conflicts.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                format!(
+                    "cherry-pick requires exactly one choice for each of {} conflicting path(s); no files were changed",
+                    plan.conflicts.len()
+                ),
+            ));
+        }
+        if choices.is_empty() {
+            return Ok((plan, candidate.changed.is_empty()));
+        }
+        crate::replay::encode_choices(choices)?;
+        for conflict in plan.conflicts.drain(..) {
+            let pick = match choices.get(&conflict.path) {
+                Some(Choice::Ours) => conflict.ours,
+                Some(Choice::Theirs) => conflict.theirs,
+                Some(Choice::Base) => conflict.base,
+                None => {
+                    return Err(invalid(
+                        "choice does not correspond to an exact conflicting path",
+                    ));
+                }
+            };
+            if let Some(node) = pick {
+                plan.files.insert(conflict.path, node);
+            } else {
+                plan.files.remove(&conflict.path);
+            }
+        }
+        let empty =
+            crate::transition::between(&self.tree_files(plan.ours)?, &plan.files)?.is_empty();
+        Ok((plan, empty))
     }
 
     pub(crate) fn build_replayed_commit(
@@ -232,19 +283,19 @@ impl Repository {
         } {
             return Err(invalid("recorded replay parent is not a source parent"));
         }
-        let plan = self.plan_replay_exact(
+        let candidate = self.plan_replay_exact(
             pending.origin.clone(),
             pending.old_tip,
             replay.commit,
             replay.parent,
         )?;
+        let (plan, empty) = self.resolve_replay_choices(candidate, pending.replay_choices())?;
         let applied = crate::history::load_commit(self, pending.new_tip)?;
-        if !plan.plan.conflicts.is_empty()
-            || plan.changed.is_empty()
+        if empty
             || applied.parents != pending.old_tip.into_iter().collect::<Vec<_>>()
             || applied.author != source.author
             || applied.message != source.message
-            || self.tree_files(Some(pending.new_tip))? != plan.plan.files
+            || self.tree_files(Some(pending.new_tip))? != plan.files
         {
             return Err(invalid(
                 "replay journal differs from its exact source delta and destination",

@@ -1022,10 +1022,15 @@ fn operation(cli: &Cli, command: &OpCommand) -> io::Result<()> {
                 io::Error::new(io::ErrorKind::NotFound, "operation does not exist")
             })?;
             let replay = repo.replay_provenance(*id)?;
+            let choices = repo.replay_choices(*id)?;
             if cli.json {
                 let mut value = operation_json(&found);
                 if let Some(replay) = replay {
-                    value["replay"] = cli_replay::replay_json(replay);
+                    let mut proof = cli_replay::replay_json(replay);
+                    if !choices.is_empty() {
+                        proof["resolutions"] = cli_replay::choices_json(&choices);
+                    }
+                    value["replay"] = proof;
                 }
                 writeln!(
                     io::stdout().lock(),
@@ -1036,6 +1041,13 @@ fn operation(cli: &Cli, command: &OpCommand) -> io::Result<()> {
                 print_operations(cli, &[found])?;
                 if let Some(replay) = replay {
                     writeln!(io::stdout().lock(), "Replayed source {}", replay.commit)?;
+                }
+                for (path, choice) in choices {
+                    writeln!(
+                        io::stdout().lock(),
+                        "  Resolved {} using {choice:?}",
+                        path.as_str()
+                    )?;
                 }
                 Ok(())
             }

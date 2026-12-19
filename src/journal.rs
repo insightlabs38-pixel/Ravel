@@ -61,9 +61,17 @@ impl Repository {
         old_tip: Option<ObjectId>,
         new_tip: ObjectId,
         replay: crate::replay::ReplaySource,
+        choices: crate::replay::ReplayChoices,
     ) -> io::Result<Uuid> {
         let _worktree = self.lock_worktree(true)?;
-        self.record_advance_with(origin, old_tip, new_tip, None, None, Some(replay))
+        self.record_advance_with(
+            origin,
+            old_tip,
+            new_tip,
+            None,
+            None,
+            Some((replay, choices)),
+        )
     }
 
     #[cfg(unix)]
@@ -74,7 +82,7 @@ impl Repository {
         new_tip: ObjectId,
         merge: Option<Uuid>,
         reversal: Option<(Uuid, OperationKind)>,
-        replay: Option<crate::replay::ReplaySource>,
+        replay: Option<(crate::replay::ReplaySource, crate::replay::ReplayChoices)>,
     ) -> io::Result<Uuid> {
         let mut db = database(&self.info().root.join(".ravel"), false)?;
         let tx = db.transaction().map_err(sql_error)?;
@@ -108,6 +116,10 @@ impl Repository {
             &self.tree_files(Some(new_tip))?,
         )?;
         self.preflight_changes(&changes)?;
+        let (replay, replay_choices) = match replay {
+            Some((source, choices)) => (Some(source), choices),
+            None => (None, crate::replay::ReplayChoices::new()),
+        };
         let plan = SwitchPlan {
             origin: origin.clone(),
             destination: origin.clone(),
@@ -118,6 +130,7 @@ impl Repository {
             advance: true,
             reversal,
             replay,
+            replay_choices,
         };
         self.persist_plan(plan, merge)
     }
@@ -143,7 +156,11 @@ impl Repository {
         validate_tips(&tx, &plan)?;
         ensure_journal_schema(&tx)?;
         if plan.replay.is_some() {
-            crate::replay::ensure_schema(&tx)?;
+            if plan.replay_choices.is_empty() {
+                crate::replay::ensure_schema(&tx)?;
+            } else {
+                crate::replay::ensure_choice_schema(&tx)?;
+            }
         }
         let operation = merge.unwrap_or_else(Uuid::new_v4);
         if plan.advance {
@@ -197,6 +214,7 @@ impl Repository {
         .map_err(sql_error)?;
         if let Some(replay) = plan.replay {
             crate::replay::record_intent(&tx, operation, replay)?;
+            crate::replay::store_choices(&tx, operation, &plan.replay_choices, false)?;
         }
         let mut insert = tx
             .prepare("INSERT INTO switch_paths VALUES(?1,?2,?3,?4,?5,?6,?7)")
@@ -346,6 +364,7 @@ pub(crate) fn read_pending_switch(tx: &Connection) -> io::Result<Option<PendingS
         return invalid("switch journal path count does not match");
     }
     let replay = crate::replay::read_intent(tx, &operation)?;
+    let replay_choices = crate::replay::read_choices(tx, &operation, false)?;
     if replay.is_some() && (advance != 1 || related.is_some() || reversal.is_some()) {
         return invalid("replay provenance cannot belong to a switch or reversal");
     }
@@ -380,6 +399,7 @@ pub(crate) fn read_pending_switch(tx: &Connection) -> io::Result<Option<PendingS
                 _ => return invalid("invalid reversal receipt in switch journal"),
             },
             replay,
+            replay_choices,
             changes,
         },
     }))
@@ -503,6 +523,7 @@ fn record_completion(
     )?;
     if let Some(replay) = plan.replay {
         crate::replay::record_completed(tx, operation, replay)?;
+        crate::replay::store_choices(tx, operation, &plan.replay_choices, true)?;
     }
     Ok(())
 }
@@ -516,6 +537,8 @@ pub(crate) fn begin_apply(repo: &Repository, pending: &PendingSwitch) -> io::Res
     validate_tips(&tx, &pending.plan)?;
     if crate::replay::read_intent(&tx, &pending.operation.to_string())?
         != pending.plan.replay_source()
+        || crate::replay::read_choices(&tx, &pending.operation.to_string(), false)?
+            != pending.plan.replay_choices
     {
         return invalid("replay source changed since reconciliation");
     }
@@ -542,6 +565,8 @@ pub(crate) fn finish_apply(repo: &Repository, pending: &PendingSwitch) -> io::Re
     validate_tips(&tx, &pending.plan)?;
     if crate::replay::read_intent(&tx, &pending.operation.to_string())?
         != pending.plan.replay_source()
+        || crate::replay::read_choices(&tx, &pending.operation.to_string(), false)?
+            != pending.plan.replay_choices
     {
         return invalid("replay source changed since reconciliation");
     }

@@ -20,6 +20,9 @@ pub(super) struct CherryPickArgs {
     committer_name: Option<String>,
     #[arg(long, requires = "source")]
     committer_email: Option<String>,
+    /// Choose an exact conflicting path with PATH=ours|theirs|base; repeat for every conflict.
+    #[arg(long = "resolve", requires = "source")]
+    choices: Vec<String>,
     #[arg(long = "continue")]
     proceed: bool,
     #[arg(long)]
@@ -51,8 +54,38 @@ pub(super) fn run(cli: &crate::Cli, args: &CherryPickArgs) -> io::Result<()> {
             args.committer_name.as_deref(),
             args.committer_email.as_deref(),
         )?;
-        let Some(ready) = repo.prepare_cherry_pick(source, args.mainline, who)? else {
-            return outcome(cli, "unchanged", None, None, None);
+        let mut choices = ravel::replay::ReplayChoices::new();
+        for item in &args.choices {
+            let (path, value) = item.rsplit_once('=').ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "replay choice must be PATH=ours|theirs|base",
+                )
+            })?;
+            use ravel::merge_state::Choice;
+            let choice = match value {
+                "ours" => Choice::Ours,
+                "theirs" => Choice::Theirs,
+                "base" => Choice::Base,
+                _ => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "unknown replay conflict choice",
+                    ));
+                }
+            };
+            let path = path.parse().map_err(io::Error::other)?;
+            if choices.insert(path, choice).is_some() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "duplicate replay conflict choice",
+                ));
+            }
+        }
+        let Some(ready) =
+            repo.prepare_cherry_pick_with_choices(source, args.mainline, who, choices)?
+        else {
+            return outcome(cli, "unchanged", None, None, None, None);
         };
         repo.apply_pending_switch(ready.operation)?;
         return outcome(
@@ -61,18 +94,20 @@ pub(super) fn run(cli: &crate::Cli, args: &CherryPickArgs) -> io::Result<()> {
             Some(ready.operation),
             Some(ready.resulting_commit),
             Some(ready.source),
+            None,
         );
     }
     let current = any.filter(|p| p.plan.replay_source().is_some());
     if args.pending {
         return match current {
-            None => outcome(cli, "none", None, None, None),
+            None => outcome(cli, "none", None, None, None, None),
             Some(p) => outcome(
                 cli,
                 if p.applying { "applying" } else { "prepared" },
                 Some(p.operation),
                 Some(p.plan.new_tip),
                 p.plan.replay_source(),
+                Some(p.plan.replay_choices()),
             ),
         };
     }
@@ -91,6 +126,7 @@ pub(super) fn run(cli: &crate::Cli, args: &CherryPickArgs) -> io::Result<()> {
             Some(p.operation),
             None,
             p.plan.replay_source(),
+            Some(p.plan.replay_choices()),
         );
     }
     if !args.proceed {
@@ -106,6 +142,7 @@ pub(super) fn run(cli: &crate::Cli, args: &CherryPickArgs) -> io::Result<()> {
         Some(p.operation),
         Some(p.plan.new_tip),
         p.plan.replay_source(),
+        Some(p.plan.replay_choices()),
     )
 }
 
@@ -116,14 +153,22 @@ fn outcome(
     operation: Option<Uuid>,
     commit: Option<ObjectId>,
     source: Option<ReplaySource>,
+    choices: Option<&ravel::replay::ReplayChoices>,
 ) -> io::Result<()> {
     let mut out = io::stdout().lock();
     if cli.json {
+        let replay = source.map(|source| {
+            let mut value = replay_json(source);
+            if let Some(choices) = choices.filter(|rows| !rows.is_empty()) {
+                value["resolutions"] = choices_json(choices);
+            }
+            value
+        });
         writeln!(
             out,
             "{}",
             json!({"schema":1,"phase":phase,"operation":operation,
-            "commit":commit.map(|id|id.to_string()),"replay":source.map(replay_json)})
+            "commit":commit.map(|id|id.to_string()),"replay":replay})
         )
     } else if let Some(commit) = commit {
         writeln!(out, "Cherry-pick {phase}: {commit}")
@@ -134,4 +179,13 @@ fn outcome(
 
 pub(super) fn replay_json(source: ReplaySource) -> serde_json::Value {
     json!({"source":source.commit.to_string(),"parent":source.parent.map(|id|id.to_string())})
+}
+
+pub(super) fn choices_json(choices: &ravel::replay::ReplayChoices) -> serde_json::Value {
+    serde_json::Value::Array(
+        choices
+            .iter()
+            .map(|(path, choice)| json!({"path":path.as_str(),"choice":choice}))
+            .collect(),
+    )
 }

@@ -15,7 +15,7 @@ use std::path::PathBuf;
 pub(crate) fn active_branch(c: &Connection) -> io::Result<BranchName> {
     match schema(c)? {
         1..=3 => "main".parse().map_err(io::Error::other),
-        4..=14 => {
+        4..=crate::repository::MAX_REPOSITORY_SCHEMA => {
             let name: String = c
                 .query_row(
                     "SELECT active_branch FROM workspace WHERE singleton=1",
@@ -46,6 +46,7 @@ pub struct SwitchPlan {
     pub(crate) advance: bool,
     pub(crate) reversal: Option<(uuid::Uuid, crate::operations::OperationKind)>,
     pub(crate) replay: Option<crate::replay::ReplaySource>,
+    pub(crate) replay_choices: crate::replay::ReplayChoices,
     pub changes: Vec<(RepoPath, Transition)>,
 }
 
@@ -56,6 +57,10 @@ impl SwitchPlan {
 
     pub fn replay_source(&self) -> Option<crate::replay::ReplaySource> {
         self.replay
+    }
+
+    pub fn replay_choices(&self) -> &crate::replay::ReplayChoices {
+        &self.replay_choices
     }
 
     pub fn advances_branch(&self) -> bool {
@@ -120,6 +125,7 @@ impl Repository {
             advance: false,
             reversal: None,
             replay: None,
+            replay_choices: crate::replay::ReplayChoices::new(),
             changes,
         })
     }

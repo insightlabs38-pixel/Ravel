@@ -1,11 +1,13 @@
 //! Durable provenance for replaying one exact native commit delta.
 use crate::{
+    merge_state::Choice,
     object::ObjectId,
+    path::RepoPath,
     repository::{Repository, database, sql_error},
     workspace::schema,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
-use std::io;
+use std::{collections::BTreeMap, io};
 use uuid::Uuid;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -13,6 +15,10 @@ pub struct ReplaySource {
     pub commit: ObjectId,
     pub parent: Option<ObjectId>,
 }
+
+pub type ReplayChoices = BTreeMap<RepoPath, Choice>;
+const MAX_CHOICE_BYTES: usize = 1 << 20;
+const MAX_CHOICES: usize = 4096;
 
 #[derive(Debug)]
 pub struct PreparedReplay {
@@ -43,6 +49,67 @@ pub(crate) fn ensure_schema(tx: &Transaction<'_>) -> io::Result<()> {
     Ok(())
 }
 
+pub(crate) fn ensure_choice_schema(tx: &Transaction<'_>) -> io::Result<()> {
+    crate::merge_state::ensure_file_schema(tx)?;
+    if schema(tx)? < 15 {
+        tx.execute_batch(
+            "ALTER TABLE replay_intents ADD COLUMN choices TEXT NOT NULL DEFAULT '[]';
+             ALTER TABLE replay_provenance ADD COLUMN choices TEXT NOT NULL DEFAULT '[]';
+             PRAGMA user_version=15;",
+        )
+        .map_err(sql_error)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn encode_choices(values: &ReplayChoices) -> io::Result<String> {
+    if values.len() > MAX_CHOICES {
+        return Err(invalid("replay choice count exceeds its bound"));
+    }
+    let rows: Vec<_> = values
+        .iter()
+        .map(|(path, choice)| (path.as_str(), *choice as u8))
+        .collect();
+    let encoded = serde_json::to_string(&rows).map_err(io::Error::other)?;
+    if encoded.len() > MAX_CHOICE_BYTES {
+        return Err(invalid("replay choices exceed their byte bound"));
+    }
+    Ok(encoded)
+}
+
+fn decode_choices(text: &str) -> io::Result<ReplayChoices> {
+    if text.len() > MAX_CHOICE_BYTES {
+        return Err(invalid("replay choices exceed their byte bound"));
+    }
+    let rows: Vec<(String, u8)> = serde_json::from_str(text).map_err(io::Error::other)?;
+    if rows.len() > MAX_CHOICES {
+        return Err(invalid("replay choice count exceeds its bound"));
+    }
+    let mut values = ReplayChoices::new();
+    for (path, tag) in rows {
+        let choice = match tag {
+            1 => Choice::Ours,
+            2 => Choice::Theirs,
+            3 => Choice::Base,
+            _ => return Err(invalid("unknown replay conflict choice")),
+        };
+        if values
+            .insert(path.parse().map_err(io::Error::other)?, choice)
+            .is_some()
+        {
+            return Err(invalid("duplicate replay conflict choice"));
+        }
+    }
+    if encode_choices(&values)? != text {
+        return Err(invalid("noncanonical replay choices"));
+    }
+    Ok(values)
+}
+
+fn invalid(message: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
 pub(crate) fn record_intent(
     tx: &Transaction<'_>,
     operation: Uuid,
@@ -61,7 +128,7 @@ pub(crate) fn record_intent(
         ));
     }
     tx.execute(
-        "INSERT INTO replay_intents VALUES(?1,?2,?3)",
+        "INSERT INTO replay_intents(operation,source,parent) VALUES(?1,?2,?3)",
         params![
             operation.to_string(),
             &replay.commit.0[..],
@@ -78,7 +145,7 @@ pub(crate) fn record_completed(
     replay: ReplaySource,
 ) -> io::Result<()> {
     tx.execute(
-        "INSERT INTO replay_provenance VALUES(?1,?2,?3)",
+        "INSERT INTO replay_provenance(operation,source,parent) VALUES(?1,?2,?3)",
         params![
             operation.to_string(),
             &replay.commit.0[..],
@@ -87,6 +154,57 @@ pub(crate) fn record_completed(
     )
     .map_err(sql_error)?;
     Ok(())
+}
+
+pub(crate) fn store_choices(
+    tx: &Transaction<'_>,
+    operation: Uuid,
+    choices: &ReplayChoices,
+    completed: bool,
+) -> io::Result<()> {
+    if choices.is_empty() {
+        return Ok(());
+    }
+    let sql = if completed {
+        "UPDATE replay_provenance SET choices=?2 WHERE operation=?1"
+    } else {
+        "UPDATE replay_intents SET choices=?2 WHERE operation=?1"
+    };
+    if tx
+        .execute(
+            sql,
+            params![operation.to_string(), encode_choices(choices)?],
+        )
+        .map_err(sql_error)?
+        != 1
+    {
+        return Err(invalid("missing replay receipt for resolved choices"));
+    }
+    Ok(())
+}
+
+pub(crate) fn read_choices(
+    c: &Connection,
+    operation: &str,
+    completed: bool,
+) -> io::Result<ReplayChoices> {
+    if schema(c)? < 15 {
+        return Ok(ReplayChoices::new());
+    }
+    let sql = if completed {
+        "SELECT CASE WHEN length(CAST(choices AS BLOB))<=1048576 THEN choices ELSE NULL END FROM replay_provenance WHERE operation=?1"
+    } else {
+        "SELECT CASE WHEN length(CAST(choices AS BLOB))<=1048576 THEN choices ELSE NULL END FROM replay_intents WHERE operation=?1"
+    };
+    match c
+        .query_row(sql, [operation], |r| r.get::<_, Option<String>>(0))
+        .optional()
+        .map_err(sql_error)?
+    {
+        None => Ok(ReplayChoices::new()),
+        Some(Some(text)) => decode_choices(&text),
+        Some(None) => Err(invalid("replay choices exceed their byte bound")),
+    }
 }
 
 pub(crate) fn read_intent(c: &Connection, operation: &str) -> io::Result<Option<ReplaySource>> {
@@ -122,6 +240,11 @@ impl Repository {
             &operation.to_string(),
             "SELECT source,parent FROM replay_provenance WHERE operation=?1",
         )
+    }
+
+    pub fn replay_choices(&self, operation: Uuid) -> io::Result<ReplayChoices> {
+        let c = database(&self.info().root.join(".ravel"), false)?;
+        read_choices(&c, &operation.to_string(), true)
     }
 }
 

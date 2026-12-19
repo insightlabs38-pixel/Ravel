@@ -332,7 +332,7 @@ impl Repository {
     }
 }
 
-fn ensure_file_schema(tx: &rusqlite::Transaction<'_>) -> io::Result<()> {
+pub(crate) fn ensure_file_schema(tx: &rusqlite::Transaction<'_>) -> io::Result<()> {
     crate::replay::ensure_schema(tx)?;
     if schema(tx)? < 14 {
         tx.execute_batch(

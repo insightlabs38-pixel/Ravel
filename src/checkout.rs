@@ -711,6 +711,106 @@ mod tests {
     }
 
     #[test]
+    fn resolved_replay_rejects_changed_choices_and_recovers_exactly_across_process_cuts() {
+        use crate::{merge_state::Choice, replay::ReplayChoices, selector::Revision};
+        for tag in ["backup", "before-commit", "after-commit"] {
+            let fixture = tempfile::tempdir().unwrap();
+            let root = fixture.path();
+            let repo = Repository::initialize(root).unwrap();
+            let main = "main".parse().unwrap();
+            let target = "target".parse().unwrap();
+            let who = Identity {
+                name: b"Original".to_vec(),
+                email: b"original@example.test".to_vec(),
+                seconds: 1,
+                offset_minutes: 0,
+            };
+            let commit = |branch, content: &[u8]| {
+                fs::write(root.join("p"), content).unwrap();
+                repo.stage_files(vec!["p".parse().unwrap()]).unwrap();
+                repo.commit_staged(branch, who.clone(), content.to_vec())
+                    .unwrap()
+            };
+            let base = commit(&main, b"base");
+            let source = commit(&main, b"from source");
+            repo.compare_and_set_branch(&target, None, base).unwrap();
+            let change = repo.record_switch_intent(&target).unwrap();
+            repo.apply_pending_switch(change).unwrap();
+            let ours = commit(&target, b"from destination");
+            fs::write(root.join("untracked"), b"do not overwrite").unwrap();
+            let selector = Revision::Commit(source);
+            assert!(
+                repo.prepare_cherry_pick(&selector, None, who.clone())
+                    .is_err()
+            );
+            let wrong = ReplayChoices::from([("other".parse().unwrap(), Choice::Theirs)]);
+            assert!(
+                repo.prepare_cherry_pick_with_choices(&selector, None, who.clone(), wrong)
+                    .is_err()
+            );
+            assert!(repo.pending_switch().unwrap().is_none());
+            let selected = ReplayChoices::from([("p".parse().unwrap(), Choice::Theirs)]);
+            let prepared = repo
+                .prepare_cherry_pick_with_choices(&selector, None, who, selected.clone())
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                repo.pending_switch()
+                    .unwrap()
+                    .unwrap()
+                    .plan
+                    .replay_choices(),
+                &selected
+            );
+            if tag == "backup" {
+                let db = crate::repository::database(&root.join(".ravel"), false).unwrap();
+                for wrong in ["[]", r#"[["p",1]]"#] {
+                    db.execute("UPDATE replay_intents SET choices=?1", [wrong])
+                        .unwrap();
+                    assert!(repo.apply_pending_switch(prepared.operation).is_err());
+                    assert_eq!(repo.read_branch(&target).unwrap(), Some(ours));
+                    assert_eq!(fs::read(root.join("p")).unwrap(), b"from destination");
+                }
+                db.execute(
+                    "UPDATE replay_intents SET choices=?1",
+                    [crate::replay::encode_choices(&selected).unwrap()],
+                )
+                .unwrap();
+            }
+            cut(root, prepared.operation, tag, 0);
+            let reopened = Repository::open(root).unwrap();
+            reopened.apply_pending_switch(prepared.operation).unwrap();
+            assert_eq!(
+                reopened.replay_choices(prepared.operation).unwrap(),
+                selected
+            );
+            assert_eq!(
+                reopened.replay_provenance(prepared.operation).unwrap(),
+                Some(prepared.source)
+            );
+            assert_eq!(
+                reopened.read_branch(&target).unwrap(),
+                Some(prepared.resulting_commit)
+            );
+            assert_eq!(reopened.read_branch(&main).unwrap(), Some(source));
+            assert_eq!(
+                reopened
+                    .inspect_revision(&Revision::Commit(prepared.resulting_commit))
+                    .unwrap()
+                    .commit
+                    .parents,
+                [ours]
+            );
+            assert_eq!(fs::read(root.join("p")).unwrap(), b"from source");
+            assert_eq!(
+                fs::read(root.join("untracked")).unwrap(),
+                b"do not overwrite"
+            );
+            reopened.verify(true).unwrap();
+        }
+    }
+
+    #[test]
     fn edited_merge_resolution_and_ref_survive_process_cuts_together() {
         use crate::{
             format::{Commit, MetadataObject, TreeEntry},

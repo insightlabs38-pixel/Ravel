@@ -184,3 +184,93 @@ fn replay_preview_uses_source_parent_and_never_applies_a_merge_or_worktree_write
         assert_eq!(reopened.verify(true).unwrap().staged, 1);
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn cli_records_exact_side_choices_for_every_conflict_and_refuses_partial_selection() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path();
+    let repo = Repository::initialize(root).unwrap();
+    let main = "main".parse().unwrap();
+    let review = "review".parse().unwrap();
+    let who = Identity {
+        name: b"Author".to_vec(),
+        email: b"author@example.test".to_vec(),
+        seconds: 1,
+        offset_minutes: 0,
+    };
+    let capture = |branch, f: &[u8], g: &[u8]| {
+        fs::write(root.join("f"), f).unwrap();
+        fs::write(root.join("g"), g).unwrap();
+        repo.stage_files(vec!["f".parse().unwrap(), "g".parse().unwrap()])
+            .unwrap();
+        repo.commit_staged(branch, who.clone(), b"exact history".to_vec())
+            .unwrap()
+    };
+    let base = capture(&main, b"base f", b"base g");
+    let source = capture(&main, b"source f", b"source g");
+    repo.compare_and_set_branch(&review, None, base).unwrap();
+    let select = repo.record_switch_intent(&review).unwrap();
+    repo.apply_pending_switch(select).unwrap();
+    let ours = capture(&review, b"local f", b"local g");
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_ravel"))
+            .arg("--json")
+            .arg("--at")
+            .arg(root)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let id = source.to_string();
+    let apply = |choices: &[&str]| {
+        let mut args = vec![
+            "cherry-pick",
+            &id,
+            "--committer-name",
+            "Committer",
+            "--committer-email",
+            "committer@example.test",
+        ];
+        for choice in choices {
+            args.extend(["--resolve", *choice]);
+        }
+        run(&args)
+    };
+    for choices in [
+        &["f=theirs"][..],
+        &["f=theirs", "f=base"][..],
+        &["f=theirs", "h=base"][..],
+    ] {
+        assert!(!apply(choices).status.success());
+        assert!(repo.pending_switch().unwrap().is_none());
+        assert_eq!(repo.read_branch(&review).unwrap(), Some(ours));
+        assert_eq!(fs::read(root.join("f")).unwrap(), b"local f");
+        assert_eq!(fs::read(root.join("g")).unwrap(), b"local g");
+    }
+    let result = apply(&["g=base", "f=theirs"]);
+    assert!(result.status.success(), "{result:?}");
+    let result: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(result["phase"], "completed");
+    assert_eq!(fs::read(root.join("f")).unwrap(), b"source f");
+    assert_eq!(fs::read(root.join("g")).unwrap(), b"base g");
+    assert_eq!(repo.read_branch(&main).unwrap(), Some(source));
+    let commit = result["commit"].as_str().unwrap().parse().unwrap();
+    assert_eq!(
+        repo.inspect_revision(&ravel::selector::Revision::Commit(commit))
+            .unwrap()
+            .commit
+            .parents,
+        [ours]
+    );
+    let proof = run(&["op", "show", result["operation"].as_str().unwrap()]);
+    assert!(proof.status.success(), "{proof:?}");
+    let proof: serde_json::Value = serde_json::from_slice(&proof.stdout).unwrap();
+    assert_eq!(
+        proof["operation"]["replay"]["resolutions"],
+        serde_json::json!([
+            {"path":"f","choice":"theirs"}, {"path":"g","choice":"base"}
+        ])
+    );
+    repo.verify(true).unwrap();
+}
