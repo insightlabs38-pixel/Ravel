@@ -154,3 +154,44 @@ fn identical_content_does_not_turn_ambiguous_moves_into_renames() {
         .collect();
     assert_eq!(kinds, ["delete", "delete", "add"]);
 }
+
+#[test]
+fn exact_diff_reports_sparse_edits_across_a_large_file_without_reading_dirty_bytes() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path();
+    json(root, &["init"]);
+    let mut lines: Vec<_> = (0..6000).map(|n| format!("row-{n:05}\n")).collect();
+    fs::write(root.join("large"), lines.concat()).unwrap();
+    json(root, &["add", "large"]);
+    let before = commit(root, "before large file");
+    lines[50] = "first exact edit\n".into();
+    lines[5600] = "last exact edit\n".into();
+    fs::write(root.join("large"), lines.concat()).unwrap();
+    json(root, &["add", "large"]);
+    let after = commit(root, "two sparse edits");
+    fs::write(root.join("large"), b"dirty and unrelated\n").unwrap();
+
+    let first = json(root, &["diff", "--from", &before, "--to", &after]);
+    let patch = &first["paths"][0]["text"];
+    assert_eq!(patch["kind"], "text");
+    assert_eq!(patch["inserted"], 2);
+    assert_eq!(patch["deleted"], 2);
+    assert_eq!(patch["edits_omitted"], false);
+    assert_eq!(
+        patch["edits"],
+        serde_json::json!([
+            {"kind":"remove","line":51,"text":"row-00050\n"},
+            {"kind":"add","line":51,"text":"first exact edit\n"},
+            {"kind":"remove","line":5601,"text":"row-05600\n"},
+            {"kind":"add","line":5601,"text":"last exact edit\n"}
+        ])
+    );
+    let stat = json(root, &["diff", "--stat", "--from", &before, "--to", &after]);
+    assert_eq!(stat["paths"][0]["text"]["inserted"], 2);
+    assert_eq!(stat["paths"][0]["text"]["deleted"], 2);
+    assert_eq!(stat["paths"][0]["text"]["edits"], serde_json::json!([]));
+    assert_eq!(
+        fs::read(root.join("large")).unwrap(),
+        b"dirty and unrelated\n"
+    );
+}

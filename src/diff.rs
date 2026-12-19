@@ -10,7 +10,7 @@ use crate::{
     repository::{Repository, database, sql_error},
     restore::open_directory,
     selector::{Revision, resolve},
-    text_diff::{TEXT_LIMIT, TextDiff, compare_lines},
+    text_diff::{TEXT_LIMIT, TextDiff, compare_review_lines as compare_lines},
     transition::{Files, ordered_files},
     workspace::active_branch,
 };

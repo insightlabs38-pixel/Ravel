@@ -6,6 +6,9 @@ use std::collections::HashMap;
 pub(crate) const TEXT_LIMIT: usize = 256 * 1024;
 const MATRIX_CELLS: usize = 1_000_000;
 const MAX_EDITS: usize = 4_096;
+const SPARSE_DISTANCE: usize = 128;
+const SPARSE_WIDTH: usize = 2 * SPARSE_DISTANCE + 3;
+const SPARSE_STEPS: usize = 1_000_000;
 
 #[derive(Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -40,6 +43,22 @@ pub struct TextDiff {
 }
 
 pub fn compare_lines(old: Option<&[u8]>, new: Option<&[u8]>, include_edits: bool) -> TextDiff {
+    line_comparison::<false>(old, new, include_edits)
+}
+
+pub(crate) fn compare_review_lines(
+    old: Option<&[u8]>,
+    new: Option<&[u8]>,
+    include_edits: bool,
+) -> TextDiff {
+    line_comparison::<true>(old, new, include_edits)
+}
+
+fn line_comparison<const SPARSE_REVIEW: bool>(
+    old: Option<&[u8]>,
+    new: Option<&[u8]>,
+    include_edits: bool,
+) -> TextDiff {
     let (Some(old), Some(new)) = (old, new) else {
         return fallback(TextKind::Omitted);
     };
@@ -67,7 +86,7 @@ pub fn compare_lines(old: Option<&[u8]>, new: Option<&[u8]>, include_edits: bool
     let Some(cells) = (old.len() + 1).checked_mul(columns) else {
         return fallback(TextKind::Omitted);
     };
-    if cells > MATRIX_CELLS {
+    if cells > MATRIX_CELLS && (!SPARSE_REVIEW || old.len().abs_diff(new.len()) > SPARSE_DISTANCE) {
         return fallback(TextKind::Omitted);
     }
     let mut edits = Vec::new();
@@ -88,6 +107,10 @@ pub fn compare_lines(old: Option<&[u8]>, new: Option<&[u8]>, include_edits: bool
         })
         .collect();
     let (a, b) = ids.split_at(old.len());
+    if cells > MATRIX_CELLS {
+        return sparse_edits((a, b), (old, new), prefix, include_edits)
+            .unwrap_or_else(|| fallback(TextKind::Omitted));
+    }
     let mut table = vec![0u32; cells];
     if !a.is_empty() && !b.is_empty() {
         for i in (0..a.len()).rev() {
@@ -143,6 +166,124 @@ pub fn compare_lines(old: Option<&[u8]>, new: Option<&[u8]>, include_edits: bool
     }
 }
 
+#[derive(Clone, Copy, Default)]
+struct SparseStep {
+    x: i32,
+    y: i32,
+    inserted: bool,
+}
+
+/// Bounded shortest edit frontier for a wide comparison with sparse changes.
+/// The normal matrix path retains all of its existing tie ordering.
+fn sparse_edits(
+    (old_ids, new_ids): (&[u32], &[u32]),
+    (old_lines, new_lines): (&[&str], &[&str]),
+    prefix: usize,
+    patch: bool,
+) -> Option<TextDiff> {
+    let n = old_ids.len() as i32;
+    let m = new_ids.len() as i32;
+    let center = SPARSE_DISTANCE as i32 + 1;
+    let slot = |diagonal: i32| (center + diagonal) as usize;
+    let mut previous = [-1; SPARSE_WIDTH];
+    // Optional traceback records a chosen edit endpoint per diagonal, not
+    // every matched line or every cell in the comparison.
+    let mut trace = patch.then(Vec::new);
+    let mut work = 0;
+    let mut first = 0;
+    while first < n && first < m && old_ids[first as usize] == new_ids[first as usize] {
+        first += 1;
+        work += 1;
+    }
+    previous[slot(0)] = first;
+    if first == n && first == m {
+        return Some(TextDiff {
+            kind: TextKind::Text,
+            inserted: Some(0),
+            deleted: Some(0),
+            edits: Vec::new(),
+            edits_omitted: false,
+        });
+    }
+    let valid = |x, y| (0..=n).contains(&x) && (0..=m).contains(&y);
+    for distance in 1..=SPARSE_DISTANCE as i32 {
+        let mut current = [-1; SPARSE_WIDTH];
+        let mut steps = [SparseStep::default(); SPARSE_WIDTH];
+        let mut solved = false;
+        for diagonal in (-distance..=distance).step_by(2) {
+            let add = previous[slot(diagonal + 1)];
+            let remove_from = previous[slot(diagonal - 1)];
+            let remove = remove_from + 1;
+            let can_add = add >= 0 && valid(add, add - diagonal);
+            let can_remove = remove_from >= 0 && valid(remove, remove - diagonal);
+            let inserted = can_add && (!can_remove || add >= remove);
+            let mut x = match (inserted, can_remove) {
+                (true, _) => add,
+                (false, true) => remove,
+                _ => continue,
+            };
+            let mut y = x - diagonal;
+            steps[slot(diagonal)] = SparseStep { x, y, inserted };
+            loop {
+                work += 1;
+                if work > SPARSE_STEPS {
+                    return None;
+                }
+                if x == n || y == m || old_ids[x as usize] != new_ids[y as usize] {
+                    break;
+                }
+                x += 1;
+                y += 1;
+            }
+            current[slot(diagonal)] = x;
+            if x == n && y == m {
+                solved = true;
+                break;
+            }
+        }
+        if let Some(trace) = &mut trace {
+            trace.push(steps);
+        }
+        if solved {
+            let deleted = ((distance + n - m) / 2) as usize;
+            let mut edits = Vec::new();
+            if let Some(trace) = trace {
+                let (mut x, mut y) = (n, m);
+                for steps in trace.iter().rev() {
+                    let edit = steps[slot(x - y)];
+                    x = edit.x;
+                    y = edit.y;
+                    if edit.inserted {
+                        edits.push(Edit {
+                            kind: EditKind::Add,
+                            line: prefix + y as usize,
+                            text: new_lines[y as usize - 1].to_owned(),
+                        });
+                        y -= 1;
+                    } else {
+                        edits.push(Edit {
+                            kind: EditKind::Remove,
+                            line: prefix + x as usize,
+                            text: old_lines[x as usize - 1].to_owned(),
+                        });
+                        x -= 1;
+                    }
+                }
+                edits.reverse();
+            }
+            return Some(TextDiff {
+                kind: TextKind::Text,
+                inserted: Some(distance as usize - deleted),
+                deleted: Some(deleted),
+                edits,
+                edits_omitted: false,
+            });
+        }
+        previous = current;
+    }
+    None
+}
+
 fn fallback(kind: TextKind) -> TextDiff {
     TextDiff {
         kind,
@@ -150,5 +291,113 @@ fn fallback(kind: TextKind) -> TextDiff {
         deleted: None,
         edits: Vec::new(),
         edits_omitted: true,
+    }
+}
+
+#[cfg(test)]
+mod sparse_tests {
+    use super::*;
+    use std::collections::{BTreeMap, BTreeSet};
+
+    fn check_application(old: &[&str], new: &[&str], diff: &TextDiff) {
+        let mut removed = BTreeSet::new();
+        let mut added = BTreeMap::new();
+        for edit in &diff.edits {
+            match edit.kind {
+                EditKind::Remove => {
+                    assert_eq!(old[edit.line - 1], edit.text);
+                    assert!(removed.insert(edit.line));
+                }
+                EditKind::Add => {
+                    assert_eq!(new[edit.line - 1], edit.text);
+                    assert!(added.insert(edit.line, edit.text.as_str()).is_none());
+                }
+            }
+        }
+        assert_eq!(diff.deleted, Some(removed.len()));
+        assert_eq!(diff.inserted, Some(added.len()));
+        let mut retained = old
+            .iter()
+            .enumerate()
+            .filter_map(|(i, line)| (!removed.contains(&(i + 1))).then_some(*line));
+        let replayed: Vec<_> = (1..=new.len())
+            .map(|i| {
+                if let Some(line) = added.get(&i) {
+                    *line
+                } else {
+                    retained.next().unwrap()
+                }
+            })
+            .collect();
+        assert_eq!(replayed, new);
+        assert!(retained.next().is_none());
+    }
+
+    #[test]
+    fn large_sparse_file_produces_exact_line_numbers_and_can_replay_edits() {
+        let source: Vec<_> = (0..6_000).map(|n| format!("line-{n:05}\n")).collect();
+        let before: Vec<_> = source.iter().map(String::as_str).collect();
+        let mut after = before.clone();
+        after[10] = "replaced\n";
+        after.remove(2_550);
+        after.insert(3_101, "inserted one\n");
+        after.insert(4_601, "inserted two\n");
+        let a = before.concat();
+        let b = after.concat();
+        let patch = compare_review_lines(Some(a.as_bytes()), Some(b.as_bytes()), true);
+        assert_eq!(patch.kind, TextKind::Text);
+        assert!(!patch.edits_omitted);
+        assert_eq!(patch.inserted, Some(3));
+        assert_eq!(patch.deleted, Some(2));
+        check_application(&before, &after, &patch);
+        assert_eq!(
+            compare_lines(Some(a.as_bytes()), Some(b.as_bytes()), true).kind,
+            TextKind::Omitted
+        );
+        let stats = compare_review_lines(Some(a.as_bytes()), Some(b.as_bytes()), false);
+        assert_eq!((stats.inserted, stats.deleted), (Some(3), Some(2)));
+        assert!(stats.edits.is_empty());
+    }
+
+    #[test]
+    fn dense_oversized_distance_still_refuses_to_invent_counts() {
+        let a = "genuinely different before\n".repeat(2_048);
+        let b = "genuinely different after\n".repeat(2_048);
+        let result = compare_review_lines(Some(a.as_bytes()), Some(b.as_bytes()), true);
+        assert_eq!(result.kind, TextKind::Omitted);
+        assert_eq!((result.inserted, result.deleted), (None, None));
+        assert!(result.edits.is_empty());
+        assert!(result.edits_omitted);
+    }
+
+    #[test]
+    fn sparse_frontier_matches_lcs_distance_for_small_random_sequences() {
+        let alphabet = ["a\n", "b\n", "c\n", "d\n"];
+        let mut seed = 0x1439b388u32;
+        for n in 0..1200 {
+            let mut random = |len| {
+                (0..len)
+                    .map(|_| {
+                        seed ^= seed << 13;
+                        seed ^= seed >> 17;
+                        seed ^= seed << 5;
+                        seed % 4
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let a = random(n % 35);
+            let b = random((n * 17) % 33);
+            let a_lines: Vec<_> = a.iter().map(|&id| alphabet[id as usize]).collect();
+            let b_lines: Vec<_> = b.iter().map(|&id| alphabet[id as usize]).collect();
+            let before = a_lines.concat();
+            let after = b_lines.concat();
+            let baseline = compare_lines(Some(before.as_bytes()), Some(after.as_bytes()), true);
+            let sparse = sparse_edits((&a, &b), (&a_lines, &b_lines), 0, true).unwrap();
+            assert_eq!(
+                (baseline.inserted, baseline.deleted),
+                (sparse.inserted, sparse.deleted)
+            );
+            check_application(&a_lines, &b_lines, &sparse);
+        }
     }
 }
