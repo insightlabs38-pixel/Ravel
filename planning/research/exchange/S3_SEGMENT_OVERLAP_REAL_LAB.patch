@@ -1,0 +1,60 @@
+--- a/src/s3_remote/project_bank.rs
++++ b/src/s3_remote/project_bank.rs
+@@ -1523,11 +1523,54 @@
+         println!(
+             "delay_ms,pair,width,phase,bytes,parts,wall_ns,upload_bytes,read_bytes,head_reuses"
+         );
+-        for delay in [0, 10, 40] {
+-            for pair in 1..=4 {
++        let endpoint = std::env::var("RAVEL_SEGMENT_REAL_LOOPBACK").ok();
++        if let Some(endpoint) = &endpoint {
++            let parsed = url::Url::parse(endpoint).unwrap();
++            assert_eq!(parsed.scheme(), "http");
++            assert_eq!(parsed.host_str(), Some("127.0.0.1"));
++            assert!(parsed.port().is_some() && parsed.username().is_empty());
++            assert!(parsed.password().is_none() && parsed.path() == "/");
++            assert_eq!(
++                std::env::var("RAVEL_S3_TEST_BUCKET").unwrap(),
++                "ravel-fixture"
++            );
++        }
++        let actual_pair = if endpoint.is_some() {
++            std::env::var("RAVEL_SEGMENT_REAL_PAIR")
++                .unwrap()
++                .parse::<usize>()
++                .unwrap()
++        } else {
++            1
++        };
++        let delays: &[u64] = if endpoint.is_some() {
++            &[0]
++        } else {
++            &[0, 10, 40]
++        };
++        for &delay in delays {
++            let pairs = if endpoint.is_some() {
++                actual_pair..=actual_pair
++            } else {
++                1..=4
++            };
++            for pair in pairs {
+                 let widths = if pair % 2 == 0 { [2, 1] } else { [1, 2] };
+                 for width in widths {
+-                    let remote = in_memory_bank(delay, "segment-confirmation-width-holdout");
++                    let remote = if let Some(endpoint) = &endpoint {
++                        let prefix = format!("ravel-bounded-segment-fixture/{}", Uuid::new_v4());
++                        let remote = S3Remote::initialize(&S3Config {
++                            endpoint,
++                            bucket: "ravel-fixture",
++                            region: "us-east-1",
++                            prefix: &prefix,
++                        })
++                        .unwrap();
++                        remote.transport.require_conditional_puts().unwrap();
++                        remote
++                    } else {
++                        in_memory_bank(delay, "segment-confirmation-width-holdout")
++                    };
+                     let mut prior = None;
+                     for phase in ["upload", "witness"] {
+                         let mut receipt = ProjectObjectTransfer::default();

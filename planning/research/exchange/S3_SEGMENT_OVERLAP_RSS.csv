@@ -1,0 +1,17 @@
+pair,width,phase,baseline_rss_kib,peak_rss_kib
+1,1,upload,21844,47756
+1,1,witness,47760,47836
+1,2,upload,21904,56428
+1,2,witness,47896,48364
+2,2,upload,21924,64656
+2,2,witness,64672,64736
+2,1,upload,21644,47952
+2,1,witness,47964,48040
+3,1,upload,21860,47648
+3,1,witness,47664,47728
+3,2,upload,21864,64004
+3,2,witness,64004,64096
+4,2,upload,21644,56624
+4,2,witness,48104,48168
+4,1,upload,21860,47988
+4,1,witness,48004,48068

@@ -1,0 +1,102 @@
+--- a/src/s3_remote/project_bank.rs
++++ b/src/s3_remote/project_bank.rs
+@@ -1497,6 +1497,46 @@
+         }
+     }
+ 
++    #[cfg(target_os = "linux")]
++    fn sample_segment_memory<T>(work: impl FnOnce() -> T) -> (T, u64, u64) {
++        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
++        let rss = || {
++            std::fs::read_to_string("/proc/self/status")
++                .unwrap()
++                .lines()
++                .find_map(|line| line.strip_prefix("VmRSS:"))
++                .unwrap()
++                .split_whitespace()
++                .next()
++                .unwrap()
++                .parse::<u64>()
++                .unwrap()
++        };
++        let before = rss();
++        let peak = AtomicU64::new(before);
++        let done = AtomicBool::new(false);
++        let result = std::thread::scope(|scope| {
++            scope.spawn(|| {
++                while !done.load(Ordering::Acquire) {
++                    peak.fetch_max(rss(), Ordering::Relaxed);
++                    std::thread::sleep(std::time::Duration::from_millis(2));
++                }
++                peak.fetch_max(rss(), Ordering::Relaxed);
++            });
++            struct Finish<'a>(&'a AtomicBool);
++            impl Drop for Finish<'_> {
++                fn drop(&mut self) {
++                    self.0.store(true, Ordering::Release);
++                }
++            }
++            let finish = Finish(&done);
++            let answer = work();
++            drop(finish);
++            answer
++        });
++        (result, before, peak.load(Ordering::Relaxed))
++    }
++
+     #[test]
+     #[ignore = "measures native source and immutable S3 part admissions with injected delay"]
+     fn project_segment_confirmation_width_holdout() {
+@@ -1557,6 +1597,12 @@
+             for pair in pairs {
+                 let widths = if pair % 2 == 0 { [2, 1] } else { [1, 2] };
+                 for width in widths {
++                    if let Ok(only) = std::env::var("RAVEL_SEGMENT_REAL_WIDTH") {
++                        assert!(endpoint.is_some());
++                        if only.parse::<usize>().unwrap() != width {
++                            continue;
++                        }
++                    }
+                     let remote = if let Some(endpoint) = &endpoint {
+                         let prefix = format!("ravel-bounded-segment-fixture/{}", Uuid::new_v4());
+                         let remote = S3Remote::initialize(&S3Config {
+@@ -1575,8 +1621,8 @@
+                     for phase in ["upload", "witness"] {
+                         let mut receipt = ProjectObjectTransfer::default();
+                         let now = Instant::now();
+-                        let row = remote
+-                            .confirm_segmented_blob_width(
++                        let mut execute = || {
++                            remote.confirm_segmented_blob_width(
+                                 &source,
+                                 (id, len as u64),
+                                 prior.as_ref(),
+@@ -1584,7 +1630,17 @@
+                                 &mut receipt,
+                                 width,
+                             )
+-                            .unwrap();
++                        };
++                        #[cfg(target_os = "linux")]
++                        let (row, sample) = if std::env::var_os("RAVEL_SEGMENT_REAL_RSS").is_some()
++                        {
++                            let (row, start, peak) = sample_segment_memory(execute);
++                            (row.unwrap(), Some((start, peak)))
++                        } else {
++                            (execute().unwrap(), None)
++                        };
++                        #[cfg(not(target_os = "linux"))]
++                        let (row, sample): (_, Option<(u64, u64)>) = (execute().unwrap(), None);
+                         let elapsed = now.elapsed().as_nanos();
+                         assert_eq!(row.bytes, len as u64);
+                         let parts = row.parts.iter().map(|p| p.id.clone()).collect::<Vec<_>>();
+@@ -1604,6 +1660,9 @@
+                             receipt.provider_object_read_bytes,
+                             receipt.provider_head_reuses
+                         );
++                        if let Some((start, peak)) = sample {
++                            println!("rss_kib,{pair},{width},{phase},{start},{peak}");
++                        }
+                         prior = Some(row);
+                     }
+                 }
