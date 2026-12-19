@@ -118,3 +118,29 @@ Run `python3 scripts/git-populated-import-holdout.py OLD NEW RIPGREP_BARE EXT4_S
 with the pinned `compat-holdout` ref. Linux executable SHA-256:
 `e38e9cfd53eda424cdb8f000eff36cb1545cffe51fc3812fe28b35cbad61b753`
 and `2ef36cd382a58f9996979a27123aef4a80d348e0ef658f3850cd36d62b9b8e3e`.
+
+## Inspect a source before translating it
+
+`ravel --json git inspect SOURCE [--branch NAME]` reads the exact
+selected local refs and walks their metadata closure without creating
+a destination or disposable native store. It checks bounded metadata
+identities, required object kinds, and the existing gates for unsupported
+headers, modes and annotation types. For Blob bodies it reads only
+the Git header, recording the declared sizes. It does not make a claim
+about canonical round-trip encoding, worktree population, full Blob
+verification or signature trust.
+
+The structured report distinguishes clear metadata checks, the first
+unsupported object, and a reached inspection budget. It never prints
+signature field values. A ref change during observation refuses the
+report. A clear inspection means that the read-only checks found no
+blocker; use `git check` for an actual exact disposable round trip and
+`git import` only when ready to publish a destination.
+
+The [real source receipt](../../research/exchange/GIT_SOURCE_INSPECTION.json)
+inspected 1,428 objects at the compatible ripgrep tip (570 Blob
+headers), then separately checked the complete exact round trip.
+The full-history tip refused for the same signed Commit in both
+diagnostic and exact checks. The inspected source and scratch
+directories were unchanged. Reproduce with
+`python3 scripts/git-source-inspection-holdout.py RAVEL RIPGREP_BARE SCRATCH`.

@@ -355,6 +355,12 @@ enum GitCommand {
         #[arg(long)]
         checkout: bool,
     },
+    /// Inspect selected local Git history without creating a native repository.
+    Inspect {
+        source: PathBuf,
+        #[arg(long)]
+        branch: Option<ravel::refs::BranchName>,
+    },
     /// Check exact Git round-trip compatibility in disposable scratch.
     Check {
         source: PathBuf,
@@ -1347,6 +1353,26 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
                     } else {
                         "Working files were not checked out."
                     }
+                )
+            }
+        }
+        GitCommand::Inspect { source, branch } => {
+            let report = git_exchange::inspect_source(source, branch.as_ref())?;
+            if cli.json {
+                writeln!(out, "{}", json!({"schema":1,"inspection":report}))
+            } else if let Some(blocker) = report.blocker {
+                writeln!(out, "Unsupported {}: {}", blocker.kind, blocker.reason)
+            } else if report.result == git_exchange::GitInspectionResult::InspectionBudgetReached {
+                writeln!(
+                    out,
+                    "Metadata inspection reached its limit after {} objects.",
+                    report.checked_objects
+                )
+            } else {
+                writeln!(
+                    out,
+                    "Git metadata checks passed for {} objects; run git check for a verified round trip.",
+                    report.checked_objects
                 )
             }
         }

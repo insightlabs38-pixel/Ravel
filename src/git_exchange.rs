@@ -23,6 +23,11 @@ use std::{
 };
 use uuid::Uuid;
 
+mod inspect;
+pub use inspect::{
+    GitInspection, GitInspectionResult, GitSourceBlocker, InspectedGitRef, inspect_source,
+};
+
 const MAX_OBJECT_BYTES: u64 = 64 << 20;
 const MAX_OBJECTS: usize = 1_000_000;
 const MAX_REFS: usize = 10_000;
