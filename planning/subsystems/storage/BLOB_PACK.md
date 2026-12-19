@@ -105,3 +105,21 @@ For the second, extract `src` from Git commits `04cfcf5` and `7ff6d65`
 into separate directories and set `RAVEL_RELAYOUT_CORPUS_A` and
 `RAVEL_RELAYOUT_CORPUS_B` respectively. Then run
 `cargo test --locked --lib measure_relayout_with_real_repository_history -- --ignored --nocapture`.
+
+### Unpublished attachment staging
+
+New native attachments use the reserved `packs/staging-attach-v1` shelf.
+Writers hold a shared lease before creating any of its payload files, and
+`ravel pack staging` takes the exclusive lease for a bounded read-only report.
+It refuses while an attachment is active. `ravel pack staging --cleanup`
+explicitly removes recognized private stages after their writers are gone;
+unrecognized entries cause cleanup to refuse before removing anything.
+
+The lease and namespace are independent of pack catalog authority.
+The command does not inspect or remove named packs, catalog rows, loose
+objects, legacy scratch files, or any root. A pack installed at its immutable
+named path but not yet registered is **not** staging and is never removed
+here. The reported byte counts are file lengths, not an allocated-space
+estimate. Cleanup can be retried after a partial filesystem error. Only
+disposable fixtures are used for process cuts and staged-file deletion;
+this is not a power-loss or general reclamation claim.

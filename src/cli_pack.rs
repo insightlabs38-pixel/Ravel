@@ -33,6 +33,12 @@ pub(super) enum PackCommand {
     },
     /// Add a complete verified Blob pack to the native read catalog. Keep all loose objects.
     Attach { pack: PathBuf },
+    /// Inspect unpublished pack attachment files; never touches registered packs.
+    Staging {
+        /// Remove only closed, recognized files while holding the private staging lease.
+        #[arg(long)]
+        cleanup: bool,
+    },
     /// Recombine the active routes of attached packs; keep every prior physical copy.
     Repack {
         #[arg(long = "from", required = true)]
@@ -113,6 +119,11 @@ pub(super) fn run(cli: &crate::Cli, command: &PackCommand) -> io::Result<()> {
             let repo = crate::repository_at(cli)?;
             let attachment = repo.pool().attach_blob_pack(pack)?;
             json!({"schema":1,"action":"attach","attachment":attachment,"loose_objects_retained":true})
+        }
+        PackCommand::Staging { cleanup } => {
+            let repo = crate::repository_at(cli)?;
+            let report = repo.pool().inspect_pack_staging(*cleanup)?;
+            json!({"schema":1,"action":"pack_staging","staging":report,"registered_objects_touched":false})
         }
         PackCommand::Repack { sources, compact } => {
             let repo = crate::repository_at(cli)?;
@@ -199,6 +210,22 @@ pub(super) fn run(cli: &crate::Cli, command: &PackCommand) -> io::Result<()> {
                 result["attachment"]["pack"].as_str().unwrap_or("unknown"),
                 result["attachment"]["newly_registered"]
             ),
+            PackCommand::Staging { cleanup } => {
+                let stage = &result["staging"];
+                if *cleanup {
+                    writeln!(
+                        out,
+                        "Removed {} abandoned staging files ({} bytes). No named packs touched.",
+                        stage["removed_files"], stage["removed_bytes"]
+                    )
+                } else {
+                    writeln!(
+                        out,
+                        "{} abandoned staging files ({} bytes), {} unrecognized entries. Nothing removed.",
+                        stage["staged_files"], stage["staged_bytes"], stage["unrecognized_entries"]
+                    )
+                }
+            }
             PackCommand::Repack { .. } => {
                 if let Some(target) = result["repacking"]["target"].as_str() {
                     writeln!(

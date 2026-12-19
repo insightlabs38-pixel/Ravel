@@ -1,4 +1,4 @@
-pub use crate::pack_catalog::{Attachment as PackAttachment, PackRelayout};
+pub use crate::pack_catalog::{Attachment as PackAttachment, PackRelayout, StagedPacks};
 use crate::{
     format::{Kind, MetadataObject, payload_id},
     object::{BLOB_KIND, ObjectId, blob_hasher, blob_id},
@@ -160,6 +160,12 @@ impl LoosePool {
     /// loose records, changes repository refs or requires packed-only storage.
     pub fn attach_blob_pack(&self, source: &Path) -> io::Result<PackAttachment> {
         pack_catalog::install(self.root(), source)
+    }
+
+    /// Inspect or remove only abandoned unpublished staging files. The
+    /// staging lease excludes every cooperating attach writer while inspecting.
+    pub fn inspect_pack_staging(&self, cleanup: bool) -> io::Result<StagedPacks> {
+        pack_catalog::inspect_staging(self.root(), cleanup)
     }
 
     /// Change only new readers' routing after verifying a combined pack.

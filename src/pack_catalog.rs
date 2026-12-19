@@ -15,8 +15,11 @@ use std::{
 };
 
 mod relayout;
+mod staging;
 pub use relayout::PackRelayout;
 pub(crate) use relayout::relocate;
+pub use staging::StagedPacks;
+pub(crate) use staging::inspect as inspect_staging;
 
 const DEFINITIONS: &str = "
 CREATE TABLE IF NOT EXISTS packs(
@@ -95,7 +98,7 @@ pub(crate) fn install(root: &Path, source: &Path) -> io::Result<Attachment> {
     }
     let root =
         directory(root, true)?.ok_or_else(|| io::Error::other("cannot create pack directory"))?;
-    let mut stage = tempfile::NamedTempFile::new_in(&root)?;
+    let (_staging_lease, mut stage) = staging::writer(&root)?;
     let mut hash = blake3::Hasher::new();
     let mut left = expected;
     let mut buffer = vec![0; 256 << 10];
@@ -110,6 +113,7 @@ pub(crate) fn install(root: &Path, source: &Path) -> io::Result<Attachment> {
     if input.read(&mut buffer[..1])? != 0 {
         return invalid("Blob pack changed length while staging");
     }
+    cut("staged-payload");
     let pack = ObjectId(*hash.finalize().as_bytes());
     let mut verified = BlobPack::open(stage.path())?;
     if verified.is_empty() {
@@ -524,6 +528,70 @@ mod tests {
     }
 
     #[test]
+    fn abandoned_attachment_cleanup_never_touches_verified_or_active_packs() {
+        let root = tempfile::tempdir().unwrap();
+        let pool = LoosePool::open(root.path()).unwrap();
+        let body = vec![137; 1 << 20];
+        let blob = pool.put_blob(body.as_slice(), body.len() as u64).unwrap();
+        let donor = root.path().join("donor.pack");
+        BlobPack::write(&pool, vec![blob], &donor).unwrap();
+        let expected = fs::metadata(&donor).unwrap().len();
+        let exit = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "pack_catalog::tests::catalog_cut_child"])
+            .env("RAVEL_TEST_LIVE_PACK_ROOT", root.path())
+            .env("RAVEL_TEST_LIVE_PACK_CUT", "staged-payload")
+            .status()
+            .unwrap();
+        assert_eq!(exit.code(), Some(77));
+        assert!(
+            pool.catalog_for_tests()
+                .lookup(root.path(), blob)
+                .unwrap()
+                .is_none()
+        );
+
+        let pack_root = root.path().join("packs");
+        let unexpected = pack_root.join(staging::SHELF).join("leave-owner-note");
+        fs::write(&unexpected, b"not managed").unwrap();
+        let preview = pool.inspect_pack_staging(false).unwrap();
+        assert_eq!((preview.staged_files, preview.staged_bytes), (1, expected));
+        assert_eq!(preview.unrecognized_entries, 1);
+        assert_eq!(preview.removed_files, 0);
+        assert!(pool.inspect_pack_staging(true).is_err());
+        assert_eq!(
+            pool.inspect_pack_staging(false).unwrap().staged_bytes,
+            expected
+        );
+        fs::remove_file(&unexpected).unwrap();
+
+        let (lease, stage) = staging::writer(&pack_root).unwrap();
+        let locked = pool.inspect_pack_staging(true).unwrap_err();
+        assert_eq!(locked.kind(), io::ErrorKind::WouldBlock);
+        drop(stage);
+        drop(lease);
+        let cleaned = pool.inspect_pack_staging(true).unwrap();
+        assert_eq!(
+            (cleaned.removed_files, cleaned.removed_bytes),
+            (1, expected)
+        );
+        assert_eq!(pool.inspect_pack_staging(false).unwrap().staged_files, 0);
+        assert!(donor.exists());
+        let pack = pool.attach_blob_pack(&donor).unwrap().pack;
+        let observed = pack_root.join(format!("{pack}.pack"));
+        assert!(observed.exists());
+        assert_eq!(pool.inspect_pack_staging(true).unwrap().removed_files, 0);
+        assert!(observed.exists());
+        let reader = pool
+            .catalog_for_tests()
+            .lookup(root.path(), blob)
+            .unwrap()
+            .unwrap();
+        let mut bytes = Vec::new();
+        reader.lock().unwrap().copy_blob(blob, &mut bytes).unwrap();
+        assert_eq!(bytes, body);
+    }
+
+    #[test]
     fn process_cuts_publish_only_a_complete_index_and_retry_exactly() {
         for boundary in [
             "before-registration",
@@ -830,6 +898,7 @@ fn inventory_with(
                 add_blocks(&mut totals, &meta);
             }
             Some(name) if registered.contains(name) => (),
+            Some(staging::SHELF) if entry.file_type()?.is_dir() => (),
             _ => totals.unregistered_entries += 1,
         }
     }
