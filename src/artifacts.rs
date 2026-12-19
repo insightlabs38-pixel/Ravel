@@ -283,7 +283,68 @@ impl RunStore {
         Ok(artifact)
     }
     pub fn materialize_artifact(&self, id: ObjectId, into: &Path) -> io::Result<Artifact> {
-        self.materialize_artifact_inner(id, into, false)
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        {
+            self.materialize_artifact_with(id, into, || {
+                crate::bundle::restore_cut("before-artifact-export")
+            })
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+        {
+            self.materialize_artifact_inner(id, into, false)
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    fn materialize_artifact_with(
+        &self,
+        id: ObjectId,
+        into: &Path,
+        before_publish: impl FnOnce(),
+    ) -> io::Result<Artifact> {
+        let value = self.artifact(id)?;
+        require_output_modes(&value)?;
+        let pool = LoosePool::open_existing(&self.root().join("artifact-pool"))?;
+        crate::bundle::restore_new(
+            into,
+            |stage| {
+                let cap = Dir::open_ambient_dir(stage, ambient_authority())?;
+                #[cfg(unix)]
+                let mut dirs = std::collections::BTreeSet::new();
+                for item in &value.entries {
+                    let (parent, leaf) = item.path.rsplit_once('/').unwrap_or(("", &item.path));
+                    let out = artifact_parent(&cap, parent)?;
+                    // The unused output tree is private; verify each body
+                    // once, while writing an ordinary independent file.
+                    let mut file = out
+                        .open_with(leaf, OpenOptions::new().write(true).create_new(true))?
+                        .into_std();
+                    write_artifact_output(&pool, item, &mut file)?;
+                    #[cfg(unix)]
+                    if !parent.is_empty() {
+                        dirs.extend(
+                            parent
+                                .match_indices('/')
+                                .map(|(i, _)| &parent[..i])
+                                .chain(std::iter::once(parent)),
+                        );
+                    }
+                }
+                #[cfg(unix)]
+                {
+                    // Reverse lexical order visits descendants before their parents.
+                    for relative in dirs.into_iter().rev() {
+                        crate::restore::open_parent(cap.try_clone()?, relative)?
+                            .open(".")?
+                            .into_std()
+                            .sync_all()?;
+                    }
+                    cap.open(".")?.into_std().sync_all()?;
+                }
+                Ok(value)
+            },
+            before_publish,
+        )
     }
 
     /// Backend startup owns its output path and does not mount it until copy verification succeeds.
@@ -296,6 +357,10 @@ impl RunStore {
         self.materialize_artifact_inner(id, into, true)
     }
 
+    #[cfg(any(
+        all(unix, feature = "backend"),
+        not(any(target_os = "linux", target_os = "macos", windows))
+    ))]
     fn materialize_artifact_inner(
         &self,
         id: ObjectId,
@@ -308,16 +373,7 @@ impl RunStore {
         if !private {
             verify_payloads(&pool, &value)?;
         }
-        if !cfg!(unix)
-            && value
-                .entries
-                .iter()
-                .any(|item| item.mode == Mode::Executable as u8)
-        {
-            return Err(invalid(
-                "cannot preserve executable artifact on this platform",
-            ));
-        }
+        require_output_modes(&value)?;
         fs::create_dir(into)?;
         let mut cleanup = IncompletePrivateArtifact(private.then_some(into));
         let cap = Dir::open_ambient_dir(into, ambient_authority())?;
@@ -327,30 +383,13 @@ impl RunStore {
         flag.into_std().sync_all()?;
         for item in &value.entries {
             let (parent, leaf) = item.path.rsplit_once('/').unwrap_or(("", &item.path));
-            let mut out = cap.try_clone()?;
-            for part in parent.split('/').filter(|p| !p.is_empty()) {
-                match out.create_dir(part) {
-                    Ok(()) => (),
-                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (),
-                    Err(e) => return Err(e),
-                }
-                out = crate::restore::open_directory(out, part)?;
-            }
+            let out = artifact_parent(&cap, parent)?;
             let private = format!(".ravel-artifact-{}", Uuid::new_v4());
             let mut file = out
                 .open_with(&private, OpenOptions::new().write(true).create_new(true))?
                 .into_std();
             let result = (|| {
-                pool.copy_blob_sized(
-                    item.blob.parse().map_err(io::Error::other)?,
-                    item.bytes,
-                    &mut file,
-                )?;
-                crate::restore::apply_mode(
-                    &file,
-                    Mode::try_from(item.mode).map_err(io::Error::other)?,
-                )?;
-                file.sync_all()?;
+                write_artifact_output(&pool, item, &mut file)?;
                 drop(file);
                 out.hard_link(&private, &out, leaf)
             })();
@@ -367,7 +406,56 @@ impl RunStore {
     }
 }
 
+fn require_output_modes(value: &Artifact) -> io::Result<()> {
+    if !cfg!(unix)
+        && value
+            .entries
+            .iter()
+            .any(|item| item.mode == Mode::Executable as u8)
+    {
+        return Err(invalid(
+            "cannot preserve executable artifact on this platform",
+        ));
+    }
+    Ok(())
+}
+
+fn artifact_parent(root: &Dir, parent: &str) -> io::Result<Dir> {
+    let mut out = root.try_clone()?;
+    for part in parent.split('/').filter(|p| !p.is_empty()) {
+        match out.create_dir(part) {
+            Ok(()) => (),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (),
+            Err(e) => return Err(e),
+        }
+        out = crate::restore::open_directory(out, part)?;
+    }
+    Ok(out)
+}
+
+fn write_artifact_output(
+    pool: &LoosePool,
+    item: &ArtifactEntry,
+    file: &mut fs::File,
+) -> io::Result<()> {
+    pool.copy_blob_sized(
+        item.blob.parse().map_err(io::Error::other)?,
+        item.bytes,
+        &mut *file,
+    )?;
+    crate::restore::apply_mode(file, Mode::try_from(item.mode).map_err(io::Error::other)?)?;
+    file.sync_all()
+}
+
+#[cfg(any(
+    all(unix, feature = "backend"),
+    not(any(target_os = "linux", target_os = "macos", windows))
+))]
 struct IncompletePrivateArtifact<'a>(Option<&'a Path>);
+#[cfg(any(
+    all(unix, feature = "backend"),
+    not(any(target_os = "linux", target_os = "macos", windows))
+))]
 impl Drop for IncompletePrivateArtifact<'_> {
     fn drop(&mut self) {
         if let Some(path) = self.0 {
@@ -556,5 +644,148 @@ mod private_export_tests {
         assert!(store.materialize_artifact(id, &ordinary).is_err());
         assert!(!ordinary.exists());
         assert_eq!(fs::read(good.join("z")).unwrap(), b"second");
+    }
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos", windows)))]
+mod atomic_artifact_tests {
+    use super::*;
+    use std::{path::PathBuf, process::Command};
+
+    fn fixture(base: &Path) -> (PathBuf, RunStore, Artifact) {
+        let metadata = base.join("fixture");
+        fs::create_dir(&metadata).unwrap();
+        let store = RunStore::open(&metadata, true).unwrap();
+        let directory = store.root().join("artifact-pool");
+        fs::create_dir(&directory).unwrap();
+        let pool = LoosePool::open(&directory).unwrap();
+        let entries: Vec<_> = [
+            ("a/deep/piece", b"same payload".as_slice()),
+            ("a/twin", b"same payload".as_slice()),
+            ("z/final", b"last payload".as_slice()),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(i, (path, bytes))| {
+            let mode = if cfg!(unix) && i == 0 {
+                Mode::Executable
+            } else {
+                Mode::File
+            };
+            ArtifactEntry {
+                path: path.into(),
+                bytes: bytes.len() as u64,
+                mode: mode as u8,
+                blob: pool
+                    .put_blob(bytes, bytes.len() as u64)
+                    .unwrap()
+                    .to_string(),
+            }
+        })
+        .collect();
+        let key = identity(&entries).unwrap();
+        let artifact = Artifact {
+            id: key.to_string(),
+            entries,
+        };
+        let c = store.connection().unwrap();
+        // The portable private fixture seeds the same table as Run capture
+        // without requiring a host executor on Windows.
+        c.execute_batch("CREATE TABLE artifacts(id BLOB PRIMARY KEY CHECK(length(id)=32),manifest TEXT NOT NULL) WITHOUT ROWID, STRICT").unwrap();
+        c.execute(
+            "INSERT INTO artifacts VALUES(?1,?2)",
+            rusqlite::params![&key.0[..], serde_json::to_string(&artifact).unwrap(),],
+        )
+        .unwrap();
+        (metadata, store, artifact)
+    }
+
+    #[test]
+    fn artifact_export_process_cut_child() {
+        let Some(metadata) = std::env::var_os("RAVEL_TEST_ARTIFACT_STORE") else {
+            return;
+        };
+        let output = std::env::var_os("RAVEL_TEST_ARTIFACT_OUTPUT").unwrap();
+        let id = std::env::var("RAVEL_TEST_ARTIFACT_ID")
+            .unwrap()
+            .parse()
+            .unwrap();
+        RunStore::open(Path::new(&metadata), false)
+            .unwrap()
+            .materialize_artifact(id, Path::new(&output))
+            .unwrap();
+        panic!("artifact process cut did not fire");
+    }
+
+    #[test]
+    fn complete_artifact_export_never_replaces_publishes_partial_or_aliases_output() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let (metadata, store, artifact) = fixture(root);
+        let id = artifact.id.parse().unwrap();
+        let export = root.join("cut-output");
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "artifacts::atomic_artifact_tests::artifact_export_process_cut_child",
+            ])
+            .env("RAVEL_TEST_ARTIFACT_STORE", metadata)
+            .env("RAVEL_TEST_ARTIFACT_OUTPUT", &export)
+            .env("RAVEL_TEST_ARTIFACT_ID", &artifact.id)
+            .env("RAVEL_TEST_BUNDLE_CUT", "before-artifact-export")
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(81));
+        assert!(!export.exists());
+        for nonempty in [false, true] {
+            let target = root.join(if nonempty { "occupied" } else { "empty" });
+            let failed = store.materialize_artifact_with(id, &target, || {
+                assert!(!target.exists());
+                fs::create_dir(&target).unwrap();
+                if nonempty {
+                    fs::write(target.join("separate-owner"), b"keep").unwrap();
+                }
+            });
+            assert!(failed.is_err());
+            if nonempty {
+                assert_eq!(fs::read(target.join("separate-owner")).unwrap(), b"keep");
+            } else {
+                assert_eq!(target.read_dir().unwrap().count(), 0);
+            }
+            assert!(!target.join("a").exists());
+        }
+        let damaged = &artifact.entries.last().unwrap().blob;
+        let input = store
+            .root()
+            .join("artifact-pool/objects")
+            .join(&damaged[..2])
+            .join(&damaged[2..]);
+        let exact = fs::read(&input).unwrap();
+        let mut dirty = exact.clone();
+        *dirty.last_mut().unwrap() ^= 1;
+        fs::write(&input, dirty).unwrap();
+        assert!(store.materialize_artifact(id, &export).is_err());
+        assert!(!export.exists());
+        fs::write(input, exact).unwrap();
+        assert_eq!(store.materialize_artifact(id, &export).unwrap(), artifact);
+        assert!(!export.join(".ravel").exists());
+        let nested = export.join("a/deep/piece");
+        let twin = export.join("a/twin");
+        assert_eq!(fs::read(&nested).unwrap(), b"same payload");
+        assert_eq!(fs::read(&twin).unwrap(), b"same payload");
+        assert_eq!(fs::read(export.join("z/final")).unwrap(), b"last payload");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_ne!(
+                fs::metadata(&nested).unwrap().permissions().mode() & 0o111,
+                0
+            );
+            assert_eq!(fs::metadata(&twin).unwrap().permissions().mode() & 0o111, 0);
+        }
+        fs::write(nested, b"changed materialization").unwrap();
+        assert_eq!(fs::read(twin).unwrap(), b"same payload");
+        assert_eq!(store.verify_artifact(id).unwrap(), artifact);
+        assert!(store.materialize_artifact(id, &export).is_err());
     }
 }

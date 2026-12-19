@@ -178,7 +178,7 @@ pub(super) enum PipelineCommand {
         #[arg(long)]
         project: bool,
     },
-    /// Write a verified artifact to a new directory.
+    /// Export exact verified artifact files without replacing an existing destination.
     ExportArtifact {
         id: ravel::object::ObjectId,
         #[arg(long)]
