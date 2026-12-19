@@ -182,6 +182,9 @@ enum LocalCommand {
         from: ravel::selector::Revision,
         #[arg(long, default_value_t = 512)]
         limit: usize,
+        /// Follow only unique, verified byte-and-mode exact renames.
+        #[arg(long)]
+        follow_renames: bool,
     },
     /// Show first-parent history, or walk all parents of a selected revision.
     Log {
@@ -525,9 +528,12 @@ fn main() -> ExitCode {
             reflog(&cli, branch.as_ref(), *limit)
         }
         Command::Local(LocalCommand::Tag(args)) => tag(&cli, args),
-        Command::Local(LocalCommand::Blame { path, from, limit }) => {
-            blame(&cli, path, from, *limit)
-        }
+        Command::Local(LocalCommand::Blame {
+            path,
+            from,
+            limit,
+            follow_renames,
+        }) => blame(&cli, path, from, *limit, *follow_renames),
         Command::Local(LocalCommand::Show { revision, stat }) => show(&cli, revision, *stat),
         Command::Local(LocalCommand::Diff {
             staged,
@@ -877,8 +883,9 @@ fn blame(
     path: &ravel::path::RepoPath,
     from: &ravel::selector::Revision,
     limit: usize,
+    follow_renames: bool,
 ) -> io::Result<()> {
-    let report = repository_at(cli)?.blame(from, path, limit)?;
+    let report = repository_at(cli)?.blame_with_renames(from, path, limit, follow_renames)?;
     let mut out = io::stdout().lock();
     if cli.json {
         #[derive(serde::Serialize)]
@@ -907,7 +914,16 @@ fn blame(
             .as_ref()
             .map(|origin| origin.line.to_string())
             .unwrap_or_else(|| "?".into());
-        write!(out, "{commit} {source:>5} {:>5} | ", line.line)?;
+        if let Some(path) = line
+            .origin
+            .as_ref()
+            .and_then(|origin| origin.path_index)
+            .and_then(|index| report.origin_paths.get(index))
+        {
+            write!(out, "{commit} {path}:{source} {:>5} | ", line.line)?;
+        } else {
+            write!(out, "{commit} {source:>5} {:>5} | ", line.line)?;
+        }
         for c in line.text.chars() {
             if c.is_control() && !matches!(c, '\n' | '\t') {
                 write!(out, "\\u{{{:x}}}", u32::from(c))?;

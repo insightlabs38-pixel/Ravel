@@ -8,6 +8,7 @@ use crate::{
     restore::tree_entry,
     selector::Revision,
     text_diff::{EditKind, TextKind, compare_review_lines},
+    tree_review::changed_tree_files,
 };
 use serde::Serialize;
 use std::io;
@@ -15,12 +16,17 @@ use std::io;
 const MAX_HISTORIES: usize = 4096;
 const MAX_LINES: usize = 16_384;
 const ALIGNMENT_WORK: usize = 64_000_000;
+const RENAME_WORK: usize = 200_000;
+const MAX_RENAMES: usize = 16;
 
 #[derive(Debug, Serialize)]
 pub struct Blame {
     pub revision: String,
     pub path: String,
     pub inspected_commits: usize,
+    pub followed_renames: usize,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub origin_paths: Vec<String>,
     pub complete: bool,
     pub boundary: Option<&'static str>,
     pub lines: Vec<BlameLine>,
@@ -37,12 +43,26 @@ pub struct BlameLine {
 pub struct Origin {
     pub commit: String,
     pub line: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path_index: Option<usize>,
 }
 
 impl Repository {
     /// Explain each line in the exact selected file, using first parents and the
     /// same literal path. This does not infer renames or read the worktree.
     pub fn blame(&self, revision: &Revision, path: &RepoPath, limit: usize) -> io::Result<Blame> {
+        self.blame_with_renames(revision, path, limit, false)
+    }
+
+    /// Optionally follow unique, byte-and-mode exact path moves. Edits during
+    /// the same move are never guessed and ambiguous matches stay unresolved.
+    pub fn blame_with_renames(
+        &self,
+        revision: &Revision,
+        path: &RepoPath,
+        limit: usize,
+        follow_renames: bool,
+    ) -> io::Result<Blame> {
         if !(1..=MAX_HISTORIES).contains(&limit) {
             return Err(invalid("blame history limit must be 1–4096 commits"));
         }
@@ -50,10 +70,11 @@ impl Repository {
         let mut tip = selected.id;
         let mut commit = selected.commit;
         let revision = tip.to_string();
-        let mut current_id = tracked_blob(self, commit.root, path)?
+        let mut current_path = path.clone();
+        let mut current_node = tracked_blob(self, commit.root, &current_path)?
             .ok_or_else(|| invalid("blame requires an ordinary file in its selected revision"))?;
         let mut current = self
-            .content(current_id)?
+            .content(current_node.1)?
             .ok_or_else(|| invalid("blame input exceeds its text byte limit"))?;
         let mut rows = text_lines(&current)
             .ok_or_else(|| invalid("blame requires bounded UTF-8 text"))?
@@ -68,12 +89,24 @@ impl Repository {
         let mut pending = (0..rows.len()).map(Some).collect::<Vec<_>>();
         let mut inspected = 1;
         let mut left = ALIGNMENT_WORK;
+        let mut rename_work = RENAME_WORK;
+        let mut followed_renames = 0;
+        let mut origin_paths = if follow_renames {
+            vec![path.as_str().to_owned()]
+        } else {
+            Vec::new()
+        };
         let boundary = loop {
             if pending.iter().all(Option::is_none) {
                 break None;
             }
             let Some(parent) = commit.parents.first().copied() else {
-                assign_remaining(&mut rows, &pending, tip);
+                assign_remaining(
+                    &mut rows,
+                    &pending,
+                    tip,
+                    follow_renames.then_some(followed_renames),
+                );
                 break None;
             };
             if inspected == limit {
@@ -81,14 +114,54 @@ impl Repository {
             }
             let older = load_commit(self, parent)?;
             inspected += 1;
-            let Some(old_id) = tracked_blob(self, older.root, path)? else {
-                // A creation/recreation or transition from a non-ordinary
-                // entry begins a new lifetime for this literal file path.
-                assign_remaining(&mut rows, &pending, tip);
-                break None;
+            let prior = tracked_blob(self, older.root, &current_path)?;
+            let old_node = match prior {
+                Some(node) => node,
+                None => {
+                    if follow_renames {
+                        if followed_renames == MAX_RENAMES {
+                            break Some("exact rename limit reached");
+                        }
+                        let find = exact_prior_path(
+                            self,
+                            older.root,
+                            commit.root,
+                            &current_path,
+                            current_node,
+                            &mut rename_work,
+                        );
+                        match find {
+                            Ok(PriorPath::Renamed(before)) => {
+                                followed_renames += 1;
+                                current_path = before;
+                                origin_paths.push(current_path.as_str().to_owned());
+                                // Exact matching requires the same mode and verified Blob name.
+                                commit = older;
+                                tip = parent;
+                                continue;
+                            }
+                            Ok(PriorPath::None) => (),
+                            Ok(PriorPath::Ambiguous) => {
+                                break Some("multiple exact rename candidates");
+                            }
+                            Err(_) => {
+                                break Some("exact prior path could not be proved within bounds");
+                            }
+                        }
+                    }
+                    // A creation/recreation or a non-ordinary entry begins a
+                    // new lifetime unless there is an exact rename proof.
+                    assign_remaining(
+                        &mut rows,
+                        &pending,
+                        tip,
+                        follow_renames.then_some(followed_renames),
+                    );
+                    break None;
+                }
             };
-            if old_id != current_id {
-                let Some(previous) = self.content(old_id)? else {
+            if old_node.1 != current_node.1 {
+                let Some(previous) = self.content(old_node.1)? else {
                     break Some("historical file exceeds the text byte limit");
                 };
                 let (Some(old), Some(new)) = (text_lines(&previous), text_lines(&current)) else {
@@ -112,14 +185,15 @@ impl Repository {
                             rows[index].origin = Some(Origin {
                                 commit: tip.to_string(),
                                 line: n + 1,
+                                path_index: follow_renames.then_some(followed_renames),
                             });
                         }
                     }
                 }
                 pending = older_pending;
                 current = previous;
-                current_id = old_id;
             }
+            current_node = old_node;
             commit = older;
             tip = parent;
         };
@@ -127,6 +201,8 @@ impl Repository {
             revision,
             path: path.as_str().into(),
             inspected_commits: inspected,
+            followed_renames,
+            origin_paths,
             complete: boundary.is_none(),
             boundary,
             lines: rows,
@@ -190,26 +266,64 @@ fn text_lines(input: &[u8]) -> Option<Vec<&str>> {
     }
 }
 
-fn assign_remaining(rows: &mut [BlameLine], pending: &[Option<usize>], tip: ObjectId) {
+fn assign_remaining(
+    rows: &mut [BlameLine],
+    pending: &[Option<usize>],
+    tip: ObjectId,
+    path_index: Option<usize>,
+) {
     let commit = tip.to_string();
     for (n, row) in pending.iter().enumerate() {
         if let Some(row) = row {
             rows[*row].origin = Some(Origin {
                 commit: commit.clone(),
                 line: n + 1,
+                path_index,
             });
         }
     }
 }
 
-fn tracked_blob(
-    repo: &Repository,
-    root: ObjectId,
-    path: &RepoPath,
-) -> io::Result<Option<ObjectId>> {
+type Node = (Mode, ObjectId);
+
+fn tracked_blob(repo: &Repository, root: ObjectId, path: &RepoPath) -> io::Result<Option<Node>> {
     Ok(tree_entry(repo, root, path)?
-        .filter(|(mode, _)| matches!(mode, Mode::File | Mode::Executable))
-        .map(|(_, id)| id))
+        .filter(|(mode, _)| matches!(mode, Mode::File | Mode::Executable)))
+}
+
+enum PriorPath {
+    None,
+    Renamed(RepoPath),
+    Ambiguous,
+}
+
+fn exact_prior_path(
+    repo: &Repository,
+    older: ObjectId,
+    current: ObjectId,
+    path: &RepoPath,
+    node: Node,
+    work: &mut usize,
+) -> io::Result<PriorPath> {
+    let (old, new) = changed_tree_files(repo, older, current, work)?;
+    if old.contains_key(path) || new.get(path) != Some(&node) {
+        return Ok(PriorPath::None);
+    }
+    let mut removed = old
+        .iter()
+        .filter(|(from, value)| **value == node && !new.contains_key(*from));
+    let Some((found, _)) = removed.next() else {
+        return Ok(PriorPath::None);
+    };
+    let added = new
+        .iter()
+        .filter(|(to, value)| **value == node && !old.contains_key(*to));
+    if removed.next().is_some() || added.take(2).count() != 1 {
+        return Ok(PriorPath::Ambiguous);
+    }
+    // Equality is by complete logical name and mode. The already selected
+    // file uses the same repository pool, so its full identity was verified.
+    Ok(PriorPath::Renamed(found.clone()))
 }
 
 fn invalid(reason: &'static str) -> io::Error {
