@@ -49,8 +49,37 @@ impl Repository {
         into: &Path,
         grouped: bool,
     ) -> io::Result<Materialized> {
+        self.materialize_selected(revision, into, grouped, None)
+    }
+
+    /// Export exact native paths into a fresh, non-authoritative directory.
+    pub fn materialize_paths(
+        &self,
+        revision: &Revision,
+        into: &Path,
+        paths: &[RepoPath],
+    ) -> io::Result<Materialized> {
+        if !(1..=1024).contains(&paths.len()) {
+            return Err(invalid(
+                "sparse materialization requires 1–1024 selected paths",
+            ));
+        }
+        let selection: BTreeSet<_> = paths.iter().map(|path| path.as_str().to_owned()).collect();
+        if selection.len() != paths.len() {
+            return Err(invalid("sparse materialization repeats a selected path"));
+        }
+        self.materialize_selected(revision, into, true, Some(&selection))
+    }
+
+    fn materialize_selected(
+        &self,
+        revision: &Revision,
+        into: &Path,
+        grouped: bool,
+        selection: Option<&BTreeSet<String>>,
+    ) -> io::Result<Materialized> {
         let found = self.inspect_revision(revision)?;
-        let manifest = Manifest::collect(self, found.commit.root)?;
+        let manifest = Manifest::collect(self, found.commit.root, selection)?;
         // Verify every distinct payload before creating a destination. Recheck
         // on copy so an unexpected pool change still cannot publish bad bytes.
         let mut verified = HashSet::new();
@@ -140,12 +169,18 @@ fn entry_location(path: &RepoPath) -> (&str, &str) {
 }
 
 impl Manifest {
-    fn collect(repo: &Repository, tree: ObjectId) -> io::Result<Self> {
+    fn collect(
+        repo: &Repository,
+        tree: ObjectId,
+        selection: Option<&BTreeSet<String>>,
+    ) -> io::Result<Self> {
         let mut entries = BTreeMap::new();
         let mut pending = vec![(String::new(), tree, 0u16)];
         let mut files = 0;
         let mut directories = 0;
         let mut retained = 0usize;
+        let mut visited = 0usize;
+        let mut seen = BTreeSet::new();
         while let Some((prefix, tree, depth)) = pending.pop() {
             if depth >= 256 {
                 return Err(invalid("snapshot exceeds directory depth"));
@@ -155,7 +190,8 @@ impl Manifest {
             };
             let mut names = BTreeSet::new();
             for entry in tree {
-                if entries.len() >= MAX_ENTRIES {
+                visited += 1;
+                if visited > MAX_ENTRIES {
                     return Err(invalid("snapshot exceeds entry budget"));
                 }
                 let name = std::str::from_utf8(&entry.name).map_err(io::Error::other)?;
@@ -167,6 +203,13 @@ impl Manifest {
                 } else {
                     format!("{prefix}/{name}")
                 };
+                if let Some(picks) = selection {
+                    if picks.contains(&full) {
+                        seen.insert(full.clone());
+                    } else if !includes_selection(picks, &full, entry.mode == Mode::Directory) {
+                        continue;
+                    }
+                }
                 retained += full.len() + 96;
                 if retained > PATH_BUDGET {
                     return Err(invalid("snapshot exceeds path memory budget"));
@@ -189,12 +232,37 @@ impl Manifest {
                 entries.insert(path, (entry.mode, entry.child));
             }
         }
+        if let Some(picks) = selection {
+            if let Some(absent) = picks.difference(&seen).next() {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("sparse materialization path not found in snapshot: {absent}"),
+                ));
+            }
+        }
         Ok(Self {
             entries,
             files,
             directories,
         })
     }
+}
+
+fn includes_selection(picks: &BTreeSet<String>, path: &str, directory: bool) -> bool {
+    if path
+        .match_indices('/')
+        .any(|(cut, _)| picks.contains(&path[..cut]))
+    {
+        return true;
+    }
+    if !directory {
+        return false;
+    }
+    let prefix = format!("{path}/");
+    picks
+        .range(prefix.clone()..)
+        .next()
+        .is_some_and(|choice| choice.starts_with(&prefix))
 }
 
 fn sync_dir(dir: &Dir) -> io::Result<()> {

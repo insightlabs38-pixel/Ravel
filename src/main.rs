@@ -162,6 +162,9 @@ enum Command {
         revision: ravel::selector::Revision,
         #[arg(long)]
         into: PathBuf,
+        /// Select exact root-relative files or directories; repeat as needed.
+        #[arg(long = "path")]
+        paths: Vec<ravel::path::RepoPath>,
     },
     /// Manage stable logical Changes independently of the staged index.
     Change {
@@ -422,7 +425,11 @@ fn main() -> ExitCode {
         Command::Pipeline { command } => cli_pipeline::run(&cli, command),
         Command::Deploy { project, command } => cli_deployment::run(&cli, *project, command),
         Command::Change { command } => cli_change::run(&cli, command),
-        Command::Materialize { revision, into } => materialize(&cli, revision, into),
+        Command::Materialize {
+            revision,
+            into,
+            paths,
+        } => materialize(&cli, revision, into, paths),
         Command::Reflog { branch, limit } => reflog(&cli, branch.as_ref(), *limit),
         Command::Tag(args) => tag(&cli, args),
         Command::Show { revision, stat } => show(&cli, revision, *stat),
@@ -834,8 +841,29 @@ fn materialize(
     cli: &Cli,
     revision: &ravel::selector::Revision,
     into: &std::path::Path,
+    paths: &[ravel::path::RepoPath],
 ) -> io::Result<()> {
-    let report = repository_at(cli)?.materialize(revision, into)?;
+    let repo = repository_at(cli)?;
+    if !paths.is_empty() {
+        let report = repo.materialize_paths(revision, into, paths)?;
+        let mut out = io::stdout().lock();
+        let names: Vec<_> = paths.iter().map(|path| path.as_str()).collect();
+        return if cli.json {
+            writeln!(
+                out,
+                "{}",
+                json!({"schema":1,"sparse_export":{"source_commit":report.commit,
+                "selected":names,"files":report.files,"directories":report.directories}})
+            )
+        } else {
+            writeln!(
+                out,
+                "Exported {} files from selected paths in {}.",
+                report.files, report.commit
+            )
+        };
+    }
+    let report = repo.materialize(revision, into)?;
     let mut out = io::stdout().lock();
     if cli.json {
         writeln!(out, "{}", json!({"schema":1,"materialized":report}))
