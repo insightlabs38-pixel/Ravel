@@ -34,3 +34,6 @@ curl -fsS --max-time 10 --aws-sigv4 'aws:amz:us-east-1:s3' \
     --user "$AWS_ACCESS_KEY_ID:$AWS_SECRET_ACCESS_KEY" -X PUT "$endpoint/ravel-fixture" >/dev/null
 export RAVEL_S3_TEST_ENDPOINT="$endpoint" RAVEL_S3_TEST_BUCKET=ravel-fixture
 cargo test --locked --features s3 --test s3_provider -- --ignored
+if [[ "${RAVEL_S3_MEASURE:-0}" == 1 ]]; then
+    cargo test --locked --features s3 --lib compare_confirmation_batch_widths -- --ignored --nocapture
+fi

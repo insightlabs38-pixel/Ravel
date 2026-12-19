@@ -25,6 +25,8 @@ const MAX_OBJECT: usize = 64 << 20;
 const MAX_TOTAL: u64 = 2 << 30;
 const MAX_COUNT: usize = 1_000_000;
 const MAX_CONTROL: usize = 4096;
+const PUSH_BATCH_OBJECTS: usize = 8;
+const PUSH_BATCH_BYTES: usize = 16 << 20;
 
 pub struct S3Config<'a> {
     pub endpoint: &'a str,
@@ -169,48 +171,91 @@ impl Transport {
     }
 
     fn get(&self, key: &Key, limit: usize) -> io::Result<Option<ObjectData>> {
-        self.runtime.block_on(async {
-            let response = match self.store.get(key).await {
-                Ok(r) => r,
-                Err(object_store::Error::NotFound { .. }) => return Ok(None),
-                Err(error) => return Err(provider(error)),
-            };
-            if response.meta.size > limit as u64 {
-                return Err(invalid("S3 response exceeds its transfer limit"));
+        self.runtime.block_on(self.get_async(key, limit))
+    }
+
+    async fn get_async(&self, key: &Key, limit: usize) -> io::Result<Option<ObjectData>> {
+        let response = match self.store.get(key).await {
+            Ok(r) => r,
+            Err(object_store::Error::NotFound { .. }) => return Ok(None),
+            Err(error) => return Err(provider(error)),
+        };
+        if response.meta.size > limit as u64 {
+            return Err(invalid("S3 response exceeds its transfer limit"));
+        }
+        let size = response.meta.size as usize;
+        let version = UpdateVersion {
+            e_tag: response.meta.e_tag.clone(),
+            version: response.meta.version.clone(),
+        };
+        let mut bytes = Vec::with_capacity(size);
+        let mut stream = response.into_stream();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(provider)?;
+            if chunk.len() > size.saturating_sub(bytes.len()) {
+                return Err(invalid("S3 response exceeds its declared byte length"));
             }
-            let size = response.meta.size as usize;
-            let version = UpdateVersion {
-                e_tag: response.meta.e_tag.clone(),
-                version: response.meta.version.clone(),
-            };
-            let mut bytes = Vec::with_capacity(size);
-            let mut stream = response.into_stream();
-            while let Some(chunk) = stream.next().await {
-                let chunk = chunk.map_err(provider)?;
-                if chunk.len() > size.saturating_sub(bytes.len()) {
-                    return Err(invalid("S3 response exceeds its declared byte length"));
-                }
-                bytes.extend_from_slice(&chunk);
-            }
-            if bytes.len() != size {
-                return Err(invalid("S3 response is shorter than declared"));
-            }
-            Ok(Some(ObjectData { bytes, version }))
-        })
+            bytes.extend_from_slice(&chunk);
+        }
+        if bytes.len() != size {
+            return Err(invalid("S3 response is shorter than declared"));
+        }
+        Ok(Some(ObjectData { bytes, version }))
     }
 
     fn put(&self, key: &Key, value: Vec<u8>, mode: PutMode) -> io::Result<()> {
-        self.runtime
-            .block_on(self.store.put_opts(
+        self.runtime.block_on(self.put_async(key, value, mode))
+    }
+
+    async fn put_async(&self, key: &Key, value: Vec<u8>, mode: PutMode) -> io::Result<()> {
+        self.store
+            .put_opts(
                 key,
                 value.into(),
                 PutOptions {
                     mode,
                     ..Default::default()
                 },
-            ))
+            )
+            .await
             .map(|_| ())
             .map_err(provider)
+    }
+
+    fn confirm_batch(
+        &self,
+        batch: Vec<(Key, Vec<u8>)>,
+        reconcile: bool,
+    ) -> io::Result<(usize, u64)> {
+        let outcomes = self.runtime.block_on(futures_util::future::join_all(
+            batch.into_iter().map(|(key, value)| async move {
+                let limit = value.len();
+                match self.get_async(&key, limit).await? {
+                    Some(data) if data.bytes == value => return Ok((0, 0)),
+                    Some(_) => return Err(invalid("existing S3 immutable object does not match the local content identity")),
+                    None if reconcile => return Err(invalid("S3 head references a missing object")),
+                    None => {}
+                }
+                let transferred = match self.put_async(&key, value.clone(), PutMode::Create).await {
+                    Ok(()) => (1, limit as u64),
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => (0, 0),
+                    Err(e) => return Err(e),
+                };
+                let uploaded = self.get_async(&key, limit).await?
+                    .ok_or_else(|| invalid("S3 immutable object could not be confirmed"))?;
+                if uploaded.bytes != value {
+                    return Err(invalid("S3 immutable object did not round-trip exactly"));
+                }
+                Ok(transferred)
+            })
+        ));
+        let (mut objects, mut bytes) = (0, 0);
+        for outcome in outcomes {
+            let (written, length) = outcome?;
+            objects += written;
+            bytes += length;
+        }
+        Ok((objects, bytes))
     }
 
     fn require_conditional_puts(&self) -> io::Result<()> {
@@ -381,40 +426,31 @@ impl S3Remote {
         let mut bytes = 0;
         let mut transferred = 0;
         let mut transferred_bytes = 0;
+        let mut batch = Vec::with_capacity(PUSH_BATCH_OBJECTS);
+        let mut batch_bytes = 0;
+        let reconcile = expected == Some(head);
         for (&id, &kind) in &closure {
             let local = encode_object(repo, id, kind)?;
             budget(&mut bytes, local.len())?;
-            let key = self.transport.key(&format!("objects/{id}"))?;
-            let existing = self.transport.get(&key, MAX_OBJECT)?;
-            match existing {
-                Some(data) if data.bytes == local => {}
-                Some(_) => {
-                    return Err(invalid(
-                        "existing S3 immutable object does not match the local content identity",
-                    ));
-                }
-                None if expected == Some(head) => {
-                    return Err(invalid("S3 head references a missing object"));
-                }
-                None => {
-                    let write = self.transport.put(&key, local.clone(), PutMode::Create);
-                    match write {
-                        Ok(()) => {
-                            transferred += 1;
-                            transferred_bytes += local.len() as u64;
-                        }
-                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
-                        Err(e) => return Err(e),
-                    }
-                    let uploaded = self
-                        .transport
-                        .get(&key, MAX_OBJECT)?
-                        .ok_or_else(|| invalid("S3 immutable object could not be confirmed"))?;
-                    if uploaded.bytes != local {
-                        return Err(invalid("S3 immutable object did not round-trip exactly"));
-                    }
-                }
+            if !batch.is_empty()
+                && (batch.len() == PUSH_BATCH_OBJECTS
+                    || batch_bytes + local.len() > PUSH_BATCH_BYTES)
+            {
+                let (objects, payload) = self
+                    .transport
+                    .confirm_batch(std::mem::take(&mut batch), reconcile)?;
+                transferred += objects;
+                transferred_bytes += payload;
+                batch_bytes = 0;
             }
+            batch_bytes += local.len();
+            let key = self.transport.key(&format!("objects/{id}"))?;
+            batch.push((key, local));
+        }
+        if !batch.is_empty() {
+            let (objects, payload) = self.transport.confirm_batch(batch, reconcile)?;
+            transferred += objects;
+            transferred_bytes += payload;
         }
         if expected != Some(head) {
             let key = self.transport.key(&format!("refs/{}", branch.as_str()))?;
@@ -1061,5 +1097,62 @@ mod tests {
         );
         let winner = remote.branches().unwrap()[0].1;
         assert!(winner == left || winner == right);
+    }
+
+    #[test]
+    #[ignore = "timing against an isolated real S3 fixture"]
+    fn compare_confirmation_batch_widths() {
+        let endpoint = std::env::var("RAVEL_S3_TEST_ENDPOINT").unwrap();
+        let bucket = std::env::var("RAVEL_S3_TEST_BUCKET").unwrap();
+        let prefix = format!("ravel-batch-timing/{}", Uuid::new_v4());
+        let remote = S3Remote::initialize(&S3Config {
+            endpoint: &endpoint,
+            bucket: &bucket,
+            region: "us-east-1",
+            prefix: &prefix,
+        })
+        .unwrap();
+        let transport = &remote.transport;
+        let count = 192usize;
+        println!("round,batch_width,objects,object_bytes,create_confirm_us,warm_confirm_us");
+        for round in 0..3 {
+            for width in if round % 2 == 0 {
+                [1, PUSH_BATCH_OBJECTS]
+            } else {
+                [PUSH_BATCH_OBJECTS, 1]
+            } {
+                let workload = |reconcile| {
+                    let start = std::time::Instant::now();
+                    let mut total = (0, 0);
+                    for first in (0..count).step_by(width) {
+                        let batch: Vec<_> = (first..(first + width).min(count))
+                            .map(|index| {
+                                let key = transport
+                                    .key(&format!("measure/{round}/{width}/{index}"))
+                                    .unwrap();
+                                let mut payload = vec![0x5a; 4096];
+                                payload[..8].copy_from_slice(&(index as u64).to_le_bytes());
+                                (key, payload)
+                            })
+                            .collect();
+                        let result = transport.confirm_batch(batch, reconcile).unwrap();
+                        total.0 += result.0;
+                        total.1 += result.1;
+                    }
+                    assert_eq!(
+                        total,
+                        if reconcile {
+                            (0, 0)
+                        } else {
+                            (count, count as u64 * 4096)
+                        }
+                    );
+                    start.elapsed().as_micros()
+                };
+                let create = workload(false);
+                let warm = workload(true);
+                println!("{round},{width},{count},4096,{create},{warm}");
+            }
+        }
     }
 }

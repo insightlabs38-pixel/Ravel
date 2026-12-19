@@ -214,3 +214,84 @@ fn actual_endpoint_round_trips_and_proves_conditional_ref_updates() {
     assert_eq!(fs::read(old.join("app/data")).unwrap(), b"older");
     assert_eq!(fs::read(new.join("app/data")).unwrap(), b"newer");
 }
+
+#[test]
+#[ignore = "requires an isolated S3-compatible fixture bucket"]
+fn wide_push_round_trips_multiple_batches_and_exact_incremental_content() {
+    let endpoint = std::env::var("RAVEL_S3_TEST_ENDPOINT").unwrap();
+    let bucket = std::env::var("RAVEL_S3_TEST_BUCKET").unwrap();
+    let prefix = format!("ravel-wide-qualification/{}", uuid::Uuid::new_v4());
+    let remote = S3Remote::initialize(&S3Config {
+        endpoint: &endpoint,
+        bucket: &bucket,
+        region: "us-east-1",
+        prefix: &prefix,
+    })
+    .unwrap();
+    let fixture = tempfile::tempdir().unwrap();
+    let work = fixture.path().join("work");
+    fs::create_dir(&work).unwrap();
+    let repo = Repository::initialize(&work).unwrap();
+    let branch = "main".parse().unwrap();
+    let author = || Identity {
+        name: b"A".to_vec(),
+        email: b"a@example.test".to_vec(),
+        seconds: 1,
+        offset_minutes: 0,
+    };
+    let paths: Vec<String> = (0..49).map(|i| format!("item-{i:03}")).collect();
+    for (i, path) in paths.iter().enumerate() {
+        fs::write(work.join(path), format!("wide object {i}")).unwrap();
+    }
+    repo.stage_files(paths.iter().map(|path| path.parse().unwrap()).collect())
+        .unwrap();
+    let base = repo
+        .commit_staged(&branch, author(), b"wide".to_vec())
+        .unwrap();
+    assert_eq!(
+        remote
+            .push(&repo, &Revision::Current, &branch, None)
+            .unwrap()
+            .objects,
+        51
+    );
+    assert_eq!(
+        remote
+            .push(&repo, &Revision::Current, &branch, Some(base))
+            .unwrap()
+            .objects,
+        0
+    );
+
+    for (i, path) in paths.iter().take(25).enumerate() {
+        fs::write(work.join(path), format!("new object {i}")).unwrap();
+    }
+    repo.stage_files(
+        paths
+            .iter()
+            .take(25)
+            .map(|path| path.parse().unwrap())
+            .collect(),
+    )
+    .unwrap();
+    let head = repo
+        .commit_staged(&branch, author(), b"incremental".to_vec())
+        .unwrap();
+    assert_eq!(
+        remote
+            .push(&repo, &Revision::Current, &branch, Some(base))
+            .unwrap()
+            .objects,
+        27
+    );
+    assert_eq!(remote.branches().unwrap(), [(branch.clone(), head)]);
+    let restored = fixture.path().join("restore");
+    remote.clone_to(&branch, &restored).unwrap();
+    for path in &paths {
+        assert_eq!(
+            fs::read(restored.join(path)).unwrap(),
+            fs::read(work.join(path)).unwrap()
+        );
+    }
+    Repository::open(&restored).unwrap().verify(true).unwrap();
+}
