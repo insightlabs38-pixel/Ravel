@@ -33,6 +33,7 @@ on:
       - 'tests/status.rs'
       - 'tests/index.rs'
       - 'tests/checkout_portable.rs'
+      - 'scripts/windows-anchored-rename-probe.py'
       - 'src/merge.rs'
       - 'src/changes/**'
       - 'tests/change_split.rs'
@@ -85,6 +86,9 @@ jobs:
       - name: Verify hosted OCI provider availability
         if: matrix.platform == 'ubuntu-24.04'
         run: docker version --format '{{.Server.Version}}'
+      - name: Record Windows anchored directory rename evidence
+        if: matrix.platform == 'windows-2022'
+        run: python scripts/windows-anchored-rename-probe.py
       - run: rustup toolchain install 1.85.1 --profile minimal
       - run: cargo +1.85.1 test --locked --workspace
       - name: Verify native Windows offline signed output restore
