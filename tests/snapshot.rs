@@ -2730,3 +2730,44 @@ fn project_path_selection_never_reuses_a_proof_from_a_different_historical_bindi
         .is_err()
     );
 }
+
+#[test]
+fn native_verification_checks_every_repeated_pin_against_its_exact_tree() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path();
+    let app = Repository::initialize(&directory(root, "repo")).unwrap();
+    let first = native(&app, b"retained first");
+    let second = native(&app, b"unrelated tree");
+    let project = Project::initialize(&directory(root, "project"), "project").unwrap();
+    add(&project, &app, "app");
+    let main = "main".parse().unwrap();
+    let pins = BTreeMap::from([("app".into(), Revision::Commit(first))]);
+    let mut head = None;
+    for _ in 0..8 {
+        let pending = project.prepare_snapshot(&main, head, &pins).unwrap();
+        head = Some(project.resume_snapshot(pending.operation).unwrap().id);
+    }
+    assert_eq!(app.verify(true).unwrap().project_pins, 8);
+    let wrong_tree = app
+        .inspect_revision(&Revision::Commit(second))
+        .unwrap()
+        .commit
+        .root;
+    let db = rusqlite::Connection::open(app.info().root.join(".ravel/state.sqlite")).unwrap();
+    assert_eq!(
+        db.execute(
+            "UPDATE project_pins SET tree_id=unhex(?1) WHERE operation=(SELECT max(operation) FROM project_pins)",
+            [wrong_tree.to_string()],
+        ).unwrap(),
+        1
+    );
+    for deep in [false, true] {
+        let failure = app.verify(deep).unwrap_err();
+        assert!(
+            failure
+                .to_string()
+                .contains("a retained Project pin has an inconsistent tree")
+        );
+    }
+    assert_eq!(app.read_branch(&main).unwrap(), Some(second));
+}

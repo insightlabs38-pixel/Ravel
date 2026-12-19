@@ -86,6 +86,8 @@
 
 - Selected-component S3 clones now index the checked descriptor once. The 384-Snapshot real Git-derived repeat used **25.08→18.23 ms** CPU in all eight pairs; complete Project restore remains unchanged. [Evidence](subsystems/exchange/S3_REMOTE.md#checked-inventory-for-a-selected-component).
 
+- Native verification reuses checked Commit trees within one invocation when Project pins repeat. On the 384-pin real history, deep CPU **29.73→21.52 ms** in all eight repeat pairs; every pin and native object still checked. [Proof](research/storage/REPEATED_PIN_VERIFY.md).
+
 ## Next
 
 - Continue original storage and portability work. No reclamation or public release is authorized. The 256 KiB S3 output-buffer prototype was held; optional warm packaging reproduced both known private archives byte-for-byte.

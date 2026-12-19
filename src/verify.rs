@@ -312,6 +312,10 @@ impl Repository {
         }
         let mut project_pins = 0;
         if version >= 11 {
+            // Only this repository's current verification may reuse the
+            // exact Commit/tree proof. Still check every retained row.
+            const REPEATED_PIN_LIMIT: usize = 256;
+            let mut checked_trees = HashMap::new();
             let mut q = tx
                 .prepare("SELECT commit_id,tree_id FROM project_pins")
                 .map_err(sql_error)?;
@@ -323,7 +327,16 @@ impl Repository {
                 }
                 let commit = decode_id(row.get(0).map_err(sql_error)?)?;
                 let tree = decode_id(row.get(1).map_err(sql_error)?)?;
-                if crate::history::load_commit(self, commit)?.root != tree {
+                let actual = if let Some(&known) = checked_trees.get(&commit) {
+                    known
+                } else {
+                    let root = crate::history::load_commit(self, commit)?.root;
+                    if checked_trees.len() < REPEATED_PIN_LIMIT {
+                        checked_trees.insert(commit, root);
+                    }
+                    root
+                };
+                if actual != tree {
                     return Err(invalid("a retained Project pin has an inconsistent tree"));
                 }
                 root(&mut roots, Kind::Commit, commit)?;
