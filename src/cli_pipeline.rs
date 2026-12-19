@@ -40,6 +40,9 @@ pub(super) enum PipelineCommand {
         /// Reuse verified outputs only for an explicitly deterministic single OCI task.
         #[arg(long, requires = "docker", conflicts_with_all = ["focus_from", "proposal"])]
         reuse: bool,
+        /// Start a fresh full Run from the exact inputs of a failed, interrupted or cancelled Run.
+        #[arg(long, conflicts_with_all = ["focus_from", "proposal", "reuse"])]
+        retry_of: Option<Uuid>,
     },
     /// Inspect a durable Run and its attempts.
     Status {
@@ -198,6 +201,7 @@ impl Source {
         docker: bool,
         impact: Option<&ravel::impact::Impact>,
         reuse: bool,
+        retry_of: Option<Uuid>,
     ) -> io::Result<RunReceipt> {
         if docker != plan.definition.uses_oci() {
             return Err(bad(
@@ -216,7 +220,9 @@ impl Source {
                     .map(|_| ()),
             },
         };
-        if reuse {
+        if let Some(prior) = retry_of {
+            store.retry_full_run(plan, prior, docker, materialize)
+        } else if reuse {
             store.run_cached_docker(plan, materialize)
         } else if let Some(impact) = impact {
             store.run_focused(plan, impact, docker, materialize)
@@ -285,6 +291,7 @@ pub(super) fn run(cli: &crate::Cli, c: &PipelineCommand) -> io::Result<()> {
             docker,
             focus_from,
             reuse,
+            retry_of,
         } => {
             if !trusted_host && !docker {
                 return Err(bad(
@@ -300,8 +307,14 @@ pub(super) fn run(cli: &crate::Cli, c: &PipelineCommand) -> io::Result<()> {
                     .as_deref()
                     .map(|base| context.impact(source, base, Some(plan.history)))
                     .transpose()?;
-                let receipt =
-                    context.run(&plan, source.proposal, *docker, impact.as_ref(), *reuse)?;
+                let receipt = context.run(
+                    &plan,
+                    source.proposal,
+                    *docker,
+                    impact.as_ref(),
+                    *reuse,
+                    *retry_of,
+                )?;
                 print(cli, &receipt)?;
                 if receipt.state != "succeeded" {
                     return Err(io::Error::other(format!(
@@ -313,7 +326,7 @@ pub(super) fn run(cli: &crate::Cli, c: &PipelineCommand) -> io::Result<()> {
             }
             #[cfg(not(unix))]
             {
-                let _ = (source, docker, focus_from, reuse);
+                let _ = (source, docker, focus_from, reuse, retry_of);
                 Err(io::Error::new(
                     io::ErrorKind::Unsupported,
                     "pipeline execution is not qualified on this platform",
@@ -469,6 +482,9 @@ fn print(cli: &crate::Cli, receipt: &RunReceipt) -> io::Result<()> {
             "focused coverage"
         };
         writeln!(out, "Run {}: {} ({coverage})", receipt.id, receipt.state)?;
+        if let Some(prior) = receipt.retry_of {
+            writeln!(out, "  Retry of {prior}")?;
+        }
         for a in &receipt.attempts {
             writeln!(out, "  {}: {}", a.task, a.state)?;
         }

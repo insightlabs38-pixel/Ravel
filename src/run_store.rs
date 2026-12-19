@@ -30,6 +30,8 @@ pub struct RunReceipt {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cache_of: Option<Uuid>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub retry_of: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub impact: Option<serde_json::Value>,
     pub attempts: Vec<AttemptReceipt>,
 }
@@ -84,24 +86,32 @@ impl RunStore {
                 tx.execute_batch("ALTER TABLE runs ADD COLUMN impact TEXT; PRAGMA user_version=3;")
                     .map_err(sql_error)?;
             }
-            if version(&tx)? != 3 {
+            if version(&tx)? == 3 {
+                tx.execute_batch(
+                    "ALTER TABLE runs ADD COLUMN retry_of TEXT REFERENCES runs(id);
+                    PRAGMA user_version=4;",
+                )
+                .map_err(sql_error)?;
+            }
+            if version(&tx)? != 4 {
                 return Err(invalid("unknown runtime schema"));
             }
             tx.commit().map_err(sql_error)?;
         }
-        if !matches!(version(&database(&store.root, false)?)?, 1..=3) {
+        if !matches!(version(&database(&store.root, false)?)?, 1..=4) {
             return Err(invalid("unknown runtime schema"));
         }
         Ok(store)
     }
     pub fn record(&self, plan: &PipelinePlan) -> io::Result<Uuid> {
-        self.record_with_impact(plan, None)
+        self.record_execution(plan, None, None)
     }
 
-    pub(crate) fn record_with_impact(
+    pub(crate) fn record_execution(
         &self,
         plan: &PipelinePlan,
         impact: Option<&Impact>,
+        retry_of: Option<Uuid>,
     ) -> io::Result<Uuid> {
         if plan.definition.identity()? != plan.pipeline || plan.definition.order()? != plan.order {
             return Err(invalid("Run plan does not match its pipeline identity"));
@@ -115,6 +125,31 @@ impl RunStore {
         let tx = c
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql_error)?;
+        if let Some(prior) = retry_of {
+            if impact.is_some() {
+                return Err(invalid("cannot combine retry and focused coverage"));
+            }
+            let eligible: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM runs WHERE id=?1
+                    AND history=?2 AND content=?3 AND pipeline=?4 AND config=?5
+                    AND state IN ('failed','interrupted','cancelled') AND impact IS NULL)",
+                    params![
+                        prior.to_string(),
+                        &plan.history.0[..],
+                        &plan.content.0[..],
+                        &plan.pipeline.0[..],
+                        &plan.config.0[..]
+                    ],
+                    |r| r.get(0),
+                )
+                .map_err(sql_error)?;
+            if !eligible {
+                return Err(invalid(
+                    "retry requires an unsuccessful terminal full Run with exact pinned inputs",
+                ));
+            }
+        }
         tx.execute(
             "INSERT INTO runs(id,history,content,pipeline,config,definition,state,created_seconds) VALUES(?1,?2,?3,?4,?5,?6,'planned',unixepoch())",
             params![
@@ -134,6 +169,13 @@ impl RunStore {
             )
             .map_err(sql_error)?;
         }
+        if let Some(prior) = retry_of {
+            tx.execute(
+                "UPDATE runs SET retry_of=?1 WHERE id=?2",
+                params![prior.to_string(), id.to_string()],
+            )
+            .map_err(sql_error)?;
+        }
         crate::deployment_follow::ensure_run_sequence(&tx)?;
         tx.execute("INSERT INTO ordered_runs(run) VALUES(?1)", [id.to_string()])
             .map_err(sql_error)?;
@@ -150,12 +192,14 @@ impl RunStore {
     pub fn receipt(&self, id: Uuid) -> io::Result<RunReceipt> {
         let mut c = self.connection()?;
         let tx = c.transaction().map_err(sql_error)?;
-        let query = if version(&tx)? >= 3 {
-            "SELECT history,content,pipeline,config,state,impact FROM runs WHERE id=?1"
-        } else {
-            "SELECT history,content,pipeline,config,state,NULL FROM runs WHERE id=?1"
+        let query = match version(&tx)? {
+            4 => {
+                "SELECT history,content,pipeline,config,state,impact,retry_of FROM runs WHERE id=?1"
+            }
+            3 => "SELECT history,content,pipeline,config,state,impact,NULL FROM runs WHERE id=?1",
+            _ => "SELECT history,content,pipeline,config,state,NULL,NULL FROM runs WHERE id=?1",
         };
-        let (history, content, pipeline, config, state, impact) = tx
+        let (history, content, pipeline, config, state, impact, retry_of) = tx
             .query_row(query, [id.to_string()], |r| {
                 Ok((
                     r.get::<_, Vec<u8>>(0)?,
@@ -164,6 +208,7 @@ impl RunStore {
                     r.get::<_, Vec<u8>>(3)?,
                     r.get::<_, String>(4)?,
                     r.get::<_, Option<String>>(5)?,
+                    r.get::<_, Option<String>>(6)?,
                 ))
             })
             .optional()
@@ -217,6 +262,9 @@ impl RunStore {
             state,
             full_coverage: coverage.is_none(),
             cache_of,
+            retry_of: retry_of
+                .map(|id| id.parse::<Uuid>().map_err(io::Error::other))
+                .transpose()?,
             impact: if cache_of.is_some() { None } else { coverage },
             attempts,
         })

@@ -36,7 +36,7 @@ impl RunStore {
                 "OCI tasks cannot run on the host",
             ));
         }
-        self.run_tasks(plan, None, materialize)
+        self.run_tasks(plan, None, None, materialize)
     }
 
     pub fn run_local_docker(
@@ -50,7 +50,23 @@ impl RunStore {
                 "Docker mode requires a pinned image in every task",
             ));
         }
-        self.run_tasks(plan, None, materialize)
+        self.run_tasks(plan, None, None, materialize)
+    }
+
+    pub fn retry_full_run(
+        &self,
+        plan: &PipelinePlan,
+        prior: Uuid,
+        local_docker: bool,
+        materialize: impl FnOnce(&Path) -> io::Result<()>,
+    ) -> io::Result<RunReceipt> {
+        if local_docker != plan.definition.uses_oci() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "retry provider must match the pinned pipeline",
+            ));
+        }
+        self.run_tasks(plan, None, Some(prior), materialize)
     }
 
     pub fn run_focused(
@@ -94,16 +110,17 @@ impl RunStore {
                 "focused Run selection omits required tasks",
             ));
         }
-        self.run_tasks(plan, Some(impact), materialize)
+        self.run_tasks(plan, Some(impact), None, materialize)
     }
 
     fn run_tasks(
         &self,
         plan: &PipelinePlan,
         impact: Option<&Impact>,
+        retry_of: Option<Uuid>,
         materialize: impl FnOnce(&Path) -> io::Result<()>,
     ) -> io::Result<RunReceipt> {
-        let id = self.record_with_impact(plan, impact)?;
+        let id = self.record_execution(plan, impact, retry_of)?;
         let run = self.root().join(id.to_string());
         fs::create_dir(&run)?;
         let lock = fs::OpenOptions::new()

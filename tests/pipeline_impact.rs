@@ -320,7 +320,11 @@ fn schema_two_runs_reopen_and_migrate_without_reclassifying_old_receipts() {
     let id = runtime.record(&plan).unwrap();
     let database = rusqlite::Connection::open(runtime.root().join("state.sqlite")).unwrap();
     database
-        .execute_batch("ALTER TABLE runs DROP COLUMN impact; PRAGMA user_version=2;")
+        .execute_batch(
+            "ALTER TABLE runs DROP COLUMN retry_of;
+             ALTER TABLE runs DROP COLUMN impact;
+             PRAGMA user_version=2;",
+        )
         .unwrap();
     drop(database);
 
@@ -332,6 +336,7 @@ fn schema_two_runs_reopen_and_migrate_without_reclassifying_old_receipts() {
         let receipt = reopened.receipt(old).unwrap();
         assert!(receipt.full_coverage);
         assert!(receipt.impact.is_none());
+        assert!(receipt.retry_of.is_none());
         assert_eq!(receipt.history, plan.history.to_string());
         assert_eq!(receipt.state, "planned");
     }

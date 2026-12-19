@@ -121,6 +121,65 @@ fn trusted_host_records_pinned_attempts_and_blocks_failed_dependencies() {
             .unwrap(),
         receipt
     );
+    let legacy = rusqlite::Connection::open(root.join(".ravel/runtime/state.sqlite")).unwrap();
+    legacy
+        .execute_batch("ALTER TABLE runs DROP COLUMN retry_of; PRAGMA user_version=3;")
+        .unwrap();
+    drop(legacy);
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&cli(&["pipeline", "status", run]).stdout)
+            .unwrap(),
+        receipt
+    );
+
+    let retry = |rev: &str| {
+        cli(&[
+            "pipeline",
+            "run",
+            "pipeline.toml",
+            "--trusted-host",
+            "--from",
+            rev,
+            "--retry-of",
+            run,
+        ])
+    };
+    repo.stage_files(vec!["data".parse().unwrap()]).unwrap();
+    let other = repo
+        .commit_staged(
+            &"main".parse().unwrap(),
+            Identity {
+                name: b"A".to_vec(),
+                email: b"a@example.test".to_vec(),
+                seconds: 2,
+                offset_minutes: 0,
+            },
+            b"another revision".to_vec(),
+        )
+        .unwrap();
+    let wrong = retry(&other.to_string());
+    assert!(!wrong.status.success());
+    assert!(String::from_utf8_lossy(&wrong.stderr).contains("exact pinned inputs"));
+    let listed = cli(&["pipeline", "list"]);
+    let as_json =
+        |r: &std::process::Output| serde_json::from_slice::<serde_json::Value>(&r.stdout).unwrap();
+    assert_eq!(as_json(&listed)["runs"].as_array().unwrap().len(), 1);
+
+    let repeated = retry(&id.to_string());
+    assert!(!repeated.status.success());
+    let latest = as_json(&repeated);
+    let new = latest["run"]["id"].as_str().unwrap();
+    assert_ne!(new, run);
+    assert_eq!(latest["run"]["retry_of"], run);
+    assert_eq!(latest["run"]["history"], id.to_string());
+    assert_eq!(latest["run"]["state"], "failed");
+    assert_eq!(latest["run"]["full_coverage"], true);
+    assert_eq!(as_json(&cli(&["pipeline", "status", new])), latest);
+    assert_eq!(as_json(&cli(&["pipeline", "status", run])), receipt);
+    assert_eq!(
+        fs::read(root.join(".ravel/runtime").join(new).join("0.stdout")).unwrap(),
+        b"pinned bytes"
+    );
 }
 
 #[cfg(unix)]
