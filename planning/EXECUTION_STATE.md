@@ -346,3 +346,5 @@
 
 - Exact 27de807 clean full gate passed 211 tests with 33 separate provider/measurement ignores and the expanded protected CI/Git/serving/exact thin-backup restore demonstration.
 - C06 read-only `--stat` uses a short edit-distance probe before filling the legacy bounded matrix, returning exact counts when possible and using the original matrix on dense refusals. Eight optimized 720-line pairs measured sparse stats 547→64 µs median and dense control 585.5→582.5 µs. Exact counts matched both, and the production diff/Change Set, dense fallback, and strict lint passed.
+
+- S16/I15 pack and bundle emission frames each Blob from one checked loose-file handle instead of opening again after reading its length. Existing payload digest, exact EOF, budget, staging and no-clobber checks remain. Eight optimized ext4 A/B pairs were exact and faster in both strata: 4,096 × 1 KiB records 46.08→34.06 ms, 128 × 64 KiB 5.50→5.05 ms. Wire encoding, targeted pack/bundle/Snapshot, corrupt/trailing bytes and strict lint passed. Portable provider recheck requested.

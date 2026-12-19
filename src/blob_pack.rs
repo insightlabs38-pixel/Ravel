@@ -89,19 +89,12 @@ impl BlobPack {
             let mut next = PREFIX;
             let mut entries = Vec::with_capacity(ids.len());
             for id in ids {
-                let len = pool.blob_length(id)?;
-                entries.push(Entry { id, offset: next });
-                next = record_end(next, len)?;
-                writer.write_all(&id.0)?;
-                writer.write_all(&len.to_le_bytes())?;
-                let mut output = BlobOutput {
-                    writer: &mut writer,
-                    remaining: len,
-                };
-                pool.copy_blob(id, &mut output)?;
-                if output.remaining != 0 {
-                    return invalid("loose Blob length changed during packing");
-                }
+                pool.copy_framed_blob(id, &mut writer, |len, out| {
+                    entries.push(Entry { id, offset: next });
+                    next = record_end(next, len)?;
+                    out.write_all(&id.0)?;
+                    out.write_all(&len.to_le_bytes())
+                })?;
             }
             let mut index_digest = index_hasher();
             for entry in entries {
@@ -427,26 +420,6 @@ impl BlobPack {
             return invalid("Blob pack header does not match its index");
         }
         Ok((id, len))
-    }
-}
-
-struct BlobOutput<'a, W> {
-    writer: &'a mut W,
-    remaining: u64,
-}
-
-impl<W: Write> Write for BlobOutput<'_, W> {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        if bytes.len() as u64 > self.remaining {
-            return invalid("loose Blob length changed during packing");
-        }
-        let n = self.writer.write(bytes)?;
-        self.remaining -= n as u64;
-        Ok(n)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.writer.flush()
     }
 }
 

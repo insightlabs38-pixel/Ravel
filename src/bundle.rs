@@ -234,10 +234,10 @@ pub(crate) fn write_records(
 ) -> io::Result<()> {
     for (id, kind) in objects {
         if *kind == Kind::Blob {
-            let len = repo.pool().blob_length(*id)?;
-            add_budget(total, len)?;
-            record(output, *id, *kind, len)?;
-            repo.pool().copy_blob(*id, &mut *output)?;
+            repo.pool().copy_framed_blob(*id, output, |len, output| {
+                add_budget(total, len)?;
+                record(output, *id, *kind, len)
+            })?;
         } else {
             let bytes = repo
                 .pool()

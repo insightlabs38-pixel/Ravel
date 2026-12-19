@@ -203,6 +203,20 @@ impl LoosePool {
         verify_blob_bytes(&mut self.open_object(id)?, id, Some(len), &mut dst)
     }
 
+    /// Examine the envelope, emit an enclosing record header, and stream
+    /// verified Blob bytes from the same open file. Output is provisional.
+    pub(crate) fn copy_framed_blob<W: Write>(
+        &self,
+        id: ObjectId,
+        dst: &mut W,
+        prefix: impl FnOnce(u64, &mut W) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let mut file = self.open_object(id)?;
+        let (_, decoded, _) = envelope(&mut file, Kind::Blob, MAX_BLOB)?;
+        prefix(decoded, dst)?;
+        verify_blob_body(&mut file, id, decoded, dst)
+    }
+
     fn publish(&self, staging: NamedTempFile, id: ObjectId, kind: Kind) -> io::Result<()> {
         let (shard, path) = self.location(id);
         self.publish_at(staging, id, kind, &shard, &path)
@@ -313,6 +327,15 @@ fn verify_blob_bytes(
     if length.is_some_and(|want| want != decoded) {
         return invalid("Blob length does not match its declared size");
     }
+    verify_blob_body(file, expected, decoded, dst)
+}
+
+fn verify_blob_body(
+    file: &mut File,
+    expected: ObjectId,
+    decoded: u64,
+    dst: &mut impl Write,
+) -> io::Result<()> {
     if copy_hashed(file, dst, decoded)? != expected {
         return invalid("blob bytes do not match their object identity");
     }
@@ -451,5 +474,103 @@ mod expected_publication_tests {
         assert!(!pool.location(true_id).1.exists());
         assert_eq!(pool.put_metadata_expected(&tree, true_id).unwrap(), true_id);
         assert_eq!(pool.get_metadata(true_id, Kind::Tree).unwrap(), tree);
+    }
+}
+
+#[cfg(test)]
+mod framed_blob_tests {
+    use super::*;
+    use crate::bundle::HashWriter;
+    use std::{hint::black_box, time::Instant};
+
+    #[test]
+    fn frame_length_and_verified_payload_match_reference_and_corruption_refuses() {
+        let temp = tempfile::tempdir().unwrap();
+        let pool = LoosePool::open(temp.path()).unwrap();
+        for bytes in [Vec::new(), vec![0x21; 4096], vec![0x54; 90_000]] {
+            let id = pool.put_blob(bytes.as_slice(), bytes.len() as u64).unwrap();
+            let mut stock = pool.blob_length(id).unwrap().to_le_bytes().to_vec();
+            pool.copy_blob(id, &mut stock).unwrap();
+            let mut framed = Vec::new();
+            pool.copy_framed_blob(id, &mut framed, |len, out| {
+                out.write_all(&len.to_le_bytes())
+            })
+            .unwrap();
+            assert_eq!(framed, stock);
+        }
+        let id = pool.put_blob(b"body".as_slice(), 4).unwrap();
+        let path = pool.location(id).1;
+        let source = fs::read(&path).unwrap();
+        let mut corrupt = source.clone();
+        *corrupt.last_mut().unwrap() ^= 1;
+        fs::write(&path, corrupt).unwrap();
+        let candidate = pool
+            .copy_framed_blob(id, &mut io::sink(), |_, _| Ok(()))
+            .unwrap_err();
+        let stock = pool.copy_blob(id, io::sink()).unwrap_err();
+        assert_eq!(candidate.to_string(), stock.to_string());
+
+        fs::write(&path, source).unwrap();
+        // A writer that grows the exact already opened file after the prefix
+        // cannot make the declared shorter payload succeed.
+        let candidate = pool
+            .copy_framed_blob(id, &mut io::sink(), |_, _| {
+                fs::OpenOptions::new()
+                    .append(true)
+                    .open(&path)?
+                    .write_all(b"trailing")
+            })
+            .unwrap_err();
+        assert!(candidate.to_string().contains("trailing"));
+    }
+
+    #[test]
+    #[ignore = "warm framed loose Blob A/B physical measurement"]
+    fn framed_blob_copy_comparison() {
+        let path = std::env::var_os("RAVEL_FRAME_BENCH_DIR").expect("explicit benchmark directory");
+        let temporary = tempfile::tempdir_in(path).unwrap();
+        let pool = LoosePool::open(temporary.path()).unwrap();
+        for (count, size) in [(4096u32, 1024usize), (128, 65_536)] {
+            let mut data = vec![0x83; size];
+            let mut ids = Vec::new();
+            for n in 0..count {
+                data[..4].copy_from_slice(&n.to_le_bytes());
+                ids.push(pool.put_blob(data.as_slice(), data.len() as u64).unwrap());
+            }
+            ids.sort_unstable();
+            let copy = |stock| {
+                let mut out = HashWriter::new(io::sink());
+                for &id in black_box(&ids) {
+                    if stock {
+                        let len = pool.blob_length(id).unwrap();
+                        out.write_all(&len.to_le_bytes()).unwrap();
+                        pool.copy_blob(id, &mut out).unwrap();
+                    } else {
+                        pool.copy_framed_blob(id, &mut out, |len, out| {
+                            out.write_all(&len.to_le_bytes())
+                        })
+                        .unwrap();
+                    }
+                }
+                out.hash.finalize()
+            };
+            let expected = copy(true);
+            for n in 0..8 {
+                let time = |stock| {
+                    let start = Instant::now();
+                    let digest = black_box(copy(stock));
+                    let elapsed = start.elapsed().as_micros();
+                    assert_eq!(digest, expected);
+                    elapsed
+                };
+                let (a, b) = if n % 2 == 0 {
+                    (time(true), time(false))
+                } else {
+                    let b = time(false);
+                    (time(true), b)
+                };
+                println!("{count},{size},{n},{a},{b}");
+            }
+        }
     }
 }
