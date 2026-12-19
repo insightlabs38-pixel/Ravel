@@ -9,6 +9,7 @@ ulimit -s 1024
 "$binary" completion bash >/dev/null
 "$binary" pack verify --help >/dev/null
 "$binary" change split --help >/dev/null
+"$binary" change hunks --help >/dev/null
 "$binary" patch create --help >/dev/null
 "$binary" patch stage --help >/dev/null
 "$binary" project snapshot diff --help >/dev/null

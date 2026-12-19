@@ -414,3 +414,136 @@ fn changes_can_combine_separate_hunks_in_one_file_without_touching_the_workspace
     );
     opened.verify(true).unwrap();
 }
+
+#[test]
+fn frozen_hunks_partition_one_file_and_recombine_without_touching_local_state() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let repo = Repository::initialize(root).unwrap();
+    let main = "main".parse().unwrap();
+    let base_bytes = b"north\nstable middle\nsouth\nstable tail\nlast-no-newline";
+    let target = b"NORTH\nstable middle\nsouth\nstable tail\nlast-edited";
+    let path = "text".parse().unwrap();
+    fs::write(root.join("text"), base_bytes).unwrap();
+    repo.stage_files(vec![path]).unwrap();
+    let base = repo
+        .commit_staged(&main, person(), b"base".to_vec())
+        .unwrap();
+    let origin = repo
+        .create_change("mixed-hunks", "one file and a note", &Revision::Current)
+        .unwrap();
+    let capture = |body: &[u8], expected| {
+        fs::write(root.join("text"), body).unwrap();
+        repo.revise_change(
+            "mixed-hunks",
+            RevisionCapture {
+                include: vec!["text".parse().unwrap(), "note".parse().unwrap()],
+                remove: vec![],
+                author: person(),
+                message: "coherent text revision".into(),
+                expected,
+            },
+        )
+        .unwrap()
+    };
+    fs::write(root.join("note"), b"complete independent note\n").unwrap();
+    let frozen = capture(target, origin.current.id);
+    let newer = capture(b"worktree now points at newer content\n", frozen.id);
+    fs::write(root.join("private"), b"independent index bytes").unwrap();
+    repo.stage_files(vec!["private".parse().unwrap()]).unwrap();
+    let staged = repo.staged_entries().unwrap();
+    let revision = frozen.id.to_string();
+    let get_plan = |rev: &str| json(call(root, &["change", "hunks", rev, "text"]));
+    let plan = get_plan(&revision);
+    let hunks = plan["plan"]["hunks"].as_array().unwrap();
+    assert_eq!(hunks.len(), 2);
+    assert_eq!(hunks[0]["base_line"], 1);
+    assert_eq!(hunks[1]["removed"][0], "last-no-newline");
+    assert_eq!(hunks[1]["inserted"][0], "last-edited");
+    let chosen = hunks[0]["id"].as_str().unwrap();
+    let other = hunks[1]["id"].as_str().unwrap();
+    let stale = get_plan(&newer.id.to_string());
+    let wrong_id = stale["plan"]["hunks"][0]["id"].as_str().unwrap();
+    assert_ne!(chosen, wrong_id);
+    let split = |extra: &[&str]| {
+        let command = [
+            "change",
+            "split",
+            "mixed-hunks",
+            "--revision",
+            &revision,
+            "--first",
+            "part-north",
+            "--remainder",
+            "part-tail",
+            "--hunk-file",
+            "text",
+            "--author-name",
+            "Fixture",
+            "--author-email",
+            "fixture@example.test",
+        ];
+        let arguments: Vec<_> = command.into_iter().chain(extra.iter().copied()).collect();
+        call(root, &arguments)
+    };
+    for bad in [
+        vec!["--hunk", wrong_id],
+        vec!["--hunk", chosen, "--hunk", chosen],
+        vec!["--hunk", chosen, "--hunk", other],
+        vec!["--hunk", chosen, "--path", "text"],
+    ] {
+        assert!(!split(&bad).status.success(), "{bad:?}");
+        assert!(repo.change("part-north").is_err());
+        assert!(repo.change("part-tail").is_err());
+    }
+    let split = json(split(&["--hunk", chosen, "--path", "note"]));
+    assert_eq!(split["split"]["first_paths"], 2);
+    assert_eq!(split["split"]["remainder_paths"], 1);
+    assert_eq!(repo.staged_entries().unwrap(), staged);
+    assert_eq!(repo.read_branch(&main).unwrap(), Some(base));
+    assert_eq!(repo.change("mixed-hunks").unwrap().current.id, newer.id);
+    assert_eq!(
+        fs::read(root.join("text")).unwrap(),
+        b"worktree now points at newer content\n"
+    );
+    let left = repo.change("part-north").unwrap();
+    let right = repo.change("part-tail").unwrap();
+    let left_dir = temp.path().join("materialized-first");
+    let right_dir = temp.path().join("materialized-tail");
+    repo.materialize(&Revision::Commit(left.current.proposed), &left_dir)
+        .unwrap();
+    repo.materialize(&Revision::Commit(right.current.proposed), &right_dir)
+        .unwrap();
+    assert_eq!(
+        fs::read(left_dir.join("text")).unwrap(),
+        b"NORTH\nstable middle\nsouth\nstable tail\nlast-no-newline"
+    );
+    assert_eq!(
+        fs::read(right_dir.join("text")).unwrap(),
+        b"north\nstable middle\nsouth\nstable tail\nlast-edited"
+    );
+    assert!(left_dir.join("note").is_file());
+    assert!(!right_dir.join("note").exists());
+    let joined = repo
+        .combine_changes_merging_content(
+            "joined-hunks",
+            left.current.id,
+            right.current.id,
+            person(),
+        )
+        .unwrap();
+    assert_eq!(
+        repo.inspect_revision(&Revision::Commit(joined.change.current.proposed))
+            .unwrap()
+            .commit
+            .root,
+        repo.inspect_revision(&Revision::Commit(frozen.proposed))
+            .unwrap()
+            .commit
+            .root
+    );
+    assert_eq!(
+        repo.change_source("part-north").unwrap().unwrap().revision,
+        revision
+    );
+}

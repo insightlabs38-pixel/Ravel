@@ -1,7 +1,7 @@
 //! Derive two new Changes from one exact frozen revision without editing refs.
 use super::{
-    Change, audit, change_schema, invalid, load_change, missing, read_revision, revision,
-    write_revision,
+    Change, audit, change_schema, hunks::HunkSelection, invalid, load_change, missing,
+    read_revision, revision, write_revision,
 };
 use crate::{
     format::{Commit, Identity, MetadataObject},
@@ -60,13 +60,26 @@ impl Repository {
     /// Derive two file partitions at the same base. Existing Change revisions,
     /// the worktree, index and ordinary branches stay intact.
     pub fn split_change(&self, selector: &str, request: ChangeSplit) -> io::Result<SplitReceipt> {
-        self.split_change_with(selector, request, || {})
+        self.split_change_with(selector, request, None, || {})
+    }
+
+    /// Derive two exact Changes, splitting one text file by checked immutable
+    /// hunk IDs and assigning optional complete files as in ordinary split.
+    pub fn split_change_hunks(
+        &self,
+        selector: &str,
+        request: ChangeSplit,
+        path: &RepoPath,
+        ids: &[ObjectId],
+    ) -> io::Result<SplitReceipt> {
+        self.split_change_with(selector, request, Some(HunkSelection { path, ids }), || {})
     }
 
     fn split_change_with(
         &self,
         selector: &str,
         request: ChangeSplit,
+        mut hunks: Option<HunkSelection<'_>>,
         before_commit: impl FnOnce(),
     ) -> io::Result<SplitReceipt> {
         let ChangeSplit {
@@ -87,13 +100,18 @@ impl Repository {
         if committer.name.is_empty() || committer.email.is_empty() {
             return Err(invalid("split requires committer identity"));
         }
-        if !(1..=MAX_SELECTED).contains(&selected.len()) {
-            return Err(invalid("select 1–4096 exact changed paths for a split"));
+        if selected.len() > MAX_SELECTED || (selected.is_empty() && hunks.is_none()) {
+            return Err(invalid(
+                "select changed paths or exact text hunks for a split",
+            ));
         }
         let count = selected.len();
         let mut paths: BTreeSet<_> = selected.into_iter().collect();
         if paths.len() != count {
             return Err(invalid("split contains duplicate paths"));
+        }
+        if hunks.is_some_and(|selection| paths.contains(selection.path)) {
+            return Err(invalid("do not select both the whole file and its hunks"));
         }
         let source = self.change(selector)?;
         let frozen = self.change_revision(selected_revision)?;
@@ -132,6 +150,16 @@ impl Repository {
             if before == after {
                 continue;
             }
+            if let Some(selection) = hunks.filter(|selection| selection.path == path) {
+                let (a, b) =
+                    self.partition_change_hunks(selected_revision, selection, before, after)?;
+                left.insert(path.clone(), a);
+                right.insert(path.clone(), b);
+                left_count += 1;
+                right_count += 1;
+                hunks = None;
+                continue;
+            }
             let target = if paths.remove(path) {
                 left_count += 1;
                 &mut left
@@ -145,8 +173,10 @@ impl Repository {
                 target.remove(path);
             }
         }
-        if !paths.is_empty() {
-            return Err(invalid("split paths must identify exact changed files"));
+        if !paths.is_empty() || hunks.is_some() {
+            return Err(invalid(
+                "split paths and hunks must identify exact changed files",
+            ));
         }
         if left_count == 0 || right_count == 0 {
             return Err(invalid(
@@ -368,7 +398,18 @@ mod tests {
             .parse()
             .unwrap();
         let repo = Repository::open(Path::new(&root)).unwrap();
-        repo.split_change_with("source", request(frozen), || std::process::exit(78))
+        let mut spec = request(frozen);
+        let path = "a".parse().unwrap();
+        let selected = std::env::var("RAVEL_SPLIT_CUT_HUNK")
+            .ok()
+            .map(|id| [id.parse().unwrap()]);
+        let hunks = selected
+            .as_ref()
+            .map(|ids| HunkSelection { path: &path, ids });
+        if hunks.is_some() {
+            spec.selected.clear();
+        }
+        repo.split_change_with("source", spec, hunks, || std::process::exit(78))
             .unwrap();
         panic!("split did not reach its transaction cut");
     }
@@ -459,5 +500,56 @@ mod tests {
         )
         .unwrap();
         assert!(current.change_source("alpha").is_err());
+    }
+    #[test]
+    fn split_hunks_process_cut_keeps_both_names_private_until_commit() {
+        let scratch = tempfile::tempdir().unwrap();
+        let root = scratch.path();
+        let repo = Repository::initialize(root).unwrap();
+        let main = "main".parse().unwrap();
+        let path: RepoPath = "a".parse().unwrap();
+        fs::write(root.join("a"), b"old first\ncontext\nold last\n").unwrap();
+        repo.stage_files(vec![path.clone()]).unwrap();
+        let base = repo
+            .commit_staged(&main, person(), b"base".to_vec())
+            .unwrap();
+        let source = repo
+            .create_change("source", "two hunks", &Revision::Current)
+            .unwrap();
+        fs::write(root.join("a"), b"new first\ncontext\nnew last\n").unwrap();
+        let frozen = repo
+            .revise_change(
+                "source",
+                RevisionCapture {
+                    include: vec![path.clone()],
+                    remove: vec![],
+                    author: person(),
+                    message: "exact two hunks".into(),
+                    expected: source.current.id,
+                },
+            )
+            .unwrap();
+        let plan = repo.change_hunk_plan(frozen.id, &path).unwrap();
+        let picked = &plan.hunks[0].id;
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "changes::split::tests::split_cut_child"])
+            .env("RAVEL_SPLIT_CUT_ROOT", root)
+            .env("RAVEL_SPLIT_CUT_REVISION", frozen.id.to_string())
+            .env("RAVEL_SPLIT_CUT_HUNK", picked)
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(78));
+        let current = Repository::open(root).unwrap();
+        assert!(current.change("alpha").is_err());
+        assert!(current.change("beta").is_err());
+        assert_eq!(current.read_branch(&main).unwrap(), Some(base));
+        assert_eq!(current.change("source").unwrap().current.id, frozen.id);
+        let mut spec = request(frozen.id);
+        spec.selected.clear();
+        let done = current
+            .split_change_hunks("source", spec, &path, &[picked.parse().unwrap()])
+            .unwrap();
+        assert_eq!((done.first_paths, done.remainder_paths), (1, 1));
+        current.verify(true).unwrap();
     }
 }

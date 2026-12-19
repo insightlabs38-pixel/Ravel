@@ -13,10 +13,12 @@ use std::{collections::BTreeSet, io};
 use uuid::Uuid;
 
 mod combine;
+mod hunks;
 mod restack;
 mod split;
 
 pub use combine::CombinedChange;
+pub use hunks::{ChangeHunk, ChangeHunkPlan};
 pub use restack::RestackedChange;
 pub use split::{ChangeSource, ChangeSplit, RelatedSource, SplitReceipt};
 

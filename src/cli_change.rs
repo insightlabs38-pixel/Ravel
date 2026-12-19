@@ -34,7 +34,9 @@ pub(super) enum ChangeCommand {
         #[arg(long)]
         author_email: Option<String>,
     },
-    /// Derive two new Changes by exact file paths, retaining the frozen source.
+    /// Show exact selectable text hunks in a frozen Change revision.
+    Hunks { revision: ObjectId, path: RepoPath },
+    /// Derive two new Changes from exact file paths or selected text hunks.
     Split {
         change: String,
         #[arg(long)]
@@ -43,8 +45,14 @@ pub(super) enum ChangeCommand {
         first: String,
         #[arg(long)]
         remainder: String,
-        #[arg(long, required = true)]
+        #[arg(long, required_unless_present = "hunk")]
         path: Vec<RepoPath>,
+        /// One changed UTF-8 file to partition by its exact hunk IDs.
+        #[arg(long, requires = "hunk")]
+        hunk_file: Option<RepoPath>,
+        /// Exact ID shown by change hunks; repeat to select more than one.
+        #[arg(long, requires = "hunk_file")]
+        hunk: Vec<ObjectId>,
         #[arg(long)]
         author_name: Option<String>,
         #[arg(long)]
@@ -200,26 +208,60 @@ pub(super) fn run(cli: &crate::Cli, command: &ChangeCommand) -> io::Result<()> {
                 )
             }
         }
+        ChangeCommand::Hunks { revision, path } => {
+            let plan = repo.change_hunk_plan(*revision, path)?;
+            if cli.json {
+                writeln!(out, "{}", json!({"schema":1,"plan":plan}))?;
+            } else {
+                writeln!(out, "{} in {}:", plan.path, plan.revision)?;
+                for hunk in plan.hunks {
+                    writeln!(out, "{} at base line {}", hunk.id, hunk.base_line)?;
+                    for (sign, lines) in [('-', hunk.removed), ('+', hunk.inserted)] {
+                        for line in lines {
+                            let text = line.strip_suffix('\n').unwrap_or(&line);
+                            if !text.chars().any(|c| c.is_control() && c != '\t') {
+                                writeln!(out, "{sign}{text}")?;
+                                continue;
+                            }
+                            write!(out, "{sign}")?;
+                            for character in text.chars() {
+                                if character.is_control() && character != '\t' {
+                                    write!(out, "{}", character.escape_default())?;
+                                } else {
+                                    write!(out, "{character}")?;
+                                }
+                            }
+                            writeln!(out)?;
+                        }
+                    }
+                }
+            }
+            Ok(())
+        }
         ChangeCommand::Split {
             change,
             revision,
             first,
             remainder,
             path,
+            hunk_file,
+            hunk,
             author_name,
             author_email,
         } => {
             let committer = crate::identity(author_name.as_deref(), author_email.as_deref())?;
-            let result = repo.split_change(
-                change,
-                ChangeSplit {
-                    revision: *revision,
-                    selected: path.clone(),
-                    first: first.clone(),
-                    remainder: remainder.clone(),
-                    committer,
-                },
-            )?;
+            let request = ChangeSplit {
+                revision: *revision,
+                selected: path.clone(),
+                first: first.clone(),
+                remainder: remainder.clone(),
+                committer,
+            };
+            let result = if let Some(file) = hunk_file {
+                repo.split_change_hunks(change, request, file, hunk)?
+            } else {
+                repo.split_change(change, request)?
+            };
             if cli.json {
                 writeln!(
                     out,

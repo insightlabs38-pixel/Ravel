@@ -39,3 +39,36 @@ ravel change restack EXACT_REVISION --onto NEW_BASE --into carried
 Restack replays the source's exact **net** file delta onto a descendant of its original base and creates a separate Change based on that exact newer Commit. It uses the existing bounded three-way planner: clean independent edits combine; overlapping conflicts identify the affected paths and publish nothing. A delta already present on the new base is refused as a no-op. The source, native refs, index, and working files are unchanged. This is a new Change at a new base, not a rewrite of the original per-revision history.
 
 The immutable new Commit and creation receipt bind the frozen revision and destination base; `change source` exposes both. A staged fixture retained earlier pinned edits and independent newer-base bytes, then prepared a Project Change Set containing the new Change and a separate unchanged repository. The same command refused a conflicting destination without creating a Change.
+
+## Partition one file by exact text hunks
+
+```sh
+ravel change hunks EXACT_REVISION app/config.rs
+ravel change split mixed --revision EXACT_REVISION --first part-one \
+  --remainder part-two --hunk-file app/config.rs --hunk EXACT_HUNK_ID
+```
+
+The preview reads two verified immutable UTF-8 files and identifies
+each bounded hunk by its exact revision, path, and edit. The JSON result
+retains exact bytes and line endings. Repeat `--hunk` for up to 256
+selected IDs in one changed file. Whole-file `--path` selections are
+still available for other files. Missing, duplicated or stale IDs,
+binary data, mode changes, and unsupported text refuse before publication.
+Assign the entire file with `--path` rather than leaving it with no
+hunks in the remainder.
+
+Both resulting files use the exact original base. The split verifies
+that the two independently reconstructed files rejoin to the original
+through the native merge planner; ambiguous recombinations fail rather
+than producing an unusable pair. The original Change can have advanced,
+and neither worktree bytes nor staged files are read for selection.
+Both new Changes are recorded in the same transaction. Actual process
+exit immediately before transaction commit left both names unpublished;
+exact retry succeeded.
+
+A separate CLI fixture started from real Git history, edited two hunks
+in the 369-line `src/project_bisect.rs`, discarded its working copy
+as an input, and verified both individual outputs and the entire
+rejoined materialized tree. The repository tip remained unchanged.
+[Exact evidence](../../research/vcs/CHANGE_HUNK_HOLDOUT.json) and
+[reproducer](../../../scripts/change-hunk-holdout.py).

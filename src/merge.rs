@@ -696,13 +696,13 @@ fn three_way<T: Copy + Eq>(base: T, ours: T, theirs: T) -> Option<T> {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-struct Hunk {
-    start: usize,
-    end: usize,
-    replacement: Vec<String>,
+pub(crate) struct Hunk {
+    pub(crate) start: usize,
+    pub(crate) end: usize,
+    pub(crate) replacement: Vec<String>,
 }
 
-fn hunks(base: &[u8], target: &[u8]) -> Option<Vec<Hunk>> {
+pub(crate) fn hunks(base: &[u8], target: &[u8]) -> Option<Vec<Hunk>> {
     let diff = compare_lines(Some(base), Some(target), true);
     if diff.kind != TextKind::Text || diff.edits_omitted {
         return None;
@@ -740,7 +740,7 @@ fn hunks(base: &[u8], target: &[u8]) -> Option<Vec<Hunk>> {
     Some(result)
 }
 
-fn combine_text(base: &[u8], ours: &[u8], theirs: &[u8]) -> Option<Vec<u8>> {
+pub(crate) fn combine_text(base: &[u8], ours: &[u8], theirs: &[u8]) -> Option<Vec<u8>> {
     let mut left = hunks(base, ours)?.into_iter().peekable();
     let mut right = hunks(base, theirs)?.into_iter().peekable();
     let lines: Vec<_> = std::str::from_utf8(base)
