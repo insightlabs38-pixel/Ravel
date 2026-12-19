@@ -76,6 +76,8 @@
 
 - Explicit `git import --checkout` prepares the exact native worktree and history before publishing one new directory. Linux process cuts, actual SHA-1/SHA-256 fixtures, and 24 real-byte comparisons passed. This is a safe migration convenience, not a speed claim. [History and mode scope](subsystems/exchange/GIT_EXCHANGE.md#import-an-immediately-usable-working-tree).
 
+- Recent CI Run lists now show one consistent database snapshot. The 100-row actual local workflow took **21.69→7.85 ms** median with exact receipts, including failed Runs and verified replays. [Proof](subsystems/ci/RUNTIME_DIAGNOSTICS.md#consistent-recent-run-receipts).
+
 ## Next
 
 - Continue original storage and portability work. No reclamation or public release is authorized. The 256 KiB S3 output-buffer prototype was held; optional warm packaging reproduced both known private archives byte-for-byte.

@@ -376,15 +376,23 @@ impl RunStore {
     pub fn receipt(&self, id: Uuid) -> io::Result<RunReceipt> {
         let mut c = self.connection()?;
         let tx = c.transaction().map_err(sql_error)?;
-        let query = match version(&tx)? {
+        Self::receipt_in(&tx, version(&tx)?, id)
+    }
+
+    fn receipt_in(c: &Connection, schema: u32, id: Uuid) -> io::Result<RunReceipt> {
+        let mut encoded_id = Uuid::encode_buffer();
+        let key: &str = id.hyphenated().encode_lower(&mut encoded_id);
+        let query = match schema {
             4 => {
                 "SELECT history,content,pipeline,config,state,impact,retry_of FROM runs WHERE id=?1"
             }
             3 => "SELECT history,content,pipeline,config,state,impact,NULL FROM runs WHERE id=?1",
             _ => "SELECT history,content,pipeline,config,state,NULL,NULL FROM runs WHERE id=?1",
         };
-        let (history, content, pipeline, config, state, impact, retry_of) = tx
-            .query_row(query, [id.to_string()], |r| {
+        let (history, content, pipeline, config, state, impact, retry_of) = c
+            .prepare_cached(query)
+            .map_err(sql_error)?
+            .query_row([key], |r| {
                 Ok((
                     r.get::<_, Vec<u8>>(0)?,
                     r.get::<_, Vec<u8>>(1)?,
@@ -398,9 +406,9 @@ impl RunStore {
             .optional()
             .map_err(sql_error)?
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "Run not found"))?;
-        let mut q=tx.prepare("SELECT task,attempt,state,exit_code,reason FROM attempts WHERE run=?1 ORDER BY ordinal,attempt").map_err(sql_error)?;
+        let mut q=c.prepare_cached("SELECT task,attempt,state,exit_code,reason FROM attempts WHERE run=?1 ORDER BY ordinal,attempt").map_err(sql_error)?;
         let attempts = q
-            .query_map([id.to_string()], |r| {
+            .query_map([key], |r| {
                 let state: String = r.get(2)?;
                 let reason: Option<String> = r.get(4)?;
                 let state = if impact.is_some()
@@ -455,11 +463,11 @@ impl RunStore {
             .and_then(serde_json::Value::as_bool)
             == Some(true)
         {
-            let mut query = tx.prepare(
+            let mut query = c.prepare_cached(
                 "SELECT task,producer,action FROM isolated_task_replays WHERE run=?1 ORDER BY task",
             ).map_err(sql_error)?;
             let rows = query
-                .query_map([id.to_string()], |row| {
+                .query_map([key], |row| {
                     Ok((
                         row.get::<_, String>(0)?,
                         row.get::<_, String>(1)?,
@@ -484,12 +492,12 @@ impl RunStore {
         if coverage.as_ref()
             .and_then(|value| value.get("isolated_task_replays"))
             .and_then(serde_json::Value::as_bool) == Some(true)
-            && tx.query_row(
+            && c.query_row(
                 "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='external_isolated_task_replays' AND type='table')",
                 [], |row| row.get::<_, bool>(0)
             ).map_err(sql_error)?
         {
-            let has_cert: bool = tx.query_row(
+            let has_cert: bool = c.query_row(
                 "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='signed_isolated_task_replays' AND type='table')",
                 [], |row| row.get(0)
             ).map_err(sql_error)?;
@@ -502,8 +510,8 @@ impl RunStore {
                 "SELECT task,producer,action,project,NULL,NULL
                  FROM external_isolated_task_replays WHERE run=?1 ORDER BY task"
             };
-            let mut query = tx.prepare(sql).map_err(sql_error)?;
-            let rows = query.query_map([id.to_string()], |row| Ok((
+            let mut query = c.prepare_cached(sql).map_err(sql_error)?;
+            let rows = query.query_map([key], |row| Ok((
                 row.get::<_, String>(0)?, row.get::<_, String>(1)?,
                 row.get::<_, Vec<u8>>(2)?, row.get::<_, String>(3)?,
                 row.get::<_, Option<Vec<u8>>>(4)?, row.get::<_, Option<String>>(5)?,
@@ -605,20 +613,26 @@ impl RunStore {
         if limit > 100 {
             return Err(invalid("Run listing limit cannot exceed 100"));
         }
-        let c = self.connection()?;
-        let sql = if version(&c)? >= 2 {
+        let mut db = self.connection()?;
+        let tx = db.transaction().map_err(sql_error)?;
+        let schema = version(&tx)?;
+        let ids = Self::recent_ids(&tx, schema, limit)?;
+        ids.into_iter()
+            .map(|id| Self::receipt_in(&tx, schema, id))
+            .collect()
+    }
+
+    fn recent_ids(c: &Connection, schema: u32, limit: usize) -> io::Result<Vec<Uuid>> {
+        let sql = if schema >= 2 {
             "SELECT id FROM runs ORDER BY created_seconds DESC,id LIMIT ?1"
         } else {
             "SELECT id FROM runs ORDER BY id LIMIT ?1"
         };
         let mut q = c.prepare(sql).map_err(sql_error)?;
-        let ids = q
+        let rows = q
             .query_map([limit], |r| r.get::<_, String>(0))
-            .map_err(sql_error)?
-            .collect::<rusqlite::Result<Vec<_>>>()
             .map_err(sql_error)?;
-        ids.iter()
-            .map(|id| self.receipt(id.parse().map_err(io::Error::other)?))
+        rows.map(|row| row.map_err(sql_error)?.parse().map_err(io::Error::other))
             .collect()
     }
 
@@ -736,4 +750,69 @@ pub(crate) fn version(c: &Connection) -> io::Result<u32> {
 }
 fn invalid(s: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, s)
+}
+
+#[cfg(test)]
+mod recent_snapshot_tests {
+    use super::*;
+
+    #[test]
+    fn recent_run_set_and_attempts_use_the_same_database_snapshot() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = RunStore::open(temp.path(), true).unwrap();
+        let definition =
+            Pipeline::parse("schema=1\nname='recent'\n[[tasks]]\nname='build'\nargv=['build']\n")
+                .unwrap();
+        let plan = PipelinePlan {
+            pipeline: definition.identity().unwrap(),
+            order: definition.order().unwrap(),
+            definition,
+            history: ObjectId([1; 32]),
+            content: ObjectId([2; 32]),
+            config: ObjectId([3; 32]),
+        };
+        let original = store.record(&plan).unwrap();
+        let mut db = store.connection().unwrap();
+        let tx = db.transaction().unwrap();
+        let schema = version(&tx).unwrap();
+        assert_eq!(RunStore::recent_ids(&tx, schema, 10).unwrap(), [original]);
+
+        // A separately committed writer finishes the existing Run and adds
+        // another after the reader has selected its IDs.
+        let mut other = store.connection().unwrap();
+        let write = other.transaction().unwrap();
+        write
+            .execute(
+                "UPDATE runs SET state='succeeded' WHERE id=?1",
+                [original.to_string()],
+            )
+            .unwrap();
+        write
+            .execute(
+                "UPDATE attempts SET state='succeeded',exit_code=0 WHERE run=?1",
+                [original.to_string()],
+            )
+            .unwrap();
+        let newer = Uuid::new_v4();
+        RunStore::insert_execution(&write, newer, &plan, RunScope::Full, None).unwrap();
+        write.commit().unwrap();
+        let old = RunStore::receipt_in(&tx, schema, original).unwrap();
+        assert_eq!(old.state, "planned");
+        assert_eq!(old.attempts[0].state, "queued");
+        assert_eq!(RunStore::recent_ids(&tx, schema, 10).unwrap(), [original]);
+        drop(tx);
+
+        let keys = store.recent(10).unwrap();
+        assert_eq!(keys.len(), 2);
+        assert!(keys.iter().any(|row| row.id == newer));
+        let updated = keys.iter().find(|row| row.id == original).unwrap();
+        assert_eq!(updated.state, "succeeded");
+        assert_eq!(updated.attempts[0].exit_code, Some(0));
+        assert_eq!(
+            serde_json::to_value(updated).unwrap(),
+            serde_json::to_value(store.receipt(original).unwrap()).unwrap()
+        );
+        assert!(store.recent(0).unwrap().is_empty());
+        assert!(store.recent(101).is_err());
+    }
 }
