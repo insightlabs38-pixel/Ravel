@@ -11,13 +11,19 @@ use std::{
 };
 
 #[derive(Args)]
-pub(super) struct VerifierArgs {
+pub(super) struct KeyChoice {
     /// Trust this exact public key for this verification.
     #[arg(long, required_unless_present = "trust", conflicts_with = "trust")]
     public: Option<PathBuf>,
     /// Apply a local key, scope and statement-type allowlist.
     #[arg(long)]
     trust: Option<PathBuf>,
+}
+
+#[derive(Args)]
+pub(super) struct VerifierArgs {
+    #[command(flatten)]
+    key: KeyChoice,
     #[arg(long)]
     signature: PathBuf,
 }
@@ -31,7 +37,7 @@ impl VerifierArgs {
         spec: &ravel::project_release::ReleaseSpec,
     ) -> io::Result<signing::VerifiedRelease> {
         let envelope = DetachedSignature::read(&self.signature)?;
-        if let Some(path) = &self.trust {
+        if let Some(path) = &self.key.trust {
             project.verify_policy_release(
                 snapshot,
                 run,
@@ -39,7 +45,7 @@ impl VerifierArgs {
                 &envelope,
                 &signing::TrustPolicy::read(path)?,
             )
-        } else if let Some(path) = &self.public {
+        } else if let Some(path) = &self.key.public {
             project.verify_signed_release(
                 snapshot,
                 run,
@@ -57,10 +63,10 @@ impl VerifierArgs {
 
     fn verify(&self, expected: &Statement) -> io::Result<(String, &'static str)> {
         let envelope = DetachedSignature::read(&self.signature)?;
-        if let Some(path) = &self.trust {
+        if let Some(path) = &self.key.trust {
             signing::TrustPolicy::read(path)?.verify(&envelope, expected)?;
             Ok((envelope.public_key_id, "policy"))
-        } else if let Some(path) = &self.public {
+        } else if let Some(path) = &self.key.public {
             let key = signing::read_public(path)?;
             envelope.verify(expected, &key)?;
             Ok((envelope.public_key_id, "explicit_key"))
@@ -144,6 +150,31 @@ pub(super) enum SignatureCommand {
         project: bool,
         #[command(flatten)]
         verifier: VerifierArgs,
+    },
+    /// Package a signed Run output with all verified artifact bytes.
+    PackOutput {
+        #[arg(long)]
+        run: uuid::Uuid,
+        #[arg(long)]
+        task: String,
+        #[arg(long)]
+        project: bool,
+        #[arg(long)]
+        private: PathBuf,
+        #[arg(long)]
+        into: PathBuf,
+    },
+    /// Verify a signed output capsule without opening a repository or extracting files.
+    CheckOutputCapsule {
+        input: PathBuf,
+        #[arg(long)]
+        scope: uuid::Uuid,
+        #[arg(long)]
+        run: uuid::Uuid,
+        #[arg(long)]
+        task: String,
+        #[command(flatten)]
+        key: KeyChoice,
     },
     /// Sign an exact retained deployment generation and its verified producer.
     SignDeployment {
@@ -272,6 +303,64 @@ pub(super) fn run(cli: &crate::Cli, command: &SignatureCommand) -> io::Result<()
             let (subject, evidence) = output(cli, *project, *run, task)?;
             let (key_id, trust) = verifier.verify(&subject)?;
             json!({"schema":1,"verified":true,"statement":subject,"evidence":evidence,"public_key_id":key_id,"trust":trust})
+        }
+        SignatureCommand::PackOutput {
+            run,
+            task,
+            project,
+            private,
+            into,
+        } => {
+            use crate::cli_pipeline::Source;
+            let source = Source::context(cli, *project)?;
+            let scope = match &source {
+                Source::Native(repo) => repo.info().id,
+                Source::Project(project) => project.info().id,
+            };
+            let key = signing::read_private(private)?;
+            let store = ravel::run_store::RunStore::open(&source.metadata(), false)?;
+            let result = store.pack_signed_output(
+                signing::OutputSelection {
+                    scope,
+                    run: *run,
+                    task,
+                },
+                &key,
+                into,
+            )?;
+            json!({"schema":1,"capsule":result})
+        }
+        SignatureCommand::CheckOutputCapsule {
+            input,
+            scope,
+            run,
+            task,
+            key,
+        } => {
+            let selection = signing::OutputSelection {
+                scope: *scope,
+                run: *run,
+                task,
+            };
+            let capsule = if let Some(path) = &key.trust {
+                signing::verify_output_capsule(
+                    input,
+                    selection,
+                    signing::CapsuleTrust::Policy(&signing::TrustPolicy::read(path)?),
+                )?
+            } else if let Some(path) = &key.public {
+                signing::verify_output_capsule(
+                    input,
+                    selection,
+                    signing::CapsuleTrust::Key(&signing::read_public(path)?),
+                )?
+            } else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "select a public key or trust policy",
+                ));
+            };
+            json!({"schema":1,"verified":true,"capsule":capsule,"extracted":false})
         }
         SignatureCommand::SignDeployment {
             name,

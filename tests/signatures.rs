@@ -347,6 +347,99 @@ fn equal_artifact_bytes_do_not_make_distinct_run_provenance_interchangeable() {
         assert!(output.get("spec").is_none());
         assert!(store.backend("compiled").unwrap().serving.is_none());
     }
+    use std::process::Command;
+    let inspector = t.path().join("independent");
+    fs::create_dir(&inspector).unwrap();
+    let seed = t.path().join("capsule.seed");
+    let public = t.path().join("capsule.pub");
+    let file = t.path().join("verified.output");
+    signing::generate(&seed, &public).unwrap();
+    let package = |into: &std::path::Path| {
+        Command::new(env!("CARGO_BIN_EXE_ravel"))
+            .arg("--at")
+            .arg(t.path())
+            .args([
+                "--json",
+                "signature",
+                "pack-output",
+                "--task",
+                "build",
+                "--run",
+            ])
+            .arg(one.id.to_string())
+            .arg("--private")
+            .arg(&seed)
+            .arg("--into")
+            .arg(into)
+            .output()
+            .unwrap()
+    };
+    let capsule = package(&file);
+    assert!(capsule.status.success(), "{capsule:?}");
+    let check = |input: &std::path::Path, run: Uuid, scope: Uuid| {
+        Command::new(env!("CARGO_BIN_EXE_ravel"))
+            .current_dir(&inspector)
+            .args(["--json", "signature", "check-output-capsule"])
+            .arg(input)
+            .arg("--scope")
+            .arg(scope.to_string())
+            .arg("--run")
+            .arg(run.to_string())
+            .args(["--task", "build", "--public"])
+            .arg(&public)
+            .output()
+            .unwrap()
+    };
+    let expected_scope = repo.info().id;
+    let verified = check(&file, one.id, expected_scope);
+    assert!(verified.status.success(), "{verified:?}");
+    let verified: serde_json::Value = serde_json::from_slice(&verified.stdout).unwrap();
+    assert_eq!(verified["capsule"]["evidence"]["artifact"], first.artifact);
+    assert_eq!(verified["extracted"], false);
+    assert!(!check(&file, two.id, expected_scope).status.success());
+    assert!(!check(&file, one.id, Uuid::new_v4()).status.success());
+    assert!(fs::read_dir(&inspector).unwrap().next().is_none());
+    let policy = t.path().join("output-policy.toml");
+    fs::write(
+        &policy,
+        format!(
+            "schema=1\n[[keys]]\npublic='{}'\nscopes=['{expected_scope}']\nkinds=['run_output']\n",
+            fs::read_to_string(&public).unwrap().trim(),
+        ),
+    )
+    .unwrap();
+    let trusted = Command::new(env!("CARGO_BIN_EXE_ravel"))
+        .current_dir(&inspector)
+        .args(["--json", "signature", "check-output-capsule"])
+        .arg(&file)
+        .arg("--scope")
+        .arg(expected_scope.to_string())
+        .arg("--run")
+        .arg(one.id.to_string())
+        .args(["--task", "build", "--trust"])
+        .arg(&policy)
+        .output()
+        .unwrap();
+    assert!(trusted.status.success(), "{trusted:?}");
+    let original = fs::read(&file).unwrap();
+    assert!(
+        !package(&file).status.success(),
+        "capsule must not replace an existing output"
+    );
+    assert_eq!(fs::read(&file).unwrap(), original);
+    let repeated = t.path().join("identical.output");
+    assert!(package(&repeated).status.success());
+    assert_eq!(fs::read(&repeated).unwrap(), original);
+    let corrupt = t.path().join("different.output");
+    let mut damaged = original.clone();
+    *damaged.last_mut().unwrap() ^= 1;
+    fs::write(&corrupt, &damaged).unwrap();
+    assert!(!check(&corrupt, one.id, expected_scope).status.success());
+    let trailing = t.path().join("trailing.output");
+    let mut extra = original;
+    extra.push(0);
+    fs::write(&trailing, extra).unwrap();
+    assert!(!check(&trailing, one.id, expected_scope).status.success());
     let id = store
         .artifact(first.artifact.parse().unwrap())
         .unwrap()
@@ -371,6 +464,17 @@ fn equal_artifact_bytes_do_not_make_distinct_run_provenance_interchangeable() {
             .deployment_statement(repo.info().id, "web", first_generation.id)
             .is_err()
     );
+    let invalid = t.path().join("damaged-original.output");
+    assert!(!package(&invalid).status.success());
+    assert!(!invalid.exists());
+    drop(store);
+    drop(repo);
+    fs::rename(
+        t.path().join(".ravel"),
+        t.path().join("offline-source-metadata"),
+    )
+    .unwrap();
+    assert!(check(&file, one.id, expected_scope).status.success());
 }
 
 #[cfg(unix)]

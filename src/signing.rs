@@ -15,7 +15,9 @@ use uuid::Uuid;
 #[cfg(unix)]
 use zeroize::Zeroizing;
 
+mod output_capsule;
 mod trust;
+pub use output_capsule::{CapsuleTrust, OutputCapsule, OutputSelection, verify_output_capsule};
 pub use trust::TrustPolicy;
 
 const DOMAIN: &[u8] = b"RAVEL\0DETACHED-STATEMENT\0ED25519\0v1\0";
@@ -47,7 +49,8 @@ pub struct DetachedSignature {
     pub signature: String,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RunOutputEvidence {
     pub run: Uuid,
     pub task: String,
@@ -285,11 +288,22 @@ impl crate::run_store::RunStore {
         run: Uuid,
         task: &str,
     ) -> io::Result<(Statement, RunOutputEvidence)> {
+        let (statement, evidence, _) = self.output_parts(scope, run, task)?;
+        self.verify_artifact(evidence.artifact.parse().map_err(io::Error::other)?)?;
+        Ok((statement, evidence))
+    }
+
+    fn output_parts(
+        &self,
+        scope: Uuid,
+        run: Uuid,
+        task: &str,
+    ) -> io::Result<(Statement, RunOutputEvidence, crate::artifacts::Artifact)> {
         let selected = self.receipt(run)?;
         if selected.state != "succeeded" {
             return Err(invalid("output evidence requires a successful Run"));
         }
-        let matched: Vec<_> = self
+        let mut matched: Vec<_> = self
             .run_artifacts(run)?
             .into_iter()
             .filter(|(name, _)| name == task)
@@ -304,8 +318,7 @@ impl crate::run_store::RunStore {
                 "output evidence requires one unambiguous successful task attempt and artifact",
             ));
         }
-        let id: ObjectId = matched[0].1.id.parse().map_err(io::Error::other)?;
-        self.verify_artifact(id)?;
+        let (_, artifact) = matched.pop().expect("one artifact checked");
         let evidence = RunOutputEvidence {
             run,
             task: task.into(),
@@ -315,21 +328,24 @@ impl crate::run_store::RunStore {
             pipeline: selected.pipeline,
             config: selected.config,
             full_coverage: selected.full_coverage,
-            artifact: id.to_string(),
+            artifact: artifact.id.clone(),
             cache_of: selected.cache_of,
             projected_inputs: selected.projected_inputs,
         };
-        let bytes = serde_json::to_vec(&evidence).map_err(io::Error::other)?;
+        Ok((evidence.statement(scope)?, evidence, artifact))
+    }
+}
+
+impl RunOutputEvidence {
+    fn statement(&self, scope: Uuid) -> io::Result<Statement> {
+        let bytes = serde_json::to_vec(self).map_err(io::Error::other)?;
         let mut h = blake3::Hasher::new();
         h.update(b"RAVEL\0EXACT-RUN-OUTPUT\0v1\0");
         h.update(&bytes);
-        Ok((
-            Statement::new(
-                SubjectKind::RunOutput,
-                scope,
-                ObjectId(*h.finalize().as_bytes()),
-            ),
-            evidence,
+        Ok(Statement::new(
+            SubjectKind::RunOutput,
+            scope,
+            ObjectId(*h.finalize().as_bytes()),
         ))
     }
 }

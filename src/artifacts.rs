@@ -28,6 +28,15 @@ pub struct Artifact {
     pub id: String,
     pub entries: Vec<ArtifactEntry>,
 }
+impl Artifact {
+    pub(crate) fn validate_manifest(&self) -> io::Result<()> {
+        if self.id != identity(&self.entries)?.to_string() {
+            return Err(invalid("artifact content identity mismatch"));
+        }
+        Ok(())
+    }
+}
+
 impl RunStore {
     #[cfg(unix)]
     pub(crate) fn capture_outputs(
@@ -182,6 +191,11 @@ impl RunStore {
         }
         Ok(value)
     }
+    #[cfg(feature = "signing")]
+    pub(crate) fn output_artifact_pool(&self) -> io::Result<LoosePool> {
+        LoosePool::open_existing(&self.root().join("artifact-pool"))
+    }
+
     pub fn verify_artifact(&self, id: ObjectId) -> io::Result<Artifact> {
         let artifact = self.artifact(id)?;
         let pool = LoosePool::open_existing(&self.root().join("artifact-pool"))?;
@@ -303,9 +317,7 @@ fn decode(text: &str) -> io::Result<Artifact> {
         return Err(invalid("artifact manifest exceeds byte budget"));
     }
     let v: Artifact = serde_json::from_str(text).map_err(io::Error::other)?;
-    if v.id != identity(&v.entries)?.to_string() {
-        return Err(invalid("artifact content identity mismatch"));
-    }
+    v.validate_manifest()?;
     Ok(v)
 }
 fn identity(entries: &[ArtifactEntry]) -> io::Result<ObjectId> {

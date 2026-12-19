@@ -60,3 +60,19 @@ promote-signed --trust TRUST.toml` does not advance desired state if the
 policy rejects the signature. This policy only applies to commands where the
 caller selects it; unsigned promotion and explicit-key verification retain
 their previous semantics.
+
+### Verify a Run output away from its original repository
+
+`ravel signature pack-output --run RUN --task TASK --private SEED --into FILE`
+packages the exact Run output evidence, detached signature, manifest, and verified
+artifact bytes in one new file. Add `--project` if the Run belongs to a Project.
+The package is bounded by the existing 512 MiB artifact limit and is not published
+if any source byte fails verification.
+
+`ravel signature check-output-capsule FILE --scope REPOSITORY_OR_PROJECT_UUID
+--run RUN --task TASK --public PUB` verifies the signature, exact selection,
+complete artifact manifest, and every streamed payload. Substitute `--trust TRUST.toml`
+for a local scoped trust policy. Verification does not unpack or execute anything,
+open the original repository, or change a ref. This says the chosen signer attested
+to the recorded Run and output, including its coverage status; it does not recreate
+the original environment or make a cached or scoped Run suitable for release.
