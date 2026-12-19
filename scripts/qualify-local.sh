@@ -2,6 +2,12 @@
 # One-command, unprivileged core qualification on Unix. No real repositories are touched.
 set -euo pipefail
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
+features=()
+case "$#:${1:-}" in
+    0:) ;;
+    1:--full) features+=(--all-features) ;;
+    *) printf '%s\n' 'Usage: bash scripts/qualify-local.sh [--full]' >&2; exit 2 ;;
+esac
 if [[ -n "${CARGO_BUILD_TARGET:-}" ]]; then
     printf '%s\n' 'Local qualification executes a native binary; unset CARGO_BUILD_TARGET.' >&2
     exit 2
@@ -12,11 +18,11 @@ for required in cargo python3 curl; do
         exit 2
     fi
 done
-cargo test --locked --workspace
+cargo test --locked --workspace "${features[@]}"
 # Cargo metadata resolves configured target directories, including relative overrides.
 target="$(cargo metadata --locked --no-deps --format-version 1 | python3 -c 'import json,sys;print(json.load(sys.stdin)["target_directory"])')"
 binary="$(
-    cargo build --locked --bin ravel --message-format=json |
+    cargo build --locked --bin ravel "${features[@]}" --message-format=json |
         python3 -c 'import json,sys
 paths = []
 for line in sys.stdin:

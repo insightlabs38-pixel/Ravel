@@ -45,6 +45,7 @@ TOML
 "$binary" --at "$app" commit -m 'Publish source' --author-name 'Example User' --author-email 'example@example.test' >/dev/null
 "$binary" --at "$assets" commit -m 'Publish assets' --author-name 'Example User' --author-email 'example@example.test' >/dev/null
 test "$("$binary" --json --at "$app" query 'ancestors(@)' | json_path query.total)" = 1
+app_base="$("$binary" --json --at "$app" show @ | json_path id)"
 
 "$binary" --at "$project" project init dogfood >/dev/null
 "$binary" --at "$project" project component add app --repo "$app" --mount app >/dev/null
@@ -73,6 +74,13 @@ printf '%s\n' '<p>coordinated assets revision</p>' >"$assets/footer"
 "$binary" --at "$project" project change-set create coordinated --description 'Exact app and assets revisions' --base "$baseline" --select app=update --select assets=update >/dev/null
 proposal="$("$binary" --json --at "$project" project change-set prepare coordinated | json_path change_set.operation)"
 printf '%s\n' '<h1>uncommitted working edit</h1>' > "$app/page"
+"$binary" --at "$app" git export --from "$app_base" --branch handoff --into "$home/handoff.git" >/dev/null
+"$binary" git import "$home/handoff.git" --into "$home/handoff-native" >/dev/null
+"$binary" --at "$home/handoff-native" verify --deep >/dev/null
+"$binary" --at "$home/handoff-native" materialize --into "$home/handoff-files" >/dev/null
+printf '%s\n' '<h1>Ravel verified site</h1>' >"$home/original-page"
+cmp "$home/original-page" "$home/handoff-files/page"
+cmp "$app/pipeline.toml" "$home/handoff-files/pipeline.toml"
 if "$binary" --at "$project" project snapshot resume "$proposal" >"$home/refusal" 2>&1; then
     printf '%s\n' 'Protected publication unexpectedly accepted a proposal without evidence.' >&2
     exit 1

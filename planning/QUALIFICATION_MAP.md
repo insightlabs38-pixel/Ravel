@@ -1,6 +1,6 @@
 # Qualification map
 
-Run the locked default test suite and integrated local workflow with `bash scripts/qualify-local.sh` (Unix, Rust 1.85.1, Bash, Python 3, curl). The workflow exercises two repositories, exact Project Snapshot inputs despite dirty working bytes, static and coherent Project routes, and a deep restore after moving both source repositories away.
+Run the locked default test suite and integrated local workflow with `bash scripts/qualify-local.sh` (Unix, Rust 1.85.1, Bash, Python 3, curl). Pass `--full` to compile all optional features and run their local, non-provider tests in the same command. Real Docker and RustFS checks remain separate. The workflow exercises a local Git handoff, two repositories, exact Project Snapshot inputs despite dirty working bytes, static and coherent Project routes, and a deep restore after moving both source repositories away.
 
 | Evidence | Observed scope |
 | --- | --- |
