@@ -30,6 +30,24 @@ fn native_bundle_is_exact_deterministic_and_fails_closed_on_bad_input() {
     let bytes = fs::read(&path).unwrap();
     assert_eq!(fs::read(&duplicate).unwrap(), bytes);
     assert!(repo.write_bundle(&Revision::Current, &path).is_err());
+    let scratch = root.join("scratch");
+    fs::create_dir(&scratch).unwrap();
+    let verify = |input: &std::path::Path| {
+        Command::new(env!("CARGO_BIN_EXE_ravel"))
+            .args(["--json", "bundle", "verify"])
+            .arg(input)
+            .arg("--scratch")
+            .arg(&scratch)
+            .output()
+            .unwrap()
+    };
+    let dry = verify(&path);
+    assert!(dry.status.success(), "{dry:?}");
+    let decoded: serde_json::Value = serde_json::from_slice(&dry.stdout).unwrap();
+    assert_eq!(decoded["verified_in_scratch"], true);
+    assert_eq!(decoded["bundle"]["commit"], last.to_string());
+    assert!(fs::read_dir(&scratch).unwrap().next().is_none());
+    assert_eq!(fs::read(&path).unwrap(), bytes);
     let dest = root.join("restored");
     let output = Command::new(env!("CARGO_BIN_EXE_ravel"))
         .args(["--json", "bundle", "restore"])
@@ -72,6 +90,8 @@ fn native_bundle_is_exact_deterministic_and_fails_closed_on_bad_input() {
         let bad_input = root.join(format!("{name}.bundle"));
         let output = root.join(name);
         fs::write(&bad_input, bad).unwrap();
+        assert!(!verify(&bad_input).status.success());
+        assert!(fs::read_dir(&scratch).unwrap().next().is_none());
         assert!(ravel::bundle::restore(&bad_input, &output).is_err());
         assert!(
             Repository::open(&output)

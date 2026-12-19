@@ -215,6 +215,39 @@ fn project_bundle_restores_exact_snapshot_ancestry_from_independent_storage() {
         fs::rename(source, source.with_extension("away")).unwrap();
     }
 
+    let scratch = directory(root, "archive-check");
+    let checked = cli(
+        root,
+        &[
+            "project",
+            "verify-bundle",
+            bundle.to_str().unwrap(),
+            "--scratch",
+            scratch.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(checked, receipt);
+    assert!(fs::read_dir(&scratch).unwrap().next().is_none());
+    assert_eq!(fs::read(&bundle).unwrap(), bytes);
+    let bad = root.join("bad-dry-run.ravel");
+    let mut corrupted = bytes.clone();
+    *corrupted.last_mut().unwrap() ^= 1;
+    fs::write(&bad, corrupted).unwrap();
+    let refused = Command::new(env!("CARGO_BIN_EXE_ravel"))
+        .arg("--at")
+        .arg(root)
+        .args([
+            "project",
+            "verify-bundle",
+            bad.to_str().unwrap(),
+            "--scratch",
+            scratch.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!refused.status.success());
+    assert!(fs::read_dir(&scratch).unwrap().next().is_none());
+
     let restored = root.join("recovered");
     let made = cli(
         root,

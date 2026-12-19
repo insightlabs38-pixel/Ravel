@@ -89,6 +89,12 @@ pub(super) enum ProjectCommand {
         #[arg(long)]
         into: PathBuf,
     },
+    /// Deep-check a portable Project archive without keeping a restored workspace.
+    VerifyBundle {
+        input: PathBuf,
+        #[arg(long)]
+        scratch: Option<PathBuf>,
+    },
     /// Verify a Project bundle and restore it into a new directory.
     Restore {
         input: PathBuf,
@@ -189,11 +195,15 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
         let receipt = ravel::project_exchange::restore_snapshot_bundle(input, into, reference)?;
         return print_exchange(cli, &mut out, &receipt);
     }
+    if let ProjectCommand::VerifyBundle { input, scratch } = command {
+        let receipt = ravel::backup_verify::verify_project_archive(input, scratch.as_deref())?;
+        return print_exchange(cli, &mut out, &receipt);
+    }
     let project = project_at(&at)?;
     match command {
-        ProjectCommand::Init { .. } | ProjectCommand::Restore { .. } => {
-            Err(invalid("expected an existing Project"))
-        }
+        ProjectCommand::Init { .. }
+        | ProjectCommand::Restore { .. }
+        | ProjectCommand::VerifyBundle { .. } => Err(invalid("expected an existing Project")),
         ProjectCommand::Bisect {
             good,
             bad,

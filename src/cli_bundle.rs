@@ -24,6 +24,12 @@ pub(super) enum BundleCommand {
         #[arg(long)]
         expect_base: Option<ravel::object::ObjectId>,
     },
+    /// Deep-check a full backup by restoring it in disposable scratch.
+    Verify {
+        input: PathBuf,
+        #[arg(long)]
+        scratch: Option<PathBuf>,
+    },
     /// Restore a native bundle into a fresh repository.
     Restore {
         input: PathBuf,
@@ -44,8 +50,26 @@ pub(super) fn run(cli: &crate::Cli, command: &BundleCommand) -> io::Result<()> {
             expect_base,
         } => crate::repository_at(cli)?.receive_bundle(input, branch, *expect_base)?,
         BundleCommand::Restore { input, into } => ravel::bundle::restore(input, into)?,
+        BundleCommand::Verify { input, scratch } => {
+            ravel::backup_verify::verify_repository_archive(input, scratch.as_deref())?
+        }
     };
     let mut out = io::stdout().lock();
+    if matches!(command, BundleCommand::Verify { .. }) {
+        return if cli.json {
+            writeln!(
+                out,
+                "{}",
+                json!({"schema":1,"bundle":receipt,"verified_in_scratch":true})
+            )
+        } else {
+            writeln!(
+                out,
+                "Verified full bundle {} in disposable scratch ({} objects).",
+                receipt.commit, receipt.objects
+            )
+        };
+    }
     if cli.json {
         writeln!(out, "{}", json!({"schema":1,"bundle":receipt}))
     } else {
