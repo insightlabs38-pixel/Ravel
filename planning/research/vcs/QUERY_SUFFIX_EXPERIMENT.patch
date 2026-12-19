@@ -1,0 +1,387 @@
+diff --git a/src/history_query.rs b/src/history_query.rs
+index 29da0e319534dd32744ced21a7afc95759a6ef356a221d2e2841432f5fe6e791..73162e94fc8fe95f1d9a8db33f27aca4d4331e86e24eacd9fdbf790e93bf21e3 100644
+--- a/src/history_query.rs
++++ b/src/history_query.rs
+@@ -173,6 +173,14 @@ pub struct HistoryRow {
+ 
+ impl Repository {
+     pub fn query_history(&self, text: &str, limit: usize) -> io::Result<HistoryQueryResult> {
++        self.query_history_impl::<true>(text, limit)
++    }
++
++    fn query_history_impl<const SUFFIX: bool>(
++        &self,
++        text: &str,
++        limit: usize,
++    ) -> io::Result<HistoryQueryResult> {
+         if text.len() > 8192 || !(1..=1000).contains(&limit) {
+             return Err(invalid(
+                 "history query needs at most 8192 bytes and a result limit of 1–1000",
+@@ -189,7 +197,7 @@ impl Repository {
+             cache: BTreeMap::new(),
+             work: 0,
+         };
+-        let matches = eval.run(&expression)?;
++        let matches = eval.run::<SUFFIX>(&expression)?;
+         let total = matches.len();
+         let mut order = matches
+             .into_iter()
+@@ -212,7 +220,7 @@ impl Repository {
+     }
+ }
+ impl Eval<'_> {
+-    fn run(&mut self, expression: &Expr) -> io::Result<Set> {
++    fn run<const SUFFIX: bool>(&mut self, expression: &Expr) -> io::Result<Set> {
+         match expression {
+             Expr::Anchor(revision) => {
+                 let id = resolve(self.repo, self.snapshot, revision)?;
+@@ -220,7 +228,7 @@ impl Eval<'_> {
+                 Ok(Set::from([id]))
+             }
+             Expr::Parents(input) => {
+-                let input = self.run(input)?;
++                let input = self.run::<SUFFIX>(input)?;
+                 let mut set = Set::new();
+                 for id in input {
+                     let before = self.node(id)?.parents.clone();
+@@ -233,12 +241,12 @@ impl Eval<'_> {
+                 Ok(set)
+             }
+             Expr::Ancestors(input) => {
+-                let input = self.run(input)?;
++                let input = self.run::<SUFFIX>(input)?;
+                 self.ancestors(input)
+             }
+             Expr::Union(a, b) => {
+-                let mut a = self.run(a)?;
+-                let b = self.run(b)?;
++                let mut a = self.run::<SUFFIX>(a)?;
++                let b = self.run::<SUFFIX>(b)?;
+                 self.charge(a.len() + b.len())?;
+                 a.extend(b);
+                 if a.len() > MAX_COMMITS {
+@@ -247,28 +255,28 @@ impl Eval<'_> {
+                 Ok(a)
+             }
+             Expr::Intersect(a, b) => {
+-                let a = self.run(a)?;
+-                let b = self.run(b)?;
++                let a = self.run::<SUFFIX>(a)?;
++                let b = self.run::<SUFFIX>(b)?;
+                 self.charge(a.len() + b.len())?;
+                 Ok(a.intersection(&b).copied().collect())
+             }
+             Expr::Minus(a, b) => {
+-                let a = self.run(a)?;
+-                let b = self.run(b)?;
++                let a = self.run::<SUFFIX>(a)?;
++                let b = self.run::<SUFFIX>(b)?;
+                 self.charge(a.len() + b.len())?;
+                 Ok(a.difference(&b).copied().collect())
+             }
+             Expr::Range(a, b) => {
+-                let from = self.run(a)?;
+-                let into = self.run(b)?;
++                let from = self.run::<SUFFIX>(a)?;
++                let into = self.run::<SUFFIX>(b)?;
+                 let from = self.ancestors(from)?;
+                 let into = self.ancestors(into)?;
+                 self.charge(from.len() + into.len())?;
+                 Ok(into.difference(&from).copied().collect())
+             }
+             Expr::Bases(a, b) => {
+-                let a = self.run(a)?;
+-                let b = self.run(b)?;
++                let a = self.run::<SUFFIX>(a)?;
++                let b = self.run::<SUFFIX>(b)?;
+                 if a.len() != 1 || b.len() != 1 {
+                     return Err(invalid("bases needs two singleton commit sets"));
+                 }
+@@ -289,20 +297,21 @@ impl Eval<'_> {
+                 Ok(best)
+             }
+             Expr::Touches(path, input) => {
+-                let input = self.run(input)?;
++                let input = self.run::<SUFFIX>(input)?;
+                 let path_depth = path.as_str().split('/').count();
+                 self.charge(input.len() * path_depth * 2)?;
+                 let mut values = BTreeMap::new();
++                let mut suffix = (SUFFIX && path_depth > 1).then(|| PathSuffix::new(path));
+                 let mut selected = Set::new();
+                 for id in input {
+                     let row = self.node(id)?;
+                     let tree = row.root;
+                     let first = row.parents.first().copied();
+-                    let current = entry(self.repo, &mut values, tree, path)?;
++                    let current = entry(self.repo, &mut values, tree, path, suffix.as_mut())?;
+                     let previous = match first {
+                         Some(parent) => {
+                             let root = self.node(parent)?.root;
+-                            entry(self.repo, &mut values, root, path)?
++                            entry(self.repo, &mut values, root, path, suffix.as_mut())?
+                         }
+                         None => None,
+                     };
+@@ -367,18 +376,197 @@ impl Eval<'_> {
+     }
+ }
+ 
++type Projection = Option<(Mode, ObjectId)>;
++
+ fn entry(
+     repo: &Repository,
+-    memo: &mut BTreeMap<ObjectId, Option<(Mode, ObjectId)>>,
++    memo: &mut BTreeMap<ObjectId, Projection>,
+     root: ObjectId,
+     path: &RepoPath,
+-) -> io::Result<Option<(Mode, ObjectId)>> {
++    suffix: Option<&mut PathSuffix<'_>>,
++) -> io::Result<Projection> {
+     if let std::collections::btree_map::Entry::Vacant(slot) = memo.entry(root) {
+-        slot.insert(crate::restore::tree_entry(repo, root, path)?);
++        let result = match suffix {
++            Some(suffix) => suffix.lookup(repo, root)?,
++            None => crate::restore::tree_entry(repo, root, path)?,
++        };
++        slot.insert(result);
+     }
+     Ok(memo[&root])
+ }
+ 
++/// One exact verified suffix result per depth, bound to this one literal
++/// path and this query. Distinct roots often share an unchanged lower tree.
++struct PathSuffix<'a> {
++    parts: Vec<&'a str>,
++    recent: Vec<Option<(ObjectId, Projection)>>,
++    visited: Vec<ObjectId>,
++}
++
++impl<'a> PathSuffix<'a> {
++    fn new(path: &'a RepoPath) -> Self {
++        let parts: Vec<_> = path.as_str().split('/').take(257).collect();
++        let covered = parts.len().min(256);
++        Self {
++            parts,
++            recent: vec![None; covered],
++            visited: Vec::with_capacity(covered),
++        }
++    }
++
++    fn lookup(&mut self, repo: &Repository, mut tree: ObjectId) -> io::Result<Projection> {
++        self.visited.clear();
++        let mut answer = None;
++        for (depth, part) in self.parts.iter().take(256).enumerate() {
++            if let Some((key, result)) = self.recent[depth] {
++                if key == tree {
++                    answer = result;
++                    break;
++                }
++            }
++            self.visited.push(tree);
++            let Some((mode, child)) = crate::restore::exact_tree_child(repo, tree, part)? else {
++                break;
++            };
++            if depth + 1 == self.parts.len() {
++                answer = Some((mode, child));
++                break;
++            }
++            if mode != Mode::Directory {
++                break;
++            }
++            if depth + 1 == 256 {
++                return Err(invalid("tree path exceeds depth 256"));
++            }
++            tree = child;
++        }
++        for (depth, &tree) in self.visited.iter().enumerate().skip(1) {
++            self.recent[depth] = Some((tree, answer));
++        }
++        Ok(answer)
++    }
++}
++
+ fn invalid(message: &'static str) -> io::Error {
+     io::Error::new(io::ErrorKind::InvalidInput, message)
+ }
++
++#[cfg(test)]
++mod suffix_tests {
++    use super::*;
++    use crate::format::{Commit, Identity, MetadataObject, TreeEntry};
++    use std::{hint::black_box, time::Instant};
++
++    fn tree(repo: &Repository, entries: Vec<TreeEntry>) -> ObjectId {
++        repo.pool()
++            .put_metadata(&MetadataObject::Tree(entries))
++            .unwrap()
++    }
++    fn item(name: &[u8], mode: Mode, child: ObjectId) -> TreeEntry {
++        TreeEntry {
++            name: name.to_vec(),
++            mode,
++            child,
++        }
++    }
++    fn history(repo: &Repository, commits: usize, stride: usize) -> ObjectId {
++        let mut parent = None;
++        let mut nested = None;
++        for i in 0..commits {
++            let noise = i.to_le_bytes();
++            let blob = repo
++                .pool()
++                .put_blob(&noise[..], noise.len() as u64)
++                .unwrap();
++            if i % stride == 0 {
++                let leaf = tree(repo, vec![item(b"file", Mode::File, blob)]);
++                let mid = tree(repo, vec![item(b"child", Mode::Directory, leaf)]);
++                nested = Some(mid);
++            }
++            let root = tree(
++                repo,
++                vec![
++                    item(b"directory", Mode::Directory, nested.unwrap()),
++                    item(b"noise", Mode::File, blob),
++                ],
++            );
++            let who = Identity {
++                name: b"History".to_vec(),
++                email: b"history@example.test".to_vec(),
++                seconds: i as i64,
++                offset_minutes: 0,
++            };
++            parent = Some(
++                repo.pool()
++                    .put_metadata(&MetadataObject::Commit(Commit {
++                        root,
++                        parents: parent.into_iter().collect(),
++                        author: who.clone(),
++                        committer: who,
++                        message: b"Typed path fixture".to_vec(),
++                    }))
++                    .unwrap(),
++            );
++        }
++        parent.unwrap()
++    }
++
++    #[test]
++    fn suffix_reuse_preserves_exact_query_results() {
++        let t = tempfile::tempdir().unwrap();
++        let repo = Repository::initialize(t.path()).unwrap();
++        let tip = history(&repo, 72, 6);
++        for path in [
++            "directory/child/file",
++            "directory/child/absent",
++            "noise/child",
++            "noise",
++            "directory/child",
++        ] {
++            let expr = format!("touches({path},ancestors({tip}))");
++            let baseline =
++                serde_json::to_value(repo.query_history_impl::<false>(&expr, 100).unwrap())
++                    .unwrap();
++            let candidate =
++                serde_json::to_value(repo.query_history_impl::<true>(&expr, 100).unwrap()).unwrap();
++            assert_eq!(candidate, baseline);
++        }
++    }
++
++    #[test]
++    #[ignore = "warmed query A/B; alternates order instead of timing ordinary tests"]
++    fn suffix_path_history_holdout() {
++        for (family, stride, path) in [
++            ("shared", 48, "directory/child/file"),
++            ("disjoint", 1, "directory/child/file"),
++            ("negative", 48, "directory/child/absent"),
++            ("shallow", 48, "noise"),
++        ] {
++            let temporary =
++                tempfile::tempdir_in(std::env::var("RAVEL_HISTORY_BENCH_DIR").unwrap()).unwrap();
++            let repo = Repository::initialize(temporary.path()).unwrap();
++            let tip = history(&repo, 1536, stride);
++            let expr = format!("touches({path},ancestors({tip}))");
++            let expected =
++                serde_json::to_value(repo.query_history_impl::<false>(&expr, 100).unwrap())
++                    .unwrap();
++            let _ = repo.query_history_impl::<true>(&expr, 100).unwrap();
++            for pair in 0..8 {
++                for candidate in [pair % 2 == 1, pair % 2 == 0] {
++                    let start = Instant::now();
++                    let result = if candidate {
++                        repo.query_history_impl::<true>(&expr, 100).unwrap()
++                    } else {
++                        repo.query_history_impl::<false>(&expr, 100).unwrap()
++                    };
++                    let cost = start.elapsed().as_nanos();
++                    assert_eq!(serde_json::to_value(black_box(result)).unwrap(), expected);
++                    println!(
++                        "suffix_result,{family},{pair},{candidate},{cost},{}",
++                        expected["total"]
++                    );
++                }
++            }
++        }
++    }
++}
+diff --git a/src/restore.rs b/src/restore.rs
+index 07700107d9ede681c69c2db08d0b954b1c8cba56a176d58cccee93687213324b..aba731029db5cb16cbc762005bf4bc9cbf74e28a71cfe120188d9062bcffe5d9 100644
+--- a/src/restore.rs
++++ b/src/restore.rs
+@@ -86,28 +86,19 @@ pub(crate) fn tree_entry(
+         let Some(part) = parts.next() else {
+             return Ok(None);
+         };
+-        let MetadataObject::Tree(entries) = repo.pool().get_metadata(tree, Kind::Tree)? else {
+-            return Err(io::Error::new(
+-                io::ErrorKind::InvalidData,
+-                "expected a Tree",
+-            ));
+-        };
+-        let Ok(offset) =
+-            entries.binary_search_by(|entry| entry.name.as_slice().cmp(part.as_bytes()))
+-        else {
++        let Some((mode, child)) = exact_tree_child(repo, tree, part)? else {
+             return Ok(None);
+         };
+-        let entry = &entries[offset];
+         if parts.peek().is_none() {
+-            return Ok(Some((entry.mode, entry.child)));
++            return Ok(Some((mode, child)));
+         }
+-        if entry.mode != Mode::Directory {
++        if mode != Mode::Directory {
+             return Ok(None);
+         }
+         if depth == 256 {
+             break;
+         }
+-        tree = entry.child;
++        tree = child;
+     }
+     Err(io::Error::new(
+         io::ErrorKind::InvalidInput,
+@@ -115,6 +106,24 @@ pub(crate) fn tree_entry(
+     ))
+ }
+ 
++pub(crate) fn exact_tree_child(
++    repo: &Repository,
++    tree: ObjectId,
++    part: &str,
++) -> io::Result<Option<(Mode, ObjectId)>> {
++    let MetadataObject::Tree(entries) = repo.pool().get_metadata(tree, Kind::Tree)? else {
++        return Err(io::Error::new(
++            io::ErrorKind::InvalidData,
++            "expected a Tree",
++        ));
++    };
++    let child = entries
++        .binary_search_by(|entry| entry.name.as_slice().cmp(part.as_bytes()))
++        .ok()
++        .map(|at| (entries[at].mode, entries[at].child));
++    Ok(child)
++}
++
+ pub(crate) fn open_parent(mut current: Dir, path: &str) -> io::Result<Dir> {
+     for part in path.split('/') {
+         current = open_directory(current, part)?;
