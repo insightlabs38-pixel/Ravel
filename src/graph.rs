@@ -45,6 +45,16 @@ impl Repository {
         all_parents: bool,
         limit: usize,
     ) -> io::Result<Vec<(ObjectId, Commit)>> {
+        self.walk_history_impl::<true>(start, path, all_parents, limit)
+    }
+
+    fn walk_history_impl<const PREFETCH: bool>(
+        &self,
+        start: Option<ObjectId>,
+        path: Option<&RepoPath>,
+        all_parents: bool,
+        limit: usize,
+    ) -> io::Result<Vec<(ObjectId, Commit)>> {
         if limit > 10_000 {
             return Err(limit_exceeded("log limit cannot exceed 10000"));
         }
@@ -53,13 +63,17 @@ impl Repository {
         let mut roots = HashMap::new();
         let mut paths = HashMap::new();
         let mut history = Vec::new();
+        let mut prefetched = None;
         let mut edges = 0;
         let mut output = 0;
         while history.len() < limit {
             let Some(id) = pending.pop() else {
                 break;
             };
-            let commit = load_commit(self, id)?;
+            let commit = match prefetched.take() {
+                Some((cached, commit)) if cached == id => commit,
+                _ => load_commit(self, id)?,
+            };
             let parents = if all_parents {
                 &commit.parents[..]
             } else {
@@ -75,6 +89,14 @@ impl Repository {
                     here.is_some()
                 } else {
                     let mut differs = false;
+                    // Only the first unseen parent will be visited next in
+                    // this DFS. Keep that already verified Commit, not every
+                    // parent message or an additional graph-wide cache.
+                    let next = if PREFETCH {
+                        parents.iter().find(|&p| !seen.contains(p))
+                    } else {
+                        None
+                    };
                     for parent in parents {
                         let root = if let Some(root) = roots.get(parent) {
                             *root
@@ -82,7 +104,11 @@ impl Repository {
                             if roots.len() >= WALK_NODES {
                                 return Err(limit_exceeded("path history exceeds tree budget"));
                             }
-                            let root = load_commit(self, *parent)?.root;
+                            let previous = load_commit(self, *parent)?;
+                            let root = previous.root;
+                            if Some(parent) == next {
+                                prefetched = Some((*parent, previous));
+                            }
                             roots.insert(*parent, root);
                             root
                         };
@@ -214,4 +240,115 @@ fn reachable(
 
 fn limit_exceeded(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message)
+}
+
+#[cfg(test)]
+mod prefetch_tests {
+    use super::*;
+    use crate::format::{Identity, MetadataObject, Mode, TreeEntry};
+    use std::{hint::black_box, time::Instant};
+
+    fn tree(repo: &Repository, data: &[u8]) -> ObjectId {
+        let blob = repo.pool().put_blob(data, data.len() as u64).unwrap();
+        repo.pool()
+            .put_metadata(&MetadataObject::Tree(vec![TreeEntry {
+                name: b"tracked".to_vec(),
+                mode: Mode::File,
+                child: blob,
+            }]))
+            .unwrap()
+    }
+
+    fn commit(
+        repo: &Repository,
+        root: ObjectId,
+        parents: Vec<ObjectId>,
+        sequence: usize,
+    ) -> ObjectId {
+        let who = Identity {
+            name: b"Fixture".to_vec(),
+            email: b"fixture@example.test".to_vec(),
+            seconds: sequence as i64,
+            offset_minutes: 0,
+        };
+        repo.pool()
+            .put_metadata(&MetadataObject::Commit(Commit {
+                root,
+                parents,
+                author: who.clone(),
+                committer: who,
+                message: format!("revision {sequence}").into_bytes(),
+            }))
+            .unwrap()
+    }
+
+    #[test]
+    fn deferred_parent_commit_matches_first_parent_and_full_dag_results() {
+        let t = tempfile::tempdir().unwrap();
+        let repo = Repository::initialize(t.path()).unwrap();
+        let old = tree(&repo, b"start");
+        let new = tree(&repo, b"changed");
+        let base = commit(&repo, old, vec![], 0);
+        let ours = commit(&repo, old, vec![base], 1);
+        let theirs = commit(&repo, new, vec![base], 2);
+        let combined = commit(&repo, old, vec![ours, theirs], 3);
+        let tail = commit(&repo, new, vec![combined], 4);
+        let path: RepoPath = "tracked".parse().unwrap();
+        let absent: RepoPath = "missing".parse().unwrap();
+        for filter in [Some(&path), Some(&absent), None] {
+            for all in [false, true] {
+                for limit in [0, 1, 3, 10] {
+                    assert_eq!(
+                        repo.walk_history_impl::<false>(Some(tail), filter, all, limit)
+                            .unwrap(),
+                        repo.walk_history(Some(tail), filter, all, limit).unwrap()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "warm native commit metadata A/B measurement"]
+    fn parent_metadata_handoff_comparison() {
+        let t = tempfile::tempdir().unwrap();
+        let repo = Repository::initialize(t.path()).unwrap();
+        let roots = [tree(&repo, b"track-a"), tree(&repo, b"track-b")];
+        let mut previous = None;
+        for n in 0..2048 {
+            previous = Some(commit(
+                &repo,
+                roots[(n / 127) % 2],
+                previous.into_iter().collect(),
+                n,
+            ));
+        }
+        for filter in [Some("tracked".parse::<RepoPath>().unwrap()), None] {
+            let path = filter.as_ref();
+            let expected = repo
+                .walk_history_impl::<false>(previous, path, false, 2048)
+                .unwrap();
+            for round in 0..8 {
+                let measure = |prefetch| {
+                    let t = Instant::now();
+                    let value = black_box(if prefetch {
+                        repo.walk_history(previous, path, false, 2048)
+                    } else {
+                        repo.walk_history_impl::<false>(previous, path, false, 2048)
+                    })
+                    .unwrap();
+                    let us = t.elapsed().as_micros();
+                    assert_eq!(value, expected);
+                    us
+                };
+                let (a, b) = if round % 2 == 0 {
+                    (measure(false), measure(true))
+                } else {
+                    let b = measure(true);
+                    (measure(false), b)
+                };
+                println!("{},{round},{},{a},{b}", path.is_some(), expected.len());
+            }
+        }
+    }
 }
