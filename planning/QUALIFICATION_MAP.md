@@ -14,3 +14,5 @@ No public release or submission has been made. The later hosted jobs qualify the
 The later combined checkpoint `e844957` passed 154 local all-feature tests, strict lint and format, and the default one-command workflow. Its newer hosted matrix (50427916886) passed Linux and macOS but failed Windows compilation because the CAS-only tree builder unnecessarily had a Unix guard. The follow-up makes that helper portable without enabling writable checkout on Windows. Its new matrix, not the earlier run, must verify offline stack replay there.
 
 The first recheck (50428279944) got past the tree-builder error but caught an unnecessary Unix guard on common journal SQL imports. The next patch restores those imports everywhere. It does not make worktree replay writable on Windows; it allows the shared metadata journal and offline stack path to compile there.
+
+Recheck 50428503172 passed all four hosted platforms at `394fd8c`, including the Windows offline replay-stack test. This does not enable writable Windows cherry-pick. Anchored worktree status then passed fast CI at `8dc0428` (50428750180).

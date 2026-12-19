@@ -26,11 +26,8 @@ impl StaticSite {
         let mut files = BTreeMap::new();
         for entry in artifact.entries {
             let digest = entry.blob.parse().map_err(io::Error::other)?;
-            if pool.blob_length(digest)? != entry.bytes {
-                return Err(io::Error::other("static artifact length mismatch"));
-            }
             let mut bytes = Vec::with_capacity(entry.bytes as usize);
-            pool.copy_blob(digest, &mut bytes)?;
+            pool.copy_blob_sized(digest, entry.bytes, &mut bytes)?;
             files.insert(entry.path, bytes);
         }
         Ok(Self {

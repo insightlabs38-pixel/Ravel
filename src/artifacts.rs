@@ -187,10 +187,31 @@ impl RunStore {
         Ok(artifact)
     }
     pub fn materialize_artifact(&self, id: ObjectId, into: &Path) -> io::Result<Artifact> {
+        self.materialize_artifact_inner(id, into, false)
+    }
+
+    /// Backend startup owns its output path and does not mount it until copy verification succeeds.
+    #[cfg(all(unix, feature = "backend"))]
+    pub(crate) fn materialize_backend_artifact(
+        &self,
+        id: ObjectId,
+        into: &Path,
+    ) -> io::Result<Artifact> {
+        self.materialize_artifact_inner(id, into, true)
+    }
+
+    fn materialize_artifact_inner(
+        &self,
+        id: ObjectId,
+        into: &Path,
+        private: bool,
+    ) -> io::Result<Artifact> {
         use std::io::Write;
         let value = self.artifact(id)?;
         let pool = LoosePool::open_existing(&self.root().join("artifact-pool"))?;
-        verify_payloads(&pool, &value)?;
+        if !private {
+            verify_payloads(&pool, &value)?;
+        }
         if !cfg!(unix)
             && value
                 .entries
@@ -202,6 +223,7 @@ impl RunStore {
             ));
         }
         fs::create_dir(into)?;
+        let mut cleanup = IncompletePrivateArtifact(private.then_some(into));
         let cap = Dir::open_ambient_dir(into, ambient_authority())?;
         let marker = ".ravel";
         let mut flag = cap.open_with(marker, OpenOptions::new().write(true).create_new(true))?;
@@ -223,7 +245,11 @@ impl RunStore {
                 .open_with(&private, OpenOptions::new().write(true).create_new(true))?
                 .into_std();
             let result = (|| {
-                pool.copy_blob(item.blob.parse().map_err(io::Error::other)?, &mut file)?;
+                pool.copy_blob_sized(
+                    item.blob.parse().map_err(io::Error::other)?,
+                    item.bytes,
+                    &mut file,
+                )?;
                 crate::restore::apply_mode(
                     &file,
                     Mode::try_from(item.mode).map_err(io::Error::other)?,
@@ -240,16 +266,24 @@ impl RunStore {
         cap.remove_file(marker)?;
         #[cfg(unix)]
         cap.open(".")?.into_std().sync_all()?;
+        cleanup.0 = None;
         Ok(value)
     }
 }
+
+struct IncompletePrivateArtifact<'a>(Option<&'a Path>);
+impl Drop for IncompletePrivateArtifact<'_> {
+    fn drop(&mut self) {
+        if let Some(path) = self.0 {
+            let _ = fs::remove_dir_all(path);
+        }
+    }
+}
+
 fn verify_payloads(pool: &LoosePool, artifact: &Artifact) -> io::Result<()> {
     for item in &artifact.entries {
         let id = item.blob.parse().map_err(io::Error::other)?;
-        if pool.blob_length(id)? != item.bytes {
-            return Err(invalid("artifact payload length mismatch"));
-        }
-        pool.verify_blob(id)?;
+        pool.copy_blob_sized(id, item.bytes, io::sink())?;
     }
     Ok(())
 }
@@ -321,4 +355,79 @@ fn invalid(s: &'static str) -> io::Error {
 }
 fn missing() -> io::Error {
     io::Error::new(io::ErrorKind::NotFound, "artifact does not exist")
+}
+
+#[cfg(all(test, unix, feature = "backend"))]
+mod private_export_tests {
+    use super::*;
+    use crate::{format::Identity, repository::Repository, selector::Revision};
+
+    #[test]
+    fn private_backend_export_checks_every_byte_and_cleans_a_failed_candidate() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().join("repo");
+        fs::create_dir(&root).unwrap();
+        let repo = Repository::initialize(&root).unwrap();
+        let branch = "main".parse().unwrap();
+        fs::write(root.join("pipeline.toml"),
+            "schema=1\nname='private-export'\n[[tasks]]\nname='build'\nargv=['/bin/sh','-c','printf first > a; printf second > z']\noutputs=['a','z']\n").unwrap();
+        repo.stage_files(vec!["pipeline.toml".parse().unwrap()])
+            .unwrap();
+        let tip = repo
+            .commit_staged(
+                &branch,
+                Identity {
+                    name: b"Fixture".to_vec(),
+                    email: b"fixture@example.test".to_vec(),
+                    seconds: 1,
+                    offset_minutes: 0,
+                },
+                b"private export".to_vec(),
+            )
+            .unwrap();
+        let revision = Revision::Commit(tip);
+        let definition = repo
+            .pipeline_plan(&revision, &"pipeline.toml".parse().unwrap())
+            .unwrap();
+        let store = RunStore::open(&root.join(".ravel"), true).unwrap();
+        let run = store
+            .run_trusted_host(&definition, |into| {
+                repo.materialize(&revision, into).map(|_| ())
+            })
+            .unwrap();
+        assert_eq!(run.state, "succeeded");
+        let artifact = store.run_artifacts(run.id).unwrap().remove(0).1;
+        let id = artifact.id.parse().unwrap();
+
+        let good = fixture.path().join("complete");
+        store.materialize_backend_artifact(id, &good).unwrap();
+        assert_eq!(fs::read(good.join("a")).unwrap(), b"first");
+        assert_eq!(fs::read(good.join("z")).unwrap(), b"second");
+        assert!(!good.join(".ravel").exists());
+        assert!(store.materialize_backend_artifact(id, &good).is_err());
+        assert_eq!(fs::read(good.join("a")).unwrap(), b"first");
+
+        let blob = &artifact
+            .entries
+            .iter()
+            .find(|entry| entry.path == "z")
+            .unwrap()
+            .blob;
+        let record = store
+            .root()
+            .join("artifact-pool")
+            .join("objects")
+            .join(&blob[..2])
+            .join(&blob[2..]);
+        let mut data = fs::read(&record).unwrap();
+        *data.last_mut().unwrap() ^= 1;
+        fs::write(record, data).unwrap();
+        let private = fixture.path().join("private-failed");
+        assert!(store.materialize_backend_artifact(id, &private).is_err());
+        assert!(!private.exists());
+        let ordinary = fixture.path().join("public-failed");
+        assert!(store.materialize_artifact(id, &ordinary).is_err());
+        assert!(!ordinary.exists());
+        assert_eq!(fs::read(good.join("z")).unwrap(), b"second");
+    }
 }

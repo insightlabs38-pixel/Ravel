@@ -70,7 +70,7 @@ impl LoosePool {
         require_identity(expected, id)?;
         staging.as_file_mut().sync_all()?;
         staging.as_file_mut().rewind()?;
-        verify_blob_bytes(staging.as_file_mut(), id, &mut io::sink())?;
+        verify_blob_bytes(staging.as_file_mut(), id, None, &mut io::sink())?;
         self.publish(staging, id, Kind::Blob)?;
         Ok(id)
     }
@@ -93,7 +93,7 @@ impl LoosePool {
                 if !meta.is_file() || !fs::symlink_metadata(&shard)?.is_dir() {
                     return invalid("object location is not an ordinary directory and file");
                 }
-                verify_blob_bytes(&mut File::open(&path)?, id, &mut io::sink())?;
+                verify_blob_bytes(&mut File::open(&path)?, id, None, &mut io::sink())?;
                 // A cooperating writer may have linked the verified file
                 // but not yet synced its shard. Preserve the durable return
                 // contract before letting this caller publish a reference.
@@ -109,7 +109,7 @@ impl LoosePool {
         staging.write_all(data)?;
         staging.as_file_mut().sync_all()?;
         staging.as_file_mut().rewind()?;
-        verify_blob_bytes(staging.as_file_mut(), id, &mut io::sink())?;
+        verify_blob_bytes(staging.as_file_mut(), id, None, &mut io::sink())?;
         self.publish_at(staging, id, Kind::Blob, &shard, &path)?;
         Ok(id)
     }
@@ -191,7 +191,16 @@ impl LoosePool {
     /// Bytes written to dst are provisional until this returns successfully.
     /// A workspace caller should use a staging file, not a visible destination.
     pub fn copy_blob(&self, id: ObjectId, mut dst: impl Write) -> io::Result<()> {
-        verify_blob_bytes(&mut self.open_object(id)?, id, &mut dst)
+        verify_blob_bytes(&mut self.open_object(id)?, id, None, &mut dst)
+    }
+
+    pub(crate) fn copy_blob_sized(
+        &self,
+        id: ObjectId,
+        len: u64,
+        mut dst: impl Write,
+    ) -> io::Result<()> {
+        verify_blob_bytes(&mut self.open_object(id)?, id, Some(len), &mut dst)
     }
 
     fn publish(&self, staging: NamedTempFile, id: ObjectId, kind: Kind) -> io::Result<()> {
@@ -294,8 +303,16 @@ fn envelope(file: &mut File, kind: Kind, limit: u64) -> io::Result<(u8, u64, u64
     Ok((codec, decoded, stored))
 }
 
-fn verify_blob_bytes(file: &mut File, expected: ObjectId, dst: &mut impl Write) -> io::Result<()> {
+fn verify_blob_bytes(
+    file: &mut File,
+    expected: ObjectId,
+    length: Option<u64>,
+    dst: &mut impl Write,
+) -> io::Result<()> {
     let (_, decoded, _) = envelope(file, Kind::Blob, MAX_BLOB)?;
+    if length.is_some_and(|want| want != decoded) {
+        return invalid("Blob length does not match its declared size");
+    }
     if copy_hashed(file, dst, decoded)? != expected {
         return invalid("blob bytes do not match their object identity");
     }
@@ -388,6 +405,24 @@ fn require_identity(expected: Option<ObjectId>, actual: ObjectId) -> io::Result<
 #[cfg(test)]
 mod expected_publication_tests {
     use super::*;
+
+    #[test]
+    fn expected_copy_length_refuses_before_writing_and_preserves_valid_bytes() {
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir(root.path().join("objects")).unwrap();
+        let pool = LoosePool::open(root.path()).unwrap();
+        let data = b"exact-sized input";
+        let id = pool.put_blob(data.as_slice(), data.len() as u64).unwrap();
+        let mut captured = Vec::new();
+        assert!(
+            pool.copy_blob_sized(id, data.len() as u64 - 1, &mut captured)
+                .is_err()
+        );
+        assert!(captured.is_empty());
+        pool.copy_blob_sized(id, data.len() as u64, &mut captured)
+            .unwrap();
+        assert_eq!(captured, data);
+    }
 
     #[test]
     fn untrusted_declared_identity_never_publishes_alternate_objects() {

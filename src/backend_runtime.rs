@@ -235,7 +235,7 @@ impl RunStore {
         // A previous failed export never supplies the runtime input.
         remove_owned_directory(&materialized)?;
         let id = generation.artifact.parse().map_err(io::Error::other)?;
-        self.materialize_artifact(id, &materialized)?;
+        self.materialize_backend_artifact(id, &materialized)?;
         let result = (|| {
             let src = materialized
                 .to_str()
