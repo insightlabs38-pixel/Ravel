@@ -18,6 +18,18 @@ script from that revision rather than expect an unstamped binary to qualify.
 
 ## Current private full build
 
+Exact Linux x86-64 source `08fd0d437f66d28221009ab4e9128855fb7b6ae865976f3b3e107ddc91c3f9f5`: 9,988,049 bytes; SHA-256
+`e7d9b42fd966563498af9727c6249a98029df3268a270d76565a460f11ec0bdc`. The combined all-feature gate passed **488 tests,
+zero failed**, with 64 dedicated ignores. Strict lint, formatting,
+the 1 MiB CLI stack, and the protected Project workflow passed. The
+unpacked exact CLI also verified cross-mount sparse filesystem export,
+typed environment merges through an actual C build, and read-only
+pack-size previews against both real raw and compact replacements.
+The [hosted RustFS lane](https://github.com/insightlabs38-pixel/Ravel/actions/runs/50532929222) and ordinary CI passed this exact source.
+This is a private build, not a release.
+
+## Earlier private full build: 295de28
+
 Exact Linux x86-64 source `295de284157f513991d98ec2f93b4e9af6593f63d263a65849caa57b26c41293`: 9,976,655 bytes; SHA-256
 `4048b3e547a6df0bef02a4b838944260f714426b0909767022152e88de3901a9`. The combined all-feature gate passed **484 tests,
 zero failed**, with 64 dedicated ignores. Strict lint, formatting,

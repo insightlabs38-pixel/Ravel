@@ -10,9 +10,9 @@ README, install/command guides and demo belong to the release phase.
 
 ## Current checkpoint
 
-- **Known-good package: `295de28`.** Full Linux: 484 passed, zero failed and
+- **Known-good package: `08fd0d4`.** Full Linux: 488 passed, zero failed and
   64 dedicated ignores; strict lint, 1 MiB stack and protected Project workflow.
-  Four separate CLI proofs passed against the unpacked binary.
+  Sparse export, compiler merge and repack preview passed against the unpacked CLI.
   [Exact digest and earlier builds](qualification/LOCAL_PACKAGE.md).
 - **Remote workspace:** verified local/S3 plain Project workspace export
   materializes selected exact pins with optional dependencies; the

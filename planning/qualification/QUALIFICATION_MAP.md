@@ -7,7 +7,8 @@ checkpoint does not substitute for an exact later build.
 
 | Current evidence | Supported scope |
 | --- | --- |
-| Exact `295de28` full native Linux gate and private full archive | 484 passed, zero failed, 64 dedicated ignores; strict lint, 1 MiB, protected Project dogfood, and four independent unpacked CLI proofs. [Archive digest](LOCAL_PACKAGE.md#current-private-full-build). |
+| Exact `08fd0d4` full native Linux gate and private full archive | 488 passed, zero failed, 64 dedicated ignores; strict lint, 1 MiB, protected Project dogfood, plus three independent unpacked CLI proofs. [Archive digest](LOCAL_PACKAGE.md#current-private-full-build). |
+| Exact `295de28` full native Linux gate and private full archive | 484 passed, zero failed, 64 dedicated ignores; strict lint, 1 MiB, protected Project dogfood, and four independent unpacked CLI proofs. [Archive digest](LOCAL_PACKAGE.md#earlier-private-full-build-295de28). |
 | Exact `5684fc7` full native Linux gate and private full archive | 477 passed, zero failed; strict lint, 1 MiB and protected Project dogfood. Installed metadata-only discovery and guarded full restore independently passed; exact hosted RustFS passed. [Archive digest](LOCAL_PACKAGE.md#earlier-private-full-build-5684fc7). |
 | Exact `2a9a31a` full native Linux gate and private full archive | 476 passed, zero failed, 63 dedicated ignores; strict lint, 1 MiB stack, protected Project dogfood. Unpacked real keyed JSON merge and six exact split receipts passed. [Archive digest](LOCAL_PACKAGE.md#earlier-private-full-build-2a9a31a). |
 | Exact `71018a3` full native Linux gate and private full archive | 474 passed, zero failed, 62 dedicated ignores; strict lint, 1 MiB stack, protected Project dogfood and independent exact 1,728-Snapshot archive restore. [Archive digest](LOCAL_PACKAGE.md#earlier-private-full-build-71018a3). |
