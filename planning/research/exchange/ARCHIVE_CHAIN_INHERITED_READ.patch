@@ -1,0 +1,191 @@
+--- a/src/bundle.rs
++++ b/src/bundle.rs
+@@ -160,7 +160,7 @@
+         |target| {
+             let mut receipt = None;
+             let repo = Repository::initialize_bundle_restore(target, None, |repo| {
+-                let completed = ingest(repo, reader, source, root, None, count, true)?;
++                let completed = ingest(repo, reader, source, root, None, count, IngestMode::Fresh)?;
+                 publish(repo, &"main".parse().map_err(io::Error::other)?, None, root)?;
+                 restore_cut("before-ready");
+                 receipt = Some(completed);
+@@ -223,6 +223,13 @@
+     }
+ }
+ 
++#[derive(Clone, Copy)]
++enum IngestMode {
++    Fresh,
++    Ordinary,
++    PrivateChain,
++}
++
+ impl Repository {
+     pub fn receive_bundle(
+         &self,
+@@ -230,6 +237,27 @@
+         branch: &crate::refs::BranchName,
+         expected_base: Option<ObjectId>,
+     ) -> io::Result<BundleReceipt> {
++        self.receive_with_mode(input, branch, expected_base, IngestMode::Ordinary)
++    }
++
++    /// The backup verifier owns a fresh temporary repository and still deeply
++    /// checks every resulting root before publishing its disposable ref.
++    pub(crate) fn verify_backup_increment(
++        &self,
++        input: &Path,
++        branch: &crate::refs::BranchName,
++        expected: ObjectId,
++    ) -> io::Result<BundleReceipt> {
++        self.receive_with_mode(input, branch, Some(expected), IngestMode::PrivateChain)
++    }
++
++    fn receive_with_mode(
++        &self,
++        input: &Path,
++        branch: &crate::refs::BranchName,
++        expected_base: Option<ObjectId>,
++        mode: IngestMode,
++    ) -> io::Result<BundleReceipt> {
+         if self.current_branch()? == *branch || self.read_branch(branch)?.is_some() {
+             return Err(invalid("receive requires a new inactive branch"));
+         }
+@@ -237,7 +265,12 @@
+         if expected_base.is_some() && expected_base != base {
+             return Err(invalid("bundle base does not match expected base"));
+         }
+-        apply(self, reader, source, root, base, count, branch)
++        let receipt = ingest(self, reader, source, root, base, count, mode)?;
++        // This checked CAS deeply walks the complete exact new root, including
++        // all strict ancestor content. No private intermediate refs are
++        // accepted based on envelope or inventory checks alone.
++        publish(self, branch, None, root)?;
++        Ok(receipt)
+     }
+ }
+ type Header = (
+@@ -274,20 +307,6 @@
+     }
+     Ok((reader, source, root, base, count))
+ }
+-fn apply(
+-    repo: &Repository,
+-    reader: HashReader<compact::Input>,
+-    source: Uuid,
+-    root: ObjectId,
+-    base: Option<ObjectId>,
+-    count: usize,
+-    branch: &crate::refs::BranchName,
+-) -> io::Result<BundleReceipt> {
+-    let receipt = ingest(repo, reader, source, root, base, count, false)?;
+-    publish(repo, branch, None, root)?;
+-    Ok(receipt)
+-}
+-
+ /// Use the same exact closure and byte budget as a bundle, but keep the
+ /// filesystem-to-filesystem transfer in the two verified native pools.
+ pub(crate) fn copy_local_objects(
+@@ -515,14 +534,18 @@
+     root: ObjectId,
+     base: Option<ObjectId>,
+     count: usize,
+-    provisional: bool,
++    mode: IngestMode,
+ ) -> io::Result<BundleReceipt> {
+     let base_objects = match base {
++        // Inventory and type/shape checks are still required before ingest.
++        // The per-increment checked CAS and final full archive proof each
++        // verify the inherited payloads; avoid a third read for private chains.
++        Some(id) if matches!(mode, IngestMode::PrivateChain) => closure(repo, id)?,
+         Some(id) => closure_verified(repo, id)?,
+         None => BTreeMap::new(),
+     };
+     let mut total = 0;
+-    let received = if provisional {
++    let received = if matches!(mode, IngestMode::Fresh) {
+         read_private_records(repo.pool(), count, &mut reader, &mut total)?
+     } else {
+         read_records_into(
+@@ -1433,6 +1456,70 @@
+     }
+ 
+     #[test]
++    fn private_chain_cannot_publish_when_an_inherited_blob_is_damaged() {
++        let scratch = tempfile::tempdir().unwrap();
++        let (source, branch, author) = fixture(scratch.path());
++        let payload = b"needed only through an older exact commit";
++        let root = &source.info().root;
++        fs::write(root.join("data"), payload).unwrap();
++        source.stage_files(vec!["data".parse().unwrap()]).unwrap();
++        let base = source
++            .commit_staged(&branch, author.clone(), b"base".to_vec())
++            .unwrap();
++        let initial = scratch.path().join("full");
++        source
++            .write_bundle(&Revision::Commit(base), &initial)
++            .unwrap();
++        fs::write(root.join("data"), b"new branch data").unwrap();
++        source.stage_files(vec!["data".parse().unwrap()]).unwrap();
++        let head = source
++            .commit_staged(&branch, author, b"next".to_vec())
++            .unwrap();
++        let thin = scratch.path().join("thin");
++        let expected = source
++            .write_compact_bundle_from(
++                &Revision::Commit(head),
++                Some(&Revision::Commit(base)),
++                &thin,
++            )
++            .unwrap();
++
++        let target = scratch.path().join("private");
++        restore(&initial, &target).unwrap();
++        let repo = Repository::open(&target).unwrap();
++        let id = crate::object::blob_id(payload);
++        let text = id.to_string();
++        let object = target
++            .join(".ravel/pool/objects")
++            .join(&text[..2])
++            .join(&text[2..]);
++        let good = fs::read(&object).unwrap();
++        let mut damaged = good.clone();
++        *damaged.last_mut().unwrap() ^= 1;
++        fs::write(&object, damaged).unwrap();
++        assert!(repo.pool().blob_envelope(id).is_ok());
++        assert!(repo.pool().verify_blob(id).is_err());
++
++        let reference = "archive-check-01".parse().unwrap();
++        let problem = repo
++            .verify_backup_increment(&thin, &reference, base)
++            .unwrap_err();
++        assert!(problem.to_string().contains(&text), "{problem}");
++        assert_eq!(repo.read_branch(&reference).unwrap(), None);
++        fs::write(object, good).unwrap();
++
++        let got = repo
++            .verify_backup_increment(&thin, &reference, base)
++            .unwrap();
++        assert_eq!(
++            serde_json::to_value(got).unwrap(),
++            serde_json::to_value(expected).unwrap()
++        );
++        assert_eq!(repo.read_branch(&reference).unwrap(), Some(head));
++        repo.verify(true).unwrap();
++    }
++
++    #[test]
+     fn compact_bundle_wraps_the_exact_native_stream_and_restores_a_thin_chain() {
+         let t = tempfile::tempdir().unwrap();
+         let (repo, branch, author) = fixture(t.path());
+--- a/src/backup_verify.rs
++++ b/src/backup_verify.rs
+@@ -54,7 +54,7 @@
+         let reference = format!("archive-check-{:02}", n + 1)
+             .parse()
+             .map_err(io::Error::other)?;
+-        let receipt = repo.receive_bundle(input, &reference, Some(expected))?;
++        let receipt = repo.verify_backup_increment(input, &reference, expected)?;
+         expected = receipt.commit.parse().map_err(io::Error::other)?;
+         receipts.push(receipt);
+     }
