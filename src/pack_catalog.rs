@@ -477,7 +477,7 @@ fn inventory_with(
             return invalid("packed inventory file disagrees with its committed row");
         }
         if deep {
-            pack.verify_all()?;
+            pack.verify_catalog_identity(id)?;
         }
         for object in pack.indexed_ids() {
             let Some((owner, seen)) = snapshot.locators.get_mut(&object) else {
@@ -555,6 +555,42 @@ fn add_blocks(_totals: &mut PackedInventory, _meta: &cap_std::fs::Metadata) {
 mod survey_tests {
     use super::*;
     use crate::pool::LoosePool;
+
+    #[test]
+    fn deep_inventory_checks_committed_pack_identity_in_both_encodings() {
+        use crate::blob_pack::PackEncoding;
+        for encoding in [PackEncoding::Raw, PackEncoding::Compact] {
+            let root = tempfile::tempdir().unwrap();
+            let pool = LoosePool::open(root.path()).unwrap();
+            let data = vec![19u8; 77_297];
+            let first = pool.put_blob(&data[..], data.len() as u64).unwrap();
+            let other = pool.put_blob(&b"other payload"[..], 13).unwrap();
+            let source = root.path().join("source.pack");
+            BlobPack::write_encoded(&pool, vec![first, other], &source, encoding).unwrap();
+            let receipt = pool.attach_blob_pack(&source).unwrap();
+            let path = root.path().join("packs");
+            let directory =
+                cap_std::fs::Dir::open_ambient_dir(&path, cap_std::ambient_authority()).unwrap();
+            let retained = [first, other].into_iter().collect();
+            assert_eq!(inventory(&directory, &path, true, &retained).unwrap().1, 2);
+
+            // A syntactically valid catalog can claim the wrong physical name
+            // even if both logical payloads and the locator are still intact.
+            let claimed = ObjectId([5; 32]);
+            fs::rename(
+                file(&path, receipt.pack.parse().unwrap()),
+                file(&path, claimed),
+            )
+            .unwrap();
+            let db = database(&path, false).unwrap();
+            db.execute("UPDATE packs SET identity=?1", [&claimed.0[..]])
+                .unwrap();
+            assert_eq!(inventory(&directory, &path, false, &retained).unwrap().1, 2);
+            let e = inventory(&directory, &path, true, &retained).unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+            assert!(e.to_string().contains("committed physical identity"), "{e}");
+        }
+    }
 
     #[test]
     fn deep_inventory_releases_catalog_snapshot_before_scanning_physical_packs() {

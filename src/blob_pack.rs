@@ -385,6 +385,43 @@ impl BlobPack {
         }
     }
 
+    /// In addition to every logical Blob, check that the physical file is
+    /// exactly the generation named by the catalog. Traverse payloads once
+    /// even for compact records; compressed bytes also feed the outer hash.
+    pub(crate) fn verify_catalog_identity(&mut self, expected: ObjectId) -> io::Result<()> {
+        self.file.seek(SeekFrom::Start(0))?;
+        let mut input = DigestReader {
+            input: &mut self.file,
+            hash: blake3::Hasher::new(),
+        };
+        let (encoding, count) = read_header(&mut input, MAX_ROWS)?;
+        if encoding != self.encoding || count != self.entries.len() {
+            return invalid("Blob pack header changed during catalog verification");
+        }
+        let mut decoded_total = 0;
+        for (n, &entry) in self.entries.iter().enumerate() {
+            let boundary = self.entries.get(n + 1).map_or(self.data_end, |e| e.offset);
+            let frame = checked_frame(&mut input, encoding, entry, boundary)?;
+            add_decoded(&mut decoded_total, frame.decoded)?;
+            copy_frame(
+                &mut input,
+                frame,
+                &mut io::sink(),
+                &mut self.payload,
+                &mut self.decoder,
+            )?;
+        }
+        // The index/footer were already verified on open. Include them
+        // verbatim in the same physical digest, with an exact EOF check.
+        let footer = count as u64 * ROW + 40;
+        if io::copy(&mut (&mut input).take(footer + 1), &mut io::sink())? != footer
+            || input.hash.finalize().as_bytes() != &expected.0
+        {
+            return invalid("packed inventory file differs from committed physical identity");
+        }
+        Ok(())
+    }
+
     fn prefers_buffered_scan(&self) -> bool {
         !self.entries.is_empty()
             && self.data_end - PREFIX <= self.file.capacity() as u64 * self.entries.len() as u64
@@ -585,14 +622,33 @@ impl BlobPack {
     fn at_entry(&mut self, index: usize) -> io::Result<Frame> {
         let entry = self.entries[index];
         let boundary = self.entry_boundary(index);
-        let frame = Frame::read(&mut self.file, self.encoding)?;
-        if frame.id != entry.id
-            || record_end(entry.offset, frame.stored, self.encoding)? != boundary
-        {
-            return invalid("Blob pack header does not match its index");
-        }
-        Ok(frame)
+        checked_frame(&mut self.file, self.encoding, entry, boundary)
     }
+}
+
+struct DigestReader<R> {
+    input: R,
+    hash: blake3::Hasher,
+}
+impl<R: Read> Read for DigestReader<R> {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        let n = self.input.read(bytes)?;
+        self.hash.update(&bytes[..n]);
+        Ok(n)
+    }
+}
+
+fn checked_frame(
+    input: &mut impl Read,
+    encoding: PackEncoding,
+    entry: Entry,
+    boundary: u64,
+) -> io::Result<Frame> {
+    let frame = Frame::read(input, encoding)?;
+    if frame.id != entry.id || record_end(entry.offset, frame.stored, encoding)? != boundary {
+        return invalid("Blob pack header does not match its index");
+    }
+    Ok(frame)
 }
 
 fn copy_frame(
