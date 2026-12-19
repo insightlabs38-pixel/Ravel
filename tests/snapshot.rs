@@ -1490,3 +1490,166 @@ fn project_sparse_export_uses_pinned_dependencies_and_never_reads_omitted_bindin
     assert_eq!(fs::read(with.join("apps/ui/f")).unwrap(), b"pinned app");
     assert!(!with.join("elsewhere").exists());
 }
+
+#[test]
+fn project_ref_archive_restores_divergent_refs_and_shared_closure_offline() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path();
+    let app_path = directory(root, "physical-app");
+    let lib_path = directory(root, "physical-lib");
+    let source = directory(root, "source-project");
+    let app = Repository::initialize(&app_path).unwrap();
+    let lib = Repository::initialize(&lib_path).unwrap();
+    let p = Project::initialize(&source, "branched").unwrap();
+    let mut bytes = vec![b'a'; 512 << 10];
+    native(&app, &bytes);
+    add(&p, &app, "app");
+    let first = cli(&source, &["project", "snapshot", "create"])["snapshot"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    for name in ["release/one", "review"] {
+        p.fork_snapshot(&name.parse().unwrap(), &first.parse().unwrap())
+            .unwrap();
+    }
+    // Make the snapshots diverge even though their component commits share whole history.
+    bytes[0] = b'b';
+    native(&app, &bytes);
+    let main = cli(
+        &source,
+        &["project", "snapshot", "create", "--pin", "app=@"],
+    )["snapshot"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let main_manifest = p.manifest().unwrap().id;
+    let lib_commit = native(&lib, b"review only");
+    add(&p, &lib, "lib");
+    bytes[0] = b'c';
+    native(&app, &bytes);
+    let review = cli(
+        &source,
+        &[
+            "project", "snapshot", "create", "--ref", "review", "--pin", "app=@", "--pin", "lib=@",
+        ],
+    )["snapshot"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    p.prepare_snapshot(&"unpublished".parse().unwrap(), None, &BTreeMap::new())
+        .unwrap();
+    fs::write(app_path.join("f"), b"discard dirty copy").unwrap();
+
+    let archive = root.join("refs.ravel");
+    let result = cli(
+        &source,
+        &[
+            "project",
+            "bundle-refs",
+            "--into",
+            archive.to_str().unwrap(),
+        ],
+    );
+    let report = &result["exchange"];
+    assert_eq!(
+        report["refs"],
+        serde_json::json!({"main":main,"release/one":first,"review":review})
+    );
+    assert_eq!(report["primary_ref"], "main");
+    assert_eq!(report["snapshot"], main);
+    assert_eq!(report["snapshots"], 3);
+    assert_eq!(report["repositories"], 2);
+    assert_eq!(report["objects"], 12);
+    let repeat = root.join("refs-repeat.ravel");
+    cli(
+        &source,
+        &["project", "bundle-refs", "--into", repeat.to_str().unwrap()],
+    );
+    assert_eq!(fs::read(&archive).unwrap(), fs::read(repeat).unwrap());
+    let absent = root.join("absent");
+    assert!(
+        p.write_ref_bundle(&"unpublished".parse().unwrap(), &absent)
+            .is_err()
+    );
+    assert!(!absent.exists());
+    let mut individual_bytes = 0;
+    for (n, name) in ["main", "release/one", "review"].into_iter().enumerate() {
+        let archive = root.join(format!("single-{n}.ravel"));
+        p.write_snapshot_bundle(&name.parse().unwrap(), &archive)
+            .unwrap();
+        individual_bytes += fs::metadata(archive).unwrap().len();
+    }
+    let combined_bytes = fs::metadata(&archive).unwrap().len();
+    eprintln!("three-ref fixture: separate={individual_bytes} union={combined_bytes}");
+    assert!(combined_bytes * 4 < individual_bytes * 3);
+    for path in [&source, &app_path, &lib_path] {
+        fs::rename(path, path.with_extension("offline")).unwrap();
+    }
+    let scratch = directory(root, "scratch");
+    assert_eq!(
+        cli(
+            root,
+            &[
+                "project",
+                "verify-bundle-refs",
+                archive.to_str().unwrap(),
+                "--scratch",
+                scratch.to_str().unwrap()
+            ]
+        ),
+        result
+    );
+    assert_eq!(fs::read_dir(&scratch).unwrap().count(), 0);
+    assert!(
+        ravel::project_exchange::restore_snapshot_bundle(
+            &archive,
+            &absent,
+            &"main".parse().unwrap()
+        )
+        .is_err()
+    );
+    assert!(!absent.exists());
+    let dest = root.join("recovered");
+    assert_eq!(
+        cli(
+            root,
+            &[
+                "project",
+                "restore-refs",
+                archive.to_str().unwrap(),
+                "--into",
+                dest.to_str().unwrap()
+            ]
+        ),
+        result
+    );
+    let restored = Project::open(&dest).unwrap();
+    assert_eq!(restored.info().id, p.info().id);
+    assert_eq!(restored.manifest().unwrap().id, main_manifest);
+    assert!(restored.snapshot_intents(10).unwrap().is_empty());
+    assert_eq!(
+        restored
+            .verify_snapshot(&"review".parse().unwrap(), true)
+            .unwrap()
+            .snapshots,
+        2
+    );
+    let review = restored
+        .resolve_snapshot(&"review".parse().unwrap())
+        .unwrap();
+    assert_eq!(review.parents, vec![first.parse().unwrap()]);
+    assert!(review.pins.iter().any(|pin| pin.commit == lib_commit));
+
+    let verify_archive = root.join("broken.ravel");
+    let mut broken = fs::read(&archive).unwrap();
+    let last = broken.len() - 1;
+    broken[last] ^= 1;
+    fs::write(&verify_archive, broken).unwrap();
+    assert!(
+        ravel::backup_verify::verify_project_ref_archive(&verify_archive, Some(&scratch)).is_err()
+    );
+    assert_eq!(fs::read_dir(&scratch).unwrap().count(), 0);
+    assert!(ravel::project_exchange::restore_ref_bundle(&verify_archive, &absent).is_err());
+    assert!(Project::open(&absent).is_err());
+    assert!(ravel::project_exchange::restore_ref_bundle(&archive, &dest).is_err());
+}

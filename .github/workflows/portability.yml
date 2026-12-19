@@ -1,3 +1,4 @@
+# Qualification point: verify exact multi-ref Project backup and branch names.
 # Qualification point: scoped OCI receipts remain portable outside Unix execution.
 # Qualification point: exact non-destructive Project Snapshot revert and fork refs.
 # Qualification point: shared portable replay receipt types and migration.

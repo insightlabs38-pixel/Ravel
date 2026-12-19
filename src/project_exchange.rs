@@ -1,4 +1,4 @@
-//! Portable exchange of one published Project Snapshot and its ancestor spine.
+//! Portable exchange of published Project refs and their exact ancestor closure.
 //! No workstation paths, runtime runs, or uncommitted bytes enter the archive.
 use crate::{
     bundle::{self, HashReader, HashWriter},
@@ -9,7 +9,7 @@ use crate::{
     refs::BranchName,
     repository::Repository,
     snapshot_identity::{Pin, Snapshot},
-    snapshots::{SnapshotSelector, bound_repository},
+    snapshots::{MAX_EXCHANGE_REFS, SnapshotSelector, bound_repository},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -21,6 +21,7 @@ use std::{
 use uuid::Uuid;
 
 const MAGIC: &[u8] = b"RAVEL-PROJECT-BUNDLE\x01";
+const REF_MAGIC: &[u8] = b"RAVEL-PROJECT-BUNDLE\x02";
 const MAX_HEADER: usize = 16 << 20;
 const MAX_OBJECTS: usize = 1_000_000;
 const MAX_REPOSITORIES: usize = 1024;
@@ -33,6 +34,10 @@ pub struct ProjectExchangeReceipt {
     pub repositories: usize,
     pub objects: usize,
     pub object_bytes: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub primary_ref: Option<String>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub refs: BTreeMap<String, String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -41,6 +46,14 @@ struct Header {
     project: Uuid,
     manifests: BTreeMap<String, String>,
     snapshots: Vec<SnapshotRow>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    refs: Option<RefTable>,
+}
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RefTable {
+    primary: String,
+    heads: BTreeMap<String, String>,
 }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -49,6 +62,8 @@ struct SnapshotRow {
     content: String,
     manifest: String,
     pins: Vec<PinRow>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    parent: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -82,6 +97,11 @@ struct Selection {
     project: Uuid,
     manifests: BTreeMap<ObjectId, ManifestVersion>,
     snapshots: Vec<Snapshot>,
+    refs: Option<NamedRefs>,
+}
+struct NamedRefs {
+    primary: BranchName,
+    heads: Vec<(BranchName, ObjectId)>,
 }
 
 impl Project {
@@ -95,40 +115,72 @@ impl Project {
             project: self.info().id,
             manifests,
             snapshots,
+            refs: None,
         };
-        let repos = input.roots()?;
-        let encoded = serde_json::to_vec(&input.header()?).map_err(io::Error::other)?;
-        if encoded.len() > MAX_HEADER {
-            return Err(invalid("Project exchange manifest exceeds its byte limit"));
-        }
-        let parent = into
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        let mut staging = tempfile::NamedTempFile::new_in(parent)?;
-        let mut out = HashWriter::new(staging.as_file_mut());
-        out.write_all(MAGIC)?;
-        out.write_all(&(encoded.len() as u32).to_le_bytes())?;
-        out.write_all(&encoded)?;
-        let mut bytes = 0;
-        let mut objects = 0;
-        for (repository, group) in &repos {
-            let repo = bound_repository(&bindings, group.component, *repository)?;
-            group.verify(&repo)?;
-            let members = group.closure(&repo)?;
-            objects = budget(objects, members.len())?;
-            out.write_all(repository.as_bytes())?;
-            out.write_all(&(members.len() as u32).to_le_bytes())?;
-            bundle::write_records(&repo, &members, &mut out, &mut bytes)?;
-        }
-        let digest = out.hash.finalize();
-        staging.as_file_mut().write_all(digest.as_bytes())?;
-        staging.as_file().sync_all()?;
-        staging.persist_noclobber(into).map_err(|e| e.error)?;
-        #[cfg(unix)]
-        File::open(parent)?.sync_all()?;
-        input.receipt(repos.len(), objects, bytes)
+        write_bundle(&input, &bindings, into)
     }
+
+    pub fn write_ref_bundle(
+        &self,
+        primary: &BranchName,
+        into: &Path,
+    ) -> io::Result<ProjectExchangeReceipt> {
+        let (heads, (snapshots, manifests, bindings)) = self.exchange_ref_selection()?;
+        let input = Selection {
+            project: self.info().id,
+            manifests,
+            snapshots,
+            refs: Some(NamedRefs {
+                primary: primary.clone(),
+                heads,
+            }),
+        };
+        input.head()?;
+        write_bundle(&input, &bindings, into)
+    }
+}
+
+fn write_bundle(
+    input: &Selection,
+    bindings: &BTreeMap<Uuid, (Uuid, std::path::PathBuf)>,
+    into: &Path,
+) -> io::Result<ProjectExchangeReceipt> {
+    let repos = input.roots()?;
+    let encoded = serde_json::to_vec(&input.header()?).map_err(io::Error::other)?;
+    if encoded.len() > MAX_HEADER {
+        return Err(invalid("Project exchange manifest exceeds its byte limit"));
+    }
+    let parent = into
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let mut staging = tempfile::NamedTempFile::new_in(parent)?;
+    let mut out = HashWriter::new(staging.as_file_mut());
+    out.write_all(if input.refs.is_some() {
+        REF_MAGIC
+    } else {
+        MAGIC
+    })?;
+    out.write_all(&(encoded.len() as u32).to_le_bytes())?;
+    out.write_all(&encoded)?;
+    let mut bytes = 0;
+    let mut objects = 0;
+    for (repository, group) in &repos {
+        let repo = bound_repository(bindings, group.component, *repository)?;
+        group.verify(&repo)?;
+        let members = group.closure(&repo)?;
+        objects = budget(objects, members.len())?;
+        out.write_all(repository.as_bytes())?;
+        out.write_all(&(members.len() as u32).to_le_bytes())?;
+        bundle::write_records(&repo, &members, &mut out, &mut bytes)?;
+    }
+    let digest = out.hash.finalize();
+    staging.as_file_mut().write_all(digest.as_bytes())?;
+    staging.as_file().sync_all()?;
+    staging.persist_noclobber(into).map_err(|e| e.error)?;
+    #[cfg(unix)]
+    File::open(parent)?.sync_all()?;
+    input.receipt(repos.len(), objects, bytes)
 }
 
 pub fn restore_snapshot_bundle(
@@ -136,7 +188,11 @@ pub fn restore_snapshot_bundle(
     into: &Path,
     reference: &BranchName,
 ) -> io::Result<ProjectExchangeReceipt> {
-    restore_with(input, into, reference, None, || {})
+    restore_with(input, into, Some(reference), None, || {})
+}
+
+pub fn restore_ref_bundle(input: &Path, into: &Path) -> io::Result<ProjectExchangeReceipt> {
+    restore_with(input, into, None, None, || {})
 }
 
 #[cfg(feature = "s3")]
@@ -147,13 +203,19 @@ pub(crate) fn restore_bound_snapshot(
     project: Uuid,
     snapshot: ObjectId,
 ) -> io::Result<ProjectExchangeReceipt> {
-    restore_with(input, into, reference, Some((project, snapshot)), || {})
+    restore_with(
+        input,
+        into,
+        Some(reference),
+        Some((project, snapshot)),
+        || {},
+    )
 }
 
 fn restore_with(
     input: &Path,
     into: &Path,
-    reference: &BranchName,
+    reference: Option<&BranchName>,
     expected_identity: Option<(Uuid, ObjectId)>,
     before_ready: impl FnOnce(),
 ) -> io::Result<ProjectExchangeReceipt> {
@@ -163,7 +225,13 @@ fn restore_with(
     let mut reader = HashReader::new(File::open(input)?);
     let mut magic = vec![0; MAGIC.len()];
     reader.read_exact(&mut magic)?;
-    if magic != MAGIC {
+    if magic.as_slice()
+        != if reference.is_some() {
+            MAGIC
+        } else {
+            REF_MAGIC
+        }
+    {
         return Err(invalid("not a supported Project exchange bundle"));
     }
     let length = u32::from_le_bytes(read(&mut reader)?) as usize;
@@ -173,15 +241,12 @@ fn restore_with(
     let mut data = vec![0; length];
     reader.read_exact(&mut data)?;
     let wire: Header = serde_json::from_slice(&data).map_err(io::Error::other)?;
-    let input = Selection::parse(wire)?;
+    let input = Selection::parse(wire, reference.is_none())?;
     if serde_json::to_vec(&input.header()?).map_err(io::Error::other)? != data {
         return Err(invalid("Project bundle header is not canonical"));
     }
     let expected = input.roots()?;
-    let head = input
-        .snapshots
-        .last()
-        .ok_or_else(|| invalid("missing Snapshot"))?;
+    let head = input.head()?;
     if expected_identity.is_some_and(|identity| identity != (input.project, head.id)) {
         return Err(invalid(
             "Project bundle does not match the selected remote identity",
@@ -227,7 +292,22 @@ fn restore_with(
             "Project bundle checksum mismatch or trailing bytes",
         ));
     }
-    project.install_exchange(reference, &input.snapshots, &input.manifests, &repositories)?;
+    let single;
+    let refs = match (reference, &input.refs) {
+        (Some(reference), None) => {
+            single = [(reference.clone(), head.id)];
+            &single[..]
+        }
+        (None, Some(refs)) => &refs.heads,
+        _ => return Err(invalid("Project bundle ref mode disagrees with its header")),
+    };
+    project.install_exchange(
+        refs,
+        head.id,
+        &input.snapshots,
+        &input.manifests,
+        &repositories,
+    )?;
     #[cfg(unix)]
     {
         File::open(&area)?.sync_all()?;
@@ -262,6 +342,10 @@ impl Selection {
                     id: snap.id.to_string(),
                     content: snap.content.to_string(),
                     manifest: snap.manifest.to_string(),
+                    parent: self
+                        .refs
+                        .as_ref()
+                        .and_then(|_| snap.parents.first().map(ToString::to_string)),
                     pins: snap
                         .pins
                         .iter()
@@ -274,14 +358,23 @@ impl Selection {
                         .collect(),
                 })
                 .collect(),
+            refs: self.refs.as_ref().map(|refs| RefTable {
+                primary: refs.primary.as_str().to_owned(),
+                heads: refs
+                    .heads
+                    .iter()
+                    .map(|(name, id)| (name.as_str().to_owned(), id.to_string()))
+                    .collect(),
+            }),
         })
     }
 
-    fn parse(header: Header) -> io::Result<Self> {
+    fn parse(header: Header, named: bool) -> io::Result<Self> {
         if header.project.is_nil()
             || header.snapshots.is_empty()
             || header.snapshots.len() > 4096
             || header.manifests.len() > header.snapshots.len()
+            || named != header.refs.is_some()
         {
             return Err(invalid("invalid Project bundle identity or Snapshot count"));
         }
@@ -298,6 +391,7 @@ impl Selection {
         }
         let mut snapshots = Vec::new();
         let mut previous = None;
+        let mut graph = BTreeMap::new();
         let mut used = BTreeSet::new();
         let mut pin_count = 0usize;
         for row in header.snapshots {
@@ -322,9 +416,24 @@ impl Selection {
                     })
                 })
                 .collect::<io::Result<Vec<_>>>()?;
-            let snapshot = Snapshot::assemble(manifest, previous.into_iter().collect(), pins)?;
+            let parent = match (named, row.parent) {
+                (true, parent) => parent.as_deref().map(object).transpose()?,
+                (false, None) => previous,
+                (false, Some(_)) => {
+                    return Err(invalid("v1 Project Snapshot has an explicit parent"));
+                }
+            };
+            if parent.is_some_and(|id| !graph.contains_key(&id)) {
+                return Err(invalid(
+                    "Project bundle Snapshot parent is missing or unordered",
+                ));
+            }
+            let snapshot = Snapshot::assemble(manifest, parent.into_iter().collect(), pins)?;
             if snapshot.id != object(&row.id)? || snapshot.content != object(&row.content)? {
                 return Err(invalid("Project bundle Snapshot identity does not match"));
+            }
+            if graph.insert(snapshot.id, parent).is_some() {
+                return Err(invalid("Project bundle contains duplicate Snapshots"));
             }
             previous = Some(snapshot.id);
             snapshots.push(snapshot);
@@ -332,11 +441,34 @@ impl Selection {
         if used.len() != manifests.len() {
             return Err(invalid("Project bundle contains unused manifests"));
         }
+        let refs = header
+            .refs
+            .map(|table| NamedRefs::parse(table, &graph))
+            .transpose()?;
         Ok(Self {
             project: header.project,
             manifests,
             snapshots,
+            refs,
         })
+    }
+
+    fn head(&self) -> io::Result<&Snapshot> {
+        let Some(refs) = &self.refs else {
+            return self
+                .snapshots
+                .last()
+                .ok_or_else(|| invalid("missing Snapshot"));
+        };
+        let (_, primary) = refs
+            .heads
+            .iter()
+            .find(|(name, _)| *name == refs.primary)
+            .ok_or_else(|| invalid("primary Project ref is not published"))?;
+        self.snapshots
+            .iter()
+            .find(|snapshot| snapshot.id == *primary)
+            .ok_or_else(|| invalid("missing primary Snapshot"))
     }
 
     fn roots(&self) -> io::Result<BTreeMap<Uuid, NativeGroup>> {
@@ -372,10 +504,7 @@ impl Selection {
         objects: usize,
         object_bytes: u64,
     ) -> io::Result<ProjectExchangeReceipt> {
-        let head = self
-            .snapshots
-            .last()
-            .ok_or_else(|| invalid("missing Snapshot"))?;
+        let head = self.head()?;
         Ok(ProjectExchangeReceipt {
             project: self.project,
             snapshot: head.id.to_string(),
@@ -383,7 +512,47 @@ impl Selection {
             repositories,
             objects,
             object_bytes,
+            primary_ref: self.refs.as_ref().map(|r| r.primary.as_str().to_owned()),
+            refs: self.refs.as_ref().map_or_else(BTreeMap::new, |r| {
+                r.heads
+                    .iter()
+                    .map(|(name, id)| (name.as_str().to_owned(), id.to_string()))
+                    .collect()
+            }),
         })
+    }
+}
+
+impl NamedRefs {
+    fn parse(table: RefTable, graph: &BTreeMap<ObjectId, Option<ObjectId>>) -> io::Result<Self> {
+        if !(1..=MAX_EXCHANGE_REFS).contains(&table.heads.len())
+            || !table.heads.contains_key(&table.primary)
+        {
+            return Err(invalid("invalid Project bundle ref table or primary"));
+        }
+        let primary = table.primary.parse().map_err(io::Error::other)?;
+        let mut reached = BTreeSet::new();
+        let mut heads = Vec::with_capacity(table.heads.len());
+        for (name, id) in table.heads {
+            let name = name.parse().map_err(io::Error::other)?;
+            let id = object(&id)?;
+            let mut next = Some(id);
+            while let Some(current) = next {
+                if !reached.insert(current) {
+                    break;
+                }
+                next = *graph
+                    .get(&current)
+                    .ok_or_else(|| invalid("Project ref selects a missing Snapshot"))?;
+            }
+            heads.push((name, id));
+        }
+        if reached.len() != graph.len() {
+            return Err(invalid(
+                "Project bundle includes Snapshots outside its published ref closure",
+            ));
+        }
+        Ok(Self { primary, heads })
     }
 }
 
@@ -416,10 +585,15 @@ mod tests {
             return;
         };
         let into = std::env::var_os("RAVEL_RESTORE_CUT_INTO").unwrap();
+        let reference = "main".parse().unwrap();
         restore_with(
             Path::new(&bundle),
             Path::new(&into),
-            &"main".parse().unwrap(),
+            if std::env::var_os("RAVEL_RESTORE_CUT_REFS").is_some() {
+                None
+            } else {
+                Some(&reference)
+            },
             None,
             || {
                 std::process::exit(71);
@@ -427,6 +601,79 @@ mod tests {
         )
         .unwrap();
         panic!("restore did not reach the cut point");
+    }
+
+    #[test]
+    fn ref_table_rejects_missing_heads_or_unselected_history() {
+        let a = ObjectId([1; 32]);
+        let b = ObjectId([2; 32]);
+        let other = ObjectId([3; 32]);
+        let graph = BTreeMap::from([(a, None), (b, Some(a)), (other, None)]);
+        let table = |extra: ObjectId| RefTable {
+            primary: "main".into(),
+            heads: BTreeMap::from([
+                ("main".into(), b.to_string()),
+                ("side".into(), extra.to_string()),
+            ]),
+        };
+        assert!(NamedRefs::parse(table(a), &graph).is_err());
+        assert!(NamedRefs::parse(table(ObjectId([4; 32])), &graph).is_err());
+        assert!(NamedRefs::parse(table(other), &graph).is_ok());
+    }
+
+    #[test]
+    fn multi_ref_restore_publishes_neither_ref_at_readiness_cut_and_bounds_aliases() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("source");
+        fs::create_dir(&root).unwrap();
+        let project = Project::initialize(&root, "multi-cut").unwrap();
+        let main = "main".parse().unwrap();
+        let side = "side".parse().unwrap();
+        let token = project
+            .prepare_snapshot(&main, None, &BTreeMap::new())
+            .unwrap();
+        let published = project.resume_snapshot(token.operation).unwrap();
+        project
+            .fork_snapshot(&side, &SnapshotSelector::Id(published.id))
+            .unwrap();
+        let bundle = t.path().join("refs.ravel");
+        let receipt = project.write_ref_bundle(&main, &bundle).unwrap();
+        assert_eq!(receipt.snapshots, 1);
+        let cut = t.path().join("interrupted");
+        let child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "project_exchange::tests::project_restore_cut_child",
+            ])
+            .env("RAVEL_RESTORE_CUT_BUNDLE", &bundle)
+            .env("RAVEL_RESTORE_CUT_INTO", &cut)
+            .env("RAVEL_RESTORE_CUT_REFS", "1")
+            .status()
+            .unwrap();
+        assert_eq!(child.code(), Some(71));
+        assert!(!cut.join(METADATA).join("READY").exists());
+        assert!(Project::open(&cut).is_err());
+        assert!(Project::initialize(&cut, "multi-cut").is_err());
+        let clean = t.path().join("recovered");
+        restore_ref_bundle(&bundle, &clean).unwrap();
+        let restored = Project::open(&clean).unwrap();
+        assert_eq!(restored.snapshot_ref(&main).unwrap(), Some(published.id));
+        assert_eq!(restored.snapshot_ref(&side).unwrap(), Some(published.id));
+        for n in 2..=MAX_EXCHANGE_REFS {
+            project
+                .fork_snapshot(
+                    &format!("alias-{n}").parse().unwrap(),
+                    &SnapshotSelector::Id(published.id),
+                )
+                .unwrap();
+        }
+        assert_eq!(
+            project.snapshot_refs(300).unwrap().len(),
+            MAX_EXCHANGE_REFS + 1
+        );
+        let excess = t.path().join("too-many.ravel");
+        assert!(project.write_ref_bundle(&main, &excess).is_err());
+        assert!(!excess.exists());
     }
 
     #[test]

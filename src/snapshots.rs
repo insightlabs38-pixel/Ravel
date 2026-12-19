@@ -10,7 +10,11 @@ use crate::{
     snapshot_identity::{Pin, Snapshot},
 };
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
-use std::{collections::BTreeMap, io, path::PathBuf};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io,
+    path::PathBuf,
+};
 use uuid::Uuid;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -59,6 +63,8 @@ impl std::str::FromStr for SnapshotSelector {
     }
 }
 
+pub(crate) const MAX_EXCHANGE_REFS: usize = 256;
+type ExchangeRefs = Vec<(BranchName, ObjectId)>;
 type ExchangeSelection = (
     Vec<Snapshot>,
     BTreeMap<ObjectId, ManifestVersion>,
@@ -71,47 +77,25 @@ impl Project {
     ) -> io::Result<ExchangeSelection> {
         let mut c = self.connection()?;
         let tx = c.transaction().map_err(sql_error)?;
-        let mut current = resolve_snapshot(&tx, selector)?;
-        let mut history = Vec::new();
-        let mut manifests = BTreeMap::new();
-        let mut pins = 0usize;
-        let mut portable_manifest_bytes = 0usize;
-        loop {
-            if history.len() == 4096 {
-                return Err(invalid("Project exchange exceeds 4096 Snapshots"));
-            }
-            pins += current.pins.len();
-            if pins > 65_536 {
-                return Err(invalid("Project exchange exceeds 65536 pins"));
-            }
-            if let std::collections::btree_map::Entry::Vacant(entry) =
-                manifests.entry(current.manifest)
-            {
-                let manifest = load_manifest(&tx, current.manifest)?;
-                portable_manifest_bytes += manifest.manifest.canonical_toml()?.len();
-                if portable_manifest_bytes > 16 << 20 {
-                    return Err(invalid("Project exchange exceeds portable manifest budget"));
-                }
-                entry.insert(manifest);
-            }
-            let parent = current.parents.first().copied();
-            history.push(current);
-            match parent {
-                Some(parent) => {
-                    current = read_snapshot(&tx, parent)?.ok_or_else(|| {
-                        invalid("Project exchange is missing a Snapshot ancestor")
-                    })?;
-                }
-                None => break,
-            }
+        let id = snapshot_selection_id(&tx, selector)?;
+        collect_exchange(&tx, [id])
+    }
+
+    pub(crate) fn exchange_ref_selection(&self) -> io::Result<(ExchangeRefs, ExchangeSelection)> {
+        let mut c = self.connection()?;
+        let tx = c.transaction().map_err(sql_error)?;
+        let refs = list_snapshot_refs(&tx, MAX_EXCHANGE_REFS + 1)?;
+        if refs.is_empty() || refs.len() > MAX_EXCHANGE_REFS {
+            return Err(invalid("Project ref archive requires 1–256 published refs"));
         }
-        history.reverse();
-        Ok((history, manifests, bindings(&tx)?))
+        let selection = collect_exchange(&tx, refs.iter().map(|(_, id)| *id))?;
+        Ok((refs, selection))
     }
 
     pub(crate) fn install_exchange(
         &self,
-        reference: &BranchName,
+        references: &[(BranchName, ObjectId)],
+        primary: ObjectId,
         history: &[Snapshot],
         manifests: &BTreeMap<ObjectId, ManifestVersion>,
         repositories: &BTreeMap<Uuid, Repository>,
@@ -121,20 +105,26 @@ impl Project {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql_error)?;
         create_schema(&tx)?;
-        let mut prior: Option<ObjectId> = None;
+        let mut written = BTreeSet::new();
         let mut retained: BTreeMap<Uuid, Vec<(Uuid, Pin)>> = BTreeMap::new();
         for snapshot in history {
             let manifest = manifests
                 .get(&snapshot.manifest)
                 .ok_or_else(|| invalid("missing restored manifest"))?;
-            if snapshot.parents != prior.into_iter().collect::<Vec<_>>() {
-                return Err(invalid("restored Snapshot ancestry is disconnected"));
+            let parent = snapshot.parents.first().copied();
+            if snapshot.parents.len() > 1
+                || parent.is_some_and(|id| !written.contains(&id))
+                || !written.insert(snapshot.id)
+            {
+                return Err(invalid(
+                    "restored Snapshot ancestry is disconnected or duplicated",
+                ));
             }
             crate::project::advance_manifest(&tx, &manifest.manifest)?;
             let op = Uuid::new_v4();
             tx.execute(
                 "INSERT INTO snapshots(id,manifest,parent,content,pin_count,operation) VALUES(?1,?2,?3,?4,?5,?6)",
-                params![&snapshot.id.0[..], &snapshot.manifest.0[..], prior.map(|id| id.0.to_vec()),
+                params![&snapshot.id.0[..], &snapshot.manifest.0[..], parent.map(|id| id.0.to_vec()),
                         &snapshot.content.0[..], snapshot.pins.len(), op.to_string()],
             ).map_err(sql_error)?;
             for (component, pin) in manifest.manifest.components.iter().zip(&snapshot.pins) {
@@ -153,7 +143,6 @@ impl Project {
                     "restored Snapshot differs from its verified selection",
                 ));
             }
-            prior = Some(snapshot.id);
         }
         for (id, pins) in retained {
             repositories
@@ -161,12 +150,25 @@ impl Project {
                 .ok_or_else(|| invalid("missing retention repository"))?
                 .retain_exchange_pins(self.info().id, &pins)?;
         }
-        let head = prior.ok_or_else(|| invalid("Project exchange has no Snapshot"))?;
-        tx.execute(
-            "INSERT INTO snapshot_refs(name,id) VALUES(?1,?2)",
-            params![reference.as_str(), &head.0[..]],
-        )
-        .map_err(sql_error)?;
+        let current = history
+            .iter()
+            .find(|s| s.id == primary)
+            .and_then(|s| manifests.get(&s.manifest))
+            .ok_or_else(|| invalid("missing restored primary manifest"))?;
+        crate::project::advance_manifest(&tx, &current.manifest)?;
+        if references.is_empty() || !references.iter().any(|(_, id)| *id == primary) {
+            return Err(invalid("missing restored primary ref"));
+        }
+        for (reference, head) in references {
+            if !written.contains(head) {
+                return Err(invalid("restored ref selects a missing Snapshot"));
+            }
+            tx.execute(
+                "INSERT INTO snapshot_refs(name,id) VALUES(?1,?2)",
+                params![reference.as_str(), &head.0[..]],
+            )
+            .map_err(sql_error)?;
+        }
         tx.commit().map_err(sql_error)
     }
 
@@ -178,23 +180,7 @@ impl Project {
         if limit > 1000 {
             return Err(invalid("Snapshot ref listing limit cannot exceed 1000"));
         }
-        let c = self.connection()?;
-        if version(&c)? < 2 {
-            return Ok(Vec::new());
-        }
-        let mut query = c
-            .prepare("SELECT name,id FROM snapshot_refs ORDER BY name LIMIT ?1")
-            .map_err(sql_error)?;
-        let rows = query
-            .query_map([limit], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
-            })
-            .map_err(sql_error)?;
-        rows.map(|row| {
-            let (name, id) = row.map_err(sql_error)?;
-            Ok((name.parse().map_err(io::Error::other)?, oid(id)?))
-        })
-        .collect()
+        list_snapshot_refs(&self.connection()?, limit)
     }
 
     /// Create an independent ref to an already published Snapshot, without republishing it.
@@ -700,13 +686,91 @@ fn create_schema(c: &Connection) -> io::Result<()> {
     Ok(())
 }
 
+fn list_snapshot_refs(c: &Connection, limit: usize) -> io::Result<Vec<(BranchName, ObjectId)>> {
+    if version(c)? < 2 {
+        return Ok(Vec::new());
+    }
+    let mut query = c
+        .prepare("SELECT name,id FROM snapshot_refs ORDER BY name LIMIT ?1")
+        .map_err(sql_error)?;
+    let rows = query
+        .query_map([limit], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
+        })
+        .map_err(sql_error)?;
+    rows.map(|row| {
+        let (name, id) = row.map_err(sql_error)?;
+        Ok((name.parse().map_err(io::Error::other)?, oid(id)?))
+    })
+    .collect()
+}
+
+fn collect_exchange(
+    db: &Connection,
+    heads: impl IntoIterator<Item = ObjectId>,
+) -> io::Result<ExchangeSelection> {
+    let mut seen = BTreeSet::new();
+    let mut history = Vec::new();
+    let mut manifests = BTreeMap::new();
+    let mut pins = 0;
+    let mut manifest_bytes = 0;
+    for head in heads {
+        let start = history.len();
+        let mut path = BTreeSet::new();
+        let mut next = Some(head);
+        while let Some(id) = next {
+            if seen.contains(&id) {
+                break;
+            }
+            if !path.insert(id) {
+                return Err(invalid(
+                    "Project exchange Snapshot ancestry contains a cycle",
+                ));
+            }
+            if seen.len() + path.len() > 4096 {
+                return Err(invalid("Project exchange exceeds 4096 Snapshots"));
+            }
+            let current = read_snapshot(db, id)?.ok_or_else(|| {
+                if history.len() == start {
+                    missing("Project Snapshot does not exist")
+                } else {
+                    invalid("Project exchange is missing a Snapshot ancestor")
+                }
+            })?;
+            pins += current.pins.len();
+            if pins > 65_536 {
+                return Err(invalid("Project exchange exceeds 65536 pins"));
+            }
+            if let std::collections::btree_map::Entry::Vacant(entry) =
+                manifests.entry(current.manifest)
+            {
+                let manifest = load_manifest(db, current.manifest)?;
+                manifest_bytes += manifest.manifest.canonical_toml()?.len();
+                if manifest_bytes > 16 << 20 {
+                    return Err(invalid("Project exchange exceeds portable manifest budget"));
+                }
+                entry.insert(manifest);
+            }
+            next = current.parents.first().copied();
+            history.push(current);
+        }
+        history[start..].reverse();
+        seen.append(&mut path);
+    }
+    Ok((history, manifests, bindings(db)?))
+}
+
 fn resolve_snapshot(c: &Connection, value: &SnapshotSelector) -> io::Result<Snapshot> {
-    let id = match value {
-        SnapshotSelector::Id(id) => *id,
-        SnapshotSelector::Ref(name) => read_ref(c, name)?
-            .ok_or_else(|| missing("Project Snapshot ref has no published version"))?,
-    };
+    let id = snapshot_selection_id(c, value)?;
     read_snapshot(c, id)?.ok_or_else(|| missing("Project Snapshot does not exist"))
+}
+
+fn snapshot_selection_id(c: &Connection, value: &SnapshotSelector) -> io::Result<ObjectId> {
+    match value {
+        SnapshotSelector::Id(id) => Ok(*id),
+        SnapshotSelector::Ref(name) => read_ref(c, name)?
+            .ok_or_else(|| missing("Project Snapshot ref has no published version")),
+    }
 }
 
 fn read_ref(c: &Connection, name: &BranchName) -> io::Result<Option<ObjectId>> {

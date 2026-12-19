@@ -5,7 +5,7 @@ use crate::{
     object::ObjectId,
     project::Project,
     repository::{Repository, sql_error},
-    snapshot_identity::Pin,
+    snapshot_identity::{Pin, Snapshot},
     snapshots::{SnapshotSelector, bound_repository},
     verify::{VerifiedObjects, walk},
 };
@@ -13,6 +13,7 @@ use serde::Serialize;
 use std::{
     collections::{BTreeMap, btree_map::Entry},
     io,
+    path::PathBuf,
 };
 use uuid::Uuid;
 
@@ -44,7 +45,18 @@ impl Project {
         let (snapshots, _, bindings) = self.exchange_selection(selector)?;
         let head = snapshots
             .last()
-            .ok_or_else(|| io::Error::other("Snapshot history is empty"))?;
+            .ok_or_else(|| io::Error::other("Snapshot history is empty"))?
+            .id;
+        self.verify_snapshot_closure(&snapshots, &bindings, head, deep)
+    }
+
+    pub(crate) fn verify_snapshot_closure(
+        &self,
+        snapshots: &[Snapshot],
+        bindings: &BTreeMap<Uuid, (Uuid, PathBuf)>,
+        head: ObjectId,
+        deep: bool,
+    ) -> io::Result<ProjectVerification> {
         let project = self.info().id;
         let db = self.connection()?;
         let mut lookup = db
@@ -53,7 +65,7 @@ impl Project {
         let mut repos = BTreeMap::<Uuid, Native>::new();
         let mut resolved = BTreeMap::new();
         let mut pins = 0;
-        for snapshot in &snapshots {
+        for snapshot in snapshots {
             if snapshot.project != project {
                 return invalid("Snapshot belongs to a different Project");
             }
@@ -65,7 +77,7 @@ impl Project {
                 pins += 1;
                 let path = match resolved.entry((pin.component, pin.repository)) {
                     Entry::Vacant(target) => {
-                        let repo = bound_repository(&bindings, pin.component, pin.repository)?;
+                        let repo = bound_repository(bindings, pin.component, pin.repository)?;
                         let path = repo.info().root.clone();
                         if repos.len() >= 1024 && !repos.contains_key(&pin.repository) {
                             return invalid("Project verification exceeds 1024 repositories");
@@ -117,7 +129,7 @@ impl Project {
         }
         Ok(ProjectVerification {
             project,
-            snapshot: head.id.to_string(),
+            snapshot: head.to_string(),
             snapshots: snapshots.len(),
             pins,
             repositories: repos.len(),

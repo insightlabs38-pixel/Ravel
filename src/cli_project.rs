@@ -89,6 +89,25 @@ pub(super) enum ProjectCommand {
         #[arg(long)]
         into: PathBuf,
     },
+    /// Export every published ref and its deduplicated ancestor closure.
+    BundleRefs {
+        #[arg(long, default_value = "main")]
+        primary: ravel::refs::BranchName,
+        #[arg(long)]
+        into: PathBuf,
+    },
+    /// Deep-check a multi-ref Project archive in disposable scratch.
+    VerifyBundleRefs {
+        input: PathBuf,
+        #[arg(long)]
+        scratch: Option<PathBuf>,
+    },
+    /// Restore every published ref from a multi-ref bundle into a new directory.
+    RestoreRefs {
+        input: PathBuf,
+        #[arg(long)]
+        into: PathBuf,
+    },
     /// Deep-check a portable Project archive without keeping a restored workspace.
     VerifyBundle {
         input: PathBuf,
@@ -266,10 +285,20 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
         let receipt = ravel::backup_verify::verify_project_archive(input, scratch.as_deref())?;
         return print_exchange(cli, &mut out, &receipt);
     }
+    if let ProjectCommand::RestoreRefs { input, into } = command {
+        let receipt = ravel::project_exchange::restore_ref_bundle(input, into)?;
+        return print_exchange(cli, &mut out, &receipt);
+    }
+    if let ProjectCommand::VerifyBundleRefs { input, scratch } = command {
+        let receipt = ravel::backup_verify::verify_project_ref_archive(input, scratch.as_deref())?;
+        return print_exchange(cli, &mut out, &receipt);
+    }
     let project = project_at(&at)?;
     match command {
         ProjectCommand::Init { .. }
         | ProjectCommand::Restore { .. }
+        | ProjectCommand::RestoreRefs { .. }
+        | ProjectCommand::VerifyBundleRefs { .. }
         | ProjectCommand::VerifyBundle { .. } => Err(invalid("expected an existing Project")),
         ProjectCommand::Bisect {
             good,
@@ -465,6 +494,10 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
             let receipt = project.write_snapshot_bundle(snapshot, into)?;
             print_exchange(cli, &mut out, &receipt)
         }
+        ProjectCommand::BundleRefs { primary, into } => {
+            let receipt = project.write_ref_bundle(primary, into)?;
+            print_exchange(cli, &mut out, &receipt)
+        }
         ProjectCommand::Show => {
             let active = project.manifest()?;
             if cli.json {
@@ -619,6 +652,17 @@ fn print_exchange(
 ) -> io::Result<()> {
     if cli.json {
         writeln!(out, "{}", json!({"schema": 1, "exchange": r}))
+    } else if let Some(primary) = &r.primary_ref {
+        writeln!(
+            out,
+            "{} refs (primary {} at {}): {} Snapshots, {} repositories, {} objects",
+            r.refs.len(),
+            primary,
+            r.snapshot,
+            r.snapshots,
+            r.repositories,
+            r.objects
+        )
     } else {
         writeln!(
             out,

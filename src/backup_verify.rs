@@ -2,7 +2,7 @@
 use crate::{
     bundle::{BundleReceipt, restore},
     project::Project,
-    project_exchange::{ProjectExchangeReceipt, restore_snapshot_bundle},
+    project_exchange::{ProjectExchangeReceipt, restore_ref_bundle, restore_snapshot_bundle},
     repository::Repository,
 };
 use std::{io, path::Path};
@@ -81,6 +81,36 @@ pub fn verify_project_archive(
     {
         return Err(io::Error::other(
             "restored Project differs from its archive receipt",
+        ));
+    }
+    temp.close()?;
+    Ok(receipt)
+}
+
+pub fn verify_project_ref_archive(
+    input: &Path,
+    parent: Option<&Path>,
+) -> io::Result<ProjectExchangeReceipt> {
+    let temp = scratch(parent)?;
+    let destination = temp.path().join("project");
+    let receipt = restore_ref_bundle(input, &destination)?;
+    let project = Project::open(&destination)?;
+    let (refs, (snapshots, _, bindings)) = project.exchange_ref_selection()?;
+    let restored_refs = refs
+        .into_iter()
+        .map(|(name, id)| (name.as_str().to_owned(), id.to_string()))
+        .collect::<std::collections::BTreeMap<_, _>>();
+    let primary = receipt.snapshot.parse().map_err(io::Error::other)?;
+    let checked = project.verify_snapshot_closure(&snapshots, &bindings, primary, true)?;
+    if restored_refs != receipt.refs
+        || checked.project != receipt.project
+        || checked.snapshots != receipt.snapshots
+        || checked.repositories != receipt.repositories
+        || checked.objects.commits + checked.objects.trees + checked.objects.blobs
+            != receipt.objects
+    {
+        return Err(io::Error::other(
+            "restored Project refs differ from their archive receipt",
         ));
     }
     temp.close()?;
