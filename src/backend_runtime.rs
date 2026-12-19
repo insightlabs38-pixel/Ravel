@@ -267,17 +267,40 @@ impl RunStore {
         generation: &BackendGeneration,
         done: &AtomicBool,
     ) -> io::Result<Slot<'a>> {
-        let name = format!("ravel-backend-{}", generation.id.simple());
-        let materialized = home.join(generation.id.to_string());
-        // A previous failed export never supplies the runtime input.
-        remove_owned_directory(&materialized)?;
+        // A new attempt never reuses a previous container's mount, including
+        // an orphan whose daemon failed to confirm removal.
+        let attempt = Uuid::new_v4();
+        let name = format!("ravel-backend-{}", attempt.simple());
+        let materialized = home.join(attempt.to_string());
+        let src = materialized
+            .to_str()
+            .filter(|p| !p.contains([',', '"', '\n', '\r']))
+            .ok_or_else(|| invalid("backend artifact binding is not a portable Docker path"))?;
         let id = generation.artifact.parse().map_err(io::Error::other)?;
+        let image = docker_run(
+            docker,
+            &[
+                "image",
+                "inspect",
+                "--format={{.Id}}",
+                &generation.spec.image,
+            ],
+            Duration::from_secs(5),
+        )?;
+        if !image.trim().strip_prefix("sha256:").is_some_and(|value| {
+            value.len() == 64
+                && value
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        }) {
+            return Err(invalid(
+                "Docker did not report a locally installed runtime image",
+            ));
+        }
+        // Refuse before writing any artifact files if the pinned image or
+        // private mount is unavailable. Still do not pull at execution time.
         self.materialize_backend_artifact(id, &materialized)?;
         let result = (|| {
-            let src = materialized
-                .to_str()
-                .filter(|p| !p.contains([',', '"', '\n', '\r']))
-                .ok_or_else(|| invalid("backend artifact binding is not a portable Docker path"))?;
             let uid = rustix::process::geteuid().as_raw();
             let gid = rustix::process::getegid().as_raw();
             let port = generation.spec.container_port;

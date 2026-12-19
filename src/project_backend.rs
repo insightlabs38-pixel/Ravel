@@ -13,7 +13,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use uuid::Uuid;
 
@@ -76,6 +76,8 @@ impl<'a> Supervisor<'a> {
             }
         }
         let mut tried: Option<(Option<Uuid>, bool)> = None;
+        let mut checked = Instant::now();
+        let mut repaired = None;
         while !done.load(Ordering::Acquire) {
             let state = self.project.rollout_status(self.name)?;
             let wanted = state.desired;
@@ -91,8 +93,11 @@ impl<'a> Supervisor<'a> {
                             live = candidate;
                             serving = wanted;
                             tried = Some((wanted, false));
+                            repaired = None;
+                            checked = Instant::now();
                         }
                     }
+                    Err(_) if done.load(Ordering::Acquire) => break,
                     Err(error) => {
                         if self.project.observe_runtime_rollout(
                             self.store,
@@ -105,10 +110,50 @@ impl<'a> Supervisor<'a> {
                         }
                     }
                 }
+            } else if checked.elapsed() >= Duration::from_secs(2) {
+                checked = Instant::now();
+                if let (Some(id), Some(active)) = (serving, live.as_deref()) {
+                    if !self.all_ready(active) {
+                        let rebuilt = if repaired == Some(id) {
+                            Err(io::Error::other("automatic replacement already attempted"))
+                        } else {
+                            repaired = Some(id);
+                            self.prepare(id, Some(active), done)
+                        };
+                        match rebuilt {
+                            Ok(candidate) => {
+                                if self.observe(
+                                    route,
+                                    wanted,
+                                    Some(id),
+                                    Some(candidate.clone()),
+                                    state.problem.as_deref(),
+                                )? {
+                                    live = Some(candidate);
+                                }
+                            }
+                            Err(_) if done.load(Ordering::Acquire) => break,
+                            Err(error) => {
+                                let problem =
+                                    format!("observed Project backends lost readiness: {error}");
+                                if self.observe(route, wanted, Some(id), None, Some(&problem))? {
+                                    live = None;
+                                    tried = Some((wanted, true));
+                                }
+                            }
+                        }
+                    }
+                }
             }
             thread::sleep(Duration::from_millis(80));
         }
         Ok(())
+    }
+
+    fn all_ready(&self, active: &Routes<'a>) -> bool {
+        active
+            .values()
+            .all(|slot| healthy(&self.host.client, slot.route, &slot.health))
     }
 
     fn observe(

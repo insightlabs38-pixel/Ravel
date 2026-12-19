@@ -343,7 +343,60 @@ mod hosted {
             assert_eq!(body_at(fixed, "/api/"), format!("api:{suffix}"));
             assert_eq!(body_at(fixed, "/web/index.html"), format!("web:{suffix}"));
         };
-        let mut runner = Supervisor::start_project(&root, owner, 6);
+        let mut runner = Supervisor::start_project(&root, owner, 8);
+        await_state(first.id, first.id, false);
+        read("one");
+        let label = format!("label=org.ravel.backend={owner}");
+        let nodes = |all: bool| {
+            let result = Command::new("docker")
+                .args([
+                    "container",
+                    "ls",
+                    if all { "-aq" } else { "-q" },
+                    "--filter",
+                    &label,
+                ])
+                .output()
+                .unwrap();
+            assert!(result.status.success(), "{result:?}");
+            let ids: Vec<_> = String::from_utf8(result.stdout)
+                .unwrap()
+                .lines()
+                .map(str::to_owned)
+                .collect();
+            assert!(
+                ids.iter()
+                    .all(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_hexdigit()))
+            );
+            ids
+        };
+        let old_nodes = nodes(false);
+        assert_eq!(old_nodes.len(), 2);
+        let killed = &old_nodes[0];
+        assert!(
+            Command::new("docker")
+                .args(["container", "kill", killed])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let owned = nodes(true);
+            if owned.len() == 2 && !owned.contains(killed) {
+                assert!(
+                    owned.contains(&old_nodes[1]),
+                    "the healthy backend was restarted"
+                );
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "dead backend was not replaced: {owned:?}"
+            );
+            thread::sleep(Duration::from_millis(100));
+        }
         await_state(first.id, first.id, false);
         read("one");
         let (next, next_run) = capture(Some(old), "two");
@@ -431,7 +484,30 @@ mod hosted {
         assert_eq!(body(fixed), "alpha");
         assert_head(fixed, 5);
 
-        let rejected = publish(Some(first.id), b, &bad);
+        let missing = profile(
+            &format!("busybox@sha256:{}", "f".repeat(64)),
+            "['/bin/false']",
+        );
+        let absent = publish(Some(first.id), b, &missing);
+        until(&store, |state| {
+            state.desired == Some(absent.id) && state.problem.is_some()
+        });
+        assert_eq!(store.backend("web").unwrap().serving, Some(first.id));
+        let home = store
+            .root()
+            .join("backend-runtime")
+            .join(state.id.to_string());
+        let materialized = fs::read_dir(home)
+            .unwrap()
+            .map(|row| row.unwrap().file_type().unwrap())
+            .filter(|kind| kind.is_dir())
+            .count();
+        assert_eq!(
+            materialized, 1,
+            "absent image staged an unused private artifact"
+        );
+
+        let rejected = publish(Some(absent.id), b, &bad);
         until(&store, |state| {
             state.desired == Some(rejected.id) && state.problem.is_some()
         });
