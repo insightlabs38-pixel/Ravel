@@ -6,10 +6,17 @@ if [[ "$(uname -s)" != Linux ]]; then
     printf '%s\n' 'This package driver requires Linux and GNU tar/coreutils.' >&2
     exit 2
 fi
-if [[ $# != 2 ]]; then
-    printf '%s\n' 'Usage: bash scripts/package-local.sh REV NEW_ARCHIVE.tar.gz' >&2
+if [[ $# -lt 2 || $# -gt 3 ]]; then
+    printf '%s\n' 'Usage: bash scripts/package-local.sh REV NEW_ARCHIVE.tar.gz [core|full]' >&2
     exit 2
 fi
+profile="${3:-core}"
+cargo_features=()
+case "$profile" in
+    core) features='';;
+    full) cargo_features+=(--all-features); features='backend,s3,signing';;
+    *) printf 'Unsupported package profile: %s\n' "$profile" >&2; exit 2 ;;
+esac
 root="$(git -C "$(dirname -- "${BASH_SOURCE[0]}")" rev-parse --show-toplevel)"
 rev="$(git -C "$root" rev-parse --verify --end-of-options "$1^{commit}")"
 epoch="$(git -C "$root" show --no-patch --format=%ct "$rev")"
@@ -36,7 +43,7 @@ export SOURCE_DATE_EPOCH="$epoch"
 export CARGO_TARGET_DIR="$(python3 -c 'import pathlib,sys;print(pathlib.Path(sys.argv[1]).resolve())' "${CARGO_TARGET_DIR:-$d/target}")"
 binary="$(
     cd "$d/source"
-    cargo build --release --locked --bin ravel --message-format=json |
+    cargo build --release --locked --bin ravel "${cargo_features[@]}" --message-format=json |
         python3 -c 'import json,sys
 paths = []
 for line in sys.stdin:
@@ -64,35 +71,46 @@ printf 'first version\n' > hello.txt
 /path/to/ravel log
 /path/to/ravel verify --deep
 ```
-Run `ravel --help` to list commands. This default build does not enable the optional
-backend, remote S3, or signing features. The manifest identifies the exact source
-revision and checksums of the executable and this guide.
+Run `ravel --help` to list commands. The manifest identifies the exact source
+revision, optional compiled features, and checksums of the executable and this guide.
 QUICK
+if [[ "$profile" == full ]]; then
+    printf '\nThis full build enables backend, remote S3, and signing commands. Runtime providers are separate.\n' >> "$d/content/ravel/QUICKSTART.md"
+else
+    printf '\nThis core build does not enable the optional backend, remote S3, or signing features.\n' >> "$d/content/ravel/QUICKSTART.md"
+fi
 rustc --version > "$d/compiler"
-python3 - "$d/content/ravel" "$rev" "$host" "$d/compiler" <<'PY'
+python3 - "$d/content/ravel" "$rev" "$host" "$d/compiler" "$profile" "$features" <<'PY'
 import hashlib, json, pathlib, sys
-root, rev, host, compiler = sys.argv[1:]
+root, rev, host, compiler, profile, features = sys.argv[1:]
 directory = pathlib.Path(root)
 files = {}
 for name in ("ravel", "QUICKSTART.md"):
     data = (directory / name).read_bytes()
     files[name] = {"bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()}
 manifest = {"schema": 1, "revision": rev, "target": host, "compiler": pathlib.Path(compiler).read_text().strip(),
-            "profile": "release-default-features", "files": files}
+            "profile": "release-" + profile, "features": features.split(",") if features else [], "files": files}
 (directory / "manifest.json").write_text(json.dumps(manifest, sort_keys=True, indent=2) + "\n")
 PY
 tar --sort=name --mtime="@$epoch" --owner=0 --group=0 --numeric-owner --format=gnu -cf - -C "$d/content" ravel | gzip -n > "$d/candidate.tar.gz"
 tar -xzf "$d/candidate.tar.gz" -C "$d/proof"
-python3 - "$d/proof/ravel" "$rev" <<'PY'
+python3 - "$d/proof/ravel" "$rev" "$profile" "$features" <<'PY'
 import hashlib, json, pathlib, sys
 root = pathlib.Path(sys.argv[1])
 manifest = json.loads((root / "manifest.json").read_text())
 assert manifest["revision"] == sys.argv[2]
+assert manifest["profile"] == "release-" + sys.argv[3]
+assert manifest["features"] == (sys.argv[4].split(",") if sys.argv[4] else [])
 for name, expected in manifest["files"].items():
     data = (root / name).read_bytes()
     assert len(data) == expected["bytes"] and hashlib.sha256(data).hexdigest() == expected["sha256"], name
 PY
 "$d/proof/ravel/ravel" --version
+if [[ "$profile" == full ]]; then
+    "$d/proof/ravel/ravel" backend --help >/dev/null
+    "$d/proof/ravel/ravel" remote s3 --help >/dev/null
+    "$d/proof/ravel/ravel" signature --help >/dev/null
+fi
 bash "$d/source/scripts/dogfood.sh" "$d/proof/ravel/ravel"
 ln -T -- "$d/candidate.tar.gz" "$out"
 sha256sum -- "$out"
