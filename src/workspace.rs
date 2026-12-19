@@ -48,6 +48,7 @@ pub struct SwitchPlan {
     pub(crate) reversal: Option<(uuid::Uuid, crate::operations::OperationKind)>,
     pub(crate) replay: Option<crate::replay::ReplaySource>,
     pub(crate) replay_choices: crate::replay::ReplayChoices,
+    pub(crate) rebase: Option<crate::rebase::Recipe>,
     pub changes: Vec<(RepoPath, Transition)>,
 }
 
@@ -62,6 +63,10 @@ impl SwitchPlan {
 
     pub fn replay_choices(&self) -> &crate::replay::ReplayChoices {
         &self.replay_choices
+    }
+
+    pub fn rebase_recipe(&self) -> Option<&crate::rebase::Recipe> {
+        self.rebase.as_ref()
     }
 
     pub fn stages_worktree_removal(&self) -> bool {
@@ -132,6 +137,7 @@ impl Repository {
             reversal: None,
             replay: None,
             replay_choices: crate::replay::ReplayChoices::new(),
+            rebase: None,
             changes,
         })
     }

@@ -21,6 +21,15 @@ pub struct PendingSwitch {
     pub applying: bool,
 }
 
+#[cfg(any(unix, windows))]
+#[derive(Default)]
+struct AdvanceEvidence {
+    merge: Option<Uuid>,
+    reversal: Option<(Uuid, OperationKind)>,
+    replay: Option<(crate::replay::ReplaySource, crate::replay::ReplayChoices)>,
+    rebase: Option<crate::rebase::Recipe>,
+}
+
 impl Repository {
     /// Record checked immutable tips and worktree preconditions before any writes.
     pub fn record_switch_intent(&self, destination: &BranchName) -> io::Result<Uuid> {
@@ -54,7 +63,16 @@ impl Repository {
         merge: Option<Uuid>,
         reversal: Option<(Uuid, OperationKind)>,
     ) -> io::Result<Uuid> {
-        self.record_advance_with(origin, old_tip, new_tip, merge, reversal, None)
+        self.record_advance_with(
+            origin,
+            old_tip,
+            new_tip,
+            AdvanceEvidence {
+                merge,
+                reversal,
+                ..AdvanceEvidence::default()
+            },
+        )
     }
 
     #[cfg(any(unix, windows))]
@@ -71,9 +89,30 @@ impl Repository {
             origin,
             old_tip,
             new_tip,
-            None,
-            None,
-            Some((replay, choices)),
+            AdvanceEvidence {
+                replay: Some((replay, choices)),
+                ..AdvanceEvidence::default()
+            },
+        )
+    }
+
+    #[cfg(any(unix, windows))]
+    pub(crate) fn record_rebase_intent(
+        &self,
+        origin: &BranchName,
+        old_tip: ObjectId,
+        new_tip: ObjectId,
+        recipe: crate::rebase::Recipe,
+    ) -> io::Result<Uuid> {
+        let _worktree = self.lock_worktree(true)?;
+        self.record_advance_with(
+            origin,
+            Some(old_tip),
+            new_tip,
+            AdvanceEvidence {
+                rebase: Some(recipe),
+                ..AdvanceEvidence::default()
+            },
         )
     }
 
@@ -83,10 +122,14 @@ impl Repository {
         origin: &BranchName,
         old_tip: Option<ObjectId>,
         new_tip: ObjectId,
-        merge: Option<Uuid>,
-        reversal: Option<(Uuid, OperationKind)>,
-        replay: Option<(crate::replay::ReplaySource, crate::replay::ReplayChoices)>,
+        evidence: AdvanceEvidence,
     ) -> io::Result<Uuid> {
+        let AdvanceEvidence {
+            merge,
+            reversal,
+            replay,
+            rebase,
+        } = evidence;
         let mut db = database(&self.info().root.join(".ravel"), false)?;
         let tx = db.transaction().map_err(sql_error)?;
         if merge.is_some() {
@@ -97,21 +140,25 @@ impl Repository {
         if active_branch(&tx)? != *origin || read_branch(&tx, origin)? != old_tip {
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
-                "active branch has changed; replan merge",
+                "active branch has changed; replan the operation",
             ));
         }
         let (index_generation, staged) = index::snapshot(&tx)?;
         if !staged.is_empty() || !index::removals(&tx)?.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
-                "commit or unstage changes before merging",
+                "commit or unstage changes before changing the branch",
             ));
         }
         tx.commit().map_err(sql_error)?;
-        self.verify_commit_closure(new_tip)?;
-        if let Some(old) = old_tip {
-            if self.commit_merge_bases(old, new_tip)?.as_slice() != [old] {
-                return invalid("new tip is not a descendant of the active branch");
+        if let Some(recipe) = &rebase {
+            self.verify_rebase_recipe(origin, old_tip, new_tip, recipe)?;
+        } else {
+            self.verify_commit_closure(new_tip)?;
+            if let Some(old) = old_tip {
+                if self.commit_merge_bases(old, new_tip)?.as_slice() != [old] {
+                    return invalid("new tip is not a descendant of the active branch");
+                }
             }
         }
         let changes = crate::transition::between(
@@ -135,6 +182,7 @@ impl Repository {
             reversal,
             replay,
             replay_choices,
+            rebase,
         };
         #[cfg(windows)]
         self.validate_windows_checkout(&plan)?;
@@ -198,6 +246,7 @@ impl Repository {
             reversal: None,
             replay: None,
             replay_choices: crate::replay::ReplayChoices::new(),
+            rebase: None,
         };
         self.validate_worktree_removal(&plan, true)?;
         self.preflight_changes(&plan.changes)?;
@@ -220,6 +269,7 @@ impl Repository {
             || plan.new_tip != tip
             || plan.replay.is_some()
             || plan.reversal.is_some()
+            || plan.rebase.is_some()
             || !(1..=256).contains(&plan.changes.len())
         {
             return invalid("invalid staged-worktree removal plan");
@@ -278,6 +328,9 @@ impl Repository {
             } else {
                 crate::replay::ensure_choice_schema(&tx)?;
             }
+        }
+        if plan.rebase.is_some() {
+            crate::rebase::ensure_schema(&tx)?;
         }
         let operation = merge.unwrap_or_else(Uuid::new_v4);
         if plan.advance {
@@ -339,6 +392,9 @@ impl Repository {
         if let Some(replay) = plan.replay {
             crate::replay::record_intent(&tx, operation, replay)?;
             crate::replay::store_choices(&tx, operation, &plan.replay_choices, false)?;
+        }
+        if let Some(recipe) = &plan.rebase {
+            crate::rebase::write_recipe(&tx, operation, recipe, false)?;
         }
         let mut insert = tx
             .prepare("INSERT INTO switch_paths VALUES(?1,?2,?3,?4,?5,?6,?7)")
@@ -490,8 +546,24 @@ pub(crate) fn read_pending_switch(tx: &Connection) -> io::Result<Option<PendingS
     let stage_remove = stage_remove_pending(tx, &operation)?;
     let replay = crate::replay::read_intent(tx, &operation)?;
     let replay_choices = crate::replay::read_choices(tx, &operation, false)?;
+    let rebase = crate::rebase::read_intent(tx, &operation)?;
     if replay.is_some() && (advance != 1 || related.is_some() || reversal.is_some()) {
         return invalid("replay provenance cannot belong to a switch or reversal");
+    }
+    if rebase.is_some()
+        && (advance != 1
+            || stage_remove
+            || replay.is_some()
+            || related.is_some()
+            || reversal.is_some()
+            || origin != destination)
+    {
+        return invalid("rebase receipt cannot belong to another worktree operation");
+    }
+    let old_tip = old_tip.map(id).transpose()?;
+    let new_tip = id(new_tip)?;
+    if let Some(recipe) = &rebase {
+        recipe.check_binding(old_tip, new_tip)?;
     }
     Ok(Some(PendingSwitch {
         operation: Uuid::parse_str(&operation).map_err(io::Error::other)?,
@@ -503,8 +575,8 @@ pub(crate) fn read_pending_switch(tx: &Connection) -> io::Result<Option<PendingS
         plan: SwitchPlan {
             origin: origin.parse().map_err(io::Error::other)?,
             destination: destination.parse().map_err(io::Error::other)?,
-            old_tip: old_tip.map(id).transpose()?,
-            new_tip: id(new_tip)?,
+            old_tip,
+            new_tip,
             index_generation,
             stage_remove,
             advance: match advance {
@@ -526,6 +598,7 @@ pub(crate) fn read_pending_switch(tx: &Connection) -> io::Result<Option<PendingS
             },
             replay,
             replay_choices,
+            rebase,
             changes,
         },
     }))
@@ -750,7 +823,7 @@ fn record_completion(
     }
     let (related, kind) = match plan.reversal {
         Some((related, kind)) => (Some(related), kind),
-        None if plan.replay.is_some() => (None, OperationKind::Commit),
+        None if plan.replay.is_some() || plan.rebase.is_some() => (None, OperationKind::Commit),
         None if plan.advance => (None, OperationKind::Merge),
         None => (None, OperationKind::Switch),
     };
@@ -769,6 +842,9 @@ fn record_completion(
     if let Some(replay) = plan.replay {
         crate::replay::record_completed(tx, operation, replay)?;
         crate::replay::store_choices(tx, operation, &plan.replay_choices, true)?;
+    }
+    if let Some(recipe) = &plan.rebase {
+        crate::rebase::write_recipe(tx, operation, recipe, true)?;
     }
     Ok(())
 }
@@ -789,6 +865,9 @@ pub(crate) fn begin_apply(repo: &Repository, pending: &PendingSwitch) -> io::Res
             != pending.plan.replay_choices
     {
         return invalid("replay source changed since reconciliation");
+    }
+    if crate::rebase::read_intent(&tx, &pending.operation.to_string())? != pending.plan.rebase {
+        return invalid("rebase receipt changed since reconciliation");
     }
     migrate_executor(&tx)?;
     if tx
@@ -820,6 +899,9 @@ pub(crate) fn finish_apply(repo: &Repository, pending: &PendingSwitch) -> io::Re
             != pending.plan.replay_choices
     {
         return invalid("replay source changed since reconciliation");
+    }
+    if crate::rebase::read_intent(&tx, &pending.operation.to_string())? != pending.plan.rebase {
+        return invalid("rebase receipt changed since reconciliation");
     }
     let operation = pending.operation.to_string();
     if tx

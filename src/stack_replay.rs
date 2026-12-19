@@ -45,6 +45,18 @@ pub struct StackReplayStep {
     pub resolutions: Vec<StackResolution>,
 }
 
+pub(crate) struct PlannedStep {
+    pub(crate) replay: ReplaySource,
+    pub(crate) before: ObjectId,
+    pub(crate) result: ObjectId,
+    pub(crate) choices: ReplayChoices,
+}
+
+pub(crate) struct PlannedStack {
+    pub(crate) head: ObjectId,
+    pub(crate) steps: Vec<PlannedStep>,
+}
+
 impl Repository {
     pub fn replay_stack(
         &self,
@@ -72,24 +84,8 @@ impl Repository {
         onto: &Revision,
         destination: &BranchName,
         committer: Identity,
-        mut choices: StackChoices,
+        choices: StackChoices,
     ) -> io::Result<StackReplay> {
-        if choices.len() > LIMIT {
-            return invalid("too many source commits carry replay choices");
-        }
-        let mut choice_bytes = 0;
-        for selected in choices.values() {
-            if selected.is_empty() {
-                return invalid("empty stack replay choice group");
-            }
-            choice_bytes += crate::replay::encode_choices(selected)?.len();
-            if choice_bytes > TOTAL_CHOICE_BYTES {
-                return invalid("stack replay choices exceed 4 MiB");
-            }
-        }
-        if committer.name.is_empty() || committer.email.is_empty() {
-            return invalid("stack replay needs an explicit committer identity");
-        }
         let mut db = database(&self.info().root.join(".ravel"), false)?;
         let read = db.transaction().map_err(sql_error)?;
         let base = resolve(self, &read, base)?;
@@ -98,84 +94,10 @@ impl Repository {
         crate::journal::ensure_idle(&read)?;
         check_destination(&read, destination)?;
         read.commit().map_err(sql_error)?;
-        self.verify_commit_pair(source, onto)?;
-
-        let mut cursor = source;
-        let mut selected = Vec::new();
-        while cursor != base {
-            if selected.len() == LIMIT {
-                return invalid("stack replay exceeds 128 linear commits");
-            }
-            let commit = load_commit(self, cursor)?;
-            let [parent] = commit.parents.as_slice() else {
-                return invalid("stack replay requires a first-parent linear range with no merges");
-            };
-            let parent = *parent;
-            selected.push((cursor, parent, commit));
-            cursor = parent;
-        }
-        if selected.is_empty() {
-            return invalid("stack replay requires at least one source commit");
-        }
-
-        if choices
-            .keys()
-            .any(|id| !selected.iter().any(|(old, _, _)| old == id))
-        {
-            return invalid("stack replay choice names a commit outside the selected range");
-        }
         let has_choices = !choices.is_empty();
-        let mut current = onto;
-        let mut completed = Vec::with_capacity(selected.len());
-        for (old, parent, commit) in selected.into_iter().rev() {
-            let replay =
-                self.plan_replay_exact(destination.clone(), Some(current), old, Some(parent))?;
-            let step_choices = choices.remove(&old).unwrap_or_default();
-            if step_choices.len() != replay.plan.conflicts.len()
-                || replay
-                    .plan
-                    .conflicts
-                    .iter()
-                    .any(|conflict| !step_choices.contains_key(&conflict.path))
-            {
-                let paths = replay
-                    .plan
-                    .conflicts
-                    .iter()
-                    .take(8)
-                    .map(|conflict| conflict.path.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                return Err(io::Error::new(
-                    io::ErrorKind::WouldBlock,
-                    format!(
-                        "stack replay stopped at {old}: {} conflicting path(s) require exact choices [{paths}]; no branch was published",
-                        replay.plan.conflicts.len()
-                    ),
-                ));
-            }
-            let (plan, empty) = self.resolve_replay_choices(replay, &step_choices)?;
-            if empty {
-                return Err(io::Error::new(
-                    io::ErrorKind::WouldBlock,
-                    format!(
-                        "stack replay stopped at {old}: the delta is already present; no branch was published"
-                    ),
-                ));
-            }
-            let result = self.build_replayed_commit(&plan, commit, committer.clone())?;
-            completed.push((
-                ReplaySource {
-                    commit: old,
-                    parent: Some(parent),
-                },
-                current,
-                result,
-                step_choices,
-            ));
-            current = result;
-        }
-        self.verify_commit_closure(current)?;
+        let planned =
+            self.plan_unpublished_stack(destination, base, source, onto, committer, choices)?;
+        let current = planned.head;
 
         let _worktree = self.lock_worktree(true)?;
         let tx = db
@@ -188,8 +110,14 @@ impl Repository {
         } else {
             crate::replay::ensure_schema(&tx)?;
         }
-        let mut steps = Vec::with_capacity(completed.len());
-        for (replay, before, result, choices) in completed {
+        let mut steps = Vec::with_capacity(planned.steps.len());
+        for PlannedStep {
+            replay,
+            before,
+            result,
+            choices,
+        } in planned.steps
+        {
             let operation = Uuid::new_v4();
             record(
                 &tx,
@@ -245,6 +173,115 @@ impl Repository {
             head: current.to_string(),
             publication,
             steps,
+        })
+    }
+    /// Build and check a stack in CAS without writing any ref or worktree.
+    pub(crate) fn plan_unpublished_stack(
+        &self,
+        destination: &BranchName,
+        base: ObjectId,
+        source: ObjectId,
+        onto: ObjectId,
+        committer: Identity,
+        mut choices: StackChoices,
+    ) -> io::Result<PlannedStack> {
+        if choices.len() > LIMIT {
+            return invalid("too many source commits carry replay choices");
+        }
+        let mut choice_bytes = 0;
+        for selected in choices.values() {
+            if selected.is_empty() {
+                return invalid("empty stack replay choice group");
+            }
+            choice_bytes += crate::replay::encode_choices(selected)?.len();
+            if choice_bytes > TOTAL_CHOICE_BYTES {
+                return invalid("stack replay choices exceed 4 MiB");
+            }
+        }
+        if committer.name.is_empty() || committer.email.is_empty() {
+            return invalid("stack replay needs an explicit committer identity");
+        }
+        self.verify_commit_pair(source, onto)?;
+
+        let mut cursor = source;
+        let mut selected = Vec::new();
+        while cursor != base {
+            if selected.len() == LIMIT {
+                return invalid("stack replay exceeds 128 linear commits");
+            }
+            let commit = load_commit(self, cursor)?;
+            let [parent] = commit.parents.as_slice() else {
+                return invalid("stack replay requires a first-parent linear range with no merges");
+            };
+            let parent = *parent;
+            selected.push((cursor, parent, commit));
+            cursor = parent;
+        }
+        if selected.is_empty() {
+            return invalid("stack replay requires at least one source commit");
+        }
+
+        if choices
+            .keys()
+            .any(|id| !selected.iter().any(|(old, _, _)| old == id))
+        {
+            return invalid("stack replay choice names a commit outside the selected range");
+        }
+        let mut current = onto;
+        let mut completed = Vec::with_capacity(selected.len());
+        for (old, parent, commit) in selected.into_iter().rev() {
+            let replay =
+                self.plan_replay_exact(destination.clone(), Some(current), old, Some(parent))?;
+            let step_choices = choices.remove(&old).unwrap_or_default();
+            if step_choices.len() != replay.plan.conflicts.len()
+                || replay
+                    .plan
+                    .conflicts
+                    .iter()
+                    .any(|conflict| !step_choices.contains_key(&conflict.path))
+            {
+                let paths = replay
+                    .plan
+                    .conflicts
+                    .iter()
+                    .take(8)
+                    .map(|conflict| conflict.path.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    format!(
+                        "stack replay stopped at {old}: {} conflicting path(s) require exact choices [{paths}]; no branch was published",
+                        replay.plan.conflicts.len()
+                    ),
+                ));
+            }
+            let (plan, empty) = self.resolve_replay_choices(replay, &step_choices)?;
+            if empty {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    format!(
+                        "stack replay stopped at {old}: the delta is already present; no branch was published"
+                    ),
+                ));
+            }
+            let result = self.build_replayed_commit(&plan, commit, committer.clone())?;
+            completed.push(PlannedStep {
+                replay: ReplaySource {
+                    commit: old,
+                    parent: Some(parent),
+                },
+                before: current,
+                result,
+                choices: step_choices,
+            });
+            current = result;
+        }
+        self.verify_commit_closure(current)?;
+
+        Ok(PlannedStack {
+            head: current,
+            steps: completed,
         })
     }
 }

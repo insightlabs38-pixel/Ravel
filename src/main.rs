@@ -313,6 +313,8 @@ enum ExchangeCommand {
     Merge(MergeArgs),
     /// Replay one clean commit delta, or recover its exact prepared operation.
     CherryPick(cli_replay::CherryPickArgs),
+    /// Replay an exact linear range onto a new base and update only the active branch.
+    Rebase(cli_replay::RebaseArgs),
     /// Rebase a linear history into a new inactive branch, leaving existing refs and files intact.
     ReplayStack(cli_replay::ReplayStackArgs),
     /// Preview replaying one commit without changing branches or working files.
@@ -541,6 +543,7 @@ fn main() -> ExitCode {
         }
         Command::Exchange(ExchangeCommand::Merge(args)) => merge(&cli, args),
         Command::Exchange(ExchangeCommand::CherryPick(args)) => cli_replay::run(&cli, args),
+        Command::Exchange(ExchangeCommand::Rebase(args)) => cli_replay::run_rebase(&cli, args),
         Command::Exchange(ExchangeCommand::ReplayStack(args)) => cli_replay::run_stack(&cli, args),
         Command::Exchange(ExchangeCommand::CherryPickPlan { source, mainline }) => {
             cherry_pick_plan(&cli, source, *mainline)
@@ -636,6 +639,7 @@ fn main() -> ExitCode {
         Command::Exchange(ExchangeCommand::MergeBase { .. }) => "MERGE_BASE",
         Command::Exchange(ExchangeCommand::Merge(_)) => "MERGE",
         Command::Exchange(ExchangeCommand::CherryPick(_)) => "CHERRY_PICK",
+        Command::Exchange(ExchangeCommand::Rebase(_)) => "REBASE",
         Command::Exchange(ExchangeCommand::ReplayStack(_)) => "REPLAY_STACK",
         Command::Exchange(ExchangeCommand::CherryPickPlan { .. }) => "CHERRY_PICK_PLAN",
         Command::Exchange(ExchangeCommand::Op { .. }) => "OPERATION",
@@ -1379,6 +1383,7 @@ fn operation(cli: &Cli, command: &OpCommand) -> io::Result<()> {
             })?;
             let replay = repo.replay_provenance(*id)?;
             let choices = repo.replay_choices(*id)?;
+            let rebase = repo.rebase_provenance(*id)?;
             if cli.json {
                 let mut value = operation_json(&found);
                 if let Some(replay) = replay {
@@ -1387,6 +1392,9 @@ fn operation(cli: &Cli, command: &OpCommand) -> io::Result<()> {
                         proof["resolutions"] = cli_replay::choices_json(&choices);
                     }
                     value["replay"] = proof;
+                }
+                if let Some(rebase) = rebase {
+                    value["rebase"] = serde_json::to_value(rebase)?;
                 }
                 writeln!(
                     io::stdout().lock(),
@@ -1403,6 +1411,15 @@ fn operation(cli: &Cli, command: &OpCommand) -> io::Result<()> {
                         io::stdout().lock(),
                         "  Resolved {} using {choice:?}",
                         path.as_str()
+                    )?;
+                }
+                if let Some(receipt) = rebase {
+                    writeln!(
+                        io::stdout().lock(),
+                        "Rebased {} commits from {} onto {}.",
+                        receipt.steps.len(),
+                        receipt.source,
+                        receipt.onto
                     )?;
                 }
                 Ok(())

@@ -76,6 +76,7 @@ pub mod project_verify;
 pub mod project_watch;
 pub mod project_workspace;
 mod project_writable_workspace;
+pub mod rebase;
 pub mod refs;
 pub mod replay;
 pub mod repository;

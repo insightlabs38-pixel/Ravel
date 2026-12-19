@@ -103,7 +103,7 @@ pub(crate) fn encode_choices(values: &ReplayChoices) -> io::Result<String> {
     Ok(encoded)
 }
 
-fn decode_choices(text: &str) -> io::Result<ReplayChoices> {
+pub(crate) fn decode_choices(text: &str) -> io::Result<ReplayChoices> {
     if text.len() > MAX_CHOICE_BYTES {
         return Err(invalid("replay choices exceed their byte bound"));
     }

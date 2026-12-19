@@ -198,9 +198,9 @@ fn parse_choice(item: &str) -> io::Result<(ravel::path::RepoPath, ravel::replay:
     Ok((path.parse().map_err(io::Error::other)?, choice))
 }
 
-pub(super) fn run_stack(cli: &crate::Cli, args: &ReplayStackArgs) -> io::Result<()> {
+fn parse_stack_choices(inputs: &[String]) -> io::Result<ravel::stack_replay::StackChoices> {
     let mut choices = ravel::stack_replay::StackChoices::new();
-    for input in &args.choices {
+    for input in inputs {
         let (source, choice) = input.split_once(':').ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -221,6 +221,11 @@ pub(super) fn run_stack(cli: &crate::Cli, args: &ReplayStackArgs) -> io::Result<
             ));
         }
     }
+    Ok(choices)
+}
+
+pub(super) fn run_stack(cli: &crate::Cli, args: &ReplayStackArgs) -> io::Result<()> {
+    let choices = parse_stack_choices(&args.choices)?;
     let result = crate::repository_at(cli)?.replay_stack_with_choices(
         &args.base,
         &args.source,
@@ -257,4 +262,134 @@ pub(super) fn choices_json(choices: &ravel::replay::ReplayChoices) -> serde_json
             .map(|(path, choice)| json!({"path":path.as_str(),"choice":choice}))
             .collect(),
     )
+}
+
+#[derive(Args)]
+#[group(skip)]
+#[command(group(clap::ArgGroup::new("rebase_action").args(["base","proceed","abort","pending"]).required(true).multiple(false)))]
+pub(super) struct RebaseArgs {
+    /// Excluded first-parent ancestor of the active branch tip.
+    #[arg(long, requires = "onto")]
+    base: Option<Revision>,
+    /// Exact revision that will become the rewritten range's parent.
+    #[arg(long, requires = "base")]
+    onto: Option<Revision>,
+    #[arg(long, requires = "base")]
+    committer_name: Option<String>,
+    #[arg(long, requires = "base")]
+    committer_email: Option<String>,
+    /// Resolve an exact conflict with SOURCE_ID:PATH=ours|theirs|base.
+    #[arg(long = "resolve", requires = "base")]
+    choices: Vec<String>,
+    #[arg(long = "continue")]
+    proceed: bool,
+    #[arg(long)]
+    abort: bool,
+    #[arg(long)]
+    pending: bool,
+}
+
+#[cfg(not(any(unix, windows)))]
+pub(super) fn run_rebase(_: &crate::Cli, _: &RebaseArgs) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "writable rebase is not qualified on this platform",
+    ))
+}
+
+#[cfg(any(unix, windows))]
+pub(super) fn run_rebase(cli: &crate::Cli, args: &RebaseArgs) -> io::Result<()> {
+    let repo = crate::repository_at(cli)?;
+    let apply = |id| {
+        repo.apply_pending_switch(id).map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!("rebase {id}: {error}; inspect with rebase --pending"),
+            )
+        })
+    };
+    if let (Some(base), Some(onto)) = (&args.base, &args.onto) {
+        let prepared = repo.prepare_rebase(
+            base,
+            onto,
+            crate::identity(
+                args.committer_name.as_deref(),
+                args.committer_email.as_deref(),
+            )?,
+            parse_stack_choices(&args.choices)?,
+        )?;
+        apply(prepared.operation)?;
+        return rebase_outcome(
+            cli,
+            "completed",
+            Some(prepared.operation),
+            Some(&prepared.receipt),
+        );
+    }
+
+    let current = repo
+        .pending_switch()?
+        .filter(|p| p.plan.rebase_recipe().is_some());
+    if args.pending {
+        return if let Some(p) = current {
+            rebase_outcome(
+                cli,
+                if p.applying { "applying" } else { "prepared" },
+                Some(p.operation),
+                p.plan.rebase_recipe(),
+            )
+        } else {
+            rebase_outcome(cli, "none", None, None)
+        };
+    }
+    let p = current.ok_or_else(|| {
+        io::Error::new(io::ErrorKind::NotFound, "no pending active-branch rebase")
+    })?;
+    if args.abort {
+        if !repo.cancel_prepared_switch(p.operation)? {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "rebase is applying; continue it instead",
+            ));
+        }
+        return rebase_outcome(cli, "aborted", Some(p.operation), p.plan.rebase_recipe());
+    }
+    if !args.proceed {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "choose --continue or --abort",
+        ));
+    }
+    apply(p.operation)?;
+    rebase_outcome(cli, "completed", Some(p.operation), p.plan.rebase_recipe())
+}
+
+#[cfg(any(unix, windows))]
+fn rebase_outcome(
+    cli: &crate::Cli,
+    phase: &str,
+    operation: Option<Uuid>,
+    receipt: Option<&ravel::rebase::Recipe>,
+) -> io::Result<()> {
+    let mut out = io::stdout().lock();
+    if cli.json {
+        return writeln!(
+            out,
+            "{}",
+            json!({
+                "schema":1, "status":phase, "operation":operation, "rebase":receipt
+            })
+        );
+    }
+    if let Some(receipt) = receipt {
+        writeln!(
+            out,
+            "Rebase {phase}: {} commits, {} -> {}.",
+            receipt.steps.len(),
+            receipt.source,
+            receipt.head
+        )
+    } else {
+        writeln!(out, "No pending rebase.")
+    }
 }

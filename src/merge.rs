@@ -307,6 +307,24 @@ impl Repository {
         pending: &crate::workspace::SwitchPlan,
         replay: crate::replay::ReplaySource,
     ) -> io::Result<()> {
+        self.verify_exact_replay_step(
+            &pending.origin,
+            pending.old_tip,
+            pending.new_tip,
+            replay,
+            pending.replay_choices(),
+        )
+    }
+
+    #[cfg(any(unix, windows))]
+    pub(crate) fn verify_exact_replay_step(
+        &self,
+        branch: &BranchName,
+        before: Option<ObjectId>,
+        result: ObjectId,
+        replay: crate::replay::ReplaySource,
+        choices: &crate::replay::ReplayChoices,
+    ) -> io::Result<()> {
         let source = crate::history::load_commit(self, replay.commit)?;
         if !match replay.parent {
             Some(parent) => source.parents.contains(&parent),
@@ -314,19 +332,15 @@ impl Repository {
         } {
             return Err(invalid("recorded replay parent is not a source parent"));
         }
-        let candidate = self.plan_replay_exact(
-            pending.origin.clone(),
-            pending.old_tip,
-            replay.commit,
-            replay.parent,
-        )?;
-        let (plan, empty) = self.resolve_replay_choices(candidate, pending.replay_choices())?;
-        let applied = crate::history::load_commit(self, pending.new_tip)?;
+        let candidate =
+            self.plan_replay_exact(branch.clone(), before, replay.commit, replay.parent)?;
+        let (plan, empty) = self.resolve_replay_choices(candidate, choices)?;
+        let applied = crate::history::load_commit(self, result)?;
         if empty
-            || applied.parents != pending.old_tip.into_iter().collect::<Vec<_>>()
+            || applied.parents != before.into_iter().collect::<Vec<_>>()
             || applied.author != source.author
             || applied.message != source.message
-            || self.tree_files(Some(pending.new_tip))? != plan.files
+            || self.tree_files(Some(result))? != plan.files
         {
             return Err(invalid(
                 "replay journal differs from its exact source delta and destination",

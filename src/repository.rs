@@ -11,7 +11,7 @@ use std::{
 use uuid::Uuid;
 
 const READY: &[u8] = b"RAVEL-REPOSITORY 1\n";
-pub(crate) const MAX_REPOSITORY_SCHEMA: u32 = 15;
+pub(crate) const MAX_REPOSITORY_SCHEMA: u32 = 16;
 const DB: &str = "state.sqlite";
 const LOCK: &str = "init.lock";
 const DEFAULT_BRANCH: &str = "main";

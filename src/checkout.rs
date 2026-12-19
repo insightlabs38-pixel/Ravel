@@ -106,8 +106,11 @@ impl Repository {
             if let Some((source, kind)) = plan.reversal {
                 self.verify_reversal_intent(plan, source, kind)?;
             }
+            if let Some(recipe) = &plan.rebase {
+                self.verify_rebase_recipe(&plan.origin, plan.old_tip, plan.new_tip, recipe)?;
+            }
         }
-        if plan.advances_branch() {
+        if plan.advances_branch() && plan.rebase.is_none() {
             if let Some(old) = plan.old_tip {
                 if self.commit_merge_bases(old, plan.new_tip)?.as_slice() != [old] {
                     return Err(invalid(
@@ -1791,6 +1794,140 @@ mod stage_remove_cut_tests {
             let scratch = t.path().join(".ravel").join(format!("switch-{operation}"));
             assert!(!scratch.exists());
             repo.verify(true).unwrap();
+        }
+    }
+}
+
+#[cfg(all(test, any(unix, windows)))]
+mod rebase_cut_tests {
+    use super::*;
+    use crate::{format::Identity, object::ObjectId, selector::Revision};
+    use std::{fs, path::Path, process::Command};
+
+    fn commit(repo: &Repository, path: &str, bytes: &[u8], who: &Identity) -> ObjectId {
+        fs::write(repo.info().root.join(path), bytes).unwrap();
+        repo.stage_files(vec![path.parse().unwrap()]).unwrap();
+        repo.commit_staged(&repo.current_branch().unwrap(), who.clone(), bytes.to_vec())
+            .unwrap()
+    }
+
+    #[test]
+    fn rebase_process_child() {
+        let Some(root) = std::env::var_os("RAVEL_TEST_REBASE_PATH") else {
+            return;
+        };
+        let operation = std::env::var("RAVEL_TEST_REBASE_OP")
+            .unwrap()
+            .parse()
+            .unwrap();
+        let boundary = std::env::var("RAVEL_TEST_REBASE_CUT").unwrap();
+        Repository::open(Path::new(&root))
+            .unwrap()
+            .apply_switch_with(operation, |tag, _| {
+                if tag == boundary {
+                    std::process::exit(93);
+                }
+            })
+            .unwrap();
+        panic!("rebase did not reach the requested process boundary");
+    }
+
+    #[test]
+    fn exact_rebase_reconciles_real_cuts_and_missing_provenance_refuses_first() {
+        for boundary in ["stage-durable", "install", "before-commit", "after-commit"] {
+            let area = tempfile::tempdir().unwrap();
+            let root = area.path();
+            let repo = Repository::initialize(root).unwrap();
+            let who = Identity {
+                name: b"Fixture".to_vec(),
+                email: b"fixture@example.test".to_vec(),
+                seconds: 1876,
+                offset_minutes: 0,
+            };
+            let main = "main".parse().unwrap();
+            let upstream = "upstream".parse().unwrap();
+            let base = commit(&repo, "baseline", b"base", &who);
+            repo.compare_and_set_branch(&upstream, None, base).unwrap();
+            commit(&repo, "a", b"topic one", &who);
+            let old = commit(&repo, "b", b"topic two", &who);
+            let operation = repo.record_switch_intent(&upstream).unwrap();
+            repo.apply_pending_switch(operation).unwrap();
+            let onto = commit(&repo, "c", b"upstream", &who);
+            let operation = repo.record_switch_intent(&main).unwrap();
+            repo.apply_pending_switch(operation).unwrap();
+            fs::write(root.join("unrelated"), b"keep local data").unwrap();
+            let prepared = repo
+                .prepare_rebase(
+                    &Revision::Commit(base),
+                    &Revision::Commit(onto),
+                    who,
+                    crate::stack_replay::StackChoices::new(),
+                )
+                .unwrap();
+            let head = prepared.receipt.head.parse::<ObjectId>().unwrap();
+            let (id, receipt) = (prepared.operation, prepared.receipt);
+            assert_eq!(repo.read_branch(&main).unwrap(), Some(old));
+            assert!(!root.join("c").exists());
+            if boundary == "stage-durable" {
+                let mut db = crate::repository::database(&root.join(".ravel"), false).unwrap();
+                db.execute(
+                    "DELETE FROM rebase_intents WHERE operation=?1",
+                    [id.to_string()],
+                )
+                .unwrap();
+                let refusal = repo.apply_pending_switch(id).unwrap_err();
+                assert!(refusal.to_string().contains("inconsistent rebase journal"));
+                assert_eq!(repo.read_branch(&main).unwrap(), Some(old));
+                assert!(!root.join("c").exists());
+                let tx = db.transaction().unwrap();
+                crate::rebase::write_recipe(&tx, id, &receipt, false).unwrap();
+                tx.commit().unwrap();
+            }
+            drop(repo);
+            let cut = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "checkout::rebase_cut_tests::rebase_process_child",
+                ])
+                .env("RAVEL_TEST_REBASE_PATH", root)
+                .env("RAVEL_TEST_REBASE_OP", id.to_string())
+                .env("RAVEL_TEST_REBASE_CUT", boundary)
+                .output()
+                .unwrap();
+            assert_eq!(cut.status.code(), Some(93), "{cut:?}");
+            let reopened = Repository::open(root).unwrap();
+            if boundary == "after-commit" {
+                assert_eq!(reopened.read_branch(&main).unwrap(), Some(head));
+                assert_eq!(
+                    reopened.rebase_provenance(id).unwrap(),
+                    Some(receipt.clone())
+                );
+            } else {
+                assert_eq!(reopened.read_branch(&main).unwrap(), Some(old));
+                assert!(reopened.rebase_provenance(id).unwrap().is_none());
+                assert_eq!(
+                    reopened
+                        .pending_switch()
+                        .unwrap()
+                        .unwrap()
+                        .plan
+                        .rebase_recipe(),
+                    Some(&receipt)
+                );
+            }
+            reopened.apply_pending_switch(id).unwrap();
+            assert_eq!(reopened.read_branch(&main).unwrap(), Some(head));
+            assert_eq!(reopened.read_branch(&upstream).unwrap(), Some(onto));
+            assert_eq!(reopened.rebase_provenance(id).unwrap(), Some(receipt));
+            assert!(reopened.pending_switch().unwrap().is_none());
+            assert_eq!(fs::read(root.join("c")).unwrap(), b"upstream");
+            assert_eq!(fs::read(root.join("a")).unwrap(), b"topic one");
+            assert_eq!(fs::read(root.join("b")).unwrap(), b"topic two");
+            assert_eq!(
+                fs::read(root.join("unrelated")).unwrap(),
+                b"keep local data"
+            );
+            reopened.verify(true).unwrap();
         }
     }
 }
