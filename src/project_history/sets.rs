@@ -1,6 +1,7 @@
 //! Bounded set queries over published Project Snapshots, not repository commits.
 use super::{SourceProjection, component, invalid};
 use crate::{
+    change_sets,
     history_query::Parser,
     object::ObjectId,
     path::RepoPath,
@@ -9,6 +10,7 @@ use crate::{
     snapshot_identity::Snapshot,
     snapshots::{SnapshotQueryReader, SnapshotSelector},
 };
+use rusqlite::Connection;
 use serde::Serialize;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -35,6 +37,7 @@ enum Binary {
 }
 enum Expr {
     Anchor(SnapshotSelector),
+    ChangeSetAnchor { selector: String, published: bool },
     Ancestors(Box<Expr>),
     Parents(Box<Expr>),
     Combine(Binary, Box<Expr>, Box<Expr>),
@@ -61,6 +64,18 @@ impl Expr {
                     _ => Binary::Range,
                 };
                 Self::Combine(op, left, right)
+            }
+            "change_set_base" | "change_set_result" => {
+                let selector = p.token()?;
+                if Uuid::parse_str(&selector).is_err()
+                    && !crate::project_manifest::valid_name(&selector)
+                {
+                    return Err(invalid("expected a Change Set name or UUID"));
+                }
+                Self::ChangeSetAnchor {
+                    selector,
+                    published: name == "change_set_result",
+                }
             }
             "content" => Self::Filter(Projection::Content, Box::new(Self::parse(p, next)?)),
             "component" | "pinned" => {
@@ -93,7 +108,7 @@ impl Expr {
 
     fn reads_paths(&self) -> bool {
         match self {
-            Self::Anchor(_) => false,
+            Self::Anchor(_) | Self::ChangeSetAnchor { .. } => false,
             Self::Combine(_, a, b) => a.reads_paths() || b.reads_paths(),
             Self::Filter(Projection::Path(_), _) => true,
             Self::Ancestors(e) | Self::Parents(e) | Self::Filter(_, e) => e.reads_paths(),
@@ -134,6 +149,7 @@ impl Project {
         };
         let mut eval = Eval {
             project: self.info().id,
+            connection: &tx,
             reader: SnapshotQueryReader::new(&tx),
             snapshots: BTreeMap::new(),
             sources: SourceProjection {
@@ -165,6 +181,7 @@ impl Project {
 
 struct Eval<'a> {
     project: Uuid,
+    connection: &'a Connection,
     reader: SnapshotQueryReader<'a>,
     snapshots: BTreeMap<ObjectId, Snapshot>,
     sources: SourceProjection<'a>,
@@ -179,6 +196,10 @@ impl Eval<'_> {
                 self.ensure(id)?;
                 Set::from([id])
             }
+            Expr::ChangeSetAnchor {
+                selector,
+                published,
+            } => Set::from([self.change_set_anchor(selector, *published)?]),
             Expr::Ancestors(input) => {
                 let input = self.run(input)?;
                 self.ancestors(input)?
@@ -224,6 +245,70 @@ impl Eval<'_> {
                 out
             }
         })
+    }
+
+    fn change_set_anchor(&mut self, selector: &str, published: bool) -> io::Result<ObjectId> {
+        let set = change_sets::read(self.connection, self.project, selector)?;
+        self.charge(1 + set.members.len() * 16)?;
+        self.ensure(set.base)?;
+        let base = &self.snapshots[&set.base];
+        for member in &set.members {
+            let pin = base
+                .pins
+                .binary_search_by_key(&member.component, |pin| pin.component)
+                .ok()
+                .map(|index| &base.pins[index]);
+            if !pin.is_some_and(|pin| {
+                pin.repository == member.repository && pin.commit == member.old_commit
+            }) {
+                return Err(invalid("Change Set does not match its exact base pins"));
+            }
+        }
+        if !published {
+            return Ok(set.base);
+        }
+        let (Some(operation), Some(result)) = (set.operation, set.published) else {
+            return Err(invalid("Change Set has no published Snapshot"));
+        };
+        self.ensure(result)?;
+        self.charge(self.snapshots[&result].pins.len() * 3)?;
+        let base = &self.snapshots[&set.base];
+        let target = &self.snapshots[&result];
+        self.reader
+            .verify_published_operation(operation, set.base, target)?;
+        if target.parents.as_slice() != [set.base]
+            || target.manifest != base.manifest
+            || target.pins.len() != base.pins.len()
+        {
+            return Err(invalid(
+                "published Change Set Snapshot has a different base or manifest",
+            ));
+        }
+        let mut members = set.members.iter().peekable();
+        for (old, new) in base.pins.iter().zip(&target.pins) {
+            if members
+                .peek()
+                .is_some_and(|member| member.component == old.component)
+            {
+                let member = members.next().expect("Change Set member was peeked");
+                if new.component != member.component
+                    || new.repository != member.repository
+                    || new.commit != member.proposed_commit
+                {
+                    return Err(invalid(
+                        "published Change Set pin differs from its selection",
+                    ));
+                }
+            } else if old != new {
+                return Err(invalid("published Change Set changed an unselected pin"));
+            }
+        }
+        if members.next().is_some() {
+            return Err(invalid(
+                "published Change Set did not account for every selected pin",
+            ));
+        }
+        Ok(result)
     }
 
     fn ensure(&mut self, id: ObjectId) -> io::Result<()> {

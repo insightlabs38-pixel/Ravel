@@ -70,3 +70,29 @@ That stable ordering does not assert chronology. Each row includes the ID,
 parent, effective content ID and manifest ID. Expression, graph, pins and
 path work are bounded; a limit error never produces a partial set. Pending
 proposals, native commit graphs and Change relationships are separate.
+
+### Managed Change Set endpoints
+
+`change_set_base(NAME_OR_UUID)` selects the immutable published base of a
+verified local Change Set selection. `change_set_result(NAME_OR_UUID)`
+selects its exact published Snapshot; draft, prepared and aborted sets
+cannot supply a result. For example:
+
+```text
+ravel --json project snapshot query 'range(change_set_base(batch),change_set_result(batch))'
+```
+
+Both endpoints are observed in the same read transaction as any other query
+selector. Result checks bind the published operation, parent, manifest,
+selected new commits, and every unselected pin. A later ref move cannot
+change these endpoints. These are Project history sets, not repository
+Change graphs. Metadata-only operations need no owner checkout and do not
+assert that code was built, attested or deployed.
+
+The [independent real-history receipt](../../research/project/MANAGED_CHANGE_SET_QUERY.json)
+used 355 Git-derived ancestors, selected two independent component
+changes, and repeated the exact result after the main Project ref moved
+and both owning repositories were offline. The native fixture separately
+refuses a valid but unrelated Snapshot substituted for the real
+publication receipt. Run scripts/project-change-set-query-holdout.py
+RAVEL GIT OPAQUE_FILE SCRATCH GIT_PIN.

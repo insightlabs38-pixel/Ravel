@@ -125,6 +125,26 @@ inputs=['ops/f']
         "lib=upgrade",
     ];
     cli(&root, &create, true);
+    let set_base = cli(
+        &root,
+        &["project", "snapshot", "query", "change_set_base(batch)"],
+        true,
+    );
+    assert_eq!(
+        set_base["query"]["snapshots"][0]["id"],
+        first.snapshot.id.to_string()
+    );
+    let unpublished = cli(
+        &root,
+        &["project", "snapshot", "query", "change_set_result(batch)"],
+        false,
+    );
+    assert!(
+        unpublished["message"]
+            .as_str()
+            .unwrap()
+            .contains("no published Snapshot")
+    );
     let next = capture(&app, aa.id, "app later revision");
     assert_ne!(next.proposed, aa.proposed);
     assert_eq!(
@@ -218,6 +238,11 @@ inputs=['ops/f']
         project.snapshot_ref(&main).unwrap(),
         Some(first.snapshot.id)
     );
+    cli(
+        &root,
+        &["project", "snapshot", "query", "change_set_result(batch)"],
+        false,
+    );
     let operation = prepared["change_set"]["operation"].as_str().unwrap();
     let prepared_impact = cli(
         &root,
@@ -240,6 +265,38 @@ inputs=['ops/f']
     let snap = project.snapshot_ref(&main).unwrap().unwrap();
     assert_eq!(published["change_set"]["published"], snap.to_string());
     assert_eq!(draft_impact["impact"]["target"], snap.to_string());
+    let set_id = published["change_set"]["id"].as_str().unwrap();
+    let expression = format!("range(change_set_base(batch),change_set_result({set_id}))");
+    let query = cli(&root, &["project", "snapshot", "query", &expression], true);
+    assert_eq!(query["query"]["total"], 1);
+    assert_eq!(query["query"]["snapshots"][0]["id"], snap.to_string());
+    let db = rusqlite::Connection::open(root.join(".ravel-project/state.sqlite")).unwrap();
+    let replace = |id: ravel::object::ObjectId| {
+        db.execute(
+            "UPDATE change_sets SET published=(SELECT id FROM snapshots WHERE lower(hex(id))=?1) WHERE id=?2",
+            rusqlite::params![id.to_string(), set_id],
+        )
+        .unwrap();
+    };
+    // Still points to an existing, verified Snapshot but not the linked result.
+    replace(first.snapshot.id);
+    let wrong = cli(
+        &root,
+        &["project", "snapshot", "query", "change_set_result(batch)"],
+        false,
+    );
+    assert!(
+        wrong["message"]
+            .as_str()
+            .unwrap()
+            .contains("published operation")
+    );
+    replace(snap);
+    assert_eq!(
+        cli(&root, &["project", "snapshot", "query", &expression], true),
+        query
+    );
+    drop(db);
     let snapshot = project.snapshot(snap).unwrap().unwrap();
     for (repo, expected, branch) in [
         (&app, aa.proposed, a0),

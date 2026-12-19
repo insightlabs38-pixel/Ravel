@@ -512,7 +512,7 @@ pub(crate) fn create_schema(c: &Connection) -> io::Result<()> {
     Ok(())
 }
 
-fn read(c: &Connection, project: Uuid, selector: &str) -> io::Result<ChangeSet> {
+pub(crate) fn read(c: &Connection, project: Uuid, selector: &str) -> io::Result<ChangeSet> {
     if version(c)? < 3 {
         return Err(missing("Change Set does not exist"));
     }

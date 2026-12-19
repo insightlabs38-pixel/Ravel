@@ -143,6 +143,27 @@ impl<'a> SnapshotQueryReader<'a> {
         verify_snapshot_row(self.connection, id, raw, manifest)
     }
 
+    pub(crate) fn verify_published_operation(
+        &self,
+        operation: Uuid,
+        base: ObjectId,
+        result: &Snapshot,
+    ) -> io::Result<()> {
+        let intent = read_intent(self.connection, operation)?
+            .ok_or_else(|| missing("Change Set publication operation is absent"))?;
+        if intent.phase != SnapshotPhase::Published
+            || intent.expected != Some(base)
+            || intent.revert_of.is_some()
+            || intent.workspace_origin.is_some()
+            || intent.snapshot.id != result.id
+            || intent.snapshot.content != result.content
+            || intent.snapshot.pins != result.pins
+        {
+            return Err(invalid("Change Set does not match its published operation"));
+        }
+        Ok(())
+    }
+
     pub(crate) fn manifest(&self, id: ObjectId) -> io::Result<&ManifestVersion> {
         self.manifests
             .get(&id)
