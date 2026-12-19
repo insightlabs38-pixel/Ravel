@@ -228,7 +228,14 @@ impl RunStore {
             use crate::host_parallel::Outcome;
             let options = crate::host_parallel::Options { jobs, cache_scope };
             match crate::host_parallel::schedule(self, &def, plan, &captured, &run, id, options)? {
-                Outcome::Succeeded => finish(self, id, "succeeded", None)?,
+                Outcome::Succeeded(timing) => {
+                    finish(self, id, "succeeded", None)?;
+                    if let Some(timing) = timing {
+                        // Timing information may change only future ready-queue order,
+                        // never whether this Run succeeded or what it produced.
+                        let _ = crate::host_task_timing::remember(self, plan, timing);
+                    }
+                }
                 Outcome::Failed => finish(self, id, "failed", None)?,
                 Outcome::Cancelled => finish(self, id, "cancelled", Some("cancelled by request"))?,
             }

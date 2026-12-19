@@ -19,6 +19,7 @@ use std::{
         mpsc,
     },
     thread,
+    time::Instant,
 };
 use tempfile::TempDir;
 use uuid::Uuid;
@@ -46,7 +47,7 @@ enum WorkerReceipt {
 }
 
 pub(crate) enum Outcome {
-    Succeeded,
+    Succeeded(Option<Vec<u64>>),
     Failed,
     Cancelled,
 }
@@ -101,6 +102,15 @@ pub(crate) fn schedule(
                 .collect::<io::Result<Vec<_>>>()
         })
         .collect::<io::Result<Vec<_>>>()?;
+    let learn = options.cache_scope.is_none() && dependencies.iter().any(|row| !row.is_empty());
+    let priority = if learn {
+        crate::host_task_timing::order(&db, plan, &dependencies)
+            .ok()
+            .flatten()
+    } else {
+        None
+    };
+    let mut measured = learn.then(|| vec![0; tasks.len()]);
     let mut states: Vec<_> = (0..tasks.len()).map(|_| TaskState::Queued).collect();
     let abort = AtomicBool::new(false);
     thread::scope(|scope| {
@@ -113,7 +123,9 @@ pub(crate) fn schedule(
             let requested = store.cancellation_requested(id)?;
             cancelled |= requested;
             let mut progress = false;
-            for (i, task) in tasks.iter().copied().enumerate() {
+            for ordinal in 0..tasks.len() {
+                let i = priority.as_ref().map_or(ordinal, |order| order[ordinal]);
+                let task = tasks[i];
                 if !matches!(states[i], TaskState::Queued) {
                     continue;
                 }
@@ -172,6 +184,7 @@ pub(crate) fn schedule(
                 let worker = thread::Builder::new()
                     .name(format!("ravel-task-{i}"))
                     .spawn_scoped(scope, move || {
+                        let started = learn.then(Instant::now);
                         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                             let worker = WorkerContext {
                                 store,
@@ -185,7 +198,9 @@ pub(crate) fn schedule(
                             worker.run(task, i, &outputs)
                         }))
                         .unwrap_or_else(|_| Err(io::Error::other("isolated task worker panicked")));
-                        let _ = reply.send((i, result));
+                        let elapsed = started
+                            .map(|start| start.elapsed().as_millis().clamp(1, 3_600_000) as u64);
+                        let _ = reply.send((i, result, elapsed));
                     });
                 match worker {
                     Ok(_) => {
@@ -222,10 +237,10 @@ pub(crate) fn schedule(
                 } else if failed {
                     Outcome::Failed
                 } else {
-                    Outcome::Succeeded
+                    Outcome::Succeeded(measured)
                 });
             }
-            let (i, result) = rx.recv().map_err(io::Error::other)?;
+            let (i, result, elapsed) = rx.recv().map_err(io::Error::other)?;
             if !matches!(states.get(i), Some(TaskState::Running)) {
                 return Err(io::Error::other("unexpected isolated worker receipt"));
             }
@@ -287,6 +302,9 @@ pub(crate) fn schedule(
                             }
                             if let (Some(key), Some(artifact)) = (key, outputs.as_ref()) {
                                 task_cache::remember(&db, id, &task.name, key, artifact)?;
+                            }
+                            if let (Some(sample), Some(elapsed)) = (&mut measured, elapsed) {
+                                sample[i] = elapsed;
                             }
                             states[i] = TaskState::Done(outputs);
                         }

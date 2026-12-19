@@ -27,6 +27,8 @@ pub mod history_query;
 mod host_parallel;
 #[cfg(unix)]
 pub mod host_run;
+#[cfg(unix)]
+mod host_task_timing;
 pub mod impact;
 pub mod index;
 pub mod io;
