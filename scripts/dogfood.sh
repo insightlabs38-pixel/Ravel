@@ -197,12 +197,22 @@ cmp "$assets/footer" "$home/rollout-footer"
 
 
 "$binary" --at "$project" project snapshot fork old --from "$baseline" >/dev/null
+"$binary" --at "$project" remote init "$home/project-remote" >/dev/null
+project_id="$("$binary" --json --at "$project" remote project-push "$home/project-remote" --from "$baseline" | json_path project_transfer.project)"
+test "$("$binary" --json --at "$project" remote project-push "$home/project-remote" --from "$snapshot" --expect "$baseline" | json_path project_transfer.snapshot)" = "$snapshot"
+if "$binary" --at "$project" remote project-push "$home/project-remote" --from "$baseline" --expect "$snapshot" >"$home/refusal" 2>&1; then
+    printf '%s\n' 'Project remote unexpectedly accepted a non-fast-forward.' >&2
+    exit 1
+fi
+test "$("$binary" --json remote project-refs "$home/project-remote" --project "$project_id" | json_path project_refs.0.snapshot)" = "$snapshot"
 "$binary" --at "$project" project bundle-delta-live "$home/base.ravel" --into "$home/target.delta" >/dev/null
 test ! -e "$home/target.ravel"
 "$binary" --at "$project" project bundle-refs --into "$home/target.ravel" >/dev/null
 mv "$home/target.ravel" "$home/target-away"
 mv "$app" "$home/source-away"
 mv "$assets" "$home/assets-away"
+"$binary" remote project-clone "$home/project-remote" --project "$project_id" --into "$home/project-clone" --reference imported >/dev/null
+test "$("$binary" --json --at "$home/project-clone" project doctor --all-refs --deep | json_path verification.refs.imported)" = "$snapshot"
 "$binary" project expand-bundle "$home/base.ravel" "$home/target.delta" --into "$home/reconstructed.ravel" >/dev/null
 cmp "$home/target-away" "$home/reconstructed.ravel"
 "$binary" project verify-bundle-refs "$home/target.delta" --base "$home/base.ravel" --scratch "$home" >/dev/null

@@ -16,6 +16,34 @@ pub(super) enum RemoteCommand {
     List {
         path: PathBuf,
     },
+    /// Publish an exact Project Snapshot to a filesystem remote ref.
+    ProjectPush {
+        path: PathBuf,
+        #[arg(long, default_value = "main")]
+        from: ravel::snapshots::SnapshotSelector,
+        #[arg(long, default_value = "main")]
+        branch: BranchName,
+        #[arg(long)]
+        expect: Option<ObjectId>,
+    },
+    /// Restore a filesystem remote Project into a new directory.
+    ProjectClone {
+        path: PathBuf,
+        #[arg(long)]
+        project: uuid::Uuid,
+        #[arg(long, default_value = "main")]
+        branch: BranchName,
+        #[arg(long)]
+        into: PathBuf,
+        #[arg(long, default_value = "main")]
+        reference: BranchName,
+    },
+    /// List the named refs for one Project on a filesystem remote.
+    ProjectRefs {
+        path: PathBuf,
+        #[arg(long)]
+        project: uuid::Uuid,
+    },
     /// Publish a fast-forward at the expected ref (omit --expect for a new ref).
     Push {
         path: PathBuf,
@@ -67,6 +95,32 @@ pub(super) fn run(cli: &crate::Cli, c: &RemoteCommand) -> io::Result<()> {
                 .collect();
             json!({"schema":1,"branches":rows})
         }
+        RemoteCommand::ProjectPush {
+            path,
+            from,
+            branch,
+            expect,
+        } => {
+            let at = cli
+                .at
+                .clone()
+                .map(Ok)
+                .unwrap_or_else(std::env::current_dir)?;
+            let project = crate::cli_project::project_at(&at)?;
+            json!({"schema":1,"project_transfer":LocalRemote::open(path)?.push_project(&project,from,branch,*expect)?})
+        }
+        RemoteCommand::ProjectClone {
+            path,
+            project,
+            branch,
+            into,
+            reference,
+        } => {
+            json!({"schema":1,"project_transfer":LocalRemote::open(path)?.clone_project(*project,branch,into,reference)?})
+        }
+        RemoteCommand::ProjectRefs { path, project } => {
+            json!({"schema":1,"project_refs":LocalRemote::open(path)?.project_refs(*project)?})
+        }
         RemoteCommand::Push {
             path,
             from,
@@ -117,6 +171,16 @@ pub(super) fn run(cli: &crate::Cli, c: &RemoteCommand) -> io::Result<()> {
             transfer["objects"],
             transfer["commit"].as_str().unwrap_or_default()
         )
+    } else if let Some(rows) = result["project_refs"].as_array() {
+        for row in rows {
+            writeln!(
+                out,
+                "{} {}",
+                row["branch"].as_str().unwrap_or_default(),
+                row["snapshot"].as_str().unwrap_or_default()
+            )?;
+        }
+        Ok(())
     } else if let Some(rows) = result["branches"].as_array() {
         for row in rows {
             writeln!(

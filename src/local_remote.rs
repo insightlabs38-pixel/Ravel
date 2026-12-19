@@ -2,15 +2,21 @@
 //! Transfers copy verified native objects directly; refs move only by CAS.
 use crate::{
     bundle::{self, BundleReceipt},
+    local_project_remote::LocalProjectStore,
     object::ObjectId,
+    project::Project,
+    project_exchange::ProjectExchangeReceipt,
     refs::BranchName,
     repository::Repository,
     selector::Revision,
+    snapshots::SnapshotSelector,
 };
 use std::{
     fs, io,
     path::{Path, PathBuf},
 };
+
+pub use crate::local_project_remote::LocalProjectRef;
 
 const READY: &[u8] = b"RAVEL-LOCAL-REMOTE 1\n";
 
@@ -163,6 +169,30 @@ impl LocalRemote {
         destination.apply_pending_switch(operation)?;
         Ok(tip)
     }
+    pub fn push_project(
+        &self,
+        project: &Project,
+        from: &SnapshotSelector,
+        branch: &BranchName,
+        expected: Option<ObjectId>,
+    ) -> io::Result<ProjectExchangeReceipt> {
+        LocalProjectStore::open(&self.root).push(project, from, branch, expected)
+    }
+
+    pub fn clone_project(
+        &self,
+        project: uuid::Uuid,
+        branch: &BranchName,
+        into: &Path,
+        reference: &BranchName,
+    ) -> io::Result<ProjectExchangeReceipt> {
+        LocalProjectStore::open(&self.root).clone_to(project, branch, reference, into)
+    }
+
+    pub fn project_refs(&self, project: uuid::Uuid) -> io::Result<Vec<LocalProjectRef>> {
+        LocalProjectStore::open(&self.root).list(project)
+    }
+
     fn tip(&self, branch: &BranchName) -> io::Result<ObjectId> {
         self.store
             .read_branch(branch)?

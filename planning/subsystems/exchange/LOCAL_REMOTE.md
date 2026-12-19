@@ -18,3 +18,9 @@ Independent tests compare full/thin receipts against ordinary file bundles, corr
 | 6 × 8 MiB | 205→122 ms | 459→205 ms | 219→119 ms | 295→123 ms |
 
 All 16 large-data pairs and all four small-file clone pairs were faster; small push/fetch timing varied. The direct-only experiment had slowed the small clone (2.79→3.03 s), which is why the final candidate also groups directory barriers in the still-unready clone. [Raw paired runs](../../research/exchange/LOCAL_REMOTE_TRANSFER_RESULTS.csv) include both variants. Every compared receipt matched and transferred histories independently passed deep verification.
+
+## Independent Project exchange
+
+The same filesystem remote can retain independent Project histories without mixing them with ordinary repository refs. `ravel --at PROJECT remote project-push PATH --from SNAPSHOT --branch NAME [--expect EXACT_SNAPSHOT]` publishes one exact, complete Snapshot ancestry using a durable, content-addressed Project v1 archive. `remote project-refs PATH --project UUID` lists named refs only for that Project; `remote project-clone PATH --project UUID --branch NAME --into NEW_DIRECTORY --reference IMPORTED` restores the pinned Project and its independently identified component repositories.
+
+The catalogue compares the observed generation again after the verified archive is durable. An existing ref only accepts exact fast-forward ancestry. Multiple refs pointing at one archive share its bytes. Before restore, Ravel checks the archive digest on the same handle used for bound Project/Snapshot validation. Tests cover stale/non-descendant pushes, a competing valid winner, two component histories after original sources become unavailable, corrupt archive refusal without creating a destination, and a process exit between archive installation and ref publication. This is a full-archive filesystem path, **not** incremental Project replication or live ref synchronization into an existing Project.

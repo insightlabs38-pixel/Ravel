@@ -315,6 +315,29 @@ pub(crate) fn restore_bound_snapshot(
     )
 }
 
+pub(crate) fn restore_bound_snapshot_file(
+    input: File,
+    into: &Path,
+    reference: &BranchName,
+    project: Uuid,
+    snapshot: ObjectId,
+) -> io::Result<ProjectExchangeReceipt> {
+    restore_from(
+        BufReader::new(input),
+        into,
+        Some(reference),
+        |actual, head| {
+            if (actual, head) != (project, snapshot) {
+                return Err(invalid(
+                    "Project bundle does not match the selected remote identity",
+                ));
+            }
+            Ok(())
+        },
+        || {},
+    )
+}
+
 fn restore_with(
     input: &Path,
     into: &Path,

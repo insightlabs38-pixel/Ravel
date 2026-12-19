@@ -30,6 +30,7 @@ pub mod io;
 pub mod journal;
 pub mod json_diff;
 pub mod json_merge;
+mod local_project_remote;
 pub mod local_remote;
 pub mod materialize;
 pub mod merge;

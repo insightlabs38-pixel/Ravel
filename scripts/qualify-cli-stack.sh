@@ -15,6 +15,7 @@ ulimit -s 1024
 "$binary" dev status --help >/dev/null
 "$binary" git import --help >/dev/null
 "$binary" git compare --help >/dev/null
+"$binary" remote project-push --help >/dev/null
 root="$(mktemp -d)"
 trap 'rm -rf "$root"' EXIT
 mkdir "$root/repo"
