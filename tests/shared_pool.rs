@@ -330,3 +330,36 @@ fn relocated_shared_pool_verifies_each_member_and_preserves_project_pins() {
         2
     );
 }
+
+#[test]
+fn shared_pool_cli_top_unseen_is_explicit_deep_frozen_and_advisory() {
+    use std::process::Command;
+    let temp = tempfile::tempdir().unwrap();
+    let location = temp.path().join("pool");
+    let pool = SharedPool::initialize(&location).unwrap();
+    let member = temp.path().join("member");
+    fs::create_dir(&member).unwrap();
+    Repository::initialize_shared(&member, &pool).unwrap();
+    let loose = ravel::pool::LoosePool::open(&location).unwrap();
+    let body = vec![29; 5 << 10];
+    let id = loose.put_blob(body.as_slice(), body.len() as u64).unwrap();
+
+    let audit = |tail: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_ravel"))
+            .args(["--json", "pool", "audit"])
+            .arg(&location)
+            .args(tail)
+            .output()
+            .unwrap()
+    };
+    assert!(!audit(&["--top-unseen", "1"]).status.success());
+    let complete = audit(&["--deep", "--freeze-roots", "--top-unseen", "1"]);
+    assert!(complete.status.success(), "{complete:?}");
+    let value: serde_json::Value = serde_json::from_slice(&complete.stdout).unwrap();
+    assert_eq!(value["advisory"], true);
+    assert_eq!(
+        value["audit"]["largest_unseen_loose_files"][0]["object"],
+        id.to_string()
+    );
+    loose.verify_blob(id).unwrap();
+}

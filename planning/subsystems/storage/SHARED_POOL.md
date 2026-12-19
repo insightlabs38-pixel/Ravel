@@ -89,3 +89,18 @@ times, not a storage-reclamation or general timing guarantee.
 optimized binary SHA-256
 `9a53838fe300bf67bb17e4abda21729e47d23598194a1d4b3f9404432343b55d`.
 Run `python3 scripts/frozen-root-holdout.py RAVEL GIT_ROOT b2e5797 EXT4_SCRATCH`.
+
+### Inspect the largest loose files outside captured roots
+
+`ravel pool audit PATH --deep --freeze-roots --top-unseen N` optionally
+reports up to 64 exact loose-object IDs not found in that recorded root
+set. Ranking uses allocated bytes when available, otherwise file bytes,
+with deterministic ID tie-breaking. The inventory uses a capped ranking
+heap and no extra payload reads for the ranked files. Missing retained
+objects, unexpected entries, packed layouts or an incomplete observation
+refuse the detail request; the ordinary audit retains its prior behavior.
+
+The reservations are released before the walk and physical scan, so
+an object published immediately afterward can appear in this list. It
+is unsuitable as an eviction, garbage-collection or removal authority.
+The command neither changes references nor removes any object.

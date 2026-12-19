@@ -17,7 +17,8 @@ use cap_std::{
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashSet,
+    cmp::Reverse,
+    collections::{BinaryHeap, HashSet},
     fs::{self, File},
     io,
     path::{Path, PathBuf},
@@ -62,7 +63,25 @@ pub struct PoolAudit {
     pub allocated_loose_bytes_unseen_in_observed_roots: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub frozen_root_capture: Option<FrozenRootCapture>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub largest_unseen_loose_files: Option<Vec<UnseenLooseFile>>,
 }
+
+#[derive(Debug, Serialize)]
+pub struct UnseenLooseFile {
+    pub object: String,
+    pub file_bytes: u64,
+    pub allocated_bytes: Option<u64>,
+}
+
+#[derive(Eq, Ord, PartialEq, PartialOrd)]
+struct RankedLooseFile {
+    rank_bytes: u64,
+    object: Reverse<ObjectId>,
+    file_bytes: u64,
+    allocated_bytes: Option<u64>,
+}
+
 #[derive(Debug, Serialize)]
 pub struct FrozenRootCapture {
     pub typed_roots: usize,
@@ -196,19 +215,31 @@ impl SharedPool {
     }
 
     fn audit_with(&self, deep: bool, verified_read: impl FnMut()) -> io::Result<PoolAudit> {
-        self.audit_observed(deep, false, verified_read)
+        self.audit_observed(deep, false, 0, verified_read)
     }
 
     /// Capture one advisory root set across cooperating registered writers.
     /// Neither the later physical scan nor any reclamation is fenced.
     pub fn audit_frozen_roots(&self, deep: bool) -> io::Result<PoolAudit> {
-        self.audit_observed(deep, true, || {})
+        self.audit_observed(deep, true, 0, || {})
+    }
+
+    /// Advisory ranking of loose files unseen in one completed deep frozen
+    /// root observation. It is not a deletion or reclamation decision.
+    pub fn audit_frozen_largest_unseen(&self, limit: usize) -> io::Result<PoolAudit> {
+        if !(1..=64).contains(&limit) {
+            return Err(invalid(
+                "the unseen loose-file detail limit must be between 1 and 64",
+            ));
+        }
+        self.audit_observed(true, true, limit, || {})
     }
 
     fn audit_observed(
         &self,
         deep: bool,
         freeze: bool,
+        limit: usize,
         mut verified_read: impl FnMut(),
     ) -> io::Result<PoolAudit> {
         const VERIFIED_BLOB_MEMO: usize = 65_536;
@@ -232,6 +263,11 @@ impl SharedPool {
             Err(error) => return Err(error),
         };
         let packed_layout_present = pack_directory.is_some();
+        if limit != 0 && packed_layout_present {
+            return Err(invalid(
+                "unseen file details are limited to loose-only pools",
+            ));
+        }
         let objects = root.open_dir_nofollow("objects").map_err(|err| {
             io::Error::new(
                 err.kind(),
@@ -312,6 +348,7 @@ impl SharedPool {
         let allocated_retained = None;
         let mut unexpected = 0usize;
         let mut examined = 0usize;
+        let mut largest = BinaryHeap::<Reverse<RankedLooseFile>>::with_capacity(limit);
         for shard in objects.entries()? {
             let shard = shard?;
             examined += 1;
@@ -365,13 +402,33 @@ impl SharedPool {
                     retained_file_bytes += meta.len();
                 }
                 #[cfg(unix)]
-                {
+                let physical = {
                     use cap_std::fs::MetadataExt;
-                    let physical = meta.blocks().checked_mul(512);
+                    meta.blocks().checked_mul(512)
+                };
+                #[cfg(not(unix))]
+                let physical = None;
+                #[cfg(unix)]
+                {
                     let add = |bytes: u64| physical.and_then(|n| bytes.checked_add(n));
                     allocated = allocated.and_then(add);
                     if observed {
                         allocated_retained = allocated_retained.and_then(add);
+                    }
+                }
+                if !observed && limit != 0 {
+                    let candidate = RankedLooseFile {
+                        rank_bytes: physical.unwrap_or_else(|| meta.len()),
+                        object: Reverse(id),
+                        file_bytes: meta.len(),
+                        allocated_bytes: physical,
+                    };
+                    if largest.len() < limit {
+                        largest.push(Reverse(candidate));
+                    } else if let Some(mut smallest) = largest.peek_mut() {
+                        if candidate > smallest.0 {
+                            *smallest = Reverse(candidate);
+                        }
                     }
                 }
             }
@@ -381,6 +438,22 @@ impl SharedPool {
             && !packed_layout_present
             && unexpected == 0
             && retained_present == retained_root_count;
+        if limit != 0 && !all_observed {
+            return Err(invalid(
+                "unseen file details require a complete loose-root observation without packs or unexpected entries",
+            ));
+        }
+        let largest_loose_unseen = (limit != 0).then(|| {
+            largest
+                .into_sorted_vec()
+                .into_iter()
+                .map(|Reverse(file)| UnseenLooseFile {
+                    object: file.object.0.to_string(),
+                    file_bytes: file.file_bytes,
+                    allocated_bytes: file.allocated_bytes,
+                })
+                .collect()
+        });
         // The loose scan removed only its in-memory membership probes
         // for IDs seen there. Match remaining exact roots while the packed
         // snapshot is alive, without retaining a second full locator table.
@@ -424,6 +497,7 @@ impl SharedPool {
                 .then(|| allocated?.checked_sub(allocated_retained?))
                 .flatten(),
             frozen_root_capture: frozen,
+            largest_unseen_loose_files: largest_loose_unseen,
         })
     }
 
@@ -737,6 +811,86 @@ fn invalid(s: &'static str) -> io::Error {
 mod audit_names {
     use super::*;
     use std::fmt::Write;
+
+    #[test]
+    fn advisory_top_files_rank_only_the_complete_frozen_loose_observation() {
+        let temp = tempfile::tempdir().unwrap();
+        let pool = SharedPool::initialize(&temp.path().join("storage")).unwrap();
+        let root = temp.path().join("member");
+        fs::create_dir(&root).unwrap();
+        let repo = Repository::initialize_shared(&root, &pool).unwrap();
+        fs::write(root.join("retained"), vec![5; 80 << 10]).unwrap();
+        repo.stage_files(vec!["retained".parse().unwrap()]).unwrap();
+        let medium = vec![7; 13 << 10];
+        let large = vec![11; 43 << 10];
+        let loose = pool.objects().unwrap();
+        loose.put_blob(b"smaller".as_slice(), 7).unwrap();
+        let medium_id = loose
+            .put_blob(medium.as_slice(), medium.len() as u64)
+            .unwrap();
+        let large_id = loose
+            .put_blob(large.as_slice(), large.len() as u64)
+            .unwrap();
+        let ordinary = pool.audit_frozen_roots(true).unwrap();
+        assert_eq!(ordinary.objects_unseen_in_observed_roots, Some(3));
+        assert!(ordinary.largest_unseen_loose_files.is_none());
+        let detailed = pool.audit_frozen_largest_unseen(2).unwrap();
+        let rows = detailed.largest_unseen_loose_files.unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].object, large_id.to_string());
+        assert_eq!(rows[1].object, medium_id.to_string());
+        assert_eq!(rows[0].file_bytes, large.len() as u64 + 24);
+        assert_eq!(detailed.physical_objects, ordinary.physical_objects);
+        assert!(pool.audit_frozen_largest_unseen(0).is_err());
+        assert!(pool.audit_frozen_largest_unseen(65).is_err());
+
+        // Incomplete physical evidence must not yield an apparently
+        // authoritative shortlist. Nothing is deleted by either request.
+        fs::write(pool.root().join("objects/unknown"), b"foreign").unwrap();
+        assert!(pool.audit_frozen_largest_unseen(2).is_err());
+        assert_eq!(
+            fs::read(pool.root().join("objects/unknown")).unwrap(),
+            b"foreign"
+        );
+        loose.verify_blob(large_id).unwrap();
+    }
+
+    #[test]
+    fn advisory_detail_is_not_a_current_liveness_or_reclamation_proof() {
+        let temp = tempfile::tempdir().unwrap();
+        let pool = SharedPool::initialize(&temp.path().join("storage")).unwrap();
+        let root = temp.path().join("member");
+        fs::create_dir(&root).unwrap();
+        let repo = Repository::initialize_shared(&root, &pool).unwrap();
+        fs::write(root.join("initial"), b"already retained").unwrap();
+        repo.stage_files(vec!["initial".parse().unwrap()]).unwrap();
+        let late_body = vec![19; 19 << 10];
+        let late_id = crate::object::blob_id(&late_body);
+        let mut changed = false;
+        let advisory = pool
+            .audit_observed(true, true, 1, || {
+                if !changed {
+                    // Frozen root reservations ended before these reads.
+                    changed = true;
+                    fs::write(root.join("late"), &late_body).unwrap();
+                    repo.stage_files(vec!["late".parse().unwrap()]).unwrap();
+                }
+            })
+            .unwrap();
+        assert!(changed);
+        assert_eq!(
+            advisory.largest_unseen_loose_files.unwrap()[0].object,
+            late_id.to_string()
+        );
+        assert!(
+            repo.staged_entries()
+                .unwrap()
+                .iter()
+                .any(|row| row.id == late_id)
+        );
+        let after = pool.audit_frozen_largest_unseen(1).unwrap();
+        assert!(after.largest_unseen_loose_files.unwrap().is_empty());
+    }
 
     #[test]
     fn repeated_member_blobs_are_verified_once_without_caching_across_audits() {

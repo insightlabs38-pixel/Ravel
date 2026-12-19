@@ -43,7 +43,9 @@
 - Exact `62cf38e` is the latest privately delivered Linux x86-64 full build: **445 passed, 0 failed**, strict lint, format, 1 MiB and protected dogfood. The extracted topology round trip passed on a 322-commit fixture. Actual v16 rejects verification and writes on both packed v17 restore modes. [Build proof and digest](qualification/LOCAL_PACKAGE.md#current-private-full-build).
 - [Qualification map](qualification/QUALIFICATION_MAP.md) records earlier exact milestones and provider/platform boundaries. The [deferred ideas](backlog/IDEAS.md) are not shipped capabilities.
 
+- Explicit deep frozen pool audits can report the largest unseen loose files with a bounded exact ranking. The real two-member dogfood independently matched on-disk sizes without changing any object; a late-publication test demonstrates why the report grants no reclamation authority. [Scope and reproduction](subsystems/storage/SHARED_POOL.md).
+
 ## Next
 
-- Next: qualify bounded loose-pool accounting and continue the original storage/portability work. No reclamation or public release is authorized. The 256 KiB S3 output-buffer prototype was held; optional warm packaging reproduced both known private archives byte-for-byte.
+- Continue original storage and portability work. No reclamation or public release is authorized. The 256 KiB S3 output-buffer prototype was held; optional warm packaging reproduced both known private archives byte-for-byte.
 - Continue original storage lifecycle, portability and backup depth before X1–X6. No unrelated ref promotion. Use `bash scripts/qualify-local.sh --full` for combined Linux and `bash scripts/package-local.sh REV NEW_ARCHIVE.tar.gz full` for an exact private candidate.

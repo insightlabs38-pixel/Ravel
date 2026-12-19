@@ -26,6 +26,9 @@ pub(super) enum PoolCommand {
         /// Capture registered repository roots while reserving their metadata writers.
         #[arg(long)]
         freeze_roots: bool,
+        /// List at most N loose files unseen from the captured roots; never remove them.
+        #[arg(long, requires_all = ["deep", "freeze_roots"])]
+        top_unseen: Option<usize>,
     },
 }
 pub(super) fn run(cli: &crate::Cli, command: &PoolCommand) -> io::Result<()> {
@@ -54,10 +57,13 @@ pub(super) fn run(cli: &crate::Cli, command: &PoolCommand) -> io::Result<()> {
         path,
         deep,
         freeze_roots,
+        top_unseen,
     } = command
     {
         let pool = SharedPool::open(path)?;
-        let audit = if *freeze_roots {
+        let audit = if let Some(limit) = top_unseen {
+            pool.audit_frozen_largest_unseen(*limit)?
+        } else if *freeze_roots {
             pool.audit_frozen_roots(*deep)?
         } else {
             pool.audit(*deep)?
@@ -95,6 +101,23 @@ pub(super) fn run(cli: &crate::Cli, command: &PoolCommand) -> io::Result<()> {
                 "Captured {} typed roots while reserving registered writers ({} μs); the physical scan ran after release.",
                 roots.typed_roots, roots.writer_reservation_us
             )?;
+        }
+        if let Some(files) = &audit.largest_unseen_loose_files {
+            writeln!(
+                out,
+                "Largest loose files unseen from the recorded roots (not an eviction list):"
+            )?;
+            for file in files {
+                if let Some(bytes) = file.allocated_bytes {
+                    writeln!(
+                        out,
+                        "  {}: {} allocated bytes, {} file bytes",
+                        file.object, bytes, file.file_bytes
+                    )?;
+                } else {
+                    writeln!(out, "  {}: {} file bytes", file.object, file.file_bytes)?;
+                }
+            }
         }
         if let Some(packed) = &audit.packed {
             writeln!(
