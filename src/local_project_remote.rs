@@ -187,11 +187,13 @@ impl LocalProjectStore {
         project: Uuid,
         branch: &BranchName,
         reference: &BranchName,
+        expected: Option<ObjectId>,
         into: &Path,
     ) -> io::Result<ProjectExchangeReceipt> {
         let db = self.read_connection()?;
         let selected = read_head(&db, project, branch)?
             .ok_or_else(|| missing("filesystem Project ref does not exist"))?;
+        crate::project_exchange::require_remote_project_snapshot(selected.snapshot, expected)?;
         match selected.storage {
             Storage::WholeArchive => {
                 let archive = self
@@ -906,7 +908,7 @@ mod tests {
         let restored = tmp.path().join("old-valid");
         assert_eq!(
             store
-                .clone_to(id, &main, &main, &restored)
+                .clone_to(id, &main, &main, None, &restored)
                 .unwrap()
                 .snapshot,
             base.to_string()
@@ -922,7 +924,7 @@ mod tests {
         let restored = tmp.path().join("new-valid");
         assert_eq!(
             store
-                .clone_to(id, &main, &main, &restored)
+                .clone_to(id, &main, &main, None, &restored)
                 .unwrap()
                 .snapshot,
             next.to_string()
@@ -963,7 +965,7 @@ mod tests {
         let restored = tmp.path().join("winning-archive");
         assert_eq!(
             store
-                .clone_to(id, &main, &main, &restored)
+                .clone_to(id, &main, &main, None, &restored)
                 .unwrap()
                 .snapshot,
             winner.to_string()
@@ -1004,7 +1006,7 @@ mod tests {
         assert!(proof.verified_reused_bytes >= shared.len() as u64);
         assert!(proof.copied_records > 0 && proof.verified_reused_records > 0);
         let good = tmp.path().join("before-wrong-content");
-        store.clone_to(id, &main, &main, &good).unwrap();
+        store.clone_to(id, &main, &main, None, &good).unwrap();
 
         let hex = blob_id(&shared).to_string();
         let bank_blob = store
@@ -1024,7 +1026,7 @@ mod tests {
         );
         assert_eq!(store.list(id).unwrap()[0].snapshot, next.to_string());
         let rejected = tmp.path().join("wrong-content");
-        assert!(store.clone_to(id, &main, &main, &rejected).is_err());
+        assert!(store.clone_to(id, &main, &main, None, &rejected).is_err());
         assert!(!rejected.join(".ravel-project/READY").exists());
         assert!(Project::open(&rejected).is_err());
     }
@@ -1079,9 +1081,16 @@ mod tests {
         assert_eq!(old.storage, Storage::WholeArchive);
         drop(legacy);
         let old_location = tmp.path().join("old-clone");
+        let different = ObjectId([41; 32]);
+        assert_ne!(different, snapshot);
+        let mismatch = store
+            .clone_to(id, &main, &main, Some(different), &old_location)
+            .unwrap_err();
+        assert_eq!(mismatch.kind(), io::ErrorKind::WouldBlock);
+        assert!(!old_location.exists());
         assert_eq!(
             store
-                .clone_to(id, &main, &main, &old_location)
+                .clone_to(id, &main, &main, Some(snapshot), &old_location)
                 .unwrap()
                 .snapshot,
             snapshot.to_string()
@@ -1105,7 +1114,7 @@ mod tests {
         let new_location = tmp.path().join("new-clone");
         assert_eq!(
             store
-                .clone_to(id, &main, &main, &new_location)
+                .clone_to(id, &main, &main, Some(snapshot), &new_location)
                 .unwrap()
                 .snapshot,
             snapshot.to_string()

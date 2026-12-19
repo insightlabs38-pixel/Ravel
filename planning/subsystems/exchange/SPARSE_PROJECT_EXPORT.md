@@ -46,3 +46,10 @@ stale selections were rejected without creating a target. After
 restoring the header, matching guards completed exact path export and
 a deeply verified independent component clone.
 [Receipt](../../research/exchange/PROJECT_BANK_EXPECT_SNAPSHOT.json).
+
+The same precondition applies to full `project-clone` on both providers.
+For an S3 resume it is checked before the part stage is opened. It also
+works with a matching legacy whole-archive Snapshot. The real moving-ref
+test rejected a stale full restore before reading the bank and then
+deep-verified both independent repositories after an exact full restore.
+[Full receipt](../../research/exchange/PROJECT_BANK_EXPECT_FULL_RESTORE.json).

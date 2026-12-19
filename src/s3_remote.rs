@@ -822,7 +822,19 @@ impl S3Remote {
         into: &Path,
         reference: &BranchName,
     ) -> io::Result<ProjectExchangeReceipt> {
-        self.clone_project_inner(project, branch, into, reference, None)
+        self.clone_project_at(project, branch, into, reference, None)
+    }
+
+    /// Restore only the optionally pinned exact Snapshot observed on the remote ref.
+    pub fn clone_project_at(
+        &self,
+        project: Uuid,
+        branch: &BranchName,
+        into: &Path,
+        reference: &BranchName,
+        expected: Option<ObjectId>,
+    ) -> io::Result<ProjectExchangeReceipt> {
+        self.clone_project_inner(project, branch, into, reference, expected, None)
             .map(|(receipt, _)| receipt)
     }
 
@@ -835,8 +847,21 @@ impl S3Remote {
         reference: &BranchName,
         resume_dir: &Path,
     ) -> io::Result<(ProjectExchangeReceipt, ResumePartStats)> {
+        self.clone_project_resuming_at(project, branch, into, reference, None, resume_dir)
+    }
+
+    /// Reuse saved parts only after the optional exact Snapshot precondition.
+    pub fn clone_project_resuming_at(
+        &self,
+        project: Uuid,
+        branch: &BranchName,
+        into: &Path,
+        reference: &BranchName,
+        expected: Option<ObjectId>,
+        resume_dir: &Path,
+    ) -> io::Result<(ProjectExchangeReceipt, ResumePartStats)> {
         let (receipt, stats) =
-            self.clone_project_inner(project, branch, into, reference, Some(resume_dir))?;
+            self.clone_project_inner(project, branch, into, reference, expected, Some(resume_dir))?;
         Ok((
             receipt,
             stats.ok_or_else(|| invalid("resumable Project clone lost its part receipt"))?,
@@ -849,12 +874,14 @@ impl S3Remote {
         branch: &BranchName,
         into: &Path,
         reference: &BranchName,
+        expected: Option<ObjectId>,
         resume_dir: Option<&Path>,
     ) -> io::Result<(ProjectExchangeReceipt, Option<ResumePartStats>)> {
         let (row, _) = self
             .read_project_ref(project, branch)?
             .ok_or_else(|| missing("S3 Project ref does not exist"))?;
         let snapshot: ObjectId = row.snapshot.parse().map_err(io::Error::other)?;
+        crate::project_exchange::require_remote_project_snapshot(snapshot, expected)?;
         if let Some(bank) = &row.bank {
             return self.restore_project_object_bank(
                 bank.parse().map_err(io::Error::other)?,

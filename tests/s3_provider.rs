@@ -615,8 +615,27 @@ fn segmented_project_blob_round_trips_and_reuses_unmodified_parts_on_real_provid
     fs::rename(&work, temp.path().join("offline")).unwrap();
     let restored = temp.path().join("restore");
     let cache = temp.path().join("checked-parts");
+    let rejected = remote
+        .clone_project_resuming_at(
+            project.info().id,
+            &branch,
+            &restored,
+            &branch,
+            Some(first.id),
+            &cache,
+        )
+        .unwrap_err();
+    assert_eq!(rejected.kind(), std::io::ErrorKind::WouldBlock);
+    assert!(!restored.exists() && !cache.exists());
     let (receipt, first_read) = remote
-        .clone_project_resuming(project.info().id, &branch, &restored, &branch, &cache)
+        .clone_project_resuming_at(
+            project.info().id,
+            &branch,
+            &restored,
+            &branch,
+            Some(next.id),
+            &cache,
+        )
         .unwrap();
     assert_eq!(first_read.fetched_parts, 10);
     assert_eq!(first_read.fetched_bytes, (9 * PART + TAIL) as u64);

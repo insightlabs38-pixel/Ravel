@@ -259,7 +259,19 @@ impl LocalRemote {
         into: &Path,
         reference: &BranchName,
     ) -> io::Result<ProjectExchangeReceipt> {
-        LocalProjectStore::open(&self.root).clone_to(project, branch, reference, into)
+        self.clone_project_at(project, branch, into, reference, None)
+    }
+
+    /// Restore only the optionally pinned exact Snapshot observed on the remote ref.
+    pub fn clone_project_at(
+        &self,
+        project: uuid::Uuid,
+        branch: &BranchName,
+        into: &Path,
+        reference: &BranchName,
+        expected: Option<ObjectId>,
+    ) -> io::Result<ProjectExchangeReceipt> {
+        LocalProjectStore::open(&self.root).clone_to(project, branch, reference, expected, into)
     }
 
     /// Verify and describe the pinned metadata without opening the object pool.

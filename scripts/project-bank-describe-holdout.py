@@ -12,7 +12,10 @@ import tempfile
 
 tool, source, scratch, opaque = [Path(x).resolve(strict=True) for x in sys.argv[1:5]]
 revision = sys.argv[5]
-check_move = len(sys.argv) == 7 and sys.argv[6] == "--moving-ref"
+mode = sys.argv[6] if len(sys.argv) == 7 else None
+assert mode in {None, "--moving-ref", "--full-moving-ref"}
+check_move = mode is not None
+check_full = mode == "--full-moving-ref"
 
 
 def call(at, *args, error=None, machine=True):
@@ -122,6 +125,11 @@ with tempfile.TemporaryDirectory(dir=scratch, prefix="ravel-bank-inventory-") as
             call(root, "remote", command, *named, *extra, "--expect-snapshot", previous,
                  "--into", str(refuse), error=b"expected")
             assert not refuse.exists()
+        if check_full:
+            call(root, "remote", "project-clone", str(remote), "--project", snapshot["project"],
+                 "--branch", "published", "--expect-snapshot", previous,
+                 "--into", str(refuse), error=b"expected")
+            assert not refuse.exists()
         hidden_header.rename(header)
         exact = root / "exact-export"
         export = call(root, "remote", "project-export-paths", *named, "--select", "described-head.txt",
@@ -134,12 +142,23 @@ with tempfile.TemporaryDirectory(dir=scratch, prefix="ravel-bank-inventory-") as
         assert cloned["snapshot"] == snapshot["id"] and cloned["commit"] == app_tip["id"]
         assert call(projection, "verify", "--deep")["verification"]["objects"]["commits"] == source_stats["commits"] + 1
 
+        if check_full:
+            full = root / "exact-project-restore"
+            restored = call(root, "remote", "project-clone", str(remote), "--project",
+                            snapshot["project"], "--branch", "published", "--expect-snapshot",
+                            snapshot["id"], "--into", str(full))["project_transfer"]
+            assert restored["snapshot"] == snapshot["id"] and restored["project"] == snapshot["project"]
+            checked = call(full, "project", "doctor", "--all-refs", "--deep")["verification"]
+            assert checked["refs"] == {"main": snapshot["id"]}
+            assert checked["repositories"] == 2
+
     print(json.dumps({"git_source": revision, "native_commits": source_stats["commits"],
                       "exact_manifest": inventory["manifest"], "component_count": len(rows),
                       "head": inventory["snapshot"], "header_bytes": len(header_bytes),
                       "asset_bytes_not_loaded": opaque.stat().st_size,
                       "same_descriptor_after_restore": True,
                       "moving_ref_guard_checked": check_move,
+                      "full_restore_guard_checked": check_full,
                       "exact_inventory_sha256": hashlib.sha256(json.dumps(
                           inventory, sort_keys=True).encode()).hexdigest(),
                       "origins_and_object_bank_offline": True}, sort_keys=True))

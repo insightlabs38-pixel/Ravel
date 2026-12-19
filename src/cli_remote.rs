@@ -33,6 +33,9 @@ pub(super) enum RemoteCommand {
         project: uuid::Uuid,
         #[arg(long, default_value = "main")]
         branch: BranchName,
+        /// Refuse before opening the archive or resume stage if the source moved.
+        #[arg(long)]
+        expect_snapshot: Option<ObjectId>,
         #[arg(long)]
         into: PathBuf,
         #[arg(long, default_value = "main")]
@@ -163,10 +166,11 @@ pub(super) fn run(cli: &crate::Cli, c: &RemoteCommand) -> io::Result<()> {
             path,
             project,
             branch,
+            expect_snapshot,
             into,
             reference,
         } => {
-            json!({"schema":1,"project_transfer":LocalRemote::open(path)?.clone_project(*project,branch,into,reference)?})
+            json!({"schema":1,"project_transfer":LocalRemote::open(path)?.clone_project_at(*project,branch,into,reference,*expect_snapshot)?})
         }
         RemoteCommand::ProjectDescribe {
             path,
@@ -344,6 +348,9 @@ enum S3Command {
         project: uuid::Uuid,
         #[arg(long, default_value = "main")]
         branch: BranchName,
+        /// Refuse before opening the archive or resume stage if the source moved.
+        #[arg(long)]
+        expect_snapshot: Option<ObjectId>,
         #[arg(long)]
         into: PathBuf,
         #[arg(long, default_value = "main")]
@@ -467,16 +474,23 @@ fn s3(cli: &crate::Cli, args: &S3Args) -> io::Result<serde_json::Value> {
         S3Command::ProjectClone {
             project,
             branch,
+            expect_snapshot,
             into,
             reference,
             resume_dir,
         } => {
             if let Some(cache) = resume_dir {
-                let (receipt, stats) =
-                    remote.clone_project_resuming(*project, branch, into, reference, cache)?;
+                let (receipt, stats) = remote.clone_project_resuming_at(
+                    *project,
+                    branch,
+                    into,
+                    reference,
+                    *expect_snapshot,
+                    cache,
+                )?;
                 json!({"schema":1,"project_transfer":receipt,"resume_parts":stats})
             } else {
-                json!({"schema":1,"project_transfer":remote.clone_project(*project,branch,into,reference)?})
+                json!({"schema":1,"project_transfer":remote.clone_project_at(*project,branch,into,reference,*expect_snapshot)?})
             }
         }
         S3Command::ProjectDescribe { project, branch } => {
