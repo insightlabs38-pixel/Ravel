@@ -81,6 +81,9 @@ pub(super) enum WorkspaceCommand {
         components: Vec<String>,
         #[arg(long, requires = "components")]
         include_dependencies: bool,
+        /// An exact Project mount or path beneath it. Can be repeated.
+        #[arg(long = "select", conflicts_with_all = ["components", "include_dependencies"])]
+        paths: Vec<ravel::path::RepoPath>,
     },
 }
 pub(super) fn run(
@@ -200,8 +203,22 @@ pub(super) fn run(
             into,
             components,
             include_dependencies,
+            paths,
         } => {
             let v = p.workspace(name.as_deref())?;
+            if !paths.is_empty() {
+                let export = p.materialize_paths(&SnapshotSelector::Id(v.snapshot), paths, into)?;
+                return if cli.json {
+                    writeln!(out, "{}", json!({"schema":1,"workspace_export":export}))
+                } else {
+                    writeln!(
+                        out,
+                        "Exported {} selected Project paths from exact Snapshot {}.",
+                        export.selected_paths.len(),
+                        export.snapshot,
+                    )
+                };
+            }
             if !components.is_empty() {
                 let m = p.materialize_components(
                     &SnapshotSelector::Id(v.snapshot),

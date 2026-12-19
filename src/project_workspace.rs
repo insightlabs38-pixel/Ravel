@@ -364,6 +364,36 @@ impl Project {
         })
     }
 
+    /// Export exact paths from an immutable Project Snapshot, without opening
+    /// unrelated component owners or consulting the current worktrees.
+    pub fn materialize_paths(
+        &self,
+        source: &SnapshotSelector,
+        paths: &[crate::path::RepoPath],
+        into: &Path,
+    ) -> io::Result<crate::project_exchange::WorkspaceExport> {
+        use crate::project_exchange::{
+            export_banked_component, export_banked_workspace, select_local_workspace_paths,
+        };
+
+        let snapshot = self.resolve_snapshot(source)?;
+        let manifest = self.snapshot_manifest(snapshot.manifest)?;
+        let selected = select_local_workspace_paths(&snapshot, &manifest, paths)?;
+        let local = bindings(&self.connection()?)?;
+        export_banked_workspace(selected, into, |component, paths, stage| {
+            let (id, repository) = component.owner_identity();
+            let repo = bound_repository(&local, id, repository)?;
+            export_banked_component(
+                component,
+                paths,
+                stage,
+                false,
+                |id, kind| repo.pool().get_metadata(id, kind),
+                |id, out| repo.pool().copy_blob(id, out),
+            )
+        })
+    }
+
     pub fn materialize_proposal(
         &self,
         operation: Uuid,

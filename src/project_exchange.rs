@@ -726,6 +726,12 @@ pub(crate) struct SelectedComponent {
     requires: Vec<String>,
 }
 
+impl SelectedComponent {
+    pub(crate) fn owner_identity(&self) -> (Uuid, Uuid) {
+        (self.component, self.repository)
+    }
+}
+
 #[derive(Debug, Serialize)]
 pub struct ComponentPathExport {
     pub project: Uuid,
@@ -780,6 +786,9 @@ pub struct RemoteWorkspaceExport {
     pub selected_paths: Vec<String>,
 }
 
+/// A plain exact Project workspace export, regardless of source transport.
+pub type WorkspaceExport = RemoteWorkspaceExport;
+
 #[derive(Debug, Serialize)]
 pub struct RemoteWorkspaceExportComponent {
     pub mount: String,
@@ -799,7 +808,33 @@ pub(crate) fn select_banked_workspace(
         .manifests
         .get(&head.manifest)
         .ok_or_else(|| invalid("Project bank lacks its current manifest"))?;
-    let rows = &manifest.manifest.components;
+    select_snapshot_workspace(head, &manifest.manifest.components, scope)
+}
+
+pub(crate) fn select_local_workspace_paths(
+    head: &Snapshot,
+    manifest: &crate::project::ManifestVersion,
+    paths: &[RepoPath],
+) -> io::Result<SelectedBankWorkspace> {
+    if head.manifest != manifest.id || head.project != manifest.manifest.id {
+        return Err(invalid(
+            "workspace manifest disagrees with its exact Snapshot",
+        ));
+    }
+    select_snapshot_workspace(
+        head,
+        &manifest.manifest.components,
+        BankWorkspaceScope::Paths(paths),
+    )
+}
+
+fn select_snapshot_workspace(
+    head: &Snapshot,
+    rows: &[Component],
+    scope: BankWorkspaceScope<'_>,
+) -> io::Result<SelectedBankWorkspace> {
+    let project = head.project;
+    let snapshot = head.id;
     let pins: BTreeMap<_, _> = head.pins.iter().map(|pin| (pin.component, pin)).collect();
     let mut selected_paths = Vec::new();
     let pending = match scope {
@@ -989,7 +1024,7 @@ pub(crate) fn export_banked_workspace(
     if !cfg!(any(target_os = "linux", target_os = "macos", windows)) {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
-            "remote workspace export requires atomic directory publication",
+            "workspace export requires atomic directory publication",
         ));
     }
     let mut exported = Vec::with_capacity(selected.components.len());

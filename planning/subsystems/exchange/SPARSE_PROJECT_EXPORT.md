@@ -145,3 +145,29 @@ two small files with fewer than 4,096 counted object bytes; the
 dependency-complete control read more than 64 MiB including the omitted
 segmented sibling. The previous shared-whole-file control still passed.
 This is an exact transfer-scope result on loopback, not a WAN claim.
+
+### Local named workspace paths
+
+`ravel project workspace materialize REVIEW --into NEW --select app/src/lib.rs`
+exports exact paths from the named view's pinned Snapshot. Repeat
+`--select` for independent paths across mounts, or name a whole mount.
+It is distinct from dependency-expanded component selection. It never reads
+dirty checkouts, opens omitted owners, creates repository metadata, or
+updates the Project ref. Only the selected tree and Blob bytes are verified;
+this is not a complete historical backup. Unknown selections, overlapping
+whole-mount/path requests, unreadable selected owners, malformed bytes and
+occupied destinations fail without publishing a partial result. Tests cover
+late failure and successful repair on retry.
+
+Six alternating ext4 pairs against a packed private build used a Project
+containing 355 real Git commits (`71018a3`), a library and a separately
+stored build archive. The two requested files (1,852 bytes) were exact in
+both arms. Full output was 571 files and 16,588,800 allocated bytes;
+selected output was two files and 8,192 allocated bytes. Medians were
+655 ms full and 18.6 ms selected. This is less work, **not** a speedup claim
+for equivalent full output. Exact selection still succeeded with the
+unrelated owner offline, while full materialization correctly refused.
+[Raw rows](../../research/exchange/LOCAL_WORKSPACE_PATH_EXPORT_EXT4.csv).
+The [fixture](../../../scripts/local-project-path-export-holdout.py)
+requires distinct binaries and checks that only the candidate exposes
+`--select`.
