@@ -4,6 +4,7 @@ use crate::{
     index,
     object::ObjectId,
     operations::{Event, OperationKind, record},
+    path::RepoPath,
     refs::{BranchName, read_branch},
     repository::{Repository, database, sql_error},
     transition::Transition,
@@ -130,6 +131,7 @@ impl Repository {
             index_generation,
             changes,
             advance: true,
+            stage_remove: false,
             reversal,
             replay,
             replay_choices,
@@ -137,6 +139,113 @@ impl Repository {
         #[cfg(windows)]
         self.validate_windows_checkout(&plan)?;
         self.persist_plan(plan, merge)
+    }
+
+    #[cfg(any(unix, windows))]
+    pub(crate) fn record_worktree_removal(
+        &self,
+        paths: Vec<RepoPath>,
+    ) -> io::Result<(Uuid, Vec<RepoPath>)> {
+        let paths: Vec<_> = paths
+            .into_iter()
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        if !(1..=256).contains(&paths.len()) {
+            return invalid("worktree removal needs 1–256 explicit tracked regular files");
+        }
+        let _worktree = self.lock_worktree(true)?;
+        let mut db = database(&self.info().root.join(".ravel"), false)?;
+        let tx = db.transaction().map_err(sql_error)?;
+        ensure_idle(&tx)?;
+        let branch = active_branch(&tx)?;
+        let tip = read_branch(&tx, &branch)?
+            .ok_or_else(|| io::Error::other("active branch has no commit"))?;
+        let (index_generation, staged) = index::snapshot(&tx)?;
+        let removed = index::removals(&tx)?;
+        tx.commit().map_err(sql_error)?;
+        if staged
+            .iter()
+            .any(|item| paths.binary_search(&item.path).is_ok())
+            || removed.iter().any(|path| paths.binary_search(path).is_ok())
+        {
+            return invalid(
+                "a selected path already has staged changes; inspect or unstage it first",
+            );
+        }
+        let root = crate::history::load_commit(self, tip)?.root;
+        let mut changes = Vec::with_capacity(paths.len());
+        for path in &paths {
+            let old = crate::restore::tree_entry(self, root, path)?
+                .filter(|(mode, _)| matches!(mode, Mode::File | Mode::Executable))
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("{} is not an ordinary tracked file", path.as_str()),
+                    )
+                })?;
+            changes.push((path.clone(), Transition::Remove { old }));
+        }
+        let plan = SwitchPlan {
+            origin: branch.clone(),
+            destination: branch,
+            old_tip: Some(tip),
+            new_tip: tip,
+            index_generation,
+            changes,
+            advance: false,
+            stage_remove: true,
+            reversal: None,
+            replay: None,
+            replay_choices: crate::replay::ReplayChoices::new(),
+        };
+        self.validate_worktree_removal(&plan, true)?;
+        self.preflight_changes(&plan.changes)?;
+        #[cfg(windows)]
+        self.validate_windows_checkout(&plan)?;
+        Ok((self.persist_plan(plan, None)?, paths))
+    }
+
+    pub(crate) fn validate_worktree_removal(
+        &self,
+        plan: &SwitchPlan,
+        check_payloads: bool,
+    ) -> io::Result<()> {
+        let tip = plan
+            .old_tip
+            .ok_or_else(|| io::Error::other("worktree removal has no committed base"))?;
+        if !plan.stage_remove
+            || plan.advance
+            || plan.origin != plan.destination
+            || plan.new_tip != tip
+            || plan.replay.is_some()
+            || plan.reversal.is_some()
+            || !(1..=256).contains(&plan.changes.len())
+        {
+            return invalid("invalid staged-worktree removal plan");
+        }
+        self.verify_removed_paths(tip, &plan.changes, check_payloads)
+    }
+
+    pub(crate) fn verify_removed_paths(
+        &self,
+        tip: ObjectId,
+        changes: &[(RepoPath, Transition)],
+        check_payloads: bool,
+    ) -> io::Result<()> {
+        let root = crate::history::load_commit(self, tip)?.root;
+        for (path, action) in changes {
+            let Transition::Remove { old } = action else {
+                return invalid("worktree removal journal contains a non-removal");
+            };
+            if crate::restore::tree_entry(self, root, path)? != Some(*old) {
+                return invalid("worktree removal journal differs from the exact committed file");
+            }
+            if check_payloads {
+                self.pool().verify_blob(old.1)?;
+            }
+        }
+        Ok(())
     }
 
     fn persist_plan(&self, plan: SwitchPlan, merge: Option<Uuid>) -> io::Result<Uuid> {
@@ -159,6 +268,10 @@ impl Repository {
         ensure_idle(&tx)?;
         validate_tips(&tx, &plan)?;
         ensure_journal_schema(&tx)?;
+        if plan.stage_remove {
+            migrate_executor(&tx)?;
+            ensure_stage_remove_schema(&tx)?;
+        }
         if plan.replay.is_some() {
             if plan.replay_choices.is_empty() {
                 crate::replay::ensure_schema(&tx)?;
@@ -216,6 +329,13 @@ impl Repository {
             }],
         )
         .map_err(sql_error)?;
+        if plan.stage_remove {
+            tx.execute(
+                "INSERT INTO stage_remove_intent(operation) VALUES(?1)",
+                [operation.to_string()],
+            )
+            .map_err(sql_error)?;
+        }
         if let Some(replay) = plan.replay {
             crate::replay::record_intent(&tx, operation, replay)?;
             crate::replay::store_choices(&tx, operation, &plan.replay_choices, false)?;
@@ -367,6 +487,7 @@ pub(crate) fn read_pending_switch(tx: &Connection) -> io::Result<Option<PendingS
     if path_count == 0 || changes.len() != path_count {
         return invalid("switch journal path count does not match");
     }
+    let stage_remove = stage_remove_pending(tx, &operation)?;
     let replay = crate::replay::read_intent(tx, &operation)?;
     let replay_choices = crate::replay::read_choices(tx, &operation, false)?;
     if replay.is_some() && (advance != 1 || related.is_some() || reversal.is_some()) {
@@ -385,6 +506,7 @@ pub(crate) fn read_pending_switch(tx: &Connection) -> io::Result<Option<PendingS
             old_tip: old_tip.map(id).transpose()?,
             new_tip: id(new_tip)?,
             index_generation,
+            stage_remove,
             advance: match advance {
                 0 => false,
                 1 => true,
@@ -496,6 +618,99 @@ pub(crate) fn ensure_merge_schema(tx: &rusqlite::Transaction<'_>) -> io::Result<
     Ok(())
 }
 
+fn ensure_stage_remove_schema(tx: &rusqlite::Transaction<'_>) -> io::Result<()> {
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS stage_remove_intent(
+           operation TEXT PRIMARY KEY REFERENCES switch_intent(operation) ON DELETE CASCADE
+         ) WITHOUT ROWID, STRICT;
+         CREATE TABLE IF NOT EXISTS stage_remove_done(
+           operation TEXT PRIMARY KEY REFERENCES workspace_switches(operation) ON DELETE CASCADE,
+           path_count INTEGER NOT NULL CHECK(path_count BETWEEN 1 AND 256)
+         ) WITHOUT ROWID, STRICT;
+         CREATE TABLE IF NOT EXISTS stage_remove_backups(
+           operation TEXT NOT NULL REFERENCES stage_remove_done(operation) ON DELETE CASCADE,
+           position INTEGER NOT NULL CHECK(position BETWEEN 0 AND 255),
+           path TEXT NOT NULL, mode INTEGER NOT NULL CHECK(mode IN (1,2)),
+           object_id BLOB NOT NULL CHECK(length(object_id)=32),
+           PRIMARY KEY(operation,position), UNIQUE(operation,path)
+         ) WITHOUT ROWID, STRICT;",
+    )
+    .map_err(sql_error)
+}
+
+fn stage_remove_pending(db: &Connection, op: &str) -> io::Result<bool> {
+    let table: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='stage_remove_intent')",
+        [], |row| row.get(0),
+    ).map_err(sql_error)?;
+    if !table {
+        return Ok(false);
+    }
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM stage_remove_intent WHERE operation=?1)",
+        [op],
+        |row| row.get(0),
+    )
+    .map_err(sql_error)
+}
+
+#[cfg(any(unix, windows))]
+pub(crate) fn stage_remove_cleanup(
+    repo: &Repository,
+    operation: Uuid,
+) -> io::Result<Option<Vec<(RepoPath, Transition)>>> {
+    let mut db = database(&repo.info().root.join(".ravel"), false)?;
+    let tx = db.transaction().map_err(sql_error)?;
+    let table: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='stage_remove_done')",
+        [], |row| row.get(0),
+    ).map_err(sql_error)?;
+    if !table {
+        return Ok(None);
+    }
+    let op = operation.to_string();
+    let count: Option<usize> = tx
+        .query_row(
+            "SELECT path_count FROM stage_remove_done WHERE operation=?1",
+            [&op],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(sql_error)?;
+    let Some(count) = count else {
+        return Ok(None);
+    };
+    if !(1..=256).contains(&count) {
+        return invalid("invalid completed removal backup count");
+    }
+    let mut q = tx.prepare("SELECT position,path,mode,object_id FROM stage_remove_backups WHERE operation=?1 ORDER BY position").map_err(sql_error)?;
+    let rows = q
+        .query_map([&op], |row| {
+            Ok((
+                row.get::<_, usize>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, u8>(2)?,
+                row.get::<_, Vec<u8>>(3)?,
+            ))
+        })
+        .map_err(sql_error)?;
+    let mut paths: Vec<(RepoPath, Transition)> = Vec::with_capacity(count);
+    for row in rows {
+        let (pos, path, mode, object) = row.map_err(sql_error)?;
+        let path: RepoPath = path.parse().map_err(io::Error::other)?;
+        if pos != paths.len() || pos >= count || paths.last().is_some_and(|entry| entry.0 >= path) {
+            return invalid("invalid completed removal path sequence");
+        }
+        let old = node(Some(mode), Some(object))?
+            .ok_or_else(|| io::Error::other("missing completed removal identity"))?;
+        paths.push((path, Transition::Remove { old }));
+    }
+    if paths.len() != count {
+        return invalid("completed removal backup inventory is incomplete");
+    }
+    Ok(Some(paths))
+}
+
 fn record_completion(
     tx: &rusqlite::Transaction<'_>,
     plan: &SwitchPlan,
@@ -507,6 +722,32 @@ fn record_completion(
         params![plan.origin.as_str(),plan.destination.as_str(),&plan.new_tip.0[..],operation.to_string(),
             plan.old_tip.map(|id| id.0.to_vec()),cleanup,plan.advance],
     ).map_err(sql_error)?;
+    if plan.stage_remove {
+        let operation = operation.to_string();
+        tx.execute(
+            "INSERT INTO stage_remove_done VALUES(?1,?2)",
+            params![operation, plan.changes.len()],
+        )
+        .map_err(sql_error)?;
+        let mut insert = tx
+            .prepare("INSERT INTO stage_remove_backups VALUES(?1,?2,?3,?4,?5)")
+            .map_err(sql_error)?;
+        for (i, (path, step)) in plan.changes.iter().enumerate() {
+            let Transition::Remove { old } = step else {
+                return invalid("completed removal has an invalid file action");
+            };
+            insert
+                .execute(params![
+                    operation,
+                    i,
+                    path.as_str(),
+                    old.0 as u8,
+                    &old.1.0[..]
+                ])
+                .map_err(sql_error)?;
+        }
+        return Ok(());
+    }
     let (related, kind) = match plan.reversal {
         Some((related, kind)) => (Some(related), kind),
         None if plan.replay.is_some() => (None, OperationKind::Commit),
@@ -539,6 +780,9 @@ pub(crate) fn begin_apply(repo: &Repository, pending: &PendingSwitch) -> io::Res
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(sql_error)?;
     validate_tips(&tx, &pending.plan)?;
+    if stage_remove_pending(&tx, &pending.operation.to_string())? != pending.plan.stage_remove {
+        return invalid("staged worktree removal marker changed during application");
+    }
     if crate::replay::read_intent(&tx, &pending.operation.to_string())?
         != pending.plan.replay_source()
         || crate::replay::read_choices(&tx, &pending.operation.to_string(), false)?
@@ -567,6 +811,9 @@ pub(crate) fn finish_apply(repo: &Repository, pending: &PendingSwitch) -> io::Re
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(sql_error)?;
     validate_tips(&tx, &pending.plan)?;
+    if stage_remove_pending(&tx, &pending.operation.to_string())? != pending.plan.stage_remove {
+        return invalid("staged worktree removal marker changed during application");
+    }
     if crate::replay::read_intent(&tx, &pending.operation.to_string())?
         != pending.plan.replay_source()
         || crate::replay::read_choices(&tx, &pending.operation.to_string(), false)?
@@ -585,7 +832,20 @@ pub(crate) fn finish_apply(repo: &Repository, pending: &PendingSwitch) -> io::Re
     {
         return invalid("applying switch intent disappeared before completion");
     }
-    if pending.plan.advance {
+    if pending.plan.stage_remove {
+        index::migrate(&tx)?;
+        for (path, step) in &pending.plan.changes {
+            if !matches!(step, Transition::Remove { .. }) {
+                return invalid("staged worktree removal contains an invalid action");
+            }
+            tx.execute(
+                "INSERT INTO staged_removals(path) VALUES(?1)",
+                [path.as_str()],
+            )
+            .map_err(sql_error)?;
+        }
+        index::bump(&tx)?;
+    } else if pending.plan.advance {
         crate::refs::install_branch(&tx, &pending.plan.origin, pending.plan.new_tip)?;
     } else {
         tx.execute(
@@ -634,13 +894,25 @@ pub(crate) fn cleanup_tips(
 
 #[cfg(any(unix, windows))]
 pub(crate) fn finish_cleanup(repo: &Repository, operation: Uuid) -> io::Result<()> {
-    let c = database(&repo.info().root.join(".ravel"), false)?;
-    c.execute(
+    let mut c = database(&repo.info().root.join(".ravel"), false)?;
+    let tx = c
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(sql_error)?;
+    let op = operation.to_string();
+    tx.execute(
         "UPDATE workspace_switches SET cleanup_pending=0 WHERE operation=?1 AND cleanup_pending=1",
-        [operation.to_string()],
+        [&op],
     )
     .map_err(sql_error)?;
-    Ok(())
+    let table: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='stage_remove_backups')",
+        [], |row| row.get(0),
+    ).map_err(sql_error)?;
+    if table {
+        tx.execute("DELETE FROM stage_remove_backups WHERE operation=?1", [&op])
+            .map_err(sql_error)?;
+    }
+    tx.commit().map_err(sql_error)
 }
 
 fn validate_tips(tx: &Connection, plan: &SwitchPlan) -> io::Result<()> {

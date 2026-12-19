@@ -44,6 +44,7 @@ pub struct SwitchPlan {
     pub new_tip: ObjectId,
     pub(crate) index_generation: i64,
     pub(crate) advance: bool,
+    pub(crate) stage_remove: bool,
     pub(crate) reversal: Option<(uuid::Uuid, crate::operations::OperationKind)>,
     pub(crate) replay: Option<crate::replay::ReplaySource>,
     pub(crate) replay_choices: crate::replay::ReplayChoices,
@@ -61,6 +62,10 @@ impl SwitchPlan {
 
     pub fn replay_choices(&self) -> &crate::replay::ReplayChoices {
         &self.replay_choices
+    }
+
+    pub fn stages_worktree_removal(&self) -> bool {
+        self.stage_remove
     }
 
     pub fn advances_branch(&self) -> bool {
@@ -123,6 +128,7 @@ impl Repository {
             new_tip,
             index_generation,
             advance: false,
+            stage_remove: false,
             reversal: None,
             replay: None,
             replay_choices: crate::replay::ReplayChoices::new(),

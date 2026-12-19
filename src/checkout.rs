@@ -2,7 +2,8 @@
 use crate::{
     format::Mode,
     journal::{
-        PendingSwitch, begin_apply, cleanup_tips, finish_apply, finish_cleanup, switch_completed,
+        PendingSwitch, begin_apply, cleanup_tips, finish_apply, finish_cleanup,
+        stage_remove_cleanup, switch_completed,
     },
     object::ObjectId,
     path::RepoPath,
@@ -56,6 +57,21 @@ impl Repository {
         Ok(())
     }
 
+    /// Remove only exact clean tracked files, and durably stage their removals.
+    pub fn remove_clean_worktree_files(
+        &self,
+        paths: Vec<RepoPath>,
+    ) -> io::Result<(Uuid, Vec<RepoPath>)> {
+        let (operation, paths) = self.record_worktree_removal(paths)?;
+        self.apply_pending_switch(operation).map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!("file removal {operation} is pending; use switch --pending: {error}"),
+            )
+        })?;
+        Ok((operation, paths))
+    }
+
     /// Finish the exact planned operation. An unexpected working file stops
     /// recovery without discarding the journal or the operation's backups.
     pub fn apply_pending_switch(&self, operation: Uuid) -> io::Result<()> {
@@ -100,7 +116,9 @@ impl Repository {
                 }
             }
         }
-        if plan.changes
+        if plan.stages_worktree_removal() {
+            self.validate_worktree_removal(plan, true)?;
+        } else if plan.changes
             != between(
                 &self.tree_files(plan.old_tip)?,
                 &self.tree_files(Some(plan.new_tip))?,
@@ -250,7 +268,15 @@ impl Repository {
             }
             Err(e) => return Err(e),
         };
-        let changes = between(&self.tree_files(old)?, &self.tree_files(Some(new))?)?;
+        let changes = if let Some(paths) = stage_remove_cleanup(self, operation)? {
+            if old != Some(new) {
+                return Err(invalid("staged removal changed the branch tip"));
+            }
+            self.verify_removed_paths(new, &paths, true)?;
+            paths
+        } else {
+            between(&self.tree_files(old)?, &self.tree_files(Some(new))?)?
+        };
         for (i, (_, step)) in changes.iter().enumerate() {
             let item = Item::new(i, step);
             for (leaf, expected) in [(item.backup, item.old), (item.staged, item.new)] {
@@ -1640,6 +1666,131 @@ mod history_recovery_tests {
                 b"later exact bytes"
             );
             final_view.verify(true).unwrap();
+        }
+    }
+}
+
+#[cfg(test)]
+mod stage_remove_cut_tests {
+    use super::*;
+    use crate::format::Identity;
+    use std::{fs, path::Path, process::Command};
+
+    #[test]
+    fn remove_child() {
+        let Some(root) = std::env::var_os("RAVEL_RM_CUT_REPO") else {
+            return;
+        };
+        let operation = std::env::var("RAVEL_RM_CUT_OPERATION")
+            .unwrap()
+            .parse()
+            .unwrap();
+        let phase = std::env::var("RAVEL_RM_CUT_PHASE").unwrap();
+        let repo = Repository::open(Path::new(&root)).unwrap();
+        repo.apply_switch_with(operation, |at, i| {
+            if at == phase && i == 0 {
+                std::process::exit(95);
+            }
+        })
+        .unwrap();
+        panic!("did not reach the exact worktree removal cut");
+    }
+
+    #[test]
+    fn interrupted_removal_preserves_foreign_edits_and_recovers_stage_without_moving_tip() {
+        for phase in ["backup", "after-commit"] {
+            let t = tempfile::tempdir().unwrap();
+            let repo = Repository::initialize(t.path()).unwrap();
+            let main = "main".parse().unwrap();
+            for path in ["a", "b"] {
+                fs::write(t.path().join(path), path.as_bytes()).unwrap();
+            }
+            repo.stage_files(vec!["a".parse().unwrap(), "b".parse().unwrap()])
+                .unwrap();
+            let tip = repo
+                .commit_staged(
+                    &main,
+                    Identity {
+                        name: b"Fixture".to_vec(),
+                        email: b"fixture@example.test".to_vec(),
+                        seconds: 12,
+                        offset_minutes: 0,
+                    },
+                    b"tracked before process cut".to_vec(),
+                )
+                .unwrap();
+            let (operation, _) = repo
+                .record_worktree_removal(vec!["a".parse().unwrap(), "b".parse().unwrap()])
+                .unwrap();
+            if let Some(previous) = std::env::var_os("RAVEL_TEST_LEGACY_REMOVE") {
+                let failed = Command::new(previous)
+                    .arg("--at")
+                    .arg(t.path())
+                    .args(["switch", "--resume"])
+                    .output()
+                    .unwrap();
+                assert!(!failed.status.success(), "{failed:?}");
+                assert!(
+                    String::from_utf8_lossy(&failed.stderr)
+                        .contains("switch journal differs from its immutable trees"),
+                    "{failed:?}"
+                );
+                assert_eq!(fs::read(t.path().join("a")).unwrap(), b"a");
+                assert_eq!(fs::read(t.path().join("b")).unwrap(), b"b");
+                assert!(!repo.pending_switch().unwrap().unwrap().applying);
+            }
+            let code = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "checkout::stage_remove_cut_tests::remove_child"])
+                .env("RAVEL_RM_CUT_REPO", t.path())
+                .env("RAVEL_RM_CUT_OPERATION", operation.to_string())
+                .env("RAVEL_RM_CUT_PHASE", phase)
+                .status()
+                .unwrap()
+                .code();
+            assert_eq!(code, Some(95));
+            assert_eq!(repo.read_branch(&main).unwrap(), Some(tip));
+            assert_eq!(repo.current_branch().unwrap(), main);
+            assert!(!t.path().join("a").exists());
+            if phase == "backup" {
+                assert!(repo.pending_switch().unwrap().unwrap().applying);
+                assert_eq!(repo.verify(true).unwrap().pending_worktree, Some(operation));
+                assert_eq!(fs::read(t.path().join("b")).unwrap(), b"b");
+                fs::write(t.path().join("a"), b"new foreign bytes").unwrap();
+                assert!(repo.apply_pending_switch(operation).is_err());
+                assert_eq!(fs::read(t.path().join("a")).unwrap(), b"new foreign bytes");
+                assert_eq!(fs::read(t.path().join("b")).unwrap(), b"b");
+                fs::remove_file(t.path().join("a")).unwrap(); // disposable competing file only
+            } else {
+                assert!(repo.pending_switch().unwrap().is_none());
+                assert!(!t.path().join("b").exists());
+                let id = crate::object::blob_id(b"a").to_string();
+                let native = t
+                    .path()
+                    .join(".ravel/pool/objects")
+                    .join(&id[..2])
+                    .join(&id[2..]);
+                let spare = t.path().join("fixture-withheld-native-blob");
+                fs::rename(&native, &spare).unwrap();
+                assert!(repo.cleanup_completed_switch(operation).is_err());
+                assert!(
+                    t.path()
+                        .join(".ravel")
+                        .join(format!("switch-{operation}"))
+                        .is_dir()
+                );
+                fs::rename(&spare, &native).unwrap();
+            }
+            repo.apply_pending_switch(operation).unwrap();
+            assert!(repo.pending_switch().unwrap().is_none());
+            assert_eq!(repo.read_branch(&main).unwrap(), Some(tip));
+            for row in repo.workspace_status(false).unwrap() {
+                assert_eq!(row.staged, Some(crate::status::Change::Deleted));
+                assert_eq!(row.working, None);
+            }
+            assert_eq!(repo.workspace_status(false).unwrap().len(), 2);
+            let scratch = t.path().join(".ravel").join(format!("switch-{operation}"));
+            assert!(!scratch.exists());
+            repo.verify(true).unwrap();
         }
     }
 }

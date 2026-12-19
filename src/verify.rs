@@ -154,14 +154,19 @@ impl Repository {
                 root(&mut roots, Kind::Commit, old)?;
             }
             root(&mut roots, Kind::Commit, pending.plan.new_tip)?;
-            let derived = crate::transition::between(
-                &self.tree_files(pending.plan.old_tip)?,
-                &self.tree_files(Some(pending.plan.new_tip))?,
-            )?;
-            if derived != pending.plan.changes {
-                return Err(invalid(
-                    "pending worktree intent disagrees with immutable trees",
-                ));
+            if pending.plan.stages_worktree_removal() {
+                // The graph walk below supplies the usual shallow/deep Blob checks.
+                self.validate_worktree_removal(&pending.plan, false)?;
+            } else {
+                let derived = crate::transition::between(
+                    &self.tree_files(pending.plan.old_tip)?,
+                    &self.tree_files(Some(pending.plan.new_tip))?,
+                )?;
+                if derived != pending.plan.changes {
+                    return Err(invalid(
+                        "pending worktree intent disagrees with immutable trees",
+                    ));
+                }
             }
             for (_, change) in &pending.plan.changes {
                 match change {

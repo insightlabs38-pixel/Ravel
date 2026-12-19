@@ -343,3 +343,66 @@ fn recursive_add_does_not_follow_linked_files_or_parent_directories() {
     );
     assert!(repo.staged_entries().unwrap().is_empty());
 }
+
+#[cfg(any(unix, windows))]
+#[test]
+fn ordinary_rm_refuses_dirty_batches_and_stages_only_exact_clean_worktree_paths() {
+    use ravel::format::Identity;
+    let t = tempfile::tempdir().unwrap();
+    let repo = Repository::initialize(t.path()).unwrap();
+    let main = "main".parse().unwrap();
+    fs::write(t.path().join("first"), b"tracked one").unwrap();
+    fs::write(t.path().join("second"), b"tracked two").unwrap();
+    fs::write(t.path().join("untracked"), b"not tracked").unwrap();
+    repo.stage_files(vec!["first".parse().unwrap(), "second".parse().unwrap()])
+        .unwrap();
+    let tip = repo
+        .commit_staged(
+            &main,
+            Identity {
+                name: b"A".to_vec(),
+                email: b"a@example.test".to_vec(),
+                seconds: 4,
+                offset_minutes: 0,
+            },
+            b"tracked fixture".to_vec(),
+        )
+        .unwrap();
+    let rm = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_ravel"))
+            .arg("--json")
+            .arg("--at")
+            .arg(t.path())
+            .arg("rm")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    fs::write(t.path().join("second"), b"local edit").unwrap();
+    assert!(!rm(&["first", "second"]).status.success());
+    assert_eq!(fs::read(t.path().join("first")).unwrap(), b"tracked one");
+    assert_eq!(fs::read(t.path().join("second")).unwrap(), b"local edit");
+    assert!(repo.pending_switch().unwrap().is_none());
+    assert!(!rm(&["first", "untracked"]).status.success());
+    assert!(t.path().join("untracked").is_file());
+    fs::write(t.path().join("second"), b"tracked two").unwrap();
+    let out = rm(&["first"]);
+    assert!(out.status.success(), "{out:?}");
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(json["worktree"], true);
+    assert_eq!(json["removed"], serde_json::json!(["first"]));
+    assert!(!t.path().join("first").exists());
+    let status = repo.workspace_status(false).unwrap();
+    assert_eq!(status.len(), 1);
+    assert_eq!(status[0].path, "first");
+    assert_eq!(status[0].staged, Some(ravel::status::Change::Deleted));
+    assert_eq!(status[0].working, None);
+    assert_eq!(repo.read_branch(&main).unwrap(), Some(tip));
+    assert!(repo.pending_switch().unwrap().is_none());
+    let cached = rm(&["--cached", "second"]);
+    assert!(cached.status.success(), "{cached:?}");
+    assert_eq!(fs::read(t.path().join("second")).unwrap(), b"tracked two");
+    assert!(!rm(&["second"]).status.success());
+    assert!(t.path().join("second").exists());
+    repo.verify(true).unwrap();
+}

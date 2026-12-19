@@ -94,8 +94,9 @@ enum LocalCommand {
         #[arg(required = true)]
         paths: Vec<String>,
     },
-    /// Remove tracked paths from the next commit without deleting working files.
+    /// Stage removal of clean tracked files; --cached keeps working files.
     Rm {
+        /// Remove only from the staged index; do not change the worktree.
         #[arg(long)]
         cached: bool,
         #[arg(required = true)]
@@ -2138,13 +2139,22 @@ fn status(
 }
 
 fn rm(cli: &Cli, cached: bool, paths: Vec<ravel::path::RepoPath>) -> io::Result<()> {
-    if !cached {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "use rm --cached; worktree deletion is not implemented",
-        ));
-    }
     let repo = repository_at(cli)?;
+    if !cached {
+        #[cfg(any(unix, windows))]
+        {
+            let (operation, paths) = repo.remove_clean_worktree_files(paths)?;
+            return worktree_rm_result(cli, operation, &paths);
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = paths;
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "writable removal is not qualified on this system; use --cached",
+            ));
+        }
+    }
     let branch = repo.current_branch()?;
     let paths = repo.stage_removals(&branch, paths)?;
     let mut out = io::stdout().lock();
@@ -2157,6 +2167,27 @@ fn rm(cli: &Cli, cached: bool, paths: Vec<ravel::path::RepoPath>) -> io::Result<
     } else {
         for path in paths {
             writeln!(out, "staged removal {}", path.as_str())?;
+        }
+        Ok(())
+    }
+}
+
+fn worktree_rm_result(
+    cli: &Cli,
+    operation: uuid::Uuid,
+    paths: &[ravel::path::RepoPath],
+) -> io::Result<()> {
+    let mut out = io::stdout().lock();
+    if cli.json {
+        writeln!(
+            out,
+            "{}",
+            json!({"schema":1,"operation":operation,"worktree":true,
+            "removed":paths.iter().map(ravel::path::RepoPath::as_str).collect::<Vec<_>>()})
+        )
+    } else {
+        for path in paths {
+            writeln!(out, "removed and staged {}", path.as_str())?;
         }
         Ok(())
     }
@@ -2289,19 +2320,31 @@ fn switch(cli: &Cli, args: &SwitchArgs) -> io::Result<()> {
     let pending = repo.pending_switch()?;
     if args.pending {
         let value = pending.as_ref().map(|op| {
-            json!({
+            let mut report = json!({
                 "operation":op.operation,
                 "phase":if op.applying { "applying" } else { "prepared" },
                 "source":op.plan.origin.as_str(),
                 "destination":op.plan.destination.as_str(),
                 "paths":op.plan.changes.len(),
-            })
+            });
+            if op.plan.stages_worktree_removal() {
+                report["kind"] = json!("staged_worktree_removal");
+            }
+            report
         });
         let mut out = io::stdout().lock();
         return if cli.json {
             writeln!(out, "{}", json!({"schema":1,"pending":value}))
         } else if let Some(op) = pending {
             let phase = if op.applying { "applying" } else { "prepared" };
+            if op.plan.stages_worktree_removal() {
+                return writeln!(
+                    out,
+                    "{} {phase}: staged worktree removal ({} path(s))",
+                    op.operation,
+                    op.plan.changes.len()
+                );
+            }
             writeln!(
                 out,
                 "{} {phase}: {} -> {} ({} path(s))",
@@ -2343,6 +2386,16 @@ fn switch(cli: &Cli, args: &SwitchArgs) -> io::Result<()> {
             return switch_action(cli, pending.operation, "cancelled");
         }
         apply_switch(&repo, pending.operation)?;
+        if pending.plan.stages_worktree_removal() {
+            let paths: Vec<_> = pending
+                .plan
+                .changes
+                .iter()
+                .map(|(path, _)| path.clone())
+                .collect();
+            return worktree_rm_result(cli, pending.operation, &paths);
+        }
+
         return switch_result(
             cli,
             &pending.plan.destination,
