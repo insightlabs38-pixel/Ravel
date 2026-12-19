@@ -1,7 +1,7 @@
 //! Byte-exact increments between v2 Project backups, including live export.
 //! Expansion reconstructs a bundle, not a publication of its Project refs.
 use super::{
-    ArchiveBindings, ArchiveOutput, MAX_HEADER, MAX_OBJECTS, MAX_REPOSITORIES, REF_MAGIC,
+    ArchiveBindings, ArchiveOutput, COMPACT_LIMITS, MAX_HEADER, MAX_OBJECTS, MAX_WIRE, REF_MAGIC,
     Selection, budget, invalid, read, write_selection,
 };
 use crate::{
@@ -28,8 +28,6 @@ use uuid::Uuid;
 
 const MAGIC: &[u8] = b"RAVEL-PROJECT-DELTA\x01";
 const RECORD_HEADER: usize = 41;
-const MAX_WIRE: u64 =
-    MAX_BYTES + (MAX_HEADER + MAX_OBJECTS * RECORD_HEADER + MAX_REPOSITORIES * 20 + 64) as u64;
 const MAX_SEGMENTS: usize = 2 * MAX_OBJECTS + 1;
 
 #[derive(Debug, Serialize)]
@@ -87,6 +85,21 @@ fn open(path: &Path) -> io::Result<File> {
         return Err(invalid("Project archive is not a regular file"));
     }
     Ok(file)
+}
+
+fn open_archive(path: &Path, scratch: &Path) -> io::Result<File> {
+    match bundle::compact::Input::open(open(path)?, COMPACT_LIMITS)? {
+        bundle::compact::Input::Raw(file) => Ok(file),
+        // Thin references retain exact raw record offsets. Decode once using
+        // bounded, anonymous seekable scratch. The ordinary scanner below
+        // still checks the entire canonical stream and footer.
+        mut input @ bundle::compact::Input::Compact(_) => {
+            let mut file = tempfile::tempfile_in(scratch)?;
+            io::copy(&mut input, &mut file)?;
+            file.rewind()?;
+            Ok(file)
+        }
+    }
 }
 
 fn copy(size: u64, input: &mut impl Read, output: &mut impl Write) -> io::Result<()> {
@@ -215,8 +228,8 @@ fn literal(len: u64, input: &mut impl Read, output: &mut impl Write) -> io::Resu
 
 pub fn create(base: &Path, target: &Path, into: &Path) -> io::Result<DeltaReceipt> {
     require_new(into)?;
-    let base = scan(&mut open(base)?, true)?;
-    let mut file = open(target)?;
+    let base = scan(&mut open_archive(base, parent(into))?, true)?;
+    let mut file = open_archive(target, parent(into))?;
     let target = scan(&mut file, true)?;
     if base.project != target.project {
         return Err(invalid(
@@ -301,7 +314,7 @@ fn create_live_with(
     before_publish: impl FnOnce(),
 ) -> io::Result<DeltaReceipt> {
     require_new(into)?;
-    let base = scan(&mut open(base)?, true)?;
+    let base = scan(&mut open_archive(base, parent(into))?, true)?;
     if base.project != input.project {
         return Err(invalid(
             "Project increment requires the same logical Project",
@@ -504,8 +517,8 @@ pub(super) struct Reconstructed {
 }
 
 impl Reconstructed {
-    pub(super) fn open(base: &Path, delta: &Path) -> io::Result<Self> {
-        let mut file = open(base)?;
+    pub(super) fn open(base: &Path, delta: &Path, scratch: &Path) -> io::Result<Self> {
+        let mut file = open_archive(base, scratch)?;
         let base = scan(&mut file, false)?;
         let mut delta = HashReader::new(BufReader::new(open(delta)?));
         let mut magic = [0; MAGIC.len()];
@@ -616,7 +629,7 @@ impl Read for Reconstructed {
 
 pub fn expand(base: &Path, delta: &Path, into: &Path) -> io::Result<DeltaReceipt> {
     require_new(into)?;
-    let mut reconstructed = Reconstructed::open(base, delta)?;
+    let mut reconstructed = Reconstructed::open(base, delta, parent(into))?;
     let mut staging = tempfile::NamedTempFile::new_in(parent(into))?;
     let mut out = BufWriter::new(staging.as_file_mut());
     io::copy(&mut reconstructed, &mut out)?;

@@ -85,3 +85,35 @@ bytes before publishing any new destination.
 [Raw named-ref pairs](../../research/exchange/COMPACT_NAMED_REFS_RESULTS.csv);
 add `--named-refs` to the same holdout script. Measured optimized candidate:
 `377d5bf54ed0223d14331b2ee45275b5d92e06792f54c2b76f22488eaf64ce8d`.
+
+### Compact Project archives
+
+Add `--compact` to `project bundle` or `project bundle-refs`. These write
+the same canonical Project stream in the bounded single-frame encoding.
+Restore and verification accept either encoding. The inner Project type
+(single Snapshot or named refs), exact pins, native footer, graph and
+publication checks still apply. A trailing or truncated compressed frame
+cannot publish a destination. These are portable backups, not the live
+Project object-bank format.
+
+Thin increments still bind exact canonical raw bytes. A compact base or
+target is decoded once into bounded, anonymous seekable scratch alongside
+the requested output, before offset-based reconstruction. This can
+temporarily require the full decoded space. Whole compressed archive
+restore streams without making this raw scratch copy. Expansion restores
+the byte-exact raw target even when a compact base and target were used.
+Old raw writers still produce identical output.
+
+Six alternating ext4 pairs on two independent repositories with two
+Snapshot refs retained the real 242-commit Ravel source history. The
+named archive shrank **31,675,944 → 2,174,414 bytes**. Median write
+wall was 246 → 190 ms (three paired wins), CPU 136 → 181 ms; restore
+wall was 5.06 → 4.05 s (four paired wins), CPU 0.77 → 0.91 s. This is
+a storage result, not a general restore-latency claim. A pre-compressed
+9.28 MB opaque control saved just 4,350 archive bytes and increased both
+write CPU and memory. Every restore was deep-checked with the original
+sources offline; first-pair re-exports matched the old raw SHA-256 exactly.
+[Raw pairs](../../research/exchange/COMPACT_PROJECT_RESULTS.csv). Reproduce
+with `python3 scripts/project-compact-holdout.py NEW OLD GIT_ROOT SOURCE_PIN OPAQUE_ASSET EXT4_SCRATCH`.
+Optimized full-feature candidate SHA-256
+`3986a0224aff3b85fb8830b9a29d2feb0b842d62171a68a130157b96b2038abd`.

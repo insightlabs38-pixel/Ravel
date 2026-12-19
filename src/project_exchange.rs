@@ -28,6 +28,9 @@ const REF_MAGIC: &[u8] = b"RAVEL-PROJECT-BUNDLE\x02";
 pub(crate) const MAX_HEADER: usize = 16 << 20;
 const MAX_OBJECTS: usize = 1_000_000;
 const MAX_REPOSITORIES: usize = 1024;
+pub(super) const MAX_WIRE: u64 =
+    bundle::MAX_BYTES + (MAX_HEADER + MAX_OBJECTS * 41 + MAX_REPOSITORIES * 20 + 64) as u64;
+const COMPACT_LIMITS: bundle::compact::Limits = bundle::compact::Limits::with_native(MAX_WIRE);
 
 #[derive(Debug, Serialize)]
 pub struct ProjectExchangeReceipt {
@@ -147,6 +150,23 @@ impl Project {
         snapshot: &SnapshotSelector,
         into: &Path,
     ) -> io::Result<ProjectExchangeReceipt> {
+        self.write_snapshot_bundle_with(snapshot, into, false)
+    }
+
+    pub fn write_snapshot_bundle_compact(
+        &self,
+        snapshot: &SnapshotSelector,
+        into: &Path,
+    ) -> io::Result<ProjectExchangeReceipt> {
+        self.write_snapshot_bundle_with(snapshot, into, true)
+    }
+
+    fn write_snapshot_bundle_with(
+        &self,
+        snapshot: &SnapshotSelector,
+        into: &Path,
+        compact: bool,
+    ) -> io::Result<ProjectExchangeReceipt> {
         let (snapshots, manifests, bindings) = self.exchange_selection(snapshot)?;
         let input = Selection {
             project: self.info().id,
@@ -154,7 +174,7 @@ impl Project {
             snapshots,
             refs: None,
         };
-        write_bundle(&input, &bindings, into)
+        write_bundle(&input, &bindings, into, compact)
     }
 
     #[cfg(feature = "s3")]
@@ -280,7 +300,17 @@ impl Project {
         into: &Path,
     ) -> io::Result<ProjectExchangeReceipt> {
         self.with_archive_refs(primary, |input, bindings| {
-            write_bundle(input, bindings, into)
+            write_bundle(input, bindings, into, false)
+        })
+    }
+
+    pub fn write_ref_bundle_compact(
+        &self,
+        primary: &BranchName,
+        into: &Path,
+    ) -> io::Result<ProjectExchangeReceipt> {
+        self.with_archive_refs(primary, |input, bindings| {
+            write_bundle(input, bindings, into, true)
         })
     }
 
@@ -388,20 +418,40 @@ fn write_bundle(
     input: &Selection,
     bindings: &ArchiveBindings,
     into: &Path,
+    compact: bool,
 ) -> io::Result<ProjectExchangeReceipt> {
     let parent = into
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     let mut staging = tempfile::NamedTempFile::new_in(parent)?;
-    let mut out = HashWriter::new(staging.as_file_mut());
-    let receipt = write_selection(input, bindings, &mut out)?;
-    let digest = out.hash.finalize();
-    staging.as_file_mut().write_all(digest.as_bytes())?;
+    let receipt = if compact {
+        let mut encoded = bundle::compact::start(staging.as_file_mut())?;
+        let receipt = write_archive_body(input, bindings, &mut encoded)?;
+        encoded.finish()?;
+        bundle::compact::check_stored(staging.as_file(), COMPACT_LIMITS)?;
+        receipt
+    } else {
+        write_archive_body(input, bindings, staging.as_file_mut())?
+    };
     staging.as_file().sync_all()?;
     staging.persist_noclobber(into).map_err(|e| e.error)?;
     #[cfg(unix)]
     File::open(parent)?.sync_all()?;
+    Ok(receipt)
+}
+
+fn write_archive_body(
+    selection: &Selection,
+    bindings: &ArchiveBindings,
+    sink: &mut impl Write,
+) -> io::Result<ProjectExchangeReceipt> {
+    let (receipt, hash) = {
+        let mut out = HashWriter::new(&mut *sink);
+        let receipt = write_selection(selection, bindings, &mut out)?;
+        (receipt, out.hash.finalize())
+    };
+    sink.write_all(hash.as_bytes())?;
     Ok(receipt)
 }
 
@@ -433,7 +483,11 @@ fn restore_delta_with(
     into: &Path,
     before_ready: impl FnOnce(),
 ) -> io::Result<ProjectExchangeReceipt> {
-    let source = delta::Reconstructed::open(base, increment)?;
+    let scratch = into
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let source = delta::Reconstructed::open(base, increment, scratch)?;
     let project = source.project();
     restore_from(
         BufReader::new(source),
@@ -798,11 +852,9 @@ fn restore_with(
     expected_identity: Option<(Uuid, ObjectId)>,
     before_ready: impl FnOnce(),
 ) -> io::Result<ProjectExchangeReceipt> {
-    if !fs::symlink_metadata(input)?.is_file() {
-        return Err(invalid("Project exchange input is not an ordinary file"));
-    }
+    let file = crate::io::open_regular_nofollow(input)?;
     restore_from(
-        File::open(input)?,
+        bundle::compact::Input::open(file, COMPACT_LIMITS)?,
         into,
         reference,
         |project, snapshot| {

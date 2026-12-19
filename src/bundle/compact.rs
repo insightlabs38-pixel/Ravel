@@ -14,7 +14,10 @@ pub(crate) struct Limits {
 }
 impl Limits {
     pub(crate) const fn with_header(header: usize) -> Self {
-        let native = MAX_BYTES + MAX_COUNT as u64 * 41 + header as u64 + 128;
+        Self::with_native(MAX_BYTES + MAX_COUNT as u64 * 41 + header as u64 + 128)
+    }
+
+    pub(crate) const fn with_native(native: u64) -> Self {
         Self {
             native,
             encoded: native + (16 << 20),

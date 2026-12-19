@@ -105,6 +105,9 @@ pub(super) enum ProjectCommand {
         snapshot: ravel::snapshots::SnapshotSelector,
         #[arg(long)]
         into: PathBuf,
+        /// Wrap the exact portable Snapshot archive in a bounded Zstd frame.
+        #[arg(long)]
+        compact: bool,
     },
     /// Export every published ref and its deduplicated ancestor closure.
     BundleRefs {
@@ -112,6 +115,9 @@ pub(super) enum ProjectCommand {
         primary: ravel::refs::BranchName,
         #[arg(long)]
         into: PathBuf,
+        /// Wrap the exact named-ref archive in a bounded Zstd frame.
+        #[arg(long)]
+        compact: bool,
     },
     /// Deep-check a multi-ref Project archive or thin increment in disposable scratch.
     VerifyBundleRefs {
@@ -618,8 +624,16 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
                 project.serve_backend_rollout(name, *requests)
             }
         },
-        ProjectCommand::Bundle { snapshot, into } => {
-            let receipt = project.write_snapshot_bundle(snapshot, into)?;
+        ProjectCommand::Bundle {
+            snapshot,
+            into,
+            compact,
+        } => {
+            let receipt = if *compact {
+                project.write_snapshot_bundle_compact(snapshot, into)?
+            } else {
+                project.write_snapshot_bundle(snapshot, into)?
+            };
             print_exchange(cli, &mut out, &receipt)
         }
         ProjectCommand::BundleDeltaLive {
@@ -630,8 +644,16 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
             let receipt = project.write_ref_delta(primary, base, into)?;
             print_delta(cli, &mut out, &receipt)
         }
-        ProjectCommand::BundleRefs { primary, into } => {
-            let receipt = project.write_ref_bundle(primary, into)?;
+        ProjectCommand::BundleRefs {
+            primary,
+            into,
+            compact,
+        } => {
+            let receipt = if *compact {
+                project.write_ref_bundle_compact(primary, into)?
+            } else {
+                project.write_ref_bundle(primary, into)?
+            };
             print_exchange(cli, &mut out, &receipt)
         }
         ProjectCommand::Show => {

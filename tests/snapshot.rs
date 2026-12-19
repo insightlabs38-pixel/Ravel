@@ -1747,7 +1747,16 @@ fn exact_project_backup_delta_reconstructs_and_restores_new_refs_without_source(
         .to_owned();
     let main = "main".parse().unwrap();
     let base = root.join("base.ravel");
-    project.write_ref_bundle(&main, &base).unwrap();
+    let base_compact = root.join("base-compact.ravel");
+    let base_receipt = project.write_ref_bundle(&main, &base).unwrap();
+    let base_packed = project
+        .write_ref_bundle_compact(&main, &base_compact)
+        .unwrap();
+    assert_eq!(
+        serde_json::to_value(base_receipt).unwrap(),
+        serde_json::to_value(base_packed).unwrap()
+    );
+    assert!(fs::metadata(&base_compact).unwrap().len() * 20 < fs::metadata(&base).unwrap().len());
     fs::write(app_path.join("notes"), b"second explicit content").unwrap();
     app.stage_files(vec!["notes".parse().unwrap()]).unwrap();
     app.commit_staged(&main, author, b"small revision".to_vec())
@@ -1841,7 +1850,40 @@ fn exact_project_backup_delta_reconstructs_and_restores_new_refs_without_source(
     fs::write(&object, original).unwrap();
     let target = root.join("target.ravel");
     let expected = project.write_ref_bundle(&main, &target).unwrap();
+    let packed = root.join("target-compact.ravel");
+    let packed_reply = cli(
+        &source,
+        &[
+            "project",
+            "bundle-refs",
+            "--compact",
+            "--into",
+            packed.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(
+        packed_reply["exchange"],
+        serde_json::to_value(&expected).unwrap()
+    );
+    let single = root.join("single-compact.ravel");
+    let single_raw = root.join("single-raw.ravel");
+    let single_reply = cli(
+        &source,
+        &[
+            "project",
+            "bundle",
+            "--compact",
+            "--into",
+            single.to_str().unwrap(),
+        ],
+    );
+    let uncompressed = cli(
+        &source,
+        &["project", "bundle", "--into", single_raw.to_str().unwrap()],
+    );
+    assert_eq!(single_reply, uncompressed);
     let expected_bytes = fs::read(&target).unwrap();
+    assert!(fs::metadata(&packed).unwrap().len() * 20 < expected_bytes.len() as u64);
     let delta = root.join("increment.ravel");
     let receipt = cli(
         root,
@@ -1885,6 +1927,22 @@ fn exact_project_backup_delta_reconstructs_and_restores_new_refs_without_source(
         ],
     );
     assert_eq!(fs::read(&repeat).unwrap(), delta_bytes);
+    let mixed = root.join("mixed-compact.delta");
+    let observations =
+        ravel::project_exchange::delta::create(&base_compact, &packed, &mixed).unwrap();
+    assert_eq!(
+        observations.target_digest,
+        receipt["delta"]["target_digest"].as_str().unwrap()
+    );
+    assert_eq!(fs::read(&mixed).unwrap(), delta_bytes);
+    let direct_compact_base = root.join("direct-compact-base.delta");
+    project
+        .write_ref_delta(&main, &base_compact, &direct_compact_base)
+        .unwrap();
+    assert_eq!(
+        fs::read(&direct_compact_base).unwrap(),
+        fs::read(&live).unwrap()
+    );
 
     let absent = root.join("refused.ravel");
     assert!(ravel::project_exchange::delta::expand(&target, &delta, &absent).is_err());
@@ -1939,6 +1997,52 @@ fn exact_project_backup_delta_reconstructs_and_restores_new_refs_without_source(
     let live_expanded = root.join("live-expanded.ravel");
     ravel::project_exchange::delta::expand(&base, &live, &live_expanded).unwrap();
     assert_eq!(fs::read(&live_expanded).unwrap(), expected_bytes);
+    let expanded_from_compact = root.join("expanded-from-compact");
+    ravel::project_exchange::delta::expand(&base_compact, &mixed, &expanded_from_compact).unwrap();
+    assert_eq!(fs::read(&expanded_from_compact).unwrap(), expected_bytes);
+    let mixed_result = root.join("mixed-restored");
+    let restored_mixed =
+        ravel::project_exchange::restore_ref_delta(&base_compact, &live, &mixed_result).unwrap();
+    assert_eq!(restored_mixed.refs, expected.refs);
+
+    let packed_target = root.join("packed-restored");
+    let exact_packed =
+        ravel::project_exchange::restore_ref_bundle(&packed, &packed_target).unwrap();
+    assert_eq!(exact_packed.refs, expected.refs);
+    let packed_project = Project::open(&packed_target).unwrap();
+    assert_eq!(
+        packed_project.verify_published_refs(true).unwrap().refs,
+        expected.refs
+    );
+    let roundtrip = root.join("packed-to-raw.ravel");
+    packed_project.write_ref_bundle(&main, &roundtrip).unwrap();
+    assert_eq!(fs::read(&roundtrip).unwrap(), expected_bytes);
+    let selected = root.join("restored-single");
+    cli(
+        root,
+        &[
+            "project",
+            "restore",
+            single.to_str().unwrap(),
+            "--into",
+            selected.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(
+        Project::open(&selected)
+            .unwrap()
+            .verify_snapshot(&"main".parse().unwrap(), true)
+            .unwrap()
+            .snapshots,
+        2
+    );
+    let damaged = root.join("damaged-compact.ravel");
+    let mut bytes = fs::read(&packed).unwrap();
+    bytes.extend_from_slice(b"trailing bytes");
+    fs::write(&damaged, bytes).unwrap();
+    assert!(ravel::project_exchange::restore_ref_bundle(&damaged, &absent).is_err());
+    assert!(Project::open(&absent).is_err());
+    assert!(ravel::project_exchange::restore_ref_bundle(&single, &absent).is_err());
     let direct = root.join("direct-restore");
     let checked = directory(root, "delta-verification");
     let verified = cli(
