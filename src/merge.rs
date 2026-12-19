@@ -60,6 +60,12 @@ pub struct MergePlan {
     pub conflicts: Vec<Conflict>,
 }
 
+#[derive(Debug)]
+pub struct CherryPickPlan {
+    pub plan: MergePlan,
+    pub changed: Vec<RepoPath>,
+}
+
 #[cfg(unix)]
 #[derive(Debug)]
 pub struct PreparedMerge {
@@ -85,6 +91,59 @@ impl Repository {
         tx.commit().map_err(sql_error)?;
 
         self.plan_merge_pinned(branch, ours, theirs)
+    }
+
+    /// Preview the delta from one source parent on the current immutable tip.
+    pub fn plan_cherry_pick(
+        &self,
+        source: &Revision,
+        mainline: Option<usize>,
+    ) -> io::Result<CherryPickPlan> {
+        let mut db = database(&self.info().root.join(".ravel"), false)?;
+        let tx = db.transaction().map_err(sql_error)?;
+        let branch = active_branch(&tx)?;
+        let ours = read_branch(&tx, &branch)?;
+        let theirs = resolve(self, &tx, source)?;
+        tx.commit().map_err(sql_error)?;
+        let commit = crate::history::load_commit(self, theirs)?;
+        let base = match (commit.parents.as_slice(), mainline) {
+            ([], None) => None,
+            ([parent], None) => Some(*parent),
+            (parents, Some(main)) if parents.len() > 1 => Some(
+                main.checked_sub(1)
+                    .and_then(|index| parents.get(index))
+                    .copied()
+                    .ok_or_else(|| invalid("mainline is not a parent of the selected commit"))?,
+            ),
+            (_, Some(_)) => return Err(invalid("mainline is only valid for a merge source")),
+            (_, None) => return Err(invalid("a merge source needs an explicit mainline parent")),
+        };
+        let before = self.tree_files(ours)?;
+        let plan = self.three_way_plan(
+            MergePlan {
+                branch,
+                ours,
+                theirs,
+                base,
+                kind: MergeKind::ThreeWay,
+                files: Files::new(),
+                synthesized: BTreeMap::new(),
+                conflicts: Vec::new(),
+            },
+            &before,
+        )?;
+        let keys: BTreeSet<_> = before.keys().chain(plan.files.keys()).collect();
+        let unresolved: BTreeSet<_> = plan
+            .conflicts
+            .iter()
+            .map(|conflict| &conflict.path)
+            .collect();
+        let changed = keys
+            .into_iter()
+            .filter(|path| !unresolved.contains(path) && before.get(*path) != plan.files.get(*path))
+            .cloned()
+            .collect();
+        Ok(CherryPickPlan { plan, changed })
     }
 
     fn plan_merge_pinned(
@@ -131,9 +190,13 @@ impl Repository {
             return Ok(plan);
         }
 
-        let base_files = self.tree_files(base)?;
         let our_files = self.tree_files(ours)?;
-        let their_files = self.tree_files(Some(theirs))?;
+        self.three_way_plan(plan, &our_files)
+    }
+
+    fn three_way_plan(&self, mut plan: MergePlan, our_files: &Files) -> io::Result<MergePlan> {
+        let base_files = self.tree_files(plan.base)?;
+        let their_files = self.tree_files(Some(plan.theirs))?;
         let keys: BTreeSet<_> = base_files
             .keys()
             .chain(our_files.keys())
@@ -191,7 +254,7 @@ impl Repository {
             }
         }
         if plan.conflicts.is_empty() {
-            crate::transition::between(&our_files, &plan.files)?;
+            crate::transition::between(our_files, &plan.files)?;
         }
         Ok(plan)
     }

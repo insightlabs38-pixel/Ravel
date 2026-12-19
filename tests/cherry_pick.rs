@@ -1,0 +1,97 @@
+use ravel::{
+    format::{Commit, Identity, MetadataObject, Mode, TreeEntry},
+    object::ObjectId,
+    repository::Repository,
+};
+use std::{fs, process::Command};
+
+#[test]
+fn replay_preview_uses_source_parent_and_never_applies_a_merge_or_worktree_write() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path();
+    let repo = Repository::initialize(root).unwrap();
+    let who = Identity {
+        name: b"A".to_vec(),
+        email: b"a@example.test".to_vec(),
+        seconds: 1,
+        offset_minutes: 0,
+    };
+    let make = |a: &[u8], b: &[u8], parents: Vec<ObjectId>| {
+        let mut entries = Vec::new();
+        for (name, data) in [(b"a", a), (b"b", b)] {
+            entries.push(TreeEntry {
+                name: name.to_vec(),
+                mode: Mode::File,
+                child: repo.pool().put_blob(data, data.len() as u64).unwrap(),
+            });
+        }
+        let tree = repo
+            .pool()
+            .put_metadata(&MetadataObject::Tree(entries))
+            .unwrap();
+        repo.pool()
+            .put_metadata(&MetadataObject::Commit(Commit {
+                root: tree,
+                parents,
+                author: who.clone(),
+                committer: who.clone(),
+                message: b"fixture".to_vec(),
+            }))
+            .unwrap()
+    };
+    let initial = make(b"before", b"common", vec![]);
+    let source_parent = make(b"before", b"added by source parent", vec![initial]);
+    let source = make(b"picked", b"added by source parent", vec![source_parent]);
+    let destination = make(b"before", b"destination only", vec![initial]);
+    let merge = make(
+        b"picked",
+        b"added by source parent",
+        vec![source_parent, initial],
+    );
+    let branch = "main".parse().unwrap();
+    repo.compare_and_set_branch(&branch, None, destination)
+        .unwrap();
+    fs::write(root.join("a"), b"unrelated dirty bytes").unwrap();
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_ravel"))
+            .arg("--json")
+            .arg("--at")
+            .arg(root)
+            .arg("cherry-pick-plan")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    let read = |args: &[&str]| {
+        let result = run(args);
+        assert!(result.status.success(), "{result:?}");
+        serde_json::from_slice::<serde_json::Value>(&result.stdout).unwrap()
+    };
+    let simple = read(&[&source.to_string()]);
+    assert_eq!(simple["base"], source_parent.to_string());
+    assert_eq!(simple["ours"], destination.to_string());
+    assert_eq!(simple["changed"], serde_json::json!(["a"]));
+    assert_eq!(simple["conflicts"], serde_json::json!([]));
+    assert_eq!(simple["applied"], false);
+    assert!(!run(&[&merge.to_string()]).status.success());
+    assert!(
+        !run(&[&merge.to_string(), "--mainline", "0"])
+            .status
+            .success()
+    );
+    assert!(
+        !run(&[&source.to_string(), "--mainline", "1"])
+            .status
+            .success()
+    );
+    let first = read(&[&merge.to_string(), "--mainline", "1"]);
+    assert_eq!(first["changed"], serde_json::json!(["a"]));
+    assert_eq!(first["conflicts"], serde_json::json!([]));
+    let second = read(&[&merge.to_string(), "--mainline", "2"]);
+    assert_eq!(second["base"], initial.to_string());
+    assert_eq!(second["conflicts"][0]["path"], "b");
+    assert_eq!(repo.read_branch(&branch).unwrap(), Some(destination));
+    assert_eq!(fs::read(root.join("a")).unwrap(), b"unrelated dirty bytes");
+    assert!(!root.join("b").exists());
+}

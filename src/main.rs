@@ -227,6 +227,12 @@ enum Command {
     },
     /// Merge a commit or recover a pending merge.
     Merge(MergeArgs),
+    /// Preview replaying one commit without changing branches or working files.
+    CherryPickPlan {
+        source: ravel::selector::Revision,
+        #[arg(long)]
+        mainline: Option<usize>,
+    },
     /// Print all maximal common ancestors of two revisions.
     MergeBase {
         left: ravel::selector::Revision,
@@ -387,6 +393,7 @@ fn main() -> ExitCode {
         ),
         Command::MergeBase { left, right } => merge_base(&cli, left, right),
         Command::Merge(args) => merge(&cli, args),
+        Command::CherryPickPlan { source, mainline } => cherry_pick_plan(&cli, source, *mainline),
         Command::Op { command } => operation(&cli, command),
         Command::Git { command } => git_exchange(&cli, command),
         Command::Bundle { command } => cli_bundle::run(&cli, command),
@@ -430,6 +437,7 @@ fn main() -> ExitCode {
         Command::Log { .. } => "LOG",
         Command::MergeBase { .. } => "MERGE_BASE",
         Command::Merge(_) => "MERGE",
+        Command::CherryPickPlan { .. } => "CHERRY_PICK_PLAN",
         Command::Op { .. } => "OPERATION",
         Command::Git { .. } => "GIT_EXCHANGE",
         Command::Bundle { .. } => "BUNDLE",
@@ -1006,6 +1014,37 @@ fn reverse_operation(_: &Cli, _: &Repository, _: &OpCommand) -> io::Result<()> {
         io::ErrorKind::Unsupported,
         "operation reversal is not supported on this platform",
     ))
+}
+
+fn cherry_pick_plan(
+    cli: &Cli,
+    source: &ravel::selector::Revision,
+    mainline: Option<usize>,
+) -> io::Result<()> {
+    let result = repository_at(cli)?.plan_cherry_pick(source, mainline)?;
+    let plan = result.plan;
+    let mut out = io::stdout().lock();
+    if cli.json {
+        let conflicts: Vec<_> = plan.conflicts.iter().map(merge_conflict_json).collect();
+        let changed: Vec<_> = result.changed.iter().map(|p| p.as_str()).collect();
+        writeln!(
+            out,
+            "{}",
+            json!({
+                "schema":1,"base":plan.base.map(|id|id.to_string()),
+                "ours":plan.ours.map(|id|id.to_string()),"source":plan.theirs.to_string(),
+                "changed":changed,"conflicts":conflicts,"applied":false
+            })
+        )
+    } else {
+        writeln!(
+            out,
+            "Replay of {}: {} changed paths, {} conflicts. No changes applied.",
+            plan.theirs,
+            result.changed.len(),
+            plan.conflicts.len()
+        )
+    }
 }
 
 fn merge(cli: &Cli, args: &MergeArgs) -> io::Result<()> {
