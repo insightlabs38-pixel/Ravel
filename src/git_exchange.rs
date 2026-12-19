@@ -237,7 +237,7 @@ fn import_selection_with(
 ) -> io::Result<(GitImport, SourceRefs)> {
     let mut source = open_local(source)?;
     source.object_cache_size(8 << 20);
-    let (refs, excluded) = select_refs(read_source_refs(&source)?, selected)?;
+    let (refs, excluded) = read_selected_source_refs(&source, selected)?;
     // Git translation may leave isolated verified objects on failure, but
     // the destination itself never becomes ready before its exact ref set.
     if !checkout {
@@ -271,7 +271,7 @@ fn import_selection_with(
             }
             Ok(reader.map)
         })?;
-        if select_refs(read_source_refs(&source)?, selected)?.0 != refs {
+        if read_selected_source_refs(&source, selected)?.0 != refs {
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
                 "Git refs changed during import; no refs were installed",
@@ -513,14 +513,35 @@ fn check_git_nodes(root: PathBuf) -> io::Result<()> {
 }
 
 fn read_source_refs(repo: &gix::Repository) -> io::Result<SourceRefs> {
-    let head = repo
-        .head_name()
-        .map_err(git_err)?
-        .ok_or_else(|| invalid("detached Git HEAD is unsupported"))?;
-    let head = utf8(head.as_bstr())?
-        .strip_prefix("refs/heads/")
-        .ok_or_else(|| invalid("Git HEAD must select a local branch"))?;
-    let head = head.parse().map_err(io::Error::other)?;
+    read_source_refs_for(repo, None)
+}
+
+fn read_selected_source_refs(
+    repo: &gix::Repository,
+    selected: Option<&BranchName>,
+) -> io::Result<(SourceRefs, usize)> {
+    select_refs(read_source_refs_for(repo, selected)?, selected)
+}
+
+fn read_source_refs_for(
+    repo: &gix::Repository,
+    selected: Option<&BranchName>,
+) -> io::Result<SourceRefs> {
+    let head = if let Some(branch) = selected {
+        // A selected local branch is the authoritative root even if the
+        // source is currently detached at a different Git Commit.
+        branch.clone()
+    } else {
+        let head = repo
+            .head_name()
+            .map_err(git_err)?
+            .ok_or_else(|| invalid("detached Git HEAD requires an explicit --branch"))?;
+        utf8(head.as_bstr())?
+            .strip_prefix("refs/heads/")
+            .ok_or_else(|| invalid("Git HEAD must select a local branch"))?
+            .parse()
+            .map_err(io::Error::other)?
+    };
     let mut result = SourceRefs {
         algorithm: GitAlgorithm::from_hash(repo.object_hash())?,
         head,
@@ -550,7 +571,7 @@ fn read_source_refs(repo: &gix::Repository) -> io::Result<SourceRefs> {
             result.ignored += 1;
         }
     }
-    if !result.branch.contains_key(result.head.as_str()) {
+    if selected.is_none() && !result.branch.contains_key(result.head.as_str()) {
         return Err(invalid("unborn or absent Git HEAD branch is unsupported"));
     }
     Ok(result)

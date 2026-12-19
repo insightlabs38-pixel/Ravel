@@ -1,7 +1,7 @@
 //! Read-only Git closure preflight, deliberately not a native round trip.
 use super::{
     DISPOSABLE_CHECK, GitId, GitKind, MAX_OBJECT_BYTES, git_children, git_err, invalid, open_local,
-    read_git_object, read_source_refs, select_refs,
+    read_git_object, read_selected_source_refs,
 };
 use crate::refs::BranchName;
 use serde::Serialize;
@@ -56,7 +56,7 @@ fn inspect_limited(
 ) -> io::Result<GitInspection> {
     let mut git = open_local(source)?;
     git.object_cache_size(8 << 20);
-    let (refs, excluded) = select_refs(read_source_refs(&git)?, branch)?;
+    let (refs, excluded) = read_selected_source_refs(&git, branch)?;
     let mut pending = Vec::new();
     let mut report = GitInspection {
         scope: "git_metadata_only",
@@ -160,7 +160,7 @@ fn inspect_limited(
         }
         report.checked_objects += 1;
     }
-    if select_refs(read_source_refs(&git)?, branch)?.0 != refs {
+    if read_selected_source_refs(&git, branch)?.0 != refs {
         return Err(io::Error::new(
             io::ErrorKind::WouldBlock,
             "selected local Git refs changed during inspection",
@@ -223,5 +223,25 @@ mod tests {
         assert_eq!(no_bytes.checked_objects, 0);
         assert_eq!(no_bytes.checked_metadata_bytes, 0);
         assert_eq!(count(), before);
+
+        let detached = format!("{}\n", clean.selected_refs[0].tip);
+        fs::write(donor.join("HEAD"), &detached).unwrap();
+        let unrestricted = inspect_source(&donor, None).unwrap_err();
+        assert!(unrestricted.to_string().contains("detached Git HEAD"));
+        let selected = inspect_source(&donor, Some(&main)).unwrap();
+        assert_eq!(selected.result, GitInspectionResult::MetadataChecksClear);
+        assert_eq!(selected.selected_refs[0].tip, clean.selected_refs[0].tip);
+        let imported = t.path().join("selected");
+        super::super::import_branch(&donor, &imported, &main).unwrap();
+        assert_eq!(
+            Repository::open(&imported)
+                .unwrap()
+                .verify(true)
+                .unwrap()
+                .objects
+                .blobs,
+            1
+        );
+        assert_eq!(fs::read_to_string(donor.join("HEAD")).unwrap(), detached);
     }
 }

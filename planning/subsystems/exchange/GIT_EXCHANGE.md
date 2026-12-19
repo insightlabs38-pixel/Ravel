@@ -144,3 +144,13 @@ The full-history tip refused for the same signed Commit in both
 diagnostic and exact checks. The inspected source and scratch
 directories were unchanged. Reproduce with
 `python3 scripts/git-source-inspection-holdout.py RAVEL RIPGREP_BARE SCRATCH`.
+
+An explicit local `--branch NAME` also selects the authoritative source
+in a detached checkout. The ambient detached Commit is not imported
+implicitly. With no branch selector, a detached source is still refused.
+The [independent ripgrep receipt](../../research/exchange/GIT_DETACHED_SELECTION.json)
+compares inspection, native import, exact deep verification and Git
+re-export of the selected 290-Commit history while the source HEAD
+remains detached at a different signed history. No Git ref or working
+file was moved by Ravel. Reproduce with
+`python3 scripts/git-detached-selection-holdout.py RAVEL RIPGREP_BARE SCRATCH`.
