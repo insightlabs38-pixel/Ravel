@@ -28,3 +28,10 @@ The front route supports bounded ordinary HTTP GET and HEAD on loopback. It is n
 A candidate's private output is now verified while copying bytes for its container instead of reading them first and then reading them again for the copy. Declared size and full Blob identity are checked on the same verified stream. A late corrupt file destroys only the failed candidate's private directory, and Docker is never started with partial input. Ordinary user-requested artifact export retains its complete preflight before destination creation.
 
 The supervisor wakes on committed desired-state changes rather than running a fixed short SQL polling loop. A separate health deadline checks the live container; periodic reconciliation covers missing hints and changes from older processes. An explicit retry requires a persisted failure on the exact desired generation. It re-arms that generation without replacing the last healthy route or minting a new generation.
+
+The loopback proxy refuses a GET with a known decoded body larger than
+4 MiB before consuming the body. It returns the existing 502 message.
+Unknown-size bodies are still read only through the same byte limit;
+HEAD continues to return response metadata without a payload. A real
+loopback test holds the producer until after the response, and separate
+controls cover an ordinary length, HEAD, and an over-limit chunked body.

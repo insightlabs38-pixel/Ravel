@@ -616,6 +616,16 @@ pub(crate) fn respond_at(
                 let _ = request.respond(response);
                 return;
             }
+            // Use the HTTP body's exact size hint, not the raw header
+            // (e.g. a response with no payload can describe another size).
+            if response
+                .content_length()
+                .is_some_and(|bytes| bytes > RESPONSE_LIMIT)
+            {
+                drop(response);
+                reject_local_read(request, 502, "Backend response exceeded its limit");
+                return;
+            }
             match read_bounded(response, RESPONSE_LIMIT) {
                 Ok(bytes) => {
                     let mut out = Response::from_data(bytes).with_status_code(StatusCode(status));
@@ -625,10 +635,7 @@ pub(crate) fn respond_at(
                     let _ = request.respond(out);
                 }
                 Err(_) => {
-                    let _ = request.respond(
-                        Response::from_string("Backend response exceeded its limit")
-                            .with_status_code(StatusCode(502)),
-                    );
+                    reject_local_read(request, 502, "Backend response exceeded its limit");
                 }
             }
         }
@@ -783,4 +790,161 @@ fn remove_owned_directory(path: &Path) -> io::Result<()> {
 }
 fn invalid(s: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, s)
+}
+
+#[cfg(test)]
+mod upstream_size_tests {
+    use super::*;
+    use std::{
+        io::{Read, Write},
+        net::TcpListener,
+        sync::mpsc,
+        thread,
+    };
+
+    // Use both real loopback connections, independent of Docker. The fixed
+    // body is available after the fixture releases its producer.
+    #[test]
+    fn oversized_known_payload_is_refused_before_its_body_is_needed() {
+        let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
+        let backend = upstream.local_addr().unwrap();
+        let proxy = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let port = proxy.server_addr().to_ip().unwrap().port();
+        let (wrote_head, headers_sent) = mpsc::channel();
+        let (fill, body_ready) = mpsc::channel::<()>();
+        let upstream_thread = thread::spawn(move || {
+            let (mut socket, _) = upstream.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let mut request = Vec::new();
+            let mut byte = [0; 1];
+            while !request.ends_with(b"\r\n\r\n") {
+                socket.read_exact(&mut byte).unwrap();
+                request.push(byte[0]);
+                assert!(request.len() <= 8192);
+            }
+            write!(
+                socket,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                RESPONSE_LIMIT + 1
+            )
+            .unwrap();
+            socket.flush().unwrap();
+            wrote_head.send(()).unwrap();
+            if body_ready.recv_timeout(Duration::from_secs(4)).is_ok() {
+                let block = vec![b'X'; 64 << 10];
+                for _ in 0..64 {
+                    if socket.write_all(&block).is_err() {
+                        return;
+                    }
+                }
+                let _ = socket.write_all(b"X");
+            }
+        });
+        let proxy_thread = thread::spawn(move || {
+            let client = Client::builder()
+                .no_proxy()
+                .timeout(Duration::from_secs(3))
+                .build()
+                .unwrap();
+            let request = proxy.recv_timeout(Duration::from_secs(4)).unwrap().unwrap();
+            respond_at(request, &client, port, Some(backend), None, false);
+        });
+        let (tx, result) = mpsc::channel();
+        let client_thread = thread::spawn(move || {
+            let client = Client::builder()
+                .no_proxy()
+                .timeout(Duration::from_secs(4))
+                .build()
+                .unwrap();
+            let response = client
+                .get(format!("http://127.0.0.1:{port}/asset"))
+                .send()
+                .unwrap();
+            tx.send((response.status().as_u16(), response.text().unwrap()))
+                .unwrap();
+        });
+        headers_sent.recv_timeout(Duration::from_secs(3)).unwrap();
+        let early = result.recv_timeout(Duration::from_secs(1));
+        drop(fill);
+        upstream_thread.join().unwrap();
+        proxy_thread.join().unwrap();
+        client_thread.join().unwrap();
+        assert_eq!(
+            early.unwrap(),
+            (502, "Backend response exceeded its limit".into())
+        );
+    }
+    #[test]
+    fn the_declared_limit_keeps_exact_get_and_head_and_bounds_unknown_length() {
+        for (method, upstream_len, payload, expected) in [
+            (reqwest::Method::GET, Some(2), 2, 200),
+            (reqwest::Method::HEAD, Some(2), 2, 200),
+            (
+                reqwest::Method::HEAD,
+                Some(RESPONSE_LIMIT as usize + 1),
+                RESPONSE_LIMIT as usize + 1,
+                200,
+            ),
+            (reqwest::Method::GET, None, RESPONSE_LIMIT as usize + 1, 502),
+        ] {
+            let upstream = tiny_http::Server::http("127.0.0.1:0").unwrap();
+            let proxy = tiny_http::Server::http("127.0.0.1:0").unwrap();
+            let backend = upstream.server_addr().to_ip().unwrap();
+            let port = proxy.server_addr().to_ip().unwrap().port();
+            let up = thread::spawn(move || {
+                let req = upstream
+                    .recv_timeout(Duration::from_secs(4))
+                    .unwrap()
+                    .unwrap();
+                let response = Response::new(
+                    StatusCode(200),
+                    Vec::new(),
+                    io::repeat(b'z').take(payload as u64),
+                    upstream_len,
+                    None,
+                );
+                let _ = req.respond(response);
+            });
+            let relay = thread::spawn(move || {
+                let client = Client::builder()
+                    .no_proxy()
+                    .timeout(Duration::from_secs(4))
+                    .build()
+                    .unwrap();
+                let request = proxy.recv_timeout(Duration::from_secs(4)).unwrap().unwrap();
+                respond_at(request, &client, port, Some(backend), None, false);
+            });
+            let client = Client::builder()
+                .no_proxy()
+                .timeout(Duration::from_secs(6))
+                .build()
+                .unwrap();
+            let response = client
+                .request(method.clone(), format!("http://127.0.0.1:{port}/asset"))
+                .send()
+                .unwrap();
+            assert_eq!(response.status().as_u16(), expected);
+            if method == reqwest::Method::HEAD {
+                let observed = response
+                    .headers()
+                    .get("content-length")
+                    .map(|value| value.to_str().unwrap().parse::<usize>().unwrap());
+                if upstream_len == Some(2) || observed.is_some() {
+                    assert_eq!(observed, upstream_len);
+                }
+                assert!(response.bytes().unwrap().is_empty());
+            } else if expected == 200 {
+                assert_eq!(response.bytes().unwrap().as_ref(), b"zz");
+            } else {
+                assert_eq!(
+                    response.text().unwrap(),
+                    "Backend response exceeded its limit"
+                );
+            }
+            up.join().unwrap();
+            relay.join().unwrap();
+        }
+    }
 }
