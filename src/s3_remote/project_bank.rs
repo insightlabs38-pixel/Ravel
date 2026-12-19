@@ -6,6 +6,19 @@ use crate::project_exchange::{
 
 const MAX_BANK_OBJECTS: usize = 131_072;
 const MAX_WITNESS: usize = 1024;
+const PART: usize = 8 << 20;
+const MAX_SEGMENTED_BLOB: u64 = 512 << 20;
+const MAX_BANK_PARTS: usize = 65_536;
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct PartRecord {
+    id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    etag: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    version: Option<String>,
+}
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -27,6 +40,8 @@ struct BankRecord {
     etag: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     version: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    parts: Vec<PartRecord>,
 }
 
 enum Confirmation {
@@ -45,7 +60,7 @@ struct Pending {
 
 impl Descriptor {
     fn inventory(&self, project: Uuid, snapshot: ObjectId) -> io::Result<BTreeMap<ObjectId, Kind>> {
-        if self.schema != 1
+        if !matches!(self.schema, 1 | 2)
             || self.project != project
             || self.snapshot != snapshot.to_string()
             || self.header.is_empty()
@@ -59,12 +74,12 @@ impl Descriptor {
         let mut records = BTreeMap::new();
         let mut previous = None;
         let mut bytes = 0u64;
+        let mut parts = 0;
         for row in &self.records {
             let id: ObjectId = row.id.parse().map_err(io::Error::other)?;
             let kind = Kind::try_from(row.kind).map_err(io::Error::other)?;
             if !matches!(kind, Kind::Blob | Kind::Tree | Kind::Commit)
                 || previous.is_some_and(|old| old >= id)
-                || row.bytes > MAX_OBJECT as u64
                 || row
                     .etag
                     .as_ref()
@@ -75,6 +90,35 @@ impl Descriptor {
                     .is_some_and(|value| value.is_empty() || value.len() > MAX_WITNESS)
             {
                 return Err(invalid("invalid S3 Project object descriptor row"));
+            }
+            if row.parts.is_empty() {
+                if row.bytes > MAX_OBJECT as u64 {
+                    return Err(invalid("S3 Project row exceeds single-object limit"));
+                }
+            } else {
+                if self.schema != 2
+                    || kind != Kind::Blob
+                    || row.bytes <= MAX_OBJECT as u64
+                    || row.bytes > MAX_SEGMENTED_BLOB
+                    || row.etag.is_some()
+                    || row.version.is_some()
+                    || row.parts.len() as u64 != row.bytes.div_ceil(PART as u64)
+                {
+                    return Err(invalid("invalid segmented S3 Project object descriptor"));
+                }
+                parts += row.parts.len();
+                if parts > MAX_BANK_PARTS {
+                    return Err(invalid("S3 Project bank exceeds part count limit"));
+                }
+                let valid = |s: &str| !s.is_empty() && s.len() <= MAX_WITNESS;
+                for part in &row.parts {
+                    let _: ObjectId = part.id.parse().map_err(io::Error::other)?;
+                    if part.etag.as_deref().is_some_and(|e| !valid(e))
+                        || part.version.as_deref().is_some_and(|v| !valid(v))
+                    {
+                        return Err(invalid("invalid S3 Project part witness"));
+                    }
+                }
             }
             budget(&mut bytes, row.bytes as usize)?;
             records.insert(id, kind);
@@ -159,6 +203,11 @@ impl S3Remote {
                 )?;
             }
         }
+        let prior_parts = earlier
+            .values()
+            .flat_map(|row| row.parts.iter())
+            .map(|part| (part.id.as_str(), part))
+            .collect::<BTreeMap<_, _>>();
         let reconcile = previous == Some(target) && previous_header.is_some();
         let mode = match old {
             Some((_, version)) if version.e_tag.is_some() => PutMode::Update(version),
@@ -196,7 +245,51 @@ impl S3Remote {
                 if reconcile && previous.is_none() {
                     return Err(invalid("S3 Project ref lacks a required inventory row"));
                 }
-                let data = encode_object(&group.source, id, kind)?;
+                let blob_length = if kind == Kind::Blob {
+                    group.source.pool().blob_length(id)?
+                } else {
+                    0
+                };
+                if blob_length > MAX_OBJECT as u64 {
+                    if blob_length > MAX_SEGMENTED_BLOB {
+                        return Err(invalid("S3 Project Blob exceeds segmented transfer limit"));
+                    }
+                    if previous.as_ref().is_some_and(|old| {
+                        old.kind != kind as u8 || old.bytes != blob_length || old.parts.is_empty()
+                    }) {
+                        return Err(invalid(
+                            "prior segmented Project object differs from native identity",
+                        ));
+                    }
+                    let len = blob_length as usize;
+                    budget(&mut receipt.object_bytes, len)?;
+                    self.confirm_project_records(
+                        std::mem::take(&mut pending),
+                        &mut admitted,
+                        &mut transferred,
+                    )?;
+                    pending_bytes = 0;
+                    let row = self.confirm_segmented_blob(
+                        &group.source,
+                        (id, blob_length),
+                        previous.as_ref(),
+                        &prior_parts,
+                        &mut transferred,
+                    )?;
+                    admitted.insert(id, row);
+                    seen.insert(id, (kind, len));
+                    continue;
+                }
+                let data = if kind == Kind::Blob {
+                    let mut data = Vec::with_capacity(blob_length as usize);
+                    group
+                        .source
+                        .pool()
+                        .copy_blob_sized(id, blob_length, &mut data)?;
+                    data
+                } else {
+                    encode_object(&group.source, id, kind)?
+                };
                 let len = data.len();
                 budget(&mut receipt.object_bytes, len)?;
                 if !pending.is_empty()
@@ -231,7 +324,11 @@ impl S3Remote {
         receipt.object_transfer = Some(transferred);
         if !reconcile {
             let descriptor = Descriptor {
-                schema: 1,
+                schema: if admitted.values().any(|row| !row.parts.is_empty()) {
+                    2
+                } else {
+                    1
+                },
                 project: project_id,
                 snapshot: target.to_string(),
                 header,
@@ -313,7 +410,7 @@ impl S3Remote {
         } = item;
         let length = data.len();
         if let Some(old) = previous.as_ref() {
-            if old.kind != kind as u8 || old.bytes != length as u64 {
+            if old.kind != kind as u8 || old.bytes != length as u64 || !old.parts.is_empty() {
                 return Err(invalid(
                     "prior Project object receipt differs from native identity",
                 ));
@@ -374,6 +471,7 @@ impl S3Remote {
             bytes: length as u64,
             etag: witness(existing.version.e_tag),
             version: witness(existing.version.version),
+            parts: Vec::new(),
         };
         Ok((
             id,
@@ -384,6 +482,127 @@ impl S3Remote {
                 Confirmation::ComparedBytes
             },
         ))
+    }
+
+    fn part_key(&self, id: ObjectId) -> io::Result<Key> {
+        self.transport.key(&format!("project-object-parts/v1/{id}"))
+    }
+
+    fn confirm_segmented_blob(
+        &self,
+        source: &Repository,
+        (id, length): (ObjectId, u64),
+        previous: Option<&BankRecord>,
+        prior_parts: &BTreeMap<&str, &PartRecord>,
+        all: &mut ProjectObjectTransfer,
+    ) -> io::Result<BankRecord> {
+        let mut parts = Vec::new();
+        let mut copied = 0;
+        let mut compared = 0;
+        let mut heads = 0;
+        let mut remaining = length;
+        // Each staged part is itself immutable and verified. A late source
+        // error can leave unreferenced parts, never a descriptor or a ref.
+        let mut put_part = |data: Vec<u8>| -> io::Result<()> {
+            let bytes = data.len() as u64;
+            let part = blob_id(&data);
+            let part_name = part.to_string();
+            let prior = if let Some(row) = previous {
+                let old = row
+                    .parts
+                    .get(parts.len())
+                    .ok_or_else(|| invalid("prior Project Blob ran out of declared parts"))?;
+                if old.id != part_name {
+                    return Err(invalid("prior Project Blob part identity differs"));
+                }
+                Some(old)
+            } else {
+                prior_parts.get(part_name.as_str()).copied()
+            }
+            .map(|old| BankRecord {
+                id: old.id.clone(),
+                kind: Kind::Blob as u8,
+                bytes,
+                etag: old.etag.clone(),
+                version: old.version.clone(),
+                parts: Vec::new(),
+            });
+            let (_, result, method) =
+                self.transport
+                    .runtime
+                    .block_on(self.confirm_project_record(Pending {
+                        id: part,
+                        kind: Kind::Blob,
+                        data,
+                        key: self.part_key(part)?,
+                        previous: prior,
+                    }))?;
+            match method {
+                Confirmation::Uploaded => {
+                    copied += bytes;
+                    compared += bytes;
+                }
+                Confirmation::ComparedBytes => compared += bytes,
+                Confirmation::PriorVersion => heads += 1,
+            }
+            remaining = remaining
+                .checked_sub(bytes)
+                .ok_or_else(|| invalid("segmented Blob exceeded declared length"))?;
+            parts.push(PartRecord {
+                id: result.id,
+                etag: result.etag,
+                version: result.version,
+            });
+            Ok(())
+        };
+        let mut dest = PartWriter::new(&mut put_part);
+        source.pool().copy_blob_sized(id, length, &mut dest)?;
+        dest.finish()?;
+        if remaining != 0 || parts.len() as u64 != length.div_ceil(PART as u64) {
+            return Err(invalid("segmented Blob did not fill its declared length"));
+        }
+        if copied == 0 {
+            all.verified_reused_records += 1;
+            all.verified_reused_bytes += length;
+        } else {
+            all.copied_records += 1;
+            all.copied_bytes += copied;
+            all.verified_reused_bytes += length - copied;
+        }
+        all.provider_object_read_bytes += compared;
+        all.provider_head_reuses += heads;
+        Ok(BankRecord {
+            id: id.to_string(),
+            kind: Kind::Blob as u8,
+            bytes: length,
+            etag: None,
+            version: None,
+            parts,
+        })
+    }
+
+    fn restore_segmented_blob(&self, row: &BankRecord, out: &mut impl io::Write) -> io::Result<()> {
+        let mut remaining = row.bytes;
+        for part in &row.parts {
+            let id = part.id.parse().map_err(io::Error::other)?;
+            let length = remaining.min(PART as u64);
+            let key = self.part_key(id)?;
+            let result = self
+                .transport
+                .get(&key, length as usize)?
+                .ok_or_else(|| missing("S3 Project Blob part is missing"))?;
+            if result.bytes.len() as u64 != length || blob_id(&result.bytes) != id {
+                return Err(invalid(
+                    "S3 Project Blob part does not match its declared identity",
+                ));
+            }
+            out.write_all(&result.bytes)?;
+            remaining -= length;
+        }
+        if remaining != 0 {
+            return Err(invalid("segmented Blob has an incomplete size"));
+        }
+        Ok(())
     }
 
     fn read_bank_descriptor(
@@ -435,18 +654,29 @@ impl S3Remote {
         let temporary = tempfile::tempdir_in(parent)?;
         let staged = crate::pool::LoosePool::open(temporary.path())?;
         staged.populate_provisional(|population| {
-            let mut expected = descriptor.records.iter();
-            loop {
+            let mut expected = descriptor.records.iter().peekable();
+            while let Some(row) = expected.peek() {
+                if !row.parts.is_empty() {
+                    let row = expected.next().expect("peeked row");
+                    let id = row.id.parse().map_err(io::Error::other)?;
+                    let mut file = tempfile::tempfile_in(temporary.path())?;
+                    self.restore_segmented_blob(row, &mut file)?;
+                    io::Seek::rewind(&mut file)?;
+                    if population.put_blob(file, row.bytes, id)? != id {
+                        return Err(invalid("segmented Blob has incorrect logical identity"));
+                    }
+                    continue;
+                }
                 let mut lengths = BTreeMap::new();
                 let mut batch = Vec::new();
-                for row in expected.by_ref().take(TRANSFER_BATCH_OBJECTS) {
+                while batch.len() < TRANSFER_BATCH_OBJECTS {
+                    let Some(row) = expected.next_if(|row| row.parts.is_empty()) else {
+                        break;
+                    };
                     let id = row.id.parse::<ObjectId>().map_err(io::Error::other)?;
                     let kind = Kind::try_from(row.kind).map_err(io::Error::other)?;
                     lengths.insert(id, row.bytes);
                     batch.push((id, kind, self.transport.key(&format!("objects/{id}"))?));
-                }
-                if batch.is_empty() {
-                    break;
                 }
                 self.transport.fetch_objects(batch, |id, kind, data| {
                     let actual = data.len() as u64;
@@ -485,10 +715,96 @@ impl S3Remote {
     }
 }
 
+struct PartWriter<F> {
+    data: Vec<u8>,
+    push: F,
+}
+impl<F: FnMut(Vec<u8>) -> io::Result<()>> PartWriter<F> {
+    fn new(push: F) -> Self {
+        Self {
+            data: Vec::with_capacity(PART),
+            push,
+        }
+    }
+    fn finish(mut self) -> io::Result<()> {
+        if !self.data.is_empty() {
+            (self.push)(std::mem::take(&mut self.data))?;
+        }
+        Ok(())
+    }
+}
+impl<F: FnMut(Vec<u8>) -> io::Result<()>> io::Write for PartWriter<F> {
+    fn write(&mut self, input: &[u8]) -> io::Result<usize> {
+        let n = input.len().min(PART - self.data.len());
+        self.data.extend_from_slice(&input[..n]);
+        if self.data.len() == PART {
+            (self.push)(std::mem::replace(&mut self.data, Vec::with_capacity(PART)))?;
+        }
+        Ok(n)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use object_store::memory::InMemory;
+
+    #[test]
+    fn segmented_descriptor_refuses_wrong_shapes_and_reads_refuse_different_bytes() {
+        let transport = Transport {
+            store: Box::new(InMemory::new()),
+            runtime: tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap(),
+            prefix: Key::parse("fixtures/segments").unwrap(),
+        };
+        let remote = S3Remote::create(transport).unwrap();
+        let id = blob_id(b"part");
+        let part = PartRecord {
+            id: id.to_string(),
+            etag: None,
+            version: None,
+        };
+        let project = Uuid::new_v4();
+        let mut descriptor = Descriptor {
+            schema: 2,
+            project,
+            snapshot: id.to_string(),
+            header: "{}".into(),
+            records: vec![BankRecord {
+                id: id.to_string(),
+                kind: Kind::Blob as u8,
+                bytes: (MAX_OBJECT + 1) as u64,
+                etag: None,
+                version: None,
+                parts: vec![part; 9],
+            }],
+        };
+        assert!(descriptor.inventory(project, id).is_ok());
+        descriptor.schema = 1;
+        assert!(descriptor.inventory(project, id).is_err());
+        descriptor.schema = 2;
+        descriptor.records[0].parts.pop();
+        assert!(descriptor.inventory(project, id).is_err());
+        let mut row = descriptor.records.pop().unwrap();
+        row.parts.truncate(1);
+        row.bytes = 4;
+        let mut out = Vec::new();
+        let err = remote.restore_segmented_blob(&row, &mut out).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        let key = remote.part_key(id).unwrap();
+        remote
+            .transport
+            .put(&key, b"fake".to_vec(), PutMode::Create)
+            .unwrap();
+        let err = remote.restore_segmented_blob(&row, &mut out).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(out.is_empty());
+    }
 
     #[test]
     fn an_extra_verified_object_in_an_otherwise_valid_descriptor_cannot_publish_a_clone() {
@@ -537,6 +853,7 @@ mod tests {
             bytes: extra.len() as u64,
             etag: None,
             version: None,
+            parts: Vec::new(),
         });
         let contents = encode(&descriptor).unwrap();
         let id = blob_id(&contents);

@@ -460,3 +460,146 @@ fn project_bank_exceeds_archive_cap_and_updates_only_changed_objects_on_real_pro
         first.id
     );
 }
+
+#[test]
+#[ignore = "requires an isolated S3-compatible fixture bucket"]
+fn segmented_project_blob_round_trips_and_reuses_unmodified_parts_on_real_provider() {
+    use ravel::{
+        project::{ComponentSpec, Project},
+        snapshots::SnapshotSelector,
+    };
+    use std::{
+        collections::BTreeMap,
+        io::{Read, Seek, SeekFrom, Write},
+        time::Instant,
+    };
+    const PART: usize = 8 << 20;
+    const TAIL: usize = 257;
+    let endpoint = std::env::var("RAVEL_S3_TEST_ENDPOINT").unwrap();
+    let bucket = std::env::var("RAVEL_S3_TEST_BUCKET").unwrap();
+    let prefix = format!("ravel-project-segments/{}", uuid::Uuid::new_v4());
+    let remote = S3Remote::initialize(&S3Config {
+        endpoint: &endpoint,
+        bucket: &bucket,
+        region: "us-east-1",
+        prefix: &prefix,
+    })
+    .unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let work = temp.path().join("component");
+    fs::create_dir(&work).unwrap();
+    let repo = Repository::initialize(&work).unwrap();
+    let branch = "main".parse().unwrap();
+    let author = || Identity {
+        name: b"Fixture".to_vec(),
+        email: b"fixture@example.test".to_vec(),
+        seconds: 1,
+        offset_minutes: 0,
+    };
+    let path = work.join("large");
+    let mut file = fs::File::create(&path).unwrap();
+    for n in 0..8u8 {
+        file.write_all(&vec![n; PART]).unwrap();
+    }
+    file.write_all(&[231u8; TAIL]).unwrap();
+    drop(file);
+    repo.stage_files(vec!["large".parse().unwrap()]).unwrap();
+    repo.commit_staged(&branch, author(), b"segmented binary".to_vec())
+        .unwrap();
+    let project_root = temp.path().join("project");
+    fs::create_dir(&project_root).unwrap();
+    let project = Project::initialize(&project_root, "large-segments").unwrap();
+    project
+        .add_component(
+            &repo,
+            ComponentSpec {
+                name: "assets".into(),
+                mount: "assets".into(),
+                role: "source".into(),
+                requires: vec![],
+            },
+        )
+        .unwrap();
+    let prepare = project
+        .prepare_snapshot(&branch, None, &BTreeMap::new())
+        .unwrap();
+    let first = project.resume_snapshot(prepare.operation).unwrap();
+    let began = Instant::now();
+    let initial = remote
+        .push_project(&project, &SnapshotSelector::Id(first.id), &branch, None)
+        .unwrap()
+        .object_transfer
+        .unwrap();
+    let initial_ms = began.elapsed().as_millis();
+    assert_eq!(initial.copied_records, 3);
+    assert!(initial.copied_bytes > (8 * PART + TAIL) as u64);
+    assert_eq!(initial.copied_bytes, initial.provider_object_read_bytes);
+
+    let mut file = fs::OpenOptions::new().write(true).open(path).unwrap();
+    file.seek(SeekFrom::Start((2 * PART + 17) as u64)).unwrap();
+    file.write_all(&[250]).unwrap();
+    drop(file);
+    repo.stage_files(vec!["large".parse().unwrap()]).unwrap();
+    repo.commit_staged(&branch, author(), b"edit one byte".to_vec())
+        .unwrap();
+    let prepare = project
+        .prepare_snapshot(
+            &branch,
+            Some(first.id),
+            &BTreeMap::from([("assets".into(), Revision::Current)]),
+        )
+        .unwrap();
+    let next = project.resume_snapshot(prepare.operation).unwrap();
+    let began = Instant::now();
+    let update = remote
+        .push_project(
+            &project,
+            &SnapshotSelector::Id(next.id),
+            &branch,
+            Some(first.id),
+        )
+        .unwrap()
+        .object_transfer
+        .unwrap();
+    let update_ms = began.elapsed().as_millis();
+    assert_eq!(update.copied_records, 3);
+    assert_eq!(update.verified_reused_records, 3);
+    assert!(update.provider_head_reuses >= 19, "{update:?}");
+    assert!(((PART as u64)..((PART + 4096) as u64)).contains(&update.copied_bytes));
+    assert_eq!(update.copied_bytes, update.provider_object_read_bytes);
+    println!(
+        "segmented Project S3: {initial_ms}ms initial {} bytes; {update_ms}ms edit {} uploaded and {} read back, {} HEAD witnesses",
+        initial.copied_bytes,
+        update.copied_bytes,
+        update.provider_object_read_bytes,
+        update.provider_head_reuses
+    );
+
+    drop(repo);
+    fs::rename(&work, temp.path().join("offline")).unwrap();
+    let restored = temp.path().join("restore");
+    remote
+        .clone_project(project.info().id, &branch, &restored, &branch)
+        .unwrap();
+    let restored = Project::open(&restored).unwrap();
+    for (snapshot, changed) in [(first.id, false), (next.id, true)] {
+        let out = temp.path().join(format!("restored-{changed}"));
+        restored
+            .materialize_snapshot(&SnapshotSelector::Id(snapshot), &out)
+            .unwrap();
+        let mut file = fs::File::open(out.join("assets/large")).unwrap();
+        let mut data = vec![0u8; PART];
+        for n in 0..8u8 {
+            file.read_exact(&mut data).unwrap();
+            if n == 2 && changed {
+                assert_eq!(data[17], 250);
+                data[17] = 2;
+            }
+            assert!(data.iter().all(|&byte| byte == n));
+        }
+        let mut tail = [0u8; TAIL];
+        file.read_exact(&mut tail).unwrap();
+        assert_eq!(tail, [231u8; TAIL]);
+        assert_eq!(file.read(&mut [0]).unwrap(), 0);
+    }
+}
