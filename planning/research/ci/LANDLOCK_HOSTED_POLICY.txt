@@ -1,0 +1,3 @@
+2026-12-19T18:52:18.8958120Z Linux 7.0.0-1020-azure
+2026-12-19T18:52:19.0706041Z {"admitted":5,"denied":6,"scope":"filesystem-only"}
+2026-12-19T18:52:19.0707201Z Landlock ABI 8: with requested filesystem rights installed

@@ -1,0 +1,4 @@
+{"case": "source-and-target-anchored", "qualified": true, "status": "0x00000000"}
+{"case": "source-junction-refused", "details": "refused attributes=0x410 tag=0xa0000003", "qualified": true}
+{"case": "rebound-parent", "dos_error": 0, "observed": "kept original handle", "status": "0x00000000"}
+{"case": "open-child", "dos_error": 5, "observed": "refused", "status": "0xc0000022"}

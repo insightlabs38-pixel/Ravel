@@ -39,3 +39,13 @@ isolation. No execution provider is enabled by this experiment.
 Reproduce with
 cc -std=c11 -O2 -Wall -Wextra -Werror scripts/landlock-native-policy-probe.c -o POLICY_PROBE
 and then POLICY_PROBE.
+
+### Hosted enforcement observed
+
+The [native hosted Linux test](https://github.com/insightlabs38-pixel/Ravel/actions/runs/50526165378/job/155902178610)
+ran on Linux 7.0.0-1020-azure, reported Landlock ABI 8 and passed all
+five admitted and six denied filesystem cases. [Exact receipt](LANDLOCK_HOSTED_POLICY.txt).
+The development runner still reported ENOSYS. An earlier hosted attempt
+failed at checkout before any probe ran; its outcome is not a policy result.
+Neither this positive hosted proof nor the local limitation changes
+Ravel's trusted-host default or establishes network isolation.

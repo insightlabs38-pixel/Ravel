@@ -53,3 +53,16 @@ a junction, and records the outcome with a held child or a moved target
 parent. It uses only new disposable fixtures. Run
 `python scripts/windows-native-rename-binding-probe.py` on Windows.
 The small hosted lane does not replace the normal journal qualification.
+
+The [second native job](https://github.com/insightlabs38-pixel/Ravel/actions/runs/50526165367/job/155902178320)
+passed. The source and destination were both acquired with anchored
+handles, and source junctions were rejected. When an open destination
+parent was moved and its original name was recreated, the rename used
+the original directory object and left the replacement untouched.
+A deliberately held child read prevented the move with access denied,
+and the original bytes remained available. [Four exact observations](WINDOWS_NATIVE_BINDING_2022.jsonl).
+
+The primitive evidence is sufficient to justify designing an independently
+audited Rust binding, not to enable in-place topology. Production would
+also need exact working-copy preimage checks, stable error handling and
+actual interrupted journal recovery for both directions.
