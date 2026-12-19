@@ -12,6 +12,10 @@ use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, 
 use std::{collections::BTreeSet, io};
 use uuid::Uuid;
 
+mod split;
+
+pub use split::{ChangeSource, ChangeSplit, SplitReceipt};
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ChangeRevision {
     pub id: ObjectId,

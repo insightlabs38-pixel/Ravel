@@ -1,6 +1,6 @@
 use clap::Subcommand;
 use ravel::{
-    changes::{Change, ChangeRevision, RevisionCapture},
+    changes::{Change, ChangeRevision, ChangeSplit, RevisionCapture},
     object::ObjectId,
     path::RepoPath,
     selector::Revision,
@@ -34,6 +34,24 @@ pub(super) enum ChangeCommand {
         #[arg(long)]
         author_email: Option<String>,
     },
+    /// Derive two new Changes by exact file paths, retaining the frozen source.
+    Split {
+        change: String,
+        #[arg(long)]
+        revision: ObjectId,
+        #[arg(long)]
+        first: String,
+        #[arg(long)]
+        remainder: String,
+        #[arg(long, required = true)]
+        path: Vec<RepoPath>,
+        #[arg(long)]
+        author_name: Option<String>,
+        #[arg(long)]
+        author_email: Option<String>,
+    },
+    /// Explain the checked source revision of a derived Change, if present.
+    Source { change: String },
     /// Inspect the current immutable revision of one Change.
     Show { change: String },
     /// List retained revisions, newest first.
@@ -154,6 +172,61 @@ pub(super) fn run(cli: &crate::Cli, command: &ChangeCommand) -> io::Result<()> {
                     "Change {} revision {} proposes {}",
                     revision.change, revision.id, revision.proposed
                 )
+            }
+        }
+        ChangeCommand::Split {
+            change,
+            revision,
+            first,
+            remainder,
+            path,
+            author_name,
+            author_email,
+        } => {
+            let committer = crate::identity(author_name.as_deref(), author_email.as_deref())?;
+            let result = repo.split_change(
+                change,
+                ChangeSplit {
+                    revision: *revision,
+                    selected: path.clone(),
+                    first: first.clone(),
+                    remainder: remainder.clone(),
+                    committer,
+                },
+            )?;
+            if cli.json {
+                writeln!(
+                    out,
+                    "{}",
+                    json!({"schema":1,"split":{
+                    "source":result.source,"source_revision":result.source_revision.to_string(),
+                    "first":change_json(&result.first),"remainder":change_json(&result.remainder),
+                    "first_paths":result.first_paths,"remainder_paths":result.remainder_paths}})
+                )
+            } else {
+                writeln!(
+                    out,
+                    "Derived {} ({} paths) and {} ({} paths) from {}.",
+                    result.first.name,
+                    result.first_paths,
+                    result.remainder.name,
+                    result.remainder_paths,
+                    result.source_revision
+                )
+            }
+        }
+        ChangeCommand::Source { change } => {
+            let result = repo.change_source(change)?;
+            if cli.json {
+                writeln!(out, "{}", json!({"schema":1,"source":result}))
+            } else if let Some(source) = result {
+                writeln!(
+                    out,
+                    "{} partition of Change {} revision {}.",
+                    source.partition, source.change, source.revision
+                )
+            } else {
+                writeln!(out, "This Change was created directly.")
             }
         }
         ChangeCommand::List { limit } => {

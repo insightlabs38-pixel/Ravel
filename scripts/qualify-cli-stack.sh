@@ -7,6 +7,7 @@ ulimit -c 0
 ulimit -s 1024
 "$binary" --version >/dev/null
 "$binary" pack verify --help >/dev/null
+"$binary" change split --help >/dev/null
 "$binary" project snapshot diff --help >/dev/null
 "$binary" project snapshot blame --help >/dev/null
 "$binary" project workspace materialize --help >/dev/null
