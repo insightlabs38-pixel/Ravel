@@ -6,6 +6,7 @@ mod cli_change_set;
 mod cli_deployment;
 mod cli_dev;
 mod cli_pack;
+mod cli_patch;
 mod cli_pipeline;
 mod cli_pool;
 mod cli_project;
@@ -283,6 +284,11 @@ enum ProductCommand {
 
 #[derive(Subcommand)]
 enum ExchangeCommand {
+    /// Export or stage a portable exact file delta without rewriting the worktree.
+    Patch {
+        #[command(subcommand)]
+        command: cli_patch::PatchCommand,
+    },
     /// Exchange native histories through an explicit filesystem location.
     Remote {
         #[command(subcommand)]
@@ -551,6 +557,7 @@ fn main() -> ExitCode {
         Command::Exchange(ExchangeCommand::Op { command }) => operation(&cli, command),
         Command::Exchange(ExchangeCommand::Git { command }) => git_exchange(&cli, command),
         Command::Exchange(ExchangeCommand::Bundle { command }) => cli_bundle::run(&cli, command),
+        Command::Exchange(ExchangeCommand::Patch { command }) => cli_patch::run(&cli, command),
         Command::Exchange(ExchangeCommand::Remote { command }) => cli_remote::run(&cli, command),
         #[cfg(feature = "signing")]
         Command::Product(ProductCommand::Signature { command }) => {
@@ -645,6 +652,7 @@ fn main() -> ExitCode {
         Command::Exchange(ExchangeCommand::Op { .. }) => "OPERATION",
         Command::Exchange(ExchangeCommand::Git { .. }) => "GIT_EXCHANGE",
         Command::Exchange(ExchangeCommand::Bundle { .. }) => "BUNDLE",
+        Command::Exchange(ExchangeCommand::Patch { .. }) => "PATCH",
         Command::Exchange(ExchangeCommand::Remote { .. }) => "LOCAL_REMOTE",
         Command::Product(ProductCommand::Project { .. }) => "PROJECT",
         Command::Product(ProductCommand::Query { .. }) => "HISTORY_QUERY",

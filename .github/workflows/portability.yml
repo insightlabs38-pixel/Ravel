@@ -32,6 +32,8 @@ on:
       - 'src/operations.rs'
       - 'tests/cherry_pick.rs'
       - 'tests/operations.rs'
+      - 'src/patch.rs'
+      - 'tests/native_patch.rs'
       - 'src/deployment_events.rs'
       - 'src/pack_catalog.rs'
       - 'src/verify.rs'

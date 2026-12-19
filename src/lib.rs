@@ -50,6 +50,7 @@ mod oci;
 mod oci_cache;
 pub mod operations;
 mod pack_catalog;
+pub mod patch;
 pub mod path;
 pub mod pipeline;
 pub mod pool;
