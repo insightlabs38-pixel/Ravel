@@ -37,7 +37,7 @@ impl RunStore {
                 "OCI tasks cannot run on the host",
             ));
         }
-        self.run_tasks(plan, RunScope::Full, None, materialize)
+        self.run_tasks(plan, RunScope::Full, None, None, materialize)
     }
 
     pub fn run_local_docker(
@@ -51,7 +51,7 @@ impl RunStore {
                 "Docker mode requires a pinned image in every task",
             ));
         }
-        self.run_tasks(plan, RunScope::Full, None, materialize)
+        self.run_tasks(plan, RunScope::Full, None, None, materialize)
     }
 
     pub(crate) fn run_projected_docker(
@@ -66,7 +66,7 @@ impl RunStore {
                 "scoped input execution requires digest-pinned Docker",
             ));
         }
-        self.run_tasks(plan, RunScope::Projected(identity), None, materialize)
+        self.run_tasks(plan, RunScope::Projected(identity), None, None, materialize)
     }
 
     pub fn retry_full_run(
@@ -82,7 +82,7 @@ impl RunStore {
                 "retry provider must match the pinned pipeline",
             ));
         }
-        self.run_tasks(plan, RunScope::Full, Some(prior), materialize)
+        self.run_tasks(plan, RunScope::Full, Some(prior), None, materialize)
     }
 
     pub fn run_focused(
@@ -126,7 +126,16 @@ impl RunStore {
                 "focused Run selection omits required tasks",
             ));
         }
-        self.run_tasks(plan, RunScope::Focused(impact), None, materialize)
+        self.run_tasks(plan, RunScope::Focused(impact), None, None, materialize)
+    }
+
+    pub(crate) fn run_watched(
+        &self,
+        plan: &PipelinePlan,
+        rule: crate::object::ObjectId,
+        materialize: impl FnOnce(&Path) -> io::Result<()>,
+    ) -> io::Result<RunReceipt> {
+        self.run_tasks(plan, RunScope::Full, None, Some(rule), materialize)
     }
 
     fn run_tasks(
@@ -134,13 +143,14 @@ impl RunStore {
         plan: &PipelinePlan,
         scope: RunScope<'_>,
         retry_of: Option<Uuid>,
+        watch: Option<crate::object::ObjectId>,
         materialize: impl FnOnce(&Path) -> io::Result<()>,
     ) -> io::Result<RunReceipt> {
         let impact = match scope {
             RunScope::Focused(impact) => Some(impact),
             _ => None,
         };
-        let (id, run, lock) = self.begin_owned_execution(plan, scope, retry_of)?;
+        let (id, run, lock) = self.begin_owned_execution(plan, scope, retry_of, watch)?;
         #[cfg(test)]
         if std::env::var_os("RAVEL_TEST_RUN_BEFORE_START").is_some() {
             std::process::exit(87);
@@ -155,6 +165,10 @@ impl RunStore {
             != 1
         {
             return Err(io::Error::other("Run changed before launch"));
+        }
+        #[cfg(test)]
+        if std::env::var_os("RAVEL_TEST_RUN_AFTER_RUNNING").is_some() {
+            std::process::exit(88);
         }
         if impact.is_some_and(|selection| selection.tasks.iter().all(|task| !task.selected)) {
             if self.cancellation_requested(id)? {
@@ -307,6 +321,7 @@ impl RunStore {
         plan: &PipelinePlan,
         scope: RunScope<'_>,
         retry_of: Option<Uuid>,
+        watch: Option<crate::object::ObjectId>,
     ) -> io::Result<(Uuid, PathBuf, File)> {
         let id = Uuid::new_v4();
         let run = self.root().join(id.to_string());
@@ -315,6 +330,13 @@ impl RunStore {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(crate::repository::sql_error)?;
         Self::insert_execution(&tx, id, plan, scope, retry_of)?;
+        if let Some(rule) = watch {
+            tx.execute(
+                "INSERT INTO project_watch_runs(rule,history,run) VALUES(?1,?2,?3)",
+                params![&rule.0[..], &plan.history.0[..], id.to_string()],
+            )
+            .map_err(crate::repository::sql_error)?;
+        }
         // No reader can see a planned execution before its owner is locked.
         fs::create_dir(&run)?;
         let mut lock = fs::OpenOptions::new()
@@ -763,7 +785,7 @@ mod launch_tests {
         let unowned = store.record(&plan).unwrap();
         assert_eq!(store.recover_interrupted(unowned).unwrap().state, "planned");
         let (owned, _, lock) = store
-            .begin_owned_execution(&plan, RunScope::Full, None)
+            .begin_owned_execution(&plan, RunScope::Full, None, None)
             .unwrap();
         assert!(store.recover_interrupted(owned).is_err());
         assert_eq!(store.receipt(owned).unwrap().state, "planned");

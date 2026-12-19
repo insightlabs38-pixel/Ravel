@@ -58,6 +58,8 @@ mod project_projection;
 pub mod project_release;
 pub mod project_rollout;
 pub mod project_verify;
+#[cfg(unix)]
+pub mod project_watch;
 pub mod project_workspace;
 pub mod refs;
 pub mod replay;

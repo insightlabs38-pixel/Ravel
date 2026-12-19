@@ -600,3 +600,74 @@ fn deterministic_cache_declaration_refuses_host_and_multi_task_pipelines() {
         .is_err()
     );
 }
+
+#[test]
+#[ignore = "requires local Docker and a preloaded trusted digest"]
+fn project_docker_watch_runs_the_pinned_tip_never_falls_back_and_deduplicates() {
+    use ravel::project::{ComponentSpec, Project};
+    let source = fixture(
+        "page",
+        "['/bin/sh','-c','cat app/input > index.html']",
+        "outputs=['index.html']\n",
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let project = Project::initialize(dir.path(), "oci-watch").unwrap();
+    let repo = Repository::open(source.path()).unwrap();
+    project
+        .add_component(
+            &repo,
+            ComponentSpec {
+                name: "app".into(),
+                mount: "app".into(),
+                role: "source".into(),
+                requires: vec![],
+            },
+        )
+        .unwrap();
+    let main = "main".parse().unwrap();
+    let intent = project
+        .prepare_snapshot(&main, None, &std::collections::BTreeMap::new())
+        .unwrap();
+    let snapshot = project.resume_snapshot(intent.operation).unwrap();
+    let plan = project
+        .pipeline_plan(
+            &"main".parse().unwrap(),
+            "app",
+            &"pipeline.toml".parse().unwrap(),
+        )
+        .unwrap();
+    let pipeline = plan.pipeline.to_string();
+    let run = |provider| {
+        let out = cli(dir.path())
+            .args([
+                "watch",
+                "pipeline.toml",
+                "--component",
+                "app",
+                "--pipeline",
+                &pipeline,
+                provider,
+                "--once",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.success(), provider == "--docker", "{out:?}");
+        json(&out)["watch"].clone()
+    };
+    let wrong = run("--trusted-host");
+    assert_eq!(wrong["event"], "blocked");
+    let first = run("--docker");
+    assert_eq!(first["receipt"]["history"], snapshot.id.to_string());
+    assert_eq!(first["receipt"]["state"], "succeeded");
+    assert_eq!(first["receipt"]["full_coverage"], true);
+    assert_eq!(first["existing_receipt"], false);
+    let second = run("--docker");
+    assert_eq!(second["existing_receipt"], true);
+    assert_eq!(second["receipt"], first["receipt"]);
+    let out = cli(dir.path())
+        .args(["list", "--project"])
+        .output()
+        .unwrap();
+    assert_eq!(json(&out)["runs"].as_array().unwrap().len(), 1);
+    assert_removed(&name(&first["receipt"]));
+}

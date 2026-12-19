@@ -50,6 +50,26 @@ pub(super) enum PipelineCommand {
         #[arg(long, conflicts_with_all = ["focus_from", "proposal", "reuse"])]
         retry_of: Option<Uuid>,
     },
+    /// Run full CI for newly observed published Project tips under one exact pipeline.
+    #[cfg(unix)]
+    Watch {
+        path: RepoPath,
+        #[arg(long)]
+        component: String,
+        #[arg(long = "ref", default_value = "main")]
+        reference: ravel::refs::BranchName,
+        #[arg(long)]
+        pipeline: ravel::object::ObjectId,
+        /// Trust native code in every observed Snapshot on this Project ref.
+        #[arg(long, conflicts_with = "docker", required_unless_present = "docker")]
+        trusted_host: bool,
+        /// Run only digest-pinned Docker tasks, never on the host.
+        #[arg(long)]
+        docker: bool,
+        /// Observe the current tip and exit, for a foreground check or external scheduler.
+        #[arg(long)]
+        once: bool,
+    },
     /// Inspect a durable Run and its attempts.
     Status {
         id: Uuid,
@@ -372,6 +392,94 @@ pub(super) fn run(cli: &crate::Cli, c: &PipelineCommand) -> io::Result<()> {
                     io::ErrorKind::Unsupported,
                     "pipeline execution is not qualified on this platform",
                 ))
+            }
+        }
+        #[cfg(unix)]
+        PipelineCommand::Watch {
+            path,
+            component,
+            reference,
+            pipeline,
+            trusted_host: _,
+            docker,
+            once,
+        } => {
+            let Source::Project(project) = Source::context(cli, true)? else {
+                return Err(bad("CI watch requires a Project"));
+            };
+            let mut watch = ravel::project_watch::ProjectWatch::open(
+                &project,
+                ravel::project_watch::WatchSpec {
+                    path: path.clone(),
+                    component: component.clone(),
+                    reference: reference.clone(),
+                    pipeline: *pipeline,
+                    docker: *docker,
+                },
+            )?;
+            loop {
+                if let Some(event) = watch.step()? {
+                    use ravel::project_watch::WatchEvent;
+                    let mut out = io::stdout().lock();
+                    if cli.json {
+                        writeln!(out, "{}", json!({"schema":1,"watch":event}))?;
+                    } else {
+                        match &event {
+                            WatchEvent::Waiting => {
+                                writeln!(out, "Waiting for published ref {}.", reference.as_str())?
+                            }
+                            WatchEvent::Blocked { snapshot, reason } => {
+                                writeln!(out, "Blocked Snapshot {snapshot}: {reason}")?
+                            }
+                            WatchEvent::Observed {
+                                existing_receipt,
+                                receipt,
+                            } => writeln!(
+                                out,
+                                "Snapshot {}: Run {} {}{}.",
+                                receipt.history,
+                                receipt.id,
+                                receipt.state,
+                                if *existing_receipt {
+                                    " (already recorded)"
+                                } else {
+                                    ""
+                                }
+                            )?,
+                            WatchEvent::Recovered { receipt } => writeln!(
+                                out,
+                                "Recovered stopped Run {}; no commands repeated.",
+                                receipt.id
+                            )?,
+                        }
+                    }
+                    out.flush()?;
+                    if *once {
+                        match &event {
+                            WatchEvent::Observed { receipt, .. }
+                                if receipt.state == "succeeded" =>
+                            {
+                                return Ok(());
+                            }
+                            WatchEvent::Observed { receipt, .. } => {
+                                return Err(io::Error::other(format!(
+                                    "Run {} finished {}",
+                                    receipt.id, receipt.state
+                                )));
+                            }
+                            WatchEvent::Waiting => {
+                                return Err(bad("Project ref has no published tip"));
+                            }
+                            WatchEvent::Blocked { .. } => {
+                                return Err(bad("Project tip is blocked by this watch rule"));
+                            }
+                            WatchEvent::Recovered { .. } => (),
+                        }
+                    }
+                }
+                if !once {
+                    std::thread::sleep(std::time::Duration::from_millis(500));
+                }
             }
         }
         PipelineCommand::Status { id, project } => {
