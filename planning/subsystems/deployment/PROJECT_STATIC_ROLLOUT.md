@@ -20,3 +20,30 @@ The supervisor independently verifies and bounds all artifacts before switching 
 The Project static supervisor shares the standalone blocking HTTP path and independent event reconciler. New desired generations, explicit retry/rearm, and matching successful Runs advance durable runtime epochs; a local Project ref publication also hints to listeners of that exact ref. Ref observations and runtime admission are re-checked at startup and across lost hints. This is a same-binary foreground process, not a required daemon or a Docker backend claim.
 
 Follow validation is expensive outside the transaction. At final admission it takes a short Project authority reservation and rechecks the exact followed ref before committing the runtime desired CAS. A stale candidate cannot claim the desired slot or be recorded as a failed attempt for a different ref. HTTP serves complete immutable sets of mounts; a stalled request holds its original generation, and corrupt new content preserves all healthy mounts. Tests exercise a live full Run after supervisor startup, unrelated ref filtering, a stale exact Snapshot with equivalent content, rollback, and interrupted serving recovery.
+
+### Shared bytes within one verified generation
+
+Pure static Project composition stores one checked body for repeated
+Blobs of at least 64 KiB in the same generation. Every route retains its
+own path and declared length, and the existing 32 MiB aggregate limit
+still charges each logical path. Equality is by exact native identity,
+not filename. An invalid cached length refuses; a later generation or
+restart starts with an empty memo and independently verifies from disk.
+A damaged new source cannot replace previously verified routes. Standalone
+preview and the mixed backend/static path do not share bodies this way.
+
+Three service routes using the same actual **9,797,564-byte** earlier
+Ravel archive as a download retained **29,392,809 → 9,797,681 bytes** of
+payload, with every output digest and media type equal. An independent
+quiet sequence of eight alternating optimized pairs took **20.00 → 6.51 ms**
+median for composition (8/8 faster). Disjoint real-size and 8 KiB shared
+controls were effectively flat in the repeat. The initial cohort overlapped
+a package build and remains in the raw data rather than being silently
+dropped. These are retained body bytes and construction time, not
+whole-process RSS or serving latency.
+
+[Raw paired measurements](../../research/deployment/STATIC_ASSET_SHARING.csv).
+Reproduce with the exact `62cf38e` full archive
+(SHA-256 `635dd4916d2a769a0bde6fe03e76e51010af04186e8215a91b524a2b1cb61131`),
+`RAVEL_STATIC_CORPUS` and `RAVEL_STATIC_BENCH_DIR` set:
+`cargo test --locked --release --all-features --lib real_static_asset_composition_holdout -- --ignored --nocapture`.

@@ -6,15 +6,31 @@ use std::{
     collections::BTreeMap,
     io::{self, Read, Write},
     net::{SocketAddr, TcpListener, TcpStream},
+    sync::Arc,
     time::{Duration, Instant},
 };
 pub(crate) const MAX_SITE: u64 = 32 << 20;
 const MAX_REQUEST: usize = 8192;
+const SHARE_STATIC_BODY: u64 = 64 << 10;
 
 pub struct StaticSite {
     pub artifact: ObjectId,
-    files: BTreeMap<String, Vec<u8>>,
+    files: BTreeMap<String, StaticBody>,
 }
+
+enum StaticBody {
+    Inline(Vec<u8>),
+    Shared(Arc<Vec<u8>>),
+}
+impl StaticBody {
+    fn bytes(&self) -> &[u8] {
+        match self {
+            Self::Inline(bytes) => bytes,
+            Self::Shared(bytes) => bytes,
+        }
+    }
+}
+
 impl StaticSite {
     pub fn load(store: &RunStore, id: ObjectId) -> io::Result<Self> {
         let artifact = store.artifact(id)?;
@@ -26,7 +42,7 @@ impl StaticSite {
         )?;
         let pool = LoosePool::open_existing(&store.root().join("artifact-pool"))?;
         let mut files = BTreeMap::new();
-        copy_files(&pool, artifact, None, &mut files)?;
+        copy_files(&pool, artifact, None, &mut files, None)?;
         Ok(Self {
             artifact: id,
             files,
@@ -35,6 +51,14 @@ impl StaticSite {
 
     /// Exact immutable static services under disjoint top-level prefixes.
     pub(crate) fn compose(
+        store: &RunStore,
+        id: ObjectId,
+        services: impl IntoIterator<Item = (String, ObjectId)>,
+    ) -> io::Result<Self> {
+        Self::compose_with::<true>(store, id, services)
+    }
+
+    fn compose_with<const SHARE: bool>(
         store: &RunStore,
         id: ObjectId,
         services: impl IntoIterator<Item = (String, ObjectId)>,
@@ -72,8 +96,15 @@ impl StaticSite {
             return Err(io::Error::other("static release has no verified routes"));
         }
         let pool = LoosePool::open_existing(&store.root().join("artifact-pool"))?;
+        let mut verified = BTreeMap::new();
         for (name, manifest) in manifests {
-            copy_files(&pool, manifest, Some(&name), &mut files)?;
+            copy_files(
+                &pool,
+                manifest,
+                Some(&name),
+                &mut files,
+                if SHARE { Some(&mut verified) } else { None },
+            )?;
         }
         Ok(Self {
             artifact: id,
@@ -89,7 +120,7 @@ impl StaticSite {
         let path = request_path(url)?;
         self.files
             .get(&path)
-            .map(|body| (body.as_slice(), mime(&path)))
+            .map(|body| (body.bytes(), mime(&path)))
     }
 
     pub fn listen(addr: SocketAddr) -> io::Result<TcpListener> {
@@ -251,7 +282,8 @@ fn copy_files(
     pool: &LoosePool,
     artifact: Artifact,
     mount: Option<&str>,
-    files: &mut BTreeMap<String, Vec<u8>>,
+    files: &mut BTreeMap<String, StaticBody>,
+    mut verified: Option<&mut BTreeMap<ObjectId, Arc<Vec<u8>>>>,
 ) -> io::Result<()> {
     for entry in artifact.entries {
         let path = if let Some(name) = mount {
@@ -262,9 +294,35 @@ fn copy_files(
             entry.path
         };
         let digest = entry.blob.parse().map_err(io::Error::other)?;
-        let mut bytes = Vec::with_capacity(entry.bytes as usize);
-        pool.copy_blob_sized(digest, entry.bytes, &mut bytes)?;
-        files.insert(path, bytes);
+        let read_body = || {
+            let mut bytes = Vec::with_capacity(entry.bytes as usize);
+            pool.copy_blob_sized(digest, entry.bytes, &mut bytes)?;
+            Ok::<_, io::Error>(bytes)
+        };
+        let body = match verified
+            .as_deref_mut()
+            .filter(|_| entry.bytes >= SHARE_STATIC_BODY)
+        {
+            // Retain only exact verified bytes within one composition. The
+            // manifest's logical byte charge and each declared length remain
+            // independent even when two routes use the same physical bytes.
+            Some(bodies) => match bodies.entry(digest) {
+                std::collections::btree_map::Entry::Occupied(cached) => {
+                    if cached.get().len() as u64 != entry.bytes {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "static body length does not match its manifest",
+                        ));
+                    }
+                    StaticBody::Shared(cached.get().clone())
+                }
+                std::collections::btree_map::Entry::Vacant(slot) => {
+                    StaticBody::Shared(slot.insert(Arc::new(read_body()?)).clone())
+                }
+            },
+            None => StaticBody::Inline(read_body()?),
+        };
+        files.insert(path, body);
     }
     Ok(())
 }
@@ -359,13 +417,206 @@ mod limits {
         assert!(charge(&mut remaining, &row(1), "too large").is_err());
     }
 
+    fn entry(path: &str, id: ObjectId, bytes: u64) -> crate::artifacts::ArtifactEntry {
+        crate::artifacts::ArtifactEntry {
+            path: path.into(),
+            bytes,
+            mode: 1,
+            blob: id.to_string(),
+        }
+    }
+
+    fn artifact(rows: Vec<crate::artifacts::ArtifactEntry>) -> Artifact {
+        Artifact {
+            id: String::new(),
+            entries: rows,
+        }
+    }
+
+    #[test]
+    fn composed_routes_share_only_exact_large_verified_bytes_within_one_load() {
+        let directory = tempfile::tempdir().unwrap();
+        let pool = LoosePool::open(directory.path()).unwrap();
+        let bytes = vec![22; SHARE_STATIC_BODY as usize];
+        let id = pool.put_blob(bytes.as_slice(), bytes.len() as u64).unwrap();
+        let small = pool.put_blob(b"index".as_slice(), 5).unwrap();
+        let size = bytes.len() as u64;
+        let manifest = || {
+            artifact(vec![
+                entry("index.html", small, 5),
+                entry("asset.bin", id, size),
+            ])
+        };
+        let mut paths = BTreeMap::new();
+        let mut verified = BTreeMap::new();
+        for name in ["docs", "download"] {
+            copy_files(
+                &pool,
+                manifest(),
+                Some(name),
+                &mut paths,
+                Some(&mut verified),
+            )
+            .unwrap();
+        }
+        assert_eq!(paths.len(), 4);
+        assert_eq!(verified.len(), 1);
+        for name in ["docs", "download"] {
+            assert_eq!(
+                paths[&format!("{name}/asset.bin")].bytes(),
+                bytes.as_slice()
+            );
+            assert_eq!(paths[&format!("{name}/index.html")].bytes(), b"index");
+        }
+        let parts = paths["docs/asset.bin"].bytes();
+        assert_eq!(parts.as_ptr(), paths["download/asset.bin"].bytes().as_ptr());
+        assert!(
+            copy_files(
+                &pool,
+                artifact(vec![entry("asset.bin", id, size + 1)]),
+                Some("wrong"),
+                &mut paths,
+                Some(&mut verified)
+            )
+            .is_err()
+        );
+        assert!(!paths.contains_key("wrong/asset.bin"));
+
+        let hex = id.to_string();
+        let object = directory
+            .path()
+            .join("objects")
+            .join(&hex[..2])
+            .join(&hex[2..]);
+        let mut damaged = std::fs::read(&object).unwrap();
+        *damaged.last_mut().unwrap() ^= 1;
+        std::fs::write(object, damaged).unwrap();
+        let mut new_generation = BTreeMap::new();
+        assert!(
+            copy_files(
+                &pool,
+                manifest(),
+                Some("fresh"),
+                &mut BTreeMap::new(),
+                Some(&mut new_generation)
+            )
+            .is_err()
+        );
+        assert!(new_generation.is_empty());
+        assert_eq!(paths["docs/asset.bin"].bytes(), bytes.as_slice());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "warm compose A/B with an explicitly selected real static asset"]
+    fn real_static_asset_composition_holdout() {
+        use std::{fs, hint::black_box, path::PathBuf};
+        let scratch = PathBuf::from(std::env::var_os("RAVEL_STATIC_BENCH_DIR").unwrap());
+        let source_file = PathBuf::from(std::env::var_os("RAVEL_STATIC_CORPUS").unwrap());
+        let source = fs::read(source_file).unwrap();
+        assert!(source.len() as u64 >= SHARE_STATIC_BODY && source.len() <= 10 << 20);
+        let scope = tempfile::tempdir_in(scratch).unwrap();
+        let metadata = scope.path().join("metadata");
+        let donor = scope.path().join("donor");
+        fs::create_dir(&metadata).unwrap();
+        fs::create_dir(&donor).unwrap();
+        let pool = LoosePool::open(&donor).unwrap();
+        let store = RunStore::open(&metadata, true).unwrap();
+        let store_body = |value: &[u8]| pool.put_blob(value, value.len() as u64).unwrap();
+        for family in ["real-shared", "real-disjoint", "small-shared"] {
+            let mut services = Vec::new();
+            let mut expected = Vec::new();
+            let mut data = if family == "small-shared" {
+                source[..8192].to_vec()
+            } else {
+                source.clone()
+            };
+            for i in 0..3 {
+                let index = format!("<!doctype html><title>Service {i}</title>");
+                if family == "real-disjoint" {
+                    data[0] = data[0].wrapping_add(1);
+                }
+                let blob = store_body(&data);
+                let manifest = vec![
+                    entry("download.bin", blob, data.len() as u64),
+                    entry(
+                        "index.html",
+                        store_body(index.as_bytes()),
+                        index.len() as u64,
+                    ),
+                ];
+                let id = crate::artifacts::identity(&manifest).unwrap();
+                let artifact = Artifact {
+                    id: id.to_string(),
+                    entries: manifest,
+                };
+                store
+                    .import_cache_artifact_from_pool(&pool, &artifact)
+                    .unwrap();
+                services.push((format!("service-{i}"), id));
+                expected.push((blake3::hash(&data), index));
+            }
+            let retained = |site: &StaticSite| {
+                let mut counted = std::collections::BTreeSet::new();
+                site.files
+                    .values()
+                    .map(StaticBody::bytes)
+                    .filter(|bytes| counted.insert(bytes.as_ptr()))
+                    .map(<[u8]>::len)
+                    .sum::<usize>()
+            };
+            let verify = |site: &StaticSite| {
+                for (i, (digest, title)) in expected.iter().enumerate() {
+                    let (value, mime) = site
+                        .response_body(&format!("/service-{i}/download.bin"))
+                        .unwrap();
+                    assert_eq!(blake3::hash(value), *digest);
+                    assert_eq!(mime, "application/octet-stream");
+                    assert_eq!(
+                        site.response_body(&format!("/service-{i}/index.html"))
+                            .unwrap()
+                            .0,
+                        title.as_bytes()
+                    );
+                }
+            };
+            let measure = |shared| {
+                let start = Instant::now();
+                let site = if shared {
+                    StaticSite::compose(&store, ObjectId([0; 32]), services.clone())
+                } else {
+                    StaticSite::compose_with::<false>(&store, ObjectId([0; 32]), services.clone())
+                }
+                .unwrap();
+                let elapsed = start.elapsed().as_secs_f64() * 1000.;
+                verify(black_box(&site));
+                (elapsed, retained(&site))
+            };
+            measure(false);
+            measure(true);
+            for block in 0..8 {
+                for shared in if block % 2 == 0 {
+                    [false, true]
+                } else {
+                    [true, false]
+                } {
+                    let (ms, retained_bytes) = measure(shared);
+                    println!("assets,{family},{block},{shared},{ms:.4},{retained_bytes}");
+                }
+            }
+        }
+    }
+
     #[cfg(all(feature = "backend", unix))]
     #[test]
     fn static_content_uses_the_same_local_get_and_head_contract_in_a_mixed_facade() {
         use std::thread;
         let site = StaticSite {
             artifact: ObjectId([0; 32]),
-            files: BTreeMap::from([("index.html".into(), b"exact page".to_vec())]),
+            files: BTreeMap::from([(
+                "index.html".into(),
+                StaticBody::Inline(b"exact page".to_vec()),
+            )]),
         };
         let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
         let address = server.server_addr().to_ip().unwrap();

@@ -30,6 +30,7 @@ on:
       - 'src/deployment_events.rs'
       - 'src/project_release.rs'
       - 'src/project_rollout.rs'
+      - 'src/preview.rs'
       - 'src/cli_project.rs'
   workflow_dispatch:
 permissions:
