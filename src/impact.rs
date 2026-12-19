@@ -7,13 +7,18 @@ use crate::{
     path::{RepoPath, portable_spelling},
     pipeline::PipelinePlan,
     project::Project,
+    project_manifest::Component,
     repository::Repository,
     selector::Revision,
     snapshot_identity::Snapshot,
     snapshots::{SnapshotPhase, SnapshotSelector, bound_repository},
 };
 use serde::Serialize;
-use std::{cmp::Ordering, collections::BTreeMap, io};
+use std::{
+    cmp::Ordering,
+    collections::{BTreeMap, VecDeque},
+    io,
+};
 use uuid::Uuid;
 
 const TREE_ENTRY_BUDGET: usize = 100_000;
@@ -81,7 +86,7 @@ impl Repository {
                 "complete path impact could not be proven",
             ));
         }
-        Ok(select(&plan, base.id, changes.regions))
+        Ok(select(&plan, base.id, changes.regions, &BTreeMap::new()))
     }
 }
 
@@ -179,6 +184,7 @@ impl Project {
             return full(plan, base_id, "Project bindings could not be read");
         };
         let mut changes = Changes::default();
+        let mut changed_mounts = BTreeMap::new();
         for ((component, older), newer) in manifest
             .manifest
             .components
@@ -189,6 +195,7 @@ impl Project {
             if older.tree == newer.tree {
                 continue;
             }
+            changed_mounts.insert(component.id, &component.mount);
             let result = (|| {
                 let repo = bound_repository(&local, component.id, component.repository)?;
                 if load_commit(&repo, older.commit)?.root != older.tree
@@ -206,8 +213,79 @@ impl Project {
                 );
             }
         }
-        select(plan, base.id, changes.regions)
+        let Some(dependent_mounts) =
+            dependency_mounts(&manifest.manifest.components, &changed_mounts)
+        else {
+            return full(
+                plan,
+                base_id,
+                "complete Project dependency impact could not be proven",
+            );
+        };
+        select(plan, base.id, changes.regions, &dependent_mounts)
     }
+}
+
+// A manifest dependency can add work but cannot remove a declared path match.
+// Topological propagation visits each edge once, keeping one reproducible origin.
+fn dependency_mounts<'a>(
+    components: &'a [Component],
+    changed: &BTreeMap<Uuid, &'a String>,
+) -> Option<BTreeMap<String, &'a String>> {
+    if changed.is_empty() || components.iter().all(|c| c.requires.is_empty()) {
+        return Some(BTreeMap::new());
+    }
+    let mut upstream = BTreeMap::<Uuid, &String>::new();
+    let mut pending = BTreeMap::new();
+    let mut edges = BTreeMap::<Uuid, Vec<Uuid>>::new();
+    let mut ready = VecDeque::new();
+    for component in components {
+        pending.insert(component.id, component.requires.len());
+        if component.requires.is_empty() {
+            ready.push_back(component.id);
+        }
+        for &required in &component.requires {
+            edges.entry(required).or_default().push(component.id);
+        }
+    }
+    let mut visited = 0;
+    while let Some(id) = ready.pop_front() {
+        visited += 1;
+        let origin = upstream
+            .get(&id)
+            .copied()
+            .into_iter()
+            .chain(changed.get(&id).copied())
+            .min();
+        if let Some(targets) = edges.get(&id) {
+            for target in targets {
+                if let Some(origin) = origin {
+                    upstream
+                        .entry(*target)
+                        .and_modify(|old| *old = (*old).min(origin))
+                        .or_insert(origin);
+                }
+                let count = pending.get_mut(target)?;
+                *count = count.checked_sub(1)?;
+                if *count == 0 {
+                    ready.push_back(*target);
+                }
+            }
+        }
+    }
+    if visited != components.len() {
+        return None;
+    }
+    Some(
+        components
+            .iter()
+            .filter_map(|c| {
+                upstream
+                    .get(&c.id)
+                    .map(|origin| (portable_spelling(&c.mount), *origin))
+            })
+            .collect(),
+    )
 }
 
 #[derive(Default)]
@@ -316,7 +394,12 @@ fn full(plan: &PipelinePlan, baseline: Option<ObjectId>, reason: &'static str) -
             .collect(),
     }
 }
-fn select(plan: &PipelinePlan, baseline: ObjectId, mut regions: Vec<String>) -> Impact {
+fn select(
+    plan: &PipelinePlan,
+    baseline: ObjectId,
+    mut regions: Vec<String>,
+    dependent_mounts: &BTreeMap<String, &String>,
+) -> Impact {
     let tasks: BTreeMap<_, _> = plan
         .definition
         .tasks
@@ -334,15 +417,30 @@ fn select(plan: &PipelinePlan, baseline: ObjectId, mut regions: Vec<String>) -> 
     // the reverse pass must not inadvertently pull in unrelated siblings.
     for name in &plan.order {
         let task = tasks[name];
-        let direct = task
-            .inputs
-            .iter()
-            .filter_map(|input| match_region(&portable, &portable_spelling(input)))
-            .min();
+        let mut direct = None;
+        let mut via_component = None;
+        for input in &task.inputs {
+            let input = portable_spelling(input);
+            direct = direct
+                .into_iter()
+                .chain(match_region(&portable, &input))
+                .min();
+            if !dependent_mounts.is_empty() {
+                via_component = via_component
+                    .into_iter()
+                    .chain(match_region(dependent_mounts, &input))
+                    .min();
+            }
+        }
         if task.inputs.is_empty() {
             include.insert(name, ("undeclared inputs", None));
         } else if let Some(path) = direct {
             include.insert(name, ("declared input changed", Some(path.clone())));
+        } else if let Some(mount) = via_component {
+            include.insert(
+                name,
+                ("required Project component changed", Some(mount.clone())),
+            );
         } else if let Some(dependency) = task.needs.iter().find(|dep| include.contains_key(dep)) {
             include.insert(name, ("impacted dependency", Some(dependency.clone())));
         }

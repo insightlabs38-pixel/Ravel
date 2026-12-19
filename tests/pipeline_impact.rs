@@ -509,3 +509,132 @@ fn prepared_project_impact_uses_the_recorded_parent_and_never_creates_evidence()
     assert!(project.abort_snapshot(request.operation).unwrap());
     assert!(!cli(&[]).status.success());
 }
+
+#[test]
+#[cfg(unix)]
+fn project_focus_follows_exact_transitive_component_dependencies_without_authority() {
+    let t = tempfile::tempdir().unwrap();
+    let headers = Repository::initialize(&child(t.path(), "headers")).unwrap();
+    let api = Repository::initialize(&child(t.path(), "api")).unwrap();
+    let app = Repository::initialize(&child(t.path(), "app")).unwrap();
+    let other = Repository::initialize(&child(t.path(), "other")).unwrap();
+    let definition = r#"
+schema=1
+name='native'
+[[tasks]]
+name='application'
+argv=['cp','libs/headers/f','review.txt']
+inputs=['APPS/Application/src']
+outputs=['review.txt']
+[[tasks]]
+name='api'
+argv=['true']
+inputs=['libs/api']
+[[tasks]]
+name='headers'
+argv=['true']
+inputs=['libs/headers/f']
+[[tasks]]
+name='unrelated'
+argv=['false']
+inputs=['apps/application-extra']
+"#;
+    commit(&headers, &[("f", "old")]);
+    commit(&api, &[("api", "old")]);
+    commit(&app, &[("pipeline.toml", definition), ("src/main", "here")]);
+    commit(&other, &[("src/tool", "elsewhere")]);
+    let project = Project::initialize(&child(t.path(), "product"), "product").unwrap();
+    for (repo, name, mount, requires) in [
+        (&headers, "headers", "libs/headers", vec![]),
+        (&api, "api", "libs/api", vec!["headers".into()]),
+        (&app, "app", "apps/application", vec!["api".into()]),
+        (&other, "other", "apps/application-extra", vec![]),
+    ] {
+        project
+            .add_component(
+                repo,
+                ComponentSpec {
+                    name: name.into(),
+                    mount: mount.into(),
+                    role: "source".into(),
+                    requires,
+                },
+            )
+            .unwrap();
+    }
+    let branch = "main".parse().unwrap();
+    let intent = project
+        .prepare_snapshot(&branch, None, &BTreeMap::new())
+        .unwrap();
+    let base = project.resume_snapshot(intent.operation).unwrap();
+    commit(&headers, &[("f", "replacement")]);
+    let prepared = project
+        .prepare_snapshot(
+            &branch,
+            Some(base.id),
+            &BTreeMap::from([("headers".into(), Revision::Current)]),
+        )
+        .unwrap();
+    let prepared_impact = project
+        .proposal_pipeline_impact(prepared.operation, "app", &"pipeline.toml".parse().unwrap())
+        .unwrap();
+    assert!(!prepared_impact.full);
+    assert_eq!(prepared_impact.changed_regions, ["libs/headers/f"]);
+    let why = reasons(&prepared_impact);
+    assert_eq!(
+        why["application"],
+        ("required Project component changed", true)
+    );
+    assert_eq!(why["api"], ("required Project component changed", true));
+    assert_eq!(why["headers"], ("declared input changed", true));
+    assert!(!why["unrelated"].1);
+    assert_eq!(
+        prepared_impact
+            .tasks
+            .iter()
+            .find(|t| t.name == "application")
+            .unwrap()
+            .trigger
+            .as_deref(),
+        Some("libs/headers")
+    );
+    let after = project.resume_snapshot(prepared.operation).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_ravel"))
+        .args(["--json", "--at"])
+        .arg(&project.info().root)
+        .args([
+            "pipeline",
+            "run",
+            "pipeline.toml",
+            "--snapshot",
+            &after.id.to_string(),
+            "--component",
+            "app",
+            "--trusted-host",
+            "--focus-from",
+            &base.id.to_string(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let output: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(output["run"]["state"], "succeeded");
+    assert_eq!(output["run"]["full_coverage"], false);
+    let store =
+        ravel::run_store::RunStore::open(&project.info().root.join(".ravel-project"), false)
+            .unwrap();
+    let id = output["run"]["id"].as_str().unwrap().parse().unwrap();
+    let (_, artifact) = store.run_artifacts(id).unwrap().pop().unwrap();
+    let artifact_files = t.path().join("review");
+    store
+        .materialize_artifact(artifact.id.parse().unwrap(), &artifact_files)
+        .unwrap();
+    assert_eq!(
+        fs::read(artifact_files.join("review.txt")).unwrap(),
+        b"replacement"
+    );
+}
