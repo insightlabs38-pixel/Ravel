@@ -64,6 +64,7 @@ initial="$("$binary" --json --at "$project" project snapshot prepare | json_path
 initial_run="$(proposal_run "$initial")"
 "$binary" --at "$project" project snapshot attest "$initial" --run "$initial_run" >/dev/null
 baseline="$("$binary" --json --at "$project" project snapshot resume "$initial" | json_path snapshot.id)"
+"$binary" --at "$project" project bundle-refs --into "$home/base.ravel" >/dev/null
 
 "$binary" --at "$app" change create update --description 'Update application page' >/dev/null
 "$binary" --at "$assets" change create update --description 'Update shared footer' >/dev/null
@@ -72,10 +73,13 @@ printf '%s\n' '<p>coordinated assets revision</p>' >"$assets/footer"
 "$binary" --at "$app" change revise update --path page -m 'Update page' --author-name 'Example User' --author-email 'example@example.test' >/dev/null
 "$binary" --at "$assets" change revise update --path footer -m 'Update footer' --author-name 'Example User' --author-email 'example@example.test' >/dev/null
 "$binary" --at "$project" project change-set create coordinated --description 'Exact app and assets revisions' --base "$baseline" --select app=update --select assets=update >/dev/null
+test "$("$binary" --json --at "$project" project change-set diff coordinated | json_path review.paths)" = 2
+
 proposal="$("$binary" --json --at "$project" project change-set prepare coordinated | json_path change_set.operation)"
 printf '%s\n' '<h1>uncommitted working edit</h1>' > "$app/page"
 "$binary" --at "$app" git export --from "$app_base" --branch handoff --into "$home/handoff.git" >/dev/null
-"$binary" git import "$home/handoff.git" --into "$home/handoff-native" >/dev/null
+test "$("$binary" --json git check "$home/handoff.git" --branch handoff --scratch "$home" | json_path check.exact_ref_roundtrip)" = True
+"$binary" git import "$home/handoff.git" --branch handoff --into "$home/handoff-native" >/dev/null
 "$binary" --at "$home/handoff-native" verify --deep >/dev/null
 "$binary" --at "$home/handoff-native" materialize --into "$home/handoff-files" >/dev/null
 printf '%s\n' '<h1>Ravel verified site</h1>' >"$home/original-page"
@@ -98,6 +102,17 @@ snapshot="$("$binary" --json --at "$project" project snapshot resume "$proposal"
 test "$("$binary" --json --at "$project" project change-set show coordinated | json_path change_set.published)" = "$snapshot"
 test "$snapshot" != "$baseline"
 test "$("$binary" --json --at "$app" query 'ancestors(@)' | json_path query.total)" = 1
+
+watch_run() {
+    "$binary" --json --at "$project" pipeline watch pipeline.toml --component app --pipeline "$pipeline" --trusted-host --once
+}
+watch_receipt="$(watch_run)"
+watched="$(json_path watch.receipt.id <<<"$watch_receipt")"
+test "$(json_path watch.receipt.history <<<"$watch_receipt")" = "$snapshot"
+test "$(json_path watch.existing_receipt <<<"$watch_receipt")" = False
+repeat="$(watch_run)"
+test "$(json_path watch.receipt.id <<<"$repeat")" = "$watched"
+test "$(json_path watch.existing_receipt <<<"$repeat")" = True
 
 port="$(python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1])')"
 "$binary" --at "$project" deploy --project init sample --port "$port" >/dev/null
@@ -154,13 +169,21 @@ pid=""
 cmp "$home/expected" "$home/rollout-site"
 cmp "$assets/footer" "$home/rollout-footer"
 
-"$binary" --at "$project" project bundle "$snapshot" --into "$home/project.ravel" >/dev/null
+
+"$binary" --at "$project" project snapshot fork old --from "$baseline" >/dev/null
+"$binary" --at "$project" project bundle-refs --into "$home/target.ravel" >/dev/null
+"$binary" project bundle-delta "$home/base.ravel" "$home/target.ravel" --into "$home/target.delta" >/dev/null
+mv "$home/target.ravel" "$home/target-away"
 mv "$app" "$home/source-away"
 mv "$assets" "$home/assets-away"
-"$binary" project restore "$home/project.ravel" --into "$home/restore" --reference recovered >/dev/null
-test "$("$binary" --json --at "$home/restore" project doctor recovered --deep | json_path verification.snapshot)" = "$snapshot"
-"$binary" --at "$home/restore" project workspace create restored --from recovered >/dev/null
+"$binary" project expand-bundle "$home/base.ravel" "$home/target.delta" --into "$home/reconstructed.ravel" >/dev/null
+cmp "$home/target-away" "$home/reconstructed.ravel"
+"$binary" project restore-refs "$home/reconstructed.ravel" --into "$home/restore" >/dev/null
+verified="$("$binary" --json --at "$home/restore" project doctor --all-refs --deep)"
+test "$(json_path verification.refs.main <<<"$verified")" = "$snapshot"
+test "$(json_path verification.refs.old <<<"$verified")" = "$baseline"
+"$binary" --at "$home/restore" project workspace create restored --from main >/dev/null
 "$binary" --at "$home/restore" project workspace materialize restored --into "$home/files" >/dev/null
 cat "$home/files/app/page" "$home/files/assets/footer" >"$home/recovered"
 cmp "$home/expected" "$home/recovered"
-printf 'Verified Project %s: pinned Run %s, static generation %s, coherent rollout %s, deep independent restore.\n' "$snapshot" "$run" "$generation" "$coherent"
+printf 'Verified Project %s: protected Run %s, watched Run %s, static generation %s, coherent rollout %s, exact thin-backup restore.\n' "$snapshot" "$run" "$watched" "$generation" "$coherent"
