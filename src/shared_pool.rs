@@ -65,10 +65,10 @@ pub struct PackedPoolAudit {
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Binding {
+pub(crate) struct Binding {
     schema: u8,
-    id: Uuid,
-    path: PathBuf,
+    pub(crate) id: Uuid,
+    pub(crate) path: PathBuf,
 }
 
 impl SharedPool {
@@ -360,19 +360,30 @@ impl SharedPool {
             .map_err(io::Error::other)?,
         )
     }
-    pub(crate) fn binding(metadata: &Path, owner: &Path) -> io::Result<Option<Self>> {
-        let path = metadata.join(BINDING);
-        match fs::symlink_metadata(&path) {
-            Ok(meta) if meta.is_file() => {}
+    pub(crate) fn observed_binding(metadata: &Path) -> io::Result<Option<(Binding, Vec<u8>)>> {
+        let directory = Dir::open_ambient_dir(metadata, ambient_authority())?;
+        let mut options = OpenOptions::new();
+        options.read(true).follow(FollowSymlinks::No);
+        #[cfg(unix)]
+        options.custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32);
+        let existing = match directory.open_with(BINDING, &options) {
+            Ok(file) if file.metadata()?.is_file() => file,
             Ok(_) => return Err(invalid("shared pool binding is not an ordinary file")),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(e),
-        }
-        let bytes = read_bounded(File::open(path)?, 8192)?;
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let bytes = read_bounded(existing, 8192)?;
         let binding: Binding = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
         if binding.schema != 1 || !binding.path.is_absolute() {
             return Err(invalid("invalid shared pool binding"));
         }
+        Ok(Some((binding, bytes)))
+    }
+
+    pub(crate) fn binding(metadata: &Path, owner: &Path) -> io::Result<Option<Self>> {
+        let Some((binding, _)) = Self::observed_binding(metadata)? else {
+            return Ok(None);
+        };
         let pool = Self::open(&binding.path)?;
         pool.require_independent(owner)?;
         if pool.id != binding.id || pool.root != binding.path {
@@ -380,6 +391,35 @@ impl SharedPool {
         }
         Ok(Some(pool))
     }
+
+    pub(crate) fn replace_binding(&self, metadata: &Path, expected: &[u8]) -> io::Result<()> {
+        use std::io::Write;
+        let bytes = serde_json::to_vec(&Binding {
+            schema: 1,
+            id: self.id,
+            path: self.root.clone(),
+        })
+        .map_err(io::Error::other)?;
+        let mut file = tempfile::NamedTempFile::new_in(metadata)?;
+        file.write_all(&bytes)?;
+        file.as_file().sync_all()?;
+        let (_, current) = Self::observed_binding(metadata)?
+            .ok_or_else(|| invalid("shared binding disappeared during relocation"))?;
+        if current != expected {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "shared binding changed during validation",
+            ));
+        }
+        relocation_cut("before-pointer");
+        file.persist(metadata.join(BINDING))
+            .map_err(|error| error.error)?;
+        relocation_cut("after-pointer");
+        #[cfg(unix)]
+        File::open(metadata)?.sync_all()?;
+        Ok(())
+    }
+
     pub(crate) fn require_independent(&self, owner: &Path) -> io::Result<()> {
         if self.root.starts_with(owner) || owner.starts_with(&self.root) {
             return Err(invalid(
@@ -453,6 +493,13 @@ fn member_path(path: &Path) -> io::Result<&str> {
     path.to_str()
         .ok_or_else(|| invalid("shared pool bindings require a portable absolute local path"))
 }
+fn relocation_cut(_phase: &str) {
+    #[cfg(test)]
+    if std::env::var("RAVEL_TEST_POOL_REBIND_CUT").ok().as_deref() == Some(_phase) {
+        std::process::exit(93);
+    }
+}
+
 #[cfg(unix)]
 fn nonempty_parent(into: &Path) -> &Path {
     into.parent()
@@ -502,6 +549,75 @@ mod audit_names {
             "é".repeat(31),
         ] {
             assert_eq!(audit_object_id(0, &bad), None);
+        }
+    }
+}
+
+#[cfg(test)]
+mod relocation_tests {
+    use super::*;
+    use crate::format::Identity;
+    use std::process::Command;
+
+    #[test]
+    fn rebind_cut_child() {
+        let Some(repo) = std::env::var_os("RAVEL_TEST_POOL_REBIND_REPO") else {
+            return;
+        };
+        let moved = std::env::var_os("RAVEL_TEST_POOL_REBIND_MOVED").unwrap();
+        let id = std::env::var("RAVEL_TEST_POOL_REBIND_ID")
+            .unwrap()
+            .parse()
+            .unwrap();
+        Repository::rebind_shared_pool(Path::new(&repo), Path::new(&moved), id).unwrap();
+        panic!("expected a pool binding process cut");
+    }
+
+    #[test]
+    fn exact_rebinding_is_restartable_on_both_sides_of_its_atomic_pointer() {
+        for phase in ["before-pointer", "after-pointer"] {
+            let t = tempfile::tempdir().unwrap();
+            let old = t.path().join("before");
+            let moved = t.path().join("after");
+            let member = t.path().join("member");
+            fs::create_dir(&member).unwrap();
+            let original = SharedPool::initialize(&old).unwrap();
+            let repo = Repository::initialize_shared(&member, &original).unwrap();
+            fs::write(member.join("tracked"), b"exact native Blob").unwrap();
+            repo.stage_files(vec!["tracked".parse().unwrap()]).unwrap();
+            let branch = "main".parse().unwrap();
+            let tip = repo
+                .commit_staged(
+                    &branch,
+                    Identity {
+                        name: b"A".to_vec(),
+                        email: b"a@example.test".to_vec(),
+                        seconds: 1,
+                        offset_minutes: 0,
+                    },
+                    b"original".to_vec(),
+                )
+                .unwrap();
+            fs::rename(&old, &moved).unwrap();
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "shared_pool::relocation_tests::rebind_cut_child"])
+                .env("RAVEL_TEST_POOL_REBIND_REPO", &member)
+                .env("RAVEL_TEST_POOL_REBIND_MOVED", &moved)
+                .env("RAVEL_TEST_POOL_REBIND_ID", original.id().to_string())
+                .env("RAVEL_TEST_POOL_REBIND_CUT", phase)
+                .status()
+                .unwrap();
+            assert_eq!(output.code(), Some(93), "{phase}");
+            assert_eq!(Repository::open(&member).is_ok(), phase == "after-pointer");
+            let result = Repository::rebind_shared_pool(&member, &moved, original.id()).unwrap();
+            assert_eq!(result.changed, phase == "before-pointer");
+            assert_eq!(result.verified_retained_objects, 3);
+            let reopened = Repository::open(&member).unwrap();
+            assert_eq!(reopened.read_branch(&branch).unwrap(), Some(tip));
+            assert_eq!(
+                fs::read(member.join("tracked")).unwrap(),
+                b"exact native Blob"
+            );
         }
     }
 }

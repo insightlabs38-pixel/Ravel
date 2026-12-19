@@ -165,3 +165,144 @@ fn shared_pool_inventory_never_counts_objects_through_filesystem_links() {
     symlink(t.path().join("unrelated"), objects).unwrap();
     assert!(pool.audit(false).is_err());
 }
+
+#[test]
+fn relocated_shared_pool_verifies_each_member_and_preserves_project_pins() {
+    use ravel::{
+        project::{ComponentSpec, Project},
+        snapshots::SnapshotSelector,
+    };
+    use std::collections::BTreeMap;
+
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path();
+    let pool = SharedPool::initialize(&root.join("old-pool")).unwrap();
+    let unrelated = SharedPool::initialize(&root.join("wrong-pool")).unwrap();
+    let one = root.join("first");
+    let two = root.join("second");
+    fs::create_dir(&one).unwrap();
+    fs::create_dir(&two).unwrap();
+    let a = Repository::initialize_shared(&one, &pool).unwrap();
+    let b = Repository::initialize_shared(&two, &pool).unwrap();
+    let branch = "main".parse().unwrap();
+    let bytes = b"preserve this immutable history";
+    for item in [&a, &b] {
+        fs::write(item.info().root.join("stable"), bytes).unwrap();
+        item.stage_files(vec!["stable".parse().unwrap()]).unwrap();
+        item.commit_staged(
+            &branch,
+            Identity {
+                name: b"Fixture".to_vec(),
+                email: b"fixture@example.test".to_vec(),
+                seconds: 1,
+                offset_minutes: 0,
+            },
+            b"first".to_vec(),
+        )
+        .unwrap();
+    }
+    let project_path = root.join("p");
+    fs::create_dir(&project_path).unwrap();
+    let p = Project::initialize(&project_path, "relocation").unwrap();
+    p.add_component(
+        &a,
+        ComponentSpec {
+            name: "source".into(),
+            mount: "source".into(),
+            role: "source".into(),
+            requires: vec![],
+        },
+    )
+    .unwrap();
+    let ready = p.prepare_snapshot(&branch, None, &BTreeMap::new()).unwrap();
+    let installed = p.resume_snapshot(ready.operation).unwrap();
+    fs::write(one.join("stable"), b"independent uncommitted working bytes").unwrap();
+    fs::write(one.join("staged"), b"must stay staged across relocation").unwrap();
+    a.stage_files(vec!["staged".parse().unwrap()]).unwrap();
+
+    let moved = root.join("new-pool");
+    fs::rename(pool.root(), &moved).unwrap();
+    let id = pool.id();
+    assert!(Repository::open(&one).is_err());
+    assert!(Repository::rebind_shared_pool(&one, unrelated.root(), id).is_err());
+    fs::create_dir(pool.root()).unwrap();
+    assert_eq!(
+        Repository::rebind_shared_pool(&one, &moved, id)
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::AlreadyExists
+    );
+    fs::remove_dir(pool.root()).unwrap();
+
+    let id_text = ravel::object::blob_id(bytes).to_string();
+    let missing = moved
+        .join("objects")
+        .join(&id_text[..2])
+        .join(&id_text[2..]);
+    let persisted = fs::read(&missing).unwrap();
+    fs::remove_file(&missing).unwrap();
+    assert!(Repository::rebind_shared_pool(&one, &moved, id).is_err());
+    assert!(Repository::open(&one).is_err());
+    fs::write(&missing, &persisted).unwrap();
+    let donor = root.join("alternate.pack");
+    let physical = ravel::pool::LoosePool::open(&moved).unwrap();
+    ravel::blob_pack::BlobPack::write(&physical, vec![blob_id(bytes)], &donor).unwrap();
+    physical.attach_blob_pack(&donor).unwrap();
+    fs::remove_file(&missing).unwrap();
+    let compatibility = Repository::rebind_shared_pool(&one, &moved, id).unwrap_err();
+    assert!(compatibility.to_string().contains("packed-only relocation"));
+    assert!(Repository::open(&one).is_err());
+    fs::write(&missing, persisted).unwrap();
+
+    let moved_a = Repository::rebind_shared_pool(&one, &moved, id).unwrap();
+    assert!(moved_a.changed);
+    assert_eq!(moved_a.repository, a.info().id);
+    assert_eq!(moved_a.pool, id);
+    assert!(moved_a.verified_retained_objects >= 4);
+    assert!(
+        !Repository::rebind_shared_pool(&one, &moved, id)
+            .unwrap()
+            .changed
+    );
+    assert!(Repository::open(&two).is_err());
+    let command = std::process::Command::new(env!("CARGO_BIN_EXE_ravel"))
+        .args(["--json", "--at"])
+        .arg(&two)
+        .args(["pool", "rebind"])
+        .arg(&moved)
+        .args(["--expect", &id.to_string()])
+        .output()
+        .unwrap();
+    assert!(
+        command.status.success(),
+        "{}",
+        String::from_utf8_lossy(&command.stderr)
+    );
+    let receipt: serde_json::Value = serde_json::from_slice(&command.stdout).unwrap();
+    assert_eq!(receipt["rebinding"]["repository"], b.info().id.to_string());
+    assert_eq!(receipt["rebinding"]["pool"], id.to_string());
+    assert_eq!(receipt["rebinding"]["changed"], true);
+    let a_after = Repository::open(&one).unwrap();
+    assert_eq!(a_after.verify(true).unwrap().staged, 1);
+    assert_eq!(
+        a_after.read_branch(&branch).unwrap(),
+        a.read_branch(&branch).unwrap()
+    );
+    assert_eq!(
+        fs::read(one.join("stable")).unwrap(),
+        b"independent uncommitted working bytes"
+    );
+    assert_eq!(p.snapshot_ref(&branch).unwrap(), Some(installed.id));
+    let materialized = root.join("snapshot");
+    p.materialize_snapshot(&SnapshotSelector::Id(installed.id), &materialized)
+        .unwrap();
+    assert_eq!(fs::read(materialized.join("source/stable")).unwrap(), bytes);
+    assert_eq!(
+        SharedPool::open(&moved)
+            .unwrap()
+            .audit(true)
+            .unwrap()
+            .observed,
+        2
+    );
+}

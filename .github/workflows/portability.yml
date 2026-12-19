@@ -18,6 +18,8 @@ on:
       - 'src/deployment_events.rs'
       - 'src/pack_catalog.rs'
       - 'tests/live_pack.rs'
+      - 'src/shared_pool.rs'
+      - 'tests/shared_pool.rs'
       - 'tests/merge_portable.rs'
   workflow_dispatch:
 permissions:

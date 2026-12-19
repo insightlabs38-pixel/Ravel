@@ -1,9 +1,9 @@
 use clap::Subcommand;
-use ravel::shared_pool::SharedPool;
+use ravel::{repository::Repository, shared_pool::SharedPool};
 use serde_json::json;
 use std::{
     io::{self, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
 
 #[derive(Subcommand)]
@@ -12,6 +12,12 @@ pub(super) enum PoolCommand {
     Init { path: PathBuf },
     /// List repository enrollments without changing any objects or refs.
     Status { path: PathBuf },
+    /// Rebind the selected repository to its same relocated shared pool; never removes storage.
+    Rebind {
+        path: PathBuf,
+        #[arg(long)]
+        expect: uuid::Uuid,
+    },
     /// Inspect physical storage and observed roots, without reclaiming objects.
     Audit {
         path: PathBuf,
@@ -20,6 +26,27 @@ pub(super) enum PoolCommand {
     },
 }
 pub(super) fn run(cli: &crate::Cli, command: &PoolCommand) -> io::Result<()> {
+    if let PoolCommand::Rebind { path, expect } = command {
+        let from = cli.at.as_deref().unwrap_or_else(|| Path::new("."));
+        let result = Repository::rebind_shared_pool(from, path, *expect)?;
+        let mut out = io::stdout().lock();
+        return if cli.json {
+            writeln!(out, "{}", json!({"schema":1,"rebinding":result}))
+        } else {
+            writeln!(
+                out,
+                "Verified pool {} at {} ({} retained objects; binding {}).",
+                result.pool,
+                result.path.display(),
+                result.verified_retained_objects,
+                if result.changed {
+                    "updated"
+                } else {
+                    "unchanged"
+                }
+            )
+        };
+    }
     if let PoolCommand::Audit { path, deep } = command {
         let audit = SharedPool::open(path)?.audit(*deep)?;
         let mut out = io::stdout().lock();
@@ -57,7 +84,7 @@ pub(super) fn run(cli: &crate::Cli, command: &PoolCommand) -> io::Result<()> {
     let pool = match command {
         PoolCommand::Init { path } => SharedPool::initialize(path)?,
         PoolCommand::Status { path } => SharedPool::open(path)?,
-        PoolCommand::Audit { .. } => unreachable!(),
+        PoolCommand::Audit { .. } | PoolCommand::Rebind { .. } => unreachable!(),
     };
     let members = pool.members()?;
     let mut out = io::stdout().lock();

@@ -24,6 +24,15 @@ pub struct RepositoryInfo {
     pub root: PathBuf,
 }
 
+#[derive(Debug, Serialize)]
+pub struct PoolRebinding {
+    pub repository: Uuid,
+    pub pool: Uuid,
+    pub path: PathBuf,
+    pub changed: bool,
+    pub verified_retained_objects: usize,
+}
+
 pub(crate) struct WorktreeLock(File);
 
 impl Drop for WorktreeLock {
@@ -233,7 +242,17 @@ impl Repository {
                 LoosePool::open_existing(&pool_dir)?,
             )
         };
-        let connection = database(&metadata, false)?;
+        Self::open_validated_root(root, &metadata, pool_id, pool, shared.as_ref())
+    }
+
+    fn open_validated_root(
+        root: PathBuf,
+        metadata: &Path,
+        pool_id: Uuid,
+        pool: LoosePool,
+        shared: Option<&SharedPool>,
+    ) -> io::Result<Self> {
+        let connection = database(metadata, false)?;
         let version: u32 = connection
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .map_err(sql_error)?;
@@ -241,10 +260,87 @@ impl Repository {
             return invalid("unknown SQLite repository schema version");
         }
         let info = load_info(&connection, root, pool_id)?;
-        if let Some(shared) = &shared {
+        if let Some(shared) = shared {
             shared.require_member(info.id, &info.root)?;
         }
         Ok(Self { info, pool })
+    }
+
+    /// Point an enrolled repository at the same verified pool after it moved.
+    /// Does not move, delete, or republish any objects, refs, or Project pins.
+    pub fn rebind_shared_pool(
+        root: &Path,
+        moved: &Path,
+        expected: Uuid,
+    ) -> io::Result<PoolRebinding> {
+        let root = fs::canonicalize(root)?;
+        let metadata = root.join(".ravel");
+        if !fs::symlink_metadata(&metadata)?.is_dir()
+            || read_small(&metadata.join("READY"))? != READY
+        {
+            return invalid("pool rebinding needs an ordinary ready repository root");
+        }
+        let Some((old, captured)) = SharedPool::observed_binding(&metadata)? else {
+            return invalid("repository has no shared pool binding");
+        };
+        let new = SharedPool::open(moved)?;
+        new.require_independent(&root)?;
+        let root_handle =
+            cap_std::fs::Dir::open_ambient_dir(new.root(), cap_std::ambient_authority())?;
+        let verified_location = pool_directory_identity(&root_handle)?;
+        if old.id != expected || new.id() != expected {
+            return invalid("relocated pool does not match the exact registered pool identity");
+        }
+        let changed = old.path != new.root();
+        if changed {
+            prior_pool_must_be_unavailable(&old.path)?;
+        }
+        let candidate =
+            Self::open_validated_root(root, &metadata, new.id(), new.objects()?, Some(&new))?;
+        let _worktree = candidate.lock_worktree(true)?;
+        let Some((_, current)) = SharedPool::observed_binding(&metadata)? else {
+            return invalid("shared pool binding disappeared while acquiring relocation lock");
+        };
+        if current != captured {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "shared pool binding changed while acquiring relocation lock",
+            ));
+        }
+        let db = database(&metadata, false)?;
+        crate::journal::ensure_idle(&db)?;
+        let retained = candidate.retained_object_ids(true)?;
+        // Rebinding changes a pathname, not the storage format floor. An
+        // older reader must not inherit packed-only refs through this route.
+        for id in &retained {
+            if !candidate.pool().contains_record(*id)? {
+                return invalid(
+                    "relocated pool lacks a retained loose object; packed-only relocation is not enabled",
+                );
+            }
+        }
+        let verified_retained_objects = retained.len();
+        let current_location =
+            cap_std::fs::Dir::open_ambient_dir(new.root(), cap_std::ambient_authority())?;
+        if pool_directory_identity(&current_location)? != verified_location {
+            return invalid("relocated pool directory changed during verification");
+        }
+        if changed {
+            prior_pool_must_be_unavailable(&old.path)?;
+            let current_pool = SharedPool::open(new.root())?;
+            if current_pool.id() != expected || current_pool.root() != new.root() {
+                return invalid("relocated pool marker changed during verification");
+            }
+            current_pool.require_member(candidate.info.id, &candidate.info.root)?;
+            current_pool.replace_binding(&metadata, &captured)?;
+        }
+        Ok(PoolRebinding {
+            repository: candidate.info.id,
+            pool: expected,
+            path: new.root().to_path_buf(),
+            changed,
+            verified_retained_objects,
+        })
     }
 
     pub fn info(&self) -> &RepositoryInfo {
@@ -269,6 +365,23 @@ impl Repository {
 
     pub fn pool(&self) -> &LoosePool {
         &self.pool
+    }
+}
+
+fn pool_directory_identity(directory: &cap_std::fs::Dir) -> io::Result<(u64, u64)> {
+    use cap_fs_ext::MetadataExt;
+    let metadata = directory.dir_metadata()?;
+    Ok((metadata.dev(), metadata.ino()))
+}
+
+fn prior_pool_must_be_unavailable(prior: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(prior) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Ok(_) => Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "old shared pool path still exists; refusing a split binding",
+        )),
+        Err(error) => Err(error),
     }
 }
 
