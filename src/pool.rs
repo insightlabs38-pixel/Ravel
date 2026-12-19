@@ -63,6 +63,23 @@ impl RecordPopulation<'_> {
             .put_blob_with_id(source, len, Some(expected), &mut self.publication)
     }
 
+    pub(crate) fn store_imported_blob(
+        &mut self,
+        source: impl Read,
+        len: u64,
+    ) -> io::Result<ObjectId> {
+        self.pool
+            .put_blob_with_id(source, len, None, &mut self.publication)
+    }
+
+    pub(crate) fn store_imported_metadata(
+        &mut self,
+        object: &MetadataObject,
+    ) -> io::Result<ObjectId> {
+        self.pool
+            .put_metadata_with_id(object, None, &mut self.publication)
+    }
+
     pub(crate) fn put_metadata(
         &mut self,
         object: &MetadataObject,
@@ -97,7 +114,7 @@ impl LoosePool {
         }
     }
 
-    /// Only for an independent pool beneath a not-ready, locked restore member.
+    /// Only for an independent pool beneath a not-ready, locked repository.
     /// Every payload remains individually synced; only directory barriers are
     /// grouped. No usable repository or refs may be published on failure.
     pub(crate) fn populate_provisional<T>(

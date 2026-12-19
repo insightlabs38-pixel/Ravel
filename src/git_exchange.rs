@@ -113,49 +113,67 @@ fn import_selection(
     selected: Option<&BranchName>,
     limits: ImportLimits,
 ) -> io::Result<(GitImport, SourceRefs)> {
+    import_selection_with(source, into, selected, limits, || {})
+}
+
+fn import_selection_with(
+    source: &Path,
+    into: &Path,
+    selected: Option<&BranchName>,
+    limits: ImportLimits,
+    before_ready: impl FnOnce(),
+) -> io::Result<(GitImport, SourceRefs)> {
     let mut source = open_local(source)?;
     source.object_cache_size(8 << 20);
     let (refs, excluded) = select_refs(read_source_refs(&source)?, selected)?;
-    // Destination must be new. An error after allocation leaves no published
-    // imported refs; isolated partial files are not deleted behind the caller.
+    // Git translation may leave isolated verified objects on failure, but
+    // the destination itself never becomes ready before its exact ref set.
     fs::create_dir(into)?;
-    let local = Repository::initialize(into)?;
-    let mut reader = ImportReader {
-        git: &source,
-        local: &local,
-        map: HashMap::new(),
-        limits,
-        bytes: 0,
-    };
-    for &commit in refs.branch.values() {
-        reader.translate(commit, GitKind::Commit)?;
-    }
-    for (name, &tag) in &refs.tag {
-        let kind = source.find_header(tag).map_err(git_err)?.kind();
-        if !matches!(kind, GitKind::Commit | GitKind::Tag) {
-            return Err(invalid("tag target is not a commit or annotation"));
-        }
-        let native = reader.translate(tag, kind)?;
-        if kind == GitKind::Tag {
-            match local.pool().get_metadata(native.id, Kind::Tag)? {
-                MetadataObject::Tag(value) if value.name == name.as_bytes() => (),
-                _ => return Err(invalid("tag ref name differs from its annotation")),
+    let mut mapped_objects = 0;
+    Repository::initialize_git_import(into, |local| {
+        let map = local.pool().populate_provisional(|pool| {
+            let mut reader = ImportReader {
+                git: &source,
+                pool,
+                map: HashMap::new(),
+                limits,
+                bytes: 0,
+            };
+            for &commit in refs.branch.values() {
+                reader.translate(commit, GitKind::Commit)?;
             }
+            for (name, &tag) in &refs.tag {
+                let kind = source.find_header(tag).map_err(git_err)?.kind();
+                if !matches!(kind, GitKind::Commit | GitKind::Tag) {
+                    return Err(invalid("tag target is not a commit or annotation"));
+                }
+                let native = reader.translate(tag, kind)?;
+                if kind == GitKind::Tag {
+                    match local.pool().get_metadata(native.id, Kind::Tag)? {
+                        MetadataObject::Tag(value) if value.name == name.as_bytes() => (),
+                        _ => return Err(invalid("tag ref name differs from its annotation")),
+                    }
+                }
+            }
+            Ok(reader.map)
+        })?;
+        if select_refs(read_source_refs(&source)?, selected)?.0 != refs {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "Git refs changed during import; no refs were installed",
+            ));
         }
-    }
-    if select_refs(read_source_refs(&source)?, selected)?.0 != refs {
-        return Err(io::Error::new(
-            io::ErrorKind::WouldBlock,
-            "Git refs changed during import; no refs were installed",
-        ));
-    }
-    publish_import(&local, &refs, &reader.map)?;
+        publish_fresh_import(local, &refs, &map)?;
+        mapped_objects = map.len();
+        before_ready();
+        Ok(())
+    })?;
     let report = GitImport {
         algorithm: "sha1",
         head: refs.head.as_str().to_owned(),
         branches: refs.branch.len(),
         tags: refs.tag.len(),
-        mapped_objects: reader.map.len(),
+        mapped_objects,
         ignored_refs: refs.ignored,
         excluded_local_refs: excluded,
         worktree_materialized: false,
@@ -366,15 +384,15 @@ fn insert_ref(
     Ok(())
 }
 
-struct ImportReader<'a> {
+struct ImportReader<'a, 'pool> {
     git: &'a gix::Repository,
-    local: &'a Repository,
+    pool: &'a mut crate::pool::RecordPopulation<'pool>,
     map: HashMap<GitId, Imported>,
     limits: ImportLimits,
     bytes: u64,
 }
 
-impl ImportReader<'_> {
+impl ImportReader<'_, '_> {
     fn translate(&mut self, start: GitId, kind: GitKind) -> io::Result<Imported> {
         let mut pending = vec![(start, kind, false)];
         let mut active = HashSet::new();
@@ -400,9 +418,8 @@ impl ImportReader<'_> {
             }
             if expected == GitKind::Blob {
                 let native = self
-                    .local
-                    .pool()
-                    .put_blob(raw.data.as_slice(), raw.data.len() as u64)?;
+                    .pool
+                    .store_imported_blob(raw.data.as_slice(), raw.data.len() as u64)?;
                 self.map.insert(
                     id,
                     Imported {
@@ -453,7 +470,7 @@ impl ImportReader<'_> {
             .ok_or_else(|| invalid("missing translated Git dependency"))
     }
 
-    fn finalize(&self, raw: gix::Object<'_>) -> io::Result<ObjectId> {
+    fn finalize(&mut self, raw: gix::Object<'_>) -> io::Result<ObjectId> {
         let item = match raw.kind {
             GitKind::Commit => {
                 let object = raw.try_into_commit().map_err(git_err)?;
@@ -549,7 +566,7 @@ impl ImportReader<'_> {
             }
             GitKind::Blob => return Err(invalid("unexpected Blob in metadata conversion")),
         };
-        self.local.pool().put_metadata(&item)
+        self.pool.store_imported_metadata(&item)
     }
 }
 
@@ -620,7 +637,8 @@ fn read_git_object(
     Ok(object)
 }
 
-fn publish_import(
+// The still-unready initialization holds the exclusive worktree lock here.
+fn publish_fresh_import(
     repo: &Repository,
     refs: &SourceRefs,
     map: &HashMap<GitId, Imported>,
@@ -633,7 +651,6 @@ fn publish_import(
         roots.push((imported.kind, imported.id));
     }
     crate::verify::walk(repo, roots, true)?;
-    let _lock = repo.lock_worktree(true)?;
     let mut db = database(&repo.info().root.join(".ravel"), false)?;
     let tx = db
         .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -1262,5 +1279,88 @@ mod preflight_tests {
         assert_eq!(checked.selection.head, "main");
         assert_eq!(checked.verified_native_objects.blobs, 1);
         assert_eq!(fs::read_dir(&scratch).unwrap().count(), 0);
+    }
+}
+
+#[cfg(test)]
+mod unpublished_import_tests {
+    use super::*;
+    use std::process::Command;
+
+    #[test]
+    fn import_ready_cut_child() {
+        let Some(source) = std::env::var_os("RAVEL_GIT_IMPORT_SOURCE") else {
+            return;
+        };
+        let into = std::env::var_os("RAVEL_GIT_IMPORT_DESTINATION").unwrap();
+        import_selection_with(
+            Path::new(&source),
+            Path::new(&into),
+            None,
+            NORMAL_IMPORT,
+            || {
+                std::process::exit(79);
+            },
+        )
+        .unwrap();
+        panic!("Git import did not reach the pre-ready transaction boundary");
+    }
+
+    #[test]
+    fn imported_refs_are_not_openable_or_promotable_across_a_readiness_cut() {
+        let t = tempfile::tempdir().unwrap();
+        let native = t.path().join("native");
+        fs::create_dir(&native).unwrap();
+        let repo = Repository::initialize(&native).unwrap();
+        fs::write(native.join("src"), b"verified history\n").unwrap();
+        repo.stage_files(vec!["src".parse().unwrap()]).unwrap();
+        let main = "main".parse().unwrap();
+        let tip = repo
+            .commit_staged(
+                &main,
+                Identity {
+                    name: b"Import Cut".to_vec(),
+                    email: b"fixture@example.test".to_vec(),
+                    seconds: 100,
+                    offset_minutes: 0,
+                },
+                b"exact import fixture".to_vec(),
+            )
+            .unwrap();
+        let git = t.path().join("bare.git");
+        export(&repo, &git).unwrap();
+        let unready = t.path().join("interrupted");
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "git_exchange::unpublished_import_tests::import_ready_cut_child",
+            ])
+            .env("RAVEL_GIT_IMPORT_SOURCE", &git)
+            .env("RAVEL_GIT_IMPORT_DESTINATION", &unready)
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(79));
+        let db = database(&unready.join(".ravel"), false).unwrap();
+        assert!(
+            db.query_row("SELECT EXISTS(SELECT 1 FROM refs)", [], |row| row
+                .get::<_, bool>(0))
+                .unwrap()
+        );
+        assert!(Repository::open(&unready).is_err());
+        assert!(Repository::initialize(&unready).is_err());
+        assert!(!unready.join(".ravel/READY").exists());
+
+        let retry = t.path().join("retry");
+        let result = import(&git, &retry).unwrap();
+        assert_eq!(result.branches, 1);
+        let imported = Repository::open(&retry).unwrap();
+        assert_eq!(imported.read_branch(&main).unwrap(), Some(tip));
+        imported.verify(true).unwrap();
+        let exported = t.path().join("roundtrip.git");
+        export(&imported, &exported).unwrap();
+        assert!(
+            read_source_refs(&open_local(&git).unwrap()).unwrap()
+                == read_source_refs(&open_local(&exported).unwrap()).unwrap()
+        );
     }
 }

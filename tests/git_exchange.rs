@@ -260,8 +260,19 @@ fn incompatible_git_history_never_installs_native_refs() {
     git(&from, &["commit", "-m", "gitlink"]);
     let into = temp.path().join("no-gitlinks");
     assert!(ravel::git_exchange::import(&from, &into).is_err());
-    let repo = Repository::open(&into).unwrap();
-    assert!(repo.branches().unwrap().is_empty());
+    assert!(Repository::open(&into).is_err());
+    assert!(Repository::initialize(&into).is_err());
+    assert!(!into.join(".ravel/READY").exists());
+    let db = rusqlite::Connection::open_with_flags(
+        into.join(".ravel/state.sqlite"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM refs", [], |row| row.get::<_, u64>(0))
+            .unwrap(),
+        0
+    );
 }
 
 #[test]

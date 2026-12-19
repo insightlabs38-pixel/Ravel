@@ -55,7 +55,16 @@ impl Repository {
         restored: Uuid,
         populate: impl FnOnce(&Self) -> io::Result<()>,
     ) -> io::Result<Self> {
-        Self::initialize_at_with(root, Some(restored), None, populate)
+        Self::initialize_at_with(root, Some(restored), None, false, populate)
+    }
+
+    /// Initialize a new private Git migration destination without exposing it
+    /// or allowing ordinary init to resume it if translation is interrupted.
+    pub(crate) fn initialize_git_import(
+        root: &Path,
+        populate: impl FnOnce(&Self) -> io::Result<()>,
+    ) -> io::Result<Self> {
+        Self::initialize_at_with(root, None, None, true, populate)
     }
 
     fn initialize_at(
@@ -63,12 +72,13 @@ impl Repository {
         restored: Option<Uuid>,
         requested: Option<&SharedPool>,
     ) -> io::Result<Self> {
-        Self::initialize_at_with(root, restored, requested, |_| Ok(()))
+        Self::initialize_at_with(root, restored, requested, false, |_| Ok(()))
     }
     fn initialize_at_with(
         root: &Path,
         restored: Option<Uuid>,
         requested: Option<&SharedPool>,
+        git_import: bool,
         before_ready: impl FnOnce(&Self) -> io::Result<()>,
     ) -> io::Result<Self> {
         let root = fs::canonicalize(root)?;
@@ -108,6 +118,17 @@ impl Repository {
                 io::ErrorKind::AlreadyExists,
                 "repository already initialized",
             ));
+        }
+        let import_guard = metadata.join("GIT_IMPORT");
+        match fs::symlink_metadata(&import_guard) {
+            Ok(_) => return invalid("incomplete Git import; retry into a new directory"),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+            Err(error) => return Err(error),
+        }
+        if git_import {
+            // Leave the durable guard in place. Without READY even an ordinary
+            // init must not expose the intermediate mapped objects or refs.
+            publish_new(&import_guard, b"Ravel Git import v1\n")?;
         }
         let pool_dir = metadata.join("pool");
         let bound = SharedPool::binding(&metadata, &root)?;
@@ -367,7 +388,7 @@ mod shared_initialization_tests {
         };
         let pool_path = std::env::var_os("RAVEL_SHARED_CUT_POOL").unwrap();
         let pool = SharedPool::open(Path::new(&pool_path)).unwrap();
-        Repository::initialize_at_with(Path::new(&root), None, Some(&pool), |_| {
+        Repository::initialize_at_with(Path::new(&root), None, Some(&pool), false, |_| {
             std::process::exit(74);
         })
         .unwrap();
