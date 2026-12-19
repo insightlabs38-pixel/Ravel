@@ -720,6 +720,14 @@ mod transfer_interruption_tests {
         assert_eq!(fs::read(visible.join("path")).unwrap(), content);
         let root_text = root.to_string();
         let group = visible.join(".ravel/pool/objects/metadata-v1.pack");
+        let observation = packed.pool().observe_bound_storage().unwrap();
+        let metadata = observation.grouped_metadata.unwrap();
+        assert_eq!(metadata.records, 514);
+        assert_eq!(metadata.file_bytes, fs::metadata(&group).unwrap().len());
+        assert_eq!(observation.loose.ordinary_files, 0);
+        assert_eq!(observation.loose.other_entries, 0);
+        assert_eq!(observation.blob_packs.unwrap().distinct_blobs, 1);
+
         assert!(
             !visible
                 .join(".ravel/pool/objects")
@@ -743,6 +751,10 @@ mod transfer_interruption_tests {
         drop(packed);
         let packed = Repository::open(&visible).unwrap();
         assert_eq!(packed.verify(true).unwrap().objects.commits, 514);
+        let observation = packed.pool().observe_bound_storage().unwrap();
+        assert_eq!(observation.loose.ordinary_files, 3);
+        assert_eq!(observation.grouped_metadata.unwrap().records, 514);
+
         let remote2 = LocalRemote::initialize(&t.path().join("second-remote")).unwrap();
         remote2
             .push(&packed, &Revision::Commit(updated), &main, None)

@@ -78,6 +78,9 @@ enum LocalCommand {
         /// Report recorded CI and deployment state without starting or probing anything.
         #[arg(long, conflicts_with = "deep")]
         runtime: bool,
+        /// Observe physical loose files and both packed formats in the bound pool.
+        #[arg(long, conflicts_with = "runtime")]
+        storage: bool,
     },
     /// Initialize a native repository in an existing directory.
     Init {
@@ -560,11 +563,12 @@ fn main() -> ExitCode {
         Command::Local(LocalCommand::Init { pool }) => init(&cli, pool.as_deref()),
         Command::Local(LocalCommand::Pool { command }) => cli_pool::run(&cli, command),
         Command::Local(LocalCommand::Pack { command }) => cli_pack::run(&cli, command),
-        Command::Local(LocalCommand::Verify { deep })
-        | Command::Local(LocalCommand::Doctor {
+        Command::Local(LocalCommand::Verify { deep }) => verify(&cli, *deep, false),
+        Command::Local(LocalCommand::Doctor {
             deep,
             runtime: false,
-        }) => verify(&cli, *deep),
+            storage,
+        }) => verify(&cli, *deep, *storage),
         Command::Local(LocalCommand::Doctor { runtime: true, .. }) => {
             repository_at(&cli).and_then(|repo| runtime_doctor(&cli, &repo.info().root, false))
         }
@@ -938,21 +942,27 @@ fn runtime_doctor(cli: &Cli, root: &std::path::Path, project: bool) -> io::Resul
     writeln!(out, "This is recorded state, not a live health probe.")
 }
 
-fn verify(cli: &Cli, deep: bool) -> io::Result<()> {
+fn verify(cli: &Cli, deep: bool, storage: bool) -> io::Result<()> {
     let repo = repository_at(cli)?;
     let report = repo.verify(deep)?;
+    let storage = storage
+        .then(|| repo.pool().observe_bound_storage())
+        .transpose()?;
     let mut out = io::stdout().lock();
     if cli.json {
         #[derive(Serialize)]
         struct Report {
             schema: u8,
             verification: ravel::verify::Verification,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            storage: Option<ravel::pool::BoundStorageObservation>,
         }
         serde_json::to_writer(
             &mut out,
             &Report {
                 schema: 1,
                 verification: report,
+                storage,
             },
         )
         .map_err(io::Error::other)?;
@@ -972,6 +982,37 @@ fn verify(cli: &Cli, deep: bool) -> io::Result<()> {
         report.objects.tags,
         report.active_branch
     )?;
+    if let Some(observed) = storage {
+        writeln!(out, "Bound pool observation, not a reclamation plan:")?;
+        writeln!(
+            out,
+            "  Loose: {} files, {} bytes; {} other entries",
+            observed.loose.ordinary_files, observed.loose.file_bytes, observed.loose.other_entries
+        )?;
+        if let Some(bytes) = observed.loose.allocated_bytes {
+            writeln!(out, "  Loose file allocation: {bytes} bytes")?;
+        }
+        if let Some(packs) = observed.blob_packs {
+            writeln!(
+                out,
+                "  Committed Blob packs: {} files, {} bytes and {} catalog bytes",
+                packs.committed_files, packs.committed_pack_file_bytes, packs.catalog_file_bytes
+            )?;
+            if let Some(bytes) = packs.allocated_committed_and_catalog_bytes {
+                writeln!(out, "  Blob pack and catalog allocation: {bytes} bytes")?;
+            }
+        }
+        if let Some(group) = observed.grouped_metadata {
+            writeln!(
+                out,
+                "  Grouped metadata: {} records, {} bytes",
+                group.records, group.file_bytes
+            )?;
+            if let Some(bytes) = group.allocated_bytes {
+                writeln!(out, "  Grouped metadata allocation: {bytes} bytes")?;
+            }
+        }
+    }
     if let Some(operation) = report.pending_worktree {
         writeln!(
             out,

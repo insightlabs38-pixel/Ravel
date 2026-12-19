@@ -1304,3 +1304,8 @@ mod temporary_bank_tests {
         assert!(target.verify_blob(wrong_id).is_err());
     }
 }
+
+mod storage_report;
+pub use storage_report::{
+    BoundStorageObservation, GroupedMetadataObservation, LooseStorageObservation,
+};

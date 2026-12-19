@@ -43,6 +43,7 @@ pub(super) struct MetadataPack {
     #[cfg(not(unix))]
     file: std::sync::Mutex<File>,
     entries: Vec<Entry>,
+    declared_bytes: u64,
 }
 
 impl MetadataPack {
@@ -100,6 +101,33 @@ impl MetadataPack {
             #[cfg(not(unix))]
             file: std::sync::Mutex::new(file),
             entries,
+            declared_bytes: expected.bytes,
+        })
+    }
+
+    pub(super) fn observe(&self) -> io::Result<super::GroupedMetadataObservation> {
+        #[cfg(unix)]
+        let meta = self.file.metadata()?;
+        #[cfg(not(unix))]
+        let meta = self
+            .file
+            .lock()
+            .map_err(|_| io::Error::other("metadata file lock poisoned"))?
+            .metadata()?;
+        if meta.len() != self.declared_bytes {
+            return invalid("grouped metadata changed its declared length");
+        }
+        #[cfg(unix)]
+        let allocated_bytes = {
+            use std::os::unix::fs::MetadataExt;
+            meta.blocks().checked_mul(512)
+        };
+        #[cfg(not(unix))]
+        let allocated_bytes = None;
+        Ok(super::GroupedMetadataObservation {
+            records: self.entries.len(),
+            file_bytes: meta.len(),
+            allocated_bytes,
         })
     }
 
