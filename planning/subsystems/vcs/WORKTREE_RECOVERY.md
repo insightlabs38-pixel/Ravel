@@ -118,3 +118,8 @@ siblings. It checks the native switch for Linux/macOS and the refusal
 on Windows, then verifies the fresh export against the intended exact
 tip. The Windows branch of this fixture is not itself authority to
 enable any new in-place transition.
+
+The [native Windows portability job](https://github.com/insightlabs38-pixel/Ravel/actions/runs/50526483192/job/155903163956)
+ran this exact case successfully in both directions. The original checkout
+retained its files, active branch and refs; the fresh directory held the
+intended target. Linux x86-64/ARM64 and macOS passed the same checkpoint.

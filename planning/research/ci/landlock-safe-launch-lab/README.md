@@ -34,3 +34,10 @@ verified filesystem enforcement across the static child launch. It
 predates the optional TCP case. On the development runner both roles
 refused before launching an exercise child; the selected filesystem
 rights remain unavailable there.
+
+The [native two-policy run](https://github.com/insightlabs38-pixel/Ravel/actions/runs/50527151101/job/155905239145)
+passed both safe static launches on ABI 8. The second run confirmed the
+TCP bind and connect denials with the parent's known working listener.
+That result does not imply isolation for any protocol not tested here,
+does not install a runtime provider and does not replace the qualified
+OCI path.
