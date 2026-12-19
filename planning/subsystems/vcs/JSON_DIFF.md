@@ -55,3 +55,12 @@ unchanged until explicit continuation, which installed the exact merged
 JSON with the expected ordered parents and passed deep verification.
 [Receipt](../../research/vcs/KEYED_JSON_INSERT_WHISPER.json).
 Reproduce with `python3 scripts/keyed-json-insert-holdout.py OLD NEW EXACT_CMakePresets.json SCRATCH`.
+
+The existing-order path also matched 192 CLI outputs on the pinned 35-row
+preset and a separate 4,096-row fixture. On the latter, keyed-plan median
+CPU was 21.98 → 21.76 ms and, with order reversed, 26.08 → 25.62 ms.
+The ordinary atomic-array control changed direction between acquisitions,
+so it does not establish a speed claim or a regression. [First](../../research/vcs/KEYED_JSON_EXISTING_ORDER.csv)
+and [reversed](../../research/vcs/KEYED_JSON_EXISTING_ORDER_REPEAT.csv)
+receipts; reproduce with
+`python3 scripts/keyed-json-stable-order-holdout.py OLD NEW EXACT_CMakePresets.json SCRATCH [--reverse]`.
