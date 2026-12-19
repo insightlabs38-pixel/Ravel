@@ -261,6 +261,20 @@ impl Project {
         collect_exchange::<true>(&tx, [id])
     }
 
+    /// Read both bisect refs and the exact ancestry from one catalog snapshot.
+    pub(crate) fn bisect_exchange_history(
+        &self,
+        good: &SnapshotSelector,
+        bad: &SnapshotSelector,
+    ) -> io::Result<(ObjectId, Vec<Snapshot>)> {
+        let mut c = self.connection()?;
+        let tx = c.transaction().map_err(sql_error)?;
+        let target = snapshot_selection_id(&tx, bad)?;
+        let (history, _, _) = collect_exchange::<true>(&tx, [target])?;
+        let from = resolve_snapshot(&tx, good)?.id;
+        Ok((from, history))
+    }
+
     pub(crate) fn exchange_ref_selection(&self) -> io::Result<(ExchangeRefs, ExchangeSelection)> {
         let mut c = self.connection()?;
         let tx = c.transaction().map_err(sql_error)?;

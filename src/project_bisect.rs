@@ -35,7 +35,36 @@ pub struct BisectObservation {
     pub inconclusive: Vec<Uuid>,
 }
 
+struct ProjectBisectRange {
+    snapshots: Vec<crate::snapshot_identity::Snapshot>,
+    positions: BTreeMap<String, usize>,
+}
+
 impl Project {
+    fn bisect_range(
+        &self,
+        good: &SnapshotSelector,
+        bad: &SnapshotSelector,
+    ) -> io::Result<ProjectBisectRange> {
+        let (from, mut history) = self.bisect_exchange_history(good, bad)?;
+        let start = history.iter().position(|s| s.id == from).ok_or_else(|| {
+            io::Error::other("Project bisect good bound is not an ancestor of the bad bound")
+        })?;
+        if start + 1 == history.len() {
+            return invalid("Project bisect needs distinct good and bad bounds");
+        }
+        let snapshots = history.split_off(start);
+        let positions = snapshots
+            .iter()
+            .enumerate()
+            .map(|(i, row)| (row.id.to_string(), i))
+            .collect();
+        Ok(ProjectBisectRange {
+            snapshots,
+            positions,
+        })
+    }
+
     pub fn bisect_evidence(
         &self,
         good: &SnapshotSelector,
@@ -43,25 +72,21 @@ impl Project {
         task: &str,
         ids: &[Uuid],
     ) -> io::Result<BisectReport> {
-        if !valid_name(task) || !(2..=256).contains(&ids.len()) {
-            return invalid("Project bisect needs a valid task and 2–256 explicit Run IDs");
-        }
-        let (history, _, _) = self.exchange_selection(bad)?;
-        let from = self.resolve_snapshot(good)?.id;
-        let start = history.iter().position(|s| s.id == from).ok_or_else(|| {
-            io::Error::other("Project bisect good bound is not an ancestor of the bad bound")
-        })?;
-        if start + 1 == history.len() {
-            return invalid("Project bisect needs distinct good and bad bounds");
-        }
-        let range = &history[start..];
-        let known: BTreeMap<_, _> = range
-            .iter()
-            .enumerate()
-            .map(|(i, s)| (s.id.to_string(), i))
-            .collect();
+        check_project_evidence(task, ids)?;
+        self.bisect_frozen_evidence(&self.bisect_range(good, bad)?, task, ids)
+    }
+
+    fn bisect_frozen_evidence(
+        &self,
+        frozen: &ProjectBisectRange,
+        task: &str,
+        ids: &[Uuid],
+    ) -> io::Result<BisectReport> {
+        let range = &frozen.snapshots;
+        // Continue to check actual Run evidence when it is used. Only the
+        // immutable Snapshot ancestry/manifest proof is frozen for this search.
         let evidence = read_evidence(&self.info().root.join(METADATA), task, ids, |run| {
-            let at = *known.get(&run.history).ok_or_else(|| {
+            let at = *frozen.positions.get(&run.history).ok_or_else(|| {
                 io::Error::other("bisect Run is outside the exact selected ancestry")
             })?;
             if range[at].content.to_string() != run.content {
@@ -107,6 +132,13 @@ impl Project {
             observations: ordered.into_values().collect(),
         })
     }
+}
+
+fn check_project_evidence(task: &str, ids: &[Uuid]) -> io::Result<()> {
+    if !valid_name(task) || !(2..=256).contains(&ids.len()) {
+        return invalid("Project bisect needs a valid task and 2–256 explicit Run IDs");
+    }
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -159,12 +191,12 @@ impl Project {
         {
             return invalid("Project bisect needs a 1–12 Run budget within the 256-evidence limit");
         }
-        // Ref selectors may move after the first command. All later probes and
-        // reports use immutable IDs, including if a pipeline modifies other data.
-        let good = SnapshotSelector::Id(self.resolve_snapshot(good)?.id);
-        let bad = SnapshotSelector::Id(self.resolve_snapshot(bad)?.id);
+        check_project_evidence(task, prior)?;
+        // Both selectors and the checked ancestry belong to one native read
+        // transaction. Probes use only these frozen IDs even if refs move.
+        let range = self.bisect_range(good, bad)?;
         let mut evidence = prior.to_vec();
-        let mut report = self.bisect_evidence(&good, &bad, task, &evidence)?;
+        let mut report = self.bisect_frozen_evidence(&range, task, &evidence)?;
         if report.provider != spec.provider.name() {
             return invalid("bisect provider must match the explicit original Run evidence");
         }
@@ -196,7 +228,7 @@ impl Project {
             };
             fresh.push(run);
             evidence.push(run);
-            report = self.bisect_evidence(&good, &bad, task, &evidence)?;
+            report = self.bisect_frozen_evidence(&range, task, &evidence)?;
         };
         Ok(BisectProbes {
             report,

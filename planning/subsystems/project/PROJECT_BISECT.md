@@ -30,6 +30,33 @@ bisect session. A changed pipeline, missing definition, exhausted budget,
 or one remaining interval of only inconclusive observations is reported
 without silently falling back or rerunning that interval.
 
+### Frozen published endpoints
+
+Named Project endpoints and verified first-parent ancestry are captured in one
+catalog read. A budgeted search holds that exact window even if a named ref
+advances while a probe executes. A fresh invocation reads the new refs. Each
+step still reads and checks the exact Run receipts, provider, pipeline and
+configuration, and executes only the exact candidate's privately materialized
+inputs. This does not freeze or advance any live ref.
+
+Eight alternating optimized full-CLI pairs across 320 published Snapshots
+and two independently pinned repositories located the same adjacent boundary
+with eight actual fresh Runs per invocation. Median wall **203→163 ms** and
+process CPU **133→97 ms** improved in seven of eight pairs. The eight-Snapshot
+control ran three probes; timings were mixed and effectively flat at the
+medians. The fixture uses pinned ripgrep source files and a controlled
+regression, not a general CI performance claim. A separate native test
+advanced a branch during the first real Run and checked both the frozen and
+fresh-view behavior.
+[Raw paired evidence](../../research/project/BISECT_FROZEN_RESULTS.csv).
+Reproduce with
+`python3 scripts/project-bisect-frozen-holdout.py STOCK RAVEL RIPGREP_BARE SCRATCH --rounds 8`.
+
+Stock exact `caa50e3` optimized binary SHA-256
+`be5c907e27641e44c2e2c2b5b5af20c113538c72bfa87816d283aceef98bbabe`;
+source-stamped candidate SHA-256
+`1e0f576eb17b3d2b833d87fa1d742c6eb27b2b140f7cacfcbfdfb69c41dca120`.
+
 ## Standalone repositories
 
 ```sh
