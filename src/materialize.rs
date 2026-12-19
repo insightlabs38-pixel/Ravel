@@ -247,16 +247,6 @@ impl Repository {
         self.require_pending_git_import()?;
         let tree = crate::history::load_commit(self, commit)?.root;
         let manifest = Manifest::collect(self, tree, None)?;
-        #[cfg(not(unix))]
-        if manifest
-            .entries
-            .values()
-            .any(|(mode, _)| *mode == Mode::Executable)
-        {
-            return Err(invalid(
-                "this host cannot materialize the imported tree's executable modes",
-            ));
-        }
         write_materialized(
             commit,
             manifest,

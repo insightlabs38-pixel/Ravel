@@ -957,7 +957,10 @@ fn populated_migration(algorithm: &str) {
             .output()
             .unwrap();
         assert!(!failed.status.success(), "{failed:?}");
-        assert!(String::from_utf8_lossy(&failed.stderr).contains("executable modes"));
+        assert!(
+            String::from_utf8_lossy(&failed.stderr).contains("unqualified native file mode"),
+            "{failed:?}"
+        );
         #[cfg(windows)]
         assert!(!rejected.exists());
     }
