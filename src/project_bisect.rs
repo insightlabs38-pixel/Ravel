@@ -109,6 +109,105 @@ impl Project {
     }
 }
 
+#[cfg(unix)]
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub enum BisectProvider {
+    TrustedHost,
+    Docker,
+}
+
+#[cfg(unix)]
+pub struct BisectProbeSpec<'a> {
+    pub component: &'a str,
+    pub path: &'a crate::path::RepoPath,
+    pub provider: BisectProvider,
+    pub budget: u8,
+}
+
+#[cfg(unix)]
+#[derive(Debug, Serialize)]
+pub struct BisectProbes {
+    pub report: BisectReport,
+    pub runs: Vec<Uuid>,
+    pub stop: &'static str,
+}
+
+#[cfg(unix)]
+impl Project {
+    /// Probe published history only, after checked endpoint evidence and explicit
+    /// provider authorization. A caller resumes with the returned Run IDs.
+    pub fn bisect_probe(
+        &self,
+        good: &SnapshotSelector,
+        bad: &SnapshotSelector,
+        task: &str,
+        prior: &[Uuid],
+        spec: BisectProbeSpec<'_>,
+    ) -> io::Result<BisectProbes> {
+        if !(1..=12).contains(&spec.budget)
+            || prior.len().saturating_add(usize::from(spec.budget)) > 256
+        {
+            return invalid("Project bisect needs a 1–12 Run budget within the 256-evidence limit");
+        }
+        // Ref selectors may move after the first command. All later probes and
+        // reports use immutable IDs, including if a pipeline modifies other data.
+        let good = SnapshotSelector::Id(self.resolve_snapshot(good)?.id);
+        let bad = SnapshotSelector::Id(self.resolve_snapshot(bad)?.id);
+        let mut evidence = prior.to_vec();
+        let mut report = self.bisect_evidence(&good, &bad, task, &evidence)?;
+        let docker = spec.provider == BisectProvider::Docker;
+        let provider = if docker { "docker" } else { "trusted_host" };
+        if report.provider != provider {
+            return invalid("bisect provider must match the explicit original Run evidence");
+        }
+
+        let metadata = self.info().root.join(METADATA);
+        let mut fresh = Vec::new();
+        let stop = loop {
+            let Some(next) = report.next.as_deref() else {
+                break "no_next_probe";
+            };
+            if fresh.len() == usize::from(spec.budget) {
+                break "budget_reached";
+            }
+            if report.observations.iter().any(|seen| seen.snapshot == next) {
+                // The advisory tool can suggest a human retest, but never
+                // automatically repeat inconclusive work on the same Snapshot.
+                break "only_inconclusive_candidates";
+            }
+            let exact = SnapshotSelector::Id(next.parse().map_err(io::Error::other)?);
+            let plan = match self.pipeline_plan(&exact, spec.component, spec.path) {
+                Ok(plan) => plan,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => break "pipeline_missing",
+                Err(error) => return Err(error),
+            };
+            if report.pipeline != plan.pipeline.to_string()
+                || report.config != plan.config.to_string()
+                || plan.definition.uses_oci() != docker
+            {
+                break "pipeline_changed";
+            }
+            let store = RunStore::open(&metadata, true)?;
+            let materialize = |destination: &std::path::Path| {
+                self.materialize_snapshot(&exact, destination).map(|_| ())
+            };
+            let run = if docker {
+                store.run_local_docker(&plan, materialize)?
+            } else {
+                store.run_trusted_host(&plan, materialize)?
+            };
+            fresh.push(run.id);
+            evidence.push(run.id);
+            report = self.bisect_evidence(&good, &bad, task, &evidence)?;
+        };
+        Ok(BisectProbes {
+            report,
+            runs: fresh,
+            stop,
+        })
+    }
+}
+
 /// Advisory search over one explicit first-parent path. Merged side
 /// commits are not silently flattened into a fictitious total order.
 #[derive(Debug, Serialize)]

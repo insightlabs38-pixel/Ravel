@@ -13,6 +13,12 @@ use std::{
     path::{Path, PathBuf},
 };
 
+#[derive(Clone, Copy, clap::ValueEnum)]
+pub(super) enum ProbeProvider {
+    TrustedHost,
+    Docker,
+}
+
 #[derive(Subcommand)]
 pub(super) enum ProjectCommand {
     /// Initialize a Project without converting any repository.
@@ -51,7 +57,7 @@ pub(super) enum ProjectCommand {
         #[command(subcommand)]
         command: crate::cli_snapshot::SnapshotCommand,
     },
-    /// Find a Project regression boundary from explicit exact Run evidence without executing code.
+    /// Find a Project regression boundary from exact Runs; execute probes only on explicit request.
     Bisect {
         #[arg(long)]
         good: ravel::snapshots::SnapshotSelector,
@@ -61,6 +67,17 @@ pub(super) enum ProjectCommand {
         task: String,
         #[arg(long = "run", required = true)]
         runs: Vec<uuid::Uuid>,
+        /// Authorize execution in private inputs using the same provider as the existing evidence.
+        #[arg(long, requires_all = ["pipeline", "component"], value_enum)]
+        probe: Option<ProbeProvider>,
+        /// Pipeline file in the published probe Snapshot, relative to its component.
+        #[arg(long, requires = "probe")]
+        pipeline: Option<ravel::path::RepoPath>,
+        #[arg(long, requires = "probe")]
+        component: Option<String>,
+        /// Maximum number of additional Runs; default 4, maximum 12.
+        #[arg(long, requires = "probe", value_parser = clap::value_parser!(u8).range(1..=12))]
+        probe_budget: Option<u8>,
     },
     /// Verify one published Snapshot ancestry, its bindings and exact native retention.
     Doctor {
@@ -382,10 +399,61 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
             bad,
             task,
             runs,
+            probe,
+            pipeline,
+            component,
+            probe_budget,
         } => {
-            let report = project.bisect_evidence(good, bad, task, runs)?;
+            let (report, fresh) = if let Some(provider) = probe {
+                #[cfg(unix)]
+                {
+                    use ravel::project_bisect::{BisectProbeSpec, BisectProvider};
+                    let result = project.bisect_probe(
+                        good,
+                        bad,
+                        task,
+                        runs,
+                        BisectProbeSpec {
+                            component: component
+                                .as_deref()
+                                .ok_or_else(|| invalid("probe needs a component"))?,
+                            path: pipeline
+                                .as_ref()
+                                .ok_or_else(|| invalid("probe needs a pipeline file"))?,
+                            provider: match provider {
+                                ProbeProvider::TrustedHost => BisectProvider::TrustedHost,
+                                ProbeProvider::Docker => BisectProvider::Docker,
+                            },
+                            budget: probe_budget.unwrap_or(4),
+                        },
+                    )?;
+                    (result.report, Some((result.runs, result.stop)))
+                }
+                #[cfg(not(unix))]
+                {
+                    let _ = (provider, pipeline, component, probe_budget);
+                    return Err(io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        "Project bisect probe execution is not qualified on this platform",
+                    ));
+                }
+            } else {
+                (
+                    project.bisect_evidence(good, bad, task, runs)?,
+                    None::<(Vec<uuid::Uuid>, &'static str)>,
+                )
+            };
             if cli.json {
-                writeln!(out, "{}", json!({"schema":1,"bisect":report}))
+                if let Some((runs, stop)) = fresh {
+                    writeln!(
+                        out,
+                        "{}",
+                        json!({"schema":1,"bisect":report,
+                        "probes":{"runs":runs,"stop":stop}})
+                    )
+                } else {
+                    writeln!(out, "{}", json!({"schema":1,"bisect":report}))
+                }
             } else {
                 writeln!(
                     out,
@@ -400,6 +468,12 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
                         out,
                         "Latest observed pass: {good}; earliest observed failure: {bad}"
                     )?;
+                }
+                if let Some((runs, stop)) = fresh {
+                    writeln!(out, "Probe stop: {stop}")?;
+                    for id in runs {
+                        writeln!(out, "New Run: {id}")?;
+                    }
                 }
                 Ok(())
             }

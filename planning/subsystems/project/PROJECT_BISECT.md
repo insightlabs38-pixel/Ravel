@@ -9,6 +9,27 @@ Use published Snapshot IDs and real, explicitly selected Run receipts. All recei
 
 If the supplied endpoints establish a bracket, test the returned exact `next` Snapshot with the same pipeline and add the new Run ID. Conflicting observations on the same Snapshot are reported as flaky, and failures preceding later passes are reported as non-monotone. The tool does not run code by itself or collapse equivalent-content history. An adjacent observed pass/fail pair reports components whose immutable pins changed. That is a boundary in the submitted evidence, not proof of the first-ever failure or a claim that one component caused it. Project manifest-only changes may leave the pin-change list empty.
 
+## Authored and explicitly authorized probes
+
+```sh
+ravel --json project bisect --good EARLY_SNAPSHOT --bad LATE_SNAPSHOT \
+  --task test --run KNOWN_PASS --run KNOWN_FAILURE \
+  --probe trusted-host --component app --pipeline ci.toml --probe-budget 4
+```
+
+On Unix, `--probe` uses private, exact published inputs and the existing full
+Run runner. Specify `trusted-host` **only** for trusted code, or use `docker`
+for existing digest-pinned Docker evidence. The probe provider, normalized
+pipeline and committed config bytes must match the input Runs. It will not
+substitute a current workspace or changed pipeline and never uses cached or
+focused evidence to label a probe. No Project or component ref moves.
+
+The modest budget caps **additional** Runs. Save the returned Run IDs and
+pass them as `--run` on a later invocation to resume; there is no new mutable
+bisect session. A changed pipeline, missing definition, exhausted budget,
+or one remaining interval of only inconclusive observations is reported
+without silently falling back or rerunning that interval.
+
 ## Standalone repositories
 
 ```sh

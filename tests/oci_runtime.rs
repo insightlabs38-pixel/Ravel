@@ -682,6 +682,7 @@ fn project_docker_watch_runs_the_pinned_tip_never_falls_back_and_deduplicates() 
 fn project_bisect_uses_confirmed_docker_failure_but_excludes_reserved_and_legacy_status() {
     use ravel::{
         project::{ComponentSpec, Project},
+        project_bisect::{BisectProbeSpec, BisectProvider},
         selector::Revision,
     };
     let source = fixture(
@@ -752,8 +753,32 @@ fn project_bisect_uses_confirmed_docker_failure_but_excludes_reserved_and_legacy
         receipt
     };
     let pass = execute(&good);
-    let inconclusive = execute(&reserved);
     let failed = execute(&bad);
+    let id = |value: &Value| value["id"].as_str().unwrap().parse::<Uuid>().unwrap();
+    let probed = project
+        .bisect_probe(
+            &good.parse().unwrap(),
+            &bad.parse().unwrap(),
+            "check",
+            &[id(&pass), id(&failed)],
+            BisectProbeSpec {
+                component: "app",
+                path: &"pipeline.toml".parse().unwrap(),
+                provider: BisectProvider::Docker,
+                budget: 2,
+            },
+        )
+        .unwrap();
+    assert_eq!(probed.stop, "only_inconclusive_candidates");
+    assert_eq!(probed.runs.len(), 1);
+    let middle = cli(dest.path())
+        .args(["status", &probed.runs[0].to_string(), "--project"])
+        .output()
+        .unwrap();
+    assert!(middle.status.success(), "{middle:?}");
+    let inconclusive = json(&middle)["run"].clone();
+    assert_eq!(inconclusive["history"], reserved);
+    assert_removed(&name(&inconclusive));
     assert_eq!(
         failed["attempts"][0]["reason"],
         "verified Docker task exited nonzero"
@@ -763,7 +788,6 @@ fn project_bisect_uses_confirmed_docker_failure_but_excludes_reserved_and_legacy
         inconclusive["attempts"][0]["reason"],
         "Docker attach failed without a verified task exit"
     );
-    let id = |value: &Value| value["id"].as_str().unwrap().parse::<Uuid>().unwrap();
     let ids = [id(&pass), id(&inconclusive), id(&failed)];
     let report = project
         .bisect_evidence(&good.parse().unwrap(), &bad.parse().unwrap(), "check", &ids)

@@ -1307,7 +1307,7 @@ fn project_bisect_selects_exact_multirepo_probe_and_preserves_flaky_evidence() {
         "schema=1\nname='regression'\n[[tasks]]\nname='check'\nargv=['/bin/sh','-c','test -f \"$TEST_OVERRIDE\" || grep -qx good app/f']\ninputs=['app/f']\n[tasks.environment]\nTEST_OVERRIDE={:?}\n",
         switch.to_str().unwrap()
     );
-    fs::write(app.info().root.join("pipeline.toml"), config).unwrap();
+    fs::write(app.info().root.join("pipeline.toml"), &config).unwrap();
     app.stage_files(vec!["pipeline.toml".parse().unwrap()])
         .unwrap();
     native(&app, b"good\n");
@@ -1384,14 +1384,63 @@ fn project_bisect_selects_exact_multirepo_probe_and_preserves_flaky_evidence() {
     let pending = report(&[&good, &bad]);
     assert_eq!(pending["status"], "probe_needed");
     assert_eq!(pending["next"], second);
+    let probe = |provider: &str, prior: &[&str]| {
+        let mut args = vec![
+            "project",
+            "bisect",
+            "--good",
+            &first,
+            "--bad",
+            &fourth,
+            "--task",
+            "check",
+            "--probe",
+            provider,
+            "--component",
+            "app",
+            "--pipeline",
+            "pipeline.toml",
+            "--probe-budget",
+            "1",
+        ];
+        for id in prior {
+            args.extend(["--run", id]);
+        }
+        Command::new(env!("CARGO_BIN_EXE_ravel"))
+            .arg("--json")
+            .arg("--at")
+            .arg(&dir)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let wrong = probe("docker", &[&good, &bad]);
+    assert!(!wrong.status.success(), "{wrong:?}");
+    assert!(String::from_utf8_lossy(&wrong.stderr).contains("provider must match"));
+    let once = probe("trusted-host", &[&good, &bad]);
+    assert!(once.status.success(), "{once:?}");
+    let once: serde_json::Value = serde_json::from_slice(&once.stdout).unwrap();
+    assert_eq!(once["probes"]["stop"], "budget_reached");
+    assert_eq!(once["bisect"]["next"], third);
+    let middle_good = once["probes"]["runs"][0].as_str().unwrap();
+    let resumed = probe("trusted-host", &[&good, &bad, middle_good]);
+    assert!(resumed.status.success(), "{resumed:?}");
+    let resumed: serde_json::Value = serde_json::from_slice(&resumed.stdout).unwrap();
+    let first_bad = resumed["probes"]["runs"][0].as_str().unwrap();
+    assert_eq!(resumed["probes"]["stop"], "no_next_probe");
+    assert_eq!(resumed["bisect"]["status"], "adjacent_observed_boundary");
+    assert_eq!(resumed["bisect"]["latest_good"], second);
+    assert_eq!(resumed["bisect"]["earliest_bad"], third);
+    assert_eq!(
+        project.snapshot_ref(&"main".parse().unwrap()).unwrap(),
+        Some(fourth.parse().unwrap())
+    );
     let focused = run(&second, Some(&first), true);
     let pending = report(&[&good, &bad, &focused]);
     assert_eq!(pending["status"], "probe_needed");
     assert_eq!(pending["next"], third);
     assert_eq!(pending["observations"][1]["inconclusive"][0], focused);
-    let middle_good = run(&second, None, true);
-    let first_bad = run(&third, None, false);
-    let result = report(&[&good, &bad, &middle_good, &first_bad]);
+    let result = report(&[&good, &bad, middle_good, first_bad]);
     assert_eq!(result["status"], "adjacent_observed_boundary");
     assert_eq!(result["latest_good"], second);
     assert_eq!(result["earliest_bad"], third);
@@ -1399,11 +1448,111 @@ fn project_bisect_selects_exact_multirepo_probe_and_preserves_flaky_evidence() {
         result["changed_components"],
         serde_json::json!([app_component])
     );
+    // A different committed config at the midpoint must not start a Run even
+    // when the original config is restored and used at both endpoints.
+    cli(
+        &dir,
+        &[
+            "project",
+            "snapshot",
+            "fork",
+            "config-change",
+            "--from",
+            &first,
+        ],
+    );
+    for text in [format!("{config}\n# changed fingerprints\n"), config] {
+        fs::write(app.info().root.join("pipeline.toml"), text).unwrap();
+        app.stage_files(vec!["pipeline.toml".parse().unwrap()])
+            .unwrap();
+        native(&app, b"regression\n");
+        cli(
+            &dir,
+            &[
+                "project",
+                "snapshot",
+                "create",
+                "--ref",
+                "config-change",
+                "--pin",
+                "app=@",
+            ],
+        );
+    }
+    let changed_bad = project
+        .snapshot_ref(&"config-change".parse().unwrap())
+        .unwrap()
+        .unwrap()
+        .to_string();
+    let changed_run = run(&changed_bad, None, false);
+    let before = cli(&dir, &["pipeline", "list", "--project"]);
+    let mismatch = cli(
+        &dir,
+        &[
+            "project",
+            "bisect",
+            "--good",
+            &first,
+            "--bad",
+            &changed_bad,
+            "--task",
+            "check",
+            "--run",
+            &good,
+            "--run",
+            &changed_run,
+            "--probe",
+            "trusted-host",
+            "--component",
+            "app",
+            "--pipeline",
+            "pipeline.toml",
+        ],
+    );
+    assert_eq!(mismatch["probes"]["stop"], "pipeline_changed");
+    assert_eq!(mismatch["probes"]["runs"], serde_json::json!([]));
+    assert_eq!(cli(&dir, &["pipeline", "list", "--project"]), before);
     fs::write(switch, b"alternate local condition").unwrap();
     let passed_again = run(&third, None, true);
-    let flaky = report(&[&good, &bad, &middle_good, &first_bad, &passed_again]);
+    let flaky = report(&[&good, &bad, middle_good, first_bad, &passed_again]);
     assert_eq!(flaky["status"], "flaky");
     assert!(flaky["next"].is_null());
+}
+
+#[cfg(windows)]
+#[test]
+fn project_bisect_refuses_unqualified_probe_execution_on_windows() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path();
+    Project::initialize(root, "unsupported-probe").unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_ravel"))
+        .arg("--at")
+        .arg(root)
+        .args([
+            "--json",
+            "project",
+            "bisect",
+            "--good",
+            "main",
+            "--bad",
+            "main",
+            "--task",
+            "check",
+            "--run",
+            "a9ed078b-2522-4f69-8fe2-b9ac41c7cf31",
+            "--probe",
+            "trusted-host",
+            "--component",
+            "app",
+            "--pipeline",
+            "ci.toml",
+        ])
+        .output()
+        .unwrap();
+    assert!(!output.status.success(), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("not qualified on this platform"));
+    assert!(!root.join(".ravel-project/runtime").exists());
 }
 
 #[test]

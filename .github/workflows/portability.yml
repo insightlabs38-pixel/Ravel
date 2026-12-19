@@ -5,6 +5,8 @@ on:
     branches: [develop, main]
     paths:
       - '.github/workflows/portability.yml'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
       - 'src/local_project_remote.rs'
       - 'src/local_remote.rs'
       - 'src/bundle.rs'
@@ -18,6 +20,7 @@ on:
       - 'src/project_writable_workspace.rs'
       - 'src/project_writable_workspace/**'
       - 'src/snapshots.rs'
+      - 'src/project_bisect.rs'
       - 'src/signing/output_capsule.rs'
       - 'src/checkout.rs'
       - 'src/index.rs'
