@@ -82,3 +82,49 @@ fn native_bundle_is_exact_deterministic_and_fails_closed_on_bad_input() {
         );
     }
 }
+
+#[test]
+fn incremental_bundle_omits_verified_base_and_never_moves_an_active_branch() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path();
+    let dir = root.join("source");
+    fs::create_dir(&dir).unwrap();
+    let src = Repository::initialize(&dir).unwrap();
+    let who = Identity {
+        name: b"A".to_vec(),
+        email: b"a@example.test".to_vec(),
+        seconds: 1,
+        offset_minutes: 0,
+    };
+    let main = "main".parse().unwrap();
+    fs::write(dir.join("big"), vec![17; 1024 * 1024]).unwrap();
+    src.stage_files(vec!["big".parse().unwrap()]).unwrap();
+    let one = src
+        .commit_staged(&main, who.clone(), b"seed".to_vec())
+        .unwrap();
+    fs::write(dir.join("small"), b"new text").unwrap();
+    src.stage_files(vec!["small".parse().unwrap()]).unwrap();
+    let two = src.commit_staged(&main, who, b"advance".to_vec()).unwrap();
+    let seed = root.join("seed.bundle");
+    let delta = root.join("delta.bundle");
+    let full = root.join("full.bundle");
+    src.write_bundle(&Revision::Commit(one), &seed).unwrap();
+    let receipt = src
+        .write_bundle_from(&Revision::Commit(two), Some(&Revision::Commit(one)), &delta)
+        .unwrap();
+    src.write_bundle(&Revision::Commit(two), &full).unwrap();
+    assert_eq!(receipt.base, Some(one.to_string()));
+    assert!(fs::metadata(&delta).unwrap().len() * 100 < fs::metadata(&full).unwrap().len());
+    let dest = root.join("dest");
+    ravel::bundle::restore(&seed, &dest).unwrap();
+    let repo = Repository::open(&dest).unwrap();
+    let inbox = "review".parse().unwrap();
+    assert!(repo.receive_bundle(&delta, &main, Some(one)).is_err());
+    assert!(repo.receive_bundle(&delta, &inbox, Some(two)).is_err());
+    assert_eq!(repo.read_branch(&inbox).unwrap(), None);
+    repo.receive_bundle(&delta, &inbox, Some(one)).unwrap();
+    assert_eq!(repo.read_branch(&main).unwrap(), Some(one));
+    assert_eq!(repo.read_branch(&inbox).unwrap(), Some(two));
+    assert!(!dest.join("small").exists());
+    assert_eq!(repo.verify(true).unwrap().objects.commits, 2);
+}

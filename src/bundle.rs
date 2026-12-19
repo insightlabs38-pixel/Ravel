@@ -25,22 +25,52 @@ pub struct BundleReceipt {
     pub commit: String,
     pub source_repository: Uuid,
     pub objects: usize,
+    pub base: Option<String>,
     pub payload_bytes: u64,
 }
 
 impl Repository {
     pub fn write_bundle(&self, revision: &Revision, into: &Path) -> io::Result<BundleReceipt> {
+        self.write_bundle_from(revision, None, into)
+    }
+
+    pub fn write_bundle_from(
+        &self,
+        revision: &Revision,
+        base: Option<&Revision>,
+        into: &Path,
+    ) -> io::Result<BundleReceipt> {
         let root = self.inspect_revision(revision)?.id;
-        let objects = closure(self, root)?;
+        let mut objects = closure(self, root)?;
+        let base = base
+            .map(|reference| self.inspect_revision(reference).map(|value| value.id))
+            .transpose()?;
+        if let Some(base) = base {
+            if self.commit_merge_bases(base, root)?.as_slice() != [base] || base == root {
+                return Err(invalid(
+                    "incremental bundle requires a strict ancestor base",
+                ));
+            }
+            let previous = closure(self, base)?;
+            objects.retain(|id, _| !previous.contains_key(id));
+        }
+
         let parent = into
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
         let mut staging = tempfile::NamedTempFile::new_in(parent)?;
         let mut output = HashWriter::new(staging.as_file_mut());
-        output.write_all(MAGIC)?;
+        output.write_all(if base.is_some() {
+            b"RAVEL-BUNDLE\x02"
+        } else {
+            MAGIC
+        })?;
         output.write_all(self.info().id.as_bytes())?;
         output.write_all(&root.0)?;
+        if let Some(id) = base {
+            output.write_all(&id.0)?;
+        }
         output.write_all(&(objects.len() as u32).to_le_bytes())?;
         let mut total = 0u64;
         for (id, kind) in &objects {
@@ -71,19 +101,58 @@ impl Repository {
             commit: root.to_string(),
             source_repository: self.info().id,
             objects: objects.len(),
+            base: base.map(|id| id.to_string()),
             payload_bytes: total,
         })
     }
 }
 
 pub fn restore(input: &Path, into: &Path) -> io::Result<BundleReceipt> {
+    let (reader, source, root, base, count) = header(input)?;
+    if base.is_some() {
+        return Err(invalid(
+            "incremental bundle needs an existing repository with its exact base",
+        ));
+    }
+    fs::create_dir(into)?;
+    let repo = Repository::initialize(into)?;
+    apply(
+        &repo,
+        reader,
+        source,
+        root,
+        base,
+        count,
+        &"main".parse().map_err(io::Error::other)?,
+    )
+}
+impl Repository {
+    pub fn receive_bundle(
+        &self,
+        input: &Path,
+        branch: &crate::refs::BranchName,
+        expected_base: Option<ObjectId>,
+    ) -> io::Result<BundleReceipt> {
+        if self.current_branch()? == *branch || self.read_branch(branch)?.is_some() {
+            return Err(invalid("receive requires a new inactive branch"));
+        }
+        let (reader, source, root, base, count) = header(input)?;
+        if expected_base.is_some() && expected_base != base {
+            return Err(invalid("bundle base does not match expected base"));
+        }
+        apply(self, reader, source, root, base, count, branch)
+    }
+}
+type Header = (HashReader<File>, Uuid, ObjectId, Option<ObjectId>, usize);
+fn header(input: &Path) -> io::Result<Header> {
     if !fs::symlink_metadata(input)?.is_file() {
         return Err(invalid("bundle input must be an ordinary file"));
     }
     let mut reader = HashReader::new(File::open(input)?);
     let mut magic = vec![0; MAGIC.len()];
     reader.read_exact(&mut magic)?;
-    if magic != MAGIC {
+    let incremental = magic == b"RAVEL-BUNDLE\x02";
+    if magic != MAGIC && !incremental {
         return Err(invalid("unsupported native bundle version"));
     }
     let source = Uuid::from_bytes(read(&mut reader)?);
@@ -91,12 +160,34 @@ pub fn restore(input: &Path, into: &Path) -> io::Result<BundleReceipt> {
         return Err(invalid("invalid bundle source identity"));
     }
     let root = ObjectId(read(&mut reader)?);
+    let base = if incremental {
+        Some(ObjectId(read(&mut reader)?))
+    } else {
+        None
+    };
     let count = u32::from_le_bytes(read(&mut reader)?) as usize;
     if count == 0 || count > MAX_COUNT {
         return Err(invalid("bundle object count exceeds bounds"));
     }
-    fs::create_dir(into)?;
-    let repo = Repository::initialize(into)?;
+    Ok((reader, source, root, base, count))
+}
+fn apply(
+    repo: &Repository,
+    mut reader: HashReader<File>,
+    source: Uuid,
+    root: ObjectId,
+    base: Option<ObjectId>,
+    count: usize,
+    branch: &crate::refs::BranchName,
+) -> io::Result<BundleReceipt> {
+    let base_objects = match base {
+        Some(id) => {
+            repo.verify_commit_closure(id)?;
+            closure(repo, id)?
+        }
+        None => BTreeMap::new(),
+    };
+    let mut received = BTreeMap::new();
     let mut last = None;
     let mut total = 0;
     for _ in 0..count {
@@ -107,6 +198,7 @@ pub fn restore(input: &Path, into: &Path) -> io::Result<BundleReceipt> {
             return Err(invalid("bundle object order is not strictly canonical"));
         }
         last = Some(id);
+        received.insert(id, kind);
         add_budget(&mut total, len)?;
         let stored = if kind == Kind::Blob {
             repo.pool().put_blob((&mut reader).take(len), len)?
@@ -134,15 +226,17 @@ pub fn restore(input: &Path, into: &Path) -> io::Result<BundleReceipt> {
     if expected.as_bytes() != &footer || reader.source.read(&mut trailing)? != 0 {
         return Err(invalid("bundle checksum mismatch or trailing bytes"));
     }
-    let found = crate::verify::walk(&repo, vec![(Kind::Commit, root)], true)?;
-    if found.blobs + found.trees + found.commits + found.tags != count {
-        return Err(invalid(
-            "bundle contains objects outside the exact root closure",
-        ));
+    if let Some(base) = base {
+        if repo.commit_merge_bases(base, root)?.as_slice() != [base] || base == root {
+            return Err(invalid("bundle target does not extend its declared base"));
+        }
     }
-    if repo.compare_and_set_branch(&"main".parse().map_err(io::Error::other)?, None, root)?
-        != crate::refs::RefUpdate::Applied
-    {
+    let mut needed = closure(repo, root)?;
+    needed.retain(|id, _| !base_objects.contains_key(id));
+    if needed != received {
+        return Err(invalid("bundle records differ from the exact new closure"));
+    }
+    if repo.compare_and_set_branch(branch, None, root)? != crate::refs::RefUpdate::Applied {
         return Err(io::Error::new(
             io::ErrorKind::WouldBlock,
             "bundle destination ref already exists",
@@ -152,6 +246,7 @@ pub fn restore(input: &Path, into: &Path) -> io::Result<BundleReceipt> {
         commit: root.to_string(),
         source_repository: source,
         objects: count,
+        base: base.map(|id| id.to_string()),
         payload_bytes: total,
     })
 }
