@@ -1,0 +1,188 @@
+--- a/src/status.rs
++++ b/src/status.rs
+@@ -8,6 +8,8 @@
+     repository::{Repository, database, sql_error},
+     worktree_ignore::IgnoreRules,
+ };
++#[cfg(unix)]
++use cap_fs_ext::MetadataExt;
+ use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
+ use cap_std::{
+     ambient_authority,
+@@ -151,6 +153,9 @@
+         };
+         let mut entries = BTreeMap::new();
+         let mut buffer = [0_u8; 64 * 1024];
++        #[cfg(unix)]
++        let mut parents = (committed.len().saturating_add(staged_by_path.len()) >= 64)
++            .then(|| StatusParent::new(&working_root));
+         let tracked = committed
+             .iter()
+             .map(|(path, &baseline)| (path, Some(baseline), staged_by_path.get(path).copied()))
+@@ -192,11 +197,22 @@
+             let Some(expected) = indexed.or(baseline) else {
+                 continue;
+             };
++            #[cfg(unix)]
++            let current = if let Some(parents) = &mut parents {
++                parents.compare(path, expected, &mut buffer)?
++            } else {
++                compare_file_buffered(&working_root, path, expected, &mut buffer)?
++            };
++            #[cfg(not(unix))]
+             let current = compare_file_buffered(&working_root, path, expected, &mut buffer)?;
+             if untracked || staged_change.is_some() || current.is_some() {
+                 entries.insert(path.clone(), (staged_change, current));
+             }
+         }
++        #[cfg(unix)]
++        if let Some(parents) = &mut parents {
++            parents.finish()?;
++        }
+         if untracked {
+             let mut visited = 0;
+             scan_untracked(
+@@ -369,24 +385,99 @@
+         .as_str()
+         .rsplit_once('/')
+         .unwrap_or(("", path.as_str()));
++    if prefix.is_empty() {
++        return compare_leaf(root, Path::new(leaf), expected, buffer);
++    }
++    match status_parent(root, prefix)? {
++        Ok(directory) => compare_leaf(&directory, Path::new(leaf), expected, buffer),
++        Err(change) => Ok(Some(change)),
++    }
++}
++
++fn status_parent(root: &Dir, prefix: &str) -> io::Result<Result<Dir, Change>> {
+     let mut opened = None;
+-    for segment in prefix.split('/').filter(|name| !name.is_empty()) {
++    for segment in prefix.split('/') {
+         let entry = Path::new(segment);
+         let parent = opened.as_ref().unwrap_or(root);
+         match parent.open_dir_nofollow(entry) {
+             Ok(next) => opened = Some(next),
+             Err(error) => match parent.symlink_metadata(entry) {
+-                Ok(meta) if !meta.is_dir() => return Ok(Some(Change::TypeChanged)),
+-                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Some(Change::Deleted)),
++                Ok(meta) if !meta.is_dir() => return Ok(Err(Change::TypeChanged)),
++                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Err(Change::Deleted)),
+                 Err(e) if e.kind() == io::ErrorKind::NotADirectory => {
+-                    return Ok(Some(Change::TypeChanged));
++                    return Ok(Err(Change::TypeChanged));
+                 }
+                 _ => return Err(error),
+             },
+         }
+     }
+-    let parent = opened.as_ref().unwrap_or(root);
+-    let leaf = Path::new(leaf);
++    Ok(Ok(opened.expect("nonempty parent path")))
++}
++
++/// Reuse one no-follow directory between adjacent tracked files, then
++/// re-resolve its entire binding before exposing their observations.
++#[cfg(unix)]
++struct StatusParent<'root, 'paths> {
++    root: &'root Dir,
++    cached: Option<(&'paths str, Dir, bool)>,
++}
++
++#[cfg(unix)]
++impl<'root, 'paths> StatusParent<'root, 'paths> {
++    fn new(root: &'root Dir) -> Self {
++        Self { root, cached: None }
++    }
++
++    fn compare(
++        &mut self,
++        path: &'paths RepoPath,
++        expected: (Mode, ObjectId),
++        buffer: &mut [u8; 64 * 1024],
++    ) -> io::Result<Option<Change>> {
++        let (prefix, leaf) = path
++            .as_str()
++            .rsplit_once('/')
++            .unwrap_or(("", path.as_str()));
++        if let Some((cached, dir, reused)) = &mut self.cached {
++            if *cached == prefix {
++                *reused = true;
++                return compare_leaf(dir, Path::new(leaf), expected, buffer);
++            }
++        }
++        self.finish()?;
++        if prefix.is_empty() {
++            return compare_leaf(self.root, Path::new(leaf), expected, buffer);
++        }
++        match status_parent(self.root, prefix)? {
++            Ok(dir) => {
++                let value = compare_leaf(&dir, Path::new(leaf), expected, buffer)?;
++                self.cached = Some((prefix, dir, false));
++                Ok(value)
++            }
++            Err(change) => Ok(Some(change)),
++        }
++    }
++
++    fn finish(&mut self) -> io::Result<()> {
++        if let Some((prefix, previous, true)) = self.cached.take() {
++            let Ok(current) = status_parent(self.root, prefix)? else {
++                return changed_during_scan();
++            };
++            let (a, b) = (previous.dir_metadata()?, current.dir_metadata()?);
++            if (a.dev(), a.ino()) != (b.dev(), b.ino()) {
++                return changed_during_scan();
++            }
++        }
++        Ok(())
++    }
++}
++
++fn compare_leaf(
++    parent: &Dir,
++    leaf: &Path,
++    expected: (Mode, ObjectId),
++    buffer: &mut [u8; 64 * 1024],
++) -> io::Result<Option<Change>> {
+     let meta = match parent.symlink_metadata(leaf) {
+         Ok(meta) => meta,
+         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Some(Change::Deleted)),
+@@ -581,3 +672,37 @@
+         assert_eq!(one[0].working, Some(Change::Modified));
+     }
+ }
++
++#[cfg(all(test, unix))]
++mod tracked_parent_tests {
++    use super::*;
++
++    #[test]
++    fn a_rebound_directory_cannot_release_a_reused_handle_observation() {
++        let t = tempfile::tempdir().unwrap();
++        let source = t.path();
++        std::fs::create_dir(source.join("sub")).unwrap();
++        for name in ["a", "b"] {
++            std::fs::write(source.join("sub").join(name), b"initial").unwrap();
++        }
++        let root = Dir::open_ambient_dir(source, ambient_authority()).unwrap();
++        let a: RepoPath = "sub/a".parse().unwrap();
++        let b: RepoPath = "sub/b".parse().unwrap();
++        let expected = (Mode::File, crate::object::blob_id(b"initial"));
++        let mut buffer = [0; 64 << 10];
++        let mut read = StatusParent::new(&root);
++        assert_eq!(read.compare(&a, expected, &mut buffer).unwrap(), None);
++        std::fs::rename(source.join("sub"), source.join("old")).unwrap();
++        std::fs::create_dir(source.join("sub")).unwrap();
++        std::fs::write(source.join("sub/b"), b"replacement").unwrap();
++        // This returned row is only provisional; the full scan rejects it.
++        assert_eq!(read.compare(&b, expected, &mut buffer).unwrap(), None);
++        assert!(read.finish().is_err());
++        let mut fresh = StatusParent::new(&root);
++        assert_eq!(
++            fresh.compare(&b, expected, &mut buffer).unwrap(),
++            Some(Change::Modified)
++        );
++        fresh.finish().unwrap();
++    }
++}
