@@ -243,6 +243,21 @@ enum Command {
     Merge(MergeArgs),
     /// Replay one clean commit delta, or recover its exact prepared operation.
     CherryPick(cli_replay::CherryPickArgs),
+    /// Rebase a linear history into a new inactive branch, leaving existing refs and files intact.
+    ReplayStack {
+        #[arg(long)]
+        base: ravel::selector::Revision,
+        #[arg(long)]
+        source: ravel::selector::Revision,
+        #[arg(long)]
+        onto: ravel::selector::Revision,
+        #[arg(long)]
+        into: ravel::refs::BranchName,
+        #[arg(long)]
+        committer_name: Option<String>,
+        #[arg(long)]
+        committer_email: Option<String>,
+    },
     /// Preview replaying one commit without changing branches or working files.
     CherryPickPlan {
         source: ravel::selector::Revision,
@@ -410,6 +425,22 @@ fn main() -> ExitCode {
         Command::MergeBase { left, right } => merge_base(&cli, left, right),
         Command::Merge(args) => merge(&cli, args),
         Command::CherryPick(args) => cli_replay::run(&cli, args),
+        Command::ReplayStack {
+            base,
+            source,
+            onto,
+            into,
+            committer_name,
+            committer_email,
+        } => replay_stack(
+            &cli,
+            base,
+            source,
+            onto,
+            into,
+            committer_name.as_deref(),
+            committer_email.as_deref(),
+        ),
         Command::CherryPickPlan { source, mainline } => cherry_pick_plan(&cli, source, *mainline),
         Command::Op { command } => operation(&cli, command),
         Command::Git { command } => git_exchange(&cli, command),
@@ -463,6 +494,7 @@ fn main() -> ExitCode {
         Command::MergeBase { .. } => "MERGE_BASE",
         Command::Merge(_) => "MERGE",
         Command::CherryPick(_) => "CHERRY_PICK",
+        Command::ReplayStack { .. } => "REPLAY_STACK",
         Command::CherryPickPlan { .. } => "CHERRY_PICK_PLAN",
         Command::Op { .. } => "OPERATION",
         Command::Git { .. } => "GIT_EXCHANGE",
@@ -1071,6 +1103,31 @@ fn reverse_operation(_: &Cli, _: &Repository, _: &OpCommand) -> io::Result<()> {
         io::ErrorKind::Unsupported,
         "operation reversal is not supported on this platform",
     ))
+}
+
+fn replay_stack(
+    cli: &Cli,
+    base: &ravel::selector::Revision,
+    source: &ravel::selector::Revision,
+    onto: &ravel::selector::Revision,
+    into: &ravel::refs::BranchName,
+    name: Option<&str>,
+    email: Option<&str>,
+) -> io::Result<()> {
+    let result =
+        repository_at(cli)?.replay_stack(base, source, onto, into, identity(name, email)?)?;
+    let mut out = io::stdout().lock();
+    if cli.json {
+        writeln!(out, "{}", json!({"schema":1,"stack":result}))
+    } else {
+        writeln!(
+            out,
+            "Replayed {} commits to {} at {} without changing the working tree.",
+            result.steps.len(),
+            result.branch,
+            result.head
+        )
+    }
 }
 
 fn cherry_pick_plan(

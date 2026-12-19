@@ -121,7 +121,7 @@ impl Repository {
         self.plan_replay_exact(branch, ours, theirs, base)
     }
 
-    fn plan_replay_exact(
+    pub(crate) fn plan_replay_exact(
         &self,
         branch: BranchName,
         ours: Option<ObjectId>,
@@ -164,7 +164,6 @@ impl Repository {
         mainline: Option<usize>,
         committer: crate::format::Identity,
     ) -> io::Result<Option<crate::replay::PreparedReplay>> {
-        use crate::format::{Commit, MetadataObject};
         if committer.name.is_empty() || committer.email.is_empty() {
             return Err(invalid("cherry-pick requires a committer name and email"));
         }
@@ -184,21 +183,7 @@ impl Repository {
         }
         let source = crate::history::load_commit(self, plan.theirs)?;
         self.verify_commit_closure(plan.theirs)?;
-        for (path, bytes) in &plan.synthesized {
-            if self.pool().put_blob(bytes.as_slice(), bytes.len() as u64)? != plan.files[path].1 {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "replay entry does not match its promised identity",
-                ));
-            }
-        }
-        let result = self.pool().put_metadata(&MetadataObject::Commit(Commit {
-            root: self.materialize_files(&plan.files)?,
-            parents: plan.ours.into_iter().collect(),
-            author: source.author,
-            committer,
-            message: source.message,
-        }))?;
+        let result = self.build_replayed_commit(&plan, source, committer)?;
         let source = crate::replay::ReplaySource {
             commit: plan.theirs,
             parent: plan.base,
@@ -208,6 +193,29 @@ impl Repository {
             operation,
             resulting_commit: result,
             source,
+        }))
+    }
+
+    pub(crate) fn build_replayed_commit(
+        &self,
+        plan: &MergePlan,
+        source: crate::format::Commit,
+        committer: crate::format::Identity,
+    ) -> io::Result<ObjectId> {
+        use crate::format::{Commit, MetadataObject};
+        for (path, bytes) in &plan.synthesized {
+            self.pool().put_blob_expected(
+                bytes.as_slice(),
+                bytes.len() as u64,
+                plan.files[path].1,
+            )?;
+        }
+        self.pool().put_metadata(&MetadataObject::Commit(Commit {
+            root: self.materialize_files(&plan.files)?,
+            parents: plan.ours.into_iter().collect(),
+            author: source.author,
+            committer,
+            message: source.message,
         }))
     }
 

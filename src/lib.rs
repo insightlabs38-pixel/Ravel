@@ -65,6 +65,7 @@ pub mod shared_pool;
 pub mod signing;
 pub mod snapshot_identity;
 pub mod snapshots;
+pub mod stack_replay;
 pub mod status;
 pub mod tags;
 pub mod transition;
