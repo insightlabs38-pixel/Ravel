@@ -72,6 +72,30 @@ pub(super) enum SignatureCommand {
         #[arg(long)]
         signature: PathBuf,
     },
+    /// Sign the exact Project release plan, not a deployment or submission.
+    SignRelease {
+        spec: PathBuf,
+        #[arg(long)]
+        snapshot: SnapshotSelector,
+        #[arg(long)]
+        run: uuid::Uuid,
+        #[arg(long)]
+        private: PathBuf,
+        #[arg(long)]
+        into: PathBuf,
+    },
+    /// Reconstruct and verify a detached signature for the exact Project release plan.
+    VerifyRelease {
+        spec: PathBuf,
+        #[arg(long)]
+        snapshot: SnapshotSelector,
+        #[arg(long)]
+        run: uuid::Uuid,
+        #[arg(long)]
+        public: PathBuf,
+        #[arg(long)]
+        signature: PathBuf,
+    },
     VerifySnapshot {
         snapshot: SnapshotSelector,
         #[arg(long)]
@@ -144,6 +168,30 @@ pub(super) fn run(cli: &crate::Cli, command: &SignatureCommand) -> io::Result<()
             DetachedSignature::read(signature)?.verify(&subject, &key)?;
             json!({"schema":1,"verified":true,"statement":subject,"evidence":evidence,"public_key_id":signing::fingerprint(&key)})
         }
+        SignatureCommand::SignRelease {
+            spec,
+            snapshot,
+            run,
+            private,
+            into,
+        } => {
+            let (subject, plan) = release(cli, spec, snapshot, *run)?;
+            let signed = signing::sign(&signing::read_private(private)?, subject)?;
+            signed.write(into)?;
+            json!({"schema":1,"statement":signed.statement,"plan":plan.id,"public_key_id":signed.public_key_id})
+        }
+        SignatureCommand::VerifyRelease {
+            spec,
+            snapshot,
+            run,
+            public,
+            signature,
+        } => {
+            let (subject, plan) = release(cli, spec, snapshot, *run)?;
+            let key = signing::read_public(public)?;
+            DetachedSignature::read(signature)?.verify(&subject, &key)?;
+            json!({"schema":1,"verified":true,"statement":subject,"plan":plan.id,"public_key_id":signing::fingerprint(&key)})
+        }
         SignatureCommand::VerifySnapshot {
             snapshot,
             public,
@@ -203,4 +251,22 @@ fn output(
         Source::Project(project) => project.info().id,
     };
     ravel::run_store::RunStore::open(&source.metadata(), false)?.output_statement(scope, run, task)
+}
+
+fn release(
+    cli: &crate::Cli,
+    spec_path: &std::path::Path,
+    snapshot: &SnapshotSelector,
+    run: uuid::Uuid,
+) -> io::Result<(Statement, ravel::project_release::ReleasePlan)> {
+    let at = cli
+        .at
+        .clone()
+        .map(Ok)
+        .unwrap_or_else(std::env::current_dir)?;
+    let project = crate::cli_project::project_at(&at)?;
+    let bytes = ravel::io::read_bounded(std::fs::File::open(spec_path)?, 64 << 10)?;
+    let source = std::str::from_utf8(&bytes).map_err(io::Error::other)?;
+    let spec = ravel::project_release::ReleaseSpec::parse(source)?;
+    project.release_statement(snapshot, run, &spec)
 }

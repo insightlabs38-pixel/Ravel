@@ -295,3 +295,140 @@ fn equal_artifact_bytes_do_not_make_distinct_run_provenance_interchangeable() {
             .is_err()
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn release_signature_binds_service_policy_and_exact_run_even_for_equal_artifacts() {
+    use ravel::{
+        format::Identity,
+        project::{ComponentSpec, Project},
+        repository::Repository,
+        run_store::RunStore,
+        snapshots::SnapshotSelector,
+    };
+    use std::{collections::BTreeMap, fs, process::Command};
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let source = root.join("source");
+    let workspace = root.join("project");
+    fs::create_dir(&source).unwrap();
+    fs::create_dir(&workspace).unwrap();
+    let repo = Repository::initialize(&source).unwrap();
+    fs::write(source.join("pipeline.toml"), "schema=1\nname='release'\n[[tasks]]\nname='build'\nargv=['/bin/sh','-c','printf content > index.html']\noutputs=['index.html']\n").unwrap();
+    let pipeline = "pipeline.toml".parse().unwrap();
+    repo.stage_files(vec![pipeline]).unwrap();
+    let main = "main".parse().unwrap();
+    repo.commit_staged(
+        &main,
+        Identity {
+            name: b"A".to_vec(),
+            email: b"a@example.test".to_vec(),
+            seconds: 1,
+            offset_minutes: 0,
+        },
+        b"source".to_vec(),
+    )
+    .unwrap();
+    let project = Project::initialize(&workspace, "signed-release").unwrap();
+    project
+        .add_component(
+            &repo,
+            ComponentSpec {
+                name: "app".into(),
+                mount: "app".into(),
+                role: "source".into(),
+                requires: Vec::new(),
+            },
+        )
+        .unwrap();
+    let intent = project
+        .prepare_snapshot(&main, None, &BTreeMap::new())
+        .unwrap();
+    let snapshot = project.resume_snapshot(intent.operation).unwrap();
+    let selector = SnapshotSelector::Id(snapshot.id);
+    let plan = project
+        .pipeline_plan(&selector, "app", &"pipeline.toml".parse().unwrap())
+        .unwrap();
+    let store = RunStore::open(&workspace.join(".ravel-project"), true).unwrap();
+    let run = || {
+        store
+            .run_trusted_host(&plan, |into| {
+                project.materialize_snapshot(&selector, into).map(|_| ())
+            })
+            .unwrap()
+            .id
+    };
+    let one = run();
+    let two = run();
+    assert_eq!(
+        store.run_artifacts(one).unwrap()[0].1.id,
+        store.run_artifacts(two).unwrap()[0].1.id
+    );
+    let private = root.join("seed");
+    let public = root.join("pub");
+    let envelope = root.join("envelope");
+    let policy = root.join("release.toml");
+    let content = "schema=1\nmigration='none'\n[[services]]\nname='site'\ntask='build'\n";
+    fs::write(&policy, content).unwrap();
+    let command = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_ravel"))
+            .arg("--json")
+            .arg("--at")
+            .arg(&workspace)
+            .arg("signature")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    assert!(
+        command(&[
+            "keygen",
+            "--private",
+            private.to_str().unwrap(),
+            "--public",
+            public.to_str().unwrap()
+        ])
+        .status
+        .success()
+    );
+    let signed = command(&[
+        "sign-release",
+        policy.to_str().unwrap(),
+        "--snapshot",
+        &snapshot.id.to_string(),
+        "--run",
+        &one.to_string(),
+        "--private",
+        private.to_str().unwrap(),
+        "--into",
+        envelope.to_str().unwrap(),
+    ]);
+    assert!(signed.status.success(), "{signed:?}");
+    let signed: serde_json::Value = serde_json::from_slice(&signed.stdout).unwrap();
+    assert_eq!(signed["statement"]["kind"], "project_release");
+    assert_eq!(signed["statement"]["object"], signed["plan"]);
+    let verify = |id: uuid::Uuid| {
+        command(&[
+            "verify-release",
+            policy.to_str().unwrap(),
+            "--snapshot",
+            &snapshot.id.to_string(),
+            "--run",
+            &id.to_string(),
+            "--public",
+            public.to_str().unwrap(),
+            "--signature",
+            envelope.to_str().unwrap(),
+        ])
+    };
+    assert!(verify(one).status.success());
+    assert!(!verify(two).status.success());
+    fs::write(
+        &policy,
+        content.replace("migration='none'", "migration='manual'"),
+    )
+    .unwrap();
+    assert!(!verify(one).status.success());
+    fs::write(&policy, content).unwrap();
+    assert!(verify(one).status.success());
+}

@@ -23,6 +23,7 @@ pub enum SubjectKind {
     Commit,
     ProjectSnapshot,
     RunOutput,
+    ProjectRelease,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -54,6 +55,22 @@ pub struct RunOutputEvidence {
     pub artifact: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cache_of: Option<Uuid>,
+}
+
+impl crate::project::Project {
+    pub fn release_statement(
+        &self,
+        snapshot: &crate::snapshots::SnapshotSelector,
+        run: Uuid,
+        spec: &crate::project_release::ReleaseSpec,
+    ) -> io::Result<(Statement, crate::project_release::ReleasePlan)> {
+        let plan = self.release_plan(snapshot, run, spec)?;
+        let identity = plan.id.parse().map_err(io::Error::other)?;
+        Ok((
+            Statement::new(SubjectKind::ProjectRelease, self.info().id, identity),
+            plan,
+        ))
+    }
 }
 
 impl crate::run_store::RunStore {
