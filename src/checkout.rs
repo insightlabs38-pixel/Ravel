@@ -711,6 +711,93 @@ mod tests {
     }
 
     #[test]
+    fn edited_merge_resolution_and_ref_survive_process_cuts_together() {
+        use crate::{
+            format::{Commit, MetadataObject, TreeEntry},
+            merge::StartedMerge,
+            selector::Revision,
+        };
+        for tag in ["backup", "before-commit", "after-commit"] {
+            let fixture = tempfile::tempdir().unwrap();
+            let root = fixture.path();
+            let repo = Repository::initialize(root).unwrap();
+            let branch = "main".parse().unwrap();
+            let who = Identity {
+                name: b"Fixture".to_vec(),
+                email: b"fixture@example.test".to_vec(),
+                seconds: 1,
+                offset_minutes: 0,
+            };
+            let make = |bytes: &[u8], parent| {
+                let blob = repo.pool().put_blob(bytes, bytes.len() as u64).unwrap();
+                let tree = repo
+                    .pool()
+                    .put_metadata(&MetadataObject::Tree(vec![TreeEntry {
+                        name: b"file".to_vec(),
+                        mode: Mode::File,
+                        child: blob,
+                    }]))
+                    .unwrap();
+                repo.pool()
+                    .put_metadata(&MetadataObject::Commit(Commit {
+                        root: tree,
+                        parents: Option::into_iter(parent).collect(),
+                        author: who.clone(),
+                        committer: who.clone(),
+                        message: bytes.to_vec(),
+                    }))
+                    .unwrap()
+            };
+            let base = make(b"base", None);
+            let ours = make(b"ours", Some(base));
+            let theirs = make(b"theirs", Some(base));
+            repo.compare_and_set_branch(&branch, None, ours).unwrap();
+            fs::write(root.join("file"), b"ours").unwrap();
+            let StartedMerge::Conflicted(draft) =
+                repo.start_merge(&Revision::Commit(theirs), None).unwrap()
+            else {
+                panic!("expected ordinary merge conflict")
+            };
+            repo.choose_merge_file(
+                draft.operation,
+                &"file".parse().unwrap(),
+                b"edited exactly",
+                false,
+            )
+            .unwrap();
+            let prepared = repo
+                .prepare_resolved_merge(draft.operation, (who, b"resolved".to_vec()))
+                .unwrap();
+            let operation = prepared.operation.unwrap();
+            assert_eq!(operation, draft.operation);
+            assert!(repo.pending_merge().unwrap().is_none());
+            cut(root, operation, tag, 0);
+            let reopened = Repository::open(root).unwrap();
+            if tag == "after-commit" {
+                assert_eq!(
+                    reopened.read_branch(&branch).unwrap(),
+                    Some(prepared.resulting_commit)
+                );
+                assert!(reopened.pending_switch().unwrap().is_none());
+            } else {
+                assert_eq!(reopened.read_branch(&branch).unwrap(), Some(ours));
+                assert_eq!(
+                    reopened.pending_switch().unwrap().unwrap().operation,
+                    operation
+                );
+            }
+            reopened.apply_pending_switch(operation).unwrap();
+            assert_eq!(fs::read(root.join("file")).unwrap(), b"edited exactly");
+            let result = reopened
+                .inspect_revision(&Revision::Current)
+                .unwrap()
+                .commit;
+            assert_eq!(result.parents, [ours, theirs]);
+            assert!(reopened.verify(true).is_ok());
+        }
+    }
+
+    #[test]
     fn recovery_preserves_an_unexpected_file_and_the_original_backup() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();

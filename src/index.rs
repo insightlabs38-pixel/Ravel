@@ -232,7 +232,7 @@ pub(crate) fn migrate(txn: &Transaction<'_>) -> io::Result<()> {
             CREATE TABLE index_clock(singleton INTEGER PRIMARY KEY CHECK(singleton=1), generation INTEGER NOT NULL) STRICT;
             INSERT INTO index_clock VALUES(1,0);",
         ).map_err(sql_error)?,
-        2..=13 => (),
+        2..=14 => (),
         _ => return invalid("unknown index schema"),
     }
     if schema < 3 {
@@ -248,7 +248,7 @@ pub(crate) fn migrate(txn: &Transaction<'_>) -> io::Result<()> {
 pub(crate) fn existing_generation(c: &Connection) -> io::Result<i64> {
     match version(c)? {
         1 => Ok(0),
-        2..=13 => generation(c),
+        2..=14 => generation(c),
         _ => invalid("unknown index schema"),
     }
 }
@@ -256,7 +256,7 @@ pub(crate) fn existing_generation(c: &Connection) -> io::Result<i64> {
 pub(crate) fn removals(c: &Connection) -> io::Result<Vec<RepoPath>> {
     match version(c)? {
         1 | 2 => return Ok(Vec::new()),
-        3..=13 => (),
+        3..=14 => (),
         _ => return invalid("unknown index schema"),
     }
     let mut query = c
@@ -295,7 +295,7 @@ pub(crate) fn bump(txn: &Transaction<'_>) -> io::Result<()> {
 pub(crate) fn snapshot(c: &Connection) -> io::Result<(i64, Vec<StagedEntry>)> {
     match version(c)? {
         1 => return Ok((0, Vec::new())),
-        2..=13 => (),
+        2..=14 => (),
         _ => return invalid("unknown index schema"),
     }
     let clock = generation(c)?;

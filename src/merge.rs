@@ -405,7 +405,11 @@ impl Repository {
             .pending_merge()?
             .filter(|d| d.operation == operation)
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no matching merge draft"))?;
-        if draft.conflicts.iter().any(|c| c.choice.is_none()) {
+        if draft
+            .conflicts
+            .iter()
+            .any(|c| c.choice.is_none() && c.custom.is_none())
+        {
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
                 "merge still has unresolved paths",
@@ -429,7 +433,7 @@ impl Repository {
                 Some(Choice::Ours) => conflict.ours,
                 Some(Choice::Theirs) => conflict.theirs,
                 Some(Choice::Base) => conflict.base,
-                None => return Err(invalid("missing resolution")),
+                None => saved.custom,
             };
             if let Some(node) = pick {
                 plan.files.insert(conflict.path, node);

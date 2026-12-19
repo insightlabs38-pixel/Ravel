@@ -1,0 +1,5 @@
+# Edited file resolution
+
+On Unix, start a normal merge and inspect the pending draft. For a regular-file conflict, use `ravel merge --resolve-file PATH --using SEPARATE_FILE` to pin the supplied bytes as its resolution. Add `--executable` only if the result should be executable. The supplied file is limited to 8 MiB and is not a live input after the choice is recorded. This step never rewrites the worktree. The existing `--ours`, `--theirs` and `--base` replace a custom choice.
+
+Keep the resolved file separate from the destination worktree path, then run `ravel merge --continue --message MESSAGE`. Existing journal checks still reject an intervening dirty destination rather than overwrite it. A prepared merge retains the chosen object through its resulting tree. Before preparation, deep verification walks all custom resolution Blobs in the draft. The first recorded file choice upgrades the repository to schema v14, so older readers refuse rather than silently ignore it. This does not add cherry-pick conflict execution or structured automatic merge.

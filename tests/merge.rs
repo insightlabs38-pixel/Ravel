@@ -338,3 +338,111 @@ fn cli_conflict_choices_survive_reopen_refuse_local_edits_and_continue_exactly()
     );
     assert!(cli(&["merge", "--pending"], true)["phase"].is_null());
 }
+
+#[cfg(unix)]
+#[test]
+fn custom_conflict_bytes_are_pinned_reusable_and_replayed_without_touching_dirty_files() {
+    use std::{fs, os::unix::fs::PermissionsExt, process::Command};
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let repo = Repository::initialize(root).unwrap();
+    let base = commit(&repo, vec![], &[("config", Mode::File, b"base")]);
+    let ours = commit(&repo, vec![base], &[("config", Mode::File, b"ours")]);
+    let theirs = commit(&repo, vec![base], &[("config", Mode::File, b"theirs")]);
+    let main = "main".parse().unwrap();
+    repo.compare_and_set_branch(&main, None, ours).unwrap();
+    fs::write(root.join("config"), b"ours").unwrap();
+    fs::write(root.join("untouched"), b"keep").unwrap();
+    let cli = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_ravel"))
+            .arg("--json")
+            .arg("--at")
+            .arg(root)
+            .arg("merge")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let start = cli(&[&theirs.to_string()]);
+    assert!(
+        !start.status.success()
+            && String::from_utf8_lossy(&start.stderr).contains("stopped at 1 conflict"),
+        "{start:?}"
+    );
+    let operation = repo.pending_merge().unwrap().unwrap().operation;
+    let file = temp.path().join("assembled-resolution");
+    fs::write(&file, b"resolved exact bytes\n").unwrap();
+    let ready = cli(&[
+        "--resolve-file",
+        "config",
+        "--using",
+        file.to_str().unwrap(),
+        "--executable",
+    ]);
+    assert!(ready.status.success(), "{ready:?}");
+    let reopened = Repository::open(root).unwrap();
+    let pinned = ravel::object::blob_id(b"resolved exact bytes\n");
+    assert_eq!(
+        reopened.pending_merge().unwrap().unwrap().conflicts[0].custom,
+        Some((Mode::Executable, pinned))
+    );
+    assert!(reopened.verify(true).is_ok());
+    assert_eq!(fs::read(root.join("config")).unwrap(), b"ours");
+    assert_eq!(reopened.read_branch(&main).unwrap(), Some(ours));
+    assert!(cli(&["--theirs", "config"]).status.success());
+    assert!(
+        reopened.pending_merge().unwrap().unwrap().conflicts[0]
+            .custom
+            .is_none()
+    );
+    assert!(
+        cli(&[
+            "--resolve-file",
+            "config",
+            "--using",
+            file.to_str().unwrap(),
+            "--executable"
+        ])
+        .status
+        .success()
+    );
+    fs::write(&file, b"changed outside the repository").unwrap();
+    fs::write(root.join("config"), b"new dirty edit").unwrap();
+    let apply = [
+        "--continue",
+        "--message",
+        "Resolve exact file",
+        "--author-name",
+        "A",
+        "--author-email",
+        "a@example.test",
+    ];
+    assert!(!cli(&apply).status.success());
+    assert_eq!(fs::read(root.join("config")).unwrap(), b"new dirty edit");
+    assert_eq!(
+        reopened.pending_merge().unwrap().unwrap().operation,
+        operation
+    );
+    fs::write(root.join("config"), b"ours").unwrap();
+    let result = cli(&apply);
+    assert!(result.status.success(), "{result:?}");
+    assert_eq!(
+        fs::read(root.join("config")).unwrap(),
+        b"resolved exact bytes\n"
+    );
+    assert_ne!(
+        fs::metadata(root.join("config"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o111,
+        0
+    );
+    assert_eq!(fs::read(root.join("untouched")).unwrap(), b"keep");
+    assert!(reopened.pending_merge().unwrap().is_none());
+    let result = reopened
+        .inspect_revision(&ravel::selector::Revision::Current)
+        .unwrap();
+    assert_eq!(result.commit.parents, vec![ours, theirs]);
+    assert!(reopened.verify(true).is_ok());
+}

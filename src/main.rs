@@ -354,7 +354,7 @@ struct TagArgs {
 
 #[derive(Args)]
 #[group(skip)]
-#[command(group(clap::ArgGroup::new("merge_action").args(["target","pending","proceed","abort","ours","theirs","base"]).required(true).multiple(false)))]
+#[command(group(clap::ArgGroup::new("merge_action").args(["target","pending","proceed","abort","ours","theirs","base","resolve_file"]).required(true).multiple(false)))]
 struct MergeArgs {
     target: Option<ravel::selector::Revision>,
     /// Inspect what would merge without creating a draft or publishing files.
@@ -378,6 +378,15 @@ struct MergeArgs {
     /// Resolve a path to the common ancestor's version.
     #[arg(long)]
     base: Option<ravel::path::RepoPath>,
+    /// Record an edited regular-file resolution without altering the worktree.
+    #[arg(long = "resolve-file", requires = "using", conflicts_with = "message")]
+    resolve_file: Option<ravel::path::RepoPath>,
+    /// Read the resolution bytes from this separate ordinary file.
+    #[arg(long, requires = "resolve_file")]
+    using: Option<PathBuf>,
+    /// Give the recorded resolution executable mode instead of regular mode.
+    #[arg(long, requires = "resolve_file")]
+    executable: bool,
     #[arg(short, long)]
     message: Option<String>,
     #[arg(long, requires = "message")]
@@ -1258,8 +1267,13 @@ fn merge_unix(cli: &Cli, args: &MergeArgs, repo: &Repository) -> io::Result<()> 
         let mut out = io::stdout().lock();
         if let Some(draft) = draft {
             if cli.json {
-                let choices:Vec<_>=draft.conflicts.iter().map(|row|
-                    json!({"conflict":merge_conflict_json(&row.conflict),"choice":row.choice})).collect();
+                let choices: Vec<_> = draft.conflicts.iter().map(|row| {
+                    let mut value = json!({"conflict":merge_conflict_json(&row.conflict),"choice":row.choice});
+                    if let Some((mode, blob)) = row.custom {
+                        value["custom"] = json!({"mode":mode as u8,"blob":blob.to_string()});
+                    }
+                    value
+                }).collect();
                 return writeln!(
                     out,
                     "{}",
@@ -1273,6 +1287,16 @@ fn merge_unix(cli: &Cli, args: &MergeArgs, repo: &Repository) -> io::Result<()> 
                 draft.conflicts.len()
             )?;
             for row in draft.conflicts {
+                if let Some((mode, id)) = row.custom {
+                    writeln!(
+                        out,
+                        "  {}  custom {:?} {}",
+                        row.conflict.path.as_str().escape_debug(),
+                        mode,
+                        id
+                    )?;
+                    continue;
+                }
                 writeln!(
                     out,
                     "  {}  {:?}  {:?}",
@@ -1304,6 +1328,20 @@ fn merge_unix(cli: &Cli, args: &MergeArgs, repo: &Repository) -> io::Result<()> 
         } else {
             writeln!(out, "no pending merge")
         };
+    }
+    if let Some(path) = &args.resolve_file {
+        let draft = draft
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no merge conflict draft"))?;
+        let source = args.using.as_ref().expect("clap requires --using");
+        if !std::fs::symlink_metadata(source)?.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "resolution source must be an ordinary file",
+            ));
+        }
+        let data = ravel::io::read_bounded(std::fs::File::open(source)?, 8 << 20)?;
+        repo.choose_merge_file(draft.operation, path, &data, args.executable)?;
+        return merge_action(cli, draft.operation, "recorded file resolution for");
     }
     let pick = args
         .ours

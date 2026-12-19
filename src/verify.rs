@@ -251,6 +251,23 @@ impl Repository {
                 )?;
             }
         }
+        if version >= 14 {
+            let mut q = tx
+                .prepare("SELECT substr(node,2,32) FROM merge_file_resolutions")
+                .map_err(sql_error)?;
+            let mut rows = q.query([]).map_err(sql_error)?;
+            while let Some(row) = rows.next().map_err(sql_error)? {
+                retained_records += 1;
+                if retained_records > OBJECT_BUDGET {
+                    return Err(invalid("verification exceeds custom resolution budget"));
+                }
+                root(
+                    &mut roots,
+                    Kind::Blob,
+                    decode_id(row.get(0).map_err(sql_error)?)?,
+                )?;
+            }
+        }
         let mut project_pins = 0;
         if version >= 11 {
             let mut q = tx
