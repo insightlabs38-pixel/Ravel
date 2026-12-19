@@ -16,7 +16,8 @@ mod cli_signature;
 mod cli_snapshot;
 mod cli_workspace;
 
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, CommandFactory, Parser, Subcommand};
+use clap_complete::{Generator, Shell};
 use ravel::{context::Roots, repository::Repository};
 use serde::Serialize;
 use serde_json::json;
@@ -55,6 +56,11 @@ enum Command {
 enum LocalCommand {
     /// Show this executable's compiled profile and optional package source revision.
     BuildInfo,
+    /// Write a static completion script for this executable. Does not load a repository.
+    Completion {
+        #[arg(value_enum)]
+        shell: Shell,
+    },
     /// Find the nearest repository and project roots independently.
     Root,
     /// Verify reachable repository metadata and Blob envelopes or bytes.
@@ -490,6 +496,7 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
     let result = match &cli.command {
         Command::Local(LocalCommand::BuildInfo) => build_info(&cli),
+        Command::Local(LocalCommand::Completion { shell }) => completions(&cli, *shell),
         Command::Local(LocalCommand::Root) => print_roots(&cli),
         Command::Local(LocalCommand::Init { pool }) => init(&cli, pool.as_deref()),
         Command::Local(LocalCommand::Pool { command }) => cli_pool::run(&cli, command),
@@ -615,6 +622,7 @@ fn main() -> ExitCode {
     let code = match cli.command {
         Command::Local(LocalCommand::Root) => "ROOT_DISCOVERY",
         Command::Local(LocalCommand::BuildInfo) => "BUILD_INFO",
+        Command::Local(LocalCommand::Completion { .. }) => "COMPLETION",
         Command::Local(LocalCommand::Init { .. }) => "REPOSITORY_INIT",
         Command::Local(LocalCommand::Pool { .. }) => "SHARED_POOL",
         Command::Local(LocalCommand::Pack { .. }) => "BLOB_PACK",
@@ -755,6 +763,20 @@ fn init(cli: &Cli, pool: Option<&std::path::Path>) -> io::Result<()> {
             repo.info().default_branch
         )
     }
+}
+
+fn completions(cli: &Cli, shell: Shell) -> io::Result<()> {
+    if cli.json {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "completion writes raw shell code; omit --json",
+        ));
+    }
+    let mut command = Cli::command().bin_name("ravel");
+    command.build();
+    let mut stdout = io::stdout().lock();
+    shell.try_generate(&command, &mut stdout)?;
+    stdout.flush()
 }
 
 fn build_info(cli: &Cli) -> io::Result<()> {

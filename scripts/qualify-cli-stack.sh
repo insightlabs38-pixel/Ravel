@@ -6,6 +6,7 @@ binary="$(python3 -c 'import pathlib,sys;print(pathlib.Path(sys.argv[1]).resolve
 ulimit -c 0
 ulimit -s 1024
 "$binary" --version >/dev/null
+"$binary" completion bash >/dev/null
 "$binary" pack verify --help >/dev/null
 "$binary" change split --help >/dev/null
 "$binary" project snapshot diff --help >/dev/null
