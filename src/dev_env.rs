@@ -136,7 +136,9 @@ impl DevEnv {
             "--wait-timeout",
             READY_WAIT,
         ];
-        let ready = self.run(&docker, &state, &args, Duration::from_secs(30));
+        let ready = self
+            .run(&docker, &state, &args, Duration::from_secs(30))
+            .and_then(|_| self.confirm_loopback(&docker, &state));
         if let Err(e) = ready {
             if !previously_active
                 && self
@@ -244,10 +246,21 @@ impl DevEnv {
             ));
         }
         self.check_document(&state)?;
+        self.port_with(&Docker::local(&self.root)?, &state, service, target)
+            .map(|port| port.to_string())
+    }
+
+    fn port_with(
+        &self,
+        docker: &Docker,
+        state: &State,
+        service: &str,
+        target: u16,
+    ) -> io::Result<std::net::SocketAddr> {
         let target = target.to_string();
         let bytes = self.run(
-            &Docker::local(&self.root)?,
-            &state,
+            docker,
+            state,
             &["port", service, &target],
             Duration::from_secs(10),
         )?;
@@ -256,10 +269,36 @@ impl DevEnv {
             .trim()
             .parse()
             .map_err(io::Error::other)?;
-        if !address.ip().is_loopback() {
+        if !address.ip().is_loopback() || address.port() == 0 {
             return Err(invalid("Docker reported a non-loopback development port"));
         }
-        Ok(address.to_string())
+        Ok(address)
+    }
+
+    fn confirm_loopback(&self, docker: &Docker, state: &State) -> io::Result<()> {
+        let deadline = Instant::now() + Duration::from_secs(4);
+        for (name, service) in &state.spec.services {
+            for port in &service.ports {
+                let addr = self.port_with(docker, state, name, port.target)?;
+                loop {
+                    match std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(100)) {
+                        Ok(_) => break,
+                        Err(_) if Instant::now() < deadline => {
+                            thread::sleep(Duration::from_millis(40))
+                        }
+                        Err(error) => {
+                            return Err(io::Error::new(
+                                error.kind(),
+                                format!(
+                                    "development service {name} is internally started but its published port {addr} is unreachable: {error}"
+                                ),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     pub fn restart(&self, service: &str) -> io::Result<DevStatus> {
@@ -292,6 +331,7 @@ impl DevEnv {
             ],
             Duration::from_secs(30),
         )?;
+        self.confirm_loopback(&docker, &state)?;
         self.status_with(&docker, &state)
     }
 

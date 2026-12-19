@@ -86,8 +86,9 @@ mod hosted {
         );
         serde_json::from_slice(&out.stdout).unwrap()
     }
-    fn get(endpoint: SocketAddr) -> String {
-        let mut stream = TcpStream::connect_timeout(&endpoint, Duration::from_secs(3)).unwrap();
+    fn get(endpoint: SocketAddr, phase: &str) -> String {
+        let mut stream = TcpStream::connect_timeout(&endpoint, Duration::from_secs(3))
+            .unwrap_or_else(|e| panic!("{phase}: could not connect to {endpoint}: {e}"));
         stream
             .set_read_timeout(Some(Duration::from_secs(3)))
             .unwrap();
@@ -140,7 +141,7 @@ mod hosted {
         let port = success(root, &["port", "demo", "app", "8080"]);
         let address: SocketAddr = port["address"].as_str().unwrap().parse().unwrap();
         assert!(address.ip().is_loopback());
-        assert!(get(address).ends_with("underlying"));
+        assert!(get(address, "initial startup").ends_with("underlying"));
         let same = success(root, &["up", "demo", file, "--trusted-docker"]);
         assert_eq!(service_id(&same, "app"), old);
         assert_eq!(success(root, &["port", "demo", "app", "8080"]), port);
@@ -164,7 +165,9 @@ mod hosted {
         assert_eq!(shell.stdout, b"$UNCHANGED");
         let restarted = success(root, &["restart", "demo", "app"]);
         assert_eq!(service_id(&restarted, "app"), old);
-        assert!(get(address).ends_with("underlying"));
+        let live = success(root, &["port", "demo", "app", "8080"]);
+        let address: SocketAddr = live["address"].as_str().unwrap().parse().unwrap();
+        assert!(get(address, "after explicit restart").ends_with("underlying"));
         fs::write(file, definition.replace("$UNCHANGED", "different")).unwrap();
         assert!(
             !cmd(root, &["up", "demo", file, "--trusted-docker"])
