@@ -50,6 +50,31 @@ pub(super) enum ChangeSetCommand {
         #[arg(long)]
         component: String,
     },
+    /// Review detached restack conflicts across all selected components.
+    RestackPlan {
+        change_set: String,
+        #[arg(long)]
+        onto: SnapshotSelector,
+    },
+    /// Prepare, but do not publish, an exact coordinated restack proposal.
+    PrepareRestack {
+        change_set: String,
+        #[arg(long = "ref", default_value = "main")]
+        reference: BranchName,
+        #[arg(long)]
+        expect: ravel::object::ObjectId,
+        #[arg(long)]
+        committer_name: Option<String>,
+        #[arg(long)]
+        committer_email: Option<String>,
+        /// Resolve an exact conflict as COMPONENT:PATH=ours|theirs|base.
+        #[arg(long)]
+        resolve: Vec<String>,
+    },
+    /// Read the persisted source and decisions of a restacked Snapshot intent.
+    RestackStatus {
+        operation: uuid::Uuid,
+    },
     Prepare {
         change_set: String,
         #[arg(long = "ref", default_value = "main")]
@@ -154,6 +179,117 @@ pub(super) fn run(
                     crate::print_diff_rows(out, component.paths)?;
                 }
                 Ok(())
+            }
+        }
+        ChangeSetCommand::RestackPlan { change_set, onto } => {
+            let report = p.plan_change_set_restack(change_set, onto)?;
+            if cli.json {
+                writeln!(
+                    out,
+                    "{}",
+                    json!({"schema":1,"plan":report,"prepared":false})
+                )
+            } else {
+                writeln!(out, "Restack {} onto {}:", report.source_set, report.onto)?;
+                for member in &report.members {
+                    if member.unchanged_base {
+                        writeln!(out, "  {}: reuse frozen revision", member.component)?;
+                    } else if member.no_unapplied_changes {
+                        writeln!(
+                            out,
+                            "  {}: no unapplied changes; preparation would refuse",
+                            member.component
+                        )?;
+                    } else {
+                        writeln!(
+                            out,
+                            "  {}: {} changed paths, {} conflicts",
+                            member.component,
+                            member.changed_paths,
+                            member.conflicts.len()
+                        )?;
+                        for conflict in &member.conflicts {
+                            writeln!(
+                                out,
+                                "    {}  {:?}",
+                                conflict.composed_path.escape_debug(),
+                                conflict.kind
+                            )?;
+                        }
+                    }
+                }
+                Ok(())
+            }
+        }
+        ChangeSetCommand::PrepareRestack {
+            change_set,
+            reference,
+            expect,
+            committer_name,
+            committer_email,
+            resolve,
+        } => {
+            let committer = crate::identity(committer_name.as_deref(), committer_email.as_deref())?;
+            let mut choices = BTreeMap::<String, ravel::replay::ReplayChoices>::new();
+            for rule in resolve {
+                let (component, rest) = rule
+                    .split_once(':')
+                    .ok_or_else(|| invalid("expected COMPONENT:PATH=SIDE"))?;
+                let (path, side) = rest
+                    .rsplit_once('=')
+                    .ok_or_else(|| invalid("expected COMPONENT:PATH=SIDE"))?;
+                let path: RepoPath = path.parse().map_err(io::Error::other)?;
+                let side = match side {
+                    "ours" => ravel::replay::Choice::Ours,
+                    "theirs" => ravel::replay::Choice::Theirs,
+                    "base" => ravel::replay::Choice::Base,
+                    _ => {
+                        return Err(invalid(
+                            "restack conflict side must be ours, theirs or base",
+                        ));
+                    }
+                };
+                if component.is_empty()
+                    || choices
+                        .entry(component.to_owned())
+                        .or_default()
+                        .insert(path, side)
+                        .is_some()
+                {
+                    return Err(invalid("duplicate or empty component restack choice"));
+                }
+            }
+            let restack =
+                p.prepare_change_set_restack(change_set, reference, *expect, choices, committer)?;
+            if cli.json {
+                writeln!(
+                    out,
+                    "{}",
+                    json!({"schema":1,"operation":restack.intent.operation,
+                    "snapshot":restack.intent.snapshot.id.to_string(),"restack":restack.receipt,"published":false})
+                )
+            } else {
+                writeln!(
+                    out,
+                    "Prepared coordinated restack {}: Snapshot {}.",
+                    restack.intent.operation, restack.intent.snapshot.id
+                )
+            }
+        }
+        ChangeSetCommand::RestackStatus { operation } => {
+            let proof = p.change_set_restack_receipt(*operation)?;
+            if cli.json {
+                writeln!(
+                    out,
+                    "{}",
+                    json!({"schema":1,"operation":operation,"restack":proof})
+                )
+            } else {
+                writeln!(
+                    out,
+                    "Restack {operation}: set {} onto {}",
+                    proof.source_set, proof.onto
+                )
             }
         }
         ChangeSetCommand::Impact {

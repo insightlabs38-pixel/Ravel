@@ -36,9 +36,10 @@ pub struct SnapshotIntent {
 }
 
 #[derive(Clone, Copy)]
-enum SnapshotOrigin {
+enum SnapshotOrigin<'a> {
     Ordinary,
     ChangeSet(Uuid, ObjectId),
+    Restack(&'a crate::change_sets::restack::RestackReceipt),
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     Workspace {
         id: Uuid,
@@ -497,6 +498,21 @@ impl Project {
         self.prepare_snapshot_inner(reference, expected, overrides, origin)
     }
 
+    pub(crate) fn prepare_restacked_snapshot(
+        &self,
+        reference: &BranchName,
+        expected: ObjectId,
+        overrides: &BTreeMap<String, Revision>,
+        proof: &crate::change_sets::restack::RestackReceipt,
+    ) -> io::Result<SnapshotIntent> {
+        self.prepare_snapshot_inner(
+            reference,
+            Some(expected),
+            overrides,
+            SnapshotOrigin::Restack(proof),
+        )
+    }
+
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     pub(crate) fn prepare_snapshot_from_writable_workspace(
         &self,
@@ -591,7 +607,7 @@ impl Project {
         reference: &BranchName,
         expected: Option<ObjectId>,
         overrides: &BTreeMap<String, Revision>,
-        origin: SnapshotOrigin,
+        origin: SnapshotOrigin<'_>,
     ) -> io::Result<SnapshotIntent> {
         let mut db = self.connection()?;
         let tx = db.transaction().map_err(sql_error)?;
@@ -613,6 +629,15 @@ impl Project {
                 .is_none_or(|value| value.manifest != manifest.id)
         {
             return Err(stale("Change Set base manifest has changed"));
+        }
+        if let SnapshotOrigin::Restack(proof) = origin {
+            if manifest.id.to_string() != proof.manifest
+                || parent
+                    .as_ref()
+                    .is_none_or(|value| value.manifest != manifest.id)
+            {
+                return Err(stale("Project manifest changed since the restack target"));
+            }
         }
         let workspace_origin: Option<Uuid> = match origin {
             #[cfg(any(target_os = "linux", target_os = "macos", windows))]
@@ -724,6 +749,12 @@ impl Project {
         }
         if let SnapshotOrigin::ChangeSet(id, selection) = origin {
             crate::change_sets::associate(&tx, id, selection, expected, op)?;
+        }
+        if let SnapshotOrigin::Restack(proof) = origin {
+            let base = parent
+                .as_ref()
+                .ok_or_else(|| invalid("restack needs a published parent"))?;
+            crate::change_sets::restack::record(&tx, op, base, &snapshot, proof)?;
         }
         if let Some(workspace) = workspace_origin {
             let Some(base) = expected else {

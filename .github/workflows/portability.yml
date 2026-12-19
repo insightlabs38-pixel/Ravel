@@ -37,6 +37,8 @@ on:
       - 'tests/merge_portable.rs'
       - 'src/pipeline/merge.rs'
       - 'tests/pipeline.rs'
+      - 'src/change_sets/restack.rs'
+      - 'tests/change_set.rs'
   workflow_dispatch:
 permissions:
   contents: read

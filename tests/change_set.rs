@@ -349,3 +349,352 @@ inputs=['ops/f']
     assert_eq!(historical_impact["impact"], draft_impact["impact"]);
     assert_eq!(project.snapshot_ref(&main).unwrap(), Some(snap));
 }
+
+#[test]
+fn coordinated_restack_prepares_one_exact_proposal_and_retains_original_changes() {
+    use ravel::{
+        change_sets::{ChangeSelection, SetPhase},
+        object::ObjectId,
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let who = Identity {
+        name: b"Restack".to_vec(),
+        email: b"restack@example.test".to_vec(),
+        seconds: 5,
+        offset_minutes: 0,
+    };
+    let main = "main".parse().unwrap();
+    let repo_dir = |name: &str| {
+        let d = root.join(name);
+        fs::create_dir(&d).unwrap();
+        Repository::initialize(&d).unwrap()
+    };
+    let commit = |repo: &Repository, files: &[(&str, &str)]| -> ObjectId {
+        let mut paths = Vec::new();
+        for (name, value) in files {
+            fs::write(repo.info().root.join(name), value).unwrap();
+            paths.push(name.parse().unwrap());
+        }
+        repo.stage_files(paths).unwrap();
+        repo.commit_staged(&main, who.clone(), b"exact base development".to_vec())
+            .unwrap()
+    };
+    let app = repo_dir("owner-app");
+    let lib = repo_dir("owner-lib");
+    let ops = repo_dir("owner-ops");
+    let a0 = commit(
+        &app,
+        &[
+            ("f", "initial app"),
+            (
+                "ci.toml",
+                r#"
+schema=1
+name='restack-fixture'
+[[tasks]]
+name='compose'
+argv=['/bin/sh','-c','cat app/f lib/f ops/f > result']
+outputs=['result']
+"#,
+            ),
+        ],
+    );
+    let l0 = commit(&lib, &[("f", "initial lib")]);
+    let o0 = commit(&ops, &[("f", "independent ops")]);
+    let dir = root.join("project");
+    fs::create_dir(&dir).unwrap();
+    let p = Project::initialize(&dir, "restack").unwrap();
+    for (name, repo, needs) in [
+        ("lib", &lib, vec![]),
+        ("app", &app, vec!["lib".to_owned()]),
+        ("ops", &ops, vec![]),
+    ] {
+        p.add_component(
+            repo,
+            ComponentSpec {
+                name: name.into(),
+                mount: name.into(),
+                role: "source".into(),
+                requires: needs,
+            },
+        )
+        .unwrap();
+    }
+    #[cfg(unix)]
+    {
+        let cfg = app
+            .pipeline_plan(&Revision::Current, &"ci.toml".parse().unwrap())
+            .unwrap();
+        let m = p.manifest().unwrap();
+        let file = root.join("protected.toml");
+        fs::write(
+            &file,
+            format!(
+                "required_pipeline = \"{}\"\n{}",
+                cfg.pipeline,
+                m.manifest.canonical_toml().unwrap()
+            ),
+        )
+        .unwrap();
+        cli(
+            &dir,
+            &[
+                "project",
+                "apply",
+                file.to_str().unwrap(),
+                "--expect",
+                &m.id.to_string(),
+            ],
+            true,
+        );
+    }
+    let publish = |operation: uuid::Uuid| {
+        #[cfg(unix)]
+        {
+            let result = cli(
+                &dir,
+                &[
+                    "pipeline",
+                    "run",
+                    "ci.toml",
+                    "--proposal",
+                    &operation.to_string(),
+                    "--component",
+                    "app",
+                    "--trusted-host",
+                ],
+                true,
+            );
+            assert_eq!(result["run"]["full_coverage"], true);
+            cli(
+                &dir,
+                &[
+                    "project",
+                    "snapshot",
+                    "attest",
+                    &operation.to_string(),
+                    "--run",
+                    result["run"]["id"].as_str().unwrap(),
+                ],
+                true,
+            );
+        }
+        p.resume_snapshot(operation).unwrap()
+    };
+    let initial = p.prepare_snapshot(&main, None, &BTreeMap::new()).unwrap();
+    let first = publish(initial.operation);
+    let edit = |repo: &Repository, data: &str| {
+        let change = repo
+            .create_change("selected", "frozen contribution", &Revision::Current)
+            .unwrap();
+        fs::write(repo.info().root.join("f"), data).unwrap();
+        repo.revise_change(
+            "selected",
+            RevisionCapture {
+                include: vec!["f".parse().unwrap()],
+                remove: vec![],
+                author: who.clone(),
+                message: "frozen feature edit".into(),
+                expected: change.current.id,
+            },
+        )
+        .unwrap()
+    };
+    let a = edit(&app, "candidate app");
+    let l = edit(&lib, "candidate lib");
+    let set = p
+        .create_change_set(
+            "topic",
+            "changes crossing components",
+            &"main".parse().unwrap(),
+            &BTreeMap::from([
+                (
+                    "app".into(),
+                    ChangeSelection {
+                        change: "selected".into(),
+                        revision: Some(a.id),
+                    },
+                ),
+                (
+                    "lib".into(),
+                    ChangeSelection {
+                        change: "selected".into(),
+                        revision: Some(l.id),
+                    },
+                ),
+            ]),
+        )
+        .unwrap();
+    let a1 = commit(
+        &app,
+        &[("f", "concurrent app"), ("notes", "owner app notes")],
+    );
+    let l1 = commit(
+        &lib,
+        &[("f", "concurrent lib"), ("notes", "owner lib notes")],
+    );
+    let next = p
+        .prepare_snapshot(
+            &main,
+            Some(first.id),
+            &BTreeMap::from([
+                ("app".into(), Revision::Commit(a1)),
+                ("lib".into(), Revision::Commit(l1)),
+            ]),
+        )
+        .unwrap();
+    let next = publish(next.operation);
+    assert_ne!(a0, a1);
+    assert_ne!(l0, l1);
+    fs::write(app.info().root.join("f"), "dirty working app").unwrap();
+    fs::write(lib.info().root.join("f"), "dirty working lib").unwrap();
+    fs::write(lib.info().root.join("staged"), "unrelated staged change").unwrap();
+    lib.stage_files(vec!["staged".parse().unwrap()]).unwrap();
+    let staged = lib.staged_entries().unwrap();
+    let before = p.snapshot_intents(20).unwrap().len();
+    let preview = cli(
+        &dir,
+        &[
+            "project",
+            "change-set",
+            "restack-plan",
+            "topic",
+            "--onto",
+            "main",
+        ],
+        true,
+    );
+    assert_eq!(preview["prepared"], false);
+    assert_eq!(
+        preview["plan"]["source_selection"],
+        set.selection.to_string()
+    );
+    let mut conflicts: Vec<_> = preview["plan"]["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["conflicts"][0]["composed_path"].as_str().unwrap())
+        .collect();
+    conflicts.sort_unstable();
+    assert_eq!(conflicts, ["app/f", "lib/f"]);
+    assert_eq!(p.snapshot_intents(20).unwrap().len(), before);
+    assert!(
+        p.prepare_change_set_restack("topic", &main, first.id, BTreeMap::new(), who.clone())
+            .is_err()
+    );
+    assert!(
+        p.prepare_change_set_restack("topic", &main, next.id, BTreeMap::new(), who.clone())
+            .is_err()
+    );
+    assert_eq!(p.snapshot_intents(20).unwrap().len(), before);
+    let absent = root.join("lib-offline");
+    fs::rename(&lib.info().root, &absent).unwrap();
+    assert!(
+        p.plan_change_set_restack("topic", &"main".parse().unwrap())
+            .is_err()
+    );
+    fs::rename(&absent, &lib.info().root).unwrap();
+
+    let build = cli(
+        &dir,
+        &[
+            "project",
+            "change-set",
+            "prepare-restack",
+            "topic",
+            "--expect",
+            &next.id.to_string(),
+            "--committer-name",
+            "Owner",
+            "--committer-email",
+            "owner@example.test",
+            "--resolve",
+            "app:f=theirs",
+            "--resolve",
+            "lib:f=base",
+        ],
+        true,
+    );
+    assert_eq!(build["published"], false);
+    let op: uuid::Uuid = build["operation"].as_str().unwrap().parse().unwrap();
+    let reopened = Project::open(&dir).unwrap();
+    assert_eq!(reopened.snapshot_ref(&main).unwrap(), Some(next.id));
+    assert_eq!(reopened.change_set("topic").unwrap().phase, SetPhase::Draft);
+    assert_eq!(
+        reopened.change_set("topic").unwrap().selection,
+        set.selection
+    );
+    let status = cli(
+        &dir,
+        &["project", "change-set", "restack-status", &op.to_string()],
+        true,
+    );
+    assert_eq!(status["restack"], build["restack"]);
+    let prepared = p.snapshot_intent(op).unwrap().unwrap();
+    assert_eq!(prepared.snapshot.parents, vec![next.id]);
+    let mut candidate_roots = BTreeMap::new();
+    for (repo, parent, frozen) in [(&app, a1, a.id), (&lib, l1, l.id)] {
+        let target = prepared
+            .snapshot
+            .pins
+            .iter()
+            .find(|pin| pin.repository == repo.info().id)
+            .unwrap();
+        let core = repo
+            .inspect_revision(&Revision::Commit(target.commit))
+            .unwrap()
+            .commit;
+        assert_eq!(core.parents, vec![parent]);
+        assert!(
+            String::from_utf8(core.message)
+                .unwrap()
+                .contains(&frozen.to_string())
+        );
+        assert_eq!(repo.read_branch(&main).unwrap(), Some(parent));
+        assert_eq!(repo.changes(10).unwrap().len(), 1);
+        assert_eq!(repo.change("selected").unwrap().current.id, frozen);
+        candidate_roots.insert(repo.info().id, target.commit);
+    }
+    assert_eq!(candidate_roots.len(), 2);
+    assert!(
+        prepared
+            .snapshot
+            .pins
+            .iter()
+            .any(|pin| pin.repository == ops.info().id && pin.commit == o0)
+    );
+    assert_eq!(lib.staged_entries().unwrap(), staged);
+    assert_eq!(
+        fs::read(app.info().root.join("f")).unwrap(),
+        b"dirty working app"
+    );
+    assert_eq!(
+        fs::read(lib.info().root.join("f")).unwrap(),
+        b"dirty working lib"
+    );
+    #[cfg(unix)]
+    {
+        assert!(reopened.resume_snapshot(op).is_err());
+        assert_eq!(reopened.snapshot_ref(&main).unwrap(), Some(next.id));
+    }
+    let published = publish(op);
+    assert_eq!(published.id, prepared.snapshot.id);
+    assert_eq!(
+        p.change_set_restack_receipt(op).unwrap().onto,
+        next.id.to_string()
+    );
+    let checkout = root.join("materialized");
+    p.materialize_snapshot(&"main".parse().unwrap(), &checkout)
+        .unwrap();
+    for (name, text) in [
+        ("app/f", "candidate app"),
+        ("app/notes", "owner app notes"),
+        ("lib/f", "initial lib"),
+        ("lib/notes", "owner lib notes"),
+        ("ops/f", "independent ops"),
+    ] {
+        assert_eq!(fs::read_to_string(checkout.join(name)).unwrap(), text);
+    }
+    assert_eq!(p.change_set("topic").unwrap().phase, SetPhase::Draft);
+}

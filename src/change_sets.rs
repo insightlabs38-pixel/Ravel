@@ -1,4 +1,6 @@
 //! Coordinated immutable Change revision selections over a published Snapshot.
+pub mod restack;
+
 use crate::{
     diff::DiffRow,
     history::load_commit,
@@ -593,6 +595,11 @@ fn read(c: &Connection, project: Uuid, selector: &str) -> io::Result<ChangeSet> 
 }
 
 fn validate_member(base: &Snapshot, item: &Member, repo: &Repository) -> io::Result<()> {
+    validate_member_identity(base, item, repo)?;
+    repo.verify_commit_closure(item.proposed_commit)
+}
+
+fn validate_member_identity(base: &Snapshot, item: &Member, repo: &Repository) -> io::Result<()> {
     let pin = base.pins.iter().find(|pin| pin.component == item.component);
     if !pin.is_some_and(|pin| pin.repository == item.repository && pin.commit == item.old_commit) {
         return Err(invalid("Change Set base pin no longer matches"));
@@ -606,7 +613,7 @@ fn validate_member(base: &Snapshot, item: &Member, repo: &Repository) -> io::Res
             "Change Set member differs from its immutable revision",
         ));
     }
-    repo.verify_commit_closure(rev.proposed)
+    Ok(())
 }
 
 fn review_path(mount: &str, path: &str) -> io::Result<String> {

@@ -20,3 +20,31 @@ Before preparing a Change Set, run `ravel project change-set diff NAME` to inspe
 
 The pinned diff planner now joins the two sorted file maps directly, preserving exact output ordering, content/mode checks and ambiguous-rename behavior. In eight interleaved optimized in-memory comparisons over 65,536 paths, identical output took 39.51 → 2.73 ms median with no changes and 49.43 → 8.74 ms with 128 actual content changes. This isolates diff-map comparison and its selected Blob checks, not tree enumeration or full CLI latency. Reproduce with `cargo test --release --locked --lib diff::ordered_diff_tests::ordered_diff_comparison -- --ignored --nocapture`; raw rows: `../../research/vcs/DIFF_SCAN_RESULTS.csv`.
 A second interleaved run confirmed the improvement and added a denser holdout: no-change 32.49 → 2.28 ms, 128 changes 35.44 → 4.86 ms, and 4,096 changes 80.57 → 49.82 ms. All 24 exact comparison pairs in that run were faster; file-system reads, text edits, rename classification, and output were still checked.
+
+## Rebase a frozen Change Set onto an advanced Project Snapshot
+
+`project change-set restack-plan SET --onto SNAPSHOT` reviews every selected
+member against the exact target pins. The target must descend from the
+original Snapshot; changed component pins must also descend from their
+recorded native bases. The plan lists exact conflicts with paths relative
+to each component and under its Project mount. It opens neither dirty
+checkouts nor moving repository refs, and makes no changes.
+
+`project change-set prepare-restack SET --expect SNAPSHOT_ID` requires that
+the selected Project ref still points to that exact target. Supply an
+explicit `--resolve COMPONENT:PATH=theirs` (or `ours` or `base`) per reported
+conflict. `ours` means the target pin, and `theirs` means the source Change
+revision. Incomplete or extra choices and replays that would silently drop
+a selected Change are refused. After all members validate, candidate commits
+are constructed detached. The original source Set and named Changes stay
+unchanged. Selected members whose bases did not move reuse their exact
+frozen revisions; all nonmembers retain their target pins.
+
+The proposal follows normal Snapshot CI/publish rules; preparation alone
+provides no CI evidence and does not move any ref. `project change-set
+restack-status OPERATION` reopens its exact original selection, targets,
+conflict choices and resulting candidate IDs. A process cut before the
+single Project proposal transaction may leave detached native objects, but
+does not create a half-composed proposal or publish a member branch. Replay
+is bounded and never runs source commands. Current scope is 64 selected
+components over a bounded first-parent Project ancestry.
