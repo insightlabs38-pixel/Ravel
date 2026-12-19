@@ -33,8 +33,29 @@ width-two comparison. Those executions still verified exact independent
 clones, but prove no default performance conclusion. The earlier
 segment and RSS measurements switched the width inside one executable
 and are unaffected. Product behavior remains serial pending an exact
-fresh-build full-CLI comparison. The driver now rejects identical
-executables.
+fresh-build full-CLI comparison. The driver now rejects identical executables. The corrected comparison
+below uses clean package-level release builds between variants.
+
+**Corrected full-CLI comparison.** Six new alternating real RustFS pairs
+used separately cleaned release package builds with distinct binary
+digests: serial ea81c34afbbbb23fded775606218002dcea5f88f3ce6ce816766486e23f3838a;
+two parts 1e2c89f2228f328a0ca8fb1184505a540f0f9191aabb9a9478ca301318a97439.
+The clean-build guard ran before the first actual provider fixture.
+
+| Complete matched Project workflow, buffered readback | Serial | Two pending | Paired wins for two |
+| --- | ---: | ---: | ---: |
+| Actual RustFS fresh push | 678.85 ms | 443.10 ms | 4/6 |
+| Actual RustFS witnessed reconcile | 72.42 ms | 76.63 ms | 2/6 |
+
+Fresh client median peak RSS was 42,208 versus 59,068 KiB; witnessed
+was 33,040 versus 41,010 KiB. Fresh client CPU was 197.00 versus 225.20
+ms, and both arms restored and deep-verified the exact two-repository
+Project every time. Transfer/head witness counts stayed equal. This is
+evidence of a fresh upload speed/memory tradeoff **on the older buffered
+readback path**, not a verdict about combining with the newly admitted
+streaming readback. Keep the current serial default. A possible follow-up
+is one versus two only for fresh uploads on the same streamed baseline,
+keeping warm reconciles single-part. [Corrected CSV](S3_SEGMENT_OVERLAP_DISTINCT_CLI.csv).
 
 Reproduce from 14d8a5cc21931bb5a0cf47ebaea0318644a7fd95eefacf88a42be38a5217b99f:
 apply [the experiment patch](S3_SEGMENT_OVERLAP_EXPERIMENT.patch) to an
