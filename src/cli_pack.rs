@@ -48,6 +48,9 @@ pub(super) enum PackCommand {
         /// Verify the sources and preview the replacement size without writing.
         #[arg(long)]
         dry_run: bool,
+        /// Match the exact plan ID returned by a previous dry-run.
+        #[arg(long, conflicts_with = "dry_run")]
+        expect_plan: Option<ObjectId>,
     },
     /// Verify the index and every payload; optionally reconstruct a damaged footer in memory.
     Verify {
@@ -132,6 +135,7 @@ pub(super) fn run(cli: &crate::Cli, command: &PackCommand) -> io::Result<()> {
             sources,
             compact,
             dry_run,
+            expect_plan,
         } => {
             let repo = crate::repository_at(cli)?;
             let encoding = if *compact {
@@ -143,7 +147,9 @@ pub(super) fn run(cli: &crate::Cli, command: &PackCommand) -> io::Result<()> {
                 let preview = repo.pool().preview_repack_blobs(sources, encoding)?;
                 json!({"schema":1,"action":"repack_preview","preview":preview,"original_copies_retained":true})
             } else {
-                let result = repo.pool().repack_blobs(sources, encoding)?;
+                let result = repo
+                    .pool()
+                    .repack_blobs_at(sources, encoding, *expect_plan)?;
                 json!({"schema":1,"action":"repack","repacking":result,"original_copies_retained":true})
             }
         }
@@ -241,6 +247,9 @@ pub(super) fn run(cli: &crate::Cli, command: &PackCommand) -> io::Result<()> {
             PackCommand::Repack { dry_run: true, .. } => {
                 let plan = &result["preview"];
                 if plan["would_repack"].as_bool() == Some(true) {
+                    if let Some(id) = plan["plan_id"].as_str() {
+                        writeln!(out, "Exact plan: {id}")?;
+                    }
                     writeln!(
                         out,
                         "Verified {} records; at most {} bytes for one replacement file. No routes or packs changed.",

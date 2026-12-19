@@ -246,7 +246,18 @@ impl LoosePool {
         sources: &[ObjectId],
         encoding: crate::blob_pack::PackEncoding,
     ) -> io::Result<PackRelayout> {
-        let receipt = pack_catalog::relocate(self, self.root(), sources, encoding)?;
+        self.repack_blobs_at(sources, encoding, None)
+    }
+
+    /// Refuse a guarded repack if its exact preview no longer describes this
+    /// pool and encoding's selected routes.
+    pub fn repack_blobs_at(
+        &self,
+        sources: &[ObjectId],
+        encoding: crate::blob_pack::PackEncoding,
+        expected: Option<ObjectId>,
+    ) -> io::Result<PackRelayout> {
+        let receipt = pack_catalog::relocate(self, self.root(), sources, encoding, expected)?;
         self.catalog.reopen_locator()?;
         Ok(receipt)
     }

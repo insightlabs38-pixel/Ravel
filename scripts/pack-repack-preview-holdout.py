@@ -71,7 +71,12 @@ with tempfile.TemporaryDirectory(dir=scratch, prefix="ravel-preview-repack-") as
         assert files_in_root() == damaged_state
         source.write_bytes(saved)
 
-        repacked = cli(*options)["repacking"]
+        assert len(preview["plan_id"]) == 64
+        wrong = (("pack", "repack", "--from", ids[0], "--from", ids[1]) if mode == "compact"
+                 else (*options, "--compact"))
+        cli(*wrong, "--expect-plan", preview["plan_id"], fails=True)
+        assert files_in_root() == unchanged
+        repacked = cli(*options, "--expect-plan", preview["plan_id"])["repacking"]
         target = catalog / f'{repacked["target"]}.pack'
         assert target.is_file() and target not in files
         actual = target.stat().st_size
@@ -95,8 +100,11 @@ with tempfile.TemporaryDirectory(dir=scratch, prefix="ravel-preview-repack-") as
         assert not repeat["would_repack"] and not repeat["source_files_verified"]
         assert repeat["replacement_file_upper_bound_bytes"] == 0
         assert files_in_root() == before_repeat
+        cli(*options, "--expect-plan", preview["plan_id"], fails=True)
+        assert files_in_root() == before_repeat
         evidence[mode] = {"planned_file_upper_bound": preview["replacement_file_upper_bound_bytes"],
                           "actual_file_bytes": actual, "source_file_bytes": preview["source_file_bytes"],
                           "records": preview["records"], "preview_wrote_no_files": True,
-                          "corrupt_source_refused": True, "original_pack_bytes_and_ref_unchanged": True}
+                          "corrupt_source_refused": True, "original_pack_bytes_and_ref_unchanged": True,
+                          "exact_guard_accepted_and_stale_refused": True}
     print(json.dumps({"fixture_git": pin, "modes": evidence}, sort_keys=True))

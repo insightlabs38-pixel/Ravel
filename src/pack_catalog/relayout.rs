@@ -4,7 +4,7 @@ use crate::{
     blob_pack::{BlobPack, PackEncoding},
     object::ObjectId,
     pool::LoosePool,
-    repository::{database, sql_error},
+    repository::{database, read_pool_id, sql_error},
 };
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::Serialize;
@@ -31,6 +31,8 @@ pub struct PackRelayout {
 #[derive(Debug, Serialize)]
 pub struct PackRelayoutPreview {
     pub sources: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plan_id: Option<String>,
     pub active_source_packs: usize,
     pub source_file_bytes: u64,
     pub source_files_verified: bool,
@@ -43,6 +45,7 @@ pub struct PackRelayoutPreview {
 struct VerifiedPlan {
     sources: Vec<String>,
     locators: BTreeMap<ObjectId, i64>,
+    route_sources: BTreeMap<i64, ObjectId>,
     active_source_packs: usize,
     source_file_bytes: u64,
     payload_bytes: u64,
@@ -52,6 +55,35 @@ struct VerifiedPlan {
 impl VerifiedPlan {
     fn would_repack(&self) -> bool {
         self.active_source_packs >= 2
+    }
+
+    fn plan_id(&self, root: &Path, encoding: PackEncoding) -> io::Result<Option<ObjectId>> {
+        let pool = match read_pool_id(root) {
+            Ok(pool) => pool,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let mut h = blake3::Hasher::new();
+        h.update(b"RAVEL\0PACK-RELAYOUT-PLAN\0v1\0");
+        h.update(pool.as_bytes());
+        h.update(&[match encoding {
+            PackEncoding::Raw => 0,
+            PackEncoding::Compact => 1,
+        }]);
+        h.update(&(self.sources.len() as u64).to_le_bytes());
+        for source in &self.sources {
+            h.update(source.as_bytes());
+        }
+        h.update(&(self.locators.len() as u64).to_le_bytes());
+        for (blob, route) in &self.locators {
+            let pack = self
+                .route_sources
+                .get(route)
+                .ok_or_else(|| io::Error::other("selected plan route lost its source pack"))?;
+            h.update(&blob.0);
+            h.update(&pack.0);
+        }
+        Ok(Some(ObjectId(*h.finalize().as_bytes())))
     }
 
     fn confirm_shelf(&self, catalog: &Path) -> io::Result<()> {
@@ -70,7 +102,7 @@ pub(crate) fn preview(
     sources: &[ObjectId],
     encoding: PackEncoding,
 ) -> io::Result<PackRelayoutPreview> {
-    let checked = checked_plan(root, sources)?;
+    let checked = checked_plan(root, sources, None)?;
     let writes_replacement = checked.would_repack();
     if writes_replacement {
         checked.confirm_shelf(&root.join("packs"))?;
@@ -85,8 +117,10 @@ pub(crate) fn preview(
     } else {
         0
     };
+    let plan_id = checked.plan_id(root, encoding)?.map(|id| id.to_string());
     Ok(PackRelayoutPreview {
         sources: checked.sources,
+        plan_id,
         active_source_packs: checked.active_source_packs,
         source_file_bytes: checked.source_file_bytes,
         source_files_verified: writes_replacement,
@@ -111,8 +145,9 @@ pub(crate) fn relocate(
     root: &Path,
     sources: &[ObjectId],
     encoding: PackEncoding,
+    expected: Option<ObjectId>,
 ) -> io::Result<PackRelayout> {
-    relocate_with(pool, root, sources, encoding, || {})
+    relocate_with(pool, root, sources, encoding, expected, || {})
 }
 
 fn relocate_with(
@@ -120,9 +155,10 @@ fn relocate_with(
     root: &Path,
     sources: &[ObjectId],
     encoding: PackEncoding,
+    expected: Option<ObjectId>,
     before_commit: impl FnOnce(),
 ) -> io::Result<PackRelayout> {
-    let plan = checked_plan(root, sources)?;
+    let plan = checked_plan(root, sources, expected.map(|id| (encoding, id)))?;
     let catalog = root.join("packs");
     let mut receipt = PackRelayout {
         sources: Vec::new(),
@@ -166,7 +202,11 @@ fn relocate_with(
     Ok(receipt)
 }
 
-fn checked_plan(root: &Path, sources: &[ObjectId]) -> io::Result<VerifiedPlan> {
+fn checked_plan(
+    root: &Path,
+    sources: &[ObjectId],
+    expected: Option<(PackEncoding, ObjectId)>,
+) -> io::Result<VerifiedPlan> {
     use cap_fs_ext::DirExt;
     use cap_std::{ambient_authority, fs::Dir};
     let requested = sources.iter().copied().collect::<BTreeSet<_>>();
@@ -215,11 +255,21 @@ fn checked_plan(root: &Path, sources: &[ObjectId]) -> io::Result<VerifiedPlan> {
     let mut plan = VerifiedPlan {
         sources: requested.iter().map(ToString::to_string).collect(),
         locators,
+        route_sources: selected.iter().map(|(seq, row)| (*seq, row.id)).collect(),
         active_source_packs: by_pack.len(),
         source_file_bytes,
         payload_bytes: 0,
         physical,
     };
+    if let Some((encoding, token)) = expected {
+        plan.confirm_shelf(&catalog)?;
+        if plan.plan_id(root, encoding)? != Some(token) {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "expected repack plan no longer matches this pool, format or active routes",
+            ));
+        }
+    }
     if !plan.would_repack() {
         // No selected pair contributes active routes; this is a no-op.
         return Ok(plan);
@@ -438,6 +488,75 @@ mod tests {
     }
 
     #[test]
+    fn exact_preview_binds_pool_and_routes_but_not_unrelated_catalog_entries() {
+        let f = Fixture::new();
+        let equivalent = Fixture::new();
+        for root in [f.root(), equivalent.root()] {
+            fs::write(root.join("ID"), uuid::Uuid::new_v4().to_string()).unwrap();
+        }
+        let pool = LoosePool::open(f.root()).unwrap();
+        let peer = LoosePool::open(equivalent.root()).unwrap();
+        assert_eq!(f.sources, equivalent.sources);
+        let preview = pool
+            .preview_repack_blobs(&f.sources, PackEncoding::Raw)
+            .unwrap();
+        let expected: ObjectId = preview.plan_id.unwrap().parse().unwrap();
+        let peer_preview = peer
+            .preview_repack_blobs(&equivalent.sources, PackEncoding::Raw)
+            .unwrap();
+        assert_ne!(
+            peer_preview.plan_id.as_deref(),
+            Some(expected.to_string().as_str())
+        );
+
+        let catalog = f.catalog();
+        let state = fs::read(catalog.join("state.sqlite")).unwrap();
+        for (encoding, plan) in [
+            (PackEncoding::Compact, expected),
+            (
+                PackEncoding::Raw,
+                peer_preview.plan_id.unwrap().parse().unwrap(),
+            ),
+        ] {
+            let refused = pool
+                .repack_blobs_at(&f.sources, encoding, Some(plan))
+                .unwrap_err();
+            assert_eq!(refused.kind(), io::ErrorKind::WouldBlock);
+            assert_eq!(fs::read(catalog.join("state.sqlite")).unwrap(), state);
+        }
+
+        let unrelated = pool.put_blob(&b"unrelated"[..], 9).unwrap();
+        let unrelated_file = f.root().join("unrelated.pack");
+        BlobPack::write(&pool, vec![unrelated], &unrelated_file).unwrap();
+        pool.attach_blob_pack(&unrelated_file).unwrap();
+        let same = pool
+            .preview_repack_blobs(&f.sources, PackEncoding::Raw)
+            .unwrap();
+        assert_eq!(same.plan_id.as_deref(), Some(expected.to_string().as_str()));
+        assert_eq!(
+            pool.repack_blobs_at(&f.sources, PackEncoding::Raw, Some(expected))
+                .unwrap()
+                .records,
+            16
+        );
+        let state = fs::read(catalog.join("state.sqlite")).unwrap();
+        assert_eq!(
+            pool.repack_blobs_at(&f.sources, PackEncoding::Raw, Some(expected))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert_eq!(fs::read(catalog.join("state.sqlite")).unwrap(), state);
+        assert!(
+            !pool
+                .preview_repack_blobs(&f.sources, PackEncoding::Raw)
+                .unwrap()
+                .would_repack
+        );
+        f.original_data_is_readable(&pool);
+    }
+
+    #[test]
     fn repack_cut_child() {
         let Some(root) = std::env::var_os("RAVEL_TEST_REPACK_ROOT") else {
             return;
@@ -504,7 +623,7 @@ mod tests {
     fn a_stale_prepared_replacement_does_not_overwrite_another_route_switch() {
         let f = Fixture::new();
         let pool = LoosePool::open(f.root()).unwrap();
-        let stale = relocate_with(&pool, f.root(), &f.sources, PackEncoding::Raw, || {
+        let stale = relocate_with(&pool, f.root(), &f.sources, PackEncoding::Raw, None, || {
             let winner = pool
                 .repack_blobs(&f.sources, PackEncoding::Compact)
                 .unwrap();

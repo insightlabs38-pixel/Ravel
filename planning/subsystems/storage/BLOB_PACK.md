@@ -118,6 +118,16 @@ can use less. This is not a disk-space reservation or total scratch
 estimate. Existing packs stay in place. The later write reads and checks
 current routes independently.
 
+To require the same plan for the write, take the `plan_id` from the
+preview and pass `--expect-plan PLAN_ID` to `pack repack` with the same
+inputs and encoding. The ID binds the pool, source packs, selected
+records and their active routes. An unrelated catalog addition does
+not change it. A different pool, encoding, or selected route fails
+before replacement staging without skipping the normal source checks
+on a matching plan. The ordinary publication transaction still
+compares each live route before it changes. The ID is a stale-decision
+guard, not a reservation or attestation.
+
 If fewer than two sources contribute active routes, there is nothing to
 repack. That receipt records the no-op without claiming a payload or
 file verification. Otherwise the preview checks the exact source files,
