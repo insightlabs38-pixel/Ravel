@@ -241,3 +241,91 @@ fn compressed_pack_holdout() {
         }
     }
 }
+
+#[test]
+#[ignore = "physical v1/v2 interchange comparison; see pack codec holdout script"]
+fn production_pack_holdout() {
+    use ravel::blob_pack::PackEncoding;
+    let parent = std::env::var_os("RAVEL_CODEC_SCRATCH").expect("explicit physical scratch");
+    let corpus = std::env::var_os("RAVEL_CODEC_CORPUS").expect("pinned input directory");
+    let t = tempfile::tempdir_in(parent).unwrap();
+    println!(
+        "family,objects,raw_blocks_bytes,compact_blocks_bytes,round,raw_write_us,compact_write_us,raw_read_us,compact_read_us"
+    );
+    for family in ["source", "compressed", "executables", "random"] {
+        let directory = Path::new(&corpus).join(family);
+        if !directory.is_dir() {
+            continue;
+        }
+        let mut inputs = BTreeMap::new();
+        visit(&directory, &mut inputs).unwrap();
+        assert!(!inputs.is_empty());
+        let group = tempfile::tempdir_in(t.path()).unwrap();
+        let pool_dir = group.path().join("loose");
+        fs::create_dir(&pool_dir).unwrap();
+        let pool = LoosePool::open(&pool_dir).unwrap();
+        for (&id, file) in &inputs {
+            assert_eq!(
+                pool.put_blob(file.as_slice(), file.len() as u64).unwrap(),
+                id
+            );
+        }
+        let ids: Vec<_> = inputs.keys().copied().collect();
+        let a = group.path().join("raw.pack");
+        let b = group.path().join("compact.pack");
+        let write = |encoding, path: &Path| {
+            if path.exists() {
+                fs::remove_file(path).unwrap();
+            }
+            let start = Instant::now();
+            BlobPack::write_encoded(&pool, ids.clone(), path, encoding).unwrap();
+            start.elapsed().as_micros()
+        };
+        let mut order = ids.clone();
+        for round in 0..8 {
+            let (raw_write, compact_write) = if round % 2 == 0 {
+                (
+                    write(PackEncoding::Raw, &a),
+                    write(PackEncoding::Compact, &b),
+                )
+            } else {
+                let compact = write(PackEncoding::Compact, &b);
+                (write(PackEncoding::Raw, &a), compact)
+            };
+            let mut a_reader = BlobPack::open(&a).unwrap();
+            let mut b_reader = BlobPack::open(&b).unwrap();
+            let read = |pack: &mut BlobPack| {
+                let start = Instant::now();
+                for id in &order {
+                    pack.copy_blob(*id, io::sink()).unwrap();
+                }
+                start.elapsed().as_micros()
+            };
+            // Initialize buffer tiers once, then keep the order paired.
+            read(&mut a_reader);
+            read(&mut b_reader);
+            let (raw_read, compact_read) = if round % 2 == 0 {
+                (read(&mut a_reader), read(&mut b_reader))
+            } else {
+                let compact = read(&mut b_reader);
+                (read(&mut a_reader), compact)
+            };
+            if round == 0 {
+                for (id, body) in &inputs {
+                    let mut output = Vec::new();
+                    b_reader.copy_blob(*id, &mut output).unwrap();
+                    assert_eq!(&output, body);
+                }
+            }
+            println!(
+                "{family},{},{},{},{round},{raw_write},{compact_write},{raw_read},{compact_read}",
+                ids.len(),
+                allocated(&a),
+                allocated(&b)
+            );
+            let shift = (order.len() / 3 + 1) % order.len();
+            order.rotate_left(shift);
+            order.reverse();
+        }
+    }
+}

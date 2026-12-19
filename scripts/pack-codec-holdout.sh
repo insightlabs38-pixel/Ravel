@@ -29,5 +29,9 @@ gen = random.Random(172055)
 for n, length in enumerate([1024] * 32 + [64 << 10] * 16 + [2 << 20] * 4):
     (root / str(n)).write_bytes(gen.randbytes(length))
 PY
+experiment=compressed_pack_holdout
+if [[ "${RAVEL_CODEC_PRODUCTION:-0}" == 1 ]]; then
+    experiment=production_pack_holdout
+fi
 RAVEL_CODEC_SCRATCH="$parent" RAVEL_CODEC_CORPUS="$corpus" \
-    cargo test --release --locked --test pack_codec_study compressed_pack_holdout -- --ignored --nocapture
+    cargo test --release --locked --test pack_codec_study "$experiment" -- --ignored --nocapture

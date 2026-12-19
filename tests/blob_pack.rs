@@ -657,3 +657,142 @@ fn pack_readers_refuse_linked_donor_even_when_target_is_valid() {
     assert!(BlobPack::open(&link).is_err());
     assert!(BlobPack::recover_index(&link).is_err());
 }
+
+#[test]
+fn compact_pack_uses_exact_mixed_frames_and_repairs_only_verified_blobs() {
+    use ravel::{
+        blob_pack::PackEncoding, format::Identity, repository::Repository, selector::Revision,
+    };
+    use std::process::Command;
+    let t = tempfile::tempdir().unwrap();
+    let source = t.path().join("source");
+    let target = t.path().join("target");
+    fs::create_dir(&source).unwrap();
+    fs::create_dir(&target).unwrap();
+    let repo = Repository::initialize(&source).unwrap();
+    let dest = Repository::initialize(&target).unwrap();
+    let small = b"keep this small record raw";
+    let large = vec![31u8; 1 << 20];
+    let a = repo
+        .pool()
+        .put_blob(small.as_slice(), small.len() as u64)
+        .unwrap();
+    let b = repo
+        .pool()
+        .put_blob(large.as_slice(), large.len() as u64)
+        .unwrap();
+    fs::write(source.join("a"), small).unwrap();
+    fs::write(source.join("b"), &large).unwrap();
+    repo.stage_files(vec!["a".parse().unwrap(), "b".parse().unwrap()])
+        .unwrap();
+    let main = "main".parse().unwrap();
+    let commit = repo
+        .commit_staged(
+            &main,
+            Identity {
+                name: b"Fixture".to_vec(),
+                email: b"fixture@example.test".to_vec(),
+                seconds: 1,
+                offset_minutes: 0,
+            },
+            b"two exact objects".to_vec(),
+        )
+        .unwrap();
+    let exact = t.path().join("cold.pack");
+    let out = Command::new(env!("CARGO_BIN_EXE_ravel"))
+        .arg("--at")
+        .arg(&source)
+        .args([
+            "pack",
+            "from-revision",
+            &commit.to_string(),
+            "--compact",
+            "--into",
+        ])
+        .arg(&exact)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let mut pack = BlobPack::open(&exact).unwrap();
+    assert_eq!(pack.encoding(), PackEncoding::Compact);
+    assert_eq!(pack.len(), 2);
+    pack.verify_all().unwrap();
+
+    let raw = t.path().join("raw.pack");
+    BlobPack::write(repo.pool(), vec![b, a], &raw).unwrap();
+    assert_eq!(BlobPack::open(&raw).unwrap().encoding(), PackEncoding::Raw);
+    assert!(fs::metadata(&exact).unwrap().len() * 8 < fs::metadata(&raw).unwrap().len());
+
+    let duplicate = t.path().join("same-compact.pack");
+    BlobPack::write_encoded(repo.pool(), vec![a, b], &duplicate, PackEncoding::Compact).unwrap();
+    assert_eq!(fs::read(&exact).unwrap(), fs::read(duplicate).unwrap());
+    let extract = t.path().join("extracted");
+    let extract_blob = || {
+        Command::new(env!("CARGO_BIN_EXE_ravel"))
+            .args(["pack", "extract"])
+            .arg(&exact)
+            .arg(b.to_string())
+            .arg("--into")
+            .arg(&extract)
+            .output()
+            .unwrap()
+    };
+    let e = extract_blob();
+    assert!(e.status.success(), "{}", String::from_utf8_lossy(&e.stderr));
+    assert_eq!(fs::read(&extract).unwrap(), large);
+    assert!(!extract_blob().status.success());
+    assert_eq!(fs::read(extract).unwrap(), large);
+
+    let data = fs::read(&exact).unwrap();
+    let footer = u64::from_le_bytes(data[data.len() - 8..].try_into().unwrap()) as usize;
+    let second = u64::from_le_bytes(data[footer + 72..footer + 80].try_into().unwrap()) as usize;
+    let frames = [12, second];
+    assert_eq!(frames.iter().map(|n| data[n + 48]).sum::<u8>(), 1);
+    let compressed = frames.into_iter().find(|n| data[n + 48] == 1).unwrap();
+
+    let truncated = t.path().join("footer-lost.pack");
+    fs::write(&truncated, &data[..footer]).unwrap();
+    assert!(BlobPack::open(&truncated).is_err());
+    let mut recovered = BlobPack::recover_index(&truncated).unwrap();
+    let mut bytes = Vec::new();
+    recovered.copy_blob(b, &mut bytes).unwrap();
+    assert_eq!(bytes, large);
+    bytes.clear();
+    recovered.copy_blob(a, &mut bytes).unwrap();
+    assert_eq!(bytes, small);
+
+    let broken = t.path().join("payload-damaged.pack");
+    let mut altered = data.clone();
+    altered[compressed + 49] ^= 1;
+    fs::write(&broken, &altered).unwrap();
+    let mut corrupt = BlobPack::open(&broken).unwrap();
+    assert!(corrupt.hydrate(dest.pool()).is_err());
+    assert!(dest.pool().verify_blob(a).is_err());
+    assert!(dest.pool().verify_blob(b).is_err());
+    assert!(BlobPack::recover_index(&broken).is_err());
+
+    recovered.hydrate(dest.pool()).unwrap();
+    assert!(dest.branches().unwrap().is_empty());
+    dest.pool().verify_blob(a).unwrap();
+    dest.pool().verify_blob(b).unwrap();
+    let hex = b.to_string();
+    let local = source
+        .join(".ravel/pool/objects")
+        .join(&hex[..2])
+        .join(&hex[2..]);
+    fs::remove_file(local).unwrap();
+    let dry_run =
+        BlobPack::recover_revision(&repo, &Revision::Current, &[&truncated], true, true).unwrap();
+    assert_eq!(dry_run.needed_blobs, 1);
+    assert_eq!(dry_run.installed_blobs, 0);
+    assert_eq!(dry_run.donor_bytes, large.len() as u64);
+    let repaired =
+        BlobPack::recover_revision(&repo, &Revision::Current, &[&truncated], true, false).unwrap();
+    assert_eq!(repaired.installed_blobs, 1);
+    assert_eq!(repo.read_branch(&main).unwrap(), Some(commit));
+    repo.verify(true).unwrap();
+}

@@ -1,4 +1,4 @@
-//! Optional immutable, raw Blob packs. A pack never replaces or retires loose data.
+//! Optional immutable Blob packs. A pack never replaces or retires loose data.
 use crate::{
     format::Kind,
     object::{ObjectId, blob_hasher},
@@ -22,6 +22,12 @@ use std::{
 };
 use tempfile::NamedTempFile;
 
+mod codec;
+
+pub use codec::PackEncoding;
+use codec::{COMPACT_MAX, COMPACT_MIN, Decoder, Frame};
+
+#[cfg(test)]
 const MAGIC: &[u8; 8] = b"RVPK\0\x01\0\0";
 const PREFIX: u64 = 12;
 const ROW: u64 = 40;
@@ -50,7 +56,9 @@ pub struct BlobPack {
     file: BufReader<File>,
     entries: Vec<Entry>,
     data_end: u64,
+    encoding: PackEncoding,
     payload: Vec<u8>,
+    decoder: Decoder,
 }
 
 impl BlobPack {
@@ -60,19 +68,37 @@ impl BlobPack {
         source: &Revision,
         destination: &Path,
     ) -> io::Result<(ObjectId, usize)> {
+        Self::write_revision_encoded(repo, source, destination, PackEncoding::Raw)
+    }
+
+    pub fn write_revision_encoded(
+        repo: &Repository,
+        source: &Revision,
+        destination: &Path,
+        encoding: PackEncoding,
+    ) -> io::Result<(ObjectId, usize)> {
         let commit = repo.inspect_revision(source)?.id;
         let blobs: Vec<_> = crate::bundle::closure_for_full_emission(repo, &[commit])?
             .into_iter()
             .filter_map(|(id, kind)| (kind == Kind::Blob).then_some(id))
             .collect();
         let count = blobs.len();
-        Self::write(repo.pool(), blobs, destination)?;
+        Self::write_encoded(repo.pool(), blobs, destination, encoding)?;
         Ok((commit, count))
     }
 
     /// Publish one sorted, restartable pack without overwriting anything. All loose inputs
     /// remain unchanged, even if the process stops before publication.
-    pub fn write(pool: &LoosePool, mut ids: Vec<ObjectId>, destination: &Path) -> io::Result<()> {
+    pub fn write(pool: &LoosePool, ids: Vec<ObjectId>, destination: &Path) -> io::Result<()> {
+        Self::write_encoded(pool, ids, destination, PackEncoding::Raw)
+    }
+
+    pub fn write_encoded(
+        pool: &LoosePool,
+        mut ids: Vec<ObjectId>,
+        destination: &Path,
+        encoding: PackEncoding,
+    ) -> io::Result<()> {
         if ids.len() > MAX_ROWS {
             return invalid("too many Blob pack records");
         }
@@ -85,19 +111,55 @@ impl BlobPack {
         let mut temp = NamedTempFile::new_in(directory)?;
         {
             let mut writer = BufWriter::new(temp.as_file_mut());
-            writer.write_all(MAGIC)?;
+            writer.write_all(encoding.magic())?;
             writer.write_all(&(ids.len() as u32).to_le_bytes())?;
             let mut next = PREFIX;
+            let mut decoded_total = 0;
             let mut entries = Vec::with_capacity(ids.len());
+            let mut payload = Vec::new();
+            let mut compressor = None;
             for id in ids {
-                pool.copy_framed_blob(id, &mut writer, |len, out| {
+                let mut append = |frame: Frame, writer: &mut BufWriter<&mut File>| {
+                    add_decoded(&mut decoded_total, frame.decoded)?;
                     entries.push(Entry { id, offset: next });
-                    next = record_end(next, len)?;
-                    out.write_all(&id.0)?;
-                    out.write_all(&len.to_le_bytes())
+                    next = record_end(next, frame.stored, encoding)?;
+                    frame.write(writer, encoding)
+                };
+                if encoding == PackEncoding::Compact {
+                    let len = pool.blob_length(id)?;
+                    if (COMPACT_MIN..=COMPACT_MAX).contains(&len) {
+                        payload.clear();
+                        pool.copy_blob_sized(id, len, &mut payload)?;
+                        if compressor.is_none() {
+                            compressor = Some(zstd::bulk::Compressor::new(1)?);
+                        }
+                        let coded = compressor
+                            .as_mut()
+                            .ok_or_else(|| io::Error::other("no compact Blob encoder"))?
+                            .compress(&payload)?;
+                        if (coded.len() as u64 + 32) * 100 <= len * 95 {
+                            append(
+                                Frame {
+                                    id,
+                                    decoded: len,
+                                    stored: coded.len() as u64,
+                                    compressed: true,
+                                },
+                                &mut writer,
+                            )?;
+                            writer.write_all(&coded)?;
+                        } else {
+                            append(Frame::raw(id, len), &mut writer)?;
+                            writer.write_all(&payload)?;
+                        }
+                        continue;
+                    }
+                }
+                pool.copy_framed_blob(id, &mut writer, |len, out| {
+                    append(Frame::raw(id, len), out)
                 })?;
             }
-            let mut index_digest = index_hasher();
+            let mut index_digest = index_hasher(encoding);
             for entry in entries {
                 let mut row = [0; ROW as usize];
                 row[..32].copy_from_slice(&entry.id.0);
@@ -128,7 +190,7 @@ impl BlobPack {
 
     fn open_impl<const BATCHED: bool>(path: &Path, limit: usize) -> io::Result<Self> {
         let mut file = BufReader::new(open_pack_file(path)?);
-        let count = read_header(&mut file, limit)?;
+        let (encoding, count) = read_header(&mut file, limit)?;
         let length = file.get_ref().metadata()?.len();
         let footer_len = count as u64 * ROW + 40;
         let Some(data_end) = length
@@ -138,7 +200,7 @@ impl BlobPack {
             return invalid("invalid Blob pack length");
         };
         file.seek(SeekFrom::Start(data_end))?;
-        let mut index_digest = index_hasher();
+        let mut index_digest = index_hasher(encoding);
         let mut entries = Vec::with_capacity(count);
         const INDEX_ROWS: usize = 256;
         let mut buffer = [0u8; INDEX_ROWS * ROW as usize];
@@ -153,11 +215,11 @@ impl BlobPack {
                 let sane = match entries.last() {
                     Some(old) => {
                         let old: &Entry = old;
-                        old.id < id && offset >= old.offset + ROW
+                        old.id < id && offset >= old.offset + encoding.header_bytes()
                     }
                     None => offset == PREFIX,
                 };
-                if !sane || record_end(offset, 0)? > data_end {
+                if !sane || record_end(offset, 0, encoding)? > data_end {
                     return invalid("invalid Blob pack index row");
                 }
                 entries.push(Entry { id, offset });
@@ -173,7 +235,9 @@ impl BlobPack {
             file,
             entries,
             data_end,
+            encoding,
             payload: Vec::new(),
+            decoder: Decoder::default(),
         })
     }
 
@@ -185,30 +249,50 @@ impl BlobPack {
 
     fn recover_index_limit(path: &Path, limit: usize) -> io::Result<Self> {
         let mut file = BufReader::new(open_pack_file(path)?);
-        let count = read_header(&mut file, limit)?;
-        if file.get_ref().metadata()?.len() < PREFIX + count as u64 * ROW {
+        let (encoding, count) = read_header(&mut file, limit)?;
+        if file.get_ref().metadata()?.len() < PREFIX + count as u64 * encoding.header_bytes() {
             return invalid("Blob pack records are truncated");
         }
         let mut entries = Vec::<Entry>::with_capacity(count);
         let mut payload = Vec::new();
+        let mut decoder = Decoder::default();
         let mut offset = PREFIX;
+        let mut decoded_total = 0;
         for _ in 0..count {
-            let id = ObjectId(read(&mut file)?);
-            if entries.last().is_some_and(|previous| previous.id >= id) {
+            let frame = Frame::read(&mut file, encoding)?;
+            if entries
+                .last()
+                .is_some_and(|previous| previous.id >= frame.id)
+            {
                 return invalid("unordered Blob pack record headers");
             }
-            let len = u64::from_le_bytes(read(&mut file)?);
-            let end = record_end(offset, len)?;
-            copy_checked_reusing(&mut file, id, len, &mut io::sink(), &mut payload)?;
-            entries.push(Entry { id, offset });
+            add_decoded(&mut decoded_total, frame.decoded)?;
+            let end = record_end(offset, frame.stored, encoding)?;
+            copy_frame(
+                &mut file,
+                frame,
+                &mut io::sink(),
+                &mut payload,
+                &mut decoder,
+            )?;
+            entries.push(Entry {
+                id: frame.id,
+                offset,
+            });
             offset = end;
         }
         Ok(Self {
             file,
             entries,
             data_end: offset,
+            encoding,
             payload,
+            decoder,
         })
+    }
+
+    pub fn encoding(&self) -> PackEncoding {
+        self.encoding
     }
 
     pub fn len(&self) -> usize {
@@ -243,13 +327,15 @@ impl BlobPack {
 
     fn verify_all_impl<const SEQUENTIAL: bool>(&mut self) -> io::Result<()> {
         let mut next = None;
+        let mut decoded_total = 0;
         for index in 0..self.entries.len() {
-            let (id, len) = if SEQUENTIAL {
+            let frame = if SEQUENTIAL {
                 self.follow_entry(index, &mut next)?
             } else {
                 self.open_entry(index)?
             };
-            copy_checked_reusing(&mut self.file, id, len, &mut io::sink(), &mut self.payload)?;
+            add_decoded(&mut decoded_total, frame.decoded)?;
+            self.copy_frame(frame, &mut io::sink())?;
         }
         Ok(())
     }
@@ -261,12 +347,12 @@ impl BlobPack {
         let reuse = self.prefers_buffered_scan();
         let mut next = None;
         for index in 0..self.entries.len() {
-            let (id, len) = if reuse {
+            let frame = if reuse {
                 self.follow_entry(index, &mut next)?
             } else {
                 self.open_entry(index)?
             };
-            pool.put_blob_expected((&mut self.file).take(len), len, id)?;
+            self.install_frame(frame, pool)?;
         }
         Ok(self.entries.len())
     }
@@ -328,19 +414,16 @@ impl BlobPack {
             };
             let mut next = None;
             for &index in &selected {
-                let (id, len) = pack.follow_entry(index, &mut next)?;
-                donor_bytes = donor_bytes
-                    .checked_add(len)
-                    .filter(|n| *n <= MAX_BYTES)
-                    .ok_or_else(|| {
-                        io::Error::other("selected Blob recovery payload exceeds 16 GiB")
-                    })?;
-                copy_checked_reusing(&mut pack.file, id, len, &mut io::sink(), &mut pack.payload)?;
-                if !missing.remove(&id) {
+                let frame = pack.follow_entry(index, &mut next)?;
+                add_decoded(&mut donor_bytes, frame.decoded)?;
+                pack.copy_frame(frame, &mut io::sink())?;
+                if !missing.remove(&frame.id) {
                     return invalid("Blob recovery plan selected one object more than once");
                 }
             }
             if !selected.is_empty() {
+                // Keep bounded scratch only for the donor currently being read.
+                pack.decoder = Decoder::default();
                 plan.push((pack, selected));
             }
         }
@@ -358,9 +441,8 @@ impl BlobPack {
             for (mut pack, selected) in plan {
                 let mut next = None;
                 for index in selected {
-                    let (id, len) = pack.follow_entry(index, &mut next)?;
-                    repo.pool()
-                        .put_blob_expected((&mut pack.file).take(len), len, id)?;
+                    let frame = pack.follow_entry(index, &mut next)?;
+                    pack.install_frame(frame, repo.pool())?;
                     #[cfg(test)]
                     if std::env::var_os("RAVEL_TEST_PACK_RECOVER_CUT").is_some() {
                         std::process::exit(90);
@@ -379,15 +461,35 @@ impl BlobPack {
     }
 
     fn read_entry(&mut self, index: usize, output: &mut impl Write) -> io::Result<()> {
-        let (id, len) = self.open_entry(index)?;
-        copy_checked_reusing(&mut self.file, id, len, output, &mut self.payload)
+        let frame = self.open_entry(index)?;
+        self.copy_frame(frame, output)
     }
 
-    fn follow_entry(
-        &mut self,
-        index: usize,
-        next: &mut Option<usize>,
-    ) -> io::Result<(ObjectId, u64)> {
+    fn copy_frame(&mut self, frame: Frame, output: &mut impl Write) -> io::Result<()> {
+        copy_frame(
+            &mut self.file,
+            frame,
+            output,
+            &mut self.payload,
+            &mut self.decoder,
+        )
+    }
+
+    fn install_frame(&mut self, frame: Frame, pool: &LoosePool) -> io::Result<()> {
+        if frame.compressed {
+            let bytes = self.decoder.bytes(&mut self.file, frame)?;
+            pool.put_blob_expected(bytes, frame.decoded, frame.id)?;
+        } else {
+            pool.put_blob_expected(
+                (&mut self.file).take(frame.decoded),
+                frame.decoded,
+                frame.id,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn follow_entry(&mut self, index: usize, next: &mut Option<usize>) -> io::Result<Frame> {
         let boundary = self.entry_boundary(index);
         let small = boundary - self.entries[index].offset <= self.file.capacity() as u64;
         let result = if *next == Some(index) && small {
@@ -401,7 +503,7 @@ impl BlobPack {
         Ok(result)
     }
 
-    fn open_entry(&mut self, index: usize) -> io::Result<(ObjectId, u64)> {
+    fn open_entry(&mut self, index: usize) -> io::Result<Frame> {
         self.file
             .seek(SeekFrom::Start(self.entries[index].offset))?;
         self.at_entry(index)
@@ -415,16 +517,39 @@ impl BlobPack {
 
     /// Caller is positioned at this indexed record. Its verified exact end
     /// permits the next contiguous record to consume the existing read buffer.
-    fn at_entry(&mut self, index: usize) -> io::Result<(ObjectId, u64)> {
+    fn at_entry(&mut self, index: usize) -> io::Result<Frame> {
         let entry = self.entries[index];
         let boundary = self.entry_boundary(index);
-        let id = ObjectId(read(&mut self.file)?);
-        let len = u64::from_le_bytes(read(&mut self.file)?);
-        if id != entry.id || record_end(entry.offset, len)? != boundary {
+        let frame = Frame::read(&mut self.file, self.encoding)?;
+        if frame.id != entry.id
+            || record_end(entry.offset, frame.stored, self.encoding)? != boundary
+        {
             return invalid("Blob pack header does not match its index");
         }
-        Ok((id, len))
+        Ok(frame)
     }
+}
+
+fn copy_frame(
+    input: &mut impl Read,
+    frame: Frame,
+    output: &mut impl Write,
+    raw: &mut Vec<u8>,
+    decoder: &mut Decoder,
+) -> io::Result<()> {
+    if frame.compressed {
+        output.write_all(decoder.bytes(input, frame)?)
+    } else {
+        copy_checked_reusing(input, frame.id, frame.decoded, output, raw)
+    }
+}
+
+fn add_decoded(total: &mut u64, bytes: u64) -> io::Result<()> {
+    *total = total
+        .checked_add(bytes)
+        .filter(|n| *n <= MAX_BYTES)
+        .ok_or_else(|| io::Error::other("decoded Blob pack payload exceeds 16 GiB"))?;
+    Ok(())
 }
 
 fn read<const N: usize>(file: &mut impl Read) -> io::Result<[u8; N]> {
@@ -453,15 +578,20 @@ fn open_pack_file(path: &Path) -> io::Result<File> {
     Ok(file)
 }
 
-fn read_header(file: &mut impl Read, limit: usize) -> io::Result<usize> {
-    if read::<8>(file)? != *MAGIC {
+fn read_header(file: &mut impl Read, limit: usize) -> io::Result<(PackEncoding, usize)> {
+    let magic = read::<8>(file)?;
+    let encoding = if magic == *PackEncoding::Raw.magic() {
+        PackEncoding::Raw
+    } else if magic == *PackEncoding::Compact.magic() {
+        PackEncoding::Compact
+    } else {
         return invalid("unsupported Blob pack format");
-    }
+    };
     let count = u32::from_le_bytes(read(file)?) as usize;
     if count > limit {
         return invalid("Blob pack index exceeds its remaining record budget");
     }
-    Ok(count)
+    Ok((encoding, count))
 }
 
 fn copy_checked_reusing(
@@ -518,17 +648,20 @@ fn copy_checked_with(
     Ok(())
 }
 
-fn record_end(offset: u64, len: u64) -> io::Result<u64> {
+fn record_end(offset: u64, len: u64, encoding: PackEncoding) -> io::Result<u64> {
     offset
-        .checked_add(ROW)
+        .checked_add(encoding.header_bytes())
         .and_then(|n| n.checked_add(len))
         .filter(|n| *n <= MAX_BYTES)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Blob pack exceeds data bound"))
 }
 
-fn index_hasher() -> blake3::Hasher {
+fn index_hasher(encoding: PackEncoding) -> blake3::Hasher {
     let mut h = blake3::Hasher::new();
-    h.update(b"RAVEL\0BLOB-PACK-INDEX\0v1\0");
+    h.update(match encoding {
+        PackEncoding::Raw => b"RAVEL\0BLOB-PACK-INDEX\0v1\0",
+        PackEncoding::Compact => b"RAVEL\0BLOB-PACK-INDEX\0v2\0",
+    });
     h
 }
 
@@ -561,10 +694,18 @@ mod repair_cut_tests {
 
     #[test]
     fn packed_blob_cut_keeps_only_verified_progress_then_retries() {
+        verify_recovery_cut(PackEncoding::Raw, [b"alpha", b"omega"]);
+    }
+
+    #[test]
+    fn compact_blob_cut_keeps_only_verified_progress_then_retries() {
+        verify_recovery_cut(PackEncoding::Compact, [&[31; 4096], &[13; 8192]]);
+    }
+
+    fn verify_recovery_cut(encoding: PackEncoding, blobs: [&[u8]; 2]) {
         let t = tempfile::tempdir().unwrap();
         let root = t.path();
         let repo = Repository::initialize(root).unwrap();
-        let blobs = [b"alpha".as_slice(), b"omega".as_slice()];
         let ids = blobs.map(crate::object::blob_id);
         for (name, bytes) in [("a", blobs[0]), ("z", blobs[1])] {
             fs::write(root.join(name), bytes).unwrap();
@@ -585,7 +726,7 @@ mod repair_cut_tests {
             )
             .unwrap();
         let pack = root.join("donor.pack");
-        BlobPack::write(repo.pool(), ids.to_vec(), &pack).unwrap();
+        BlobPack::write_encoded(repo.pool(), ids.to_vec(), &pack, encoding).unwrap();
         for id in ids {
             let hex = id.to_string();
             let source = root
@@ -645,10 +786,10 @@ mod scan_tests {
             out.write_all(&(bytes as u64).to_le_bytes()).unwrap();
             data[..4].copy_from_slice(&n.to_le_bytes());
             out.write_all(&data).unwrap();
-            pos = record_end(pos, bytes as u64).unwrap();
+            pos = record_end(pos, bytes as u64, PackEncoding::Raw).unwrap();
         }
         out.write_all(&index).unwrap();
-        let mut digest = index_hasher();
+        let mut digest = index_hasher(PackEncoding::Raw);
         digest.update(&index);
         out.write_all(digest.finalize().as_bytes()).unwrap();
         out.write_all(&pos.to_le_bytes()).unwrap();
@@ -673,7 +814,7 @@ mod scan_tests {
         let mut broken = good.clone();
         let offset = index + 256 * ROW as usize + 32;
         broken[offset..offset + 8].copy_from_slice(&PREFIX.to_le_bytes());
-        let mut digest = index_hasher();
+        let mut digest = index_hasher(PackEncoding::Raw);
         digest.update(&broken[index..footer]);
         broken[footer..footer + 32].copy_from_slice(digest.finalize().as_bytes());
         fs::write(&path, broken).unwrap();
@@ -788,7 +929,8 @@ mod raw_buffer_holdout {
                     // Match all pack open/entry bounds and hash checks; choose
                     // only the payload buffer in this control.
                     for &index in &order {
-                        let (id, len) = reader.open_entry(index).unwrap();
+                        let frame = reader.open_entry(index).unwrap();
+                        let (id, len) = (frame.id, frame.decoded);
                         if candidate && kib == 0 {
                             copy_checked_reusing(
                                 &mut reader.file,

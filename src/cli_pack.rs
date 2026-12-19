@@ -1,5 +1,8 @@
 use clap::Subcommand;
-use ravel::{blob_pack::BlobPack, object::ObjectId};
+use ravel::{
+    blob_pack::{BlobPack, PackEncoding},
+    object::ObjectId,
+};
 use serde_json::json;
 use std::{
     io::{self, Write},
@@ -12,6 +15,9 @@ pub(super) enum PackCommand {
     Create {
         #[arg(long)]
         into: PathBuf,
+        /// Use optional compressed interchange for cold storage; default remains raw v1.
+        #[arg(long)]
+        compact: bool,
         #[arg(required = true)]
         blobs: Vec<ObjectId>,
     },
@@ -21,6 +27,9 @@ pub(super) enum PackCommand {
         source: ravel::selector::Revision,
         #[arg(long)]
         into: PathBuf,
+        /// Use optional compressed interchange for cold storage; default remains raw v1.
+        #[arg(long)]
+        compact: bool,
     },
     /// Verify the index and every payload; optionally reconstruct a damaged footer in memory.
     Verify {
@@ -58,17 +67,36 @@ pub(super) enum PackCommand {
 
 pub(super) fn run(cli: &crate::Cli, command: &PackCommand) -> io::Result<()> {
     let result = match command {
-        PackCommand::Create { into, blobs } => {
+        PackCommand::Create {
+            into,
+            blobs,
+            compact,
+        } => {
             let repo = crate::repository_at(cli)?;
-            BlobPack::write(repo.pool(), blobs.clone(), into)?;
+            let encoding = if *compact {
+                PackEncoding::Compact
+            } else {
+                PackEncoding::Raw
+            };
+            BlobPack::write_encoded(repo.pool(), blobs.clone(), into, encoding)?;
             json!({
                 "schema":1,"action":"create","pack":into,
                 "records":BlobPack::open(into)?.len(),"loose_objects_retained":true
             })
         }
-        PackCommand::FromRevision { source, into } => {
+        PackCommand::FromRevision {
+            source,
+            into,
+            compact,
+        } => {
             let repo = crate::repository_at(cli)?;
-            let (commit, records) = BlobPack::write_revision(&repo, source, into)?;
+            let encoding = if *compact {
+                PackEncoding::Compact
+            } else {
+                PackEncoding::Raw
+            };
+            let (commit, records) =
+                BlobPack::write_revision_encoded(&repo, source, into, encoding)?;
             json!({"schema":1,"action":"from_revision","pack":into,"source_commit":commit.to_string(),
                 "records":records,"loose_objects_retained":true})
         }

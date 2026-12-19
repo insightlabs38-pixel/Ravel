@@ -83,6 +83,8 @@ impact="$("$binary" --json --at "$project" pipeline impact pipeline.toml --propo
 test "$(json_path impact.target <<<"$impact")" = "$(json_path impact.target <<<"$draft_impact")"
 test "$(json_path executed <<<"$impact")" = False
 printf '%s\n' '<h1>uncommitted working edit</h1>' > "$app/page"
+"$binary" --at "$app" pack from-revision "$app_base" --compact --into "$home/app-archive.pack" >/dev/null
+"$binary" pack verify "$home/app-archive.pack" >/dev/null
 "$binary" --at "$app" git export --from "$app_base" --branch handoff --into "$home/handoff.git" >/dev/null
 test "$("$binary" --json git check "$home/handoff.git" --branch handoff --scratch "$home" | json_path check.exact_ref_roundtrip)" = True
 "$binary" git import "$home/handoff.git" --branch handoff --into "$home/handoff-native" >/dev/null
