@@ -1,0 +1,5 @@
+source for base and candidate: 62ea731 plus S3 raw exact overlay, proof in ravel-s3-export-source.meta
+601c6f9ab7cfa4d9a748e6021293c36720a80d029fd490f9f76941cf7c0f68e7  src/s3_remote.rs
+dff51fdcb76947310239618c88d3efd236e24e8519f93fc2121871cccaf811c3  scripts/s3-sparse-memory-holdout.py
+baseline 837c66bd2fa1ccb894cc02d70ea1ec8aaf90bfe6da7221dc0a69edd602a4183a candidate 4c3991dcb8128e1db5fe898153123b59c64b6848561d866913b07a509074a26f filesystem ext4
+CSV arm buffered = already-streaming production base; streamed = experimental bounded 256 KiB coalescing. Both verify the same exact bytes under RustFS 1.1.0. No native changes were accepted in this follow-up.

@@ -1,0 +1,22 @@
+--- a/src/s3_remote.rs
++++ b/src/s3_remote.rs
+@@ -250,6 +250,11 @@
+                 ));
+             }
+             reserve(size)?;
++            // Keep small selected files on the allocation-free writer path.
++            // Larger HTTP chunks can go directly to the file; coalesce
++            // smaller fragments within a fixed, per-export budget.
++            let mut output =
++                io::BufWriter::with_capacity(if size >= 1 << 20 { 256 << 10 } else { 0 }, output);
+             let mut hash = crate::object::blob_hasher(size);
+             let mut left = size;
+             let mut stream = response.into_stream();
+@@ -267,6 +272,7 @@
+             if hash.finalize().as_bytes() != &id.0 {
+                 return Err(invalid("S3 Blob response differs from its exact identity"));
+             }
++            output.flush()?;
+             Ok(true)
+         })
+     }
