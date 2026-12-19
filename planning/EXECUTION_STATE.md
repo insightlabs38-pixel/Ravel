@@ -157,3 +157,5 @@
 - D28 coherent static rollout now serves service-prefixed routes from one verified Project generation over a single loopback listener. Desired pointer CAS, restart with a corrupt candidate preserving both routes, completed promotion, and explicit entire-generation rollback passed a real subprocess/HTTP fixture. Seven Snapshot tests passed and strict lint passed. Mutable data, manual migration and dynamic service promotion are not part of this profile.
 
 - One-command dogfood now verifies both static hosting modes, two coherent service routes built from one immutable Snapshot, and exact deep verification after restoring with both original repositories moved away. The extended script passed locally; hosted CI proceeds independently.
+
+- Explicit pack create/verify/extract CLI now exercises the raw format without changing live repository storage. Four focused tests passed, including footer rebuild, exact extraction and refusal to publish corrupted or occupied destinations; strict lint passed. Before the CLI-only change, the combined optional-feature workspace passed 136 tests with 12 dedicated/measurement ignores and strict all-feature lint.

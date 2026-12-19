@@ -209,3 +209,69 @@ fn pack_empty_and_forged_bounds() {
     assert!(BlobPack::open(&packed).unwrap().verify_all().is_err());
     assert!(BlobPack::recover_index(&packed).is_err());
 }
+
+#[test]
+fn cli_pack_extract_never_publishes_bad_or_overlapping_output() {
+    use ravel::repository::Repository;
+    use std::process::Command;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let repo = Repository::initialize(root).unwrap();
+    let bytes = b"pack command fixture";
+    let id = repo
+        .pool()
+        .put_blob(bytes.as_slice(), bytes.len() as u64)
+        .unwrap()
+        .to_string();
+    let file = root.join("sample.pack");
+    let dest = root.join("extracted");
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_ravel"))
+            .arg("--json")
+            .arg("--at")
+            .arg(root)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let created = run(&["pack", "create", "--into", file.to_str().unwrap(), &id]);
+    assert!(created.status.success(), "{created:?}");
+    assert!(
+        run(&["pack", "verify", file.to_str().unwrap()])
+            .status
+            .success()
+    );
+    let args = [
+        "pack",
+        "extract",
+        file.to_str().unwrap(),
+        &id,
+        "--into",
+        dest.to_str().unwrap(),
+    ];
+    assert!(run(&args).status.success());
+    assert_eq!(fs::read(&dest).unwrap(), bytes);
+    assert!(!run(&args).status.success());
+    assert_eq!(fs::read(&dest).unwrap(), bytes);
+    fs::remove_file(&dest).unwrap();
+
+    let intact = fs::read(&file).unwrap();
+    let data_end = 12 + 40 + bytes.len();
+    fs::write(&file, &intact[..data_end]).unwrap();
+    assert!(!run(&args).status.success());
+    assert!(!dest.exists());
+    let mut recovery = args.to_vec();
+    recovery.push("--recover-index");
+    assert!(run(&recovery).status.success());
+    assert_eq!(fs::read(&dest).unwrap(), bytes);
+    fs::remove_file(&dest).unwrap();
+
+    let mut corrupt = intact;
+    corrupt[52] ^= 1;
+    fs::write(&file, &corrupt).unwrap();
+    assert!(!run(&args).status.success());
+    assert!(!dest.exists());
+    assert!(!run(&recovery).status.success());
+    assert!(!dest.exists());
+    repo.pool().verify_blob(id.parse().unwrap()).unwrap();
+}

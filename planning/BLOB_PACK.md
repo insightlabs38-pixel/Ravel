@@ -15,3 +15,13 @@ RAVEL_PACK_BENCH_DIR="$PWD" cargo test --locked --test blob_pack physical_alloca
 It reports physical allocated blocks including loose shard directories and the pack file itself, and warm rotated reads through full logical verification. No cold-cache claim.
 
 Three Linux x86_64 debug-build runs on ext4 gave identical allocation: 22,028,288 loose bytes versus 11,005,952 packed bytes, including loose directories. Apparent bytes actually increased from 10,772,480 to 11,001,908, so the observed savings come from block allocation, not compression. Warm full-verification time fell 41–52% in this small synthetic profile. The write columns measure different work: creating and syncing 4,096 independent files versus creating one verified pack from those already-present files. The rows are in BLOB_PACK_EXT4.csv. This is evidence for an explicit packed lane, not evidence that replacing live loose storage is safe or that other filesystems gain the same amount.
+
+The explicit CLI is independent of normal repository reads and writes:
+
+```sh
+ravel pack create --into objects.ravelpack BLOB_ID [OTHER_BLOB_ID...]
+ravel pack verify objects.ravelpack
+ravel pack extract objects.ravelpack BLOB_ID --into new-file
+```
+
+Use `--recover-index` with verify or extract to scan complete records without trusting a missing or damaged footer. Old files are not overwritten. A failed extraction never publishes its provisional bytes.

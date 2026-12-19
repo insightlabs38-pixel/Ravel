@@ -5,6 +5,7 @@ mod cli_change;
 mod cli_change_set;
 mod cli_deployment;
 mod cli_dev;
+mod cli_pack;
 mod cli_pipeline;
 mod cli_pool;
 mod cli_project;
@@ -61,6 +62,11 @@ enum Command {
     Pool {
         #[command(subcommand)]
         command: cli_pool::PoolCommand,
+    },
+    /// Create or inspect optional raw Blob packs without modifying repository storage.
+    Pack {
+        #[command(subcommand)]
+        command: cli_pack::PackCommand,
     },
     /// Stage explicit repository-root-relative regular files.
     Add {
@@ -350,6 +356,7 @@ fn main() -> ExitCode {
         Command::Root => print_roots(&cli),
         Command::Init { pool } => init(&cli, pool.as_deref()),
         Command::Pool { command } => cli_pool::run(&cli, command),
+        Command::Pack { command } => cli_pack::run(&cli, command),
         Command::Verify { deep } | Command::Doctor { deep } => verify(&cli, *deep),
         Command::Add { paths } => add(&cli, paths.clone()),
         Command::Rm { cached, paths } => rm(&cli, *cached, paths.clone()),
@@ -413,6 +420,7 @@ fn main() -> ExitCode {
         Command::Root => "ROOT_DISCOVERY",
         Command::Init { .. } => "REPOSITORY_INIT",
         Command::Pool { .. } => "SHARED_POOL",
+        Command::Pack { .. } => "BLOB_PACK",
         Command::Verify { .. } => "VERIFY",
         Command::Doctor { .. } => "DOCTOR",
         Command::Add { .. } => "INDEX_ADD",

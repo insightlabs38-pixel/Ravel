@@ -1,0 +1,115 @@
+use clap::Subcommand;
+use ravel::{blob_pack::BlobPack, object::ObjectId};
+use serde_json::json;
+use std::{
+    io::{self, Write},
+    path::{Path, PathBuf},
+};
+
+#[derive(Subcommand)]
+pub(super) enum PackCommand {
+    /// Pack exact Blob IDs from one native repository, leaving all loose objects intact.
+    Create {
+        #[arg(long)]
+        into: PathBuf,
+        #[arg(required = true)]
+        blobs: Vec<ObjectId>,
+    },
+    /// Verify the index and every payload; optionally reconstruct a damaged footer in memory.
+    Verify {
+        pack: PathBuf,
+        #[arg(long)]
+        recover_index: bool,
+    },
+    /// Extract and verify one exact Blob into a new file without changing the pack.
+    Extract {
+        pack: PathBuf,
+        blob: ObjectId,
+        #[arg(long)]
+        into: PathBuf,
+        #[arg(long)]
+        recover_index: bool,
+    },
+}
+
+pub(super) fn run(cli: &crate::Cli, command: &PackCommand) -> io::Result<()> {
+    let result = match command {
+        PackCommand::Create { into, blobs } => {
+            let repo = crate::repository_at(cli)?;
+            BlobPack::write(repo.pool(), blobs.clone(), into)?;
+            json!({
+                "schema":1,"action":"create","pack":into,
+                "records":BlobPack::open(into)?.len(),"loose_objects_retained":true
+            })
+        }
+        PackCommand::Verify {
+            pack,
+            recover_index,
+        } => {
+            let mut reader = open(pack, *recover_index)?;
+            // Reconstructing the index already checked every payload.
+            if !recover_index {
+                reader.verify_all()?;
+            }
+            json!({"schema":1,"action":"verify","pack":pack,"records":reader.len(),"recovered_index":recover_index})
+        }
+        PackCommand::Extract {
+            pack,
+            blob,
+            into,
+            recover_index,
+        } => {
+            let mut reader = open(pack, *recover_index)?;
+            let directory = into
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(Path::new("."));
+            let mut staged = tempfile::NamedTempFile::new_in(directory)?;
+            reader.copy_blob(*blob, staged.as_file_mut())?;
+            staged.as_file().sync_all()?;
+            staged.persist_noclobber(into).map_err(|err| err.error)?;
+            #[cfg(unix)]
+            std::fs::File::open(directory)?.sync_all()?;
+            json!({
+                "schema":1,"action":"extract","pack":pack,"blob":blob.to_string(),"into":into,
+                "recovered_index":recover_index
+            })
+        }
+    };
+    let mut out = io::stdout().lock();
+    if cli.json {
+        writeln!(out, "{result}")
+    } else {
+        match command {
+            PackCommand::Create { into, .. } => writeln!(
+                out,
+                "Created verified Blob pack {}. Loose objects retained.",
+                into.display()
+            ),
+            PackCommand::Verify {
+                pack,
+                recover_index,
+            } => writeln!(
+                out,
+                "Verified Blob pack {}{}.",
+                pack.display(),
+                if *recover_index {
+                    " with an in-memory rebuilt index"
+                } else {
+                    ""
+                }
+            ),
+            PackCommand::Extract { blob, into, .. } => {
+                writeln!(out, "Verified Blob {blob} into {}.", into.display())
+            }
+        }
+    }
+}
+
+fn open(path: &Path, recover: bool) -> io::Result<BlobPack> {
+    if recover {
+        BlobPack::recover_index(path)
+    } else {
+        BlobPack::open(path)
+    }
+}
