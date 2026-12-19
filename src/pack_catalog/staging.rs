@@ -61,22 +61,41 @@ impl Shelf {
             Err(error) => return Err(error),
         };
         let mut options = OpenOptions::new();
-        options
-            .read(true)
-            .write(true)
-            .create(create)
-            .follow(FollowSymlinks::No);
+        options.read(true).write(true).follow(FollowSymlinks::No);
         #[cfg(unix)]
         {
             use cap_std::fs::OpenOptionsExt;
             options.custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32);
         }
-        let lease = match directory.open_with(LEASE, &options) {
+        let opened = match directory.open_with(LEASE, &options) {
+            Err(error) if create && error.kind() == io::ErrorKind::NotFound => {
+                // Avoid a nonexclusive openat(O_CREAT) on the first lease:
+                // concurrent APFS calls on the same absent name can return
+                // a spurious ENOENT. One exclusive creator, then nofollow
+                // open of the winner's inode, keeps both the race and the
+                // lease identity out of the ordinary create path.
+                let mut exclusive = options.clone();
+                exclusive.create_new(true);
+                match directory.open_with(LEASE, &exclusive) {
+                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                        directory.open_with(LEASE, &options)
+                    }
+                    result => result,
+                }
+            }
+            result => result,
+        };
+        let lease = match opened {
             Ok(file) => file.into_std(),
             Err(error) if !create && error.kind() == io::ErrorKind::NotFound => {
                 return invalid("pack staging shelf lacks its writer lease");
             }
-            Err(error) => return Err(error),
+            Err(error) => {
+                return Err(io::Error::new(
+                    error.kind(),
+                    format!("open pack staging lease: {error}"),
+                ));
+            }
         };
         if !lease.metadata()?.is_file() {
             return invalid("pack staging writer lease is not an ordinary file");
@@ -180,5 +199,50 @@ fn busy(error: io::Error, message: &'static str) -> io::Error {
         io::Error::new(io::ErrorKind::WouldBlock, message)
     } else {
         error
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Barrier;
+
+    #[test]
+    fn concurrent_first_writers_share_one_initialized_lease() {
+        for _ in 0..32 {
+            let root = tempfile::tempdir().unwrap();
+            let rendezvous = Barrier::new(4);
+            let active = std::thread::scope(|scope| {
+                (0..4)
+                    .map(|_| {
+                        let path = root.path();
+                        let ready = &rendezvous;
+                        scope.spawn(move || {
+                            ready.wait();
+                            writer(path).unwrap()
+                        })
+                    })
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .map(|job| job.join().unwrap())
+                    .collect::<Vec<_>>()
+            });
+            let named = same_file::Handle::from_path(root.path().join(SHELF).join(LEASE)).unwrap();
+            for (lease, _) in &active {
+                let opened = same_file::Handle::from_file(lease.0.try_clone().unwrap()).unwrap();
+                assert_eq!(opened, named);
+            }
+            // All first writers hold the same lease, so no cleanup can
+            // run now (even if it races the first attachment elsewhere).
+            let lock = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(root.path().join(SHELF).join(LEASE))
+                .unwrap();
+            assert!(FileExt::try_lock_exclusive(&lock).is_err());
+            drop(active);
+            FileExt::try_lock_exclusive(&lock).unwrap();
+            FileExt::unlock(&lock).unwrap();
+        }
     }
 }

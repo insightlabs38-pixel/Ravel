@@ -194,3 +194,15 @@ evidence. Peak samples were taken separately, after compilation, with no
 timing assertion. Raw ordinary restore remains the default and the mixed
 streamed case still used slightly more peak space than ordinary restore.
 [Raw rotated receipts](../../research/storage/PACKED_STREAMING_EXT4.csv).
+
+
+### First concurrent attachment on APFS
+
+A macOS runner returned ENOENT to one of two first pack writers while
+both tried to initialize the lease. This is consistent with the documented
+[concurrent nonexclusive openat creation behavior on macOS](https://github.com/golang/go/issues/81246).
+The shelf now opens an existing lease without creating, or uses an
+exclusive nofollow create for the first writer and reopens the winner
+on AlreadyExists. All writers hold the same inode; exclusive cleanup
+is still refused while they are active. It never recreates a lock just
+because a normal existing-lease open fails with another error.
