@@ -13,6 +13,14 @@ Pool and repository roots must be independent directories. Both existing ordinar
 
 `ravel pool audit PATH [--deep]` reports physical object files and bytes, optional Unix allocated bytes, and a union of roots observed from repository metadata (including staged entries, pending operations and retained Project pins). Each repository is read in its own transaction; the pool is not globally frozen. Missing members or unexpected objects suppress the unseen-object count. The report is advisory and never reclaims data.
 
+The same scan attributes loose-file lengths and available allocated blocks
+to retained observed IDs. Unseen byte totals follow the same conservative
+conditions as the unseen object count: complete observed enrollment,
+no unexpected entries, every observed root present loose, and no pack
+layout. They are differences within the captured observation, not proven
+reclaimable space. The allocated figures are filesystem block totals
+and need not equal bytes freed by removing a file.
+
 ### Inventory parsing evidence
 
 The advisory inventory decodes the two-digit shard once and the 62-digit leaf directly into one Object ID. It no longer allocates a concatenated filename for each physical object. Lowercase and exact-length validation, physical/allocated byte counts, retained-object checks, and the rule that unexpected entries suppress unseen-object estimates are unchanged.

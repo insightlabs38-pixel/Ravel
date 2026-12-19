@@ -73,9 +73,22 @@ pub(super) fn run(cli: &crate::Cli, command: &PoolCommand) -> io::Result<()> {
         )?;
         writeln!(
             out,
-            "Observed {} of {} repositories, {} retained loose objects",
-            audit.observed, audit.registered, audit.retained_objects_observed
+            "Observed {} of {} repositories, {} retained loose objects ({} file bytes)",
+            audit.observed,
+            audit.registered,
+            audit.retained_objects_observed,
+            audit.retained_loose_file_bytes_observed
         )?;
+        if let (Some(count), Some(bytes)) = (
+            audit.objects_unseen_in_observed_roots,
+            audit.loose_file_bytes_unseen_in_observed_roots,
+        ) {
+            writeln!(
+                out,
+                "{} loose files were unseen from those roots ({} file bytes, not a removal estimate).",
+                count, bytes
+            )?;
+        }
         if let Some(roots) = &audit.frozen_root_capture {
             writeln!(
                 out,

@@ -55,7 +55,11 @@ pub struct PoolAudit {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub packed: Option<PackedPoolAudit>,
     pub retained_objects_observed: usize,
+    pub retained_loose_file_bytes_observed: u64,
+    pub allocated_retained_loose_bytes_observed: Option<u64>,
     pub objects_unseen_in_observed_roots: Option<usize>,
+    pub loose_file_bytes_unseen_in_observed_roots: Option<u64>,
+    pub allocated_loose_bytes_unseen_in_observed_roots: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub frozen_root_capture: Option<FrozenRootCapture>,
 }
@@ -297,10 +301,15 @@ impl SharedPool {
         let mut physical_objects = 0usize;
         let mut retained_present = 0usize;
         let mut file_bytes = 0u64;
+        let mut retained_file_bytes = 0u64;
         #[cfg(unix)]
         let mut allocated = Some(0u64);
+        #[cfg(unix)]
+        let mut allocated_retained = Some(0u64);
         #[cfg(not(unix))]
         let allocated = None;
+        #[cfg(not(unix))]
+        let allocated_retained = None;
         let mut unexpected = 0usize;
         let mut examined = 0usize;
         for shard in objects.entries()? {
@@ -344,20 +353,26 @@ impl SharedPool {
                     continue;
                 }
                 physical_objects += 1;
-                if retained.remove(&id) {
+                let observed = retained.remove(&id);
+                if observed {
                     retained_present += 1;
                 }
                 file_bytes = file_bytes
                     .checked_add(meta.len())
                     .ok_or_else(|| invalid("shared pool byte total overflow"))?;
+                if observed {
+                    // This prefix is bounded by the checked loose-file total.
+                    retained_file_bytes += meta.len();
+                }
                 #[cfg(unix)]
                 {
                     use cap_std::fs::MetadataExt;
-                    allocated = allocated.and_then(|bytes| {
-                        meta.blocks()
-                            .checked_mul(512)
-                            .and_then(|n| bytes.checked_add(n))
-                    });
+                    let physical = meta.blocks().checked_mul(512);
+                    let add = |bytes: u64| physical.and_then(|n| bytes.checked_add(n));
+                    allocated = allocated.and_then(add);
+                    if observed {
+                        allocated_retained = allocated_retained.and_then(add);
+                    }
                 }
             }
         }
@@ -399,8 +414,15 @@ impl SharedPool {
                     + retained_packed_only_observed,
             }),
             retained_objects_observed: retained_present,
+            retained_loose_file_bytes_observed: retained_file_bytes,
+            allocated_retained_loose_bytes_observed: allocated_retained,
             objects_unseen_in_observed_roots: all_observed
                 .then_some(physical_objects - retained_present),
+            loose_file_bytes_unseen_in_observed_roots: all_observed
+                .then_some(file_bytes - retained_file_bytes),
+            allocated_loose_bytes_unseen_in_observed_roots: all_observed
+                .then(|| allocated?.checked_sub(allocated_retained?))
+                .flatten(),
             frozen_root_capture: frozen,
         })
     }

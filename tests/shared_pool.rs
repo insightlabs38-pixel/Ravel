@@ -122,6 +122,19 @@ fn shared_pool_audit_observes_staged_roots_and_never_suggests_deletion_when_memb
     assert_eq!(before.physical_objects, 2);
     assert_eq!(before.object_file_bytes, 24 + 8 + 24 + 10);
     assert_eq!(before.objects_unseen_in_observed_roots, Some(1));
+    assert_eq!(before.retained_loose_file_bytes_observed, 24 + 8);
+    assert_eq!(
+        before.loose_file_bytes_unseen_in_observed_roots,
+        Some(24 + 10)
+    );
+    #[cfg(unix)]
+    assert_eq!(
+        before.allocated_object_bytes.unwrap(),
+        before.allocated_retained_loose_bytes_observed.unwrap()
+            + before
+                .allocated_loose_bytes_unseen_in_observed_roots
+                .unwrap()
+    );
 
     let output = Command::new(env!("CARGO_BIN_EXE_ravel"))
         .args(["--json", "pool", "audit"])
@@ -133,12 +146,23 @@ fn shared_pool_audit_observes_staged_roots_and_never_suggests_deletion_when_memb
     let status: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(status["advisory"], true);
     assert_eq!(status["audit"]["retained_objects_observed"], 1);
+    assert_eq!(
+        status["audit"]["loose_file_bytes_unseen_in_observed_roots"],
+        34
+    );
 
     fs::rename(&b, t.path().join("moved")).unwrap();
     let degraded = pool.audit(true).unwrap();
     assert_eq!(degraded.observed, 1);
     assert_eq!(degraded.unverified_repositories.len(), 1);
     assert!(degraded.objects_unseen_in_observed_roots.is_none());
+    assert!(degraded.loose_file_bytes_unseen_in_observed_roots.is_none());
+    assert!(
+        degraded
+            .allocated_loose_bytes_unseen_in_observed_roots
+            .is_none()
+    );
+    assert_eq!(degraded.retained_loose_file_bytes_observed, 24 + 8);
     assert_eq!(degraded.physical_objects, 2);
     one.pool().verify_blob(orphan).unwrap();
 }
