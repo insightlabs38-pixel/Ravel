@@ -1,3 +1,4 @@
+# Qualification point: targeted Blob pack repair, footer recovery, and interruption retry.
 # Qualification point: reconstruct a named-ref Project archive from exact offline increments.
 # Qualification point: explicit multi-step offline stack resolution and transaction cut.
 # Qualification point: exact foreground Project CI watch on Unix.

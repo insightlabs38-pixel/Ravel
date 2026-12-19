@@ -505,3 +505,155 @@ fn pack_from_revision_uses_verified_history_and_never_the_dirty_checkout() {
         BlobPack::write_revision(&repo, &ravel::selector::Revision::Commit(first), &older).unwrap();
     assert_eq!(older, (first, 1));
 }
+
+#[test]
+fn revision_recovery_uses_only_missing_blobs_never_rewrites_refs_or_corruption() {
+    use ravel::{format::Identity, repository::Repository, selector::Revision};
+    use std::process::Command;
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path();
+    let repo = Repository::initialize(root).unwrap();
+    let main = "main".parse().unwrap();
+    let who = Identity {
+        name: b"Recovery fixture".to_vec(),
+        email: b"test@example.test".to_vec(),
+        seconds: 1,
+        offset_minutes: 0,
+    };
+    let old = b"prior revision only";
+    let new = b"new revision";
+    let retained = vec![53; 73 << 10];
+    let commit = |data: &[u8]| {
+        fs::write(root.join("edit"), data).unwrap();
+        fs::write(root.join("stable"), &retained).unwrap();
+        repo.stage_files(vec!["edit".parse().unwrap(), "stable".parse().unwrap()])
+            .unwrap();
+        repo.commit_staged(&main, who.clone(), b"repair source".to_vec())
+            .unwrap()
+    };
+    let original = commit(old);
+    let tip = commit(new);
+    let outside = b"not in any selected history";
+    let extra = repo
+        .pool()
+        .put_blob(outside.as_slice(), outside.len() as u64)
+        .unwrap();
+    let old_id = blob_id(old);
+    let new_id = blob_id(new);
+    let retained_id = blob_id(&retained);
+    let first = root.join("first.pack");
+    let second = root.join("second.pack");
+    BlobPack::write(repo.pool(), vec![old_id, extra, retained_id], &first).unwrap();
+    BlobPack::write(repo.pool(), vec![new_id], &second).unwrap();
+    let physical = |id: ravel::object::ObjectId| {
+        let hex = id.to_string();
+        root.join(".ravel/pool/objects")
+            .join(&hex[..2])
+            .join(&hex[2..])
+    };
+    for id in [old_id, new_id, extra] {
+        fs::rename(physical(id), root.join(format!("detached-{id}"))).unwrap();
+    }
+    let baseline = repo.operations(100).unwrap().len();
+    let source = Revision::Commit(tip);
+    let refused =
+        BlobPack::recover_revision(&repo, &source, std::slice::from_ref(&first), false, false)
+            .unwrap_err();
+    assert!(refused.to_string().contains(&new_id.to_string()));
+    assert!(!physical(old_id).exists());
+    let damaged = root.join("damaged.pack");
+    let mut damaged_bytes = fs::read(&second).unwrap();
+    damaged_bytes[12 + 40] ^= 1;
+    fs::write(&damaged, damaged_bytes).unwrap();
+    assert!(
+        BlobPack::recover_revision(&repo, &source, &[first.clone(), damaged], false, false)
+            .is_err()
+    );
+    assert!(!physical(old_id).exists());
+    assert!(!physical(new_id).exists());
+
+    // The local object is present but damaged. No donor may hide or overwrite it.
+    let physical_old = root.join(format!("detached-{old_id}"));
+    let mut corrupted_local = fs::read(&physical_old).unwrap();
+    *corrupted_local.last_mut().unwrap() ^= 1;
+    fs::write(physical(old_id), &corrupted_local).unwrap();
+    assert!(
+        BlobPack::recover_revision(
+            &repo,
+            &source,
+            &[first.clone(), second.clone()],
+            false,
+            false
+        )
+        .is_err()
+    );
+    assert_eq!(fs::read(physical(old_id)).unwrap(), corrupted_local);
+    fs::remove_file(physical(old_id)).unwrap();
+
+    let footer_lost = root.join("no-footer.pack");
+    let original_pack = fs::read(&second).unwrap();
+    fs::write(&footer_lost, &original_pack[..12 + 40 + new.len()]).unwrap();
+    assert!(BlobPack::open(&footer_lost).is_err());
+    let dry = BlobPack::recover_revision(
+        &repo,
+        &source,
+        &[first.clone(), footer_lost.clone()],
+        true,
+        true,
+    )
+    .unwrap();
+    assert_eq!(dry.needed_blobs, 2);
+    assert_eq!(dry.checked_blobs, 3);
+    assert_eq!(dry.donor_bytes, (old.len() + new.len()) as u64);
+    assert_eq!(dry.installed_blobs, 0);
+    assert!(!physical(old_id).exists());
+    assert!(!physical(new_id).exists());
+
+    let result = Command::new(env!("CARGO_BIN_EXE_ravel"))
+        .arg("--json")
+        .arg("--at")
+        .arg(root)
+        .args([
+            "pack",
+            "recover-revision",
+            &tip.to_string(),
+            "--recover-index",
+            "--from-pack",
+        ])
+        .arg(&first)
+        .arg("--from-pack")
+        .arg(&footer_lost)
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{result:?}");
+    let body: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(body["recovery"]["installed_blobs"], 2);
+    assert_eq!(body["refs_changed"], false);
+    assert!(!physical(extra).exists());
+    assert_eq!(repo.read_branch(&main).unwrap(), Some(tip));
+    assert_eq!(repo.operations(100).unwrap().len(), baseline);
+    assert_eq!(fs::read(root.join("edit")).unwrap(), new);
+    let retry =
+        BlobPack::recover_revision(&repo, &source, &[first, footer_lost], true, false).unwrap();
+    assert_eq!(retry.needed_blobs, 0);
+    let exported = root.join("historical");
+    repo.materialize(&Revision::Commit(original), &exported)
+        .unwrap();
+    assert_eq!(fs::read(exported.join("edit")).unwrap(), old);
+    assert_eq!(fs::read(exported.join("stable")).unwrap(), retained);
+    repo.verify(true).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn pack_readers_refuse_linked_donor_even_when_target_is_valid() {
+    let t = tempfile::tempdir().unwrap();
+    let pool = LoosePool::open(t.path()).unwrap();
+    let id = pool.put_blob(b"verified".as_slice(), 8).unwrap();
+    let regular = t.path().join("regular.pack");
+    BlobPack::write(&pool, vec![id], &regular).unwrap();
+    let link = t.path().join("linked.pack");
+    std::os::unix::fs::symlink(&regular, &link).unwrap();
+    assert!(BlobPack::open(&link).is_err());
+    assert!(BlobPack::recover_index(&link).is_err());
+}

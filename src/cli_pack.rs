@@ -34,6 +34,17 @@ pub(super) enum PackCommand {
         #[arg(long)]
         recover_index: bool,
     },
+    /// Recover only missing Blobs from an exact native revision and its ancestors.
+    RecoverRevision {
+        #[arg(default_value = "@")]
+        source: ravel::selector::Revision,
+        #[arg(long = "from-pack", required = true)]
+        packs: Vec<PathBuf>,
+        #[arg(long)]
+        recover_index: bool,
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Extract and verify one exact Blob into a new file without changing the pack.
     Extract {
         pack: PathBuf,
@@ -80,6 +91,17 @@ pub(super) fn run(cli: &crate::Cli, command: &PackCommand) -> io::Result<()> {
             let mut reader = open(pack, *recover_index)?;
             let objects = reader.hydrate(repo.pool())?;
             json!({"schema":1,"action":"hydrate","pack":pack,"records":objects,"refs_changed":false})
+        }
+        PackCommand::RecoverRevision {
+            source,
+            packs,
+            recover_index,
+            dry_run,
+        } => {
+            let repo = crate::repository_at(cli)?;
+            let receipt =
+                BlobPack::recover_revision(&repo, source, packs, *recover_index, *dry_run)?;
+            json!({"schema":1,"action":"recover_revision","recovery":receipt,"refs_changed":false})
         }
         PackCommand::Extract {
             pack,
@@ -136,6 +158,13 @@ pub(super) fn run(cli: &crate::Cli, command: &PackCommand) -> io::Result<()> {
                 out,
                 "Hydrated verified Blobs from {}. No refs changed.",
                 pack.display()
+            ),
+            PackCommand::RecoverRevision { .. } => writeln!(
+                out,
+                "Verified recovery for {}: {} needed Blobs, {} installed. No refs changed.",
+                result["recovery"]["commit"].as_str().unwrap_or("unknown"),
+                result["recovery"]["needed_blobs"],
+                result["recovery"]["installed_blobs"]
             ),
             PackCommand::Extract { blob, into, .. } => {
                 writeln!(out, "Verified Blob {blob} into {}.", into.display())

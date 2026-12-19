@@ -6,7 +6,16 @@ use crate::{
     repository::Repository,
     selector::Revision,
 };
+use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt};
+#[cfg(unix)]
+use cap_std::fs::OpenOptionsExt;
+use cap_std::{
+    ambient_authority,
+    fs::{Dir, OpenOptions},
+};
+use serde::Serialize;
 use std::{
+    collections::BTreeSet,
     fs::File,
     io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write},
     path::Path,
@@ -18,6 +27,17 @@ const PREFIX: u64 = 12;
 const ROW: u64 = 40;
 const MAX_ROWS: usize = 1_000_000;
 const MAX_BYTES: u64 = 16 << 30;
+const MAX_DONORS: usize = 16;
+
+#[derive(Debug, Serialize)]
+pub struct PackRecovery {
+    pub commit: String,
+    pub checked_blobs: usize,
+    pub needed_blobs: usize,
+    pub installed_blobs: usize,
+    pub donor_bytes: u64,
+    pub dry_run: bool,
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct Entry {
@@ -105,8 +125,12 @@ impl BlobPack {
     }
 
     pub fn open(path: &Path) -> io::Result<Self> {
-        let mut file = BufReader::new(File::open(path)?);
-        let count = read_header(&mut file)?;
+        Self::open_limit(path, MAX_ROWS)
+    }
+
+    fn open_limit(path: &Path, limit: usize) -> io::Result<Self> {
+        let mut file = BufReader::new(open_pack_file(path)?);
+        let count = read_header(&mut file, limit)?;
         let length = file.get_ref().metadata()?.len();
         let footer_len = count as u64 * ROW + 40;
         let Some(data_end) = length
@@ -151,8 +175,12 @@ impl BlobPack {
     /// Reconstruct an index in memory when the footer is missing or corrupt. No payload
     /// is accepted without checking the full logical Blob hash and strictly ordered IDs.
     pub fn recover_index(path: &Path) -> io::Result<Self> {
-        let mut file = BufReader::new(File::open(path)?);
-        let count = read_header(&mut file)?;
+        Self::recover_index_limit(path, MAX_ROWS)
+    }
+
+    fn recover_index_limit(path: &Path, limit: usize) -> io::Result<Self> {
+        let mut file = BufReader::new(open_pack_file(path)?);
+        let count = read_header(&mut file, limit)?;
         if file.get_ref().metadata()?.len() < PREFIX + count as u64 * ROW {
             return invalid("Blob pack records are truncated");
         }
@@ -211,6 +239,111 @@ impl BlobPack {
         Ok(self.entries.len())
     }
 
+    /// Recover only absent Blobs reachable from one exact commit. Each selected
+    /// donor is verified before any writes; corrupted local files are never replaced.
+    pub fn recover_revision(
+        repo: &Repository,
+        source: &Revision,
+        paths: &[impl AsRef<Path>],
+        rebuild_index: bool,
+        dry_run: bool,
+    ) -> io::Result<PackRecovery> {
+        if !(1..=MAX_DONORS).contains(&paths.len()) {
+            return invalid("Blob recovery requires 1–16 donor packs");
+        }
+        let commit = repo.inspect_revision(source)?.id;
+        let mut missing = BTreeSet::new();
+        let verified = crate::verify::walk_with_blob_check(
+            repo,
+            vec![(Kind::Commit, commit)],
+            |_, _| Ok(()),
+            |id| match repo.pool().verify_blob(id) {
+                Ok(()) => Ok(()),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    missing.insert(id);
+                    Ok(())
+                }
+                Err(error) => Err(error),
+            },
+        )?;
+        let needed_blobs = missing.len();
+        let mut donor_count = 0;
+        let mut donor_bytes = 0u64;
+        let mut plan = Vec::new();
+        // The first named pack containing a needed ID is authoritative for
+        // this recovery. Do not silently hide corrupt selected donor bytes.
+        for path in paths {
+            if missing.is_empty() {
+                break;
+            }
+            let mut pack = if rebuild_index {
+                Self::recover_index_limit(path.as_ref(), MAX_ROWS - donor_count)?
+            } else {
+                Self::open_limit(path.as_ref(), MAX_ROWS - donor_count)?
+            };
+            donor_count += pack.len();
+            let selected: Vec<_> = if missing.len() < pack.len() {
+                missing
+                    .iter()
+                    .filter_map(|id| pack.entries.binary_search_by_key(id, |entry| entry.id).ok())
+                    .collect()
+            } else {
+                pack.entries
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(n, entry)| missing.contains(&entry.id).then_some(n))
+                    .collect()
+            };
+            for &index in &selected {
+                let (id, len) = pack.open_entry(index)?;
+                donor_bytes = donor_bytes
+                    .checked_add(len)
+                    .filter(|n| *n <= MAX_BYTES)
+                    .ok_or_else(|| {
+                        io::Error::other("selected Blob recovery payload exceeds 16 GiB")
+                    })?;
+                copy_checked(&mut pack.file, id, len, &mut io::sink())?;
+                if !missing.remove(&id) {
+                    return invalid("Blob recovery plan selected one object more than once");
+                }
+            }
+            if !selected.is_empty() {
+                plan.push((pack, selected));
+            }
+        }
+        if !missing.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!(
+                    "donor packs cannot recover {} Blob(s); first missing {}; no objects installed",
+                    missing.len(),
+                    missing.first().unwrap()
+                ),
+            ));
+        }
+        if !dry_run {
+            for (mut pack, selected) in plan {
+                for index in selected {
+                    let (id, len) = pack.open_entry(index)?;
+                    repo.pool()
+                        .put_blob_expected((&mut pack.file).take(len), len, id)?;
+                    #[cfg(test)]
+                    if std::env::var_os("RAVEL_TEST_PACK_RECOVER_CUT").is_some() {
+                        std::process::exit(90);
+                    }
+                }
+            }
+        }
+        Ok(PackRecovery {
+            commit: commit.to_string(),
+            checked_blobs: verified.blobs,
+            needed_blobs,
+            installed_blobs: if dry_run { 0 } else { needed_blobs },
+            donor_bytes,
+            dry_run,
+        })
+    }
+
     fn read_entry(&mut self, index: usize, output: &mut impl Write) -> io::Result<()> {
         let (id, len) = self.open_entry(index)?;
         copy_checked(&mut self.file, id, len, output)
@@ -258,13 +391,33 @@ fn read<const N: usize>(file: &mut impl Read) -> io::Result<[u8; N]> {
     Ok(buf)
 }
 
-fn read_header(file: &mut impl Read) -> io::Result<usize> {
+fn open_pack_file(path: &Path) -> io::Result<File> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let dir = Dir::open_ambient_dir(parent, ambient_authority())?;
+    let name = path
+        .file_name()
+        .ok_or_else(|| io::Error::other("missing Blob pack filename"))?;
+    let mut opts = OpenOptions::new();
+    opts.read(true).follow(FollowSymlinks::No);
+    #[cfg(unix)]
+    opts.custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32);
+    let file = dir.open_with(name, &opts)?.into_std();
+    if !file.metadata()?.is_file() {
+        return invalid("Blob pack is not a regular file");
+    }
+    Ok(file)
+}
+
+fn read_header(file: &mut impl Read, limit: usize) -> io::Result<usize> {
     if read::<8>(file)? != *MAGIC {
         return invalid("unsupported Blob pack format");
     }
     let count = u32::from_le_bytes(read(file)?) as usize;
-    if count > MAX_ROWS {
-        return invalid("too many Blob pack records");
+    if count > limit {
+        return invalid("Blob pack index exceeds its remaining record budget");
     }
     Ok(count)
 }
@@ -306,4 +459,85 @@ fn index_hasher() -> blake3::Hasher {
 
 fn invalid<T>(message: &str) -> io::Result<T> {
     Err(io::Error::new(io::ErrorKind::InvalidData, message))
+}
+
+#[cfg(test)]
+mod repair_cut_tests {
+    use super::*;
+    use crate::format::Identity;
+    use std::{fs, process::Command};
+
+    #[test]
+    fn repair_child() {
+        let Some(root) = std::env::var_os("RAVEL_TEST_PACK_RECOVER_ROOT") else {
+            return;
+        };
+        let root = Path::new(&root);
+        let repo = Repository::open(root).unwrap();
+        let _ = BlobPack::recover_revision(
+            &repo,
+            &Revision::Current,
+            &[root.join("donor.pack")],
+            false,
+            false,
+        );
+        panic!("Blob recovery process cut did not run");
+    }
+
+    #[test]
+    fn packed_blob_cut_keeps_only_verified_progress_then_retries() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path();
+        let repo = Repository::initialize(root).unwrap();
+        let blobs = [b"alpha".as_slice(), b"omega".as_slice()];
+        let ids = blobs.map(crate::object::blob_id);
+        for (name, bytes) in [("a", blobs[0]), ("z", blobs[1])] {
+            fs::write(root.join(name), bytes).unwrap();
+        }
+        repo.stage_files(vec!["a".parse().unwrap(), "z".parse().unwrap()])
+            .unwrap();
+        let main = "main".parse().unwrap();
+        let tip = repo
+            .commit_staged(
+                &main,
+                Identity {
+                    name: b"cut".to_vec(),
+                    email: b"cut@example.test".to_vec(),
+                    seconds: 1,
+                    offset_minutes: 0,
+                },
+                b"pack cut".to_vec(),
+            )
+            .unwrap();
+        let pack = root.join("donor.pack");
+        BlobPack::write(repo.pool(), ids.to_vec(), &pack).unwrap();
+        for id in ids {
+            let hex = id.to_string();
+            let source = root
+                .join(".ravel/pool/objects")
+                .join(&hex[..2])
+                .join(&hex[2..]);
+            fs::rename(source, root.join(format!("{id}.away"))).unwrap();
+        }
+        let child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "blob_pack::repair_cut_tests::repair_child"])
+            .env("RAVEL_TEST_PACK_RECOVER_ROOT", root)
+            .env("RAVEL_TEST_PACK_RECOVER_CUT", "1")
+            .output()
+            .unwrap();
+        assert_eq!(child.status.code(), Some(90), "{child:?}");
+        let reopened = Repository::open(root).unwrap();
+        assert_eq!(reopened.read_branch(&main).unwrap(), Some(tip));
+        assert_eq!(
+            ids.iter()
+                .filter(|&&id| reopened.pool().verify_blob(id).is_ok())
+                .count(),
+            1
+        );
+        let retry =
+            BlobPack::recover_revision(&reopened, &Revision::Current, &[pack], false, false)
+                .unwrap();
+        assert_eq!(retry.installed_blobs, 1);
+        reopened.verify(true).unwrap();
+    }
 }

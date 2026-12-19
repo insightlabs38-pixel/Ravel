@@ -362,7 +362,24 @@ pub(crate) fn walk_with(
     repo: &Repository,
     roots: Vec<(Kind, ObjectId)>,
     deep: bool,
+    visit: impl FnMut(Kind, ObjectId) -> io::Result<()>,
+) -> io::Result<VerifiedObjects> {
+    walk_with_blob_check(repo, roots, visit, |id| {
+        if deep {
+            repo.pool().verify_blob(id)
+        } else {
+            repo.pool().blob_envelope(id)
+        }
+    })
+}
+
+/// Retain the same graph validation while an explicit recovery caller verifies
+/// whether each exact Blob is intact locally or must be obtained from a donor.
+pub(crate) fn walk_with_blob_check(
+    repo: &Repository,
+    roots: Vec<(Kind, ObjectId)>,
     mut visit: impl FnMut(Kind, ObjectId) -> io::Result<()>,
+    mut check_blob: impl FnMut(ObjectId) -> io::Result<()>,
 ) -> io::Result<VerifiedObjects> {
     let mut pending: Vec<_> = roots.into_iter().map(|(kind, id)| (kind, id, 0)).collect();
     let mut trees = HashMap::new();
@@ -391,15 +408,7 @@ pub(crate) fn walk_with(
         }
         visit(kind, id)?;
         if kind == Kind::Blob {
-            if deep {
-                repo.pool()
-                    .verify_blob(id)
-                    .map_err(|err| with_object(err, kind, id))?;
-            } else {
-                repo.pool()
-                    .blob_envelope(id)
-                    .map_err(|err| with_object(err, kind, id))?;
-            }
+            check_blob(id).map_err(|err| with_object(err, kind, id))?;
             count.blobs += 1;
             continue;
         }
