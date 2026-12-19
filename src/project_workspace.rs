@@ -14,7 +14,7 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::Serialize;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs, io,
+    io,
     path::Path,
 };
 use uuid::Uuid;
@@ -390,6 +390,17 @@ impl Project {
         into: &Path,
         chosen: Option<&BTreeSet<Uuid>>,
     ) -> io::Result<ProjectMaterialization> {
+        self.materialize_with_hooks(snapshot, into, chosen, || {}, || {})
+    }
+
+    fn materialize_with_hooks(
+        &self,
+        snapshot: &Snapshot,
+        into: &Path,
+        chosen: Option<&BTreeSet<Uuid>>,
+        before_copy: impl FnOnce(),
+        before_publish: impl FnOnce(),
+    ) -> io::Result<ProjectMaterialization> {
         let manifest = self.snapshot_manifest(snapshot.manifest)?.manifest;
         let local = bindings(&self.connection()?)?;
         let mut ready: Vec<(Component, Repository, VerifiedExport)> = Vec::new();
@@ -406,30 +417,48 @@ impl Project {
             let verified = repo.verify_export_pin(pin.commit, pin.tree)?;
             ready.push((component.clone(), repo, verified));
         }
-        fs::create_dir(into)?;
-        let marker = into.join(".ravel-project");
-        crate::io::publish_new(&marker, b"Ravel Project materialization in progress.\n")?;
-        let mut files = 0usize;
         let components = ready.len();
-        for (component, repo, verified) in ready {
-            let mount = into.join(&component.mount);
-            let cap = cap_std::fs::Dir::open_ambient_dir(into, cap_std::ambient_authority())?;
-            if let Some((prefix, _)) = component.mount.rsplit_once('/') {
-                let mut parent = cap;
-                for part in prefix.split('/') {
-                    match parent.create_dir(part) {
-                        Ok(()) => (),
-                        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (),
-                        Err(e) => return Err(e),
+        let files = crate::bundle::restore_new(
+            into,
+            |stage| {
+                // On supported hosts the outer stage is private and
+                // already guarded by the final no-replace rename.
+                #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+                crate::io::publish_new(
+                    &stage.join(".ravel-project"),
+                    b"Ravel Project materialization in progress.\n",
+                )?;
+                before_copy();
+                let root = cap_std::fs::Dir::open_ambient_dir(stage, cap_std::ambient_authority())?;
+                let mut files = 0usize;
+                for (component, repo, verified) in ready {
+                    let mount = stage.join(&component.mount);
+                    if let Some((prefix, _)) = component.mount.rsplit_once('/') {
+                        let mut parent = root.try_clone()?;
+                        for part in prefix.split('/') {
+                            match parent.create_dir(part) {
+                                Ok(()) => {
+                                    // Persist each newly created mount-parent edge.
+                                    #[cfg(unix)]
+                                    parent.open(".")?.into_std().sync_all()?;
+                                }
+                                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (),
+                                Err(e) => return Err(e),
+                            }
+                            parent = crate::restore::open_directory(parent, part)?;
+                        }
                     }
-                    parent = crate::restore::open_directory(parent, part)?;
+                    files += repo.materialize_verified(&verified, &mount)?.files;
+                    crate::bundle::restore_cut("local-project-after-component");
                 }
-            }
-            files += repo.materialize_verified(&verified, &mount)?.files;
-        }
-        fs::remove_file(marker)?;
-        #[cfg(unix)]
-        fs::File::open(into)?.sync_all()?;
+                #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+                root.remove_file(".ravel-project")?;
+                #[cfg(unix)]
+                root.open(".")?.into_std().sync_all()?;
+                Ok(files)
+            },
+            before_publish,
+        )?;
         Ok(ProjectMaterialization {
             snapshot: snapshot.id.to_string(),
             content: snapshot.content.to_string(),
@@ -490,4 +519,175 @@ fn invalid(s: &'static str) -> io::Error {
 }
 fn missing(s: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::NotFound, s)
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos", windows)))]
+mod materialization_tests {
+    use super::*;
+    use crate::{format::Identity, object::blob_id};
+    use std::fs;
+
+    fn project(root: &Path) -> (Project, Snapshot, std::path::PathBuf) {
+        let owner = root.join("project");
+        fs::create_dir(&owner).unwrap();
+        let project = Project::initialize(&owner, "atomic-view").unwrap();
+        let mut lib_record = None;
+        for (name, mount, bytes) in [
+            ("app", "modules/product/app", b"exact app".as_slice()),
+            ("lib", "modules/shared/lib", b"exact lib".as_slice()),
+        ] {
+            let source = root.join(name);
+            fs::create_dir(&source).unwrap();
+            let repo = Repository::initialize(&source).unwrap();
+            fs::write(source.join("f"), bytes).unwrap();
+            repo.stage_files(vec!["f".parse().unwrap()]).unwrap();
+            repo.commit_staged(
+                &"main".parse().unwrap(),
+                Identity {
+                    name: b"Test".to_vec(),
+                    email: b"test@example.test".to_vec(),
+                    seconds: 1,
+                    offset_minutes: 0,
+                },
+                bytes.to_vec(),
+            )
+            .unwrap();
+            project
+                .add_component(
+                    &repo,
+                    crate::project::ComponentSpec {
+                        name: name.into(),
+                        mount: mount.into(),
+                        role: "source".into(),
+                        requires: if name == "lib" {
+                            vec!["app".into()]
+                        } else {
+                            vec![]
+                        },
+                    },
+                )
+                .unwrap();
+            if name == "lib" {
+                let id = blob_id(bytes).to_string();
+                lib_record = Some(
+                    source
+                        .join(".ravel/pool/objects")
+                        .join(&id[..2])
+                        .join(&id[2..]),
+                );
+            }
+            // Materialization must ignore later changes in the current worktree.
+            fs::write(source.join("f"), b"dirty").unwrap();
+        }
+        let pending = project
+            .prepare_snapshot(&"main".parse().unwrap(), None, &BTreeMap::new())
+            .unwrap();
+        let snapshot = project.resume_snapshot(pending.operation).unwrap();
+        (project, snapshot, lib_record.unwrap())
+    }
+
+    #[test]
+    fn local_project_materialization_cleans_failure_and_never_overwrites_late_occupant() {
+        let temp = tempfile::tempdir().unwrap();
+        let (project, snapshot, lib_record) = project(temp.path());
+        let expected = fs::read(&lib_record).unwrap();
+        let mut corrupt = expected.clone();
+        *corrupt.last_mut().unwrap() ^= 1;
+        let dest = temp.path().join("result");
+        assert!(
+            project
+                .materialize_with_hooks(
+                    &snapshot,
+                    &dest,
+                    None,
+                    || fs::write(&lib_record, &corrupt).unwrap(),
+                    || panic!("corrupt staging reached publication"),
+                )
+                .is_err()
+        );
+        assert!(!dest.exists());
+        assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 3);
+        fs::write(lib_record, expected).unwrap();
+
+        let error = project
+            .materialize_with_hooks(
+                &snapshot,
+                &dest,
+                None,
+                || {},
+                || fs::create_dir(&dest).unwrap(),
+            )
+            .unwrap_err();
+        #[cfg(unix)]
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        #[cfg(windows)]
+        let _ = error;
+        assert_eq!(fs::read_dir(&dest).unwrap().count(), 0);
+        assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 4);
+        fs::remove_dir(&dest).unwrap();
+
+        let selected = project
+            .materialize_components(
+                &SnapshotSelector::Id(snapshot.id),
+                &["lib".into()],
+                true,
+                &dest,
+            )
+            .unwrap();
+        assert_eq!(selected.files, 2);
+        assert_eq!(selected.snapshot, snapshot.id.to_string());
+        assert_eq!(
+            fs::read(dest.join("modules/product/app/f")).unwrap(),
+            b"exact app"
+        );
+        assert_eq!(
+            fs::read(dest.join("modules/shared/lib/f")).unwrap(),
+            b"exact lib"
+        );
+        assert!(!dest.join(".ravel-project").exists());
+    }
+
+    #[test]
+    fn local_project_materialization_process_cut_child() {
+        let Some(root) = std::env::var_os("RAVEL_TEST_LOCAL_PROJECT_MATERIALIZE") else {
+            return;
+        };
+        let root = Path::new(&root);
+        Project::open(&root.join("project"))
+            .unwrap()
+            .materialize_snapshot(&"main".parse().unwrap(), &root.join("result"))
+            .unwrap();
+    }
+
+    #[test]
+    fn local_project_materialization_preserves_published_view_after_real_cuts() {
+        for point in ["local-project-after-component", "before-directory"] {
+            let temp = tempfile::tempdir().unwrap();
+            let (project, snapshot, _) = project(temp.path());
+            let dest = temp.path().join("result");
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "project_workspace::materialization_tests::local_project_materialization_process_cut_child",
+                ])
+                .env("RAVEL_TEST_LOCAL_PROJECT_MATERIALIZE", temp.path())
+                .env("RAVEL_TEST_BUNDLE_CUT", point)
+                .output()
+                .unwrap();
+            assert_eq!(output.status.code(), Some(81), "{:?}", output);
+            assert!(!dest.exists());
+            let result = project
+                .materialize_snapshot(&SnapshotSelector::Id(snapshot.id), &dest)
+                .unwrap();
+            assert_eq!(result.files, 2);
+            assert_eq!(
+                fs::read(dest.join("modules/product/app/f")).unwrap(),
+                b"exact app"
+            );
+            assert_eq!(
+                fs::read(dest.join("modules/shared/lib/f")).unwrap(),
+                b"exact lib"
+            );
+        }
+    }
 }

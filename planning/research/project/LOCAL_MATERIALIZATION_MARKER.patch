@@ -1,0 +1,20 @@
+--- a/src/project_workspace.rs
++++ b/src/project_workspace.rs
+@@ -421,9 +421,6 @@
+         let files = crate::bundle::restore_new(
+             into,
+             |stage| {
+-                // On supported hosts the outer stage is private and
+-                // already guarded by the final no-replace rename.
+-                #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+                 crate::io::publish_new(
+                     &stage.join(".ravel-project"),
+                     b"Ravel Project materialization in progress.\n",
+@@ -451,7 +448,6 @@
+                     files += repo.materialize_verified(&verified, &mount)?.files;
+                     crate::bundle::restore_cut("local-project-after-component");
+                 }
+-                #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+                 root.remove_file(".ravel-project")?;
+                 #[cfg(unix)]
+                 root.open(".")?.into_std().sync_all()?;
