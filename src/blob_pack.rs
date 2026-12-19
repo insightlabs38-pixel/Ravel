@@ -1,0 +1,274 @@
+//! Optional immutable, raw Blob packs. A pack never replaces or retires loose data.
+use crate::{
+    object::{ObjectId, blob_hasher},
+    pool::LoosePool,
+};
+use std::{
+    fs::File,
+    io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write},
+    path::Path,
+};
+use tempfile::NamedTempFile;
+
+const MAGIC: &[u8; 8] = b"RVPK\0\x01\0\0";
+const PREFIX: u64 = 12;
+const ROW: u64 = 40;
+const MAX_ROWS: usize = 1_000_000;
+const MAX_BYTES: u64 = 16 << 30;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Entry {
+    id: ObjectId,
+    offset: u64,
+}
+
+/// An explicitly opened physical pack. Lookup verifies the selected Blob's logical identity.
+pub struct BlobPack {
+    file: BufReader<File>,
+    entries: Vec<Entry>,
+    data_end: u64,
+}
+
+impl BlobPack {
+    /// Publish one sorted, restartable pack without overwriting anything. All loose inputs
+    /// remain unchanged, even if the process stops before publication.
+    pub fn write(pool: &LoosePool, mut ids: Vec<ObjectId>, destination: &Path) -> io::Result<()> {
+        if ids.len() > MAX_ROWS {
+            return invalid("too many Blob pack records");
+        }
+        ids.sort_unstable();
+        ids.dedup();
+        let directory = destination
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let mut temp = NamedTempFile::new_in(directory)?;
+        {
+            let mut writer = BufWriter::new(temp.as_file_mut());
+            writer.write_all(MAGIC)?;
+            writer.write_all(&(ids.len() as u32).to_le_bytes())?;
+            let mut next = PREFIX;
+            let mut entries = Vec::with_capacity(ids.len());
+            for id in ids {
+                let len = pool.blob_length(id)?;
+                entries.push(Entry { id, offset: next });
+                next = record_end(next, len)?;
+                writer.write_all(&id.0)?;
+                writer.write_all(&len.to_le_bytes())?;
+                let mut output = BlobOutput {
+                    writer: &mut writer,
+                    remaining: len,
+                };
+                pool.copy_blob(id, &mut output)?;
+                if output.remaining != 0 {
+                    return invalid("loose Blob length changed during packing");
+                }
+            }
+            let mut index_digest = index_hasher();
+            for entry in entries {
+                let mut row = [0; ROW as usize];
+                row[..32].copy_from_slice(&entry.id.0);
+                row[32..].copy_from_slice(&entry.offset.to_le_bytes());
+                index_digest.update(&row);
+                writer.write_all(&row)?;
+            }
+            writer.write_all(index_digest.finalize().as_bytes())?;
+            writer.write_all(&next.to_le_bytes())?;
+            writer.flush()?;
+        }
+        temp.as_file().sync_all()?;
+        Self::open(temp.path())?.verify_all()?;
+        temp.persist_noclobber(destination)
+            .map_err(|err| err.error)?;
+        #[cfg(unix)]
+        File::open(directory)?.sync_all()?;
+        Ok(())
+    }
+
+    pub fn open(path: &Path) -> io::Result<Self> {
+        let mut file = BufReader::new(File::open(path)?);
+        let count = read_header(&mut file)?;
+        let length = file.get_ref().metadata()?.len();
+        let footer_len = count as u64 * ROW + 40;
+        let Some(data_end) = length
+            .checked_sub(footer_len)
+            .filter(|n| (PREFIX..=MAX_BYTES).contains(n))
+        else {
+            return invalid("invalid Blob pack length");
+        };
+        file.seek(SeekFrom::Start(data_end))?;
+        let mut index_digest = index_hasher();
+        let mut entries = Vec::with_capacity(count);
+        for _ in 0..count {
+            let row = read::<{ ROW as usize }>(&mut file)?;
+            index_digest.update(&row);
+            let id = ObjectId(row[..32].try_into().unwrap());
+            let offset = u64::from_le_bytes(row[32..].try_into().unwrap());
+            let sane = match entries.last() {
+                Some(old) => {
+                    let old: &Entry = old;
+                    old.id < id && offset >= old.offset + ROW
+                }
+                None => offset == PREFIX,
+            };
+            if !sane || record_end(offset, 0)? > data_end {
+                return invalid("invalid Blob pack index row");
+            }
+            entries.push(Entry { id, offset });
+        }
+        if (entries.is_empty() && data_end != PREFIX)
+            || read::<32>(&mut file)? != *index_digest.finalize().as_bytes()
+            || u64::from_le_bytes(read(&mut file)?) != data_end
+        {
+            return invalid("invalid Blob pack footer");
+        }
+        Ok(Self {
+            file,
+            entries,
+            data_end,
+        })
+    }
+
+    /// Reconstruct an index in memory when the footer is missing or corrupt. No payload
+    /// is accepted without checking the full logical Blob hash and strictly ordered IDs.
+    pub fn recover_index(path: &Path) -> io::Result<Self> {
+        let mut file = BufReader::new(File::open(path)?);
+        let count = read_header(&mut file)?;
+        if file.get_ref().metadata()?.len() < PREFIX + count as u64 * ROW {
+            return invalid("Blob pack records are truncated");
+        }
+        let mut entries = Vec::<Entry>::with_capacity(count);
+        let mut offset = PREFIX;
+        for _ in 0..count {
+            let id = ObjectId(read(&mut file)?);
+            if entries.last().is_some_and(|previous| previous.id >= id) {
+                return invalid("unordered Blob pack record headers");
+            }
+            let len = u64::from_le_bytes(read(&mut file)?);
+            let end = record_end(offset, len)?;
+            copy_checked(&mut file, id, len, &mut io::sink())?;
+            entries.push(Entry { id, offset });
+            offset = end;
+        }
+        Ok(Self {
+            file,
+            entries,
+            data_end: offset,
+        })
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Output bytes are provisional until the identity check succeeds.
+    pub fn copy_blob(&mut self, id: ObjectId, mut output: impl Write) -> io::Result<()> {
+        let index = self
+            .entries
+            .binary_search_by_key(&id, |entry| entry.id)
+            .map_err(|_| io::Error::new(io::ErrorKind::NotFound, "Blob is absent from pack"))?;
+        self.read_entry(index, &mut output)
+    }
+
+    pub fn verify_all(&mut self) -> io::Result<()> {
+        for index in 0..self.entries.len() {
+            self.read_entry(index, &mut io::sink())?;
+        }
+        Ok(())
+    }
+
+    fn read_entry(&mut self, index: usize, output: &mut impl Write) -> io::Result<()> {
+        let entry = self.entries[index];
+        let boundary = self
+            .entries
+            .get(index + 1)
+            .map_or(self.data_end, |next| next.offset);
+        self.file.seek(SeekFrom::Start(entry.offset))?;
+        let id = ObjectId(read(&mut self.file)?);
+        let len = u64::from_le_bytes(read(&mut self.file)?);
+        if id != entry.id || record_end(entry.offset, len)? != boundary {
+            return invalid("Blob pack header does not match its index");
+        }
+        copy_checked(&mut self.file, id, len, output)
+    }
+}
+
+struct BlobOutput<'a, W> {
+    writer: &'a mut W,
+    remaining: u64,
+}
+
+impl<W: Write> Write for BlobOutput<'_, W> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if bytes.len() as u64 > self.remaining {
+            return invalid("loose Blob length changed during packing");
+        }
+        let n = self.writer.write(bytes)?;
+        self.remaining -= n as u64;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.writer.flush()
+    }
+}
+
+fn read<const N: usize>(file: &mut impl Read) -> io::Result<[u8; N]> {
+    let mut buf = [0; N];
+    file.read_exact(&mut buf)?;
+    Ok(buf)
+}
+
+fn read_header(file: &mut impl Read) -> io::Result<usize> {
+    if read::<8>(file)? != *MAGIC {
+        return invalid("unsupported Blob pack format");
+    }
+    let count = u32::from_le_bytes(read(file)?) as usize;
+    if count > MAX_ROWS {
+        return invalid("too many Blob pack records");
+    }
+    Ok(count)
+}
+
+fn copy_checked(
+    input: &mut impl Read,
+    id: ObjectId,
+    mut len: u64,
+    output: &mut impl Write,
+) -> io::Result<()> {
+    let mut h = blob_hasher(len);
+    let mut buf = [0; 16 << 10];
+    while len > 0 {
+        let n = len.min(buf.len() as u64) as usize;
+        input.read_exact(&mut buf[..n])?;
+        h.update(&buf[..n]);
+        output.write_all(&buf[..n])?;
+        len -= n as u64;
+    }
+    if h.finalize().as_bytes() != &id.0 {
+        return invalid("Blob pack payload does not match its logical identity");
+    }
+    Ok(())
+}
+
+fn record_end(offset: u64, len: u64) -> io::Result<u64> {
+    offset
+        .checked_add(ROW)
+        .and_then(|n| n.checked_add(len))
+        .filter(|n| *n <= MAX_BYTES)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Blob pack exceeds data bound"))
+}
+
+fn index_hasher() -> blake3::Hasher {
+    let mut h = blake3::Hasher::new();
+    h.update(b"RAVEL\0BLOB-PACK-INDEX\0v1\0");
+    h
+}
+
+fn invalid<T>(message: &str) -> io::Result<T> {
+    Err(io::Error::new(io::ErrorKind::InvalidData, message))
+}

@@ -147,3 +147,5 @@
 - Project Snapshot history: exact ancestor bounds, component pins or content, and composed paths (including removed mounts), from immutable published state only. Two history-query and four Snapshot tests passed; strict Clippy passed. See PROJECT_HISTORY.md.
 
 - Hosted real Docker, Compose and backend all passed 50422618084, including verified reuse on equivalent source and refusal to deploy a cached receipt. Output attestation now binds the actual producer Run on cache hits without changing previous non-cache statement bytes. Local signing/OCI fixture compile and lint passed; hosted combined signing/cache fixture is next.
+
+- S16 first slice: explicit, deterministic no-clobber raw Blob packs with independently indexed exact reads and deep footer-index reconstruction. Three ext4 runs each halved allocated space on 4,096 sized Blobs (22.03 to 11.01 MB); apparent bytes increased. Corrupted/truncated records fail and live loose storage is unchanged. 124 local workspace passes, 10 dedicated/measurement skips. Catalog and migration remain open; see BLOB_PACK.md and raw CSV.

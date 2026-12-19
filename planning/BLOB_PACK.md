@@ -1,0 +1,17 @@
+# S16 raw Blob pack: first qualification slice
+
+An explicit physical writer packs a caller-selected, deduplicated set of verified loose Blobs under their existing logical IDs. It never deletes or updates loose files, and ordinary repository reads and writes do not use it. No changes to logical objects, repository schema, remotes, or GC policy.
+
+V1 starts with a magic/version and bounded record count. Each record is sorted by full logical ID and contains that ID, a little-endian u64 raw length, and the complete restartable payload. The footer is a sorted fixed-width (ID, byte offset) index, its BLAKE3 digest, and the record-end offset. The writer verifies every packed record before no-clobber same-directory publication. Reader open needs only the header/index, and exact lookup verifies the selected logical Blob with the existing object identity. Copy output remains provisional until verification succeeds. The index checksum detects accidental corruption, not authorization by a publisher.
+
+If the footer is damaged or lost, explicit recovery reconstructs offsets in memory from the bounded record count and verified payloads, without changing the damaged file. Recovery is not a claim about the absence of additional omitted records: a complete required set must come from an independent expected manifest. Corrupt or truncated payloads fail, including during recovery. Normal open does not invisibly substitute recovery.
+
+Limits: 1,000,000 records and 16 GiB record region per pack. Current code handles raw Blobs only. No range authenticity for incomplete Blobs, pack catalog, metadata records, loose retirement, remote pack publication, or power-loss proof. The next gates are an authority-integrated immutable catalog, migration/process-cut tests, and a measured codec policy. Do not publish a packed-only ref before readers, recovery, and retention share the same authority.
+
+The checked-in Linux physical benchmark is available with:
+```sh
+RAVEL_PACK_BENCH_DIR="$PWD" cargo test --locked --test blob_pack physical_allocation -- --ignored --nocapture
+```
+It reports physical allocated blocks including loose shard directories and the pack file itself, and warm rotated reads through full logical verification. No cold-cache claim.
+
+Three Linux x86_64 debug-build runs on ext4 gave identical allocation: 22,028,288 loose bytes versus 11,005,952 packed bytes, including loose directories. Apparent bytes actually increased from 10,772,480 to 11,001,908, so the observed savings come from block allocation, not compression. Warm full-verification time fell 41–52% in this small synthetic profile. The write columns measure different work: creating and syncing 4,096 independent files versus creating one verified pack from those already-present files. The rows are in BLOB_PACK_EXT4.csv. This is evidence for an explicit packed lane, not evidence that replacing live loose storage is safe or that other filesystems gain the same amount.

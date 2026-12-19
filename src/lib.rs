@@ -3,6 +3,7 @@ pub mod artifacts;
 pub mod backend_config;
 #[cfg(all(feature = "backend", unix))]
 pub mod backend_runtime;
+pub mod blob_pack;
 pub mod bundle;
 pub mod change_review;
 pub mod change_sets;
