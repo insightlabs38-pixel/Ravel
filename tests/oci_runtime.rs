@@ -139,6 +139,88 @@ fn pinned_container_run_exports_verified_bytes_and_never_falls_back() {
 
 #[test]
 #[ignore = "requires local Docker and a preloaded trusted digest"]
+fn projected_docker_cache_excludes_omitted_files_and_misses_on_selected_edits() {
+    let t = fixture(
+        "projected",
+        "['/bin/sh','-ec','test ! -e unused; test ! -e pipeline.toml; cp input output']",
+        "inputs=['input']\noutputs=['output']\ndeterministic_cache=true\n",
+    );
+    let repo = Repository::open(t.path()).unwrap();
+    let commit = |file: &str, content: &[u8]| {
+        fs::write(t.path().join(file), content).unwrap();
+        repo.stage_files(vec![file.parse().unwrap()]).unwrap();
+        repo.commit_staged(
+            &"main".parse().unwrap(),
+            Identity {
+                name: b"A".to_vec(),
+                email: b"a@example.test".to_vec(),
+                seconds: 1,
+                offset_minutes: 0,
+            },
+            content.to_vec(),
+        )
+        .unwrap()
+    };
+    commit("unused", b"first omitted revision");
+    let execute = || {
+        let result = cli(t.path())
+            .args(["run", "pipeline.toml", "--docker", "--reuse-scoped"])
+            .output()
+            .unwrap();
+        let response = json(&result);
+        assert!(result.status.success(), "{response}");
+        response["run"].clone()
+    };
+    let cold = execute();
+    assert_eq!(cold["state"], "succeeded");
+    assert_eq!(cold["full_coverage"], false);
+    assert!(cold["projected_inputs"].is_string());
+    assert!(cold["impact"].is_null());
+    assert!(cold.get("cache_of").is_none());
+    let stock = cli(t.path())
+        .args(["run", "pipeline.toml", "--docker", "--reuse"])
+        .output()
+        .unwrap();
+    assert!(!stock.status.success());
+    assert_eq!(
+        json(&stock)["run"]["state"],
+        "failed",
+        "stock run did not see the entire source"
+    );
+
+    let omitted = commit("unused", b"second omitted revision");
+    let hot = execute();
+    assert_eq!(hot["cache_of"], cold["id"]);
+    assert_eq!(hot["projected_inputs"], cold["projected_inputs"]);
+    assert_eq!(hot["history"], omitted.to_string());
+    assert_ne!(hot["history"], cold["history"]);
+    assert_eq!(hot["full_coverage"], false);
+    assert!(
+        !t.path()
+            .join(".ravel/runtime")
+            .join(hot["id"].as_str().unwrap())
+            .exists()
+    );
+    let store = ravel::run_store::RunStore::open(&t.path().join(".ravel"), false).unwrap();
+    let outputs = |run: &Value| {
+        store
+            .run_artifacts(run["id"].as_str().unwrap().parse().unwrap())
+            .unwrap()
+    };
+    assert_eq!(outputs(&hot), outputs(&cold));
+
+    commit("input", b"changed selected bytes");
+    let miss = execute();
+    assert_eq!(miss["state"], "succeeded");
+    assert_eq!(miss["full_coverage"], false);
+    assert!(miss.get("cache_of").is_none());
+    assert_ne!(miss["projected_inputs"], cold["projected_inputs"]);
+    assert_ne!(outputs(&miss), outputs(&cold));
+    assert_removed(&name(&miss));
+}
+
+#[test]
+#[ignore = "requires local Docker and a preloaded trusted digest"]
 fn container_nonzero_and_deadline_record_failure_and_remove_container() {
     for (command, extra, reason, exit) in [
         ("['/bin/sh','-c','exit 7']", "", "command failed", Some(7)),

@@ -4,9 +4,9 @@ use crate::{
     dev_env::capture,
     object::ObjectId,
     oci::Docker,
-    pipeline::PipelinePlan,
-    repository::sql_error,
-    run_store::{RunReceipt, RunStore},
+    pipeline::{PipelinePlan, Task},
+    repository::{Repository, sql_error},
+    run_store::{RunReceipt, RunScope, RunStore, projected_scope},
 };
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use std::{
@@ -21,18 +21,27 @@ use uuid::Uuid;
 enum CacheKind {
     Docker,
     Host,
+    ProjectedDocker(ObjectId),
 }
 impl CacheKind {
     fn table(self) -> &'static str {
         match self {
             Self::Docker => "oci_action_cache",
             Self::Host => "host_action_cache",
+            Self::ProjectedDocker(_) => "oci_projected_action_cache",
         }
     }
     fn reason(self) -> &'static str {
         match self {
             Self::Docker => "verified Docker cache replay",
             Self::Host => "verified trusted-host cache replay",
+            Self::ProjectedDocker(_) => "verified scoped Docker cache replay",
+        }
+    }
+    fn projection(self) -> Option<ObjectId> {
+        match self {
+            Self::ProjectedDocker(id) => Some(id),
+            _ => None,
         }
     }
 }
@@ -43,32 +52,53 @@ impl RunStore {
         plan: &PipelinePlan,
         materialize: impl FnOnce(&Path) -> io::Result<()>,
     ) -> io::Result<RunReceipt> {
-        if plan.definition.tasks.len() != 1 || plan.order.len() != 1 {
-            return Err(invalid("Docker cache requires exactly one task"));
-        }
-        let task = &plan.definition.tasks[0];
-        if !task.deterministic_cache
-            || task.outputs.is_empty()
-            || task.image.is_none()
-            || plan.order[0] != task.name
-            || plan.definition.identity()? != plan.pipeline
-        {
-            return Err(invalid(
-                "this pinned pipeline did not declare an eligible deterministic Docker task",
-            ));
-        }
+        let task = cacheable_docker_task(plan)?;
         let probe = tempfile::tempdir_in(self.root())?;
         let docker = Docker::local(probe.path())?;
-        let key = action_key(plan, &docker)?;
+        let key = action_key(plan, &docker, None)?;
         let c = self.connection()?;
         ensure(&c, CacheKind::Docker)?;
-        if let Some((producer, artifact)) = lookup(&c, CacheKind::Docker, key, &task.name)? {
+        if let Some((producer, artifact)) = lookup(&c, CacheKind::Docker, key, &task.name, plan)? {
             if self.verify_artifact(artifact).is_ok() {
                 return self.replay_verified(plan, CacheKind::Docker, key, producer, artifact);
             }
         }
         let receipt = self.run_local_docker(plan, materialize)?;
         self.remember_verified(&c, CacheKind::Docker, key, &task.name, &receipt)?;
+        Ok(receipt)
+    }
+
+    pub fn run_cached_projected_docker(
+        &self,
+        plan: &PipelinePlan,
+        repo: &Repository,
+    ) -> io::Result<RunReceipt> {
+        let task = cacheable_docker_task(plan)?;
+        if task.inputs.is_empty() {
+            return Err(invalid("scoped Docker cache requires declared input paths"));
+        }
+        let paths = task
+            .inputs
+            .iter()
+            .map(|p| p.parse().map_err(io::Error::other))
+            .collect::<io::Result<Vec<_>>>()?;
+        let proof = repo.scoped_inputs(plan.history, &paths)?;
+        let projected = proof.identity;
+        let kind = CacheKind::ProjectedDocker(projected);
+        let probe = tempfile::tempdir_in(self.root())?;
+        let docker = Docker::local(probe.path())?;
+        let key = action_key(plan, &docker, Some(projected))?;
+        let c = self.connection()?;
+        ensure(&c, kind)?;
+        if let Some((producer, artifact)) = lookup(&c, kind, key, &task.name, plan)? {
+            if self.verify_artifact(artifact).is_ok() {
+                return self.replay_verified(plan, kind, key, producer, artifact);
+            }
+        }
+        let receipt = self.run_projected_docker(plan, projected, |into| {
+            repo.materialize_scoped_inputs(proof, into).map(|_| ())
+        })?;
+        self.remember_verified(&c, kind, key, &task.name, &receipt)?;
         Ok(receipt)
     }
 
@@ -101,7 +131,7 @@ impl RunStore {
         let c = self.connection()?;
         let key = host_action_key(plan, scope)?;
         ensure(&c, CacheKind::Host)?;
-        if let Some((producer, artifact)) = lookup(&c, CacheKind::Host, key, &task.name)? {
+        if let Some((producer, artifact)) = lookup(&c, CacheKind::Host, key, &task.name, plan)? {
             if self.verify_artifact(artifact).is_ok()
                 && host_action_key(plan, scope).is_ok_and(|verified| verified == key)
             {
@@ -125,7 +155,15 @@ impl RunStore {
         task: &str,
         receipt: &RunReceipt,
     ) -> io::Result<()> {
-        if receipt.state != "succeeded" || !receipt.full_coverage {
+        let verified_scope = match kind.projection() {
+            Some(id) => {
+                !receipt.full_coverage
+                    && receipt.cache_of.is_none()
+                    && receipt.projected_inputs.as_deref() == Some(id.to_string().as_str())
+            }
+            None => receipt.full_coverage,
+        };
+        if receipt.state != "succeeded" || !verified_scope {
             return Ok(());
         }
         let artifact = self
@@ -158,15 +196,17 @@ impl RunStore {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql_error)?;
         let name = &plan.definition.tasks[0].name;
-        if lookup(&tx, kind, key, name)? != Some((producer, artifact)) {
+        if lookup(&tx, kind, key, name, plan)? != Some((producer, artifact)) {
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
                 "deterministic cache entry changed before replay",
             ));
         }
-        let coverage =
-            serde_json::json!({"cache_of":producer,"action_key":key.to_string()}).to_string();
-        Self::insert_execution(&tx, run, plan, None, None)?;
+        let mut coverage = serde_json::json!({"cache_of":producer,"action_key":key.to_string()});
+        if let Some(id) = kind.projection() {
+            coverage["projected_inputs"] = id.to_string().into();
+        }
+        Self::insert_execution(&tx, run, plan, RunScope::Full, None)?;
         if tx.execute("UPDATE attempts SET state='succeeded',reason=?3 WHERE run=?1 AND task=?2 AND attempt=1 AND state='queued'",
             params![run.to_string(),name,kind.reason()]).map_err(sql_error)? != 1 {
             return Err(invalid("planned cache replay changed before publication"));
@@ -179,7 +219,7 @@ impl RunStore {
         if tx
             .execute(
                 "UPDATE runs SET state='succeeded',impact=?2 WHERE id=?1 AND state='planned'",
-                params![run.to_string(), coverage],
+                params![run.to_string(), coverage.to_string()],
             )
             .map_err(sql_error)?
             != 1
@@ -191,6 +231,24 @@ impl RunStore {
         tx.commit().map_err(sql_error)?;
         self.receipt(run)
     }
+}
+
+fn cacheable_docker_task(plan: &PipelinePlan) -> io::Result<&Task> {
+    if plan.definition.tasks.len() != 1 || plan.order.len() != 1 {
+        return Err(invalid("Docker cache requires exactly one task"));
+    }
+    let task = &plan.definition.tasks[0];
+    if !task.deterministic_cache
+        || task.outputs.is_empty()
+        || task.image.is_none()
+        || plan.order[0] != task.name
+        || plan.definition.identity()? != plan.pipeline
+    {
+        return Err(invalid(
+            "this pinned pipeline did not declare an eligible deterministic Docker task",
+        ));
+    }
+    Ok(task)
 }
 
 fn host_action_key(plan: &PipelinePlan, scope: &str) -> io::Result<ObjectId> {
@@ -234,7 +292,11 @@ fn host_action_key(plan: &PipelinePlan, scope: &str) -> io::Result<ObjectId> {
     Ok(ObjectId(*h.finalize().as_bytes()))
 }
 
-fn action_key(plan: &PipelinePlan, docker: &Docker) -> io::Result<ObjectId> {
+fn action_key(
+    plan: &PipelinePlan,
+    docker: &Docker,
+    scoped: Option<ObjectId>,
+) -> io::Result<ObjectId> {
     let image = plan.definition.tasks[0]
         .image
         .as_deref()
@@ -258,9 +320,13 @@ fn action_key(plan: &PipelinePlan, docker: &Docker) -> io::Result<ObjectId> {
     // When Docker execution policy or the input contract changes, this
     // domain version must change before reuse on the new policy.
     let mut h = blake3::Hasher::new();
-    h.update(b"RAVEL\0VERIFIED-OCI-ACTION\0v1\0");
+    h.update(if scoped.is_some() {
+        b"RAVEL\0VERIFIED-OCI-PROJECTION\0v1\0"
+    } else {
+        b"RAVEL\0VERIFIED-OCI-ACTION\0v1\0"
+    });
     h.update(&plan.pipeline.0);
-    h.update(&plan.content.0);
+    h.update(&scoped.unwrap_or(plan.content).0);
     h.update(&plan.config.0);
     h.update(&rustix::process::geteuid().as_raw().to_le_bytes());
     h.update(&rustix::process::getegid().as_raw().to_le_bytes());
@@ -297,6 +363,7 @@ fn lookup(
     kind: CacheKind,
     key: ObjectId,
     task: &str,
+    plan: &PipelinePlan,
 ) -> io::Result<Option<(Uuid, ObjectId)>> {
     let has_artifacts: bool = c
         .query_row(
@@ -315,10 +382,20 @@ fn lookup(
         JOIN runs ON runs.id=cache.producer
         JOIN artifact_provenance p ON p.run=cache.producer AND p.task=cache.task
             AND p.attempt=1 AND p.artifact=cache.artifact
-        WHERE cache.key=?1 AND cache.task=?2 AND runs.state='succeeded' AND runs.impact IS NULL",
+        JOIN attempts a ON a.run=p.run AND a.task=p.task AND a.attempt=p.attempt
+        WHERE cache.key=?1 AND cache.task=?2 AND a.state='succeeded'
+          AND runs.state='succeeded' AND runs.impact IS ?3
+          AND runs.pipeline=?4 AND runs.config=?5 AND (?6 IS NULL OR runs.content=?6)",
                 kind.table()
             ),
-            params![&key.0[..], task],
+            params![
+                &key.0[..],
+                task,
+                kind.projection().map(|id| projected_scope(id).to_string()),
+                &plan.pipeline.0[..],
+                &plan.config.0[..],
+                kind.projection().is_none().then_some(&plan.content.0[..])
+            ],
             |r| Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?)),
         )
         .optional()
@@ -381,6 +458,22 @@ mod tests {
             params![&key.0[..], producer.id.to_string(), &artifact.0[..]],
         )
         .unwrap();
+        let wrong_config = PipelinePlan {
+            history: plan.history,
+            content: plan.content,
+            config: ObjectId([5; 32]),
+            pipeline: plan.pipeline,
+            order: plan.order.clone(),
+            definition: plan.definition.clone(),
+        };
+        assert_eq!(
+            store
+                .replay_verified(&wrong_config, CacheKind::Docker, key, producer.id, artifact)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert_eq!(store.recent(10).unwrap().len(), 1);
         c.execute_batch(
             "CREATE TRIGGER fixture_reject BEFORE INSERT ON artifact_provenance
             BEGIN SELECT RAISE(ABORT,'fixture cut'); END;",

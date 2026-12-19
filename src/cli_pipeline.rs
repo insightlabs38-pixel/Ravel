@@ -40,6 +40,9 @@ pub(super) enum PipelineCommand {
         /// Reuse verified outputs only for an explicitly deterministic single OCI task.
         #[arg(long, requires = "docker", conflicts_with_all = ["focus_from", "proposal"])]
         reuse: bool,
+        /// Run a deterministic native OCI task with only its declared inputs mounted.
+        #[arg(long = "reuse-scoped", requires = "docker", conflicts_with_all = ["reuse", "focus_from", "proposal", "retry_of", "snapshot"])]
+        reuse_scoped: bool,
         /// Reuse verified outputs under a local operator's explicit toolchain scope, not as validation.
         #[arg(long, requires = "trusted_host", conflicts_with_all = ["focus_from", "proposal", "retry_of"])]
         host_cache_scope: Option<String>,
@@ -126,6 +129,7 @@ pub(super) enum Source {
 enum ReuseRequest<'a> {
     None,
     Docker,
+    ProjectedDocker,
     Host(&'a str),
 }
 impl Source {
@@ -234,6 +238,12 @@ impl Source {
         } else {
             match reuse {
                 ReuseRequest::Docker => store.run_cached_docker(plan, materialize),
+                ReuseRequest::ProjectedDocker => match self {
+                    Self::Native(repo) => store.run_cached_projected_docker(plan, repo),
+                    Self::Project(_) => {
+                        Err(bad("scoped OCI cache is currently native-repository only"))
+                    }
+                },
                 ReuseRequest::Host(scope) => store.run_cached_host(plan, scope, materialize),
                 ReuseRequest::None => {
                     if let Some(impact) = impact {
@@ -306,6 +316,7 @@ pub(super) fn run(cli: &crate::Cli, c: &PipelineCommand) -> io::Result<()> {
             docker,
             focus_from,
             reuse,
+            reuse_scoped,
             host_cache_scope,
             retry_of,
         } => {
@@ -325,6 +336,7 @@ pub(super) fn run(cli: &crate::Cli, c: &PipelineCommand) -> io::Result<()> {
                     .transpose()?;
                 let reuse = match host_cache_scope.as_deref() {
                     Some(scope) => ReuseRequest::Host(scope),
+                    None if *reuse_scoped => ReuseRequest::ProjectedDocker,
                     None if *reuse => ReuseRequest::Docker,
                     None => ReuseRequest::None,
                 };
@@ -352,6 +364,7 @@ pub(super) fn run(cli: &crate::Cli, c: &PipelineCommand) -> io::Result<()> {
                     docker,
                     focus_from,
                     reuse,
+                    reuse_scoped,
                     host_cache_scope,
                     retry_of,
                 );
@@ -504,12 +517,17 @@ fn print(cli: &crate::Cli, receipt: &RunReceipt) -> io::Result<()> {
     } else {
         let coverage = if receipt.cache_of.is_some() {
             "verified cache replay"
+        } else if receipt.projected_inputs.is_some() {
+            "scoped input execution"
         } else if receipt.full_coverage {
             "full pipeline"
         } else {
             "focused coverage"
         };
         writeln!(out, "Run {}: {} ({coverage})", receipt.id, receipt.state)?;
+        if let Some(projected) = &receipt.projected_inputs {
+            writeln!(out, "  Mounted input projection {projected}")?;
+        }
         if let Some(prior) = receipt.retry_of {
             writeln!(out, "  Retry of {prior}")?;
         }

@@ -46,6 +46,15 @@ struct Manifest {
     directories: usize,
 }
 
+#[cfg(unix)]
+pub(crate) struct ScopedInputs {
+    pub(crate) identity: ObjectId,
+    repository: Uuid,
+    root: PathBuf,
+    pub(crate) commit: ObjectId,
+    manifest: Manifest,
+}
+
 impl Repository {
     pub fn materialize(&self, revision: &Revision, into: &Path) -> io::Result<Materialized> {
         self.materialize_with_directory_sync(revision, into, true)
@@ -67,16 +76,56 @@ impl Repository {
         into: &Path,
         paths: &[RepoPath],
     ) -> io::Result<Materialized> {
-        if !(1..=1024).contains(&paths.len()) {
+        let selection = selected_paths(paths)?;
+        self.materialize_selected(revision, into, true, Some(&selection), None)
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn scoped_inputs(
+        &self,
+        commit: ObjectId,
+        paths: &[RepoPath],
+    ) -> io::Result<ScopedInputs> {
+        let tree = self
+            .inspect_revision(&Revision::Commit(commit))?
+            .commit
+            .root;
+        let selection = selected_paths(paths)?;
+        let manifest = Manifest::collect(self, tree, Some(&selection))?;
+        let mut h = blake3::Hasher::new();
+        h.update(b"RAVEL\0PIPELINE-SCOPED-NATIVE-INPUTS\0v1\0");
+        h.update(&(manifest.entries.len() as u64).to_le_bytes());
+        for (path, &(mode, id)) in &manifest.entries {
+            h.update(&(path.as_str().len() as u32).to_le_bytes());
+            h.update(path.as_str().as_bytes());
+            h.update(&[mode as u8]);
+            if mode != Mode::Directory {
+                h.update(&id.0);
+            }
+        }
+        Ok(ScopedInputs {
+            identity: ObjectId(*h.finalize().as_bytes()),
+            repository: self.info().id,
+            root: self.info().root.clone(),
+            commit,
+            manifest,
+        })
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn materialize_scoped_inputs(
+        &self,
+        scope: ScopedInputs,
+        into: &Path,
+    ) -> io::Result<Materialized> {
+        if self.info().id != scope.repository || self.info().root != scope.root {
             return Err(invalid(
-                "sparse materialization requires 1–1024 selected paths",
+                "scoped inputs belong to a different repository binding",
             ));
         }
-        let selection: BTreeSet<_> = paths.iter().map(|path| path.as_str().to_owned()).collect();
-        if selection.len() != paths.len() {
-            return Err(invalid("sparse materialization repeats a selected path"));
-        }
-        self.materialize_selected(revision, into, true, Some(&selection), None)
+        // A private run cannot dispatch an incomplete tree. Each copied Blob
+        // is verified before exposure, without rereading an omitted subtree.
+        self.write_materialized(scope.commit, scope.manifest, into, true)
     }
 
     pub(crate) fn verify_export_pin(
@@ -141,6 +190,16 @@ impl Repository {
                 }
             }
         }
+        self.write_materialized(found.id, manifest, into, grouped)
+    }
+
+    fn write_materialized(
+        &self,
+        commit: ObjectId,
+        manifest: Manifest,
+        into: &Path,
+        grouped: bool,
+    ) -> io::Result<Materialized> {
         // Each copy independently verifies its payload before installing it.
         fs::create_dir(into)?;
         let root = Dir::open_ambient_dir(into, ambient_authority())?;
@@ -179,7 +238,7 @@ impl Repository {
         )?
         .sync_all()?;
         Ok(Materialized {
-            commit: found.id.to_string(),
+            commit: commit.to_string(),
             files: manifest.files,
             directories: manifest.directories,
         })
@@ -214,6 +273,19 @@ impl Repository {
         }
         Ok(())
     }
+}
+
+fn selected_paths(paths: &[RepoPath]) -> io::Result<BTreeSet<String>> {
+    if !(1..=1024).contains(&paths.len()) {
+        return Err(invalid(
+            "sparse materialization requires 1–1024 selected paths",
+        ));
+    }
+    let selected: BTreeSet<_> = paths.iter().map(|path| path.as_str().to_owned()).collect();
+    if selected.len() != paths.len() {
+        return Err(invalid("sparse materialization repeats a selected path"));
+    }
+    Ok(selected)
 }
 
 fn entry_location(path: &RepoPath) -> (&str, &str) {
@@ -403,6 +475,85 @@ mod directory_sync_tests {
         let into = std::env::var_os("RAVEL_MATERIALIZE_TEST_DESTINATION").unwrap();
         repo.materialize(&Revision::Commit(root), Path::new(&into))
             .unwrap();
+    }
+
+    #[test]
+    fn scoped_inputs_keep_exact_modes_and_ignore_omitted_siblings() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("source");
+        fs::create_dir(&source).unwrap();
+        let (repo, first) = build(&source, 3);
+        let path = "nested/file-0001".parse().unwrap();
+        let original = repo
+            .scoped_inputs(first, std::slice::from_ref(&path))
+            .unwrap();
+        let mut commit = repo
+            .inspect_revision(&Revision::Commit(first))
+            .unwrap()
+            .commit;
+        let MetadataObject::Tree(mut root) =
+            repo.pool().get_metadata(commit.root, Kind::Tree).unwrap()
+        else {
+            panic!("fixture root is not a Tree");
+        };
+        let note = root.iter_mut().find(|entry| entry.name == b"z").unwrap();
+        note.child = repo
+            .pool()
+            .put_blob(&b"changed only an omitted file"[..], 28)
+            .unwrap();
+        commit.root = repo
+            .pool()
+            .put_metadata(&MetadataObject::Tree(root.clone()))
+            .unwrap();
+        let outside_only = repo
+            .pool()
+            .put_metadata(&MetadataObject::Commit(commit.clone()))
+            .unwrap();
+        let reusable = repo
+            .scoped_inputs(outside_only, std::slice::from_ref(&path))
+            .unwrap();
+        assert_eq!(original.identity, reusable.identity);
+
+        let nested = root
+            .iter_mut()
+            .find(|entry| entry.name == b"nested")
+            .unwrap();
+        let MetadataObject::Tree(mut files) =
+            repo.pool().get_metadata(nested.child, Kind::Tree).unwrap()
+        else {
+            panic!("fixture nested entry is not a Tree");
+        };
+        files
+            .iter_mut()
+            .find(|entry| entry.name == b"file-0001")
+            .unwrap()
+            .mode = Mode::Executable;
+        nested.child = repo
+            .pool()
+            .put_metadata(&MetadataObject::Tree(files))
+            .unwrap();
+        commit.root = repo
+            .pool()
+            .put_metadata(&MetadataObject::Tree(root))
+            .unwrap();
+        let changed_mode = repo
+            .pool()
+            .put_metadata(&MetadataObject::Commit(commit))
+            .unwrap();
+        assert_ne!(
+            repo.scoped_inputs(changed_mode, &[path]).unwrap().identity,
+            original.identity
+        );
+
+        let into = temp.path().join("scoped");
+        repo.materialize_scoped_inputs(reusable, &into).unwrap();
+        assert_eq!(
+            fs::read(into.join("nested/file-0001")).unwrap(),
+            b"exact durable payload"
+        );
+        assert!(!into.join("nested/file-0000").exists());
+        assert!(!into.join("z").exists());
+        assert!(!into.join(MARKER).exists());
     }
 
     #[test]

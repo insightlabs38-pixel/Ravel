@@ -15,6 +15,18 @@ use uuid::Uuid;
 
 pub(crate) const IMPACT_SKIP_REASON: &str = "outside declared path impact";
 
+#[derive(Clone, Copy)]
+#[cfg_attr(not(unix), allow(dead_code))]
+pub(crate) enum RunScope<'a> {
+    Full,
+    Focused(&'a Impact),
+    Projected(ObjectId),
+}
+
+pub(crate) fn projected_scope(id: ObjectId) -> serde_json::Value {
+    serde_json::json!({"projected_inputs": id.to_string()})
+}
+
 pub struct RunStore {
     root: PathBuf,
 }
@@ -33,6 +45,8 @@ pub struct RunReceipt {
     pub retry_of: Option<Uuid>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub impact: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub projected_inputs: Option<String>,
     pub attempts: Vec<AttemptReceipt>,
 }
 #[derive(Debug, Serialize)]
@@ -109,7 +123,7 @@ impl RunStore {
         let tx = c
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql_error)?;
-        Self::insert_execution(&tx, id, plan, None, None)?;
+        Self::insert_execution(&tx, id, plan, RunScope::Full, None)?;
         tx.commit().map_err(sql_error)?;
         Ok(id)
     }
@@ -118,16 +132,19 @@ impl RunStore {
         tx: &Transaction<'_>,
         id: Uuid,
         plan: &PipelinePlan,
-        impact: Option<&Impact>,
+        scope: RunScope<'_>,
         retry_of: Option<Uuid>,
     ) -> io::Result<()> {
         if plan.definition.identity()? != plan.pipeline || plan.definition.order()? != plan.order {
             return Err(invalid("Run plan does not match its pipeline identity"));
         }
-        let impact = impact
-            .map(serde_json::to_string)
-            .transpose()
-            .map_err(io::Error::other)?;
+        let impact = match scope {
+            RunScope::Full => None,
+            RunScope::Focused(impact) => {
+                Some(serde_json::to_string(impact).map_err(io::Error::other)?)
+            }
+            RunScope::Projected(id) => Some(projected_scope(id).to_string()),
+        };
         if let Some(prior) = retry_of {
             if impact.is_some() {
                 return Err(invalid("cannot combine retry and focused coverage"));
@@ -255,6 +272,18 @@ impl RunStore {
                     .map_err(io::Error::other)
             })
             .transpose()?;
+        let projected_inputs = coverage
+            .as_ref()
+            .and_then(|v| v.get("projected_inputs"))
+            .map(|value| {
+                let id: ObjectId = value
+                    .as_str()
+                    .ok_or_else(|| invalid("projected input identity is not a string"))?
+                    .parse()
+                    .map_err(io::Error::other)?;
+                Ok::<_, io::Error>(id.to_string())
+            })
+            .transpose()?;
         Ok(RunReceipt {
             id,
             history: hex(history)?,
@@ -267,7 +296,12 @@ impl RunStore {
             retry_of: retry_of
                 .map(|id| id.parse::<Uuid>().map_err(io::Error::other))
                 .transpose()?,
-            impact: if cache_of.is_some() { None } else { coverage },
+            impact: if cache_of.is_some() || projected_inputs.is_some() {
+                None
+            } else {
+                coverage
+            },
+            projected_inputs,
             attempts,
         })
     }

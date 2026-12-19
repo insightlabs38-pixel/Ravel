@@ -55,6 +55,8 @@ pub struct RunOutputEvidence {
     pub artifact: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cache_of: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub projected_inputs: Option<String>,
 }
 
 /// Proof that a locally reconstructed release was signed by the caller's chosen key.
@@ -127,6 +129,7 @@ impl crate::run_store::RunStore {
             full_coverage: selected.full_coverage,
             artifact: id.to_string(),
             cache_of: selected.cache_of,
+            projected_inputs: selected.projected_inputs,
         };
         let bytes = serde_json::to_vec(&evidence).map_err(io::Error::other)?;
         let mut h = blake3::Hasher::new();
