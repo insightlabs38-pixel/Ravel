@@ -1,6 +1,8 @@
 //! Coordinated immutable Change revision selections over a published Snapshot.
 use crate::{
     diff::DiffRow,
+    history::load_commit,
+    impact::Impact,
     object::ObjectId,
     path::RepoPath,
     project::{Project, bindings},
@@ -51,6 +53,15 @@ pub struct ChangeSet {
     pub operation: Option<Uuid>,
     pub published: Option<ObjectId>,
     pub members: Vec<Member>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ChangeSetImpact {
+    pub project: Uuid,
+    pub name: String,
+    pub selection: String,
+    pub phase: SetPhase,
+    pub impact: Impact,
 }
 
 #[derive(Debug, Serialize)]
@@ -296,6 +307,55 @@ impl Project {
             paths,
             patch,
             components,
+        })
+    }
+
+    /// Review the task impact of the exact frozen revisions without preparing
+    /// a Snapshot or using current branch tips or the working tree.
+    pub fn impact_change_set(
+        &self,
+        selector: &str,
+        component: &str,
+        pipeline: &RepoPath,
+    ) -> io::Result<ChangeSetImpact> {
+        let set = self.change_set(selector)?;
+        if set.phase == SetPhase::Aborted {
+            return Err(stale("Change Set was aborted"));
+        }
+        let base = self
+            .snapshot(set.base)?
+            .ok_or_else(|| missing("Change Set base Snapshot does not exist"))?;
+        let manifest = self.snapshot_manifest(base.manifest)?;
+        let locations = bindings(&self.connection()?)?;
+        let mut pins = base.pins.clone();
+        for item in &set.members {
+            let repo = bound_repository(&locations, item.component, item.repository)?;
+            validate_member(&base, item, &repo)?;
+            let index = pins
+                .binary_search_by_key(&item.component, |pin| pin.component)
+                .map_err(|_| invalid("Change Set component is absent from its base"))?;
+            pins[index].commit = item.proposed_commit;
+            pins[index].tree = load_commit(&repo, item.proposed_commit)?.root;
+        }
+        let target = Snapshot::assemble(&manifest, vec![base.id], pins)?;
+        if let Some(operation) = set.operation {
+            let intent = self
+                .snapshot_intent(operation)?
+                .ok_or_else(|| missing("Change Set Snapshot intent missing"))?;
+            if intent.snapshot != target || intent.expected != Some(base.id) {
+                return Err(invalid(
+                    "Change Set preview differs from its recorded proposal",
+                ));
+            }
+        }
+        let plan = self.pipeline_from_snapshot(&target, component, pipeline)?;
+        let impact = self.pinned_project_impact(&target, &base, &plan, component, pipeline);
+        Ok(ChangeSetImpact {
+            project: self.info().id,
+            name: set.name,
+            selection: set.selection.to_string(),
+            phase: set.phase,
+            impact,
         })
     }
 

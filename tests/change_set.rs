@@ -37,7 +37,30 @@ fn coordinated_publication_preserves_selected_revisions_and_untouched_component(
         fs::create_dir(&path).unwrap();
         let repo = Repository::initialize(&path).unwrap();
         fs::write(path.join("f"), b"original").unwrap();
-        repo.stage_files(vec!["f".parse().unwrap()]).unwrap();
+        let mut files = vec!["f".parse().unwrap()];
+        if name == "app" {
+            fs::write(
+                path.join("ci.toml"),
+                "schema=1
+name='change-review'
+[[tasks]]
+name='app'
+argv=['false']
+inputs=['app/f']
+[[tasks]]
+name='library'
+argv=['false']
+inputs=['lib/f']
+[[tasks]]
+name='ops'
+argv=['false']
+inputs=['ops/f']
+",
+            )
+            .unwrap();
+            files.push("ci.toml".parse().unwrap());
+        }
+        repo.stage_files(files).unwrap();
         let tip = repo
             .commit_staged(&"main".parse().unwrap(), who.clone(), b"base".to_vec())
             .unwrap();
@@ -151,6 +174,44 @@ fn coordinated_publication_preserves_selected_revisions_and_untouched_component(
         project.snapshot_ref(&main).unwrap(),
         Some(first.snapshot.id)
     );
+    let heat = [
+        "project",
+        "change-set",
+        "impact",
+        "batch",
+        "ci.toml",
+        "--component",
+        "app",
+    ];
+    let draft_impact = cli(&root, &heat, true);
+    assert_eq!(draft_impact["phase"], "draft");
+    assert_eq!(draft_impact["selection"], review["selection"]);
+    assert_eq!(draft_impact["executed"], false);
+    assert_eq!(
+        draft_impact["impact"]["baseline"],
+        first.snapshot.id.to_string()
+    );
+    assert_eq!(
+        draft_impact["impact"]["changed_regions"],
+        serde_json::json!(["app/f", "lib/f"])
+    );
+    let tasks: BTreeMap<_, _> = draft_impact["impact"]["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| {
+            (
+                item["name"].as_str().unwrap(),
+                item["selected"].as_bool().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        tasks,
+        BTreeMap::from([("app", true), ("library", true), ("ops", false)])
+    );
+    assert_eq!(project.snapshot_intents(10).unwrap().len(), pending_before);
+    assert!(!root.join(".ravel-project/runtime").exists());
     let prepared = cli(&root, &["project", "change-set", "prepare", "batch"], true);
     assert_eq!(prepared["change_set"]["phase"], "prepared");
     assert_eq!(
@@ -158,11 +219,27 @@ fn coordinated_publication_preserves_selected_revisions_and_untouched_component(
         Some(first.snapshot.id)
     );
     let operation = prepared["change_set"]["operation"].as_str().unwrap();
+    let prepared_impact = cli(
+        &root,
+        &[
+            "pipeline",
+            "impact",
+            "ci.toml",
+            "--proposal",
+            operation,
+            "--component",
+            "app",
+        ],
+        true,
+    );
+    assert_eq!(prepared_impact["impact"], draft_impact["impact"]);
+    assert_eq!(cli(&root, &heat, true)["impact"], draft_impact["impact"]);
     cli(&root, &["project", "snapshot", "resume", operation], true);
     let published = cli(&root, &["project", "change-set", "publish", "batch"], true);
     assert_eq!(published["change_set"]["phase"], "published");
     let snap = project.snapshot_ref(&main).unwrap().unwrap();
     assert_eq!(published["change_set"]["published"], snap.to_string());
+    assert_eq!(draft_impact["impact"]["target"], snap.to_string());
     let snapshot = project.snapshot(snap).unwrap().unwrap();
     for (repo, expected, branch) in [
         (&app, aa.proposed, a0),
@@ -267,5 +344,8 @@ fn coordinated_publication_preserves_selected_revisions_and_untouched_component(
     assert_eq!(old_mounts["review"]["phase"], "published");
     assert_eq!(old_mounts["review"]["components"], review["components"]);
     assert_eq!(old_mounts["review"]["selection"], review["selection"]);
+    let historical_impact = cli(&root, &heat, true);
+    assert_eq!(historical_impact["phase"], "published");
+    assert_eq!(historical_impact["impact"], draft_impact["impact"]);
     assert_eq!(project.snapshot_ref(&main).unwrap(), Some(snap));
 }

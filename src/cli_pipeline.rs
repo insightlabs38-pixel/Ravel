@@ -308,6 +308,24 @@ fn write_watch_json(
     writeln!(out)
 }
 
+pub(super) fn write_impact_tasks(
+    out: &mut impl Write,
+    impact: &ravel::impact::Impact,
+) -> io::Result<()> {
+    if let Some(reason) = impact.fallback {
+        writeln!(out, "Full validation: {reason}.")?;
+    }
+    for task in &impact.tasks {
+        let action = if task.selected { "select" } else { "skip" };
+        if let Some(trigger) = &task.trigger {
+            writeln!(out, "{action} {}: {} ({trigger})", task.name, task.reason)?;
+        } else {
+            writeln!(out, "{action} {}: {}", task.name, task.reason)?;
+        }
+    }
+    writeln!(out, "No commands were run.")
+}
+
 pub(super) fn run(cli: &crate::Cli, c: &PipelineCommand) -> io::Result<()> {
     match c {
         PipelineCommand::Validate(args) => {
@@ -362,18 +380,7 @@ pub(super) fn run(cli: &crate::Cli, c: &PipelineCommand) -> io::Result<()> {
                     json!({"schema":1,"impact":decision,"executed":false})
                 )
             } else {
-                if let Some(reason) = decision.fallback {
-                    writeln!(out, "Full validation: {reason}.")?;
-                }
-                for task in &decision.tasks {
-                    let action = if task.selected { "select" } else { "skip" };
-                    if let Some(trigger) = &task.trigger {
-                        writeln!(out, "{action} {}: {} ({trigger})", task.name, task.reason)?;
-                    } else {
-                        writeln!(out, "{action} {}: {}", task.name, task.reason)?;
-                    }
-                }
-                writeln!(out, "No commands were run.")
+                write_impact_tasks(&mut out, &decision)
             }
         }
         PipelineCommand::Run {

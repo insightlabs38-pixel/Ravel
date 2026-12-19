@@ -1,6 +1,7 @@
 use clap::Subcommand;
 use ravel::{
     change_sets::{ChangeSelection, ChangeSet},
+    path::RepoPath,
     project::Project,
     refs::BranchName,
     snapshots::SnapshotSelector,
@@ -41,6 +42,13 @@ pub(super) enum ChangeSetCommand {
         /// Include bounded per-line edits in the review.
         #[arg(long)]
         patch: bool,
+    },
+    /// Explain task impact from the frozen Change Set without preparing it or running CI.
+    Impact {
+        change_set: String,
+        pipeline: RepoPath,
+        #[arg(long)]
+        component: String,
     },
     Prepare {
         change_set: String,
@@ -146,6 +154,31 @@ pub(super) fn run(
                     crate::print_diff_rows(out, component.paths)?;
                 }
                 Ok(())
+            }
+        }
+        ChangeSetCommand::Impact {
+            change_set,
+            pipeline,
+            component,
+        } => {
+            let preview = p.impact_change_set(change_set, component, pipeline)?;
+            if cli.json {
+                writeln!(
+                    out,
+                    "{}",
+                    json!({"schema":1,"impact":preview.impact,
+                    "selection":preview.selection,"phase":preview.phase,"name":preview.name,
+                    "project":preview.project,"executed":false})
+                )
+            } else {
+                writeln!(
+                    out,
+                    "{}: {} -> {}",
+                    preview.name,
+                    preview.impact.baseline.as_deref().unwrap_or("none"),
+                    preview.impact.target
+                )?;
+                crate::cli_pipeline::write_impact_tasks(out, &preview.impact)
             }
         }
         ChangeSetCommand::List { limit } => {

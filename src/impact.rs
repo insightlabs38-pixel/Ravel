@@ -153,7 +153,7 @@ impl Project {
         Ok(self.pinned_project_impact(&intent.snapshot, &base, &plan, component, path))
     }
 
-    fn pinned_project_impact(
+    pub(crate) fn pinned_project_impact(
         &self,
         target: &Snapshot,
         base: &Snapshot,
