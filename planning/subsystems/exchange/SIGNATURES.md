@@ -1,6 +1,6 @@
 # Detached local signatures
 
-Build with `cargo build --locked --features signing`. The optional profile uses Ed25519 through the established ed25519-dalek library. Statement bytes bind a versioned Ravel domain, the type (repository Commit or Project Snapshot), its exact immutable ID, and its logical scope UUID.
+Build with `cargo build --locked --features signing`. The optional profile uses Ed25519 through the established ed25519-dalek library. Statement bytes bind a versioned Ravel domain, the statement type, its exact immutable ID, and its logical scope UUID.
 
 ```sh
 ravel signature keygen --private /safe/local/signing.seed --public signer.pub
@@ -18,3 +18,6 @@ A verifier must obtain and choose the trusted public key independently; a key li
 For a Project, `ravel signature sign-release SPEC --snapshot SNAPSHOT --run RUN --private SEED --into FILE` signs the exact release-plan identity. `verify-release` takes the same inputs plus `--public PUB --signature FILE`, and reconstructs the plan from a successful full pinned Run and verified local artifacts before checking the detached signature. The identity binds migration policy, service order and dependency edges, attempts, artifact IDs and the exact Run, so identical output bytes from another Run cannot substitute. This does not promote, deploy, or authorize a submission, and the verifier needs the corresponding local Run records and artifact bytes.
 
 With the signing profile, `ravel project rollout promote-signed NAME SPEC --snapshot SNAPSHOT --run RUN --public PUB --signature FILE` checks the detached release against the caller's trusted key before writing the desired generation. It passes the same reconstructed plan into the existing compare-and-swap promotion, without rereading a moving selector. Changing the Run or policy invalidates the signature and leaves desired state untouched. This is an explicit per-invocation check; ordinary promotion and rollback are still available, and no global signing requirement or new trust store is implied.
+
+
+Use `ravel signature sign-deployment NAME --generation EXACT_UUID --private SEED --into FILE` for a standalone static deployment and add `--project` for a coherent Project rollout. `verify-deployment` takes the same generation plus `--public PUB --signature FILE`. Verification reconstructs the exact successful full Run and verified artifact output. For a Project it reconstructs the exact Snapshot and release plan, including service definitions and dependencies. The signature also binds the destination profile, stored name, port and previous generation; even a rollback to identical release bytes has a new identity. Neither command changes a rollout or claims anything about present serving health, authorization or external state. Retain the local runtime records, artifact bytes and selected public key to verify later.

@@ -24,6 +24,7 @@ pub enum SubjectKind {
     ProjectSnapshot,
     RunOutput,
     ProjectRelease,
+    DeploymentGeneration,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -59,10 +60,75 @@ pub struct RunOutputEvidence {
     pub projected_inputs: Option<String>,
 }
 
+/// Exact deployment history, not a statement about current traffic or health.
+#[derive(Debug, Serialize)]
+#[serde(tag = "profile", rename_all = "snake_case")]
+pub enum DeploymentEvidence {
+    Static {
+        deployment: String,
+        port: u16,
+        generation: Uuid,
+        previous: Option<Uuid>,
+        output: RunOutputEvidence,
+    },
+    Project {
+        rollout: String,
+        port: u16,
+        backend: bool,
+        generation: Uuid,
+        previous: Option<Uuid>,
+        release: String,
+        evidence: crate::project_release::ReleaseEvidence,
+    },
+}
+
+impl DeploymentEvidence {
+    fn statement(&self, scope: Uuid) -> io::Result<Statement> {
+        let mut hash = blake3::Hasher::new();
+        hash.update(b"RAVEL\0EXACT-DEPLOYMENT-GENERATION\0v1\0");
+        hash.update(&serde_json::to_vec(self).map_err(io::Error::other)?);
+        Ok(Statement::new(
+            SubjectKind::DeploymentGeneration,
+            scope,
+            ObjectId(*hash.finalize().as_bytes()),
+        ))
+    }
+}
+
 /// Proof that a locally reconstructed release was signed by the caller's chosen key.
 pub struct VerifiedRelease(pub(crate) crate::project_release::ReleasePlan);
 
 impl crate::project::Project {
+    pub fn rollout_statement(
+        &self,
+        name: &str,
+        id: Uuid,
+    ) -> io::Result<(Statement, DeploymentEvidence)> {
+        let (rollout, selected, release) = self.rollout_generation_evidence(name, id)?;
+        let expected_snapshot = release.snapshot.parse().map_err(io::Error::other)?;
+        let spec = release.reconstruct_spec()?;
+        let verified = self.release_plan(
+            &crate::snapshots::SnapshotSelector::Id(expected_snapshot),
+            release.run,
+            &spec,
+        )?;
+        if verified.id != selected.release || release.identity()? != selected.release {
+            return Err(invalid(
+                "Project deployment generation disagrees with verified release evidence",
+            ));
+        }
+        let evidence = DeploymentEvidence::Project {
+            rollout: rollout.name,
+            port: rollout.port,
+            backend: rollout.backend,
+            generation: selected.id,
+            previous: selected.previous,
+            release: selected.release,
+            evidence: verified.evidence,
+        };
+        Ok((evidence.statement(self.info().id)?, evidence))
+    }
+
     pub fn release_statement(
         &self,
         snapshot: &crate::snapshots::SnapshotSelector,
@@ -91,6 +157,36 @@ impl crate::project::Project {
 }
 
 impl crate::run_store::RunStore {
+    pub fn deployment_statement(
+        &self,
+        scope: Uuid,
+        name: &str,
+        id: Uuid,
+    ) -> io::Result<(Statement, DeploymentEvidence)> {
+        let mut db = self.connection()?;
+        let tx = db.transaction().map_err(crate::repository::sql_error)?;
+        let deployment = crate::deployment::read(&tx, name)?;
+        let selected = crate::deployment::generation(&tx, &deployment.name, id)?;
+        if let Some(previous) = selected.previous {
+            crate::deployment::generation(&tx, &deployment.name, previous)?;
+        }
+        tx.commit().map_err(crate::repository::sql_error)?;
+        let (_, output) = self.output_statement(scope, selected.run, &selected.task)?;
+        if !output.full_coverage || output.artifact != selected.artifact {
+            return Err(invalid(
+                "deployment generation disagrees with its exact full Run output",
+            ));
+        }
+        let evidence = DeploymentEvidence::Static {
+            deployment: deployment.name,
+            port: deployment.port,
+            generation: selected.id,
+            previous: selected.previous,
+            output,
+        };
+        Ok((evidence.statement(scope)?, evidence))
+    }
+
     pub fn output_statement(
         &self,
         scope: Uuid,

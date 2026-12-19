@@ -230,7 +230,7 @@ fn equal_artifact_bytes_do_not_make_distinct_run_provenance_interchangeable() {
     let t = tempfile::tempdir().unwrap();
     let repo = Repository::initialize(t.path()).unwrap();
     fs::write(t.path().join("pipeline.toml"),
-        "schema=1\nname='fixture'\n[[tasks]]\nname='build'\nargv=['cp','source','output']\noutputs=['output']\n").unwrap();
+        "schema=1\nname='fixture'\n[[tasks]]\nname='build'\nargv=['cp','source','index.html']\noutputs=['index.html']\n").unwrap();
     fs::write(t.path().join("source"), "same artifact").unwrap();
     repo.stage_files(vec![
         "pipeline.toml".parse().unwrap(),
@@ -275,6 +275,41 @@ fn equal_artifact_bytes_do_not_make_distinct_run_provenance_interchangeable() {
     let envelope = signing::sign(&key, statement.clone()).unwrap();
     assert!(envelope.verify(&statement, &key.verifying_key()).is_ok());
     assert!(envelope.verify(&unrelated, &key.verifying_key()).is_err());
+    store.create_deployment("web", 48973).unwrap();
+    let first_generation = store.promote("web", None, one.id, "build").unwrap();
+    let second_generation = store
+        .promote("web", Some(first_generation.id), two.id, "build")
+        .unwrap();
+    let rolled = store
+        .rollback("web", second_generation.id, first_generation.id)
+        .unwrap();
+    let (original, _) = store
+        .deployment_statement(repo.info().id, "WEB", first_generation.id)
+        .unwrap();
+    let (restored, evidence) = store
+        .deployment_statement(repo.info().id, "web", rolled.id)
+        .unwrap();
+    let signing::DeploymentEvidence::Static {
+        output, previous, ..
+    } = evidence
+    else {
+        panic!("unexpected evidence")
+    };
+    assert_eq!(output.run, one.id);
+    assert_eq!(previous, Some(second_generation.id));
+    assert_ne!(
+        original, restored,
+        "rollback writes a separate immutable generation"
+    );
+    let proof = signing::sign(&key, original.clone()).unwrap();
+    assert!(proof.verify(&original, &key.verifying_key()).is_ok());
+    assert!(proof.verify(&restored, &key.verifying_key()).is_err());
+    assert!(
+        store
+            .deployment_statement(repo.info().id, "unrelated", first_generation.id)
+            .is_err()
+    );
+
     let id = store
         .artifact(first.artifact.parse().unwrap())
         .unwrap()
@@ -292,6 +327,11 @@ fn equal_artifact_bytes_do_not_make_distinct_run_provenance_interchangeable() {
     assert!(
         store
             .output_statement(repo.info().id, one.id, "build")
+            .is_err()
+    );
+    assert!(
+        store
+            .deployment_statement(repo.info().id, "web", first_generation.id)
             .is_err()
     );
 }
@@ -476,6 +516,47 @@ fn release_signature_binds_service_policy_and_exact_run_even_for_equal_artifacts
     assert!(
         status.serving.is_none(),
         "authorization is not server activation"
+    );
+    let published = status.desired.unwrap();
+    let proof = tmp.path().join("generation.signature.json");
+    let result = command(&[
+        "sign-deployment",
+        "WEB",
+        "--generation",
+        &published.to_string(),
+        "--project",
+        "--private",
+        private.to_str().unwrap(),
+        "--into",
+        proof.to_str().unwrap(),
+    ]);
+    assert!(result.status.success(), "{result:?}");
+    let record: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(record["evidence"]["evidence"]["run"], one.to_string());
+    assert_eq!(record["statement"]["kind"], "deployment_generation");
+    let repeated = project
+        .rollout_rollback("web", published, published)
+        .unwrap();
+    assert_eq!(repeated.release, generation["generation"]["release"]);
+    assert_ne!(repeated.id, published);
+    let check = |id: Uuid| {
+        command(&[
+            "verify-deployment",
+            "web",
+            "--generation",
+            &id.to_string(),
+            "--project",
+            "--public",
+            public.to_str().unwrap(),
+            "--signature",
+            proof.to_str().unwrap(),
+        ])
+    };
+    assert!(check(published).status.success());
+    assert!(!check(repeated.id).status.success());
+    assert_eq!(
+        project.rollout_status("web").unwrap().desired,
+        Some(repeated.id)
     );
     #[cfg(feature = "backend")]
     {

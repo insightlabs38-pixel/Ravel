@@ -209,6 +209,32 @@ impl Project {
 }
 
 impl ReleaseEvidence {
+    #[cfg(feature = "signing")]
+    pub(crate) fn reconstruct_spec(&self) -> io::Result<ReleaseSpec> {
+        if self.schema != 1 || !(1..=64).contains(&self.services.len()) {
+            return invalid("invalid retained release specification");
+        }
+        let mut services = Vec::with_capacity(self.services.len());
+        for row in &self.services {
+            #[cfg(feature = "backend")]
+            if let Some(backend) = &row.backend {
+                backend.check()?;
+            }
+            services.push(ServiceSpec {
+                name: row.name.clone(),
+                task: row.task.clone(),
+                requires: row.requires.clone(),
+                #[cfg(feature = "backend")]
+                backend: row.backend.clone(),
+            });
+        }
+        Ok(ReleaseSpec {
+            schema: self.schema,
+            migration: self.migration,
+            services,
+        })
+    }
+
     pub(crate) fn identity(&self) -> io::Result<String> {
         let bytes = serde_json::to_vec(self).map_err(io::Error::other)?;
         let mut hash = blake3::Hasher::new();

@@ -116,6 +116,41 @@ impl Project {
         Ok(status)
     }
 
+    #[cfg(feature = "signing")]
+    pub(crate) fn rollout_generation_evidence(
+        &self,
+        name: &str,
+        id: Uuid,
+    ) -> io::Result<(ProjectRolloutStatus, ProjectGeneration, ReleaseEvidence)> {
+        let mut db = self.rollout_store(false)?.connection()?;
+        let tx = db.transaction().map_err(sql_error)?;
+        let rollout = status(&tx, name)?;
+        let (release, evidence) = generation(&tx, &rollout.name, id)?;
+        let previous: Option<String> = tx
+            .query_row(
+                "SELECT previous FROM project_generations WHERE id=?1 AND rollout=?2",
+                params![id.to_string(), rollout.name],
+                |row| row.get(0),
+            )
+            .map_err(sql_error)?;
+        let previous = previous
+            .map(|value| value.parse().map_err(io::Error::other))
+            .transpose()?;
+        if let Some(previous) = previous {
+            generation(&tx, &rollout.name, previous)?;
+        }
+        tx.commit().map_err(sql_error)?;
+        Ok((
+            rollout,
+            ProjectGeneration {
+                id,
+                release,
+                previous,
+            },
+            evidence,
+        ))
+    }
+
     pub fn rollout_status(&self, name: &str) -> io::Result<ProjectRolloutStatus> {
         status(&self.rollout_store(false)?.connection()?, name)
     }

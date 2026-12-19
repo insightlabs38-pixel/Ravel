@@ -72,6 +72,30 @@ pub(super) enum SignatureCommand {
         #[arg(long)]
         signature: PathBuf,
     },
+    /// Sign an exact retained deployment generation and its verified producer.
+    SignDeployment {
+        name: String,
+        #[arg(long)]
+        generation: uuid::Uuid,
+        #[arg(long)]
+        project: bool,
+        #[arg(long)]
+        private: PathBuf,
+        #[arg(long)]
+        into: PathBuf,
+    },
+    /// Verify exact historical deployment provenance, not current health.
+    VerifyDeployment {
+        name: String,
+        #[arg(long)]
+        generation: uuid::Uuid,
+        #[arg(long)]
+        project: bool,
+        #[arg(long)]
+        public: PathBuf,
+        #[arg(long)]
+        signature: PathBuf,
+    },
     /// Sign the exact Project release plan, not a deployment or submission.
     SignRelease {
         spec: PathBuf,
@@ -168,6 +192,30 @@ pub(super) fn run(cli: &crate::Cli, command: &SignatureCommand) -> io::Result<()
             DetachedSignature::read(signature)?.verify(&subject, &key)?;
             json!({"schema":1,"verified":true,"statement":subject,"evidence":evidence,"public_key_id":signing::fingerprint(&key)})
         }
+        SignatureCommand::SignDeployment {
+            name,
+            generation,
+            project,
+            private,
+            into,
+        } => {
+            let (subject, evidence) = deployment(cli, *project, name, *generation)?;
+            let signed = signing::sign(&signing::read_private(private)?, subject)?;
+            signed.write(into)?;
+            json!({"schema":1,"statement":signed.statement,"evidence":evidence,"public_key_id":signed.public_key_id})
+        }
+        SignatureCommand::VerifyDeployment {
+            name,
+            generation,
+            project,
+            public,
+            signature,
+        } => {
+            let (subject, evidence) = deployment(cli, *project, name, *generation)?;
+            let key = signing::read_public(public)?;
+            DetachedSignature::read(signature)?.verify(&subject, &key)?;
+            json!({"schema":1,"verified":true,"statement":subject,"evidence":evidence,"public_key_id":signing::fingerprint(&key)})
+        }
         SignatureCommand::SignRelease {
             spec,
             snapshot,
@@ -251,6 +299,22 @@ fn output(
         Source::Project(project) => project.info().id,
     };
     ravel::run_store::RunStore::open(&source.metadata(), false)?.output_statement(scope, run, task)
+}
+
+fn deployment(
+    cli: &crate::Cli,
+    is_project: bool,
+    name: &str,
+    generation: uuid::Uuid,
+) -> io::Result<(Statement, signing::DeploymentEvidence)> {
+    use crate::cli_pipeline::Source;
+    match Source::context(cli, is_project)? {
+        Source::Native(repo) => {
+            ravel::run_store::RunStore::open(&repo.info().root.join(".ravel"), false)?
+                .deployment_statement(repo.info().id, name, generation)
+        }
+        Source::Project(project) => project.rollout_statement(name, generation),
+    }
 }
 
 fn release(
