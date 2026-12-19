@@ -25,3 +25,25 @@ in the next listing.
 `python3 scripts/runtime-run-list-holdout.py OLD NEW EXT4_SCRATCH`.
 Linux binary SHA-256: `e38e9cfd53eda424cdb8f000eff36cb1545cffe51fc3812fe28b35cbad61b753`
 and `464d4f1952432f6d854250b57d1107fb5f1d47ef4813fe3477c67131bec7414a`.
+
+## Inspect just the end of a task log
+
+`ravel pipeline logs RUN TASK --tail N` returns the last N lines retained
+in the selected stream. Combine with `--stderr`, `--project` or `--json`
+as usual. The option does not recover bytes discarded by the existing
+capture cap. A growing log is read only through the length observed when
+the command opens it, and raw output preserves line endings and bytes.
+Omit `--tail` for the entire recorded stream.
+
+On a real local task's 1,044,556-byte output, the three-line view emitted
+43 exact bytes and the 64-line view 3,056 exact bytes. Ten alternating
+CLI pairs at each size matched a suffix computed from the complete old
+command. Median wall time was **5.13→4.32 ms** and **5.90→4.40 ms**,
+respectively. The unit fixture separately checks empty, newline and
+unterminated endings, observed length under appends, and that a short
+suffix reads one 8 KiB window plus the returned bytes.
+
+[Raw rows](../../research/ci/RUN_LOG_TAIL_RESULTS.csv).
+Run `python3 scripts/runtime-log-tail-holdout.py OLD NEW EXT4_SCRATCH`.
+Linux binary SHA-256: `e38e9cfd53eda424cdb8f000eff36cb1545cffe51fc3812fe28b35cbad61b753`
+and `56fa8fc904c19d1f118113602b0ac8c764a6124b7c76d187ea98d24f03568087`.

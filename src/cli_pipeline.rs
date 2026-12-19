@@ -160,6 +160,9 @@ pub(super) enum PipelineCommand {
         task: String,
         #[arg(long)]
         stderr: bool,
+        /// Return only the last N lines retained in this capped stream.
+        #[arg(long)]
+        tail: Option<usize>,
         #[arg(long)]
         project: bool,
     },
@@ -908,10 +911,16 @@ pub(super) fn run(cli: &crate::Cli, c: &PipelineCommand) -> io::Result<()> {
             id,
             task,
             stderr,
+            tail,
             project,
         } => {
             let context = Source::context(cli, *project)?;
-            let bytes = RunStore::open(&context.metadata(), false)?.log(*id, task, *stderr)?;
+            let store = RunStore::open(&context.metadata(), false)?;
+            let bytes = if let Some(lines) = tail {
+                store.log_tail(*id, task, *stderr, *lines)?
+            } else {
+                store.log(*id, task, *stderr)?
+            };
             if cli.json {
                 writeln!(
                     io::stdout().lock(),

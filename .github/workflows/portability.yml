@@ -56,6 +56,8 @@ on:
       - 'tests/shared_pool.rs'
       - 'tests/merge_portable.rs'
       - 'src/pipeline/merge.rs'
+      - 'src/run_store.rs'
+      - 'src/cli_pipeline.rs'
       - 'tests/pipeline.rs'
       - 'src/change_sets/restack.rs'
       - 'tests/change_set.rs'

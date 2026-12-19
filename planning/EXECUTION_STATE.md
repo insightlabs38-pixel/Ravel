@@ -80,6 +80,8 @@
 
 - Multi-repository Linux S3 restores can adopt a checked large Blob only when exactly one native pool owns it. Disjoint 24 MiB pairs accounted **198,360→100,040** output blocks; three controls kept identical counts, and shared files kept separate inodes. [Exact proof](subsystems/exchange/S3_REMOTE.md#exclusive-large-objects-in-a-multi-repository-restore).
 
+- CI task logs have an exact bounded tail. An actual 1.04 MB stream returned the last three lines in 43 bytes, preserving the full-stream default. [Evidence](subsystems/ci/RUNTIME_DIAGNOSTICS.md#inspect-just-the-end-of-a-task-log).
+
 ## Next
 
 - Continue original storage and portability work. No reclamation or public release is authorized. The 256 KiB S3 output-buffer prototype was held; optional warm packaging reproduced both known private archives byte-for-byte.

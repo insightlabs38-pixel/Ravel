@@ -8,7 +8,8 @@ use crate::{
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::Serialize;
 use std::{
-    fs, io,
+    fs,
+    io::{self, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
 };
 use uuid::Uuid;
@@ -690,6 +691,24 @@ impl RunStore {
     }
 
     pub fn log(&self, id: Uuid, name: &str, stderr: bool) -> io::Result<Vec<u8>> {
+        crate::io::read_bounded(self.log_file(id, name, stderr)?, RUN_LOG_LIMIT)
+    }
+
+    /// The last recorded lines of one bounded stream, without reading an
+    /// unrelated prefix. A growing log is read only to its observed length.
+    pub fn log_tail(
+        &self,
+        id: Uuid,
+        name: &str,
+        stderr: bool,
+        lines: usize,
+    ) -> io::Result<Vec<u8>> {
+        let mut file = self.log_file(id, name, stderr)?;
+        let length = file.metadata()?.len();
+        tail_lines(&mut file, length, lines)
+    }
+
+    fn log_file(&self, id: Uuid, name: &str, stderr: bool) -> io::Result<fs::File> {
         let c = self.connection()?;
         let ordinal: u32 = c
             .query_row(
@@ -702,10 +721,7 @@ impl RunStore {
             "{ordinal}.{}",
             if stderr { "stderr" } else { "stdout" }
         ));
-        if !fs::symlink_metadata(&file)?.is_file() {
-            return Err(invalid("Run log is not an ordinary file"));
-        }
-        crate::io::read_bounded(fs::File::open(file)?, (1 << 20) + 128)
+        crate::io::open_regular_nofollow(&file)
     }
 
     pub fn definition(&self, id: Uuid) -> io::Result<Pipeline> {
@@ -736,6 +752,44 @@ impl RunStore {
         &self.root
     }
 }
+const RUN_LOG_LIMIT: u64 = (1 << 20) + 128;
+
+fn tail_lines(log: &mut (impl Read + Seek), length: u64, lines: usize) -> io::Result<Vec<u8>> {
+    if length > RUN_LOG_LIMIT {
+        return Err(invalid("Run log exceeds its recorded stream byte limit"));
+    }
+    if lines == 0 || length == 0 {
+        return Ok(Vec::new());
+    }
+    let mut remaining = lines;
+    let mut end = length;
+    let mut buffer = [0u8; 8192];
+    let first = 'find_start: loop {
+        if end == 0 {
+            break 0;
+        }
+        let start = end.saturating_sub(buffer.len() as u64);
+        let window = &mut buffer[..(end - start) as usize];
+        log.seek(SeekFrom::Start(start))?;
+        log.read_exact(window)?;
+        for (index, &byte) in window.iter().enumerate().rev() {
+            let after = start + index as u64 + 1;
+            // A terminal newline ends the last line, not an extra empty line.
+            if byte == b'\n' && after != length {
+                remaining -= 1;
+                if remaining == 0 {
+                    break 'find_start after;
+                }
+            }
+        }
+        end = start;
+    };
+    log.seek(SeekFrom::Start(first))?;
+    let mut output = vec![0; (length - first) as usize];
+    log.read_exact(&mut output)?;
+    Ok(output)
+}
+
 fn hex(bytes: Vec<u8>) -> io::Result<String> {
     Ok(ObjectId(
         bytes
@@ -814,5 +868,63 @@ mod recent_snapshot_tests {
         );
         assert!(store.recent(0).unwrap().is_empty());
         assert!(store.recent(101).is_err());
+    }
+}
+
+#[cfg(test)]
+mod log_tail_tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn bounded_tail_preserves_exact_last_lines_and_limits_reads() {
+        let words: &[&[u8]] = &[
+            b"",
+            b"one",
+            b"one\n",
+            b"one\n\n",
+            b"\n\xFF\r\nlast",
+            b"\n\n",
+        ];
+        for &text in words {
+            let rows = text.split_inclusive(|&ch| ch == b'\n').collect::<Vec<_>>();
+            for n in 0..8 {
+                let expected = rows[rows.len().saturating_sub(n)..].concat();
+                assert_eq!(
+                    tail_lines(&mut Cursor::new(text), text.len() as u64, n).unwrap(),
+                    expected
+                );
+            }
+        }
+
+        struct Count {
+            cursor: Cursor<Vec<u8>>,
+            loaded: usize,
+        }
+        impl Read for Count {
+            fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+                let result = self.cursor.read(out)?;
+                self.loaded += result;
+                Ok(result)
+            }
+        }
+        impl Seek for Count {
+            fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+                self.cursor.seek(to)
+            }
+        }
+        let tail = b"one\n\ntwo\nlast";
+        let mut large = b"discard this line\n".repeat(58_000);
+        large.extend_from_slice(tail);
+        large.extend_from_slice(b"ignored concurrent append");
+        let observed = (large.len() - b"ignored concurrent append".len()) as u64;
+        let mut fixture = Count {
+            cursor: Cursor::new(large),
+            loaded: 0,
+        };
+        assert_eq!(tail_lines(&mut fixture, observed, 4).unwrap(), tail);
+        assert!(fixture.loaded <= 8192 + tail.len());
+        assert!(tail_lines(&mut fixture, RUN_LOG_LIMIT + 1, 0).is_err());
+        assert!(tail_lines(&mut Cursor::new(b"short"), 8190, 1).is_err());
     }
 }
