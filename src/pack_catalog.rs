@@ -51,14 +51,40 @@ type Reader = Arc<Mutex<BlobPack>>;
 #[derive(Default)]
 pub(crate) struct Catalog {
     state: Mutex<Readers>,
+    // Only a cold reader takes this gate. Keep one transient index load (as
+    // before) without blocking unrelated lookups that already have a reader.
+    opening: Mutex<()>,
 }
 
 #[derive(Default)]
 struct Readers {
     database: Option<Connection>,
     routes: bool,
-    handles: VecDeque<(ObjectId, usize, Reader)>,
+    handles: VecDeque<CachedReader>,
     rows: usize,
+}
+
+struct CachedReader {
+    pack: ObjectId,
+    bytes: u64,
+    count: usize,
+    reader: Reader,
+}
+
+impl Readers {
+    fn touch(&mut self, pack: ObjectId, bytes: u64, count: usize) -> io::Result<Option<Reader>> {
+        let Some(position) = self.handles.iter().position(|item| item.pack == pack) else {
+            return Ok(None);
+        };
+        let item = &self.handles[position];
+        if item.bytes != bytes || item.count != count {
+            return invalid("cached pack does not match committed record");
+        }
+        let item = self.handles.remove(position).expect("position found");
+        let output = Arc::clone(&item.reader);
+        self.handles.push_front(item);
+        Ok(Some(output))
+    }
 }
 
 pub(crate) fn install(root: &Path, source: &Path) -> io::Result<Attachment> {
@@ -161,6 +187,15 @@ impl Catalog {
     }
 
     pub(crate) fn lookup(&self, root: &Path, id: ObjectId) -> io::Result<Option<Reader>> {
+        self.lookup_with(root, id, || {})
+    }
+
+    fn lookup_with(
+        &self,
+        root: &Path,
+        id: ObjectId,
+        before_open: impl FnOnce(),
+    ) -> io::Result<Option<Reader>> {
         let mut cache = self
             .state
             .lock()
@@ -199,40 +234,59 @@ impl Catalog {
             .map_err(sql_error)?
             .query_row([&id.0[..]], |row| {
                 Ok((
-                    row.get::<_, Vec<u8>>(0)?,
+                    ObjectId(row.get::<_, [u8; 32]>(0)?),
                     row.get::<_, u64>(1)?,
                     row.get::<_, usize>(2)?,
                 ))
             })
             .optional()
             .map_err(sql_error)?;
-        let Some((raw, bytes, count)) = selected else {
+        let Some((pack, bytes, count)) = selected else {
             return Ok(None);
         };
-        let pack = ObjectId(
-            raw.try_into()
-                .map_err(|_| io::Error::other("invalid catalog pack identity"))?,
-        );
-        if let Some(position) = cache.handles.iter().position(|(key, _, _)| *key == pack) {
-            let item = cache.handles.remove(position).expect("position found");
-            let output = Arc::clone(&item.2);
-            cache.handles.push_front(item);
-            return Ok(Some(output));
+        if let Some(hit) = cache.touch(pack, bytes, count)? {
+            return Ok(Some(hit));
+        }
+        // The row names an immutable, independently retained file. Release
+        // SQLite and the LRU before loading its potentially large index.
+        drop(cache);
+        let _opening = self
+            .opening
+            .lock()
+            .map_err(|_| io::Error::other("Blob catalog opening lock poisoned"))?;
+        {
+            let mut cache = self
+                .state
+                .lock()
+                .map_err(|_| io::Error::other("Blob catalog lock poisoned"))?;
+            if let Some(hit) = cache.touch(pack, bytes, count)? {
+                return Ok(Some(hit));
+            }
         }
         let path = file(&root.join("packs"), pack);
+        before_open();
         let opened = BlobPack::open(&path).map_err(authority_error)?;
         if opened.physical_len()? != bytes || opened.len() != count {
             return invalid("catalog pack does not match committed record");
         }
         let reader = Arc::new(Mutex::new(opened));
+        let mut cache = self
+            .state
+            .lock()
+            .map_err(|_| io::Error::other("Blob catalog lock poisoned"))?;
         while cache.handles.len() >= MAX_FILES || cache.rows.saturating_add(count) > MAX_CACHED_ROWS
         {
-            let Some((_, count, _)) = cache.handles.pop_back() else {
+            let Some(item) = cache.handles.pop_back() else {
                 return invalid("live catalog index exceeds memory budget");
             };
-            cache.rows -= count;
+            cache.rows -= item.count;
         }
-        cache.handles.push_front((pack, count, Arc::clone(&reader)));
+        cache.handles.push_front(CachedReader {
+            pack,
+            bytes,
+            count,
+            reader: Arc::clone(&reader),
+        });
         cache.rows += count;
         Ok(Some(reader))
     }
@@ -295,6 +349,170 @@ mod tests {
     use super::*;
     use crate::{object::blob_id, pool::LoosePool};
     use std::process::Command;
+
+    #[test]
+    fn cold_pack_open_does_not_hold_warm_reader_or_duplicate_cold_work() {
+        use std::{sync::mpsc, time::Duration};
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path();
+        let pool = LoosePool::open(root).unwrap();
+        let warm = pool.put_blob(&b"warm bytes"[..], 10).unwrap();
+        let cold = pool.put_blob(&b"cold bytes"[..], 10).unwrap();
+        for (label, id) in [("warm", warm), ("cold", cold)] {
+            let path = root.join(format!("{label}.pack"));
+            BlobPack::write(&pool, vec![id], &path).unwrap();
+            install(root, &path).unwrap();
+        }
+        let catalog = Catalog::default();
+        let existing = catalog.lookup(root, warm).unwrap().unwrap();
+        let timeout = Duration::from_secs(5);
+        std::thread::scope(|threads| {
+            let (started, starting) = mpsc::channel();
+            let (release, wait) = mpsc::channel();
+            let (sent, received) = mpsc::channel();
+            let cold_open = threads.spawn(|| {
+                catalog
+                    .lookup_with(root, cold, move || {
+                        started.send(()).unwrap();
+                        wait.recv().unwrap();
+                    })
+                    .unwrap()
+                    .unwrap()
+            });
+            starting.recv_timeout(timeout).unwrap();
+            let catalog = &catalog;
+            threads.spawn(move || {
+                let reader = catalog.lookup(root, warm).unwrap().unwrap();
+                sent.send(reader).unwrap();
+            });
+            let second = threads.spawn(|| {
+                catalog
+                    .lookup_with(root, cold, || panic!("duplicate cold index open"))
+                    .unwrap()
+                    .unwrap()
+            });
+            let finished_warm = received.recv_timeout(timeout);
+            release.send(()).unwrap();
+            assert!(Arc::ptr_eq(&finished_warm.unwrap(), &existing));
+            let opened = cold_open.join().unwrap();
+            assert!(Arc::ptr_eq(&opened, &second.join().unwrap()));
+            let mut actual = Vec::new();
+            opened.lock().unwrap().copy_blob(cold, &mut actual).unwrap();
+            assert_eq!(actual, b"cold bytes");
+        });
+    }
+
+    #[test]
+    fn cached_pack_still_checks_newly_observed_locator_shape() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path();
+        let pool = LoosePool::open(root).unwrap();
+        let id = pool.put_blob(&b"bytes"[..], 5).unwrap();
+        let path = root.join("fixture.pack");
+        BlobPack::write(&pool, vec![id], &path).unwrap();
+        install(root, &path).unwrap();
+        let catalog = Catalog::default();
+        assert!(catalog.lookup(root, id).unwrap().is_some());
+        let db = database(&root.join("packs"), false).unwrap();
+        db.execute("UPDATE packs SET bytes=bytes+1", []).unwrap();
+        let err = catalog
+            .lookup(root, id)
+            .err()
+            .expect("inconsistent row must not reuse a cached handle");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    #[ignore = "physical contention holdout; run in an optimized local build"]
+    fn warm_locator_during_cold_index_holdout() {
+        use std::{
+            sync::Barrier,
+            time::{Duration, Instant},
+        };
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path();
+        let mut ids = Vec::new();
+        for n in 0u8..9 {
+            let donor = tempfile::tempdir().unwrap();
+            let pool = LoosePool::open(donor.path()).unwrap();
+            let width = if n == 0 { 16 } else { 8192 };
+            let mut rows = Vec::with_capacity(width);
+            for i in 0..width {
+                let mut body = [n; 24];
+                body[1..9].copy_from_slice(&(i as u64).to_be_bytes());
+                rows.push(pool.put_blob(body.as_slice(), body.len() as u64).unwrap());
+            }
+            let path = donor.path().join("fixture.pack");
+            BlobPack::write(&pool, rows.clone(), &path).unwrap();
+            install(root, &path).unwrap();
+            ids.push(rows[0]);
+        }
+        const BATCHES: usize = 64;
+        const HOT_PER_BATCH: usize = 128;
+        fn quantile(sorted: &[Duration], in_thousand: usize) -> u128 {
+            sorted[(sorted.len() - 1) * in_thousand / 1000].as_nanos()
+        }
+        println!("pair,load,variant,p50_ns,p99_ns,p999_ns,max_ns,elapsed_ms");
+        for pair in 1..=8 {
+            for mixed in [false, true] {
+                for model_serial in if pair % 2 == 0 {
+                    [false, true]
+                } else {
+                    [true, false]
+                } {
+                    // This recreates the previous blocking boundary, not a
+                    // comparison between two unrelated optimized executables.
+                    let guard = Mutex::new(());
+                    let catalog = Catalog::default();
+                    let locate = |id| {
+                        let _serialized = model_serial.then(|| guard.lock().unwrap());
+                        catalog.lookup(root, id).unwrap().unwrap()
+                    };
+                    let first = locate(ids[0]);
+                    let barrier = Barrier::new(2);
+                    let mut samples = Vec::with_capacity(BATCHES * HOT_PER_BATCH);
+                    let start = Instant::now();
+                    std::thread::scope(|scope| {
+                        scope.spawn(|| {
+                            for i in 0..BATCHES {
+                                barrier.wait();
+                                if mixed {
+                                    let id = ids[1 + i % (ids.len() - 1)];
+                                    let reader = locate(id);
+                                    let mut actual = Vec::new();
+                                    reader.lock().unwrap().copy_blob(id, &mut actual).unwrap();
+                                    assert_eq!(actual.len(), 24);
+                                    assert_eq!(usize::from(actual[0]), 1 + i % (ids.len() - 1));
+                                }
+                                barrier.wait();
+                            }
+                        });
+                        for _ in 0..BATCHES {
+                            barrier.wait();
+                            for _ in 0..HOT_PER_BATCH {
+                                let now = Instant::now();
+                                let reader = locate(ids[0]);
+                                samples.push(now.elapsed());
+                                assert!(Arc::ptr_eq(&reader, &first));
+                            }
+                            barrier.wait();
+                        }
+                    });
+                    let elapsed = start.elapsed().as_millis();
+                    samples.sort_unstable();
+                    println!(
+                        "{pair},{},{},{},{},{},{},{elapsed}",
+                        if mixed { "mixed" } else { "warm" },
+                        if model_serial { "serialized" } else { "split" },
+                        quantile(&samples, 500),
+                        quantile(&samples, 990),
+                        quantile(&samples, 999),
+                        samples.last().unwrap().as_nanos()
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn catalog_cut_child() {

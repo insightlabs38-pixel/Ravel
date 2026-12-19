@@ -355,10 +355,10 @@ mod tests {
             };
             let reader = new.catalog_for_tests().state.lock().unwrap();
             assert!(reader.routes);
-            assert_eq!(reader.handles.front().unwrap().0, target);
+            assert_eq!(reader.handles.front().unwrap().pack, target);
             let legacy = old.catalog_for_tests().state.lock().unwrap();
             assert!(!legacy.routes);
-            assert!(f.sources.contains(&legacy.handles.front().unwrap().0));
+            assert!(f.sources.contains(&legacy.handles.front().unwrap().pack));
         }
     }
 
