@@ -53,16 +53,7 @@ impl RunStore {
             Some(path) => crate::restore::open_parent(root, path)?,
             None => root,
         };
-        let pool_path = self.root().join("artifact-pool");
-        match fs::create_dir(&pool_path) {
-            Ok(()) => (),
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (),
-            Err(e) => return Err(e),
-        }
-        if !fs::symlink_metadata(&pool_path)?.is_dir() {
-            return Err(invalid("artifact pool is not an ordinary directory"));
-        }
-        let pool = LoosePool::open(&pool_path)?;
+        let pool = self.writable_artifact_pool()?;
         let mut entries = Vec::new();
         let mut total = 0u64;
         for path in &task.outputs {
@@ -112,34 +103,11 @@ impl RunStore {
             id: id.to_string(),
             entries,
         };
-        let encoded = serde_json::to_string(&artifact).map_err(io::Error::other)?;
         let mut c = self.connection()?;
         let tx = c
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(crate::repository::sql_error)?;
-        tx.execute_batch(
-            "CREATE TABLE IF NOT EXISTS artifacts(id BLOB PRIMARY KEY CHECK(length(id)=32),manifest TEXT NOT NULL) WITHOUT ROWID, STRICT;
-             CREATE TABLE IF NOT EXISTS artifact_provenance(run TEXT NOT NULL REFERENCES runs(id),
-              task TEXT NOT NULL,attempt INTEGER NOT NULL,artifact BLOB NOT NULL REFERENCES artifacts(id),
-              PRIMARY KEY(run,task,attempt), FOREIGN KEY(run,task,attempt) REFERENCES attempts(run,task,attempt)) WITHOUT ROWID, STRICT;"
-        ).map_err(crate::repository::sql_error)?;
-        tx.execute(
-            "INSERT INTO artifacts VALUES(?1,?2) ON CONFLICT DO NOTHING",
-            params![&id.0[..], encoded],
-        )
-        .map_err(crate::repository::sql_error)?;
-        let existing: String = tx
-            .query_row(
-                "SELECT manifest FROM artifacts WHERE id=?1",
-                [&id.0[..]],
-                |r| r.get(0),
-            )
-            .map_err(crate::repository::sql_error)?;
-        if existing != encoded {
-            return Err(invalid(
-                "stored artifact manifest does not match its identity",
-            ));
-        }
+        store_manifest(&tx, id, &artifact)?;
         tx.execute(
             "INSERT INTO artifact_provenance VALUES(?1,?2,1,?3)",
             params![run.to_string(), task.name, &id.0[..]],
@@ -151,6 +119,67 @@ impl RunStore {
         }
         tx.commit().map_err(crate::repository::sql_error)?;
         Ok(Some(artifact))
+    }
+
+    #[cfg(unix)]
+    fn writable_artifact_pool(&self) -> io::Result<LoosePool> {
+        let pool_path = self.root().join("artifact-pool");
+        match fs::create_dir(&pool_path) {
+            Ok(()) => (),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (),
+            Err(e) => return Err(e),
+        }
+        if !fs::symlink_metadata(&pool_path)?.is_dir() {
+            return Err(invalid("artifact pool is not an ordinary directory"));
+        }
+        LoosePool::open(&pool_path)
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn import_cache_artifact(
+        &self,
+        source: &RunStore,
+        artifact: &Artifact,
+    ) -> io::Result<()> {
+        artifact.validate_manifest()?;
+        let id: ObjectId = artifact.id.parse().map_err(io::Error::other)?;
+        if self
+            .verify_artifact(id)
+            .is_ok_and(|existing| existing == *artifact)
+        {
+            if source.verify_artifact(id)? != *artifact {
+                return Err(invalid("donor artifact manifest changed"));
+            }
+            return Ok(());
+        }
+        let source = LoosePool::open_existing(&source.root().join("artifact-pool"))?;
+        let destination = self.writable_artifact_pool()?;
+        let mut sizes = std::collections::BTreeMap::new();
+        destination.populate_provisional(|writer| {
+            for entry in &artifact.entries {
+                let blob = entry.blob.parse().map_err(io::Error::other)?;
+                if let Some(prior) = sizes.insert(blob, entry.bytes) {
+                    if prior != entry.bytes {
+                        return Err(invalid("shared artifact record size differs"));
+                    }
+                    continue;
+                }
+                writer.copy_exact_blob(&source, blob, |actual| {
+                    if actual == entry.bytes {
+                        Ok(())
+                    } else {
+                        Err(invalid("donor artifact record size differs"))
+                    }
+                })?;
+            }
+            Ok(())
+        })?;
+        let mut connection = self.connection()?;
+        let tx = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(crate::repository::sql_error)?;
+        store_manifest(&tx, id, artifact)?;
+        tx.commit().map_err(crate::repository::sql_error)
     }
 
     pub fn run_artifacts(&self, run: Uuid) -> io::Result<Vec<(String, Artifact)>> {
@@ -294,6 +323,39 @@ impl Drop for IncompletePrivateArtifact<'_> {
             let _ = fs::remove_dir_all(path);
         }
     }
+}
+
+#[cfg(unix)]
+fn store_manifest(
+    tx: &rusqlite::Transaction<'_>,
+    id: ObjectId,
+    artifact: &Artifact,
+) -> io::Result<()> {
+    let encoded = serde_json::to_string(artifact).map_err(io::Error::other)?;
+    tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS artifacts(id BLOB PRIMARY KEY CHECK(length(id)=32),manifest TEXT NOT NULL) WITHOUT ROWID, STRICT;
+             CREATE TABLE IF NOT EXISTS artifact_provenance(run TEXT NOT NULL REFERENCES runs(id),
+              task TEXT NOT NULL,attempt INTEGER NOT NULL,artifact BLOB NOT NULL REFERENCES artifacts(id),
+              PRIMARY KEY(run,task,attempt), FOREIGN KEY(run,task,attempt) REFERENCES attempts(run,task,attempt)) WITHOUT ROWID, STRICT;"
+        ).map_err(crate::repository::sql_error)?;
+    tx.execute(
+        "INSERT INTO artifacts VALUES(?1,?2) ON CONFLICT DO NOTHING",
+        params![&id.0[..], encoded],
+    )
+    .map_err(crate::repository::sql_error)?;
+    let existing: String = tx
+        .query_row(
+            "SELECT manifest FROM artifacts WHERE id=?1",
+            [&id.0[..]],
+            |r| r.get(0),
+        )
+        .map_err(crate::repository::sql_error)?;
+    if existing != encoded {
+        return Err(invalid(
+            "stored artifact manifest does not match its identity",
+        ));
+    }
+    Ok(())
 }
 
 fn verify_payloads(pool: &LoosePool, artifact: &Artifact) -> io::Result<()> {

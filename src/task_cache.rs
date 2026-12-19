@@ -11,10 +11,17 @@ use std::{
 };
 use uuid::Uuid;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Eq, PartialEq)]
 pub(crate) struct CacheHit {
-    pub(crate) producer: Uuid,
-    pub(crate) artifact: ObjectId,
+    producer: Uuid,
+    artifact: ObjectId,
+    donor_project: Option<Uuid>,
+}
+
+enum Evidence {
+    Missing,
+    Ambiguous,
+    Exact(CacheHit),
 }
 
 pub(crate) fn ensure(db: &Connection) -> io::Result<()> {
@@ -29,6 +36,11 @@ pub(crate) fn ensure(db: &Connection) -> io::Result<()> {
          CREATE TABLE IF NOT EXISTS isolated_task_replays(
              run TEXT NOT NULL REFERENCES runs(id), task TEXT NOT NULL,
              producer TEXT NOT NULL REFERENCES runs(id), action BLOB NOT NULL CHECK(length(action)=32),
+             PRIMARY KEY(run,task)
+         ) WITHOUT ROWID, STRICT;
+         CREATE TABLE IF NOT EXISTS external_isolated_task_replays(
+             run TEXT NOT NULL REFERENCES runs(id), task TEXT NOT NULL, project TEXT NOT NULL,
+             producer TEXT NOT NULL, action BLOB NOT NULL CHECK(length(action)=32),
              PRIMARY KEY(run,task)
          ) WITHOUT ROWID, STRICT;",
     ).map_err(sql_error)
@@ -110,14 +122,48 @@ pub(crate) fn lookup(
     key: ObjectId,
     task: &str,
 ) -> io::Result<Option<(CacheHit, Artifact)>> {
+    let local = local_evidence(store, key, task)?;
+    let remote = store
+        .cache_donor
+        .as_ref()
+        .map(|(_, other)| local_evidence(other, key, task));
+    match (local, remote) {
+        (Evidence::Ambiguous, _) | (_, Some(Ok(Evidence::Ambiguous))) => Ok(None),
+        (Evidence::Exact(here), Some(Ok(Evidence::Exact(there))))
+            if here.artifact != there.artifact =>
+        {
+            Ok(None)
+        }
+        (Evidence::Exact(here), _) => Ok(store
+            .verify_artifact(here.artifact)
+            .ok()
+            .map(|proof| (here, proof))),
+        (Evidence::Missing, Some(Ok(Evidence::Exact(mut hit)))) => {
+            let Some((project, donor)) = &store.cache_donor else {
+                return Ok(None);
+            };
+            let Ok(artifact) = donor.artifact(hit.artifact) else {
+                return Ok(None);
+            };
+            if store.import_cache_artifact(donor, &artifact).is_err() {
+                return Ok(None);
+            }
+            hit.donor_project = Some(*project);
+            Ok(Some((hit, artifact)))
+        }
+        _ => Ok(None),
+    }
+}
+
+fn local_evidence(store: &RunStore, key: ObjectId, task: &str) -> io::Result<Evidence> {
     let db = store.connection()?;
     let present: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='artifact_provenance' AND type='table')",
+        "SELECT COUNT(*)=2 FROM sqlite_schema WHERE name IN ('artifact_provenance','isolated_actions') AND type='table'",
         [],
         |row| row.get(0),
     ).map_err(sql_error)?;
     if !present {
-        return Ok(None);
+        return Ok(Evidence::Missing);
     }
     // If an allegedly deterministic action produced conflicting outputs,
     // neither output becomes authority for a later task.
@@ -132,7 +178,7 @@ pub(crate) fn lookup(
     ).map_err(sql_error)?;
     let mut rows = query.query(params![&key.0[..], task]).map_err(sql_error)?;
     let Some(row) = rows.next().map_err(sql_error)? else {
-        return Ok(None);
+        return Ok(Evidence::Missing);
     };
     let producer: Uuid = row
         .get::<_, String>(0)
@@ -146,12 +192,13 @@ pub(crate) fn lookup(
             .map_err(|_| invalid("invalid isolated cache artifact identity"))?,
     );
     if rows.next().map_err(sql_error)?.is_some() {
-        return Ok(None);
+        return Ok(Evidence::Ambiguous);
     }
-    match store.verify_artifact(artifact) {
-        Ok(proof) => Ok(Some((CacheHit { producer, artifact }, proof))),
-        Err(_) => Ok(None),
-    }
+    Ok(Evidence::Exact(CacheHit {
+        producer,
+        artifact,
+        donor_project: None,
+    }))
 }
 
 pub(crate) fn remember(
@@ -177,6 +224,28 @@ pub(crate) fn replay(
     key: ObjectId,
     hit: CacheHit,
 ) -> io::Result<()> {
+    if let Some(project) = hit.donor_project {
+        let current = store
+            .cache_donor
+            .as_ref()
+            .filter(|(source, _)| *source == project)
+            .and_then(|(_, source)| local_evidence(source, key, task).ok());
+        if !matches!(current, Some(Evidence::Exact(prior)) if prior.producer == hit.producer && prior.artifact == hit.artifact)
+        {
+            return Err(evidence_changed());
+        }
+    }
+    if hit.donor_project.is_none() {
+        if let Some((_, donor)) = &store.cache_donor {
+            match local_evidence(donor, key, task) {
+                Ok(Evidence::Ambiguous) => return Err(evidence_changed()),
+                Ok(Evidence::Exact(other)) if other.artifact != hit.artifact => {
+                    return Err(evidence_changed());
+                }
+                _ => (),
+            }
+        }
+    }
     let mut db = store.connection()?;
     let tx = db
         .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -202,11 +271,8 @@ pub(crate) fn replay(
             |row| row.get(0),
         )
         .map_err(sql_error)?;
-    if valid.is_none() || ambiguous {
-        return Err(io::Error::new(
-            io::ErrorKind::WouldBlock,
-            "isolated cache evidence changed before replay",
-        ));
+    if (hit.donor_project.is_none() && valid.is_none()) || ambiguous {
+        return Err(evidence_changed());
     }
     if tx
         .execute(
@@ -224,11 +290,25 @@ pub(crate) fn replay(
         params![run.to_string(), task, &hit.artifact.0[..]],
     )
     .map_err(sql_error)?;
-    tx.execute(
-        "INSERT INTO isolated_task_replays VALUES(?1,?2,?3,?4)",
-        params![run.to_string(), task, hit.producer.to_string(), &key.0[..]],
-    )
-    .map_err(sql_error)?;
+    if let Some(project) = hit.donor_project {
+        tx.execute(
+            "INSERT INTO external_isolated_task_replays VALUES(?1,?2,?3,?4,?5)",
+            params![
+                run.to_string(),
+                task,
+                project.to_string(),
+                hit.producer.to_string(),
+                &key.0[..]
+            ],
+        )
+        .map_err(sql_error)?;
+    } else {
+        tx.execute(
+            "INSERT INTO isolated_task_replays VALUES(?1,?2,?3,?4)",
+            params![run.to_string(), task, hit.producer.to_string(), &key.0[..]],
+        )
+        .map_err(sql_error)?;
+    }
     if tx.execute(
         "UPDATE runs SET impact=?2 WHERE id=?1 AND state='running' AND (impact IS NULL OR impact=?2)",
         params![run.to_string(),r#"{"isolated_task_replays":true}"#],
@@ -236,6 +316,13 @@ pub(crate) fn replay(
         return Err(invalid("isolated Run changed before task replay receipt"));
     }
     tx.commit().map_err(sql_error)
+}
+
+fn evidence_changed() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::WouldBlock,
+        "isolated cache evidence changed before replay",
+    )
 }
 
 fn invalid(message: &'static str) -> io::Error {

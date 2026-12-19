@@ -458,6 +458,30 @@ pub(crate) fn database(metadata: &Path, create: bool) -> io::Result<Connection> 
     Ok(c)
 }
 
+#[cfg(unix)]
+pub(crate) fn database_read_only(metadata: &Path) -> io::Result<Connection> {
+    for name in [
+        DB,
+        "state.sqlite-wal",
+        "state.sqlite-shm",
+        "state.sqlite-journal",
+    ] {
+        match fs::symlink_metadata(metadata.join(name)) {
+            Ok(meta) if meta.is_file() => (),
+            Ok(_) => return invalid("SQLite metadata is not an ordinary file"),
+            Err(error) if error.kind() == io::ErrorKind::NotFound && name != DB => {}
+            Err(error) => return Err(error),
+        }
+    }
+    let connection =
+        Connection::open_with_flags(metadata.join(DB), OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(sql_error)?;
+    connection
+        .busy_timeout(Duration::from_secs(2))
+        .map_err(sql_error)?;
+    Ok(connection)
+}
+
 fn load_info(c: &Connection, root: PathBuf, pool_id: Uuid) -> io::Result<RepositoryInfo> {
     let (id, bound, default_branch): (String, String, String) = c
         .query_row(

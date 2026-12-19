@@ -115,6 +115,23 @@ impl RunStore {
         Ok(receipt)
     }
 
+    pub fn run_cached_host_from_project(
+        mut self,
+        plan: &PipelinePlan,
+        scope: &str,
+        project: &crate::project::Project,
+        donor: &crate::project::ReadOnlyProjectIdentity,
+        materialize: impl FnOnce(&Path) -> io::Result<()>,
+    ) -> io::Result<RunReceipt> {
+        if plan.definition.isolated_jobs.is_none() {
+            return Err(invalid(
+                "cross-Project reuse requires a pinned isolated host DAG",
+            ));
+        }
+        self.set_host_cache_donor(project, donor)?;
+        self.run_cached_host(plan, scope, materialize)
+    }
+
     pub fn run_cached_host(
         &self,
         plan: &PipelinePlan,

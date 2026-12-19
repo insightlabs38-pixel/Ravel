@@ -31,6 +31,10 @@ pub(crate) fn projected_scope(id: ObjectId) -> serde_json::Value {
 
 pub struct RunStore {
     root: PathBuf,
+    #[cfg(unix)]
+    read_only_cache_source: bool,
+    #[cfg(unix)]
+    pub(crate) cache_donor: Option<(Uuid, Box<RunStore>)>,
 }
 #[derive(Debug, Serialize)]
 pub struct RunReceipt {
@@ -58,6 +62,8 @@ pub struct TaskReplay {
     pub task: String,
     pub producer: Uuid,
     pub action: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub producer_project: Option<Uuid>,
 }
 
 #[derive(Debug, Serialize)]
@@ -81,7 +87,13 @@ impl RunStore {
         if !fs::symlink_metadata(&root)?.is_dir() {
             return Err(invalid("runtime path is not an ordinary directory"));
         }
-        let store = Self { root };
+        let store = Self {
+            root,
+            #[cfg(unix)]
+            read_only_cache_source: false,
+            #[cfg(unix)]
+            cache_donor: None,
+        };
         if create {
             let mut c = database(&store.root, true)?;
             c.pragma_update(None, "journal_mode", "WAL")
@@ -128,6 +140,43 @@ impl RunStore {
         }
         Ok(store)
     }
+    #[cfg(unix)]
+    pub(crate) fn set_host_cache_donor(
+        &mut self,
+        destination: &crate::project::Project,
+        donor: &crate::project::ReadOnlyProjectIdentity,
+    ) -> io::Result<()> {
+        if self.root
+            != destination
+                .info()
+                .root
+                .join(".ravel-project")
+                .join("runtime")
+        {
+            return Err(invalid(
+                "cache recipient runtime is not attached to the selected Project",
+            ));
+        }
+        if destination.info().id == donor.id() {
+            return Err(invalid("trusted cache donor must be a different Project"));
+        }
+        let root = donor.root().join(".ravel-project").join("runtime");
+        let donor_store = Self {
+            root,
+            read_only_cache_source: true,
+            cache_donor: None,
+        };
+        match donor_store.connection() {
+            Ok(db) if matches!(version(&db)?, 1..=4) => {
+                self.cache_donor = Some((donor.id(), Box::new(donor_store)));
+            }
+            Ok(_) => return Err(invalid("cache donor runtime schema is unsupported")),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+            Err(error) => return Err(error),
+        }
+        Ok(())
+    }
+
     pub fn record(&self, plan: &PipelinePlan) -> io::Result<Uuid> {
         let id = Uuid::new_v4();
         let mut c = self.connection()?;
@@ -295,7 +344,7 @@ impl RunStore {
                 Ok::<_, io::Error>(id.to_string())
             })
             .transpose()?;
-        let task_replays = if coverage
+        let mut task_replays = if coverage
             .as_ref()
             .and_then(|value| value.get("isolated_task_replays"))
             .and_then(serde_json::Value::as_bool)
@@ -319,12 +368,42 @@ impl RunStore {
                     task,
                     producer: producer.parse().map_err(io::Error::other)?,
                     action: hex(action)?,
+                    producer_project: None,
                 })
             })
             .collect::<io::Result<Vec<_>>>()?
         } else {
             Vec::new()
         };
+        if coverage.as_ref()
+            .and_then(|value| value.get("isolated_task_replays"))
+            .and_then(serde_json::Value::as_bool) == Some(true)
+            && tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='external_isolated_task_replays' AND type='table')",
+                [], |row| row.get::<_, bool>(0)
+            ).map_err(sql_error)?
+        {
+            let mut query = tx.prepare(
+                "SELECT task,producer,action,project FROM external_isolated_task_replays WHERE run=?1 ORDER BY task",
+            ).map_err(sql_error)?;
+            let rows = query.query_map([id.to_string()], |row| Ok((
+                row.get::<_, String>(0)?, row.get::<_, String>(1)?,
+                row.get::<_, Vec<u8>>(2)?, row.get::<_, String>(3)?,
+            ))).map_err(sql_error)?;
+            for row in rows {
+                let (task, producer, action, project) = row.map_err(sql_error)?;
+                task_replays.push(TaskReplay {
+                    task,
+                    producer: producer.parse().map_err(io::Error::other)?,
+                    action: hex(action)?,
+                    producer_project: Some(project.parse().map_err(io::Error::other)?),
+                });
+            }
+            task_replays.sort_unstable_by(|a, b| a.task.cmp(&b.task));
+            if task_replays.windows(2).any(|pair| pair[0].task == pair[1].task) {
+                return Err(invalid("multiple reuse receipts for one task"));
+            }
+        }
         Ok(RunReceipt {
             id,
             history: hex(history)?,
@@ -457,6 +536,13 @@ impl RunStore {
         Ok(pipeline)
     }
     pub(crate) fn connection(&self) -> io::Result<Connection> {
+        #[cfg(unix)]
+        if self.read_only_cache_source {
+            if !fs::symlink_metadata(&self.root)?.is_dir() {
+                return Err(invalid("cache donor runtime is not an ordinary directory"));
+            }
+            return crate::repository::database_read_only(&self.root);
+        }
         database(&self.root, false)
     }
     pub fn root(&self) -> &Path {

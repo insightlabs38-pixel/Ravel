@@ -25,6 +25,21 @@ pub struct ProjectInfo {
     pub root: PathBuf,
 }
 
+/// Previously verified identity of a Project opened solely as a local cache source.
+#[cfg(unix)]
+pub struct ReadOnlyProjectIdentity(ProjectInfo);
+
+#[cfg(unix)]
+impl ReadOnlyProjectIdentity {
+    pub fn id(&self) -> Uuid {
+        self.0.id
+    }
+
+    pub(crate) fn root(&self) -> &Path {
+        &self.0.root
+    }
+}
+
 #[derive(Debug)]
 pub struct Project {
     info: ProjectInfo,
@@ -191,6 +206,19 @@ impl Project {
     }
 
     pub fn open(root: &Path) -> io::Result<Self> {
+        Self::load_info(root, |metadata| database(metadata, false)).map(|info| Self { info })
+    }
+
+    /// Identify a local Project source without opening its database for writes.
+    #[cfg(unix)]
+    pub fn read_only_identity(root: &Path) -> io::Result<ReadOnlyProjectIdentity> {
+        Self::load_info(root, crate::repository::database_read_only).map(ReadOnlyProjectIdentity)
+    }
+
+    fn load_info(
+        root: &Path,
+        open: impl FnOnce(&Path) -> io::Result<Connection>,
+    ) -> io::Result<ProjectInfo> {
         let root = fs::canonicalize(root)?;
         let metadata = root.join(METADATA);
         ordinary_directory(&metadata)?;
@@ -202,14 +230,12 @@ impl Project {
                 "Project is not initialized or its marker is invalid",
             ));
         }
-        let db = database(&metadata, false)?;
+        let db = open(&metadata)?;
         if !matches!(version(&db)?, 1..=4) {
             return Err(invalid("unknown Project database version"));
         }
         let id = load_current(&db)?.manifest.id;
-        Ok(Self {
-            info: ProjectInfo { id, root },
-        })
+        Ok(ProjectInfo { id, root })
     }
 
     pub fn info(&self) -> &ProjectInfo {

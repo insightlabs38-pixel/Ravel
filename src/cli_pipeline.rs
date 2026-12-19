@@ -51,6 +51,9 @@ pub(super) enum PipelineCommand {
         /// Reuse verified outputs under a local operator's explicit toolchain scope, not as validation.
         #[arg(long, requires = "trusted_host", conflicts_with_all = ["focus_from", "proposal", "retry_of"])]
         host_cache_scope: Option<String>,
+        /// Read eligible fresh outputs from one other explicitly trusted local Project.
+        #[arg(long, requires = "host_cache_scope")]
+        host_cache_from_project: Option<std::path::PathBuf>,
         /// Start a fresh full Run from the exact inputs of a failed, interrupted or cancelled Run.
         #[arg(long, conflicts_with_all = ["focus_from", "proposal", "reuse"])]
         retry_of: Option<Uuid>,
@@ -155,7 +158,7 @@ enum ReuseRequest<'a> {
     None,
     Docker,
     ProjectedDocker,
-    Host(&'a str),
+    Host(&'a str, Option<&'a std::path::Path>),
 }
 impl Source {
     pub(super) fn context(cli: &crate::Cli, project: bool) -> io::Result<Self> {
@@ -246,6 +249,25 @@ impl Source {
                 "execution provider must match the pinned pipeline: OCI tasks never fall back to the host",
             ));
         }
+        let donor = if let ReuseRequest::Host(_, Some(path)) = &reuse {
+            let Self::Project(target) = self else {
+                return Err(bad(
+                    "cross-Project cache reuse needs a destination Project Snapshot",
+                ));
+            };
+            if plan.definition.isolated_jobs.is_none() {
+                return Err(bad(
+                    "cross-Project cache reuse requires a pinned isolated host DAG",
+                ));
+            }
+            let source = Project::read_only_identity(path)?;
+            if target.info().id == source.id() {
+                return Err(bad("trusted cache donor must be a different Project"));
+            }
+            Some((target, source))
+        } else {
+            None
+        };
         let store = RunStore::open(&self.metadata(), true)?;
         let materialize = |path: &std::path::Path| match self {
             Self::Native(repo) => repo
@@ -269,7 +291,16 @@ impl Source {
                         store.run_cached_projected_project_docker(plan, project)
                     }
                 },
-                ReuseRequest::Host(scope) => store.run_cached_host(plan, scope, materialize),
+                ReuseRequest::Host(scope, _) => match donor {
+                    Some((target, source)) => store.run_cached_host_from_project(
+                        plan,
+                        scope,
+                        target,
+                        &source,
+                        materialize,
+                    ),
+                    None => store.run_cached_host(plan, scope, materialize),
+                },
                 ReuseRequest::None => {
                     if let Some(impact) = impact {
                         store.run_focused(plan, impact, docker, materialize)
@@ -391,6 +422,7 @@ pub(super) fn run(cli: &crate::Cli, c: &PipelineCommand) -> io::Result<()> {
             reuse,
             reuse_scoped,
             host_cache_scope,
+            host_cache_from_project,
             retry_of,
         } => {
             if !trusted_host && !docker {
@@ -408,7 +440,7 @@ pub(super) fn run(cli: &crate::Cli, c: &PipelineCommand) -> io::Result<()> {
                     .map(|base| context.impact(source, base, Some(plan.history)))
                     .transpose()?;
                 let reuse = match host_cache_scope.as_deref() {
-                    Some(scope) => ReuseRequest::Host(scope),
+                    Some(scope) => ReuseRequest::Host(scope, host_cache_from_project.as_deref()),
                     None if *reuse_scoped => ReuseRequest::ProjectedDocker,
                     None if *reuse => ReuseRequest::Docker,
                     None => ReuseRequest::None,
@@ -439,6 +471,7 @@ pub(super) fn run(cli: &crate::Cli, c: &PipelineCommand) -> io::Result<()> {
                     reuse,
                     reuse_scoped,
                     host_cache_scope,
+                    host_cache_from_project,
                     retry_of,
                 );
                 Err(io::Error::new(

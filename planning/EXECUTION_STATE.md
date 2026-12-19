@@ -1,6 +1,6 @@
 # Ravel execution state
 
-## Checkpoint: 19 December 2026, 09:04 UTC
+## Checkpoint: 19 December 2026, 09:19 UTC
 
 - Code Olympics Endurance. Work began after the official start. Authoritative branch is `develop`; preserve `main` and all prior CI runs. No public tag, release, or submission without owner approval. Judged work ends **21 December 18:00 UTC**.
 - One source writer. Resume from the actual remote head and the first incomplete verified task; never infer completion from local artifacts. Ravel work does not write to ZeroS3.
@@ -15,6 +15,8 @@
 5. Provenance/operations: optional native signing (including native named tags and exact historical static, Docker and Project deployment generations), scoped local signing policy and independently verifiable signed output capsules, deep doctor, read-only local runtime diagnosis, bounded Project CI impact and evidence-based bisect. Scope and unsupported cases are stated in subsystem notes.
 
 ## Latest exact qualification
+
+- `0b4f2c9`: exact full local gate 325 passed, 0 failed, 47 dedicated ignores; 1 MiB stack and integrated two-repository protected CI, watch, static rollout and thin restore passed. Hosted CI passed; selective S3 checkpoint `422fe4b` also passed hosted signing and RustFS (with both selected small and segmented component recovery).
 
 - `ad84b99`: exact full local gate 320 passed, 0 failed, 46 dedicated ignores. The stamped binary passed stack and integrated dogfood checks and reproduced the exact SHA-256 Git tip of Ravel’s 220-commit develop history.
 
