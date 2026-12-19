@@ -129,6 +129,10 @@ impl BlobPack {
     }
 
     fn open_limit(path: &Path, limit: usize) -> io::Result<Self> {
+        Self::open_impl::<true>(path, limit)
+    }
+
+    fn open_impl<const BATCHED: bool>(path: &Path, limit: usize) -> io::Result<Self> {
         let mut file = BufReader::new(open_pack_file(path)?);
         let count = read_header(&mut file, limit)?;
         let length = file.get_ref().metadata()?.len();
@@ -142,22 +146,28 @@ impl BlobPack {
         file.seek(SeekFrom::Start(data_end))?;
         let mut index_digest = index_hasher();
         let mut entries = Vec::with_capacity(count);
-        for _ in 0..count {
-            let row = read::<{ ROW as usize }>(&mut file)?;
-            index_digest.update(&row);
-            let id = ObjectId(row[..32].try_into().unwrap());
-            let offset = u64::from_le_bytes(row[32..].try_into().unwrap());
-            let sane = match entries.last() {
-                Some(old) => {
-                    let old: &Entry = old;
-                    old.id < id && offset >= old.offset + ROW
+        const INDEX_ROWS: usize = 256;
+        let mut buffer = [0u8; INDEX_ROWS * ROW as usize];
+        while entries.len() < count {
+            let rows = (count - entries.len()).min(if BATCHED { INDEX_ROWS } else { 1 });
+            let bytes = &mut buffer[..rows * ROW as usize];
+            file.read_exact(bytes)?;
+            index_digest.update(bytes);
+            for row in bytes.chunks_exact(ROW as usize) {
+                let id = ObjectId(row[..32].try_into().unwrap());
+                let offset = u64::from_le_bytes(row[32..].try_into().unwrap());
+                let sane = match entries.last() {
+                    Some(old) => {
+                        let old: &Entry = old;
+                        old.id < id && offset >= old.offset + ROW
+                    }
+                    None => offset == PREFIX,
+                };
+                if !sane || record_end(offset, 0)? > data_end {
+                    return invalid("invalid Blob pack index row");
                 }
-                None => offset == PREFIX,
-            };
-            if !sane || record_end(offset, 0)? > data_end {
-                return invalid("invalid Blob pack index row");
+                entries.push(Entry { id, offset });
             }
-            entries.push(Entry { id, offset });
         }
         if (entries.is_empty() && data_end != PREFIX)
             || read::<32>(&mut file)? != *index_digest.finalize().as_bytes()
@@ -222,8 +232,27 @@ impl BlobPack {
     }
 
     pub fn verify_all(&mut self) -> io::Result<()> {
+        if self.prefers_buffered_scan() {
+            self.verify_all_impl::<true>()
+        } else {
+            self.verify_all_impl::<false>()
+        }
+    }
+
+    fn prefers_buffered_scan(&self) -> bool {
+        !self.entries.is_empty()
+            && self.data_end - PREFIX <= self.file.capacity() as u64 * self.entries.len() as u64
+    }
+
+    fn verify_all_impl<const SEQUENTIAL: bool>(&mut self) -> io::Result<()> {
+        let mut next = None;
         for index in 0..self.entries.len() {
-            self.read_entry(index, &mut io::sink())?;
+            let (id, len) = if SEQUENTIAL {
+                self.follow_entry(index, &mut next)?
+            } else {
+                self.open_entry(index)?
+            };
+            copy_checked(&mut self.file, id, len, &mut io::sink())?;
         }
         Ok(())
     }
@@ -232,8 +261,14 @@ impl BlobPack {
     /// This never writes refs, indexes, or metadata objects.
     pub fn hydrate(&mut self, pool: &LoosePool) -> io::Result<usize> {
         self.verify_all()?;
+        let reuse = self.prefers_buffered_scan();
+        let mut next = None;
         for index in 0..self.entries.len() {
-            let (id, len) = self.open_entry(index)?;
+            let (id, len) = if reuse {
+                self.follow_entry(index, &mut next)?
+            } else {
+                self.open_entry(index)?
+            };
             pool.put_blob_expected((&mut self.file).take(len), len, id)?;
         }
         Ok(self.entries.len())
@@ -294,8 +329,9 @@ impl BlobPack {
                     .filter_map(|(n, entry)| missing.contains(&entry.id).then_some(n))
                     .collect()
             };
+            let mut next = None;
             for &index in &selected {
-                let (id, len) = pack.open_entry(index)?;
+                let (id, len) = pack.follow_entry(index, &mut next)?;
                 donor_bytes = donor_bytes
                     .checked_add(len)
                     .filter(|n| *n <= MAX_BYTES)
@@ -323,8 +359,9 @@ impl BlobPack {
         }
         if !dry_run {
             for (mut pack, selected) in plan {
+                let mut next = None;
                 for index in selected {
-                    let (id, len) = pack.open_entry(index)?;
+                    let (id, len) = pack.follow_entry(index, &mut next)?;
                     repo.pool()
                         .put_blob_expected((&mut pack.file).take(len), len, id)?;
                     #[cfg(test)]
@@ -349,13 +386,41 @@ impl BlobPack {
         copy_checked(&mut self.file, id, len, output)
     }
 
+    fn follow_entry(
+        &mut self,
+        index: usize,
+        next: &mut Option<usize>,
+    ) -> io::Result<(ObjectId, u64)> {
+        let boundary = self.entry_boundary(index);
+        let small = boundary - self.entries[index].offset <= self.file.capacity() as u64;
+        let result = if *next == Some(index) && small {
+            self.at_entry(index)?
+        } else {
+            // Preserve the original aligned direct-read path for payloads
+            // larger than the buffer rather than consume a stale small tail.
+            self.open_entry(index)?
+        };
+        *next = Some(index + 1);
+        Ok(result)
+    }
+
     fn open_entry(&mut self, index: usize) -> io::Result<(ObjectId, u64)> {
-        let entry = self.entries[index];
-        let boundary = self
-            .entries
+        self.file
+            .seek(SeekFrom::Start(self.entries[index].offset))?;
+        self.at_entry(index)
+    }
+
+    fn entry_boundary(&self, index: usize) -> u64 {
+        self.entries
             .get(index + 1)
-            .map_or(self.data_end, |next| next.offset);
-        self.file.seek(SeekFrom::Start(entry.offset))?;
+            .map_or(self.data_end, |next| next.offset)
+    }
+
+    /// Caller is positioned at this indexed record. Its verified exact end
+    /// permits the next contiguous record to consume the existing read buffer.
+    fn at_entry(&mut self, index: usize) -> io::Result<(ObjectId, u64)> {
+        let entry = self.entries[index];
+        let boundary = self.entry_boundary(index);
         let id = ObjectId(read(&mut self.file)?);
         let len = u64::from_le_bytes(read(&mut self.file)?);
         if id != entry.id || record_end(entry.offset, len)? != boundary {
@@ -539,5 +604,130 @@ mod repair_cut_tests {
                 .unwrap();
         assert_eq!(retry.installed_blobs, 1);
         reopened.verify(true).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod scan_tests {
+    use super::*;
+    use crate::object::blob_id;
+    use std::{fs, hint::black_box, time::Instant};
+
+    fn fixture(path: &Path, count: u32, bytes: usize) {
+        let mut rows: Vec<_> = (0..count)
+            .map(|n| {
+                let mut payload = vec![0x81; bytes];
+                payload[..4].copy_from_slice(&n.to_le_bytes());
+                (blob_id(&payload), n)
+            })
+            .collect();
+        rows.sort_unstable();
+        let mut out = BufWriter::new(File::create(path).unwrap());
+        out.write_all(MAGIC).unwrap();
+        out.write_all(&count.to_le_bytes()).unwrap();
+        let mut index = Vec::new();
+        let mut pos = PREFIX;
+        let mut data = vec![0x81; bytes];
+        for (id, n) in rows {
+            index.extend_from_slice(&id.0);
+            index.extend_from_slice(&pos.to_le_bytes());
+            out.write_all(&id.0).unwrap();
+            out.write_all(&(bytes as u64).to_le_bytes()).unwrap();
+            data[..4].copy_from_slice(&n.to_le_bytes());
+            out.write_all(&data).unwrap();
+            pos = record_end(pos, bytes as u64).unwrap();
+        }
+        out.write_all(&index).unwrap();
+        let mut digest = index_hasher();
+        digest.update(&index);
+        out.write_all(digest.finalize().as_bytes()).unwrap();
+        out.write_all(&pos.to_le_bytes()).unwrap();
+        out.flush().unwrap();
+        out.get_ref().sync_all().unwrap();
+    }
+
+    #[test]
+    fn batched_index_and_contiguous_reads_reject_damage_across_batch_boundaries() {
+        let t = tempfile::tempdir().unwrap();
+        let path = t.path().join("fixture.pack");
+        fixture(&path, 519, 97);
+        let mut pack = BlobPack::open(&path).unwrap();
+        let stock = BlobPack::open_impl::<false>(&path, MAX_ROWS).unwrap();
+        assert_eq!(stock.entries, pack.entries);
+        pack.copy_blob(pack.entries[287].id, io::sink()).unwrap();
+        pack.verify_all().unwrap();
+        let good = fs::read(&path).unwrap();
+        let index = pack.data_end as usize;
+        let footer = index + pack.len() * ROW as usize;
+
+        let mut broken = good.clone();
+        let offset = index + 256 * ROW as usize + 32;
+        broken[offset..offset + 8].copy_from_slice(&PREFIX.to_le_bytes());
+        let mut digest = index_hasher();
+        digest.update(&broken[index..footer]);
+        broken[footer..footer + 32].copy_from_slice(digest.finalize().as_bytes());
+        fs::write(&path, broken).unwrap();
+        assert!(BlobPack::open(&path).is_err());
+        assert!(BlobPack::open_impl::<false>(&path, MAX_ROWS).is_err());
+
+        let mut broken = good;
+        broken[(pack.entries[256].offset + ROW) as usize] ^= 1;
+        fs::write(&path, broken).unwrap();
+        let mut candidate = BlobPack::open(&path).unwrap();
+        candidate
+            .copy_blob(candidate.entries[255].id, io::sink())
+            .unwrap();
+        let error = candidate.verify_all().unwrap_err();
+        let stock_error = candidate.verify_all_impl::<false>().unwrap_err();
+        assert_eq!(error.to_string(), stock_error.to_string());
+        assert!(BlobPack::recover_index(&path).is_err());
+    }
+
+    #[test]
+    #[ignore = "warm physical Blob pack verification and index A/B"]
+    fn contiguous_pack_io_comparison() {
+        let scratch =
+            std::env::var_os("RAVEL_PACK_BENCH_DIR").expect("explicit benchmark directory");
+        let t = tempfile::tempdir_in(scratch).unwrap();
+        for (count, bytes) in [(65_536, 256), (512, 32_768)] {
+            let path = t.path().join(format!("{count}.pack"));
+            fixture(&path, count, bytes);
+            let entries = BlobPack::open(&path).unwrap().entries;
+            let index = |batched| {
+                let start = Instant::now();
+                let result = black_box(if batched {
+                    BlobPack::open(&path)
+                } else {
+                    BlobPack::open_impl::<false>(&path, MAX_ROWS)
+                })
+                .unwrap();
+                let us = start.elapsed().as_micros();
+                assert_eq!(result.entries, entries);
+                us
+            };
+            let scan = |contiguous| {
+                let mut pack = BlobPack::open(&path).unwrap();
+                let start = Instant::now();
+                black_box(if contiguous {
+                    pack.verify_all()
+                } else {
+                    pack.verify_all_impl::<false>()
+                })
+                .unwrap();
+                start.elapsed().as_micros()
+            };
+            for n in 0..8 {
+                let (a, b, c, d) = if n % 2 == 0 {
+                    (index(false), index(true), scan(false), scan(true))
+                } else {
+                    let b = index(true);
+                    let a = index(false);
+                    let d = scan(true);
+                    let c = scan(false);
+                    (a, b, c, d)
+                };
+                println!("{count},{bytes},{n},{a},{b},{c},{d}");
+            }
+        }
     }
 }
