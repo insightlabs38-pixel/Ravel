@@ -1,0 +1,141 @@
+diff --git a/src/bundle.rs b/src/bundle.rs
+index 8d0e0d1..ffbd6ee 100644
+--- a/src/bundle.rs
++++ b/src/bundle.rs
+@@ -341,13 +341,7 @@ fn copy_local_records<'a>(
+         if kind == Kind::Blob {
+             population.copy_exact_blob(source.pool(), id, &mut reserve)?;
+         } else {
+-            let object = source.pool().get_metadata(id, kind)?;
+-            let encoded = object.canonical().map_err(io::Error::other)?;
+-            if encoded.len() as u64 > MAX_METADATA {
+-                return Err(invalid("local transfer metadata exceeds decoded limit"));
+-            }
+-            reserve(encoded.len() as u64)?;
+-            population.put_metadata(&object, id)?;
++            population.copy_exact_metadata(source.pool(), id, kind, &mut reserve)?;
+         }
+     }
+     Ok(())
+diff --git a/src/pool.rs b/src/pool.rs
+index df0e6ab..bfd9522 100644
+--- a/src/pool.rs
++++ b/src/pool.rs
+@@ -91,6 +91,39 @@ impl RecordPopulation<'_> {
+         Ok(())
+     }
+ 
++    /// Preserve a loose native metadata encoding only after exact destination
++    /// verification; the physical representation is never a source authority.
++    pub(crate) fn copy_exact_metadata(
++        &mut self,
++        source: &LoosePool,
++        expected: ObjectId,
++        kind: Kind,
++        budget: impl FnOnce(u64) -> io::Result<()>,
++    ) -> io::Result<()> {
++        if kind == Kind::Blob {
++            return invalid("use the streaming Blob transfer for Blob records");
++        }
++        let mut input = source.open_object(expected)?;
++        let (codec, decoded, stored) = envelope(&mut input, kind, MAX_METADATA)?;
++        budget(decoded)?;
++        let mut staged = NamedTempFile::new_in(&self.pool.objects)?;
++        staged.write_all(&header(kind as u8, codec, decoded, stored))?;
++        let copied = io::copy(&mut (&mut input).take(stored), staged.as_file_mut())?;
++        if copied != stored {
++            return invalid("truncated stored metadata during transfer");
++        }
++        require_eof(&mut input)?;
++        staged.as_file_mut().sync_all()?;
++        staged.as_file_mut().rewind()?;
++        let object = read_metadata(staged.as_file_mut(), expected, kind)?;
++        let canonical = object.canonical().map_err(format_error)?;
++        if canonical.len() as u64 != decoded || payload_id(kind, &canonical) != expected {
++            return invalid("transferred metadata is not the exact canonical object");
++        }
++        self.pool
++            .publish(staged, expected, kind, &mut self.publication)
++    }
++
+     pub(crate) fn store_imported_blob(
+         &mut self,
+         source: impl Read,
+@@ -662,7 +695,7 @@ fn require_eof(source: &mut impl Read) -> io::Result<()> {
+     loop {
+         match source.read(&mut byte) {
+             Ok(0) => return Ok(()),
+-            Ok(_) => return invalid("blob input contains undeclared trailing bytes"),
++            Ok(_) => return invalid("object input contains undeclared trailing bytes"),
+             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+             Err(e) => return Err(e),
+         }
+@@ -839,3 +872,68 @@ mod framed_blob_tests {
+         }
+     }
+ }
++
++#[cfg(test)]
++mod metadata_transfer_tests {
++    use super::*;
++    use crate::format::{Mode, TreeEntry};
++
++    #[test]
++    fn verified_metadata_transfer_preserves_raw_and_compressed_bytes_and_refuses_damage() {
++        let source = tempfile::tempdir().unwrap();
++        let receiver = tempfile::tempdir().unwrap();
++        let reject = tempfile::tempdir().unwrap();
++        let src = LoosePool::open(source.path()).unwrap();
++        let dst = LoosePool::open(receiver.path()).unwrap();
++        let bad = LoosePool::open(reject.path()).unwrap();
++        let empty = MetadataObject::Tree(Vec::new());
++        let large = MetadataObject::Tree(
++            (0..768)
++                .map(|index| TreeEntry {
++                    name: format!("file-{index:04}").into_bytes(),
++                    mode: Mode::File,
++                    child: blob_id(b"chosen existing identity"),
++                })
++                .collect(),
++        );
++        for (object, codec) in [(&empty, RAW), (&large, ZSTD)] {
++            let id = src.put_metadata(object).unwrap();
++            let physical = fs::read(src.location(id).1).unwrap();
++            assert_eq!(physical[7], codec);
++            let mut bytes = 0;
++            dst.record_population()
++                .copy_exact_metadata(&src, id, Kind::Tree, |n| {
++                    bytes = n;
++                    Ok(())
++                })
++                .unwrap();
++            assert_eq!(bytes as usize, object.canonical().unwrap().len());
++            assert_eq!(fs::read(dst.location(id).1).unwrap(), physical);
++            assert_eq!(
++                dst.get_metadata(id, Kind::Tree)
++                    .unwrap()
++                    .canonical()
++                    .unwrap(),
++                object.canonical().unwrap()
++            );
++            let mut damaged = physical.clone();
++            damaged.push(0x7f);
++            fs::write(src.location(id).1, damaged).unwrap();
++            assert!(
++                bad.record_population()
++                    .copy_exact_metadata(&src, id, Kind::Tree, |_| Ok(()))
++                    .is_err()
++            );
++            assert!(!bad.contains_record(id).unwrap());
++            let mut damaged = physical;
++            damaged[HEADER] ^= 0x01;
++            fs::write(src.location(id).1, damaged).unwrap();
++            assert!(
++                bad.record_population()
++                    .copy_exact_metadata(&src, id, Kind::Tree, |_| Ok(()))
++                    .is_err()
++            );
++            assert!(!bad.contains_record(id).unwrap());
++        }
++    }
++}
