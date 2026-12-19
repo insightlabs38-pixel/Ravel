@@ -62,3 +62,11 @@ The first exact local ZIP used source `0986b93`, Linux x86-64 and Rust
 1.85.1. All extracted checks passed. The 6,133,548-byte core archive was
 `b19b897ea0775144c4db350aedc918048790ac04c1b235443105c7f19cd97002`
 (SHA-256). An occupied filename was also refused without changing its bytes.
+
+The exact recipe checkpoint `644c341` passed both hosted native core
+package jobs (50488365907). macOS produced 5,366,874 bytes (SHA-256
+`990ae5c4806b873bf2fbe64f8026f99256c588247894991301a70064b0f2a33b`);
+Windows produced 4,995,835 bytes (SHA-256
+`fb27f8f3e74a7ffdda33d3908792ff4581e596173e64c28377bf9ed685feaf34`).
+Both verified and executed their unpacked archives; neither was published
+or retained as a public workflow artifact.
