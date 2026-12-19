@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+# One-command, unprivileged core qualification on Unix. No real repositories are touched.
+set -euo pipefail
+cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
+if [[ -n "${CARGO_BUILD_TARGET:-}" ]]; then
+    printf '%s\n' 'Local qualification executes a native binary; unset CARGO_BUILD_TARGET.' >&2
+    exit 2
+fi
+for required in cargo python3 curl; do
+    if ! command -v "$required" >/dev/null; then
+        printf 'Missing prerequisite: %s\n' "$required" >&2
+        exit 2
+    fi
+done
+cargo test --locked --workspace
+# Cargo metadata resolves configured target directories, including relative overrides.
+target="$(cargo metadata --locked --no-deps --format-version 1 | python3 -c 'import json,sys;print(json.load(sys.stdin)["target_directory"])')"
+binary="$(
+    cargo build --locked --bin ravel --message-format=json |
+        python3 -c 'import json,sys
+paths = []
+for line in sys.stdin:
+    row = json.loads(line)
+    if row.get("reason") == "compiler-message" and row.get("message", {}).get("rendered"):
+        print(row["message"]["rendered"], end="", file=sys.stderr)
+    if row.get("reason") == "compiler-artifact" and row.get("executable"):
+        paths.append(row["executable"])
+if len(paths) != 1: sys.exit("Expected one native Ravel executable")
+print(paths[0])'
+)"
+# Print the original gate location in the log without assuming every host uses ./target.
+printf 'Core test target: %s\n' "$target"
+bash scripts/dogfood.sh "$binary"

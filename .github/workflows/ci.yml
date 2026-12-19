@@ -28,8 +28,9 @@ jobs:
           key: ravel-linux-1.85.1-${{ hashFiles('Cargo.lock') }}
       - run: cargo +1.85.1 fmt --all -- --check
       - run: cargo +1.85.1 clippy --locked --workspace --all-targets -- -D warnings
-      - run: cargo +1.85.1 test --locked --workspace
-      - run: bash scripts/dogfood.sh target/debug/ravel
+      - run: bash scripts/qualify-local.sh
+        env:
+          RUSTUP_TOOLCHAIN: 1.85.1
   milestone:
     if: github.event_name == 'workflow_dispatch'
     timeout-minutes: 20
