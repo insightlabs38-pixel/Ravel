@@ -1,0 +1,314 @@
+--- a/src/snapshots.rs
++++ b/src/snapshots.rs
+@@ -7,7 +7,7 @@
+     refs::BranchName,
+     repository::{Repository, sql_error},
+     selector::Revision,
+-    snapshot_identity::{Pin, Snapshot},
++    snapshot_identity::{Pin, Snapshot, SnapshotAssembler},
+ };
+ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+ use std::{
+@@ -287,7 +287,6 @@
+             .map_err(sql_error)?;
+         create_schema(&tx)?;
+         let mut written = BTreeSet::new();
+-        let mut registered = BTreeSet::new();
+         let mut bound = BTreeSet::new();
+         let mut snapshot_insert = tx.prepare(
+             "INSERT INTO snapshots(id,manifest,parent,content,pin_count,operation) VALUES(?1,?2,?3,?4,?5,?6)"
+@@ -295,6 +294,14 @@
+         let mut pin_insert = tx.prepare(
+             "INSERT INTO snapshot_pins(snapshot,component,repository,commit_id,tree_id) VALUES(?1,?2,?3,?4,?5)"
+         ).map_err(sql_error)?;
++        // The transaction established the snapshot schema above. Keep the
++        // same checked readback of every row, without recompiling these queries.
++        let mut snapshot_read = tx.prepare(SNAPSHOT_ROW).map_err(sql_error)?;
++        let mut pin_read = tx.prepare(SNAPSHOT_PINS).map_err(sql_error)?;
++        let mut operation_text = Uuid::encode_buffer();
++        let mut component_text = Uuid::encode_buffer();
++        let mut repository_text = Uuid::encode_buffer();
++        let mut assemblers = BTreeMap::new();
+         let mut retained: BTreeMap<Uuid, Vec<(Uuid, Pin)>> = BTreeMap::new();
+         for snapshot in history {
+             let manifest = manifests
+@@ -309,12 +316,17 @@
+                     "restored Snapshot ancestry is disconnected or duplicated",
+                 ));
+             }
+-            if registered.insert(manifest.id)
+-                && crate::project::register_manifest(&tx, &manifest.manifest)? != manifest.id
+-            {
+-                return Err(invalid("restored manifest identity does not match"));
+-            }
++            let assembler = match assemblers.entry(manifest.id) {
++                std::collections::btree_map::Entry::Occupied(existing) => existing.into_mut(),
++                std::collections::btree_map::Entry::Vacant(new) => {
++                    if crate::project::register_manifest(&tx, &manifest.manifest)? != manifest.id {
++                        return Err(invalid("restored manifest identity does not match"));
++                    }
++                    new.insert(SnapshotAssembler::new(manifest)?)
++                }
++            };
+             let op = Uuid::new_v4();
++            let op_text: &str = op.hyphenated().encode_lower(&mut operation_text);
+             snapshot_insert
+                 .execute(params![
+                     &snapshot.id.0[..],
+@@ -322,7 +334,7 @@
+                     parent.as_ref().map(|id| &id.0[..]),
+                     &snapshot.content.0[..],
+                     snapshot.pins.len(),
+-                    op.to_string()
++                    op_text
+                 ])
+                 .map_err(sql_error)?;
+             for (component, pin) in manifest.manifest.components.iter().zip(&snapshot.pins) {
+@@ -339,19 +351,30 @@
+                         final_project,
+                     )?;
+                 }
++                let component: &str = pin.component.hyphenated().encode_lower(&mut component_text);
++                let repository: &str = pin
++                    .repository
++                    .hyphenated()
++                    .encode_lower(&mut repository_text);
+                 pin_insert
+                     .execute(params![
+                         &snapshot.id.0[..],
+-                        pin.component.to_string(),
+-                        pin.repository.to_string(),
++                        component,
++                        repository,
+                         &pin.commit.0[..],
+                         &pin.tree.0[..]
+                     ])
+                     .map_err(sql_error)?;
+             }
+-            let stored = read_snapshot_row(&tx, snapshot.id)?
++            let stored = snapshot_row(&mut snapshot_read, snapshot.id)?
+                 .ok_or_else(|| invalid("missing restored Snapshot row"))?;
+-            if verify_snapshot_row(&tx, snapshot.id, stored, manifest)? != *snapshot {
++            if verify_snapshot_data(snapshot.id, stored, manifest, |parents, count| {
++                assembler.assemble(
++                    parents,
++                    query_pins(&mut pin_read, &&snapshot.id.0[..], count)?,
++                )
++            })? != *snapshot
++            {
+                 return Err(invalid(
+                     "restored Snapshot differs from its verified selection",
+                 ));
+@@ -359,6 +382,8 @@
+         }
+         drop(snapshot_insert);
+         drop(pin_insert);
++        drop(snapshot_read);
++        drop(pin_read);
+         for (id, pins) in retained {
+             repositories
+                 .get(&id)
+@@ -1145,23 +1170,29 @@
+     count: usize,
+ }
+ 
++const SNAPSHOT_ROW: &str = "SELECT manifest,parent,content,pin_count FROM snapshots WHERE id=?1";
++const SNAPSHOT_PINS: &str = "SELECT component,repository,commit_id,tree_id FROM snapshot_pins WHERE snapshot=?1 ORDER BY component";
++
+ fn read_snapshot_row(c: &Connection, id: ObjectId) -> io::Result<Option<StoredSnapshot>> {
+     if version(c)? < 2 {
+         return Ok(None);
+     }
+-    let row = c
+-        .query_row(
+-            "SELECT manifest,parent,content,pin_count FROM snapshots WHERE id=?1",
+-            [&id.0[..]],
+-            |r| {
+-                Ok((
+-                    r.get::<_, Vec<u8>>(0)?,
+-                    r.get::<_, Option<Vec<u8>>>(1)?,
+-                    r.get::<_, Vec<u8>>(2)?,
+-                    r.get::<_, usize>(3)?,
+-                ))
+-            },
+-        )
++    snapshot_row(&mut c.prepare(SNAPSHOT_ROW).map_err(sql_error)?, id)
++}
++
++fn snapshot_row(
++    q: &mut rusqlite::Statement<'_>,
++    id: ObjectId,
++) -> io::Result<Option<StoredSnapshot>> {
++    let row = q
++        .query_row([&id.0[..]], |r| {
++            Ok((
++                r.get::<_, Vec<u8>>(0)?,
++                r.get::<_, Option<Vec<u8>>>(1)?,
++                r.get::<_, Vec<u8>>(2)?,
++                r.get::<_, usize>(3)?,
++            ))
++        })
+         .optional()
+         .map_err(sql_error)?;
+     let Some((manifest, parent, content, count)) = row else {
+@@ -1181,16 +1212,25 @@
+     row: StoredSnapshot,
+     manifest: &ManifestVersion,
+ ) -> io::Result<Snapshot> {
++    verify_snapshot_data(id, row, manifest, |parents, count| {
++        Snapshot::assemble(
++            manifest,
++            parents,
++            read_pins(c, SNAPSHOT_PINS, &&id.0[..], count)?,
++        )
++    })
++}
++
++fn verify_snapshot_data(
++    id: ObjectId,
++    row: StoredSnapshot,
++    manifest: &ManifestVersion,
++    assemble: impl FnOnce(Vec<ObjectId>, usize) -> io::Result<Snapshot>,
++) -> io::Result<Snapshot> {
+     if manifest.id != row.manifest {
+         return Err(invalid("stored Snapshot manifest identity does not match"));
+     }
+-    let pins = read_pins(
+-        c,
+-        "SELECT component,repository,commit_id,tree_id FROM snapshot_pins WHERE snapshot=?1 ORDER BY component",
+-        &&id.0[..],
+-        row.count,
+-    )?;
+-    let value = Snapshot::assemble(manifest, row.parent.into_iter().collect(), pins)?;
++    let value = assemble(row.parent.into_iter().collect(), row.count)?;
+     if value.id != id || value.content != row.content {
+         return Err(invalid("stored Snapshot identity does not match"));
+     }
+@@ -1306,7 +1346,17 @@
+     if count > 1024 {
+         return Err(invalid("Snapshot exceeds pin limit"));
+     }
+-    let mut q = c.prepare(sql).map_err(sql_error)?;
++    query_pins(&mut c.prepare(sql).map_err(sql_error)?, key, count)
++}
++
++fn query_pins(
++    q: &mut rusqlite::Statement<'_>,
++    key: &dyn rusqlite::ToSql,
++    count: usize,
++) -> io::Result<Vec<Pin>> {
++    if count > 1024 {
++        return Err(invalid("Snapshot exceeds pin limit"));
++    }
+     let mut rows = q.query([key]).map_err(sql_error)?;
+     let mut pins = Vec::new();
+     while let Some(row) = rows.next().map_err(sql_error)? {
+--- a/src/project_pin.rs
++++ b/src/project_pin.rs
+@@ -61,7 +61,10 @@
+         let mut insert = tx
+             .prepare("INSERT INTO project_pins VALUES(?1,?2,?3,?4,?5)")
+             .map_err(sql_error)?;
+-        let project = project.to_string();
++        let mut project_text = Uuid::encode_buffer();
++        let mut operation_text = Uuid::encode_buffer();
++        let mut component_text = Uuid::encode_buffer();
++        let project: &str = project.hyphenated().encode_lower(&mut project_text);
+         for (operation, pin) in pins {
+             let root = match roots.entry(pin.commit) {
+                 std::collections::btree_map::Entry::Occupied(entry) => *entry.get(),
+@@ -74,11 +77,13 @@
+                     "Project exchange pin differs from its verified repository",
+                 ));
+             }
++            let operation: &str = operation.hyphenated().encode_lower(&mut operation_text);
++            let component: &str = pin.component.hyphenated().encode_lower(&mut component_text);
+             insert
+                 .execute(params![
+                     project,
+-                    operation.to_string(),
+-                    pin.component.to_string(),
++                    operation,
++                    component,
+                     &pin.commit.0[..],
+                     &pin.tree.0[..]
+                 ])
+--- a/src/snapshot_identity.rs
++++ b/src/snapshot_identity.rs
+@@ -1,6 +1,6 @@
+ //! Snapshot history and effective source are distinct domains. The portable
+ //! Project identity and exact component commit pins belong only to history.
+-use crate::{object::ObjectId, project::ManifestVersion};
++use crate::{object::ObjectId, project::ManifestVersion, project_manifest::Manifest};
+ use std::{
+     collections::{BTreeMap, BTreeSet},
+     io,
+@@ -29,14 +29,40 @@
+     pub fn assemble(
+         manifest: &ManifestVersion,
+         parents: Vec<ObjectId>,
+-        mut pins: Vec<Pin>,
++        pins: Vec<Pin>,
+     ) -> io::Result<Self> {
++        SnapshotAssembler::new(manifest)?.assemble(parents, pins)
++    }
++}
++
++/// Only constructed from a normalized manifest with its complete identity
++/// verified. The immutable proof may be reused across rows of one restore;
++/// each row still verifies its own complete parents, pins and both hashes.
++pub(crate) struct SnapshotAssembler {
++    model: Manifest,
++    identity: ObjectId,
++}
++
++impl SnapshotAssembler {
++    pub(crate) fn new(manifest: &ManifestVersion) -> io::Result<Self> {
+         let mut model = manifest.manifest.clone();
+         model.normalize()?;
+-        if model.identity()? != manifest.id
+-            || model.components.len() != pins.len()
+-            || parents.len() > 64
+-        {
++        if model.identity()? != manifest.id {
++            return Err(invalid("Snapshot inputs do not match their manifest"));
++        }
++        Ok(Self {
++            model,
++            identity: manifest.id,
++        })
++    }
++
++    pub(crate) fn assemble(
++        &self,
++        parents: Vec<ObjectId>,
++        mut pins: Vec<Pin>,
++    ) -> io::Result<Snapshot> {
++        let model = &self.model;
++        if model.components.len() != pins.len() || parents.len() > 64 {
+             return Err(invalid("Snapshot inputs do not match their manifest"));
+         }
+         if parents.iter().collect::<BTreeSet<_>>().len() != parents.len() {
+@@ -54,7 +80,7 @@
+         history.update(b"RAVEL\0PROJECT-SNAPSHOT\0");
+         history.update(&1u16.to_le_bytes());
+         history.update(model.id.as_bytes());
+-        history.update(&manifest.id.0);
++        history.update(&self.identity.0);
+         history.update(&(parents.len() as u32).to_le_bytes());
+         for parent in &parents {
+             history.update(&parent.0);
+@@ -89,11 +115,11 @@
+             optional(&mut content, component.pipeline.as_deref());
+             optional(&mut content, component.deployment.as_deref());
+         }
+-        Ok(Self {
++        Ok(Snapshot {
+             id: ObjectId(*history.finalize().as_bytes()),
+             content: ObjectId(*content.finalize().as_bytes()),
+             project: model.id,
+-            manifest: manifest.id,
++            manifest: self.identity,
+             parents,
+             pins,
+         })
