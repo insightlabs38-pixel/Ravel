@@ -1078,3 +1078,91 @@ fn segmented_standalone_blob_transfers_only_one_edited_part_on_real_provider() {
         first.payload_bytes, update.payload_bytes
     );
 }
+
+#[test]
+#[ignore = "requires an isolated S3-compatible fixture bucket"]
+fn large_raw_repository_blob_streams_into_exact_clone_and_inactive_fetch() {
+    use std::io::{Read, Write};
+    let endpoint = std::env::var("RAVEL_S3_TEST_ENDPOINT").unwrap();
+    let bucket = std::env::var("RAVEL_S3_TEST_BUCKET").unwrap();
+    let prefix = format!("ravel-raw-clone/{}", uuid::Uuid::new_v4());
+    let remote = S3Remote::initialize(&S3Config {
+        endpoint: &endpoint,
+        bucket: &bucket,
+        region: "us-east-1",
+        prefix: &prefix,
+    })
+    .unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("donor");
+    fs::create_dir(&source).unwrap();
+    let repo = Repository::initialize(&source).unwrap();
+    let branch = "main".parse().unwrap();
+    let author = Identity {
+        name: b"Raw fixture".to_vec(),
+        email: b"fixture@example.test".to_vec(),
+        seconds: 1,
+        offset_minutes: 0,
+    };
+    fs::write(source.join("tiny"), b"old exact tiny").unwrap();
+    repo.stage_files(vec!["tiny".parse().unwrap()]).unwrap();
+    let base = repo
+        .commit_staged(&branch, author.clone(), b"baseline".to_vec())
+        .unwrap();
+    remote
+        .push(&repo, &Revision::Current, &branch, None)
+        .unwrap();
+    let old = temp.path().join("old");
+    remote.clone_to(&branch, &old).unwrap();
+    let mut writer = fs::File::create(source.join("raw")).unwrap();
+    let mut body = vec![0u8; 1 << 20];
+    const SIZE: u64 = (17 << 20) + 71;
+    let mut expected = blake3::Hasher::new();
+    for value in 0..17u8 {
+        body.fill(value);
+        writer.write_all(&body).unwrap();
+        expected.update(&body);
+    }
+    writer.write_all(&[201u8; 71]).unwrap();
+    expected.update(&[201u8; 71]);
+    drop(writer);
+    repo.stage_files(vec!["raw".parse().unwrap()]).unwrap();
+    let next = repo
+        .commit_staged(&branch, author, b"late large raw record".to_vec())
+        .unwrap();
+    let counts = remote
+        .push(&repo, &Revision::Current, &branch, Some(base))
+        .unwrap();
+    assert_eq!(counts.objects, 3);
+    assert!((SIZE..SIZE + 4096).contains(&counts.payload_bytes));
+    drop(repo);
+    fs::rename(&source, temp.path().join("independent")).unwrap();
+
+    let latest = temp.path().join("latest");
+    let loaded = remote.clone_to(&branch, &latest).unwrap();
+    assert_eq!(loaded.commit, next.to_string());
+    assert!((SIZE..SIZE + 4096).contains(&loaded.payload_bytes));
+    let mut file = fs::File::open(latest.join("raw")).unwrap();
+    assert_eq!(file.metadata().unwrap().len(), SIZE);
+    let mut checked = blake3::Hasher::new();
+    loop {
+        let n = file.read(&mut body).unwrap();
+        if n == 0 {
+            break;
+        }
+        checked.update(&body[..n]);
+    }
+    assert_eq!(checked.finalize(), expected.finalize());
+    Repository::open(&latest).unwrap().verify(true).unwrap();
+    let prior = Repository::open(&old).unwrap();
+    let incoming = "incoming".parse().unwrap();
+    let fetched = remote
+        .fetch(&branch, &prior, &incoming, Some(base))
+        .unwrap();
+    assert_eq!(fetched.commit, next.to_string());
+    assert_eq!(fetched.payload_bytes, counts.payload_bytes);
+    assert_eq!(prior.read_branch(&branch).unwrap(), Some(base));
+    assert_eq!(prior.read_branch(&incoming).unwrap(), Some(next));
+    assert!(!old.join("raw").exists());
+    prior.verify(true).unwrap();
+}

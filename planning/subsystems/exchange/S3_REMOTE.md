@@ -189,3 +189,29 @@ verified native repository. On pinned RustFS 1.1.0, normal CLI repeat
 reused **67,633,152** exact segmented bytes and fetched zero part bytes.
 A changed named ref refused the old stage. The same provider test then
 rechecked the previous incremental push/fetch and selected export.
+
+### Large ordinary Blobs in standalone clone and fetch
+
+For a standalone raw Blob over the 16 MiB normal batch window (through
+the existing 64 MiB raw limit), the native writer now streams the full
+response into provisional object storage. The transport no longer also
+buffers the complete body. It still checks declared full range, transfer
+budget, EOF and the native whole-object identity; a present bad raw
+response never falls back to segmented parts. Smaller batched responses,
+Project transfers and the segmented resume path are unchanged.
+
+Six alternating Linux/ext4 pairs per fixture on pinned RustFS 1.1.0
+matched every logical receipt, independently hashed the entire resulting
+file, and deeply verified each repository. On the 63 MiB legacy-size
+fixture median measured peak process RSS was **78.35 → 16.22 MiB**,
+and wall time **446 → 315 ms** (both lower in all six pairs). The
+19.60 MB archive-pair fixture used **33.95 → 16.22 MiB** and **135 → 118 ms**.
+The unchanged 16 KiB control stayed near the process memory floor.
+A separate real provider test verified exact clone and inactive fetch;
+the currently checked-out branch and worktree did not move. These are
+loopback measurements, not WAN throughput or physical write claims.
+
+[Raw data](../../research/exchange/S3_RAW_CLONE_EXT4.csv) and
+[exact build/corpus digests](../../research/exchange/S3_RAW_CLONE_EXT4.meta).
+Reproduce with `python3 scripts/s3-raw-clone-memory-holdout.py OLD NEW CORPUS SCRATCH`
+against the disposable RustFS endpoint configured by the existing provider tests.

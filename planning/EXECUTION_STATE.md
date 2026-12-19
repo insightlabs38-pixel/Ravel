@@ -1,6 +1,6 @@
 # Ravel execution state
 
-## Checkpoint: 19 December 2026, 16:55 UTC
+## Checkpoint: 19 December 2026, 17:01 UTC
 
 - Code Olympics Endurance development ends **21 December 18:00 UTC**. Work in `develop` with one source writer. Leave earlier hosted runs and `main` alone. Releases, tags, and submission remain owner-controlled. ZeroS3 stays paused.
 - The approved H12 directive supplements v2.2. Finish original implementation, research and qualification ahead of X1–X6. Public README and guides belong to the release phase; operational help and engineering evidence stay current.
@@ -58,6 +58,8 @@
 - Ordinary Linux/macOS merge advances now use the same no-replace topology journal. A 294-commit real Git fixture independently matched the resulting tree, preserved both ordered parents and source ref, and exercised 192 sibling directories under 96 FDs. The native process-cut tests also cover fast-forward collapse. [Scope](subsystems/vcs/WORKTREE_RECOVERY.md#ordinary-topology-merges).
 
 - Pure static Project composition shares large identical verified bodies only inside one generation. Three mounts with a real archive retained **29.39→9.80 MB** of payload, exact bytes; quiet construction was **20.00→6.51 ms** median while controls were flat. [Evidence](subsystems/deployment/PROJECT_STATIC_ROLLOUT.md#shared-bytes-within-one-verified-generation).
+
+- Standalone clone/fetch stream large ordinary raw S3 bodies into exact native staging. Real 63 MiB loopback clones used **78.35→16.22 MiB** peak process RSS and **446→315 ms** wall in six matched pairs; exact receipts and output. Smaller and segmented paths are unchanged. [Evidence](subsystems/exchange/S3_REMOTE.md#large-ordinary-blobs-in-standalone-clone-and-fetch).
 
 ## Next
 
