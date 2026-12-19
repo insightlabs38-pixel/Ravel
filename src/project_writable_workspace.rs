@@ -72,6 +72,23 @@ pub(crate) fn registered_root(db: &Connection, id: Uuid) -> io::Result<Option<Pa
     .map(|p| p.map(PathBuf::from))
 }
 
+pub(crate) fn still_registered(
+    db: &Connection,
+    id: Uuid,
+    snapshot: crate::object::ObjectId,
+) -> io::Result<bool> {
+    if !table_exists(db, "project_workspace_roots")? {
+        return Ok(false);
+    }
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM project_workspaces w JOIN project_workspace_roots r USING(id)
+             WHERE w.id=?1 AND w.snapshot=?2)",
+        params![id.to_string(), &snapshot.0[..]],
+        |row| row.get(0),
+    )
+    .map_err(sql_error)
+}
+
 pub(crate) struct WritableBindings {
     root: PathBuf,
     claim: WorkspaceClaim,
@@ -246,6 +263,69 @@ mod provision {
             }
             self.reserve_workspace(name, snapshot.id, &root)?;
             self.resume_workspace(name)
+        }
+
+        /// Prepare exact committed component heads from the isolated checkout
+        /// without moving either the main repository refs or the Project ref.
+        pub fn propose_workspace(
+            &self,
+            name: &str,
+            reference: &BranchName,
+            expected: ObjectId,
+        ) -> io::Result<crate::snapshots::SnapshotIntent> {
+            let view = self.workspace(Some(name))?;
+            if view.snapshot != expected || self.snapshot_ref(reference)? != Some(expected) {
+                return Err(conflict(
+                    "Project ref does not match the exact workspace base",
+                ));
+            }
+            let base = self.resolve_snapshot(&SnapshotSelector::Id(expected))?;
+            let manifest = self.manifest()?;
+            if manifest.id != base.manifest {
+                return Err(conflict(
+                    "Project composition changed since workspace provisioning",
+                ));
+            }
+            let db = self.connection()?;
+            let root = registered_root(&db, view.id)?
+                .ok_or_else(|| invalid("workspace has no independent writable checkouts"))?;
+            let local = bindings(&db)?;
+            let physical = WritableBindings::open(self, &view, &base, root)?;
+            let by_id: BTreeMap<_, _> = manifest
+                .manifest
+                .components
+                .iter()
+                .map(|component| (component.id, component))
+                .collect();
+            let mut overrides = BTreeMap::new();
+            for pin in &base.pins {
+                let component = by_id
+                    .get(&pin.component)
+                    .ok_or_else(|| invalid("workspace component is no longer in the manifest"))?;
+                let checkout = physical.repository(&component.name, pin.repository)?;
+                let revision = checkout.inspect_revision(&crate::selector::Revision::Current)?;
+                if revision.id == pin.commit {
+                    continue;
+                }
+                let owner = bound_repository(&local, pin.component, pin.repository)?;
+                bundle::copy_local_objects(&checkout, &owner, revision.id, Some(pin.commit))?;
+                overrides.insert(
+                    component.name.clone(),
+                    crate::selector::Revision::Commit(revision.id),
+                );
+            }
+            if overrides.is_empty() {
+                return Err(conflict(
+                    "workspace has no committed component changes to propose",
+                ));
+            }
+            self.prepare_snapshot_from_writable_workspace(
+                reference,
+                expected,
+                &overrides,
+                view.id,
+                manifest.id,
+            )
         }
 
         pub fn resume_workspace(&self, name: &str) -> io::Result<WritableWorkspace> {
@@ -895,5 +975,103 @@ mod tests {
         assert!(f.project.workspace(Some("racing")).is_err());
         assert!(f.project.resume_workspace("racing").is_err());
         assert!(!into.join(META).exists());
+    }
+    #[test]
+    fn independent_checkout_commits_prepare_exact_snapshot_without_moving_owner_refs() {
+        let f = Fixture::new();
+        let writable = f.provision("proposal");
+        let main: BranchName = "main".parse().unwrap();
+        let base = f.snapshot.id;
+        let app = Repository::open(&writable.components["app"]).unwrap();
+        let lib = Repository::open(&writable.components["lib"]).unwrap();
+        let owner_app = f.app.read_branch(&main).unwrap();
+        let owner_lib = f.lib.read_branch(&main).unwrap();
+        assert!(
+            f.project
+                .propose_workspace("proposal", &main, base)
+                .is_err()
+        );
+        assert!(f.project.snapshot_intents(20).unwrap().is_empty());
+
+        let candidate_app = commit(&app, b"committed workspace application");
+        let candidate_lib = commit(&lib, b"committed workspace library");
+        fs::write(
+            app.info().root.join("file"),
+            b"dirty checkout edit excluded from proposed pin",
+        )
+        .unwrap();
+        app.stage_files(vec!["file".parse().unwrap()]).unwrap();
+        let intent = f
+            .project
+            .propose_workspace("proposal", &main, base)
+            .unwrap();
+        assert_eq!(intent.workspace_origin, Some(writable.id));
+        assert_eq!(f.project.snapshot_ref(&main).unwrap(), Some(base));
+        assert_eq!(intent.snapshot.parents, vec![base]);
+        assert!(
+            intent
+                .snapshot
+                .pins
+                .iter()
+                .any(|pin| pin.repository == f.app.info().id && pin.commit == candidate_app)
+        );
+        assert!(
+            intent
+                .snapshot
+                .pins
+                .iter()
+                .any(|pin| pin.repository == f.lib.info().id && pin.commit == candidate_lib)
+        );
+        assert_eq!(f.app.read_branch(&main).unwrap(), owner_app);
+        assert_eq!(f.lib.read_branch(&main).unwrap(), owner_lib);
+        assert_eq!(
+            fs::read(f.app.info().root.join("file")).unwrap(),
+            b"pinned app"
+        );
+        assert_eq!(
+            fs::read(app.info().root.join("file")).unwrap(),
+            b"dirty checkout edit excluded from proposed pin"
+        );
+
+        f.project.close_workspace("proposal").unwrap();
+        let p = Project::open(&f.project.info().root).unwrap();
+        assert_eq!(
+            p.snapshot_intent(intent.operation)
+                .unwrap()
+                .unwrap()
+                .workspace_origin,
+            Some(writable.id)
+        );
+        let accepted = p.resume_snapshot(intent.operation).unwrap();
+        let view = f.temp.path().join("committed-proposal");
+        p.materialize_snapshot(&SnapshotSelector::Id(accepted.id), &view)
+            .unwrap();
+        assert_eq!(
+            fs::read(view.join("extension/app/file")).unwrap(),
+            b"committed workspace application"
+        );
+        assert_eq!(
+            fs::read(view.join("dependencies/lib/file")).unwrap(),
+            b"committed workspace library"
+        );
+        assert_eq!(f.app.read_branch(&main).unwrap(), owner_app);
+        assert_eq!(f.lib.read_branch(&main).unwrap(), owner_lib);
+    }
+
+    #[test]
+    fn changing_project_composition_refuses_workspace_proposal_without_advancing_authority() {
+        let f = Fixture::new();
+        let writable = f.provision("retained");
+        let app = Repository::open(&writable.components["app"]).unwrap();
+        commit(&app, b"ready workspace app");
+        f.project.remove_component("lib").unwrap();
+        let main: BranchName = "main".parse().unwrap();
+        let error = f
+            .project
+            .propose_workspace("retained", &main, f.snapshot.id)
+            .unwrap_err();
+        assert!(error.to_string().contains("composition"));
+        assert_eq!(f.project.snapshot_ref(&main).unwrap(), Some(f.snapshot.id));
+        assert!(f.project.snapshot_intents(20).unwrap().is_empty());
     }
 }

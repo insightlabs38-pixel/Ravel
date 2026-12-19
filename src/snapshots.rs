@@ -32,12 +32,18 @@ pub struct SnapshotIntent {
     pub phase: SnapshotPhase,
     pub snapshot: Snapshot,
     pub revert_of: Option<ObjectId>,
+    pub workspace_origin: Option<Uuid>,
 }
 
 #[derive(Clone, Copy)]
 enum SnapshotOrigin {
     Ordinary,
     ChangeSet(Uuid, ObjectId),
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    Workspace {
+        id: Uuid,
+        manifest: ObjectId,
+    },
     Revert {
         target: ObjectId,
         manifest: ObjectId,
@@ -428,6 +434,26 @@ impl Project {
         self.prepare_snapshot_inner(reference, expected, overrides, origin)
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) fn prepare_snapshot_from_writable_workspace(
+        &self,
+        reference: &BranchName,
+        expected: ObjectId,
+        overrides: &BTreeMap<String, Revision>,
+        workspace: Uuid,
+        manifest: ObjectId,
+    ) -> io::Result<SnapshotIntent> {
+        self.prepare_snapshot_inner(
+            reference,
+            Some(expected),
+            overrides,
+            SnapshotOrigin::Workspace {
+                id: workspace,
+                manifest,
+            },
+        )
+    }
+
     /// Prepare a new descendant with a previously published ancestor's exact pins.
     /// Component branches and working files never move.
     pub fn prepare_snapshot_revert(
@@ -525,6 +551,21 @@ impl Project {
         {
             return Err(stale("Change Set base manifest has changed"));
         }
+        let workspace_origin: Option<Uuid> = match origin {
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            SnapshotOrigin::Workspace {
+                id,
+                manifest: captured,
+            } => {
+                if manifest.id != captured {
+                    return Err(stale(
+                        "Project composition changed since writable workspace provisioning",
+                    ));
+                }
+                Some(id)
+            }
+            _ => None,
+        };
         let revert_of = match origin {
             SnapshotOrigin::Revert {
                 target,
@@ -621,6 +662,30 @@ impl Project {
         if let SnapshotOrigin::ChangeSet(id, selection) = origin {
             crate::change_sets::associate(&tx, id, selection, expected, op)?;
         }
+        if let Some(workspace) = workspace_origin {
+            let Some(base) = expected else {
+                return Err(invalid(
+                    "a workspace proposal needs its exact published base",
+                ));
+            };
+            if !crate::project_writable_workspace::still_registered(&tx, workspace, base)? {
+                return Err(stale(
+                    "writable workspace registration changed during Snapshot preparation",
+                ));
+            }
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS snapshot_workspace_sources(
+                    operation TEXT PRIMARY KEY REFERENCES snapshot_intents(operation),
+                    workspace TEXT NOT NULL CHECK(length(workspace)=36)
+                ) WITHOUT ROWID, STRICT;",
+            )
+            .map_err(sql_error)?;
+            tx.execute(
+                "INSERT INTO snapshot_workspace_sources VALUES(?1,?2)",
+                params![op.to_string(), workspace.to_string()],
+            )
+            .map_err(sql_error)?;
+        }
         if let Some(target) = revert_of {
             tx.execute_batch(
                 "CREATE TABLE IF NOT EXISTS snapshot_reverts(
@@ -643,6 +708,7 @@ impl Project {
             phase: SnapshotPhase::Prepared,
             snapshot,
             revert_of,
+            workspace_origin,
         })
     }
 
@@ -745,6 +811,7 @@ impl Project {
             || durable.reference != intent.reference
             || durable.expected != intent.expected
             || durable.revert_of != intent.revert_of
+            || durable.workspace_origin != intent.workspace_origin
             || load_current(&tx)?.id != intent.snapshot.manifest
             || read_ref(&tx, &intent.reference)? != intent.expected
         {
@@ -1083,6 +1150,28 @@ fn read_intent(c: &Connection, operation: Uuid) -> io::Result<Option<SnapshotInt
             ));
         }
     }
+    let has_workspace: bool = c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='snapshot_workspace_sources' AND type='table')",
+        [], |r| r.get(0),
+    ).map_err(sql_error)?;
+    let workspace_origin = if has_workspace {
+        c.query_row(
+            "SELECT workspace FROM snapshot_workspace_sources WHERE operation=?1",
+            [operation.to_string()],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()
+        .map_err(sql_error)?
+        .map(|value| value.parse::<Uuid>().map_err(io::Error::other))
+        .transpose()?
+    } else {
+        None
+    };
+    if workspace_origin
+        .is_some_and(|workspace| workspace.is_nil() || expected.is_none() || revert_of.is_some())
+    {
+        return Err(invalid("invalid writable workspace Snapshot provenance"));
+    }
     Ok(Some(SnapshotIntent {
         operation,
         reference: reference.parse().map_err(io::Error::other)?,
@@ -1090,6 +1179,7 @@ fn read_intent(c: &Connection, operation: Uuid) -> io::Result<Option<SnapshotInt
         phase,
         snapshot,
         revert_of,
+        workspace_origin,
     }))
 }
 

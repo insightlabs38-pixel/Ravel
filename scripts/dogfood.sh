@@ -217,6 +217,17 @@ case "$(uname -s)" in
         review_status="$("$binary" --json --at "$project" project workspace status review)"
         [[ "$(json_path components.0.checkout <<<"$review_status")" == */local-review/app ]]
         test "$(json_path components.0.paths.0.path <<<"$review_status")" = page
+        "$binary" --at "$home/local-review/app" add page >/dev/null
+        "$binary" --at "$home/local-review/app" commit -m 'Independent review change' --author-name 'Example User' --author-email 'example@example.test' >/dev/null
+        isolated_intent="$("$binary" --json --at "$project" project workspace propose review --expect "$snapshot")"
+        test "$(json_path intent.expected <<<"$isolated_intent")" = "$snapshot"
+        test "$(json_path intent.phase <<<"$isolated_intent")" = prepared
+        isolated_operation="$(json_path intent.operation <<<"$isolated_intent")"
+        if "$binary" --at "$project" project snapshot resume "$isolated_operation" >"$home/refusal" 2>&1; then
+            printf '%s\n' 'Isolated workspace proposal bypassed required CI evidence.' >&2
+            exit 1
+        fi
+        "$binary" --at "$project" project snapshot abort "$isolated_operation" >/dev/null
         ;;
 esac
 "$binary" --at "$project" project bundle-delta-live "$home/base.ravel" --into "$home/target.delta" >/dev/null

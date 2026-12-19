@@ -46,6 +46,15 @@ pub(super) enum WorkspaceCommand {
     ResumeProvision {
         name: String,
     },
+    /// Prepare a Snapshot from exact committed independent checkout heads.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    Propose {
+        name: String,
+        #[arg(long = "ref", default_value = "main")]
+        reference: ravel::refs::BranchName,
+        #[arg(long)]
+        expect: ObjectId,
+    },
     /// Write exact pinned component trees into a fresh directory.
     Materialize {
         name: Option<String>,
@@ -70,6 +79,16 @@ pub(super) fn run(
         }
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         WorkspaceCommand::ResumeProvision { name } => writable(cli, out, p.resume_workspace(name)?),
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        WorkspaceCommand::Propose {
+            name,
+            reference,
+            expect,
+        } => crate::cli_snapshot::output_intent(
+            cli,
+            out,
+            &p.propose_workspace(name, reference, *expect)?,
+        ),
         WorkspaceCommand::Create { name, from } => one(cli, out, &p.create_workspace(name, from)?),
         WorkspaceCommand::Open { name } => one(cli, out, &p.select_workspace(name)?),
         WorkspaceCommand::Repin { name, expect, from } => {

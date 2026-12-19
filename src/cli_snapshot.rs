@@ -443,7 +443,7 @@ fn show_published(
     }
 }
 
-fn output_intent(
+pub(super) fn output_intent(
     cli: &crate::Cli,
     out: &mut impl Write,
     intent: &SnapshotIntent,
@@ -462,14 +462,21 @@ fn output_intent(
         if let Some(earlier) = intent.revert_of {
             writeln!(out, "Restores exact component pins from {earlier}")?;
         }
+        if let Some(workspace) = intent.workspace_origin {
+            writeln!(out, "Captured from independent workspace {workspace}")?;
+        }
         Ok(())
     }
 }
 fn intent_json(intent: &SnapshotIntent) -> Value {
-    json!({"operation":intent.operation,"reference":intent.reference.as_str(),
+    let mut result = json!({"operation":intent.operation,"reference":intent.reference.as_str(),
        "phase":match intent.phase {SnapshotPhase::Prepared=>"prepared",SnapshotPhase::Published=>"published",SnapshotPhase::Aborted=>"aborted"},
        "expected":intent.expected.map(|id|id.to_string()),"revert_of":intent.revert_of.map(|id|id.to_string()),
-       "snapshot":snapshot_json(&intent.snapshot)})
+       "snapshot":snapshot_json(&intent.snapshot)});
+    if let Some(workspace) = intent.workspace_origin {
+        result["workspace_origin"] = json!(workspace);
+    }
+    result
 }
 fn snapshot_json(value: &Snapshot) -> Value {
     let pins: Vec<_> = value
