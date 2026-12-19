@@ -13,7 +13,7 @@ use crate::{
 };
 use serde::Serialize;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     io,
 };
 use uuid::Uuid;
@@ -419,8 +419,42 @@ pub(crate) fn walk_with_blob_check(
 pub(crate) fn walk_in_pool(
     pool: &crate::pool::LoosePool,
     roots: Vec<(Kind, ObjectId)>,
+    visit: impl FnMut(Kind, ObjectId) -> io::Result<()>,
+    check_blob: impl FnMut(ObjectId) -> io::Result<()>,
+) -> io::Result<VerifiedObjects> {
+    walk_in_pool_checked(pool, roots, visit, check_blob, |_, _| Ok(()))
+}
+
+/// A Project pin's tree is checked when the verified Commit is first decoded,
+/// whether reached directly or through another pinned Commit's ancestry.
+pub(crate) fn walk_project_pins(
+    repo: &Repository,
+    pins: &BTreeMap<ObjectId, ObjectId>,
+    deep: bool,
+) -> io::Result<VerifiedObjects> {
+    walk_in_pool_checked(
+        repo.pool(),
+        pins.keys().map(|&id| (Kind::Commit, id)).collect(),
+        |_, _| Ok(()),
+        |id| repo.check_verified_blob(deep, id),
+        |id, tree| {
+            if pins.get(&id).is_some_and(|&pinned| pinned != tree) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("Project Snapshot pin does not match native commit {id}'s tree"),
+                ));
+            }
+            Ok(())
+        },
+    )
+}
+
+fn walk_in_pool_checked(
+    pool: &crate::pool::LoosePool,
+    roots: Vec<(Kind, ObjectId)>,
     mut visit: impl FnMut(Kind, ObjectId) -> io::Result<()>,
     mut check_blob: impl FnMut(ObjectId) -> io::Result<()>,
+    mut check_commit_tree: impl FnMut(ObjectId, ObjectId) -> io::Result<()>,
 ) -> io::Result<VerifiedObjects> {
     struct TreeFinish {
         after: usize,
@@ -489,6 +523,7 @@ pub(crate) fn walk_in_pool(
             .map_err(|err| with_object(err, kind, id))?
         {
             MetadataObject::Commit(commit) => {
+                check_commit_tree(id, commit.root)?;
                 count.commits += 1;
                 if pending.len() + commit.parents.len() + 1 > OBJECT_BUDGET {
                     return Err(walk_budget("verification queue exceeds budget"));
@@ -665,6 +700,57 @@ mod frontier_tests {
         pool::LoosePool,
     };
     use std::{fs, path::Path, time::Instant};
+
+    #[test]
+    fn project_walk_checks_pinned_ancestor_on_first_visit() {
+        let fixture = tempfile::tempdir().unwrap();
+        let repo = Repository::initialize(fixture.path()).unwrap();
+        let pool = repo.pool();
+        let body = b"pinned bytes";
+        let blob = pool.put_blob(body.as_slice(), body.len() as u64).unwrap();
+        let tree = pool
+            .put_metadata(&MetadataObject::Tree(vec![TreeEntry {
+                name: b"tracked".to_vec(),
+                mode: Mode::File,
+                child: blob,
+            }]))
+            .unwrap();
+        let empty = pool
+            .put_metadata(&MetadataObject::Tree(Vec::new()))
+            .unwrap();
+        let who = Identity {
+            name: b"Fixture".to_vec(),
+            email: b"fixture@example.test".to_vec(),
+            seconds: 1,
+            offset_minutes: 0,
+        };
+        let commit = |root, parents, message| {
+            pool.put_metadata(&MetadataObject::Commit(crate::format::Commit {
+                root,
+                parents,
+                author: who.clone(),
+                committer: who.clone(),
+                message,
+            }))
+            .unwrap()
+        };
+        let ancestor = commit(tree, vec![], b"parent".to_vec());
+        // Roots are pushed in sorted order. Require the child to be popped first
+        // so that the other pinned Commit is first decoded as an ancestor.
+        let child = (0..1024)
+            .map(|n| commit(empty, vec![ancestor], format!("child {n}").into_bytes()))
+            .find(|&id| id > ancestor)
+            .unwrap();
+        for deep in [false, true] {
+            let pins = BTreeMap::from([(ancestor, tree), (child, empty)]);
+            let counts = walk_project_pins(&repo, &pins, deep).unwrap();
+            assert_eq!((counts.commits, counts.trees, counts.blobs), (2, 2, 1));
+            let wrong = BTreeMap::from([(ancestor, empty), (child, empty)]);
+            let error = walk_project_pins(&repo, &wrong, deep).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+            assert!(error.to_string().contains(&ancestor.to_string()));
+        }
+    }
 
     fn nest(pool: &LoosePool, child: ObjectId) -> ObjectId {
         pool.put_metadata(&MetadataObject::Tree(vec![TreeEntry {

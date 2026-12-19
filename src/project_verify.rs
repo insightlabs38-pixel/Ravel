@@ -1,13 +1,11 @@
 //! Bounded diagnostics over a selected, immutable Project Snapshot ancestry.
 use crate::{
-    format::Kind,
-    history::load_commit,
     object::ObjectId,
     project::Project,
     repository::{Repository, sql_error},
     snapshot_identity::{Pin, Snapshot},
     snapshots::{SnapshotSelector, bound_repository},
-    verify::{VerifiedObjects, walk},
+    verify::{VerifiedObjects, walk_project_pins},
 };
 use serde::Serialize;
 use std::{
@@ -143,16 +141,7 @@ impl Project {
         let mut objects = VerifiedObjects::default();
         for native in repos.values() {
             native.repo.verify_project_pin_rows(project, &native.pins)?;
-            for (&id, &tree) in &native.roots {
-                if load_commit(&native.repo, id)?.root != tree {
-                    return invalid("Project Snapshot pin does not match its native commit tree");
-                }
-            }
-            let checked = walk(
-                &native.repo,
-                native.roots.keys().map(|id| (Kind::Commit, *id)).collect(),
-                deep,
-            )?;
+            let checked = walk_project_pins(&native.repo, &native.roots, deep)?;
             objects.commits += checked.commits;
             objects.trees += checked.trees;
             objects.blobs += checked.blobs;
