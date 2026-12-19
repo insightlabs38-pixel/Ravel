@@ -521,7 +521,15 @@ impl S3Remote {
                 }
             }
         }
-        let (version, written) = match self.compare_project_bytes(&key, &data).await? {
+        let (version, written) = match self
+            .transport
+            .compare_exact(
+                &key,
+                &data,
+                "S3 Project object differs from its local verified bytes",
+            )
+            .await?
+        {
             Some(version) => (version, false),
             None if previous.is_some() => {
                 return Err(invalid("prior S3 Project object is missing"));
@@ -541,7 +549,12 @@ impl S3Remote {
                     Err(error) => return Err(error),
                 };
                 let readback = self
-                    .compare_project_bytes(&key, local.as_ref())
+                    .transport
+                    .compare_exact(
+                        &key,
+                        local.as_ref(),
+                        "S3 Project object differs from its local verified bytes",
+                    )
                     .await?
                     .ok_or_else(|| {
                         missing("S3 Project object disappeared before exact readback")
@@ -567,17 +580,6 @@ impl S3Remote {
                 Confirmation::ComparedBytes
             },
         ))
-    }
-
-    async fn compare_project_bytes(
-        &self,
-        key: &Key,
-        expected: &[u8],
-    ) -> io::Result<Option<UpdateVersion>> {
-        let Some(response) = self.transport.start_get(key).await? else {
-            return Ok(None);
-        };
-        compare_project_response(response, expected).await.map(Some)
     }
 
     pub(super) fn part_key(&self, id: ObjectId) -> io::Result<Key> {
@@ -1229,42 +1231,6 @@ fn checked_metadata(kind: Kind, data: &[u8]) -> io::Result<MetadataObject> {
     Ok(object)
 }
 
-// Compare against the retained verified local bytes exactly, without building
-// a second remote body. Only EOF with the complete expected range is accepted.
-async fn compare_project_response(
-    response: GetResult,
-    mut expected: &[u8],
-) -> io::Result<UpdateVersion> {
-    if response.meta.size != expected.len() as u64 || response.range != (0..response.meta.size) {
-        return Err(invalid(
-            "S3 Project response differs from its full expected length",
-        ));
-    }
-    let version = UpdateVersion {
-        e_tag: response.meta.e_tag.clone(),
-        version: response.meta.version.clone(),
-    };
-    let mut stream = response.into_stream();
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(provider)?;
-        let Some((local, suffix)) = expected.split_at_checked(chunk.len()) else {
-            return Err(invalid(
-                "S3 Project response exceeds its declared byte length",
-            ));
-        };
-        if local != chunk.as_ref() {
-            return Err(invalid(
-                "S3 Project object differs from its local verified bytes",
-            ));
-        }
-        expected = suffix;
-    }
-    if !expected.is_empty() {
-        return Err(invalid("S3 Project response is shorter than declared"));
-    }
-    Ok(version)
-}
-
 pub(super) struct PartWriter<F> {
     data: Vec<u8>,
     push: F,
@@ -1322,7 +1288,11 @@ mod tests {
             .build()
             .unwrap();
         let run = |response, expected: &[u8]| {
-            runtime.block_on(compare_project_response(response, expected))
+            runtime.block_on(Transport::compare_exact_response(
+                response,
+                expected,
+                "S3 Project object differs from its local verified bytes",
+            ))
         };
         let exact = run(
             response(4, 0..4, vec![b"ab".to_vec(), vec![], b"cd".to_vec()]),

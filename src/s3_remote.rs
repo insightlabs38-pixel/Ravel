@@ -395,33 +395,101 @@ impl Transport {
             .map_err(provider)
     }
 
+    async fn compare_exact(
+        &self,
+        key: &Key,
+        expected: &[u8],
+        mismatch: &'static str,
+    ) -> io::Result<Option<UpdateVersion>> {
+        let Some(response) = self.start_get(key).await? else {
+            return Ok(None);
+        };
+        Self::compare_exact_response(response, expected, mismatch)
+            .await
+            .map(Some)
+    }
+
+    // Require the whole exact entity without retaining a second network body.
+    async fn compare_exact_response(
+        response: GetResult,
+        mut expected: &[u8],
+        mismatch: &'static str,
+    ) -> io::Result<UpdateVersion> {
+        if response.meta.size != expected.len() as u64 || response.range != (0..response.meta.size)
+        {
+            return Err(invalid("S3 response differs from its full expected length"));
+        }
+        let version = UpdateVersion {
+            e_tag: response.meta.e_tag.clone(),
+            version: response.meta.version.clone(),
+        };
+        let mut stream = response.into_stream();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(provider)?;
+            let Some((local, suffix)) = expected.split_at_checked(chunk.len()) else {
+                return Err(invalid("S3 response exceeds its declared byte length"));
+            };
+            if local != chunk.as_ref() {
+                return Err(invalid(mismatch));
+            }
+            expected = suffix;
+        }
+        if !expected.is_empty() {
+            return Err(invalid("S3 response is shorter than declared"));
+        }
+        Ok(version)
+    }
+
+    async fn confirm_immutable_bytes(
+        &self,
+        key: Key,
+        value: Vec<u8>,
+        reconcile: bool,
+    ) -> io::Result<(usize, u64)> {
+        let length = value.len() as u64;
+        let old = self
+            .compare_exact(
+                &key,
+                &value,
+                "existing S3 immutable object does not match the local content identity",
+            )
+            .await?;
+        if old.is_some() {
+            return Ok((0, 0));
+        }
+        if reconcile {
+            return Err(invalid("S3 head references a missing object"));
+        }
+        let payload = object_store::PutPayload::from(value);
+        let [local] = payload.as_ref() else {
+            return Err(invalid("local S3 upload is not a single byte buffer"));
+        };
+        let written = match self.put_async(&key, payload.clone(), PutMode::Create).await {
+            Ok(()) => (1, length),
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => (0, 0),
+            Err(error) => return Err(error),
+        };
+        self.compare_exact(
+            &key,
+            local.as_ref(),
+            "S3 immutable object did not round-trip exactly",
+        )
+        .await?
+        .ok_or_else(|| invalid("S3 immutable object could not be confirmed"))?;
+        Ok(written)
+    }
+
     fn confirm_batch(
         &self,
         batch: Vec<(Key, Vec<u8>)>,
         reconcile: bool,
     ) -> io::Result<(usize, u64)> {
-        let outcomes = self.runtime.block_on(futures_util::future::join_all(
-            batch.into_iter().map(|(key, value)| async move {
-                let limit = value.len();
-                match self.get_async(&key, limit).await? {
-                    Some(data) if data.bytes == value => return Ok((0, 0)),
-                    Some(_) => return Err(invalid("existing S3 immutable object does not match the local content identity")),
-                    None if reconcile => return Err(invalid("S3 head references a missing object")),
-                    None => {}
-                }
-                let transferred = match self.put_async(&key, value.clone(), PutMode::Create).await {
-                    Ok(()) => (1, limit as u64),
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => (0, 0),
-                    Err(e) => return Err(e),
-                };
-                let uploaded = self.get_async(&key, limit).await?
-                    .ok_or_else(|| invalid("S3 immutable object could not be confirmed"))?;
-                if uploaded.bytes != value {
-                    return Err(invalid("S3 immutable object did not round-trip exactly"));
-                }
-                Ok(transferred)
-            })
-        ));
+        let planned = batch
+            .into_iter()
+            .map(|(key, value)| self.confirm_immutable_bytes(key, value, reconcile));
+        let outcomes = self
+            .runtime
+            .block_on(futures_util::future::join_all(planned));
         let (mut objects, mut bytes) = (0, 0);
         for outcome in outcomes {
             let (written, length) = outcome?;
