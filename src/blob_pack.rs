@@ -12,11 +12,14 @@ use std::{
     fs::File,
     io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write},
     path::Path,
+    sync::Arc,
 };
 use tempfile::NamedTempFile;
 
 mod codec;
+mod live;
 mod streaming;
+pub(crate) use live::LivePack;
 pub(crate) use streaming::StreamingPack;
 
 pub use codec::PackEncoding;
@@ -49,7 +52,7 @@ struct Entry {
 /// An explicitly opened physical pack. Lookup verifies the selected Blob's logical identity.
 pub struct BlobPack {
     file: BufReader<File>,
-    entries: Vec<Entry>,
+    entries: Arc<Vec<Entry>>,
     data_end: u64,
     encoding: PackEncoding,
     payload: Vec<u8>,
@@ -223,7 +226,7 @@ impl BlobPack {
         }
         Ok(Self {
             file,
-            entries,
+            entries: Arc::new(entries),
             data_end,
             encoding,
             payload: Vec::new(),
@@ -273,7 +276,7 @@ impl BlobPack {
         }
         Ok(Self {
             file,
-            entries,
+            entries: Arc::new(entries),
             data_end: offset,
             encoding,
             payload,
@@ -309,7 +312,9 @@ impl BlobPack {
 
     pub(crate) fn into_ids(self) -> impl Iterator<Item = ObjectId> {
         let Self { entries, .. } = self;
-        entries.into_iter().map(|entry| entry.id)
+        Arc::unwrap_or_clone(entries)
+            .into_iter()
+            .map(|entry| entry.id)
     }
 
     pub(crate) fn physical_len(&self) -> io::Result<u64> {

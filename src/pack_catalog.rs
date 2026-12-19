@@ -1,6 +1,6 @@
 //! An explicit immutable Blob catalog. Packs are installed before index publication.
 use crate::{
-    blob_pack::{BlobPack, StreamingPack, open_pack_file},
+    blob_pack::{BlobPack, LivePack, StreamingPack, open_pack_file},
     object::ObjectId,
     repository::{database, sql_error},
 };
@@ -49,7 +49,7 @@ pub struct Attachment {
     pub new_pack: bool,
 }
 
-type Reader = Arc<Mutex<BlobPack>>;
+type Reader = Arc<LivePack>;
 
 #[derive(Default)]
 pub(crate) struct Catalog {
@@ -335,7 +335,7 @@ impl Catalog {
         if opened.physical_len()? != bytes || opened.len() != count {
             return invalid("catalog pack does not match committed record");
         }
-        let reader = Arc::new(Mutex::new(opened));
+        let reader = Arc::new(LivePack::new(opened));
         let mut cache = self
             .state
             .lock()
@@ -489,7 +489,7 @@ mod tests {
             let opened = cold_open.join().unwrap();
             assert!(Arc::ptr_eq(&opened, &second.join().unwrap()));
             let mut actual = Vec::new();
-            opened.lock().unwrap().copy_blob(cold, &mut actual).unwrap();
+            opened.copy_blob(cold, &mut actual).unwrap();
             assert_eq!(actual, b"cold bytes");
         });
     }
@@ -572,7 +572,7 @@ mod tests {
                                     let id = ids[1 + i % (ids.len() - 1)];
                                     let reader = locate(id);
                                     let mut actual = Vec::new();
-                                    reader.lock().unwrap().copy_blob(id, &mut actual).unwrap();
+                                    reader.copy_blob(id, &mut actual).unwrap();
                                     assert_eq!(actual.len(), 24);
                                     assert_eq!(usize::from(actual[0]), 1 + i % (ids.len() - 1));
                                 }
@@ -675,7 +675,7 @@ mod tests {
             .unwrap()
             .unwrap();
         let mut bytes = Vec::new();
-        reader.lock().unwrap().copy_blob(blob, &mut bytes).unwrap();
+        reader.copy_blob(blob, &mut bytes).unwrap();
         assert_eq!(bytes, body);
     }
 

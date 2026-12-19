@@ -188,13 +188,10 @@ impl LoosePool {
         &self,
         id: ObjectId,
         missing: io::Error,
-        action: impl FnOnce(&mut crate::blob_pack::BlobPack) -> io::Result<T>,
+        action: impl FnOnce(&crate::blob_pack::LivePack) -> io::Result<T>,
     ) -> io::Result<T> {
         let reader = self.catalog.lookup(self.root(), id)?.ok_or(missing)?;
-        let mut reader = reader
-            .lock()
-            .map_err(|_| io::Error::other("Blob pack reader lock poisoned"))?;
-        action(&mut reader).map_err(pack_catalog::authority_error)
+        action(&reader).map_err(pack_catalog::authority_error)
     }
 
     pub(crate) fn record_population(&self) -> RecordPopulation<'_> {

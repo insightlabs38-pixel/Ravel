@@ -270,3 +270,7 @@ staged. [Source pairs](../../research/storage/PACKED_STAGE_EXT4_0.csv),
 [reproducer](../../../scripts/named-packed-holdout.py) (`--baseline-packed`).
 The [initial comparison](../../research/storage/PACKED_STAGE_INITIAL_EXT4.meta)
 retains its independent source and mixed receipts alongside the final data.
+
+For warm Unix live reads, bounded positional access can verify a
+different record while the regular reader is busy with the same pack.
+[Same-pack contention, exact checks, and controls](../../research/storage/PACK_SAME_FILE_CONTENTION.md).
