@@ -38,6 +38,14 @@ pub(super) enum RemoteCommand {
         #[arg(long, default_value = "main")]
         reference: BranchName,
     },
+    /// Describe exact Project component pins without copying any object bodies.
+    ProjectDescribe {
+        path: PathBuf,
+        #[arg(long)]
+        project: uuid::Uuid,
+        #[arg(long, default_value = "main")]
+        branch: BranchName,
+    },
     /// Restore one exact published component without transferring its siblings.
     ProjectCloneComponent {
         path: PathBuf,
@@ -154,6 +162,14 @@ pub(super) fn run(cli: &crate::Cli, c: &RemoteCommand) -> io::Result<()> {
         } => {
             json!({"schema":1,"project_transfer":LocalRemote::open(path)?.clone_project(*project,branch,into,reference)?})
         }
+        RemoteCommand::ProjectDescribe {
+            path,
+            project,
+            branch,
+        } => {
+            json!({"schema":1,"branch":branch.as_str(),
+                "inventory":LocalRemote::open(path)?.describe_project(*project,branch)?})
+        }
         RemoteCommand::ProjectCloneComponent {
             path,
             project,
@@ -234,6 +250,24 @@ pub(super) fn run(cli: &crate::Cli, c: &RemoteCommand) -> io::Result<()> {
             transfer["objects"],
             transfer["commit"].as_str().unwrap_or_default()
         )
+    } else if let Some(inventory) = result.get("inventory") {
+        writeln!(
+            out,
+            "Project {} branch {} at Snapshot {} (verified metadata only)",
+            inventory["project"].as_str().unwrap_or_default(),
+            result["branch"].as_str().unwrap_or_default(),
+            inventory["snapshot"].as_str().unwrap_or_default()
+        )?;
+        for row in inventory["components"].as_array().into_iter().flatten() {
+            writeln!(
+                out,
+                "{} {} {}",
+                row["name"].as_str().unwrap_or_default(),
+                row["mount"].as_str().unwrap_or_default(),
+                row["commit"].as_str().unwrap_or_default()
+            )?;
+        }
+        Ok(())
     } else if let Some(rows) = result["project_refs"].as_array() {
         for row in rows {
             writeln!(
@@ -309,6 +343,13 @@ enum S3Command {
         /// Save and reuse checked parts in this private, exact-pinned Unix directory.
         #[arg(long)]
         resume_dir: Option<PathBuf>,
+    },
+    /// Describe exact Project component pins without downloading any object bodies.
+    ProjectDescribe {
+        #[arg(long)]
+        project: uuid::Uuid,
+        #[arg(long, default_value = "main")]
+        branch: BranchName,
     },
     /// Restore one exact Project component without fetching sibling objects.
     ProjectCloneComponent {
@@ -423,6 +464,10 @@ fn s3(cli: &crate::Cli, args: &S3Args) -> io::Result<serde_json::Value> {
             } else {
                 json!({"schema":1,"project_transfer":remote.clone_project(*project,branch,into,reference)?})
             }
+        }
+        S3Command::ProjectDescribe { project, branch } => {
+            json!({"schema":1,"branch":branch.as_str(),
+                "inventory":remote.describe_project(*project,branch)?})
         }
         S3Command::ProjectCloneComponent {
             project,

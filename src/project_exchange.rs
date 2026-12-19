@@ -601,6 +601,91 @@ pub(crate) fn verify_project_bank_header(
     checked_bank_header(data, project, snapshot).map(|_| ())
 }
 
+/// Metadata verified from a published object-bank head; no component objects are read.
+#[derive(Debug, Serialize)]
+pub struct RemoteProjectInventory {
+    pub scope: &'static str,
+    pub project: Uuid,
+    pub snapshot: String,
+    pub content: String,
+    pub manifest: String,
+    pub components: Vec<RemoteProjectComponent>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct RemoteProjectComponent {
+    pub component: Uuid,
+    pub name: String,
+    pub mount: String,
+    pub repository: Uuid,
+    pub commit: String,
+    pub tree: String,
+    pub requires: Vec<String>,
+}
+
+pub(crate) fn inspect_banked_project(
+    header: &[u8],
+    project: Uuid,
+    snapshot: ObjectId,
+) -> io::Result<RemoteProjectInventory> {
+    let selection = checked_bank_header(header, project, snapshot)?;
+    let head = selection.head()?;
+    let manifest = selection
+        .manifests
+        .get(&head.manifest)
+        .ok_or_else(|| invalid("Project bank lacks its current manifest"))?;
+    let names: BTreeMap<_, _> = manifest
+        .manifest
+        .components
+        .iter()
+        .map(|row| (row.id, row.name.as_str()))
+        .collect();
+    let pins: BTreeMap<_, _> = head.pins.iter().map(|pin| (pin.component, pin)).collect();
+    let mut components = manifest
+        .manifest
+        .components
+        .iter()
+        .map(|row| {
+            let pin = pins
+                .get(&row.id)
+                .ok_or_else(|| invalid("Project bank component has no pin"))?;
+            if pin.repository != row.repository {
+                return Err(invalid(
+                    "Project bank component repository disagrees with pin",
+                ));
+            }
+            let mut requires = row
+                .requires
+                .iter()
+                .map(|id| {
+                    names.get(id).map(|name| (*name).to_owned()).ok_or_else(|| {
+                        invalid("Project bank component requires an absent component")
+                    })
+                })
+                .collect::<io::Result<Vec<_>>>()?;
+            requires.sort_unstable();
+            Ok(RemoteProjectComponent {
+                component: row.id,
+                name: row.name.clone(),
+                mount: row.mount.clone(),
+                repository: row.repository,
+                commit: pin.commit.to_string(),
+                tree: pin.tree.to_string(),
+                requires,
+            })
+        })
+        .collect::<io::Result<Vec<_>>>()?;
+    components.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+    Ok(RemoteProjectInventory {
+        scope: "verified_snapshot_metadata",
+        project,
+        snapshot: head.id.to_string(),
+        content: head.content.to_string(),
+        manifest: head.manifest.to_string(),
+        components,
+    })
+}
+
 /// Exact standalone projection of a component at one published Snapshot.
 #[derive(Debug, serde::Serialize)]
 pub struct ComponentProjection {

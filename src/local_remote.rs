@@ -238,6 +238,15 @@ impl LocalRemote {
         LocalProjectStore::open(&self.root).clone_to(project, branch, reference, into)
     }
 
+    /// Verify and describe the pinned metadata without opening the object pool.
+    pub fn describe_project(
+        &self,
+        project: uuid::Uuid,
+        branch: &BranchName,
+    ) -> io::Result<crate::project_exchange::RemoteProjectInventory> {
+        LocalProjectStore::open(&self.root).inspect(project, branch)
+    }
+
     pub fn project_refs(&self, project: uuid::Uuid) -> io::Result<Vec<LocalProjectRef>> {
         LocalProjectStore::open(&self.root).list(project)
     }

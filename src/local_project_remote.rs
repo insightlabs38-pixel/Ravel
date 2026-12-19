@@ -220,6 +220,15 @@ impl LocalProjectStore {
         }
     }
 
+    pub(crate) fn inspect(
+        &self,
+        project: Uuid,
+        branch: &BranchName,
+    ) -> io::Result<crate::project_exchange::RemoteProjectInventory> {
+        let (header, snapshot) = self.component_bank_header(project, branch, "Project describe")?;
+        crate::project_exchange::inspect_banked_project(&header, project, snapshot)
+    }
+
     pub(crate) fn clone_component(
         &self,
         project: Uuid,
@@ -365,7 +374,7 @@ impl LocalProjectStore {
                 "filesystem Project catalog is not an ordinary file",
             ));
         }
-        let db = database(&self.root, false)?;
+        let db = crate::repository::database_read_only(&self.root)?;
         if !matches!(schema(&db)?, 1 | 2) {
             return Err(invalid("unsupported filesystem Project remote schema"));
         }
@@ -599,6 +608,24 @@ mod tests {
             .push_project(&project, &SnapshotSelector::Id(selected), &main, None)
             .unwrap();
         assert!(full.object_bytes > unrelated.len() as u64);
+        let bank_path = remote_path.join(STORE).join("object-bank");
+        let bank_offline = remote_path.join("payloads-offline");
+        fs::rename(&bank_path, &bank_offline).unwrap();
+        let inventory = remote.describe_project(project_id, &main).unwrap();
+        assert_eq!(inventory.scope, "verified_snapshot_metadata");
+        assert_eq!(inventory.snapshot, selected.to_string());
+        assert_eq!(inventory.project, project_id);
+        assert_eq!(inventory.components.len(), 2);
+        assert_eq!(inventory.components[0].name, "app");
+        assert_eq!(inventory.components[0].mount, "app");
+        assert_eq!(inventory.components[0].repository, app_id);
+        assert_eq!(inventory.components[0].commit, exact.id.to_string());
+        assert_eq!(inventory.components[0].tree, exact.commit.root.to_string());
+        assert_eq!(inventory.components[1].name, "lib");
+        assert!(remote.describe_project(Uuid::new_v4(), &main).is_err());
+        let absent = "absent".parse().unwrap();
+        assert!(remote.describe_project(project_id, &absent).is_err());
+        fs::rename(bank_offline, bank_path).unwrap();
         let unknown = root.join("no-component");
         assert!(
             remote

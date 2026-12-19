@@ -10,3 +10,24 @@ A selected workspace pins an immutable Snapshot. Repeat `--component` with exact
 The receipt gives the full source Snapshot and source-content identity, then the exact subset of component IDs, mounts, pinned commits and exported file count. The subset is not a complete workspace, and the source-content identity is not a hash of the subset. This creates a fresh plain directory and does not change branches, read dirty component files, create a sparse live checkout, or fetch missing remote objects.
 
 For a single native repository, `ravel --json materialize COMMIT --into NEW_PATH --path lib --path README.md` exports exact files or directory subtrees while creating their required parent directories. It does not descend into omitted subtrees, and still refuses case/Unicode aliases at every traversed directory. Missing or repeated selections refuse before creating the destination. The receipt identifies the full source commit, not a new identity for the emitted subset. An omitted corrupt object does not block a verified subset, but the full export or a repository deep verify still detects it.
+
+### Inspect a remote Project before selecting content
+
+Use `ravel --json remote project-describe PATH --project UUID --branch NAME`,
+or place `project-describe` after the normal explicit `remote s3` options.
+The command checks the exact named-ref binding and canonical Project-bank
+metadata, then reports the frozen Snapshot, manifest, source-content
+identity, component names, mounts, independent repository IDs, exact
+Commit/Tree pins, and dependency names. It does not download or open
+component object bodies. The receipt scope is
+`verified_snapshot_metadata`, not a full object verification or a
+guarantee that a subsequent fetch will be available.
+
+The filesystem proof used a real 355-commit source and an unrelated
+9,924,645-byte asset. Both source repositories and the object bank were
+physically absent. A 1,408-byte metadata header still yielded both
+exact pins and their dependency. An absent branch and a changed header
+refused; restoring the original header restored the identical receipt.
+Legacy whole-archive refs still restore normally but must first be
+republished in object-bank form for inspection.
+[Receipt](../../research/exchange/PROJECT_BANK_DESCRIBE.json).

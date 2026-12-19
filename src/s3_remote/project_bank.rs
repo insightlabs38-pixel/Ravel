@@ -671,6 +671,28 @@ impl S3Remote {
         Ok((descriptor, raw.bytes.len()))
     }
 
+    /// Verify the exact Project head metadata without downloading component objects.
+    pub fn describe_project(
+        &self,
+        project: Uuid,
+        reference: &BranchName,
+    ) -> io::Result<crate::project_exchange::RemoteProjectInventory> {
+        let (head, _) = self
+            .read_project_ref(project, reference)?
+            .ok_or_else(|| missing("S3 Project ref does not exist"))?;
+        let snapshot = head.snapshot.parse().map_err(io::Error::other)?;
+        let bank = head.bank.ok_or_else(|| io::Error::new(
+            io::ErrorKind::Unsupported,
+            "Project describe requires an object-bank ref; republish the exact Snapshot to migrate its legacy archive",
+        ))?.parse().map_err(io::Error::other)?;
+        let (descriptor, _) = self.load_bank_descriptor(bank, project, snapshot)?;
+        crate::project_exchange::inspect_banked_project(
+            descriptor.header.as_bytes(),
+            project,
+            snapshot,
+        )
+    }
+
     /// Read only the selected paths of one exact published Project component.
     /// Returns selected object bytes and the separate authenticated descriptor bytes.
     pub fn export_project_paths(

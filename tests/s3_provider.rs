@@ -746,6 +746,38 @@ fn real_s3_component_projection_recovers_selected_small_or_segmented_repo() {
         fs::rename(&repo.info().root, temp.path().join(format!("offline-{i}"))).unwrap();
     }
 
+    let cli = std::process::Command::new(env!("CARGO_BIN_EXE_ravel"))
+        .args([
+            "--json",
+            "remote",
+            "s3",
+            "--endpoint",
+            &endpoint,
+            "--bucket",
+            &bucket,
+            "--prefix",
+            &prefix,
+            "project-describe",
+            "--project",
+            &project.info().id.to_string(),
+        ])
+        .output()
+        .unwrap();
+    assert!(cli.status.success(), "{cli:?}");
+    let described: serde_json::Value = serde_json::from_slice(&cli.stdout).unwrap();
+    assert_eq!(described["branch"], "main");
+    let inventory = &described["inventory"];
+    assert_eq!(inventory["scope"], "verified_snapshot_metadata");
+    assert_eq!(inventory["project"], project.info().id.to_string());
+    assert_eq!(inventory["snapshot"], snapshot.id.to_string());
+    assert_eq!(inventory["content"], snapshot.content.to_string());
+    assert_eq!(inventory["manifest"], snapshot.manifest.to_string());
+    assert_eq!(inventory["components"].as_array().unwrap().len(), 2);
+    assert_eq!(inventory["components"][0]["name"], "app");
+    assert_eq!(inventory["components"][0]["commit"], latest.to_string());
+    assert_eq!(inventory["components"][1]["name"], "assets");
+    assert_eq!(inventory["components"][1]["commit"], asset_tip.to_string());
+
     let began = Instant::now();
     let app_out = temp.path().join("application-only");
     let projected = remote
