@@ -361,6 +361,7 @@ impl Project {
         tx.commit().map_err(sql_error)?;
         #[cfg(unix)]
         crate::project_events::notify(&c, name);
+        crate::deployment_events::project_ref_committed(self, name);
         Ok(selected.id)
     }
 
@@ -837,6 +838,7 @@ impl Project {
         cut("after-publication", 0);
         #[cfg(unix)]
         crate::project_events::notify(&db, &intent.reference);
+        crate::deployment_events::project_ref_committed(self, &intent.reference);
         Ok(intent.snapshot)
     }
 
@@ -1009,7 +1011,7 @@ fn snapshot_selection_id(c: &Connection, value: &SnapshotSelector) -> io::Result
     }
 }
 
-fn read_ref(c: &Connection, name: &BranchName) -> io::Result<Option<ObjectId>> {
+pub(crate) fn read_ref(c: &Connection, name: &BranchName) -> io::Result<Option<ObjectId>> {
     if version(c)? < 2 {
         return Ok(None);
     }

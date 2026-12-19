@@ -12,6 +12,7 @@ const RECONCILE: Duration = Duration::from_secs(10);
 const LEASE_SECONDS: u64 = 120;
 
 pub(crate) struct Wake<'a> {
+    kind: Kind,
     store: &'a RunStore,
     name: &'a str,
     token: Uuid,
@@ -19,10 +20,34 @@ pub(crate) struct Wake<'a> {
     renewed: Instant,
 }
 
+#[derive(Clone, Copy)]
+enum Kind {
+    Standalone,
+    Project,
+}
+
+impl Kind {
+    fn names(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Standalone => ("deployment_listeners", "deployment_epochs"),
+            Self::Project => ("project_rollout_listeners", "project_rollout_epochs"),
+        }
+    }
+}
+
 impl<'a> Wake<'a> {
     pub(crate) fn register(store: &'a RunStore, name: &'a str) -> io::Result<Self> {
+        Self::register_kind(store, name, Kind::Standalone)
+    }
+
+    pub(crate) fn register_project(store: &'a RunStore, name: &'a str) -> io::Result<Self> {
+        Self::register_kind(store, name, Kind::Project)
+    }
+
+    fn register_kind(store: &'a RunStore, name: &'a str, kind: Kind) -> io::Result<Self> {
         let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
         let participant = Self {
+            kind,
             store,
             name,
             token: Uuid::new_v4(),
@@ -33,36 +58,16 @@ impl<'a> Wake<'a> {
         let tx = db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql_error)?;
-        if !has_table(&tx, "deployment_listeners")? {
-            deployment_follow::ensure_follow(&tx)?;
-            tx.execute_batch(
-                "CREATE TABLE IF NOT EXISTS deployment_epochs(
-                    name TEXT PRIMARY KEY REFERENCES deployments(name),
-                    epoch INTEGER NOT NULL CHECK(epoch>0)
-                ) WITHOUT ROWID, STRICT;
-                CREATE TABLE IF NOT EXISTS deployment_listeners(
-                    name TEXT PRIMARY KEY REFERENCES deployments(name),
-                    token BLOB NOT NULL CHECK(length(token)=16),
-                    port INTEGER NOT NULL CHECK(port BETWEEN 1 AND 65535),
-                    expires INTEGER NOT NULL
-                ) WITHOUT ROWID, STRICT;
-                CREATE INDEX IF NOT EXISTS deployment_follows_by_pipeline ON deployment_follows(pipeline);
-                CREATE TRIGGER IF NOT EXISTS deployment_desired_event
-                  AFTER UPDATE OF desired ON deployments WHEN OLD.desired IS NOT NEW.desired BEGIN
-                    INSERT INTO deployment_epochs(name,epoch) VALUES(NEW.name,1)
-                    ON CONFLICT(name) DO UPDATE SET epoch=epoch+1;
-                END;
-                CREATE TRIGGER IF NOT EXISTS deployment_success_event
-                  AFTER UPDATE OF state ON runs WHEN NEW.state='succeeded' AND OLD.state!='succeeded' BEGIN
-                    INSERT INTO deployment_epochs(name,epoch)
-                    SELECT name,1 FROM deployment_follows WHERE pipeline=NEW.pipeline
-                    ON CONFLICT(name) DO UPDATE SET epoch=epoch+1;
-                END;",
-            ).map_err(sql_error)?;
+        let (listeners, _) = kind.names();
+        if !has_table(&tx, listeners)? {
+            match kind {
+                Kind::Standalone => ensure_standalone(&tx)?,
+                Kind::Project => ensure_project(&tx)?,
+            }
         }
         tx.execute(
-            "INSERT INTO deployment_listeners(name,token,port,expires) VALUES(?1,?2,?3,?4)
-             ON CONFLICT(name) DO UPDATE SET token=excluded.token,port=excluded.port,expires=excluded.expires",
+            &format!("INSERT INTO {listeners}(name,token,port,expires) VALUES(?1,?2,?3,?4)
+             ON CONFLICT(name) DO UPDATE SET token=excluded.token,port=excluded.port,expires=excluded.expires"),
             params![name, participant.token.as_bytes().as_slice(), participant.socket.local_addr()?.port(), now()? + LEASE_SECONDS],
         ).map_err(sql_error)?;
         tx.commit().map_err(sql_error)?;
@@ -70,9 +75,10 @@ impl<'a> Wake<'a> {
     }
 
     pub(crate) fn epoch(&self, db: &Connection) -> io::Result<i64> {
+        let (_, epochs) = self.kind.names();
         Ok(db
             .query_row(
-                "SELECT epoch FROM deployment_epochs WHERE name=?1",
+                &format!("SELECT epoch FROM {epochs} WHERE name=?1"),
                 [self.name],
                 |row| row.get(0),
             )
@@ -83,8 +89,9 @@ impl<'a> Wake<'a> {
 
     pub(crate) fn wait(&mut self, db: &Connection, seen: Option<i64>) -> io::Result<()> {
         if self.renewed.elapsed().as_secs() >= LEASE_SECONDS / 3 {
+            let (listeners, _) = self.kind.names();
             db.execute(
-                "UPDATE deployment_listeners SET expires=?3 WHERE name=?1 AND token=?2",
+                &format!("UPDATE {listeners} SET expires=?3 WHERE name=?1 AND token=?2"),
                 params![
                     self.name,
                     self.token.as_bytes().as_slice(),
@@ -101,23 +108,23 @@ impl<'a> Wake<'a> {
                 return Ok(());
             }
         }
-        self.receive(RECONCILE)
+        self.receive(RECONCILE).map(|_| ())
     }
 
-    fn receive(&self, timeout: Duration) -> io::Result<()> {
+    pub(crate) fn receive(&self, timeout: Duration) -> io::Result<bool> {
         let deadline = Instant::now() + timeout;
         let mut payload = [0; 64];
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
-                return Ok(());
+                return Ok(false);
             }
             self.socket.set_read_timeout(Some(left))?;
             match self.socket.recv_from(&mut payload) {
                 Ok((length, sender))
                     if sender.ip().is_loopback() && &payload[..length] == self.token.as_bytes() =>
                 {
-                    return Ok(());
+                    return Ok(true);
                 }
                 Ok(_) => (),
                 Err(error)
@@ -126,7 +133,7 @@ impl<'a> Wake<'a> {
                         io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
                     ) =>
                 {
-                    return Ok(());
+                    return Ok(false);
                 }
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => (),
                 Err(error) => return Err(error),
@@ -150,17 +157,118 @@ impl<'a> Wake<'a> {
 impl Drop for Wake<'_> {
     fn drop(&mut self) {
         if let Ok(db) = self.store.connection() {
+            let (listeners, _) = self.kind.names();
             let _ = db.execute(
-                "DELETE FROM deployment_listeners WHERE name=?1 AND token=?2",
+                &format!("DELETE FROM {listeners} WHERE name=?1 AND token=?2"),
                 params![self.name, self.token.as_bytes().as_slice()],
             );
         }
     }
 }
 
+fn ensure_standalone(tx: &Connection) -> io::Result<()> {
+    deployment_follow::ensure_follow(tx)?;
+    tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS deployment_epochs(
+                    name TEXT PRIMARY KEY REFERENCES deployments(name),
+                    epoch INTEGER NOT NULL CHECK(epoch>0)
+                ) WITHOUT ROWID, STRICT;
+                CREATE TABLE IF NOT EXISTS deployment_listeners(
+                    name TEXT PRIMARY KEY REFERENCES deployments(name),
+                    token BLOB NOT NULL CHECK(length(token)=16),
+                    port INTEGER NOT NULL CHECK(port BETWEEN 1 AND 65535),
+                    expires INTEGER NOT NULL
+                ) WITHOUT ROWID, STRICT;
+                CREATE INDEX IF NOT EXISTS deployment_follows_by_pipeline ON deployment_follows(pipeline);
+                CREATE TRIGGER IF NOT EXISTS deployment_desired_event
+                  AFTER UPDATE OF desired ON deployments WHEN OLD.desired IS NOT NEW.desired BEGIN
+                    INSERT INTO deployment_epochs(name,epoch) VALUES(NEW.name,1)
+                    ON CONFLICT(name) DO UPDATE SET epoch=epoch+1;
+                END;
+                CREATE TRIGGER IF NOT EXISTS deployment_success_event
+                  AFTER UPDATE OF state ON runs WHEN NEW.state='succeeded' AND OLD.state!='succeeded' BEGIN
+                    INSERT INTO deployment_epochs(name,epoch)
+                    SELECT name,1 FROM deployment_follows WHERE pipeline=NEW.pipeline
+                    ON CONFLICT(name) DO UPDATE SET epoch=epoch+1;
+                END;",
+            ).map_err(sql_error)?;
+    Ok(())
+}
+
+fn ensure_project(tx: &Connection) -> io::Result<()> {
+    crate::project_follow::ensure_follow_table(tx)?;
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS project_rollout_epochs(
+            name TEXT PRIMARY KEY REFERENCES project_rollouts(name),
+            epoch INTEGER NOT NULL CHECK(epoch>0)
+        ) WITHOUT ROWID, STRICT;
+        CREATE TABLE IF NOT EXISTS project_rollout_listeners(
+            name TEXT PRIMARY KEY REFERENCES project_rollouts(name),
+            token BLOB NOT NULL CHECK(length(token)=16),
+            port INTEGER NOT NULL CHECK(port BETWEEN 1 AND 65535),
+            expires INTEGER NOT NULL
+        ) WITHOUT ROWID, STRICT;
+        CREATE INDEX IF NOT EXISTS rollout_follows_pipeline ON project_rollout_follows(pipeline);
+        CREATE INDEX IF NOT EXISTS rollout_follows_ref ON project_rollout_follows(reference);
+        CREATE TRIGGER IF NOT EXISTS rollout_desired_event
+          AFTER UPDATE OF desired ON project_rollouts WHEN OLD.desired IS NOT NEW.desired BEGIN
+            INSERT INTO project_rollout_epochs(name,epoch) VALUES(NEW.name,1)
+            ON CONFLICT(name) DO UPDATE SET epoch=epoch+1;
+        END;
+        CREATE TRIGGER IF NOT EXISTS rollout_success_event
+          AFTER UPDATE OF state ON runs WHEN NEW.state='succeeded' AND OLD.state!='succeeded' BEGIN
+            INSERT INTO project_rollout_epochs(name,epoch)
+            SELECT name,1 FROM project_rollout_follows WHERE pipeline=NEW.pipeline
+            ON CONFLICT(name) DO UPDATE SET epoch=epoch+1;
+        END;",
+    )
+    .map_err(sql_error)
+}
+
+pub(crate) fn project_epoch(c: &Connection, name: &str) -> io::Result<()> {
+    if has_table(c, "project_rollout_epochs")? {
+        c.execute(
+            "INSERT INTO project_rollout_epochs(name,epoch) VALUES(?1,1)
+                   ON CONFLICT(name) DO UPDATE SET epoch=epoch+1",
+            [name],
+        )
+        .map_err(sql_error)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn project_committed(db: &Connection, name: &str) {
+    let _ = notify(
+        db,
+        Kind::Project,
+        "SELECT token,port FROM project_rollout_listeners WHERE name=?1 AND expires>?2",
+        name,
+    );
+}
+
+pub(crate) fn project_ref_committed(
+    project: &crate::project::Project,
+    name: &crate::refs::BranchName,
+) {
+    let Ok(db) = project
+        .rollout_store(false)
+        .and_then(|store| store.connection())
+    else {
+        return;
+    };
+    let _ = notify(
+        &db,
+        Kind::Project,
+        "SELECT project_rollout_listeners.token,port FROM project_rollout_listeners
+         JOIN project_rollout_follows USING(name) WHERE reference=?1 AND expires>?2",
+        name.as_str(),
+    );
+}
+
 pub(crate) fn desired_committed(db: &Connection, name: &str) {
     let _ = notify(
         db,
+        Kind::Standalone,
         "SELECT token,port FROM deployment_listeners WHERE name=?1 AND expires>?2",
         name,
     );
@@ -168,16 +276,26 @@ pub(crate) fn desired_committed(db: &Connection, name: &str) {
 
 #[cfg(unix)]
 pub(crate) fn run_committed(db: &Connection, run: Uuid) {
+    let run = run.to_string();
     let _ = notify(
         db,
+        Kind::Standalone,
         "SELECT token,port FROM deployment_listeners JOIN deployment_follows USING(name)
          WHERE pipeline=(SELECT pipeline FROM runs WHERE id=?1 AND impact IS NULL) AND expires>?2",
-        &run.to_string(),
+        &run,
+    );
+    let _ = notify(
+        db,
+        Kind::Project,
+        "SELECT project_rollout_listeners.token,port FROM project_rollout_listeners
+         JOIN project_rollout_follows USING(name)
+         WHERE pipeline=(SELECT pipeline FROM runs WHERE id=?1 AND impact IS NULL) AND expires>?2",
+        &run,
     );
 }
 
-fn notify(db: &Connection, sql: &str, key: &str) -> io::Result<()> {
-    if !has_table(db, "deployment_listeners")? {
+fn notify(db: &Connection, kind: Kind, sql: &str, key: &str) -> io::Result<()> {
+    if !has_table(db, kind.names().0)? {
         return Ok(());
     }
     let mut statement = db.prepare(sql).map_err(sql_error)?;

@@ -177,8 +177,6 @@ fn latest_rollout_selects_exact_full_run_not_newer_cache_and_reuses_unchanged_pl
             .to_string(),
         start
     );
-    let third_run = run(third, false);
-
     struct Server(std::process::Child);
     impl Drop for Server {
         fn drop(&mut self) {
@@ -194,7 +192,25 @@ fn latest_rollout_selects_exact_full_run_not_newer_cache_and_reuses_unchanged_pl
             .spawn()
             .unwrap(),
     );
-    let deadline = Instant::now() + Duration::from_secs(9);
+    let ready = Instant::now() + Duration::from_secs(5);
+    while project
+        .rollout_status("site")
+        .unwrap()
+        .serving
+        .map(|id| id.to_string())
+        .as_deref()
+        != Some(start)
+    {
+        assert!(
+            Instant::now() < ready,
+            "supervisor did not verify the existing exact generation"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let third_run = run(third, false);
+    // The supervisor was already idle. The result must arrive over the
+    // committed Run event well before the ten-second reconciliation interval.
+    let deadline = Instant::now() + Duration::from_secs(3);
     let automatic = loop {
         let current = project.rollout_status("site").unwrap();
         if let Some(id) = current.desired.filter(|id| id.to_string() != start) {

@@ -170,51 +170,15 @@ impl RunStore {
             return Ok(());
         }
         listener.set_nonblocking(false)?;
-        let mut wake = crate::deployment_events::Wake::register(self, &startup.name)?;
-        let stop = wake.stop_notifier()?;
-        let stopped = AtomicBool::new(false);
-        let mut c = c;
+        let wake = crate::deployment_events::Wake::register(self, &startup.name)?;
         let initial = startup.serving.and_then(|id| {
             load_generation(self, &c, &startup.name, id)
                 .ok()
                 .map(|site| (id, Arc::new(site)))
         });
-        let live = RwLock::new(initial);
         let mut observed = None;
-        // Establish the first actual serving view before accepting any request.
-        // A publication made during this work gets a higher durable epoch.
-        let first_epoch = wake.epoch(&c)?;
-        self.reconcile_site(&mut c, &startup.name, &live, &mut observed)?;
-        thread::scope(|scope| {
-            let worker = scope.spawn(|| {
-                let mut seen = Some(first_epoch);
-                while !stopped.load(Ordering::Acquire) {
-                    if wake.wait(&c, seen).is_err() {
-                        thread::sleep(Duration::from_millis(100));
-                    }
-                    if stopped.load(Ordering::Acquire) {
-                        break;
-                    }
-                    // Capture the epoch *before* rebuilding; do not mark
-                    // concurrent changes as consumed using a post-load read.
-                    seen = wake.epoch(&c).ok();
-                    if self
-                        .reconcile_site(&mut c, &startup.name, &live, &mut observed)
-                        .is_err()
-                    {
-                        // On a transient runtime database failure, preserve the
-                        // last in-memory site and reconcile again on the fallback.
-                        seen = None;
-                    }
-                }
-            });
-            let result = serve(listener, requests, &live);
-            stopped.store(true, Ordering::Release);
-            stop();
-            worker
-                .join()
-                .map_err(|_| io::Error::other("deployment reconciler panicked"))?;
-            result
+        serve_supervised(wake, c, listener, requests, initial, |db, live| {
+            self.reconcile_site(db, &startup.name, live, &mut observed)
         })
     }
 
@@ -275,7 +239,52 @@ impl RunStore {
         )))
     }
 }
-type Serving = RwLock<Option<(Uuid, Arc<StaticSite>)>>;
+pub(crate) type Serving = RwLock<Option<(Uuid, Arc<StaticSite>)>>;
+
+/// Run the same blocking loopback listener and independent reconciler for
+/// both standalone static deployments and coherent Project rollouts.
+pub(crate) fn serve_supervised(
+    mut wake: crate::deployment_events::Wake<'_>,
+    mut c: Connection,
+    listener: std::net::TcpListener,
+    requests: Option<usize>,
+    initial: Option<(Uuid, Arc<StaticSite>)>,
+    mut reconcile: impl FnMut(&mut Connection, &Serving) -> io::Result<()> + Send,
+) -> io::Result<()> {
+    let stop = wake.stop_notifier()?;
+    let stopped = AtomicBool::new(false);
+    let live = RwLock::new(initial);
+    // Establish initial serving before accepting requests. Capture the epoch
+    // before reloading so concurrent publications always get a later pass.
+    let first_epoch = wake.epoch(&c)?;
+    reconcile(&mut c, &live)?;
+    thread::scope(|scope| {
+        let worker = scope.spawn(|| {
+            let mut seen = Some(first_epoch);
+            while !stopped.load(Ordering::Acquire) {
+                if wake.wait(&c, seen).is_err() {
+                    thread::sleep(Duration::from_millis(100));
+                }
+                if stopped.load(Ordering::Acquire) {
+                    break;
+                }
+                seen = wake.epoch(&c).ok();
+                if reconcile(&mut c, &live).is_err() {
+                    // Preserve the last healthy site on a transient database
+                    // failure; a wake or the external-change fallback retries.
+                    seen = None;
+                }
+            }
+        });
+        let result = serve(listener, requests, &live);
+        stopped.store(true, Ordering::Release);
+        stop();
+        worker
+            .join()
+            .map_err(|_| io::Error::other("deployment reconciler panicked"))?;
+        result
+    })
+}
 
 fn serve(
     listener: std::net::TcpListener,

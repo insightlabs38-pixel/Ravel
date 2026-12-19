@@ -12,10 +12,9 @@ use crate::{
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::Serialize;
 use std::{
-    io::{self, Write},
+    io,
     net::{Ipv4Addr, SocketAddr},
-    thread,
-    time::Duration,
+    sync::Arc,
 };
 use uuid::Uuid;
 
@@ -37,10 +36,10 @@ pub struct ProjectGeneration {
 }
 
 #[derive(Clone, Copy)]
-pub(crate) enum Promotion {
+pub(crate) enum Promotion<'a> {
     Manual,
     Latest,
-    Follow(crate::project_follow::Witness),
+    Follow(crate::project_follow::Witness<'a>),
 }
 
 impl Project {
@@ -140,7 +139,9 @@ impl Project {
         )
         .map_err(sql_error)?;
         let pending = status(&tx, name)?;
+        crate::deployment_events::project_epoch(&tx, &pending.name)?;
         tx.commit().map_err(sql_error)?;
+        crate::deployment_events::project_committed(&c, &pending.name);
         Ok(pending)
     }
 
@@ -213,7 +214,7 @@ impl Project {
         expected: Option<Uuid>,
         release: &str,
         evidence: &ReleaseEvidence,
-        promotion: Promotion,
+        promotion: Promotion<'_>,
     ) -> io::Result<ProjectGeneration> {
         let store = self.rollout_store(false)?;
         let mut db = store.connection()?;
@@ -229,6 +230,30 @@ impl Project {
         if encoded.len() > 64 << 10 {
             return invalid("Project rollout evidence exceeds 64 KiB");
         }
+        // Hold only the short final CAS under the Project authority lock.
+        // Source verification above stays outside both writer transactions.
+        // This serializes a ref advance with publication in the runtime DB.
+        let mut authority = if matches!(promotion, Promotion::Follow(_)) {
+            Some(self.connection()?)
+        } else {
+            None
+        };
+        let source_fence = if let (Some(db), Promotion::Follow(witness)) =
+            (&mut authority, promotion)
+        {
+            let fence = db
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(sql_error)?;
+            if crate::snapshots::read_ref(&fence, witness.reference)? != Some(witness.snapshot) {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "followed Project ref advanced before rollout",
+                ));
+            }
+            Some(fence)
+        } else {
+            None
+        };
         let tx = db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql_error)?;
@@ -258,6 +283,7 @@ impl Project {
                     crate::project_follow::mark_seen(&tx, &current.name, existing, witness)?;
                 }
                 tx.commit().map_err(sql_error)?;
+                drop(source_fence);
                 return Ok(ProjectGeneration {
                     id: existing,
                     release: release.into(),
@@ -286,6 +312,8 @@ impl Project {
             crate::project_follow::mark_seen(&tx, &current.name, id, witness)?;
         }
         tx.commit().map_err(sql_error)?;
+        drop(source_fence);
+        crate::deployment_events::project_committed(&db, &current.name);
         Ok(ProjectGeneration {
             id,
             release: release.into(),
@@ -303,77 +331,66 @@ impl Project {
             );
         }
         let socket = StaticSite::listen(SocketAddr::from((Ipv4Addr::LOCALHOST, initial.port)))?;
-        socket.set_nonblocking(true)?;
-        let mut live = initial.serving.and_then(|id| {
-            let (release, evidence) = generation(&c, name, id).ok()?;
+        if limit == Some(0) {
+            return Ok(());
+        }
+        let wake = crate::deployment_events::Wake::register_project(&store, &initial.name)?;
+        let live = initial.serving.and_then(|id| {
+            let (release, evidence) = generation(&c, &initial.name, id).ok()?;
             load(&store, self.info().id, &release, &evidence)
                 .ok()
-                .map(|site| (id, site))
+                .map(|site| (id, Arc::new(site)))
         });
         let mut tried: Option<(Option<Uuid>, bool)> = None;
-        let mut served = 0usize;
-        let mut checked = std::time::Instant::now() - Duration::from_secs(1);
-        let mut followed = checked;
         let mut follow_error = None;
-        while limit.is_none_or(|n| served < n) {
-            if followed.elapsed() >= Duration::from_secs(1) {
-                self.background_refresh_project_follow(&store, name, &mut follow_error);
-                followed = std::time::Instant::now();
+        crate::deployment::serve_supervised(wake, c, socket, limit, live, |db, live| {
+            self.background_refresh_project_follow(&store, &initial.name, &mut follow_error);
+            let current = status(db, &initial.name)?;
+            let desired = current.desired;
+            if tried.is_some_and(|(generation, failed)| {
+                generation == desired && (!failed || current.problem.is_some())
+            }) {
+                return Ok(());
             }
-            if checked.elapsed() >= Duration::from_millis(100) {
-                let current = status(&c, name)?;
-                let desired = current.desired;
-                if tried.is_none_or(|(generation, failed)| {
-                    generation != desired || (failed && current.problem.is_none())
-                }) {
-                    let next = desired
-                        .map(|id| {
-                            let (release, evidence) = generation(&c, name, id)?;
-                            load(&store, self.info().id, &release, &evidence).map(|site| (id, site))
-                        })
-                        .transpose();
-                    let (serving, problem) = match &next {
-                        Ok(next) => (next.as_ref().map(|(id, _)| id.to_string()), None),
-                        Err(error) => (
-                            live.as_ref().map(|(id, _)| id.to_string()),
-                            Some(error.to_string()),
-                        ),
-                    };
-                    // If a newer writer won during preflight, discard this candidate;
-                    // never expose only some mounts or mark a stale one as observed.
-                    let changed = c.execute(
-                        "UPDATE project_rollouts SET serving=?1,problem=?2 WHERE name=?3 AND desired IS ?4",
-                        params![serving,problem,name,desired.map(|id|id.to_string())],
-                    ).map_err(sql_error)?;
-                    if changed == 1 {
-                        let failed = next.is_err();
-                        if let Ok(next) = next {
-                            live = next;
-                        }
-                        tried = Some((desired, failed));
-                    }
+            let next = desired
+                .map(|id| {
+                    let (release, evidence) = generation(db, &initial.name, id)?;
+                    load(&store, self.info().id, &release, &evidence)
+                        .map(|site| (id, Arc::new(site)))
+                })
+                .transpose();
+            let mut serving = live
+                .write()
+                .map_err(|_| io::Error::other("serving state poisoned"))?;
+            let (observed, problem) = match &next {
+                Ok(next) => (next.as_ref().map(|(id, _)| id.to_string()), None),
+                Err(error) => (
+                    serving.as_ref().map(|(id, _)| id.to_string()),
+                    Some(error.to_string()),
+                ),
+            };
+            let changed = db
+                .execute(
+                    "UPDATE project_rollouts SET serving=?1,problem=?2
+                 WHERE name=?3 AND desired IS ?4 AND problem IS ?5",
+                    params![
+                        observed,
+                        problem,
+                        initial.name,
+                        desired.map(|id| id.to_string()),
+                        current.problem
+                    ],
+                )
+                .map_err(sql_error)?;
+            if changed == 1 {
+                let failed = next.is_err();
+                if let Ok(next) = next {
+                    *serving = next;
                 }
-                checked = std::time::Instant::now();
+                tried = Some((desired, failed));
             }
-            match socket.accept() {
-                Ok((mut client, _)) => {
-                    client.set_nonblocking(false)?;
-                    if let Some((_, site)) = &live {
-                        let _ = site.respond(&mut client);
-                    } else {
-                        let _ = client.set_write_timeout(Some(Duration::from_secs(1)));
-                        let _ = client.write_all(b"HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
-                    }
-                    served += 1;
-                }
-                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
-                    thread::sleep(Duration::from_millis(20))
-                }
-                Err(err) if err.kind() == io::ErrorKind::Interrupted => (),
-                Err(err) => return Err(err),
-            }
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
     #[cfg(all(feature = "backend", unix))]

@@ -46,7 +46,9 @@ impl Rule {
     }
 }
 #[derive(Clone, Copy)]
-pub(crate) struct Witness {
+pub(crate) struct Witness<'a> {
+    pub(crate) reference: &'a BranchName,
+    pub(crate) snapshot: ObjectId,
     token: Uuid,
     run: Uuid,
     previous: Option<Uuid>,
@@ -79,16 +81,12 @@ impl Project {
                 "Project rollout desired generation changed before arming follow",
             ));
         }
+        ensure_follow_table(&tx)?;
         tx.execute_batch(
-            "CREATE TABLE IF NOT EXISTS project_rollout_follows(
-                name TEXT PRIMARY KEY COLLATE NOCASE REFERENCES project_rollouts(name),
-                token TEXT NOT NULL UNIQUE, reference TEXT NOT NULL, pipeline BLOB NOT NULL CHECK(length(pipeline)=32),
-                specification TEXT NOT NULL CHECK(length(CAST(specification AS BLOB))<=65536),
-                expected TEXT REFERENCES project_generations(id), last_run TEXT REFERENCES runs(id), problem TEXT
-            ) WITHOUT ROWID, STRICT;
-            CREATE INDEX IF NOT EXISTS rollout_full_run_inputs
-              ON runs(history,content,pipeline) WHERE state='succeeded' AND impact IS NULL;",
-        ).map_err(sql_error)?;
+            "CREATE INDEX IF NOT EXISTS rollout_full_run_inputs
+             ON runs(history,content,pipeline) WHERE state='succeeded' AND impact IS NULL;",
+        )
+        .map_err(sql_error)?;
         tx.execute(
             "INSERT INTO project_rollout_follows VALUES(?1,?2,?3,?4,?5,?6,NULL,NULL)
              ON CONFLICT(name) DO UPDATE SET token=excluded.token,reference=excluded.reference,
@@ -107,7 +105,9 @@ impl Project {
         let installed = rule(&tx, &active.name)?
             .ok_or_else(|| invalid("Project rollout follow rule was not installed"))?
             .status(active.desired);
+        crate::deployment_events::project_epoch(&tx, &active.name)?;
         tx.commit().map_err(sql_error)?;
+        crate::deployment_events::project_committed(&c, &active.name);
         Ok(installed)
     }
 
@@ -132,11 +132,17 @@ impl Project {
         let removed = tx
             .execute(
                 "DELETE FROM project_rollout_follows WHERE name=?1",
-                [active.name],
+                [&active.name],
             )
             .map_err(sql_error)?
             == 1;
+        if removed {
+            crate::deployment_events::project_epoch(&tx, &active.name)?;
+        }
         tx.commit().map_err(sql_error)?;
+        if removed {
+            crate::deployment_events::project_committed(&c, &active.name);
+        }
         Ok(removed)
     }
 
@@ -194,6 +200,8 @@ impl Project {
             return Ok(());
         }
         let witness = Witness {
+            reference: &rule.reference,
+            snapshot: id,
             token: rule.token,
             run,
             previous: rule.last_run,
@@ -201,9 +209,6 @@ impl Project {
         let outcome = (|| {
             let spec = ReleaseSpec::parse(&rule.specification)?;
             let plan = self.release_plan(&selection, run, &spec)?;
-            if self.snapshot_ref(&rule.reference)? != Some(id) {
-                return Ok(());
-            }
             self.rollout_activate(
                 name,
                 rule.expected,
@@ -215,24 +220,29 @@ impl Project {
         })();
         if let Err(error) = outcome {
             // A concurrent operator, ref advance, or unfollow must not be counted as a failed candidate.
-            if error.kind() != io::ErrorKind::WouldBlock
-                && self.snapshot_ref(&rule.reference)? == Some(id)
-            {
+            if error.kind() != io::ErrorKind::WouldBlock {
                 let problem: String = error.to_string().chars().take(1024).collect();
-                c.execute(
-                    "UPDATE project_rollout_follows SET last_run=?1,problem=?2
-                     WHERE name=?3 AND token=?4 AND expected IS ?5 AND last_run IS ?6
-                       AND EXISTS(SELECT 1 FROM project_rollouts WHERE name=?3 AND desired IS ?5)",
-                    params![
-                        run.to_string(),
-                        problem,
-                        name,
-                        rule.token.to_string(),
-                        rule.expected.map(|id| id.to_string()),
-                        witness.previous.map(|id| id.to_string())
-                    ],
-                )
-                .map_err(sql_error)?;
+                let mut authority = self.connection()?;
+                let fence = authority
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .map_err(sql_error)?;
+                if crate::snapshots::read_ref(&fence, witness.reference)? == Some(witness.snapshot)
+                {
+                    c.execute(
+                        "UPDATE project_rollout_follows SET last_run=?1,problem=?2
+                         WHERE name=?3 AND token=?4 AND expected IS ?5 AND last_run IS ?6
+                           AND EXISTS(SELECT 1 FROM project_rollouts WHERE name=?3 AND desired IS ?5)",
+                        params![
+                            run.to_string(),
+                            problem,
+                            name,
+                            rule.token.to_string(),
+                            rule.expected.map(|id| id.to_string()),
+                            witness.previous.map(|id| id.to_string())
+                        ],
+                    )
+                    .map_err(sql_error)?;
+                }
             }
         }
         Ok(())
@@ -243,7 +253,7 @@ pub(crate) fn check_witness(
     c: &Connection,
     name: &str,
     expected: Option<Uuid>,
-    witness: Witness,
+    witness: Witness<'_>,
 ) -> io::Result<()> {
     if !rule(c, name)?.is_some_and(|rule| {
         rule.token == witness.token
@@ -261,7 +271,7 @@ pub(crate) fn mark_seen(
     c: &Connection,
     name: &str,
     desired: Uuid,
-    witness: Witness,
+    witness: Witness<'_>,
 ) -> io::Result<()> {
     if c.execute(
         "UPDATE project_rollout_follows SET expected=?1,last_run=?2,problem=NULL WHERE name=?3 AND token=?4",
@@ -270,6 +280,15 @@ pub(crate) fn mark_seen(
         return Err(stale("Project rollout follow rule disappeared before promotion"));
     }
     Ok(())
+}
+
+pub(crate) fn ensure_follow_table(db: &Connection) -> io::Result<()> {
+    db.execute_batch("CREATE TABLE IF NOT EXISTS project_rollout_follows(
+        name TEXT PRIMARY KEY COLLATE NOCASE REFERENCES project_rollouts(name),
+        token TEXT NOT NULL UNIQUE, reference TEXT NOT NULL, pipeline BLOB NOT NULL CHECK(length(pipeline)=32),
+        specification TEXT NOT NULL CHECK(length(CAST(specification AS BLOB))<=65536),
+        expected TEXT REFERENCES project_generations(id), last_run TEXT REFERENCES runs(id), problem TEXT
+    ) WITHOUT ROWID, STRICT;").map_err(sql_error)
 }
 
 fn rule(c: &Connection, name: &str) -> io::Result<Option<Rule>> {
@@ -329,4 +348,140 @@ fn stale(message: &'static str) -> io::Error {
 }
 fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message)
+}
+
+#[cfg(all(test, unix))]
+mod source_fence_tests {
+    use super::*;
+    use crate::{format::Identity, project::ComponentSpec, repository::Repository};
+    use std::{collections::BTreeMap, fs};
+
+    #[test]
+    fn stale_exact_ref_candidate_never_acquires_the_desired_slot() {
+        let root = tempfile::tempdir().unwrap();
+        let app = root.path().join("app");
+        let location = root.path().join("project");
+        fs::create_dir(&app).unwrap();
+        fs::create_dir(&location).unwrap();
+        let repository = Repository::initialize(&app).unwrap();
+        fs::write(app.join("pipeline.toml"), b"schema=1\nname='static'\n[[tasks]]\nname='page'\nargv=['/bin/sh','-c','printf stable > index.html']\noutputs=['index.html']\n").unwrap();
+        repository
+            .stage_files(vec!["pipeline.toml".parse().unwrap()])
+            .unwrap();
+        let main = "main".parse().unwrap();
+        repository
+            .commit_staged(
+                &main,
+                Identity {
+                    name: b"Fixture".to_vec(),
+                    email: b"fixture@example.test".to_vec(),
+                    seconds: 1,
+                    offset_minutes: 0,
+                },
+                b"site".to_vec(),
+            )
+            .unwrap();
+        let project = Project::initialize(&location, "fence").unwrap();
+        project
+            .add_component(
+                &repository,
+                ComponentSpec {
+                    name: "app".into(),
+                    mount: "app".into(),
+                    role: "source".into(),
+                    requires: vec![],
+                },
+            )
+            .unwrap();
+        let first = project
+            .prepare_snapshot(&main, None, &BTreeMap::new())
+            .unwrap();
+        let first = project.resume_snapshot(first.operation).unwrap();
+        let port = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        project
+            .rollout_init("site", port.local_addr().unwrap().port())
+            .unwrap();
+        let runtime = project.rollout_store(false).unwrap();
+        let path = "pipeline.toml".parse().unwrap();
+        let spec_text = "schema=1\nmigration='none'\n[[services]]\nname='web'\ntask='page'\n";
+        let spec = ReleaseSpec::parse(spec_text).unwrap();
+        let build = |id| {
+            let selector = SnapshotSelector::Id(id);
+            let plan = project.pipeline_plan(&selector, "app", &path).unwrap();
+            let run = runtime
+                .run_trusted_host(&plan, |dir| {
+                    project.materialize_snapshot(&selector, dir).map(|_| ())
+                })
+                .unwrap();
+            assert_eq!(run.state, "succeeded");
+            (
+                plan.pipeline,
+                project.release_plan(&selector, run.id, &spec).unwrap(),
+            )
+        };
+        let (pipeline, stale_plan) = build(first.id);
+        project
+            .follow_rollout("site", &main, pipeline, spec_text, None)
+            .unwrap();
+        let db = runtime.connection().unwrap();
+        let initial = rule(&db, "site").unwrap().unwrap();
+        let witness = Witness {
+            reference: &main,
+            snapshot: first.id,
+            token: initial.token,
+            run: stale_plan.evidence.run,
+            previous: None,
+        };
+        let wake = crate::deployment_events::Wake::register_project(&runtime, "site").unwrap();
+        project
+            .fork_snapshot(
+                &"unrelated".parse().unwrap(),
+                &SnapshotSelector::Id(first.id),
+            )
+            .unwrap();
+        assert!(!wake.receive(std::time::Duration::from_millis(30)).unwrap());
+        let next = project
+            .prepare_snapshot(&main, Some(first.id), &BTreeMap::new())
+            .unwrap();
+        let next = project.resume_snapshot(next.operation).unwrap();
+        assert!(wake.receive(std::time::Duration::from_secs(2)).unwrap());
+        assert_ne!(first.id, next.id);
+        assert_eq!(first.content, next.content);
+        let error = project
+            .rollout_activate(
+                "site",
+                None,
+                &stale_plan.id,
+                &stale_plan.evidence,
+                Promotion::Follow(witness),
+            )
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        assert!(project.rollout_status("site").unwrap().desired.is_none());
+        assert!(rule(&db, "site").unwrap().unwrap().last_run.is_none());
+
+        let (_, valid) = build(next.id);
+        let witness = Witness {
+            snapshot: next.id,
+            run: valid.evidence.run,
+            ..witness
+        };
+        let admitted = project
+            .rollout_activate(
+                "site",
+                None,
+                &valid.id,
+                &valid.evidence,
+                Promotion::Follow(witness),
+            )
+            .unwrap();
+        assert_eq!(
+            project.rollout_status("site").unwrap().desired,
+            Some(admitted.id)
+        );
+        assert_eq!(
+            rule(&db, "site").unwrap().unwrap().last_run,
+            Some(valid.evidence.run)
+        );
+    }
 }
