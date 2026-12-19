@@ -119,6 +119,9 @@ enum LocalCommand {
         /// Report paths hidden by the root .ravelignore, without walking ignored directories.
         #[arg(long, conflicts_with = "tracked_only")]
         ignored: bool,
+        /// Inspect only exact tracked paths or literal directory prefixes.
+        #[arg(long = "path", requires = "tracked_only")]
+        paths: Vec<ravel::path::RepoPath>,
     },
     /// Compare working, staged, or committed files.
     Diff {
@@ -589,7 +592,8 @@ fn main() -> ExitCode {
         Command::Local(LocalCommand::Status {
             tracked_only,
             ignored,
-        }) => status(&cli, *tracked_only, *ignored),
+            paths,
+        }) => status(&cli, *tracked_only, *ignored, paths),
     };
     let code = match cli.command {
         Command::Local(LocalCommand::Root) => "ROOT_DISCOVERY",
@@ -2041,9 +2045,16 @@ pub(crate) fn print_diff_rows(
     Ok(())
 }
 
-fn status(cli: &Cli, tracked_only: bool, show_ignored: bool) -> io::Result<()> {
+fn status(
+    cli: &Cli,
+    tracked_only: bool,
+    show_ignored: bool,
+    paths: &[ravel::path::RepoPath],
+) -> io::Result<()> {
     let repo = repository_at(cli)?;
-    let status = if show_ignored {
+    let status = if !paths.is_empty() {
+        repo.tracked_status_under(paths)?
+    } else if show_ignored {
         repo.workspace_status_including_ignored()?
     } else {
         repo.workspace_status(!tracked_only)?
@@ -2052,7 +2063,9 @@ fn status(cli: &Cli, tracked_only: bool, show_ignored: bool) -> io::Result<()> {
     if cli.json {
         writeln!(out, "{}", json!({"schema":1,"paths":status}))
     } else if status.is_empty() {
-        let summary = if tracked_only {
+        let summary = if !paths.is_empty() {
+            "no tracked changes in selected paths"
+        } else if tracked_only {
             "no tracked changes"
         } else {
             "working tree clean"

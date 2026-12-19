@@ -15,12 +15,37 @@ use cap_std::{
 };
 use serde::Serialize;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     io::{self, Read},
     path::Path,
 };
 
 const MAX_PATHS: usize = 1_000_000;
+
+struct PathScope(BTreeSet<RepoPath>);
+impl PathScope {
+    fn new(picks: &[RepoPath]) -> io::Result<Self> {
+        if !(1..=32).contains(&picks.len()) {
+            return invalid("tracked status needs 1–32 literal selected paths");
+        }
+        let mut selected = BTreeSet::new();
+        let mut sorted = picks.to_vec();
+        sorted.sort();
+        for path in sorted {
+            if !Self::covers(&selected, path.as_str()) {
+                selected.insert(path);
+            }
+        }
+        Ok(Self(selected))
+    }
+
+    fn covers(selected: &BTreeSet<RepoPath>, path: &str) -> bool {
+        selected.contains(path)
+            || path
+                .match_indices('/')
+                .any(|(i, _)| selected.contains(&path[..i]))
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -55,7 +80,7 @@ pub struct PathStatus {
 
 impl Repository {
     pub fn status(&self, branch: &BranchName, untracked: bool) -> io::Result<Vec<PathStatus>> {
-        self.status_at(Some(branch), untracked, false)
+        self.status_at(Some(branch), untracked, false, None)
             .map(|(_, paths)| paths)
     }
 
@@ -64,14 +89,23 @@ impl Repository {
     }
 
     pub fn workspace_status_including_ignored(&self) -> io::Result<Vec<PathStatus>> {
-        self.status_at(None, true, true).map(|(_, paths)| paths)
+        self.status_at(None, true, true, None)
+            .map(|(_, paths)| paths)
+    }
+
+    /// Exact working/staged status under selected literal committed path prefixes.
+    /// Untracked discovery and branches outside those scopes are not examined.
+    pub fn tracked_status_under(&self, paths: &[RepoPath]) -> io::Result<Vec<PathStatus>> {
+        let scope = PathScope::new(paths)?;
+        self.status_at(None, false, false, Some(&scope))
+            .map(|(_, rows)| rows)
     }
 
     pub(crate) fn observe_workspace(
         &self,
         untracked: bool,
     ) -> io::Result<(Option<ObjectId>, Vec<PathStatus>)> {
-        self.status_at(None, untracked, false)
+        self.status_at(None, untracked, false, None)
     }
 
     fn status_at(
@@ -79,6 +113,7 @@ impl Repository {
         branch: Option<&BranchName>,
         untracked: bool,
         show_ignored: bool,
+        scope: Option<&PathScope>,
     ) -> io::Result<(Option<ObjectId>, Vec<PathStatus>)> {
         let _worktree = self.lock_worktree(false)?;
         let mut db = database(&self.info().root.join(".ravel"), false)?;
@@ -93,10 +128,17 @@ impl Repository {
             }
         };
         let tip = read_branch(&tx, branch)?;
-        let (_, staged) = index::snapshot(&tx)?;
-        let removed: std::collections::BTreeSet<_> = index::removals(&tx)?.into_iter().collect();
+        let (staged, removed) = if let Some(scope) = scope {
+            index::snapshot_under(&tx, &scope.0)?
+        } else {
+            (index::snapshot(&tx)?.1, index::removals(&tx)?)
+        };
+        let removed: BTreeSet<_> = removed.into_iter().collect();
         tx.commit().map_err(sql_error)?;
-        let committed = self.tree_files(tip)?;
+        let committed = match scope {
+            Some(paths) => self.commit_files_under(tip, paths)?,
+            None => self.tree_files(tip)?,
+        };
         let mut staged_by_path = BTreeMap::new();
         for record in staged {
             staged_by_path.insert(record.path, (record.mode, record.id));
@@ -182,6 +224,40 @@ impl Repository {
         ))
     }
 
+    fn commit_files_under(
+        &self,
+        tip: Option<ObjectId>,
+        scope: &PathScope,
+    ) -> io::Result<BTreeMap<RepoPath, (Mode, ObjectId)>> {
+        let Some(tip) = tip else {
+            return Ok(BTreeMap::new());
+        };
+        let MetadataObject::Commit(commit) = self.pool().get_metadata(tip, Kind::Commit)? else {
+            return invalid("expected the branch tip to be a Commit");
+        };
+        let mut remaining = MAX_PATHS;
+        let mut files = BTreeMap::new();
+        for path in &scope.0 {
+            let found = crate::restore::tree_entry(self, commit.root, path)?;
+            match found {
+                Some((Mode::Directory, tree)) => {
+                    files.extend(self.enumerate_tree(tree, None, &mut remaining, path.as_str())?);
+                }
+                Some(entry) => {
+                    remaining = remaining.checked_sub(1).ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "too many selected immutable paths",
+                        )
+                    })?;
+                    files.insert(path.clone(), entry);
+                }
+                None => (),
+            }
+        }
+        Ok(files)
+    }
+
     pub(crate) fn tree_files(
         &self,
         tip: Option<ObjectId>,
@@ -207,11 +283,26 @@ impl Repository {
     pub(crate) fn tree_files_with_root(
         &self,
         root: ObjectId,
-        mut loaded: Option<Vec<crate::format::TreeEntry>>,
+        loaded: Option<Vec<crate::format::TreeEntry>>,
         budget: &mut usize,
     ) -> io::Result<BTreeMap<RepoPath, (Mode, ObjectId)>> {
+        self.enumerate_tree(root, loaded, budget, "")
+    }
+
+    fn enumerate_tree(
+        &self,
+        root: ObjectId,
+        mut loaded: Option<Vec<crate::format::TreeEntry>>,
+        budget: &mut usize,
+        prefix: &str,
+    ) -> io::Result<BTreeMap<RepoPath, (Mode, ObjectId)>> {
         let mut files = BTreeMap::new();
-        let mut pending = vec![(String::new(), root, 0_u16)];
+        let depth = if prefix.is_empty() {
+            0
+        } else {
+            prefix.split('/').count() as u16
+        };
+        let mut pending = vec![(prefix.to_owned(), root, depth)];
         while let Some((prefix, tree, depth)) = pending.pop() {
             if depth >= 256 {
                 return invalid("tree path exceeds depth limit");
@@ -426,4 +517,67 @@ fn changed_during_scan<T>() -> io::Result<T> {
 
 fn invalid<T>(why: &'static str) -> io::Result<T> {
     Err(io::Error::new(io::ErrorKind::InvalidData, why))
+}
+
+#[cfg(test)]
+mod scoped_tests {
+    use super::*;
+    use crate::{format::Identity, selector::Revision};
+    use std::fs;
+
+    #[test]
+    fn a_selected_tree_does_not_open_unrelated_metadata() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path();
+        let repo = Repository::initialize(root).unwrap();
+        let branch = "main".parse().unwrap();
+        for group in ["focus", "unrelated"] {
+            fs::create_dir(root.join(group)).unwrap();
+            fs::write(root.join(group).join("file"), group.as_bytes()).unwrap();
+        }
+        repo.stage_files(
+            ["focus/file", "unrelated/file"]
+                .into_iter()
+                .map(|p| p.parse().unwrap())
+                .collect(),
+        )
+        .unwrap();
+        let commit = repo
+            .commit_staged(
+                &branch,
+                Identity {
+                    name: b"Fixture".to_vec(),
+                    email: b"fixture@example.test".to_vec(),
+                    seconds: 1,
+                    offset_minutes: 0,
+                },
+                b"scoped status".to_vec(),
+            )
+            .unwrap();
+        let value = repo.inspect_revision(&Revision::Commit(commit)).unwrap();
+        let (mode, child) =
+            crate::restore::tree_entry(&repo, value.commit.root, &"unrelated".parse().unwrap())
+                .unwrap()
+                .unwrap();
+        assert_eq!(mode, Mode::Directory);
+        let hash = child.to_string();
+        let path = root
+            .join(".ravel/pool/objects")
+            .join(&hash[..2])
+            .join(&hash[2..]);
+        fs::rename(path, root.join("removed-test-tree")).unwrap();
+        assert!(repo.workspace_status(false).is_err());
+        assert!(
+            repo.tracked_status_under(&["focus".parse().unwrap()])
+                .unwrap()
+                .is_empty()
+        );
+        fs::write(root.join("focus/file"), b"update").unwrap();
+        let one = repo
+            .tracked_status_under(&["focus".parse().unwrap()])
+            .unwrap();
+        assert_eq!(one.len(), 1);
+        assert_eq!(one[0].path, "focus/file");
+        assert_eq!(one[0].working, Some(Change::Modified));
+    }
 }

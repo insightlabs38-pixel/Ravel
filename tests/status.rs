@@ -222,3 +222,90 @@ fn clean_index_overlap_does_not_become_untracked_or_hide_edits() {
     assert_eq!(tracked_only[1].working, None);
     assert_eq!(full[1].working, Some(Change::Untracked));
 }
+
+#[test]
+fn literal_scopes_match_exact_tracked_subset_without_exposing_other_rows() {
+    use ravel::format::Identity;
+    use std::process::Command;
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path();
+    let repo = Repository::initialize(root).unwrap();
+    let main = "main".parse().unwrap();
+    for group in ["pkg", "pkg-other"] {
+        fs::create_dir(root.join(group)).unwrap();
+        fs::write(root.join(group).join("file"), b"before").unwrap();
+        fs::write(root.join(group).join("removed"), b"retained").unwrap();
+    }
+    repo.stage_files(
+        [
+            "pkg/file",
+            "pkg/removed",
+            "pkg-other/file",
+            "pkg-other/removed",
+        ]
+        .into_iter()
+        .map(|path| path.parse().unwrap())
+        .collect(),
+    )
+    .unwrap();
+    repo.commit_staged(
+        &main,
+        Identity {
+            name: b"Fixture".to_vec(),
+            email: b"fixture@example.test".to_vec(),
+            seconds: 1,
+            offset_minutes: 0,
+        },
+        b"scopes".to_vec(),
+    )
+    .unwrap();
+    fs::write(root.join("pkg/file"), b"edited").unwrap();
+    fs::write(root.join("pkg-other/file"), b"edited").unwrap();
+    fs::write(root.join("pkg/added"), b"staged only").unwrap();
+    fs::write(root.join("pkg/untracked"), b"untracked").unwrap();
+    repo.stage_files(vec!["pkg/added".parse().unwrap()])
+        .unwrap();
+    repo.stage_removals(&main, vec!["pkg/removed".parse().unwrap()])
+        .unwrap();
+    let ordinary = repo.workspace_status(false).unwrap();
+    let expected = serde_json::to_value(
+        ordinary
+            .iter()
+            .filter(|p| p.path.starts_with("pkg/"))
+            .collect::<Vec<_>>(),
+    )
+    .unwrap();
+    let selection = ["pkg", "pkg/file", "pkg/added", "pkg"].map(|p| p.parse().unwrap());
+    let result = repo.tracked_status_under(&selection).unwrap();
+    assert_eq!(serde_json::to_value(&result).unwrap(), expected);
+    assert_eq!(result.len(), 3);
+    assert!(
+        repo.tracked_status_under(&["pkg/missing".parse().unwrap()])
+            .unwrap()
+            .is_empty()
+    );
+    assert!(repo.tracked_status_under(&[]).is_err());
+    let literal = Command::new(env!("CARGO_BIN_EXE_ravel"))
+        .args(["--json", "--at"])
+        .arg(root)
+        .args([
+            "status",
+            "--tracked-only",
+            "--path",
+            "pkg",
+            "--path",
+            "pkg/added",
+        ])
+        .output()
+        .unwrap();
+    assert!(literal.status.success());
+    let reported: serde_json::Value = serde_json::from_slice(&literal.stdout).unwrap();
+    assert_eq!(reported["paths"], expected);
+    let require = Command::new(env!("CARGO_BIN_EXE_ravel"))
+        .arg("--at")
+        .arg(root)
+        .args(["status", "--path", "pkg"])
+        .output()
+        .unwrap();
+    assert!(!require.status.success());
+}

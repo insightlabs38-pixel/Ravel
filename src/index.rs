@@ -302,8 +302,18 @@ pub(crate) fn snapshot(c: &Connection) -> io::Result<(i64, Vec<StagedEntry>)> {
     let mut statement = c
         .prepare("SELECT path,mode,object_id FROM staged ORDER BY path")
         .map_err(sql_error)?;
+    let mut entries = Vec::new();
+    append_staged(&mut statement, [], &mut entries)?;
+    Ok((clock, entries))
+}
+
+fn append_staged(
+    statement: &mut rusqlite::Statement<'_>,
+    parameters: impl rusqlite::Params,
+    entries: &mut Vec<StagedEntry>,
+) -> io::Result<()> {
     let rows = statement
-        .query_map([], |row| {
+        .query_map(parameters, |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, u8>(1)?,
@@ -311,7 +321,6 @@ pub(crate) fn snapshot(c: &Connection) -> io::Result<(i64, Vec<StagedEntry>)> {
             ))
         })
         .map_err(sql_error)?;
-    let mut entries = Vec::new();
     for row in rows {
         let (path, stored_mode, raw) = row.map_err(sql_error)?;
         entries.push(StagedEntry {
@@ -322,7 +331,60 @@ pub(crate) fn snapshot(c: &Connection) -> io::Result<(i64, Vec<StagedEntry>)> {
             })?),
         });
     }
-    Ok((clock, entries))
+    Ok(())
+}
+
+/// The exact path and the contiguous BINARY range "path/" through "path0".
+/// '/' and '0' are adjacent in ASCII. Bind values rather than interpreting
+/// wildcard characters in the portable path as SQL patterns.
+pub(crate) fn snapshot_under<'a>(
+    c: &Connection,
+    scopes: impl IntoIterator<Item = &'a RepoPath>,
+) -> io::Result<(Vec<StagedEntry>, Vec<RepoPath>)> {
+    let schema = version(c)?;
+    match schema {
+        1 => return Ok((Vec::new(), Vec::new())),
+        2..=crate::repository::MAX_REPOSITORY_SCHEMA => (),
+        _ => return invalid("unknown index schema"),
+    }
+    let mut staged = c
+        .prepare(
+            "SELECT path,mode,object_id FROM staged
+         WHERE path=?1 OR (path>=?2 AND path<?3) ORDER BY path",
+        )
+        .map_err(sql_error)?;
+    let mut removed = if schema >= 3 {
+        Some(
+            c.prepare(
+                "SELECT path FROM staged_removals
+             WHERE path=?1 OR (path>=?2 AND path<?3) ORDER BY path",
+            )
+            .map_err(sql_error)?,
+        )
+    } else {
+        None
+    };
+    let mut staged_entries = Vec::new();
+    let mut removed_entries = Vec::new();
+    for scope in scopes {
+        let prefix = scope.as_str();
+        let lower = format!("{prefix}/");
+        let upper = format!("{prefix}0");
+        append_staged(
+            &mut staged,
+            params![prefix, &lower, &upper],
+            &mut staged_entries,
+        )?;
+        if let Some(query) = &mut removed {
+            let rows = query
+                .query_map(params![prefix, &lower, &upper], |r| r.get::<_, String>(0))
+                .map_err(sql_error)?;
+            for row in rows {
+                removed_entries.push(row.map_err(sql_error)?.parse().map_err(io::Error::other)?);
+            }
+        }
+    }
+    Ok((staged_entries, removed_entries))
 }
 
 fn checked_location(root: &Path, path: &RepoPath) -> io::Result<PathBuf> {
