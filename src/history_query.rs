@@ -31,17 +31,39 @@ enum Expr {
     Bases(Box<Expr>, Box<Expr>),
     Touches(RepoPath, Box<Expr>),
 }
-struct Parser<'a> {
+pub(crate) struct Parser<'a> {
     rest: &'a str,
     nodes: usize,
 }
-impl Parser<'_> {
-    fn expr(&mut self, depth: u8) -> io::Result<Expr> {
+impl<'a> Parser<'a> {
+    pub(crate) fn new(text: &'a str) -> io::Result<Self> {
+        if text.len() > 8192 {
+            return Err(invalid("history expression exceeds 8192 bytes"));
+        }
+        Ok(Self {
+            rest: text,
+            nodes: 0,
+        })
+    }
+
+    pub(crate) fn finish(self) -> io::Result<()> {
+        if self.rest.trim().is_empty() {
+            Ok(())
+        } else {
+            Err(invalid("trailing terms in history query"))
+        }
+    }
+
+    pub(crate) fn head(&mut self, depth: u8) -> io::Result<String> {
         self.nodes += 1;
         if self.nodes > MAX_NODES || depth >= MAX_DEPTH {
             return Err(invalid("history expression exceeds its complexity limit"));
         }
-        let symbol = self.token()?;
+        self.token()
+    }
+
+    fn expr(&mut self, depth: u8) -> io::Result<Expr> {
+        let symbol = self.head(depth)?;
         if !self.consume('(') {
             return Ok(Expr::Anchor(symbol.parse()?));
         }
@@ -70,7 +92,7 @@ impl Parser<'_> {
         self.expect(')')?;
         Ok(expression)
     }
-    fn token(&mut self) -> io::Result<String> {
+    pub(crate) fn token(&mut self) -> io::Result<String> {
         self.rest = self.rest.trim_start();
         if self.rest.starts_with('"') {
             let mut escape = false;
@@ -103,7 +125,7 @@ impl Parser<'_> {
         self.rest = &self.rest[end..];
         Ok(word)
     }
-    fn consume(&mut self, want: char) -> bool {
+    pub(crate) fn consume(&mut self, want: char) -> bool {
         self.rest = self.rest.trim_start();
         if let Some(rest) = self.rest.strip_prefix(want) {
             self.rest = rest;
@@ -112,7 +134,7 @@ impl Parser<'_> {
             false
         }
     }
-    fn expect(&mut self, want: char) -> io::Result<()> {
+    pub(crate) fn expect(&mut self, want: char) -> io::Result<()> {
         if self.consume(want) {
             Ok(())
         } else {
@@ -156,14 +178,9 @@ impl Repository {
                 "history query needs at most 8192 bytes and a result limit of 1–1000",
             ));
         }
-        let mut parser = Parser {
-            rest: text,
-            nodes: 0,
-        };
+        let mut parser = Parser::new(text)?;
         let expression = parser.expr(0)?;
-        if !parser.rest.trim().is_empty() {
-            return Err(invalid("trailing terms in history query"));
-        }
+        parser.finish()?;
         let mut db = database(&self.info().root.join(".ravel"), false)?;
         let snapshot = db.transaction().map_err(sql_error)?;
         let mut eval = Eval {

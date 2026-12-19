@@ -1,4 +1,7 @@
 //! Typed history filters in the Project Snapshot domain, never the repository DAG.
+mod sets;
+pub use sets::{SnapshotSetResult, SnapshotSetRow};
+
 use crate::{
     format::Mode,
     object::ObjectId,
@@ -52,14 +55,12 @@ impl Project {
         if !(1..=1000).contains(&limit) {
             return Err(invalid("Project history display limit must be 1–1000"));
         }
-        let (history, manifests, bindings) = self.exchange_selection(target)?;
+        let ((history, manifests, bindings), since) = self.history_selection(target, since)?;
         let target = history
             .last()
             .ok_or_else(|| invalid("Project Snapshot history is empty"))?
             .id;
-        let since = since
-            .map(|s| self.resolve_snapshot(s).map(|snapshot| snapshot.id))
-            .transpose()?;
+
         let begin = if let Some(base) = since {
             history.iter().position(|s| s.id == base).ok_or_else(|| {
                 invalid("Project history baseline is not an ancestor of the selected Snapshot")
@@ -202,7 +203,9 @@ impl SourceProjection<'_> {
             else {
                 continue;
             };
-            let key = (pin.repository, pin.tree, relative.to_owned());
+            // A historical component can be replaced by a new binding to
+            // another physical checkout of the same logical repository.
+            let key = (component.id, pin.tree, relative.to_owned());
             let value = match self.entries.entry(key) {
                 Entry::Occupied(row) => *row.get(),
                 Entry::Vacant(row) => {

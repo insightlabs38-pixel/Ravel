@@ -2284,3 +2284,179 @@ fn project_blame_cache_distinguishes_relative_paths_under_moved_mounts() {
     assert_eq!(report["lines"][1]["origin"]["snapshot"], moved["id"]);
     assert_eq!(report["lines"][1]["text"], "new relative path\n");
 }
+
+#[test]
+fn typed_snapshot_sets_combine_divergent_refs_exact_pins_and_composed_paths() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let app = Repository::initialize(&directory(root, "application")).unwrap();
+    let lib = Repository::initialize(&directory(root, "library")).unwrap();
+    let a0 = native(&app, b"app first");
+    let l0 = native(&lib, b"lib first");
+    let path = directory(root, "project");
+    let p = Project::initialize(&path, "sets").unwrap();
+    add(&p, &app, "app");
+    add(&p, &lib, "lib");
+    let main = "main".parse().unwrap();
+    let review = "review".parse().unwrap();
+    let publish = |reference, expected, pins: BTreeMap<String, Revision>| {
+        let intent = p.prepare_snapshot(reference, expected, &pins).unwrap();
+        p.resume_snapshot(intent.operation).unwrap()
+    };
+    let common = publish(&main, None, BTreeMap::new());
+    p.fork_snapshot(&review, &"main".parse().unwrap()).unwrap();
+    let mut same_bytes = app.inspect_revision(&Revision::Commit(a0)).unwrap().commit;
+    same_bytes.parents = vec![a0];
+    same_bytes.message = b"new history, same source tree".to_vec();
+    let a1 = app
+        .pool()
+        .put_metadata(&MetadataObject::Commit(same_bytes))
+        .unwrap();
+    let main_only = publish(
+        &main,
+        Some(common.id),
+        BTreeMap::from([("app".into(), Revision::Commit(a1))]),
+    );
+    let l1 = native(&lib, b"lib review edit");
+    let review_only = publish(
+        &review,
+        Some(common.id),
+        BTreeMap::from([("lib".into(), Revision::Commit(l1))]),
+    );
+    assert_eq!(main_only.content, common.content);
+    assert_ne!(review_only.content, common.content);
+
+    let check = |expression: &str, expected: &[ObjectId]| {
+        let output = p.query_snapshot_set(expression, 50).unwrap();
+        assert_eq!(output.total, expected.len(), "{expression}");
+        let result: Vec<_> = output.snapshots.into_iter().map(|row| row.id).collect();
+        let mut desired: Vec<_> = expected.iter().map(ToString::to_string).collect();
+        desired.sort_unstable();
+        assert_eq!(result, desired, "{expression}");
+    };
+    check(
+        "intersect(ancestors(ref:main),ancestors(ref:review))",
+        &[common.id],
+    );
+    check("parents(union(main,review))", &[common.id]);
+    check("range(main,review)", &[review_only.id]);
+    check("minus(ancestors(main),review)", &[common.id, main_only.id]);
+    check("content(union(main,review))", &[review_only.id]);
+    check("component(app,union(main,review))", &[main_only.id]);
+    check(
+        &format!("pinned(lib,{l0},union(main,review))"),
+        &[main_only.id],
+    );
+    check(
+        &format!("pinned(app,{a1},ancestors(main))"),
+        &[main_only.id],
+    );
+    fs::write(lib.info().root.join("f"), b"dirty library worktree").unwrap();
+    check("touches(\"lib/f\",union(main,review))", &[review_only.id]);
+    check("touches(\"app/f\",ancestors(main))", &[common.id]);
+    assert_eq!(
+        p.snapshot_refs(10).unwrap(),
+        vec![
+            (main.clone(), main_only.id),
+            (review.clone(), review_only.id)
+        ]
+    );
+    assert_eq!(app.read_branch(&main).unwrap(), Some(a0));
+    assert_eq!(lib.read_branch(&main).unwrap(), Some(l1));
+    assert_eq!(
+        fs::read(lib.info().root.join("f")).unwrap(),
+        b"dirty library worktree"
+    );
+
+    let json = cli(
+        &path,
+        &[
+            "project",
+            "snapshot",
+            "query",
+            "union(ancestors(main),ancestors(review))",
+            "--limit",
+            "1",
+        ],
+    );
+    assert_eq!(json["query"]["total"], 3);
+    assert_eq!(json["query"]["snapshots"].as_array().unwrap().len(), 1);
+    for invalid in [
+        "ancestors(main) garbage",
+        "union(main)",
+        "bases(main,review)",
+        "touches(\"../f\",main)",
+        "component(../untyped,main)",
+        "ref:absent",
+    ] {
+        assert!(p.query_snapshot_set(invalid, 50).is_err(), "{invalid}");
+    }
+    let deep = "parents(".repeat(17) + "main" + &")".repeat(17);
+    assert!(p.query_snapshot_set(&deep, 50).is_err());
+    assert!(p.query_snapshot_set("main", 0).is_err());
+    let pending = p
+        .prepare_snapshot(&main, Some(main_only.id), &BTreeMap::new())
+        .unwrap();
+    assert!(
+        p.query_snapshot_set(&pending.snapshot.id.to_string(), 50)
+            .is_err()
+    );
+    fs::rename(&lib.info().root, root.join("unavailable-library")).unwrap();
+    check(
+        &format!("pinned(lib,{l1},ancestors(review))"),
+        &[review_only.id],
+    );
+    check("touches(app/f,ancestors(main))", &[common.id]);
+    assert!(
+        p.query_snapshot_set("touches(lib/f,ancestors(review))", 50)
+            .is_err()
+    );
+}
+
+#[test]
+fn project_path_selection_never_reuses_a_proof_from_a_different_historical_binding() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let old = Repository::initialize(&directory(root, "old")).unwrap();
+    let head = native(&old, b"exact shared physical identity");
+    let p = Project::initialize(&directory(root, "project"), "aliases").unwrap();
+    add(&p, &old, "app");
+    let main = "main".parse().unwrap();
+    let first = p.prepare_snapshot(&main, None, &BTreeMap::new()).unwrap();
+    let first = p.resume_snapshot(first.operation).unwrap();
+    let archive = root.join("copy.ravel");
+    old.archive_refs(&archive).unwrap();
+    let copy = root.join("copy");
+    ravel::repository_archive::restore_refs(&archive, &copy).unwrap();
+    let copy = Repository::open(&copy).unwrap();
+    assert_eq!(old.info().id, copy.info().id);
+    assert_ne!(old.info().pool_id, copy.info().pool_id);
+    p.remove_component("app").unwrap();
+    add(&p, &copy, "app");
+    let next = p
+        .prepare_snapshot(
+            &main,
+            Some(first.id),
+            &BTreeMap::from([("app".into(), Revision::Commit(head))]),
+        )
+        .unwrap();
+    let next = p.resume_snapshot(next.operation).unwrap();
+    assert_eq!(next.parents, vec![first.id]);
+    assert_eq!(
+        p.query_snapshot_set("touches(app/f,main)", 10)
+            .unwrap()
+            .total,
+        0
+    );
+    fs::rename(&old.info().root, root.join("old-unavailable")).unwrap();
+    assert!(p.query_snapshot_set("touches(app/f,main)", 10).is_err());
+    assert!(
+        p.query_snapshot_history(
+            &"main".parse().unwrap(),
+            None,
+            ravel::project_history::ProjectHistoryFilter::Path(&"app/f".parse().unwrap()),
+            10,
+        )
+        .is_err()
+    );
+}

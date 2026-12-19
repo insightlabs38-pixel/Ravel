@@ -1,6 +1,6 @@
 # Ravel execution state
 
-## Checkpoint: 19 December 2026, 10:51 UTC
+## Checkpoint: 19 December 2026, 11:18 UTC
 
 - Code Olympics Endurance. Work began after the official start. Authoritative branch is `develop`; preserve `main` and all prior CI runs. No public tag, release, or submission without owner approval. Judged work ends **21 December 18:00 UTC**.
 - One source writer. Resume from the actual remote head and the first incomplete verified task; never infer completion from local artifacts. Ravel work does not write to ZeroS3.
@@ -15,6 +15,9 @@
 5. Provenance/operations: optional native signing (including native named tags and exact historical static, Docker and Project deployment generations), scoped local signing policy and independently verifiable signed output capsules, deep doctor, read-only local runtime diagnosis, bounded Project CI impact and evidence-based bisect. Scope and unsupported cases are stated in subsystem notes.
 
 ## Latest exact qualification
+
+- `426d25f`: full local gate 362 passed, 0 failed, 51 dedicated ignores; 1 MiB stack and protected workflow including exact thin restore passed. Whole Project full, incremental and bank restores prepare exact final bindings in a private directory. Linux cut, same-path retry, late collision and source-offline materialization passed. Hosted portability and RustFS are independently tracked.
+- `6ed29d0`: fresh wide raw, compact and named native archives restore 4.68→2.33 s, 4.92→2.24 s and 5.30→2.04 s across all 18 paired ext4 trials with independently verified exact histories. Small restores remain serial. See [bounded restore](research/exchange/PARALLEL_RESTORE.md).
 
 - `c2abcaa`: exact full local gate 353 passed, 0 failed, 51 dedicated ignores; 1 MiB stack and integrated protected CI/watch, both static serving paths and exact thin restore passed. Plain worktree removal has tested cut recovery and keeps native backups when the committed Blob is unavailable. The previous exact executable refuses the new pending intent before touching files.
 

@@ -108,7 +108,62 @@ impl SnapshotTrace<'_> {
     }
 }
 
+/// Verified rows and manifests for one Project query read transaction.
+pub(crate) struct SnapshotQueryReader<'a> {
+    connection: &'a Connection,
+    manifests: BTreeMap<ObjectId, ManifestVersion>,
+    manifest_bytes: usize,
+}
+impl<'a> SnapshotQueryReader<'a> {
+    pub(crate) fn new(connection: &'a Connection) -> Self {
+        Self {
+            connection,
+            manifests: BTreeMap::new(),
+            manifest_bytes: 0,
+        }
+    }
+
+    pub(crate) fn select(&self, selector: &SnapshotSelector) -> io::Result<ObjectId> {
+        snapshot_selection_id(self.connection, selector)
+    }
+
+    pub(crate) fn row(&mut self, id: ObjectId, remaining_pins: usize) -> io::Result<Snapshot> {
+        let raw = read_snapshot_row(self.connection, id)?
+            .ok_or_else(|| missing("Project snapshot query is missing a published Snapshot"))?;
+        if raw.count > remaining_pins {
+            return Err(invalid("Project snapshot query exceeds its pin budget"));
+        }
+        let manifest = portable_manifest(
+            self.connection,
+            &mut self.manifests,
+            raw.manifest,
+            &mut self.manifest_bytes,
+        )?;
+        verify_snapshot_row(self.connection, id, raw, manifest)
+    }
+
+    pub(crate) fn manifest(&self, id: ObjectId) -> io::Result<&ManifestVersion> {
+        self.manifests
+            .get(&id)
+            .ok_or_else(|| invalid("Project snapshot query has no verified manifest for a row"))
+    }
+}
+
 impl Project {
+    pub(crate) fn history_selection(
+        &self,
+        target: &SnapshotSelector,
+        since: Option<&SnapshotSelector>,
+    ) -> io::Result<(ExchangeSelection, Option<ObjectId>)> {
+        let mut c = self.connection()?;
+        let tx = c.transaction().map_err(sql_error)?;
+        let exact = snapshot_selection_id(&tx, target)?;
+        let baseline = since
+            .map(|selector| resolve_snapshot(&tx, selector).map(|row| row.id))
+            .transpose()?;
+        Ok((collect_exchange::<true>(&tx, [exact])?, baseline))
+    }
+
     pub(crate) fn with_snapshot_trace<T>(
         &self,
         selector: &SnapshotSelector,

@@ -76,6 +76,12 @@ pub(super) enum SnapshotCommand {
         #[arg(long, default_value_t = 50)]
         limit: usize,
     },
+    /// Query exact published Snapshot sets across independent Project refs.
+    Query {
+        expression: String,
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+    },
     /// Attribute lines at one composed path to exact first-parent Snapshots.
     Blame {
         path: ravel::path::RepoPath,
@@ -118,6 +124,25 @@ pub(super) fn run(
     out: &mut impl Write,
 ) -> io::Result<()> {
     match command {
+        SnapshotCommand::Query { expression, limit } => {
+            let result = project.query_snapshot_set(expression, *limit)?;
+            if cli.json {
+                writeln!(out, "{}", json!({"schema":1,"query":result}))
+            } else {
+                for row in &result.snapshots {
+                    writeln!(out, "{}  {}", row.id, row.content)?;
+                }
+                if result.snapshots.len() < result.total {
+                    writeln!(
+                        out,
+                        "Showing {} of {} matching Snapshots",
+                        result.snapshots.len(),
+                        result.total
+                    )?;
+                }
+                Ok(())
+            }
+        }
         SnapshotCommand::History {
             target,
             since,

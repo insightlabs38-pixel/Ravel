@@ -23,3 +23,27 @@ Two warm ext4 trials (16 alternating pairs each) measured the tree-projection st
 `ravel project snapshot blame COMPOSED_PATH --from SNAPSHOT` traces the line's origin in the Project's published first-parent history. Its origin IDs are **Project Snapshots**, not the underlying repository Commits. It uses the exact historical manifest to resolve each mount and verifies its pinned native tree. Identical bytes can inherit their line origin across a move to a separately stored component only if the other pool's exact Blob verifies. Native branch tips and working files do not enter this comparison.
 
 This is a literal composed-path query, with the same bounded line-alignment and explicit unresolved behavior as native blame plus a Snapshot pin budget. It does not infer a mount rename. A missing historical component or Blob can leave unproved origins unresolved; corrupted bytes are refused. Two integration fixtures check different repository pools, an unavailable historical binding, rejected corruption, and a moved mount where the same native pin exposes a different relative file.
+
+## Combine published Snapshot sets
+
+`ravel project snapshot query 'touches("app/src/main.rs",range(ref:stable,ref:review))'`
+returns exact published Snapshots on review ancestry but outside stable's
+ancestry, filtered to those that changed the composed path. Use a Project
+ref (bare or `ref:NAME`) or a full Snapshot ID. `ancestors` includes its
+anchors; `parents` returns direct parents only; `union`, `intersect` and
+`minus` perform set operations.
+
+`content(SET)` selects changes to effective source. `component(NAME_OR_UUID,SET)`
+selects exact pin or mount changes; `pinned(NAME_OR_UUID,COMMIT_ID,SET)` tests
+an exact component pin without opening its working directory. A name refers
+to each Snapshot's historical manifest. `touches(PATH,SET)` compares the
+path against the first parent (or absence at a root), opening needed exact
+historical bindings. A missing needed binding is not a deletion, and one
+physical binding's cached proof cannot stand in for another.
+
+All refs resolve in one read transaction. JSON returns total exact
+cardinality and a separately limited list sorted by full Snapshot ID.
+That stable ordering does not assert chronology. Each row includes the ID,
+parent, effective content ID and manifest ID. Expression, graph, pins and
+path work are bounded; a limit error never produces a partial set. Pending
+proposals, native commit graphs and Change relationships are separate.
