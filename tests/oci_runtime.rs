@@ -107,7 +107,10 @@ fn pinned_container_run_exports_verified_bytes_and_never_falls_back() {
     assert_eq!(json(&logs)["text"], "frozen\n");
     let arts = cli(t.path()).args(["artifacts", id]).output().unwrap();
     let artifacts = json(&arts);
-    let artifact = artifacts["artifacts"][0]["artifact"].as_str().unwrap();
+    assert!(arts.status.success(), "{artifacts}");
+    let artifact = artifacts["artifacts"][0]["artifact"]["id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("missing artifact identity: {artifacts}"));
     let restored: PathBuf = t.path().join("export");
     let result = cli(t.path())
         .args(["export-artifact", artifact, "--into"])
