@@ -1277,7 +1277,7 @@ fn print_operations(cli: &Cli, values: &[ravel::operations::Operation]) -> io::R
     Ok(())
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn reverse_operation(cli: &Cli, repo: &Repository, command: &OpCommand) -> io::Result<()> {
     if matches!(command, OpCommand::Abort) {
         let pending = repo
@@ -1351,7 +1351,7 @@ fn reverse_operation(cli: &Cli, repo: &Repository, command: &OpCommand) -> io::R
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 fn reverse_operation(_: &Cli, _: &Repository, _: &OpCommand) -> io::Result<()> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,

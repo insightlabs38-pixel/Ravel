@@ -56,7 +56,7 @@ impl Repository {
         self.record_advance_with(origin, old_tip, new_tip, merge, reversal, None)
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub(crate) fn record_replay_intent(
         &self,
         origin: &BranchName,

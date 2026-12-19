@@ -32,12 +32,6 @@ impl Repository {
         &self,
         plan: &crate::workspace::SwitchPlan,
     ) -> io::Result<()> {
-        if plan.reversal_kind().is_some() || plan.replay_source().is_some() {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "Windows replay or operation reversal still needs a supported executor",
-            ));
-        }
         let root = Dir::open_ambient_dir(&self.info().root, ambient_authority())?;
         let device = root.dir_metadata()?.dev();
         let mut spelling = WindowsSpelling::new();
@@ -88,9 +82,14 @@ impl Repository {
         let plan = &pending.plan;
         #[cfg(windows)]
         self.validate_windows_checkout(plan)?;
-        #[cfg(unix)]
-        if let Some(replay) = plan.replay_source() {
-            self.verify_replay_intent(plan, replay)?;
+        #[cfg(any(unix, windows))]
+        {
+            if let Some(replay) = plan.replay_source() {
+                self.verify_replay_intent(plan, replay)?;
+            }
+            if let Some((source, kind)) = plan.reversal {
+                self.verify_reversal_intent(plan, source, kind)?;
+            }
         }
         if plan.advances_branch() {
             if let Some(old) = plan.old_tip {
@@ -1408,5 +1407,239 @@ mod windows_tests {
             b"later exact bytes"
         );
         reopened.verify(true).unwrap();
+    }
+}
+
+#[cfg(all(test, any(unix, windows)))]
+mod history_recovery_tests {
+    use super::*;
+    use crate::{format::Identity, refs::BranchName};
+    use std::{fs, path::Path, process::Command};
+
+    fn who() -> Identity {
+        Identity {
+            name: b"Fixture".to_vec(),
+            email: b"fixture@example.test".to_vec(),
+            seconds: 65700,
+            offset_minutes: 0,
+        }
+    }
+
+    fn ordinary_commit(repo: &Repository, root: &Path, bytes: &[u8]) -> ObjectId {
+        fs::write(root.join("tracked"), bytes).unwrap();
+        repo.stage_files(vec!["tracked".parse().unwrap()]).unwrap();
+        repo.commit_staged(
+            &"main".parse().unwrap(),
+            who(),
+            b"native writable history fixture".to_vec(),
+        )
+        .unwrap()
+    }
+
+    fn fixture(root: &Path) -> (Repository, ObjectId, ObjectId, BranchName) {
+        let repo = Repository::initialize(root).unwrap();
+        let before = ordinary_commit(&repo, root, b"earlier exact bytes");
+        let after = ordinary_commit(&repo, root, b"later exact bytes");
+        let destination = "earlier".parse().unwrap();
+        repo.compare_and_set_branch(&destination, None, before)
+            .unwrap();
+        (repo, before, after, destination)
+    }
+
+    #[test]
+    fn history_cut_child() {
+        let Some(root) = std::env::var_os("RAVEL_HISTORY_OP_CUT_ROOT") else {
+            return;
+        };
+        let operation = std::env::var("RAVEL_HISTORY_OP_CUT_OP")
+            .unwrap()
+            .parse()
+            .unwrap();
+        let target = std::env::var("RAVEL_HISTORY_OP_CUT_PHASE").unwrap();
+        Repository::open(Path::new(&root))
+            .unwrap()
+            .apply_switch_with(operation, |phase, _| {
+                if phase == target {
+                    std::process::exit(91);
+                }
+            })
+            .unwrap();
+        panic!("native operation did not reach its process cut");
+    }
+
+    fn native_cut(root: &Path, operation: Uuid, phase: &str) {
+        let cut = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "checkout::history_recovery_tests::history_cut_child",
+            ])
+            .env("RAVEL_HISTORY_OP_CUT_ROOT", root)
+            .env("RAVEL_HISTORY_OP_CUT_OP", operation.to_string())
+            .env("RAVEL_HISTORY_OP_CUT_PHASE", phase)
+            .status()
+            .unwrap();
+        assert_eq!(cut.code(), Some(91), "{phase}");
+    }
+
+    #[test]
+    fn resolved_replay_preserves_source_history_across_real_cuts() {
+        use crate::{
+            replay::{Choice, ReplayChoices},
+            selector::Revision,
+        };
+        for phase in [
+            "stage-durable",
+            "backup",
+            "install",
+            "before-commit",
+            "after-commit",
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let path = root.path();
+            let (repo, before, source, destination) = fixture(path);
+            repo.apply_pending_switch(repo.record_switch_intent(&destination).unwrap())
+                .unwrap();
+            fs::write(path.join("tracked"), b"independent competing destination").unwrap();
+            fs::write(path.join("unrelated"), b"leave me alone").unwrap();
+            let tracked: RepoPath = "tracked".parse().unwrap();
+            repo.stage_files(vec![tracked.clone()]).unwrap();
+            let old_tip = repo
+                .commit_staged(&destination, who(), b"destination-only change".to_vec())
+                .unwrap();
+            let pick = Revision::Commit(source);
+            assert!(repo.prepare_cherry_pick(&pick, None, who()).is_err());
+            assert!(repo.pending_switch().unwrap().is_none());
+            assert_eq!(
+                fs::read(path.join("tracked")).unwrap(),
+                b"independent competing destination"
+            );
+            let mut choices = ReplayChoices::new();
+            choices.insert(tracked, Choice::Theirs);
+            let planned = repo
+                .prepare_cherry_pick_with_choices(&pick, None, who(), choices.clone())
+                .unwrap()
+                .unwrap();
+            assert_eq!(planned.source.parent, Some(before));
+            assert_eq!(planned.source.commit, source);
+            native_cut(path, planned.operation, phase);
+            let reopened = Repository::open(path).unwrap();
+            if phase != "after-commit" {
+                assert_eq!(reopened.read_branch(&destination).unwrap(), Some(old_tip));
+                assert!(
+                    reopened
+                        .replay_provenance(planned.operation)
+                        .unwrap()
+                        .is_none()
+                );
+            }
+            reopened.apply_pending_switch(planned.operation).unwrap();
+            reopened.apply_pending_switch(planned.operation).unwrap();
+            reopened
+                .cleanup_completed_switch(planned.operation)
+                .unwrap();
+            assert_eq!(
+                reopened.read_branch(&destination).unwrap(),
+                Some(planned.resulting_commit)
+            );
+            assert_eq!(
+                reopened.read_branch(&"main".parse().unwrap()).unwrap(),
+                Some(source)
+            );
+            assert_eq!(
+                crate::history::load_commit(&reopened, planned.resulting_commit)
+                    .unwrap()
+                    .parents,
+                [old_tip]
+            );
+            assert_eq!(
+                reopened.replay_provenance(planned.operation).unwrap(),
+                Some(planned.source)
+            );
+            assert_eq!(reopened.replay_choices(planned.operation).unwrap(), choices);
+            assert_eq!(
+                fs::read(path.join("tracked")).unwrap(),
+                b"later exact bytes"
+            );
+            assert_eq!(fs::read(path.join("unrelated")).unwrap(), b"leave me alone");
+            assert!(reopened.pending_switch().unwrap().is_none());
+            reopened.verify(true).unwrap();
+        }
+    }
+
+    #[test]
+    fn undo_and_redo_continue_with_exact_ancestry_and_refuse_tampered_provenance() {
+        use crate::operations::OperationKind;
+        for phase in ["backup", "install", "before-commit", "after-commit"] {
+            let root = tempfile::tempdir().unwrap();
+            let path = root.path();
+            let (repo, before, after, _) = fixture(path);
+            let main = "main".parse().unwrap();
+            let original = repo.reflog(&main, 1).unwrap().remove(0);
+            assert_eq!(original.after, after);
+            assert_eq!(original.before, Some(before));
+            let undo = repo.prepare_reversal(original.id, false, who()).unwrap();
+            let db = crate::repository::database(&path.join(".ravel"), false).unwrap();
+            db.execute(
+                "UPDATE operation_events SET subject='wrong' WHERE id=?1",
+                [original.id.to_string()],
+            )
+            .unwrap();
+            assert_eq!(
+                repo.apply_pending_switch(undo.operation)
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::InvalidData
+            );
+            assert_eq!(
+                fs::read(path.join("tracked")).unwrap(),
+                b"later exact bytes"
+            );
+            assert_eq!(repo.read_branch(&main).unwrap(), Some(after));
+            db.execute(
+                "UPDATE operation_events SET subject='main' WHERE id=?1",
+                [original.id.to_string()],
+            )
+            .unwrap();
+            drop(db);
+            native_cut(path, undo.operation, phase);
+            let reopened = Repository::open(path).unwrap();
+            reopened.apply_pending_switch(undo.operation).unwrap();
+            let receipt = reopened.operation(undo.operation).unwrap().unwrap();
+            assert_eq!(receipt.kind, OperationKind::Undo);
+            assert_eq!(receipt.related, Some(original.id));
+            assert_eq!(
+                crate::history::load_commit(&reopened, undo.commit)
+                    .unwrap()
+                    .parents,
+                [after]
+            );
+            assert_eq!(
+                fs::read(path.join("tracked")).unwrap(),
+                b"earlier exact bytes"
+            );
+            let redo = reopened
+                .prepare_reversal(undo.operation, true, who())
+                .unwrap();
+            native_cut(path, redo.operation, phase);
+            let final_view = Repository::open(path).unwrap();
+            final_view.apply_pending_switch(redo.operation).unwrap();
+            final_view.apply_pending_switch(redo.operation).unwrap();
+            final_view.cleanup_completed_switch(redo.operation).unwrap();
+            let receipt = final_view.operation(redo.operation).unwrap().unwrap();
+            assert_eq!(receipt.kind, OperationKind::Redo);
+            assert_eq!(receipt.related, Some(undo.operation));
+            assert_eq!(final_view.read_branch(&main).unwrap(), Some(redo.commit));
+            assert_eq!(
+                crate::history::load_commit(&final_view, redo.commit)
+                    .unwrap()
+                    .parents,
+                [undo.commit]
+            );
+            assert_eq!(
+                fs::read(path.join("tracked")).unwrap(),
+                b"later exact bytes"
+            );
+            final_view.verify(true).unwrap();
+        }
     }
 }

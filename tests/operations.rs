@@ -62,7 +62,7 @@ fn event_order_ref_filters_and_noop_provenance() {
     assert_eq!(rows[0]["kind"], "branch");
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[test]
 fn cli_undo_redo_preserve_ancestry_and_refuse_changed_destinations() {
     let dir = tempfile::tempdir().unwrap();

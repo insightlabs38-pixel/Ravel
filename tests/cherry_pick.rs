@@ -95,7 +95,7 @@ fn replay_preview_uses_source_parent_and_never_applies_a_merge_or_worktree_write
     assert_eq!(fs::read(root.join("a")).unwrap(), b"unrelated dirty bytes");
     assert!(!root.join("b").exists());
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     {
         let apply = || {
             Command::new(env!("CARGO_BIN_EXE_ravel"))
@@ -185,7 +185,7 @@ fn replay_preview_uses_source_parent_and_never_applies_a_merge_or_worktree_write
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[test]
 fn cli_records_exact_side_choices_for_every_conflict_and_refuses_partial_selection() {
     let fixture = tempfile::tempdir().unwrap();

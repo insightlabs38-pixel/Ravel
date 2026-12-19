@@ -189,7 +189,7 @@ impl Repository {
     }
 
     /// Prepare a clean replay with one destination parent and exact source provenance.
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub fn prepare_cherry_pick(
         &self,
         target: &Revision,
@@ -204,7 +204,7 @@ impl Repository {
         )
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub fn prepare_cherry_pick_with_choices(
         &self,
         target: &Revision,
@@ -301,7 +301,7 @@ impl Repository {
         }))
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub(crate) fn verify_replay_intent(
         &self,
         pending: &crate::workspace::SwitchPlan,

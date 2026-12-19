@@ -97,14 +97,14 @@ impl Repository {
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[derive(Debug)]
 pub struct Reversal {
     pub operation: Uuid,
     pub commit: ObjectId,
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 impl Repository {
     /// Undo/redo creates a fresh child Commit; it never moves the branch back
     /// to a previous node or erases any operation receipts.
@@ -124,14 +124,12 @@ impl Repository {
         let event = self
             .operation(id)?
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "operation does not exist"))?;
-        let valid = if redo {
-            event.kind == OperationKind::Undo
+        let kind = if redo {
+            OperationKind::Redo
         } else {
-            matches!(
-                event.kind,
-                OperationKind::Commit | OperationKind::Merge | OperationKind::Redo
-            )
+            OperationKind::Undo
         };
+        let valid = reversal_allowed(kind, event.kind);
         if !valid {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -152,11 +150,6 @@ impl Repository {
                 .put_metadata(&MetadataObject::Tree(Vec::new()))?
         };
         let verb = if redo { "Redo" } else { "Undo" };
-        let kind = if redo {
-            OperationKind::Redo
-        } else {
-            OperationKind::Undo
-        };
         let commit = self.pool().put_metadata(&MetadataObject::Commit(Commit {
             root,
             parents: vec![event.after],
@@ -169,6 +162,52 @@ impl Repository {
             self.record_advance_locked(&branch, Some(event.after), commit, None, Some((id, kind)))?;
         Ok(Reversal { operation, commit })
     }
+
+    pub(crate) fn verify_reversal_intent(
+        &self,
+        plan: &crate::workspace::SwitchPlan,
+        related: Uuid,
+        kind: OperationKind,
+    ) -> io::Result<()> {
+        let event = self.operation(related)?.ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "reversal is missing its source operation",
+            )
+        })?;
+        let commit = crate::history::load_commit(self, plan.new_tip)?;
+        let root_matches = if let Some(before) = event.before {
+            commit.root == crate::history::load_commit(self, before)?.root
+        } else {
+            let tree = self
+                .pool()
+                .get_metadata(commit.root, crate::format::Kind::Tree)?;
+            matches!(tree, crate::format::MetadataObject::Tree(entries) if entries.is_empty())
+        };
+        if !reversal_allowed(kind, event.kind)
+            || event.subject != plan.origin.as_str()
+            || plan.old_tip != Some(event.after)
+            || commit.parents.as_slice() != [event.after]
+            || !root_matches
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "reversal journal differs from its exact source operation",
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(any(unix, windows))]
+fn reversal_allowed(action: OperationKind, source: OperationKind) -> bool {
+    matches!(
+        (action, source),
+        (
+            OperationKind::Undo,
+            OperationKind::Commit | OperationKind::Merge | OperationKind::Redo
+        ) | (OperationKind::Redo, OperationKind::Undo)
+    )
 }
 
 pub(crate) fn ensure_schema(tx: &Transaction<'_>) -> io::Result<()> {

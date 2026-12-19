@@ -4,7 +4,7 @@ use ravel::{replay::ReplaySource, selector::Revision};
 use serde_json::json;
 use std::io;
 use std::io::Write;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use uuid::Uuid;
 
 #[derive(Args)]
@@ -29,7 +29,7 @@ pub(super) struct CherryPickArgs {
     pending: bool,
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 pub(super) fn run(_: &crate::Cli, _: &CherryPickArgs) -> io::Result<()> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
@@ -37,7 +37,7 @@ pub(super) fn run(_: &crate::Cli, _: &CherryPickArgs) -> io::Result<()> {
     ))
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(super) fn run(cli: &crate::Cli, args: &CherryPickArgs) -> io::Result<()> {
     let repo = crate::repository_at(cli)?;
     let any = repo.pending_switch()?;
@@ -126,7 +126,7 @@ pub(super) fn run(cli: &crate::Cli, args: &CherryPickArgs) -> io::Result<()> {
     )
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn outcome(
     cli: &crate::Cli,
     phase: &str,
