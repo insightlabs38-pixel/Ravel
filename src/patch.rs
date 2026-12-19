@@ -1,7 +1,7 @@
 //! Portable native file deltas: bind exact preimages, verify all replacement
 //! bodies privately, then stage one index transaction without touching files.
 use crate::{
-    bundle::{self, HashReader, HashWriter},
+    bundle::{self, HashReader, HashWriter, compact},
     format::{Kind, Mode},
     index,
     object::ObjectId,
@@ -24,6 +24,7 @@ use std::{
 const MAGIC: &[u8] = b"RAVEL-PATCH\x01";
 const MAX_HEADER: usize = 8 << 20;
 const MAX_PATHS: usize = 16_384;
+const COMPACT_LIMITS: compact::Limits = compact::Limits::with_header(MAX_HEADER);
 type Node = (Mode, ObjectId);
 type Edit = (RepoPath, Option<Node>, Option<Node>);
 
@@ -136,6 +137,26 @@ impl Repository {
         target: &Revision,
         into: &Path,
     ) -> io::Result<PatchReceipt> {
+        self.write_patch_wrapped(base, target, into, false)
+    }
+
+    /// Wrap the unchanged logical patch in one bounded Zstd transport frame.
+    pub fn write_compact_patch(
+        &self,
+        base: &Revision,
+        target: &Revision,
+        into: &Path,
+    ) -> io::Result<PatchReceipt> {
+        self.write_patch_wrapped(base, target, into, true)
+    }
+
+    fn write_patch_wrapped(
+        &self,
+        base: &Revision,
+        target: &Revision,
+        into: &Path,
+        compressed: bool,
+    ) -> io::Result<PatchReceipt> {
         match std::fs::symlink_metadata(into) {
             Ok(_) => {
                 return Err(io::Error::new(
@@ -183,20 +204,15 @@ impl Repository {
             .filter(|path| !path.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
         let mut staged = tempfile::NamedTempFile::new_in(parent)?;
-        let mut total = 0;
-        {
-            let mut raw = BufWriter::new(staged.as_file_mut());
-            let checksum = {
-                let mut writer = HashWriter::new(&mut raw);
-                writer.write_all(MAGIC)?;
-                writer.write_all(&(bytes.len() as u32).to_le_bytes())?;
-                writer.write_all(&bytes)?;
-                bundle::write_records(self, &changes.bodies, &mut writer, &mut total)?;
-                writer.hash.finalize()
-            };
-            raw.write_all(checksum.as_bytes())?;
-            raw.flush()?;
-        }
+        let total = if compressed {
+            let mut encoded = compact::start(staged.as_file_mut())?;
+            let total = write_stream(self, &bytes, &changes, &mut encoded)?;
+            encoded.finish()?;
+            compact::check_stored(staged.as_file(), COMPACT_LIMITS)?;
+            total
+        } else {
+            write_stream(self, &bytes, &changes, staged.as_file_mut())?
+        };
         staged.as_file().sync_all()?;
         staged
             .persist_noclobber(into)
@@ -213,7 +229,10 @@ impl Repository {
         expect: &Revision,
         check_only: bool,
     ) -> io::Result<StagedPatch> {
-        let mut reader = HashReader::new(BufReader::new(crate::io::open_regular_nofollow(input)?));
+        let mut reader = HashReader::new(BufReader::new(compact::Input::open(
+            crate::io::open_regular_nofollow(input)?,
+            COMPACT_LIMITS,
+        )?));
         let header = read_header(&mut reader)?;
         let changes = header.changes()?;
         let mut db = database(&self.info().root.join(".ravel"), false)?;
@@ -301,6 +320,27 @@ impl Repository {
         tx.commit().map_err(sql_error)?;
         Ok(result)
     }
+}
+
+fn write_stream(
+    repo: &Repository,
+    header: &[u8],
+    changes: &Changes,
+    output: &mut impl Write,
+) -> io::Result<u64> {
+    let mut raw = BufWriter::new(output);
+    let mut total = 0;
+    let checksum = {
+        let mut writer = HashWriter::new(&mut raw);
+        writer.write_all(MAGIC)?;
+        writer.write_all(&(header.len() as u32).to_le_bytes())?;
+        writer.write_all(header)?;
+        bundle::write_records(repo, &changes.bodies, &mut writer, &mut total)?;
+        writer.hash.finalize()
+    };
+    raw.write_all(checksum.as_bytes())?;
+    raw.flush()?;
+    Ok(total)
 }
 
 fn validate_destination(

@@ -245,3 +245,104 @@ fn exact_rename_reuses_a_verified_preimage_body_without_transferring_it() {
     );
     receiver.verify(true).unwrap();
 }
+
+#[test]
+fn compact_patch_preserves_native_bytes_and_rejects_damage_before_staging() {
+    let family = tempfile::tempdir().unwrap();
+    let root = family.path();
+    let (donor, source, base) = ready(root, "compact-donor");
+    let (local, target, same) = ready(root, "compact-recipient");
+    assert_eq!(base, same);
+    let bytes = b"repeat throughout this patch\n".repeat(16_384);
+    fs::write(donor.join("replace"), &bytes).unwrap();
+    source
+        .stage_files(vec!["replace".parse().unwrap()])
+        .unwrap();
+    let after = source
+        .commit_staged(&"main".parse().unwrap(), who(), b"target".to_vec())
+        .unwrap();
+    let raw = root.join("raw");
+    let packed = root.join("compact");
+    let again = root.join("again");
+    let from = Revision::Commit(base);
+    let to = Revision::Commit(after);
+    source.write_patch(&from, &to, &raw).unwrap();
+    let receipt = json(cli(
+        &donor,
+        &[
+            "patch",
+            "create",
+            "--from",
+            &base.to_string(),
+            "--to",
+            &after.to_string(),
+            "--into",
+            packed.to_str().unwrap(),
+            "--compact",
+        ],
+    ));
+    assert_eq!(receipt["patch"]["paths"], 1);
+    assert_eq!(receipt["patch"]["payload_bytes"], bytes.len());
+    source.write_compact_patch(&from, &to, &again).unwrap();
+    let packed_bytes = fs::read(&packed).unwrap();
+    let raw_bytes = fs::read(&raw).unwrap();
+    let marker = b"RAVEL-BUNDLZ\x01";
+    assert_eq!(&packed_bytes[..marker.len()], marker);
+    assert_eq!(
+        zstd::stream::decode_all(&packed_bytes[marker.len()..]).unwrap(),
+        raw_bytes
+    );
+    assert_eq!(packed_bytes, fs::read(&again).unwrap());
+    assert!(packed_bytes.len() < raw_bytes.len() / 10);
+    assert!(source.write_compact_patch(&from, &to, &packed).is_err());
+    assert_eq!(packed_bytes, fs::read(&packed).unwrap());
+
+    let mut trailing = packed_bytes.clone();
+    trailing.extend_from_slice(b"trailing");
+    let mut second = packed_bytes.clone();
+    second.extend_from_slice(&packed_bytes[marker.len()..]);
+    let mut bad_native = raw_bytes;
+    *bad_native.last_mut().unwrap() ^= 1;
+    let mut bad_inner = marker.to_vec();
+    bad_inner.extend_from_slice(&zstd::stream::encode_all(&bad_native[..], 3).unwrap());
+    for (name, data) in [
+        ("truncated", &packed_bytes[..packed_bytes.len() - 1]),
+        ("trailing", &trailing),
+        ("second-frame", &second),
+        ("bad-inner", &bad_inner),
+    ] {
+        let invalid = root.join(name);
+        fs::write(&invalid, data).unwrap();
+        assert!(
+            !cli(
+                &local,
+                &[
+                    "patch",
+                    "stage",
+                    invalid.to_str().unwrap(),
+                    "--expect",
+                    &base.to_string()
+                ]
+            )
+            .status
+            .success(),
+            "{name}"
+        );
+        assert!(
+            target.pool().verify_blob(blob_id(&bytes)).is_err(),
+            "{name}"
+        );
+    }
+
+    target.stage_patch(&packed, &from, true).unwrap();
+    assert!(target.pool().verify_blob(blob_id(&bytes)).is_err());
+    target.stage_patch(&packed, &from, false).unwrap();
+    assert_eq!(
+        fs::read(local.join("replace")).unwrap(),
+        b"older exact bytes"
+    );
+    let found = target
+        .commit_staged(&"main".parse().unwrap(), who(), b"target".to_vec())
+        .unwrap();
+    assert_eq!(found, after);
+}

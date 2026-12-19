@@ -16,6 +16,9 @@ pub(super) enum PatchCommand {
         to: Revision,
         #[arg(long)]
         into: PathBuf,
+        /// Wrap the same verified patch in one bounded compressed frame.
+        #[arg(long)]
+        compact: bool,
     },
     /// Verify and stage a patch against the exact active tip; leave files untouched.
     Stage {
@@ -32,8 +35,17 @@ pub(super) fn run(cli: &crate::Cli, command: &PatchCommand) -> io::Result<()> {
     let repo = crate::repository_at(cli)?;
     let mut out = io::stdout().lock();
     match command {
-        PatchCommand::Create { from, to, into } => {
-            let result = repo.write_patch(from, to, into)?;
+        PatchCommand::Create {
+            from,
+            to,
+            into,
+            compact,
+        } => {
+            let result = if *compact {
+                repo.write_compact_patch(from, to, into)?
+            } else {
+                repo.write_patch(from, to, into)?
+            };
             if cli.json {
                 writeln!(out, "{}", json!({"schema":1,"patch":result}))
             } else {

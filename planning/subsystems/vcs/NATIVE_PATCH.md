@@ -1,11 +1,13 @@
 # Native file patches
 
-`ravel patch create --from BASE --to TARGET --into change.ravelpatch`
+`ravel patch create --from BASE --to TARGET --into change.ravelpatch [--compact]`
 creates a deterministic delta between committed trees. It carries sorted
 explicit paths, exact old/new mode and Blob identity, and only the required
 new checked bodies. A rename or mode-only edit can reuse a verified exact
 preimage body; no duplicate body is sent. Unlike a thin bundle, this does
-not carry Commit ancestry, refs, or a repository checkout.
+not carry Commit ancestry, refs, or a repository checkout. The optional
+compact transport wraps the identical verified logical bytes in one bounded
+Zstd frame, and the receiver checks both encoded and decoded end-of-stream.
 
 `ravel patch stage change.ravelpatch --expect REV [--check]` requires an
 exact active tip and an empty index. Every old path/mode/identity must match;
