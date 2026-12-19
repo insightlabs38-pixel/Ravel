@@ -28,6 +28,8 @@ on:
       - 'tests/checkout_portable.rs'
       - 'src/merge.rs'
       - 'src/merge_state.rs'
+      - 'src/json_merge.rs'
+      - 'tests/json_diff.rs'
       - 'src/replay.rs'
       - 'src/operations.rs'
       - 'tests/cherry_pick.rs'

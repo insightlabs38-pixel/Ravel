@@ -11,7 +11,7 @@ use crate::{
     workspace::{active_branch, schema},
 };
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
-use std::io;
+use std::{collections::BTreeSet, io};
 use uuid::Uuid;
 
 pub use crate::replay::Choice;
@@ -31,6 +31,18 @@ pub struct MergeDraft {
     pub ours: ObjectId,
     pub theirs: ObjectId,
     pub conflicts: Vec<ConflictChoice>,
+}
+
+pub(crate) const MAX_FILE_RESOLUTIONS: usize = 16;
+pub(crate) const MAX_RESOLUTION_BYTES: usize = 8 << 20;
+
+type ExistingChoice = (Option<Choice>, Option<(Mode, ObjectId)>);
+
+pub(crate) struct FileResolution<'a> {
+    pub path: &'a RepoPath,
+    pub data: &'a [u8],
+    pub mode: Mode,
+    pub expected: Option<ExistingChoice>,
 }
 
 impl Repository {
@@ -239,44 +251,91 @@ impl Repository {
         data: &[u8],
         executable: bool,
     ) -> io::Result<ObjectId> {
-        if data.len() > 8 << 20 {
-            return Err(invalid("custom merge resolution exceeds 8 MiB"));
+        let mode = if executable {
+            Mode::Executable
+        } else {
+            Mode::File
+        };
+        self.choose_merge_files(
+            operation,
+            &[FileResolution {
+                path,
+                data,
+                mode,
+                expected: None,
+            }],
+        )?
+        .into_iter()
+        .next()
+        .ok_or_else(|| invalid("custom resolution was not recorded"))
+    }
+
+    /// Validate all paths before pooling any bytes, and publish every choice
+    /// in one transaction. The immutable results themselves are not refs.
+    pub(crate) fn choose_merge_files(
+        &self,
+        operation: Uuid,
+        edits: &[FileResolution<'_>],
+    ) -> io::Result<Vec<ObjectId>> {
+        if edits.is_empty() || edits.len() > MAX_FILE_RESOLUTIONS {
+            return Err(invalid(
+                "custom resolution needs 1 to 16 distinct conflict paths",
+            ));
+        }
+        let mut paths = BTreeSet::new();
+        let mut bytes = 0;
+        for edit in edits {
+            if !paths.insert(edit.path) || !matches!(edit.mode, Mode::File | Mode::Executable) {
+                return Err(invalid("invalid or duplicate custom merge resolution"));
+            }
+            bytes = usize::checked_add(bytes, edit.data.len())
+                .filter(|&size| size <= MAX_RESOLUTION_BYTES)
+                .ok_or_else(|| invalid("custom merge resolution exceeds 8 MiB"))?;
         }
         let _lock = self.lock_worktree(true)?;
         let draft = self
             .pending_merge()?
             .filter(|d| d.operation == operation)
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no matching merge draft"))?;
-        let entry = draft
-            .conflicts
-            .iter()
-            .find(|c| c.conflict.path == *path)
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::NotFound,
-                    "path is not in the specified unresolved merge",
-                )
-            })?;
-        if entry.conflict.kind == ConflictKind::FileType
-            || [
-                entry.conflict.base,
-                entry.conflict.ours,
-                entry.conflict.theirs,
-            ]
-            .into_iter()
-            .flatten()
-            .any(|(mode, _)| !matches!(mode, Mode::File | Mode::Executable))
-        {
-            return Err(invalid(
-                "custom resolution is limited to regular-file conflicts",
-            ));
+        for edit in edits {
+            let at = draft
+                .conflicts
+                .binary_search_by(|row| row.conflict.path.cmp(edit.path))
+                .map_err(|_| {
+                    io::Error::new(
+                        io::ErrorKind::NotFound,
+                        "path is not in the specified unresolved merge",
+                    )
+                })?;
+            let entry = &draft.conflicts[at];
+            if entry.conflict.kind == ConflictKind::FileType
+                || [
+                    entry.conflict.base,
+                    entry.conflict.ours,
+                    entry.conflict.theirs,
+                ]
+                .into_iter()
+                .flatten()
+                .any(|(mode, _)| !matches!(mode, Mode::File | Mode::Executable))
+            {
+                return Err(invalid(
+                    "custom resolution is limited to regular-file conflicts",
+                ));
+            }
+            if edit
+                .expected
+                .is_some_and(|expected| expected != (entry.choice, entry.custom))
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "merge choice changed while planning; no resolution was recorded",
+                ));
+            }
         }
-        let mode = if executable {
-            Mode::Executable
-        } else {
-            Mode::File
-        };
-        let blob = self.pool().put_blob(data, data.len() as u64)?;
+        let mut blobs = Vec::with_capacity(edits.len());
+        for edit in edits {
+            blobs.push(self.pool().put_blob(edit.data, edit.data.len() as u64)?);
+        }
         let mut db = database(&self.info().root.join(".ravel"), false)?;
         let tx = db
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -290,24 +349,40 @@ impl Repository {
                 "the active tip changed since the merge draft",
             ));
         }
-        if tx
-            .execute(
-                "UPDATE merge_choices SET choice=NULL WHERE operation=?1 AND path=?2",
-                params![operation.to_string(), path.as_str()],
-            )
-            .map_err(sql_error)?
-            != 1
+        let key = operation.to_string();
         {
-            return Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                "merge conflict disappeared",
-            ));
+            let mut update = tx
+                .prepare("UPDATE merge_choices SET choice=NULL WHERE operation=?1 AND path=?2")
+                .map_err(sql_error)?;
+            let mut insert = tx
+                .prepare(
+                    "INSERT INTO merge_file_resolutions VALUES(?1,?2,?3)
+                 ON CONFLICT(operation,path) DO UPDATE SET node=excluded.node",
+                )
+                .map_err(sql_error)?;
+            for (edit, &blob) in edits.iter().zip(&blobs) {
+                if update
+                    .execute(params![key, edit.path.as_str()])
+                    .map_err(sql_error)?
+                    != 1
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::NotFound,
+                        "merge conflict disappeared",
+                    ));
+                }
+                let node = encode_node(Some((edit.mode, blob))).expect("custom node is present");
+                insert
+                    .execute(params![key, edit.path.as_str(), &node[..]])
+                    .map_err(sql_error)?;
+                #[cfg(test)]
+                if std::env::var_os("RAVEL_TEST_MERGE_BATCH_CUT").is_some() {
+                    std::process::exit(91);
+                }
+            }
         }
-        let node = encode_node(Some((mode, blob))).expect("custom node is present");
-        tx.execute("INSERT INTO merge_file_resolutions VALUES(?1,?2,?3) ON CONFLICT(operation,path) DO UPDATE SET node=excluded.node",
-            params![operation.to_string(), path.as_str(), &node[..]]).map_err(sql_error)?;
         tx.commit().map_err(sql_error)?;
-        Ok(blob)
+        Ok(blobs)
     }
 
     pub fn abort_merge_draft(&self, operation: Uuid) -> io::Result<bool> {
@@ -355,4 +430,153 @@ fn decode_id(raw: Vec<u8>) -> io::Result<ObjectId> {
 
 fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
+#[cfg(all(test, any(unix, windows)))]
+mod batch_tests {
+    use super::*;
+    use crate::{
+        format::{Commit, Identity, MetadataObject, TreeEntry},
+        merge::StartedMerge,
+        object::blob_id,
+        selector::Revision,
+    };
+    use std::{fs, path::Path, process::Command};
+
+    fn fixture(root: &Path) -> (Repository, ObjectId, Uuid) {
+        let repo = Repository::initialize(root).unwrap();
+        let who = Identity {
+            name: b"Merge batch".to_vec(),
+            email: b"merge-batch@example.test".to_vec(),
+            seconds: 1,
+            offset_minutes: 0,
+        };
+        let make = |bytes: &[u8], parent| {
+            let blob = repo.pool().put_blob(bytes, bytes.len() as u64).unwrap();
+            let entries = ["a.json", "b.json"]
+                .into_iter()
+                .map(|name| TreeEntry {
+                    name: name.as_bytes().to_vec(),
+                    mode: Mode::File,
+                    child: blob,
+                })
+                .collect();
+            let root = repo
+                .pool()
+                .put_metadata(&MetadataObject::Tree(entries))
+                .unwrap();
+            repo.pool()
+                .put_metadata(&MetadataObject::Commit(Commit {
+                    root,
+                    parents: Option::into_iter(parent).collect(),
+                    author: who.clone(),
+                    committer: who.clone(),
+                    message: b"exact fixture".to_vec(),
+                }))
+                .unwrap()
+        };
+        let base = make(br#"{"a":0,"b":0}"#, None);
+        let ours = make(br#"{"a":1,"b":0}"#, Some(base));
+        let theirs = make(br#"{"a":0,"b":2}"#, Some(base));
+        let main = "main".parse().unwrap();
+        repo.compare_and_set_branch(&main, None, ours).unwrap();
+        fs::write(root.join("a.json"), br#"{"a":1,"b":0}"#).unwrap();
+        fs::write(root.join("b.json"), br#"{"a":1,"b":0}"#).unwrap();
+        let StartedMerge::Conflicted(draft) =
+            repo.start_merge(&Revision::Commit(theirs), None).unwrap()
+        else {
+            panic!("expected exact conflict draft");
+        };
+        assert_eq!(draft.conflicts.len(), 2);
+        (repo, ours, draft.operation)
+    }
+
+    #[test]
+    fn json_batch_cut_child() {
+        let Some(root) = std::env::var_os("RAVEL_TEST_MERGE_BATCH_ROOT") else {
+            return;
+        };
+        let repo = Repository::open(Path::new(&root)).unwrap();
+        repo.choose_json_merge_paths(&["b.json".parse().unwrap(), "a.json".parse().unwrap()])
+            .unwrap();
+        panic!("JSON batch did not reach its atomic transaction boundary");
+    }
+
+    #[test]
+    fn process_exit_inside_json_batch_never_leaves_one_visible_resolution() {
+        let root = tempfile::tempdir().unwrap();
+        let (repo, ours, operation) = fixture(root.path());
+        let child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "merge_state::batch_tests::json_batch_cut_child"])
+            .env("RAVEL_TEST_MERGE_BATCH_ROOT", root.path())
+            .env("RAVEL_TEST_MERGE_BATCH_CUT", "1")
+            .output()
+            .unwrap();
+        assert_eq!(child.status.code(), Some(91), "{child:?}");
+        let fresh = Repository::open(root.path()).unwrap();
+        let pending = fresh.pending_merge().unwrap().unwrap();
+        assert_eq!(pending.operation, operation);
+        assert!(
+            pending
+                .conflicts
+                .iter()
+                .all(|r| r.choice.is_none() && r.custom.is_none())
+        );
+        assert_eq!(
+            repo.read_branch(&"main".parse().unwrap()).unwrap(),
+            Some(ours)
+        );
+        assert_eq!(
+            fs::read(root.path().join("a.json")).unwrap(),
+            br#"{"a":1,"b":0}"#
+        );
+        fresh
+            .choose_json_merge_paths(&["a.json".parse().unwrap(), "b.json".parse().unwrap()])
+            .unwrap();
+        assert!(
+            fresh
+                .pending_merge()
+                .unwrap()
+                .unwrap()
+                .conflicts
+                .iter()
+                .all(|r| r.custom.is_some())
+        );
+        fresh.verify(true).unwrap();
+    }
+
+    #[test]
+    fn a_newer_review_choice_refuses_stale_batch_before_storing_new_content() {
+        let root = tempfile::tempdir().unwrap();
+        let (repo, _, operation) = fixture(root.path());
+        let first = "a.json".parse().unwrap();
+        let second = "b.json".parse().unwrap();
+        repo.choose_merge_resolution(operation, &second, Choice::Ours)
+            .unwrap();
+        let new = b"previously absent custom value";
+        let edits = [
+            FileResolution {
+                path: &first,
+                data: new,
+                mode: Mode::File,
+                expected: Some((None, None)),
+            },
+            FileResolution {
+                path: &second,
+                data: new,
+                mode: Mode::File,
+                expected: Some((None, None)),
+            },
+        ];
+        assert_eq!(
+            repo.choose_merge_files(operation, &edits)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::WouldBlock
+        );
+        let draft = repo.pending_merge().unwrap().unwrap();
+        assert!(draft.conflicts[0].custom.is_none());
+        assert_eq!(draft.conflicts[1].choice, Some(Choice::Ours));
+        assert!(repo.pool().verify_blob(blob_id(new)).is_err());
+    }
 }

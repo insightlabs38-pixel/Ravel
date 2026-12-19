@@ -1,13 +1,19 @@
 //! A read-only, conservative three-way plan for exact committed JSON.
 use crate::{
+    format::Mode,
     json_diff::committed_json,
+    merge_state::{FileResolution, MAX_FILE_RESOLUTIONS, MAX_RESOLUTION_BYTES},
+    object::ObjectId,
     path::RepoPath,
     repository::{Repository, database, sql_error},
     selector::{Revision, resolve},
 };
 use serde::Serialize;
 use serde_json::{Map, Value};
-use std::{collections::BTreeSet, io};
+use std::{
+    collections::BTreeSet,
+    io::{self, Write},
+};
 
 #[derive(Debug, Serialize)]
 pub struct JsonMergePlan {
@@ -49,6 +55,88 @@ impl Repository {
         let ours = resolve(self, &tx, ours)?;
         let theirs = resolve(self, &tx, theirs)?;
         tx.commit().map_err(sql_error)?;
+        self.json_merge_at(base, ours, theirs, path)
+    }
+
+    /// Record selected clean JSON solutions at the exact pending draft.
+    /// Any unsupported path or unresolved value leaves every choice unchanged.
+    pub fn choose_json_merge_paths(&self, paths: &[RepoPath]) -> io::Result<uuid::Uuid> {
+        if paths.is_empty()
+            || paths.len() > MAX_FILE_RESOLUTIONS
+            || paths.iter().collect::<BTreeSet<_>>().len() != paths.len()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "JSON resolution needs 1 to 16 distinct conflict paths",
+            ));
+        }
+        let draft = self
+            .pending_merge()?
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no merge conflict draft"))?;
+        let mut planned = Vec::with_capacity(paths.len());
+        let mut remaining = MAX_RESOLUTION_BYTES;
+        for path in paths {
+            let at = draft
+                .conflicts
+                .binary_search_by(|row| row.conflict.path.cmp(path))
+                .map_err(|_| {
+                    io::Error::new(io::ErrorKind::NotFound, "path is not in the merge draft")
+                })?;
+            let previous = &draft.conflicts[at];
+            let plan = self
+                .json_merge_at(draft.base, draft.ours, draft.theirs, path)
+                .map_err(|error| {
+                    io::Error::new(
+                        error.kind(),
+                        format!("{}: {error}; no resolution was recorded", path.as_str()),
+                    )
+                })?;
+            let Some(value) = plan.merged else {
+                let pointer = plan
+                    .conflicts
+                    .first()
+                    .map(|c| c.pointer.as_str())
+                    .unwrap_or("");
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    format!(
+                        "{}: JSON plan has {} conflicting value(s), first at {:?}; no resolution was recorded",
+                        path.as_str(),
+                        plan.conflicts.len(),
+                        pointer,
+                    ),
+                ));
+            };
+            let mut output = LimitedOutput {
+                bytes: Vec::new(),
+                remaining,
+            };
+            serde_json::to_writer_pretty(&mut output, &value).map_err(io::Error::other)?;
+            output.write_all(b"\n")?;
+            remaining = output.remaining;
+            let mode = Mode::try_from(plan.mode).map_err(io::Error::other)?;
+            planned.push((path, output.bytes, mode, (previous.choice, previous.custom)));
+        }
+        let edits: Vec<_> = planned
+            .iter()
+            .map(|(path, bytes, mode, previous)| FileResolution {
+                path,
+                data: bytes,
+                mode: *mode,
+                expected: Some(*previous),
+            })
+            .collect();
+        self.choose_merge_files(draft.operation, &edits)?;
+        Ok(draft.operation)
+    }
+
+    fn json_merge_at(
+        &self,
+        base: ObjectId,
+        ours: ObjectId,
+        theirs: ObjectId,
+        path: &RepoPath,
+    ) -> io::Result<JsonMergePlan> {
         let (base_mode, a) = committed_json(self, base, path)?;
         let (ours_mode, b) = committed_json(self, ours, path)?;
         let (theirs_mode, c) = committed_json(self, theirs, path)?;
@@ -68,6 +156,28 @@ impl Repository {
             merged: if conflicts.is_empty() { value } else { None },
             conflicts,
         })
+    }
+}
+
+struct LimitedOutput {
+    bytes: Vec<u8>,
+    remaining: usize,
+}
+
+impl Write for LimitedOutput {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.remaining = self.remaining.checked_sub(bytes.len()).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "JSON resolution exceeds the 8 MiB output budget",
+            )
+        })?;
+        self.bytes.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
     }
 }
 

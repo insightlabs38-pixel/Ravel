@@ -6,4 +6,13 @@ This is an opt-in integer JSON profile, not an automatic replacement for ordinar
 
 `ravel --json merge-json-plan PATH --base BASE --ours OURS --theirs THEIRS` previews a three-way comparison under the same parser profile. It combines independent edits to existing objects, treats arrays atomically, and reports exact pointers for competing values, add/add and delete/modify conflicts. A conflict with present JSON null is distinct from a missing key. On conflict no partial merged value is returned. The plan is read-only and does not replace ordinary merge, resolve a worktree conflict, publish any objects or apply the prospective JSON.
 
-For an existing Unix merge draft, `ravel merge --resolve-json PATH` opts that exact conflict path into the structured planner. It uses the base and two tips already pinned by the draft; it cannot pick different revisions. A clean, deterministic pretty-printed JSON value becomes an immutable custom resolution and is still applied only by the normal `merge --continue` journal. A conflicting or unsupported input records nothing. This can reformat the chosen JSON file; unselected paths and ordinary merge behavior are unchanged.
+For an existing merge draft on Unix or Windows, `ravel merge --resolve-json PATH`
+opts that exact conflict path into the structured planner. Repeat the option
+for up to 16 distinct paths to record a batch. Every plan uses the base and
+two tips already pinned by the draft; a missing path, unsupported input, or
+competing value rejects the whole batch. Combined pretty-printed output is
+bounded at 8 MiB, and if another process changes a selected resolution while
+planning, it is not overwritten. All accepted choices enter one transaction;
+they do not change working files or refs. The normal `merge --continue`
+journal still checks the dirty worktree and applies the full merge. Only
+selected JSON paths can be reformatted.

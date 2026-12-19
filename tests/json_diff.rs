@@ -251,3 +251,133 @@ fn three_way_json_plan_resolves_disjoint_fields_without_hiding_overlap_or_writin
         assert!(repo.pending_merge().unwrap().is_none());
     }
 }
+
+#[cfg(any(unix, windows))]
+#[test]
+fn selected_json_conflicts_are_resolved_together_or_not_at_all() {
+    use ravel::{
+        format::{Commit, MetadataObject, Mode, TreeEntry},
+        object::blob_id,
+        selector::Revision,
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let repo = Repository::initialize(root).unwrap();
+    let who = Identity {
+        name: b"JSON batch".to_vec(),
+        email: b"batch@example.test".to_vec(),
+        seconds: 19,
+        offset_minutes: 0,
+    };
+    let make = |texts: [&[u8]; 3], parent| {
+        let mut entries = Vec::new();
+        for (name, bytes) in ["a.json", "b.json", "blocked.json"].into_iter().zip(texts) {
+            let child = repo.pool().put_blob(bytes, bytes.len() as u64).unwrap();
+            entries.push(TreeEntry {
+                name: name.as_bytes().to_vec(),
+                mode: Mode::File,
+                child,
+            });
+        }
+        let tree = repo
+            .pool()
+            .put_metadata(&MetadataObject::Tree(entries))
+            .unwrap();
+        repo.pool()
+            .put_metadata(&MetadataObject::Commit(Commit {
+                root: tree,
+                parents: Option::into_iter(parent).collect(),
+                author: who.clone(),
+                committer: who.clone(),
+                message: b"exact JSON fixture".to_vec(),
+            }))
+            .unwrap()
+    };
+    let old = br#"{"left":0,"right":0}"#;
+    let edited = br#"{"left":1,"right":0}"#;
+    let base = make([old; 3], None);
+    let new = make([edited; 3], Some(base));
+    let side = make(
+        [
+            br#"{"left":0,"right":2}"#,
+            br#"{"left":0,"right":3}"#,
+            br#"{"left":9,"right":0}"#,
+        ],
+        Some(base),
+    );
+    let main = "main".parse().unwrap();
+    repo.compare_and_set_branch(&main, None, new).unwrap();
+    for file in ["a.json", "b.json", "blocked.json"] {
+        fs::write(root.join(file), edited).unwrap();
+    }
+    let cli = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_ravel"))
+            .arg("--at")
+            .arg(root)
+            .args(["--json", "merge"])
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let target = side.to_string();
+    assert!(!cli(&[&target]).status.success());
+    let pending = repo.pending_merge().unwrap().unwrap();
+    assert_eq!(pending.conflicts.len(), 3);
+    let expected = b"{\n  \"left\": 1,\n  \"right\": 2\n}\n";
+    assert!(repo.pool().verify_blob(blob_id(expected)).is_err());
+    for group in [
+        ["--resolve-json", "a.json", "--resolve-json", "blocked.json"],
+        ["--resolve-json", "a.json", "--resolve-json", "a.json"],
+        ["--resolve-json", "a.json", "--resolve-json", "missing.json"],
+    ] {
+        let outcome = cli(&group);
+        assert!(!outcome.status.success(), "{group:?}: {outcome:?}");
+        let current = repo.pending_merge().unwrap().unwrap();
+        assert_eq!(current.operation, pending.operation);
+        assert!(
+            current
+                .conflicts
+                .iter()
+                .all(|row| row.choice.is_none() && row.custom.is_none())
+        );
+        assert!(repo.pool().verify_blob(blob_id(expected)).is_err());
+    }
+    let result = cli(&["--resolve-json", "b.json", "--resolve-json", "a.json"]);
+    assert!(result.status.success(), "{result:?}");
+    let reopened = Repository::open(root).unwrap();
+    let current = reopened.pending_merge().unwrap().unwrap();
+    assert_eq!(current.operation, pending.operation);
+    assert_eq!(current.conflicts[0].custom.unwrap().1, blob_id(expected));
+    assert!(current.conflicts[1].custom.is_some());
+    assert!(current.conflicts[2].custom.is_none());
+    assert_eq!(fs::read(root.join("a.json")).unwrap(), edited);
+    assert_eq!(fs::read(root.join("b.json")).unwrap(), edited);
+    assert_eq!(reopened.read_branch(&main).unwrap(), Some(new));
+    assert!(cli(&["--ours", "blocked.json"]).status.success());
+    let done = cli(&[
+        "--continue",
+        "-m",
+        "Batch resolve",
+        "--author-name",
+        "Fixture",
+        "--author-email",
+        "fixture@example.test",
+    ]);
+    assert!(done.status.success(), "{done:?}");
+    let tip = reopened.read_branch(&main).unwrap().unwrap();
+    assert_eq!(
+        reopened
+            .inspect_revision(&Revision::Commit(tip))
+            .unwrap()
+            .commit
+            .parents,
+        [new, side]
+    );
+    assert_eq!(fs::read(root.join("a.json")).unwrap(), expected);
+    assert_eq!(
+        fs::read(root.join("b.json")).unwrap(),
+        b"{\n  \"left\": 1,\n  \"right\": 3\n}\n"
+    );
+    assert_eq!(fs::read(root.join("blocked.json")).unwrap(), edited);
+    reopened.verify(true).unwrap();
+}
