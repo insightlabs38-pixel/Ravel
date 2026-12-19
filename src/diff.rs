@@ -11,7 +11,7 @@ use crate::{
     restore::open_directory,
     selector::{Revision, resolve},
     text_diff::{TEXT_LIMIT, TextDiff, compare_lines},
-    transition::Files,
+    transition::{Files, ordered_files},
     workspace::active_branch,
 };
 use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt};
@@ -21,7 +21,7 @@ use cap_std::{
 };
 use serde::Serialize;
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     io::{self, Write},
 };
 
@@ -167,19 +167,28 @@ impl Repository {
         with_edits: bool,
         report: &mut Report,
     ) -> io::Result<()> {
-        let paths: BTreeSet<_> = old.keys().chain(new.keys()).collect();
+        self.diff_pairs(|| ordered_files(old, new), with_edits, report)
+    }
+
+    fn diff_pairs<'a, I>(
+        &self,
+        pairs: impl Fn() -> I,
+        with_edits: bool,
+        report: &mut Report,
+    ) -> io::Result<()>
+    where
+        I: Iterator<Item = (&'a RepoPath, Option<Node>, Option<Node>)>,
+    {
         let mut removed = BTreeMap::new();
         let mut added = BTreeMap::new();
-        for path in &paths {
-            match (old.get(*path), new.get(*path)) {
-                (Some(node), None) => unique(&mut removed, *node, path),
-                (None, Some(node)) => unique(&mut added, *node, path),
+        for (path, before, after) in pairs() {
+            match (before, after) {
+                (Some(node), None) => unique(&mut removed, node, path),
+                (None, Some(node)) => unique(&mut added, node, path),
                 _ => (),
             }
         }
-        for path in paths {
-            let before = old.get(path).copied();
-            let after = new.get(path).copied();
+        for (path, before, after) in pairs() {
             if before == after {
                 continue;
             }
@@ -371,4 +380,140 @@ fn capture(root: &Dir, path: &RepoPath) -> io::Result<Working> {
         ));
     }
     Ok(Working::File((index::mode(&after), id), preview.bytes()))
+}
+
+#[cfg(test)]
+mod ordered_diff_tests {
+    use super::*;
+    use std::{collections::BTreeSet, hint::black_box, time::Instant};
+
+    fn reference(repo: &Repository, old: &Files, new: &Files, patch: bool) -> Report {
+        let paths: BTreeSet<_> = old.keys().chain(new.keys()).collect();
+        let mut report = Report::default();
+        repo.diff_pairs(
+            || {
+                paths
+                    .iter()
+                    .map(|&path| (path, old.get(path).copied(), new.get(path).copied()))
+            },
+            patch,
+            &mut report,
+        )
+        .unwrap();
+        report
+    }
+
+    fn ordered(repo: &Repository, old: &Files, new: &Files, patch: bool) -> Report {
+        let mut report = Report::default();
+        repo.diff_maps(old, new, patch, &mut report).unwrap();
+        report
+    }
+
+    fn data(repo: &Repository, bytes: &[u8]) -> Node {
+        let id = repo.pool().put_blob(bytes, bytes.len() as u64).unwrap();
+        (Mode::File, id)
+    }
+
+    fn exact(left: &Report, right: &Report) {
+        assert_eq!(left.bytes, right.bytes);
+        assert_eq!(
+            serde_json::to_vec(&left.rows).unwrap(),
+            serde_json::to_vec(&right.rows).unwrap()
+        );
+    }
+
+    #[test]
+    fn streaming_diff_preserves_rename_ambiguity_edits_and_modes() {
+        let t = tempfile::tempdir().unwrap();
+        let repo = Repository::initialize(t.path()).unwrap();
+        let a = data(&repo, b"before");
+        let b = data(&repo, b"after\n");
+        let c = data(&repo, b"renamed\n");
+        let files =
+            |rows: &[(&str, Node)]| rows.iter().map(|(p, n)| (p.parse().unwrap(), *n)).collect();
+        let old = files(&[
+            ("old", c),
+            ("dup-a", b),
+            ("dup-b", b),
+            ("mode", a),
+            ("edit", a),
+        ]);
+        let new = files(&[
+            ("new", c),
+            ("dup-c", b),
+            ("mode", (Mode::Executable, a.1)),
+            ("edit", b),
+        ]);
+        for patch in [true, false] {
+            let current = ordered(&repo, &old, &new, patch);
+            exact(&reference(&repo, &old, &new, patch), &current);
+            assert_eq!(
+                current
+                    .rows
+                    .iter()
+                    .filter(|row| row.kind == DiffKind::Rename)
+                    .count(),
+                1
+            );
+            assert!(
+                current
+                    .rows
+                    .iter()
+                    .any(|row| row.path == "dup-c" && row.kind == DiffKind::Add)
+            );
+            assert!(
+                current
+                    .rows
+                    .iter()
+                    .any(|row| row.path == "mode" && row.new_mode == Some(Mode::Executable as u8))
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "warm immutable diff planner A/B measurement"]
+    fn ordered_diff_comparison() {
+        let t = tempfile::tempdir().unwrap();
+        let repo = Repository::initialize(t.path()).unwrap();
+        let a = data(&repo, b"original line\n");
+        let b = data(&repo, b"new line\n");
+        let old: Files = (0..65_536)
+            .map(|n| {
+                (
+                    format!("source/group-{}/path-{n:06}", n / 1000)
+                        .parse()
+                        .unwrap(),
+                    a,
+                )
+            })
+            .collect();
+        for (changed, stride) in [(0, 512), (128, 512), (4096, 16)] {
+            let mut new = old.clone();
+            for (_, node) in new.iter_mut().step_by(stride).take(changed) {
+                *node = b;
+            }
+            let baseline = reference(&repo, &old, &new, true);
+            assert_eq!(baseline.rows.len(), changed);
+            for round in 0..8 {
+                let measure = |stock| {
+                    let t = Instant::now();
+                    let result = black_box(if stock {
+                        reference(&repo, &old, &new, true)
+                    } else {
+                        ordered(&repo, &old, &new, true)
+                    });
+                    let us = t.elapsed().as_micros();
+                    exact(&baseline, &result);
+                    us
+                };
+                let (a, b) = if round % 2 == 0 {
+                    (measure(true), measure(false))
+                } else {
+                    let b = measure(false);
+                    (measure(true), b)
+                };
+                println!("{changed},{round},{},{a},{b}", old.len());
+            }
+        }
+    }
 }

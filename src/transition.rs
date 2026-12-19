@@ -85,7 +85,7 @@ pub fn between(old: &Files, new: &Files) -> io::Result<Vec<(RepoPath, Transition
 
 type Node = (Mode, ObjectId);
 
-fn ordered_files<'a>(
+pub(crate) fn ordered_files<'a>(
     old: &'a Files,
     new: &'a Files,
 ) -> impl Iterator<Item = (&'a RepoPath, Option<Node>, Option<Node>)> {
