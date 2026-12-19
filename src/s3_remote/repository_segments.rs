@@ -116,33 +116,94 @@ impl S3Remote {
         // Charge logical bytes, including repeated parts, before requesting any of them.
         budget(total, descriptor.bytes)?;
         let len = descriptor.bytes;
-        let parts = descriptor
-            .parts
-            .iter()
-            .map(|part| {
-                let id: ObjectId = part.parse().map_err(io::Error::other)?;
-                if id.to_string() != *part {
-                    return Err(invalid("noncanonical repository Blob part identity"));
-                }
-                Ok(id)
-            })
-            .collect::<io::Result<Vec<_>>>()?;
-        let reader = SegmentReader {
-            remote: self,
-            remaining: len,
-            parts: parts.into_iter(),
-            current: io::Cursor::new(Vec::new()),
-        };
+        let parts = decode_part_ids(descriptor.parts.iter().map(String::as_str))?;
+        let reader = SegmentReader::new(self, parts, len, SegmentOwner::Repository)?;
         // Both consumers verify the reconstructed native Blob before publication.
         Ok((len, reader))
     }
+
+    pub(super) fn fetch_checked_part(
+        &self,
+        id: ObjectId,
+        bytes: usize,
+        owner: SegmentOwner,
+    ) -> io::Result<Vec<u8>> {
+        if bytes == 0 || bytes > PART {
+            return Err(invalid("invalid S3 Blob part size"));
+        }
+        let part = self
+            .transport
+            .get(&self.part_key(id)?, bytes)?
+            .ok_or_else(|| {
+                missing(match owner {
+                    SegmentOwner::Repository => "S3 repository Blob part is missing",
+                    SegmentOwner::Project => "S3 Project Blob part is missing",
+                })
+            })?;
+        if part.bytes.len() != bytes || blob_id(&part.bytes) != id {
+            return Err(invalid(match owner {
+                SegmentOwner::Repository => {
+                    "S3 repository Blob part does not match its declared identity"
+                }
+                SegmentOwner::Project => {
+                    "S3 Project Blob part does not match its declared identity"
+                }
+            }));
+        }
+        Ok(part.bytes)
+    }
+}
+
+pub(super) fn decode_part_ids<'a>(
+    parts: impl IntoIterator<Item = &'a str>,
+) -> io::Result<Vec<ObjectId>> {
+    parts
+        .into_iter()
+        .map(|part| {
+            let id: ObjectId = part.parse().map_err(io::Error::other)?;
+            if id.to_string() != part {
+                return Err(invalid("noncanonical S3 Blob part identity"));
+            }
+            Ok(id)
+        })
+        .collect()
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum SegmentOwner {
+    Repository,
+    Project,
 }
 
 pub(super) struct SegmentReader<'a> {
     remote: &'a S3Remote,
+    owner: SegmentOwner,
     remaining: u64,
     parts: std::vec::IntoIter<ObjectId>,
     current: io::Cursor<Vec<u8>>,
+}
+
+impl<'a> SegmentReader<'a> {
+    pub(super) fn new(
+        remote: &'a S3Remote,
+        parts: Vec<ObjectId>,
+        bytes: u64,
+        owner: SegmentOwner,
+    ) -> io::Result<Self> {
+        if bytes == 0
+            || bytes > MAX_SEGMENTED_BLOB
+            || parts.len() as u64 != bytes.div_ceil(PART as u64)
+        {
+            return Err(invalid("invalid S3 Blob part inventory"));
+        }
+        Ok(Self {
+            remote,
+            owner,
+            remaining: bytes,
+            parts: parts.into_iter(),
+            current: io::Cursor::new(Vec::new()),
+        })
+    }
 }
 
 impl io::Read for SegmentReader<'_> {
@@ -155,23 +216,18 @@ impl io::Read for SegmentReader<'_> {
             return Ok(n);
         }
         self.current = io::Cursor::new(Vec::new());
-        let id = self
+        let &id = self
             .parts
-            .next()
-            .ok_or_else(|| invalid("incomplete repository Blob part inventory"))?;
+            .as_slice()
+            .first()
+            .ok_or_else(|| invalid("incomplete S3 Blob part inventory"))?;
         let bytes = self.remaining.min(PART as u64) as usize;
-        let part = self
-            .remote
-            .transport
-            .get(&self.remote.part_key(id)?, bytes)?
-            .ok_or_else(|| missing("S3 repository Blob part is missing"))?;
-        if part.bytes.len() != bytes || blob_id(&part.bytes) != id {
-            return Err(invalid(
-                "S3 repository Blob part does not match its declared identity",
-            ));
-        }
+        let part = self.remote.fetch_checked_part(id, bytes, self.owner)?;
+        // Advance only when the whole part checked successfully. Retried
+        // short/Interrupted reads cannot skip a remote part.
+        let _ = self.parts.next();
         self.remaining -= bytes as u64;
-        self.current = io::Cursor::new(part.bytes);
+        self.current = io::Cursor::new(part);
         self.current.read(out)
     }
 }

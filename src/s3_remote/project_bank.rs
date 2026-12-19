@@ -1,5 +1,8 @@
 //! Versioned content-addressed Project S3 transfer without an archive-sized object.
-use super::*;
+use super::{
+    repository_segments::{SegmentOwner, SegmentReader, decode_part_ids},
+    *,
+};
 use crate::project_exchange::{
     ComponentPathExport, ComponentProjection, ProjectObjectTransfer, export_banked_component_paths,
     restore_component_projection, restore_project_bank_checked, select_banked_component,
@@ -605,10 +608,6 @@ impl S3Remote {
         })
     }
 
-    fn restore_segmented_blob(&self, row: &BankRecord, out: &mut impl io::Write) -> io::Result<()> {
-        self.stream_project_parts(row, |bytes| out.write_all(bytes))
-    }
-
     fn stream_project_parts(
         &self,
         row: &BankRecord,
@@ -618,17 +617,8 @@ impl S3Remote {
         for part in &row.parts {
             let id = part.id.parse().map_err(io::Error::other)?;
             let length = remaining.min(PART as u64);
-            let key = self.part_key(id)?;
-            let result = self
-                .transport
-                .get(&key, length as usize)?
-                .ok_or_else(|| missing("S3 Project Blob part is missing"))?;
-            if result.bytes.len() as u64 != length || blob_id(&result.bytes) != id {
-                return Err(invalid(
-                    "S3 Project Blob part does not match its declared identity",
-                ));
-            }
-            consume(&result.bytes)?;
+            let part = self.fetch_checked_part(id, length as usize, SegmentOwner::Project)?;
+            consume(&part)?;
             remaining -= length;
         }
         if remaining != 0 {
@@ -790,7 +780,7 @@ impl S3Remote {
                         blobs.push(row);
                     }
                 }
-                self.install_bank_rows(population, &repo.info().root, blobs.into_iter())?;
+                self.install_bank_rows(population, blobs.into_iter())?;
                 Ok((inventory, bytes))
             })
         })
@@ -880,10 +870,14 @@ impl S3Remote {
         Ok(())
     }
 
+    fn project_segment_reader(&self, row: &BankRecord) -> io::Result<SegmentReader<'_>> {
+        let ids = decode_part_ids(row.parts.iter().map(|part| part.id.as_str()))?;
+        SegmentReader::new(self, ids, row.bytes, SegmentOwner::Project)
+    }
+
     fn install_bank_rows<'a>(
         &self,
         population: &mut crate::pool::RecordPopulation<'_>,
-        destination_volume: &Path,
         rows: impl Iterator<Item = &'a BankRecord>,
     ) -> io::Result<()> {
         let mut expected = rows.peekable();
@@ -891,10 +885,12 @@ impl S3Remote {
             if !row.parts.is_empty() {
                 let row = expected.next().expect("peeked row");
                 let id = row.id.parse().map_err(io::Error::other)?;
-                let mut file = tempfile::tempfile_in(destination_volume)?;
-                self.restore_segmented_blob(row, &mut file)?;
-                io::Seek::rewind(&mut file)?;
-                if population.put_blob(file, row.bytes, id)? != id {
+                // Authenticate each bounded part before streaming its bytes
+                // into the one provisional native Blob. The pool still
+                // checks the exact complete length and identity before
+                // persisting it; no whole-object transfer spool is needed.
+                let reader = self.project_segment_reader(row)?;
+                if population.put_blob(reader, row.bytes, id)? != id {
                     return Err(invalid("segmented Blob has incorrect logical identity"));
                 }
                 continue;
@@ -958,7 +954,7 @@ impl S3Remote {
         let temporary = tempfile::tempdir_in(parent)?;
         let staged = crate::pool::LoosePool::open(temporary.path())?;
         staged.populate_provisional(|population| {
-            self.install_bank_rows(population, temporary.path(), descriptor.records.iter())
+            self.install_bank_rows(population, descriptor.records.iter())
         })?;
         restore_project_bank_checked(
             descriptor.header.as_bytes(),
@@ -1193,16 +1189,93 @@ mod tests {
         row.parts.truncate(1);
         row.bytes = 4;
         let mut out = Vec::new();
-        let err = remote.restore_segmented_blob(&row, &mut out).unwrap_err();
+        let err =
+            io::copy(&mut remote.project_segment_reader(&row).unwrap(), &mut out).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::NotFound);
         let key = remote.part_key(id).unwrap();
         remote
             .transport
             .put(&key, b"fake".to_vec(), PutMode::Create)
             .unwrap();
-        let err = remote.restore_segmented_blob(&row, &mut out).unwrap_err();
+        let err =
+            io::copy(&mut remote.project_segment_reader(&row).unwrap(), &mut out).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         assert!(out.is_empty());
+    }
+
+    #[test]
+    fn streamed_project_install_refuses_a_late_bad_part_or_wrong_whole_blob() {
+        let transport = Transport {
+            store: Box::new(object_store::memory::InMemory::new()),
+            runtime: tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap(),
+            prefix: Key::parse("fixtures/direct-project-segments").unwrap(),
+        };
+        let remote = S3Remote::create(transport).unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let destination = crate::pool::LoosePool::open(temp.path()).unwrap();
+        let first = vec![31; PART];
+        let last = b"exact tiny tail";
+        let ids = [blob_id(&first), blob_id(last)];
+        let size = (PART + last.len()) as u64;
+        let mut hash = crate::object::blob_hasher(size);
+        hash.update(&first);
+        hash.update(last);
+        let full = ObjectId(*hash.finalize().as_bytes());
+        remote
+            .transport
+            .put(&remote.part_key(ids[0]).unwrap(), first, PutMode::Create)
+            .unwrap();
+        let mut row = BankRecord {
+            id: full.to_string(),
+            kind: Kind::Blob as u8,
+            bytes: size,
+            etag: None,
+            version: None,
+            parts: ids
+                .into_iter()
+                .map(|id| PartRecord {
+                    id: id.to_string(),
+                    etag: None,
+                    version: None,
+                })
+                .collect(),
+        };
+        let install = |row: &BankRecord| {
+            destination.populate_provisional(|population| {
+                remote.install_bank_rows(population, std::iter::once(row))
+            })
+        };
+        assert_eq!(install(&row).unwrap_err().kind(), io::ErrorKind::NotFound);
+        assert!(destination.verify_blob(full).is_err());
+        let last_key = remote.part_key(ids[1]).unwrap();
+        remote
+            .transport
+            .put(&last_key, vec![0; last.len()], PutMode::Create)
+            .unwrap();
+        assert_eq!(
+            install(&row).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert!(destination.verify_blob(full).is_err());
+        remote
+            .transport
+            .put(&last_key, last.to_vec(), PutMode::Overwrite)
+            .unwrap();
+        let wrong = blob_id(b"independent wrong whole object");
+        row.id = wrong.to_string();
+        assert_eq!(
+            install(&row).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert!(destination.verify_blob(wrong).is_err());
+        assert!(destination.verify_blob(full).is_err());
+        row.id = full.to_string();
+        install(&row).unwrap();
+        destination.verify_blob(full).unwrap();
+        assert_eq!(destination.blob_length(full).unwrap(), size);
     }
 
     #[test]
