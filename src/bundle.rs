@@ -17,7 +17,7 @@ use std::{
 };
 use uuid::Uuid;
 
-mod compact;
+pub(crate) mod compact;
 
 const MAGIC: &[u8] = b"RAVEL-BUNDLE\x01";
 const MAX_COUNT: usize = 1_000_000;
@@ -92,7 +92,7 @@ impl Repository {
             let mut output = compact::start(staging.as_file_mut())?;
             let total = write_logical_bundle(self, root, base, &objects, &mut output)?;
             output.finish()?;
-            compact::check_stored(staging.as_file())?;
+            compact::check_stored(staging.as_file(), compact::REVISION)?;
             total
         } else {
             write_logical_bundle(self, root, base, &objects, staging.as_file_mut())?
@@ -245,9 +245,10 @@ type Header = (
     usize,
 );
 fn header(input: &Path) -> io::Result<Header> {
-    let mut reader = HashReader::new(compact::Input::open(crate::io::open_regular_nofollow(
-        input,
-    )?)?);
+    let mut reader = HashReader::new(compact::Input::open(
+        crate::io::open_regular_nofollow(input)?,
+        compact::REVISION,
+    )?);
     let mut magic = vec![0; MAGIC.len()];
     reader.read_exact(&mut magic)?;
     let incremental = magic == b"RAVEL-BUNDLE\x02";
@@ -1241,7 +1242,7 @@ mod compact_bundle_tests {
         );
         assert!(fs::metadata(&compact).unwrap().len() < fs::metadata(&raw).unwrap().len() / 10);
         let mut decoded = Vec::new();
-        compact::Input::open(File::open(&compact).unwrap())
+        compact::Input::open(File::open(&compact).unwrap(), compact::REVISION)
             .unwrap()
             .read_to_end(&mut decoded)
             .unwrap();

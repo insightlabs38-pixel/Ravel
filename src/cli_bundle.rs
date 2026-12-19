@@ -43,6 +43,9 @@ pub(super) enum BundleCommand {
     WriteRefs {
         #[arg(long)]
         into: PathBuf,
+        /// Reuse the bounded compressed frame for the named-ref archive.
+        #[arg(long)]
+        compact: bool,
     },
     /// Restore an archive's repository identity, branch names and tags.
     RestoreRefs {
@@ -65,8 +68,16 @@ pub(super) enum BundleCommand {
 }
 pub(super) fn run(cli: &crate::Cli, command: &BundleCommand) -> io::Result<()> {
     if let Some((receipt, verified)) = match command {
-        BundleCommand::WriteRefs { into } => {
-            Some((crate::repository_at(cli)?.archive_refs(into)?, false))
+        BundleCommand::WriteRefs { into, compact } => {
+            let repo = crate::repository_at(cli)?;
+            Some((
+                if *compact {
+                    repo.archive_refs_compact(into)?
+                } else {
+                    repo.archive_refs(into)?
+                },
+                false,
+            ))
         }
         BundleCommand::RestoreRefs { input, into } => {
             Some((ravel::repository_archive::restore_refs(input, into)?, false))

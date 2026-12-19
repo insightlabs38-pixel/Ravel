@@ -60,6 +60,18 @@ fn named_repo_backup_preserves_exact_history_tags_and_scope_without_workspace_by
         &["write-refs", "--into", full.to_str().unwrap()],
         true,
     );
+    let packed = root.join("history-compact.ravel");
+    let packed_result = cli(
+        &source,
+        &[
+            "write-refs",
+            "--compact",
+            "--into",
+            packed.to_str().unwrap(),
+        ],
+        true,
+    );
+    assert_eq!(packed_result, encoded);
     let bytes = fs::read(&full).unwrap();
     let repeated = root.join("repeated.ravel");
     repo.archive_refs(&repeated).unwrap();
@@ -83,6 +95,47 @@ fn named_repo_backup_preserves_exact_history_tags_and_scope_without_workspace_by
     );
     assert_eq!(checked["archive"], encoded["archive"]);
     assert_eq!(checked["verified_in_scratch"], true);
+    let compact_checked = cli(root, &["verify-refs", packed.to_str().unwrap()], true);
+    assert_eq!(compact_checked, checked);
+    let packed_dest = root.join("recovered-packed");
+    let compact_restored = cli(
+        root,
+        &[
+            "restore-refs",
+            packed.to_str().unwrap(),
+            "--into",
+            packed_dest.to_str().unwrap(),
+        ],
+        true,
+    );
+    assert_eq!(compact_restored["archive"], encoded["archive"]);
+    let compact_repo = Repository::open(&packed_dest).unwrap();
+    assert_eq!(compact_repo.info().id, id);
+    assert_eq!(compact_repo.current_branch().unwrap(), side);
+    assert_eq!(compact_repo.read_branch(&branch).unwrap(), Some(common));
+    assert_eq!(compact_repo.tags().unwrap()[0].id, note.id);
+    compact_repo.verify(true).unwrap();
+    let wrong_kind = root.join("wrong-logical-archive-kind");
+    assert!(ravel::bundle::restore(&packed, &wrong_kind).is_err());
+    assert!(!wrong_kind.exists());
+    let broken_packed = root.join("trailing-compressed");
+    let mut physical = fs::read(&packed).unwrap();
+    physical.extend_from_slice(b"not inside the single frame");
+    fs::write(&broken_packed, physical).unwrap();
+    let untouched = root.join("trailing-ref-destination");
+    cli(
+        root,
+        &[
+            "restore-refs",
+            broken_packed.to_str().unwrap(),
+            "--into",
+            untouched.to_str().unwrap(),
+        ],
+        false,
+    );
+    assert!(Repository::open(&untouched).is_err());
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    assert!(!untouched.exists());
     let destination = root.join("recovered");
     let recovered = cli(
         root,

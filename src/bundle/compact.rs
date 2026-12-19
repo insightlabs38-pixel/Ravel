@@ -7,11 +7,24 @@ use std::{
 };
 
 const PACKED: &[u8; MAGIC.len()] = b"RAVEL-BUNDLZ\x01";
-const NATIVE_LIMIT: u64 = MAX_BYTES + MAX_COUNT as u64 * 41 + 128;
-const ENCODED_LIMIT: u64 = NATIVE_LIMIT + (16 << 20);
+#[derive(Clone, Copy)]
+pub(crate) struct Limits {
+    native: u64,
+    encoded: u64,
+}
+impl Limits {
+    pub(crate) const fn with_header(header: usize) -> Self {
+        let native = MAX_BYTES + MAX_COUNT as u64 * 41 + header as u64 + 128;
+        Self {
+            native,
+            encoded: native + (16 << 20),
+        }
+    }
+}
+pub(crate) const REVISION: Limits = Limits::with_header(0);
 const WINDOW_LOG: u32 = 23;
 
-pub(super) fn start(
+pub(crate) fn start(
     file: &mut File,
 ) -> io::Result<zstd::stream::write::Encoder<'static, &mut File>> {
     file.write_all(PACKED)?;
@@ -21,36 +34,36 @@ pub(super) fn start(
     Ok(output)
 }
 
-pub(super) fn check_stored(file: &File) -> io::Result<()> {
-    if file.metadata()?.len() > ENCODED_LIMIT + PACKED.len() as u64 {
+pub(crate) fn check_stored(file: &File, limits: Limits) -> io::Result<()> {
+    if file.metadata()?.len() > limits.encoded + PACKED.len() as u64 {
         return Err(invalid("compact bundle exceeds its encoded byte limit"));
     }
     Ok(())
 }
 
-pub(super) enum Input {
+pub(crate) enum Input {
     Raw(File),
     Compact(Box<PackedInput>),
 }
 
 impl Input {
-    pub(super) fn open(mut file: File) -> io::Result<Self> {
+    pub(crate) fn open(mut file: File, limits: Limits) -> io::Result<Self> {
         let mut marker = [0; MAGIC.len()];
         file.read_exact(&mut marker)?;
         if &marker != PACKED {
             file.rewind()?;
             return Ok(Self::Raw(file));
         }
-        check_stored(&file)?;
+        check_stored(&file, limits)?;
         let limited = EncodedFile {
             file,
-            remaining: ENCODED_LIMIT,
+            remaining: limits.encoded,
         };
         let mut decoder = zstd::stream::read::Decoder::new(limited)?.single_frame();
         decoder.window_log_max(WINDOW_LOG)?;
         Ok(Self::Compact(Box::new(PackedInput {
             decoder: Some(decoder),
-            remaining: NATIVE_LIMIT,
+            remaining: limits.native,
         })))
     }
 }
@@ -64,7 +77,7 @@ impl Read for Input {
     }
 }
 
-pub(super) struct PackedInput {
+pub(crate) struct PackedInput {
     decoder: Option<zstd::stream::read::Decoder<'static, BufReader<EncodedFile>>>,
     remaining: u64,
 }
@@ -139,7 +152,7 @@ mod limit_tests {
         encoder.write_all(b"native body").unwrap();
         encoder.finish().unwrap();
         file.rewind().unwrap();
-        let Input::Compact(mut input) = Input::open(file).unwrap() else {
+        let Input::Compact(mut input) = Input::open(file, REVISION).unwrap() else {
             panic!("expected compact input")
         };
         input.remaining = 4;

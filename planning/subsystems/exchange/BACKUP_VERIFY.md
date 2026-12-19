@@ -55,3 +55,25 @@ Use `scripts/compact-bundle-holdout.py NEW_RAVEL RAW_BASELINE GIT_ROOT SOURCE_PI
 with source `b2e5797f6ebdac9998c35459681d4671c3276e8465bbc37a7386a55e833a7428`.
 The measured optimized candidate SHA-256 was
 `2e200f210ea2d70e81f20b3ac2e1aa18d88334a59b69f2e9254959331a1457ec`.
+
+Named branches and tags can use the same outer encoding with
+`ravel bundle write-refs --compact --into ARCHIVE`. Use `verify-refs` and
+`restore-refs` as before. The wrapped header still identifies a named-ref
+archive, and the single-revision reader will not read it as a revision
+bundle. The named-ref header allowance is independently bounded; the
+inner canonical roots, logical byte limit and checksum are unchanged.
+
+On six alternating ext4 pairs with the real 242-commit history, adding a
+second branch and tag, raw named-ref output was 31,673,640 bytes and compact
+2,166,821 bytes. Median write was 151 → 176 ms, and compact restore was
+5.64 s against 5.12 s raw on this run. Every archive preserved exact branch
+and tag identities, the selected head and the native deep object inventory.
+The prior writer's raw bytes matched. Opaque 16 MiB input gained no disk
+blocks and cost more CPU with compression. The compressed source-offline
+fixture also restored the repository's active/default branches, annotated
+and lightweight tags, verified independently, and refused trailing encoded
+bytes before publishing any new destination.
+
+[Raw named-ref pairs](../../research/exchange/COMPACT_NAMED_REFS_RESULTS.csv);
+add `--named-refs` to the same holdout script. Measured optimized candidate:
+`377d5bf54ed0223d14331b2ee45275b5d92e06792f54c2b76f22488eaf64ce8d`.

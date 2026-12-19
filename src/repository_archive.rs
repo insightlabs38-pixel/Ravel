@@ -1,6 +1,6 @@
 //! Portable archive of an exact repository's named history, not its worktree.
 use crate::{
-    bundle::{self, HashReader, HashWriter},
+    bundle::{self, HashReader, HashWriter, compact},
     format::{Kind, MetadataObject},
     object::ObjectId,
     refs::BranchName,
@@ -18,6 +18,7 @@ use uuid::Uuid;
 const MAGIC: &[u8] = b"RAVEL-REPOSITORY-REFS\x01";
 const MAX_REFS: usize = 8_192;
 const MAX_HEADER: usize = 4 << 20;
+const COMPACT_LIMITS: compact::Limits = compact::Limits::with_header(MAX_HEADER);
 
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -215,6 +216,14 @@ fn tag_kind(repo: &Repository, name: &str, id: ObjectId) -> io::Result<Kind> {
 
 impl Repository {
     pub fn archive_refs(&self, into: &Path) -> io::Result<RepositoryArchive> {
+        self.archive_refs_with(into, false)
+    }
+
+    pub fn archive_refs_compact(&self, into: &Path) -> io::Result<RepositoryArchive> {
+        self.archive_refs_with(into, true)
+    }
+
+    fn archive_refs_with(&self, into: &Path, compressed: bool) -> io::Result<RepositoryArchive> {
         let header = Header::capture(self)?;
         let objects = header.closure(self)?;
         let encoded = serde_json::to_vec(&header).map_err(io::Error::other)?;
@@ -226,15 +235,15 @@ impl Repository {
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or(Path::new("."));
         let mut draft = tempfile::NamedTempFile::new_in(parent)?;
-        let mut writer = HashWriter::new(draft.as_file_mut());
-        writer.write_all(MAGIC)?;
-        writer.write_all(&(encoded.len() as u32).to_le_bytes())?;
-        writer.write_all(&encoded)?;
-        writer.write_all(&(objects.len() as u32).to_le_bytes())?;
-        let mut bytes = 0;
-        bundle::write_records(self, &objects, &mut writer, &mut bytes)?;
-        let checksum = writer.hash.finalize();
-        draft.as_file_mut().write_all(checksum.as_bytes())?;
+        let bytes = if compressed {
+            let mut output = compact::start(draft.as_file_mut())?;
+            let bytes = write_archive_body(self, &objects, &encoded, &mut output)?;
+            output.finish()?;
+            compact::check_stored(draft.as_file(), COMPACT_LIMITS)?;
+            bytes
+        } else {
+            write_archive_body(self, &objects, &encoded, draft.as_file_mut())?
+        };
         draft.as_file().sync_all()?;
         draft.persist_noclobber(into).map_err(|error| error.error)?;
         #[cfg(unix)]
@@ -243,8 +252,31 @@ impl Repository {
     }
 }
 
+fn write_archive_body(
+    repo: &Repository,
+    objects: &BTreeMap<ObjectId, Kind>,
+    header: &[u8],
+    sink: &mut impl Write,
+) -> io::Result<u64> {
+    let mut bytes = 0;
+    let checksum = {
+        let mut writer = HashWriter::new(&mut *sink);
+        writer.write_all(MAGIC)?;
+        writer.write_all(&(header.len() as u32).to_le_bytes())?;
+        writer.write_all(header)?;
+        writer.write_all(&(objects.len() as u32).to_le_bytes())?;
+        bundle::write_records(repo, objects, &mut writer, &mut bytes)?;
+        writer.hash.finalize()
+    };
+    sink.write_all(checksum.as_bytes())?;
+    Ok(bytes)
+}
+
 pub fn restore_refs(input: &Path, into: &Path) -> io::Result<RepositoryArchive> {
-    let mut reader = HashReader::new(crate::io::open_regular_nofollow(input)?);
+    let mut reader = HashReader::new(compact::Input::open(
+        crate::io::open_regular_nofollow(input)?,
+        COMPACT_LIMITS,
+    )?);
     let mut magic = [0; MAGIC.len()];
     reader.read_exact(&mut magic)?;
     if magic != *MAGIC {
