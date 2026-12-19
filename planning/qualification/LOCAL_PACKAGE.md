@@ -18,6 +18,17 @@ script from that revision rather than expect an unstamped binary to qualify.
 
 ## Current private full build
 
+Exact Linux x86-64 source `dd9cfe6a66185aa0eaac8802447ec47bb1399468e9f95ccfca33a70a036b12e6`: 10,022,948 bytes; SHA-256
+`1a542f588a74c92becfcf7ea366acecd52084b6fe5659a85508585f0b32e78ee`. The combined all-feature gate passed **492 tests,
+zero failed**, with 64 dedicated ignores. Strict lint, formatting,
+the 1 MiB CLI stack and the protected Project workflow passed.
+Independently unpacked Linux checks verified a direct packed clone, exact
+guarded standalone transfer, read-only Git inspection and guarded pack
+repack. The [exact hosted RustFS lane](https://github.com/insightlabs38-pixel/Ravel/actions/runs/50535644361)
+passed separately. This is a private build, not a release.
+
+## Earlier private full build: 08fd0d4
+
 Exact Linux x86-64 source `08fd0d437f66d28221009ab4e9128855fb7b6ae865976f3b3e107ddc91c3f9f5`: 9,988,049 bytes; SHA-256
 `e7d9b42fd966563498af9727c6249a98029df3268a270d76565a460f11ec0bdc`. The combined all-feature gate passed **488 tests,
 zero failed**, with 64 dedicated ignores. Strict lint, formatting,
