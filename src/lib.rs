@@ -51,6 +51,8 @@ pub mod run_store;
 pub mod s3_remote;
 pub mod selector;
 pub mod shared_pool;
+#[cfg(feature = "signing")]
+pub mod signing;
 pub mod snapshot_identity;
 pub mod snapshots;
 pub mod status;

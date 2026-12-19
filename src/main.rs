@@ -9,6 +9,8 @@ mod cli_pipeline;
 mod cli_pool;
 mod cli_project;
 mod cli_remote;
+#[cfg(feature = "signing")]
+mod cli_signature;
 mod cli_snapshot;
 mod cli_workspace;
 
@@ -173,6 +175,12 @@ enum Command {
     Pipeline {
         #[command(subcommand)]
         command: cli_pipeline::PipelineCommand,
+    },
+    /// Sign or verify exact local repository and Project identities.
+    #[cfg(feature = "signing")]
+    Signature {
+        #[command(subcommand)]
+        command: cli_signature::SignatureCommand,
     },
     /// Evaluate a bounded commit-set expression over pinned repository history.
     Query {
@@ -376,6 +384,8 @@ fn main() -> ExitCode {
         Command::Git { command } => git_exchange(&cli, command),
         Command::Bundle { command } => cli_bundle::run(&cli, command),
         Command::Remote { command } => cli_remote::run(&cli, command),
+        #[cfg(feature = "signing")]
+        Command::Signature { command } => cli_signature::run(&cli, command),
         Command::Query { expression, limit } => query_history(&cli, expression, *limit),
         Command::Project { command } => cli_project::run(&cli, command),
         #[cfg(feature = "backend")]
@@ -418,6 +428,8 @@ fn main() -> ExitCode {
         Command::Remote { .. } => "LOCAL_REMOTE",
         Command::Project { .. } => "PROJECT",
         Command::Query { .. } => "HISTORY_QUERY",
+        #[cfg(feature = "signing")]
+        Command::Signature { .. } => "SIGNATURE",
         Command::Pipeline { .. } => "PIPELINE",
         #[cfg(feature = "backend")]
         Command::Backend { .. } => "BACKEND",

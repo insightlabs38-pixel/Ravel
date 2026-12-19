@@ -1,0 +1,221 @@
+#![cfg(feature = "signing")]
+use ed25519_dalek::SigningKey;
+use ravel::{
+    object::blob_id,
+    signing::{self, Statement, SubjectKind},
+};
+use uuid::Uuid;
+
+#[test]
+fn detached_signature_verifies_only_with_the_expected_type_scope_object_and_trusted_key() {
+    let key = SigningKey::from_bytes(&[17; 32]);
+    let other = SigningKey::from_bytes(&[18; 32]);
+    let scope = Uuid::new_v4();
+    let object = blob_id(b"functional test identity");
+    let expected = Statement::new(SubjectKind::Commit, scope, object);
+    let signed = signing::sign(&key, expected.clone()).unwrap();
+    signed.verify(&expected, &key.verifying_key()).unwrap();
+    assert!(signed.verify(&expected, &other.verifying_key()).is_err());
+    for changed in [
+        Statement::new(SubjectKind::Commit, Uuid::new_v4(), object),
+        Statement::new(SubjectKind::ProjectSnapshot, scope, object),
+        Statement::new(SubjectKind::Commit, scope, blob_id(b"wrong object")),
+    ] {
+        assert!(signed.verify(&changed, &key.verifying_key()).is_err());
+    }
+    let mut corrupted = signed;
+    let first = if corrupted.signature.starts_with('0') {
+        "1"
+    } else {
+        "0"
+    };
+    corrupted.signature.replace_range(..1, first);
+    assert!(corrupted.verify(&expected, &key.verifying_key()).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn key_files_and_signatures_round_trip_through_explicit_cli_without_exposing_private_material() {
+    use ravel::{format::Identity, repository::Repository, selector::Revision};
+    use std::{fs, os::unix::fs::PermissionsExt, path::Path, process::Command};
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path();
+    let repo = Repository::initialize(root).unwrap();
+    fs::write(root.join("file"), b"committed").unwrap();
+    repo.stage_files(vec!["file".parse().unwrap()]).unwrap();
+    let branch = "main".parse().unwrap();
+    let commit = repo
+        .commit_staged(
+            &branch,
+            Identity {
+                name: b"A".to_vec(),
+                email: b"a@example.test".to_vec(),
+                seconds: 1,
+                offset_minutes: 0,
+            },
+            b"fixture".to_vec(),
+        )
+        .unwrap();
+    let private = root.join("local.seed");
+    let public = root.join("local.pub");
+    let envelope = root.join("commit.signature.json");
+    let path = |p: &Path| p.to_str().unwrap().to_owned();
+    let cli = |args: &[&str], expect: bool| {
+        let o = Command::new(env!("CARGO_BIN_EXE_ravel"))
+            .arg("--at")
+            .arg(root)
+            .args(["--json", "signature"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(
+            o.status.success(),
+            expect,
+            "{}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+        if expect {
+            serde_json::from_slice::<serde_json::Value>(&o.stdout).unwrap()
+        } else {
+            serde_json::Value::Null
+        }
+    };
+    let private_path = path(&private);
+    let public_path = path(&public);
+    let record = path(&envelope);
+    let key = cli(
+        &[
+            "keygen",
+            "--private",
+            &private_path,
+            "--public",
+            &public_path,
+        ],
+        true,
+    );
+    assert_eq!(
+        fs::metadata(&private).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(fs::metadata(&private).unwrap().len(), 32);
+    assert_eq!(key.as_object().unwrap().len(), 2);
+    assert!(signing::read_public(&public).is_ok());
+    cli(
+        &[
+            "keygen",
+            "--private",
+            &private_path,
+            "--public",
+            &public_path,
+        ],
+        false,
+    );
+    let result = cli(
+        &[
+            "sign-commit",
+            "@",
+            "--private",
+            &private_path,
+            "--into",
+            &record,
+        ],
+        true,
+    );
+    assert_eq!(result["statement"]["object"], commit.to_string());
+    assert_eq!(result["public_key_id"], key["public_key_id"]);
+    assert!(
+        cli(
+            &[
+                "verify-commit",
+                &commit.to_string(),
+                "--public",
+                &public_path,
+                "--signature",
+                &record
+            ],
+            true
+        )["verified"]
+            .as_bool()
+            .unwrap()
+    );
+    fs::set_permissions(&private, fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(signing::read_private(&private).is_err());
+    let borrowed = repo.inspect_revision(&Revision::Commit(commit)).unwrap();
+    assert_eq!(borrowed.id, commit);
+}
+
+#[cfg(unix)]
+#[test]
+fn restored_project_keeps_detached_attestation_scope_but_new_history_needs_a_new_signature() {
+    use ravel::{
+        project::Project, project_exchange::restore_snapshot_bundle, snapshots::SnapshotSelector,
+    };
+    use std::{collections::BTreeMap, fs, process::Command};
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().join("source");
+    fs::create_dir(&root).unwrap();
+    let project = Project::initialize(&root, "signed").unwrap();
+    let branch = "main".parse().unwrap();
+    let request = project
+        .prepare_snapshot(&branch, None, &BTreeMap::new())
+        .unwrap();
+    let first = project.resume_snapshot(request.operation).unwrap();
+    let private = t.path().join("signing.seed");
+    let public = t.path().join("signing.pub");
+    let output = t.path().join("first.signature");
+    signing::generate(&private, &public).unwrap();
+    let signed = Command::new(env!("CARGO_BIN_EXE_ravel"))
+        .args(["--json", "--at"])
+        .arg(&root)
+        .args(["signature", "sign-snapshot", "main", "--private"])
+        .arg(&private)
+        .arg("--into")
+        .arg(&output)
+        .output()
+        .unwrap();
+    assert!(
+        signed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&signed.stderr)
+    );
+    let second = project
+        .prepare_snapshot(&branch, Some(first.id), &BTreeMap::new())
+        .unwrap();
+    let second = project.resume_snapshot(second.operation).unwrap();
+    assert_eq!(second.content, first.content);
+    assert_ne!(second.id, first.id);
+    let envelope = signing::DetachedSignature::read(&output).unwrap();
+    let verifier = signing::read_public(&public).unwrap();
+    assert!(
+        envelope
+            .verify(
+                &Statement::new(SubjectKind::ProjectSnapshot, project.info().id, second.id),
+                &verifier
+            )
+            .is_err()
+    );
+    let bundle = t.path().join("portable.ravel");
+    project
+        .write_snapshot_bundle(&SnapshotSelector::Id(first.id), &bundle)
+        .unwrap();
+    let recovered = t.path().join("recovered");
+    restore_snapshot_bundle(&bundle, &recovered, &branch).unwrap();
+    fs::rename(root, t.path().join("source-away")).unwrap();
+    let verified = Command::new(env!("CARGO_BIN_EXE_ravel"))
+        .args(["--json", "--at"])
+        .arg(&recovered)
+        .args(["signature", "verify-snapshot", "main", "--public"])
+        .arg(&public)
+        .arg("--signature")
+        .arg(&output)
+        .output()
+        .unwrap();
+    assert!(
+        verified.status.success(),
+        "{}",
+        String::from_utf8_lossy(&verified.stderr)
+    );
+    let receipt: serde_json::Value = serde_json::from_slice(&verified.stdout).unwrap();
+    assert_eq!(receipt["verified"], true);
+    assert_eq!(receipt["statement"]["object"], first.id.to_string());
+}
