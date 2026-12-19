@@ -122,6 +122,20 @@ fn incremental_bundle_omits_verified_base_and_never_moves_an_active_branch() {
     assert!(repo.receive_bundle(&delta, &main, Some(one)).is_err());
     assert!(repo.receive_bundle(&delta, &inbox, Some(two)).is_err());
     assert_eq!(repo.read_branch(&inbox).unwrap(), None);
+    let big = ravel::object::blob_id(&vec![17; 1024 * 1024]).to_string();
+    let loose = dest
+        .join(".ravel/pool/objects")
+        .join(&big[..2])
+        .join(&big[2..]);
+    let exact = fs::read(&loose).unwrap();
+    let mut bad = exact.clone();
+    *bad.last_mut().unwrap() ^= 1;
+    fs::write(&loose, bad).unwrap();
+    let refusal = repo.receive_bundle(&delta, &inbox, Some(one)).unwrap_err();
+    assert!(refusal.to_string().contains(&big));
+    assert_eq!(repo.read_branch(&inbox).unwrap(), None);
+    assert_eq!(repo.read_branch(&main).unwrap(), Some(one));
+    fs::write(&loose, exact).unwrap();
     repo.receive_bundle(&delta, &inbox, Some(one)).unwrap();
     assert_eq!(repo.read_branch(&main).unwrap(), Some(one));
     assert_eq!(repo.read_branch(&inbox).unwrap(), Some(two));

@@ -735,8 +735,7 @@ impl S3Remote {
         // Local base closure is independently verified before treating it as
         // already present. All downloaded bytes are checked by native identity.
         let before = if let Some(id) = base {
-            repo.verify_commit_closure(id)?;
-            bundle::closure_many(repo, &[id])?
+            bundle::closure_verified(repo, id)?
         } else {
             BTreeMap::new()
         };

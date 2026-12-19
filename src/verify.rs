@@ -317,6 +317,20 @@ fn walk_marked(
     deep: bool,
     mut marks: Option<&mut HashSet<ObjectId>>,
 ) -> io::Result<VerifiedObjects> {
+    walk_with(repo, roots, deep, |_, id| {
+        if let Some(marks) = marks.as_deref_mut() {
+            marks.insert(id);
+        }
+        Ok(())
+    })
+}
+
+pub(crate) fn walk_with(
+    repo: &Repository,
+    roots: Vec<(Kind, ObjectId)>,
+    deep: bool,
+    mut visit: impl FnMut(Kind, ObjectId) -> io::Result<()>,
+) -> io::Result<VerifiedObjects> {
     let mut pending: Vec<_> = roots.into_iter().map(|(kind, id)| (kind, id, 0)).collect();
     let mut trees = HashMap::new();
     let mut seen = HashSet::new();
@@ -342,9 +356,7 @@ fn walk_marked(
         if work > OBJECT_BUDGET || pending.len() > OBJECT_BUDGET {
             return Err(invalid("object verification exceeds work budget"));
         }
-        if let Some(marks) = marks.as_deref_mut() {
-            marks.insert(id);
-        }
+        visit(kind, id)?;
         if kind == Kind::Blob {
             if deep {
                 repo.pool()

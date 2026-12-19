@@ -1,14 +1,14 @@
 //! Exact single-revision native exchange. The envelope is bounded and checks
 //! both stream integrity and every logical object before installing a ref.
 use crate::{
-    format::{Kind, MetadataObject, Mode},
+    format::{Kind, MetadataObject},
     object::ObjectId,
     repository::Repository,
     selector::Revision,
 };
 use serde::Serialize;
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::BTreeMap,
     fs::{self, File},
     io::{self, Read, Write},
     path::Path,
@@ -197,10 +197,7 @@ fn ingest(
     count: usize,
 ) -> io::Result<BundleReceipt> {
     let base_objects = match base {
-        Some(id) => {
-            repo.verify_commit_closure(id)?;
-            closure(repo, id)?
-        }
+        Some(id) => closure_verified(repo, id)?,
         None => BTreeMap::new(),
     };
     let mut total = 0;
@@ -307,54 +304,41 @@ pub(crate) fn closure_many(
     repo: &Repository,
     roots: &[ObjectId],
 ) -> io::Result<BTreeMap<ObjectId, Kind>> {
+    closure_inventory(repo, roots, false)
+}
+
+pub(crate) fn closure_verified(
+    repo: &Repository,
+    root: ObjectId,
+) -> io::Result<BTreeMap<ObjectId, Kind>> {
+    closure_inventory(repo, &[root], true)
+}
+
+fn closure_inventory(
+    repo: &Repository,
+    roots: &[ObjectId],
+    deep: bool,
+) -> io::Result<BTreeMap<ObjectId, Kind>> {
     if roots.is_empty() || roots.len() > MAX_COUNT {
         return Err(invalid("bundle root count exceeds work limit"));
     }
-    let mut seen = HashSet::new();
-    let mut pending: Vec<_> = roots.iter().map(|&id| (id, Kind::Commit)).collect();
     let mut values = BTreeMap::new();
-    while let Some((id, kind)) = pending.pop() {
-        if !seen.insert((id, kind)) {
-            continue;
-        }
-        if seen.len() > MAX_COUNT || pending.len() > MAX_COUNT {
-            return Err(invalid("bundle closure exceeds work limit"));
-        }
-        if values.insert(id, kind).is_some() {
-            return Err(invalid("bundle contains inconsistent object kinds"));
-        }
-        if kind == Kind::Blob {
-            continue;
-        }
-        let children: Vec<_> = match repo.pool().get_metadata(id, kind)? {
-            MetadataObject::Commit(commit) => std::iter::once((commit.root, Kind::Tree))
-                .chain(commit.parents.into_iter().map(|id| (id, Kind::Commit)))
-                .collect(),
-            MetadataObject::Tree(entries) => entries
-                .into_iter()
-                .map(|e| {
-                    (
-                        e.child,
-                        if e.mode == Mode::Directory {
-                            Kind::Tree
-                        } else {
-                            Kind::Blob
-                        },
-                    )
-                })
-                .collect(),
-            MetadataObject::Tag(tag) => vec![(tag.target, tag.target_kind)],
-        };
-        if pending.len() + children.len() > MAX_COUNT {
-            return Err(invalid("bundle reference queue exceeds work limit"));
-        }
-        pending.extend(children);
-    }
-    // Check tree depth and reachability using the same verification gate as refs.
-    crate::verify::walk(
+    // The ref verifier supplies the typed inventory while it checks file
+    // envelopes, queues and shared-tree depth. No parallel, shallow walker.
+    crate::verify::walk_with(
         repo,
         roots.iter().map(|&id| (Kind::Commit, id)).collect(),
-        false,
+        deep,
+        |kind, id| match values.entry(id) {
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                entry.insert(kind);
+                Ok(())
+            }
+            std::collections::btree_map::Entry::Occupied(entry) if kind == *entry.get() => Ok(()),
+            std::collections::btree_map::Entry::Occupied(_) => {
+                Err(invalid("bundle contains inconsistent object kinds"))
+            }
+        },
     )?;
     Ok(values)
 }
@@ -420,4 +404,204 @@ impl<R: Read> Read for HashReader<R> {
 }
 fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
+#[cfg(test)]
+mod inventory_benchmark {
+    use super::*;
+    use crate::format::{Commit, Identity, Mode, TreeEntry};
+    use std::{collections::HashSet, time::Instant};
+
+    fn baseline_inventory(
+        repo: &Repository,
+        roots: &[ObjectId],
+    ) -> io::Result<BTreeMap<ObjectId, Kind>> {
+        if roots.is_empty() || roots.len() > MAX_COUNT {
+            return Err(invalid("bundle root count exceeds work limit"));
+        }
+        let mut seen = HashSet::new();
+        let mut pending: Vec<_> = roots.iter().map(|&id| (id, Kind::Commit)).collect();
+        let mut values = BTreeMap::new();
+        while let Some((id, kind)) = pending.pop() {
+            if !seen.insert((id, kind)) {
+                continue;
+            }
+            if seen.len() > MAX_COUNT || pending.len() > MAX_COUNT {
+                return Err(invalid("bundle closure exceeds work limit"));
+            }
+            if values.insert(id, kind).is_some() {
+                return Err(invalid("bundle contains inconsistent object kinds"));
+            }
+            if kind == Kind::Blob {
+                continue;
+            }
+            let children: Vec<_> = match repo.pool().get_metadata(id, kind)? {
+                MetadataObject::Commit(commit) => std::iter::once((commit.root, Kind::Tree))
+                    .chain(commit.parents.into_iter().map(|id| (id, Kind::Commit)))
+                    .collect(),
+                MetadataObject::Tree(entries) => entries
+                    .into_iter()
+                    .map(|e| {
+                        (
+                            e.child,
+                            if e.mode == Mode::Directory {
+                                Kind::Tree
+                            } else {
+                                Kind::Blob
+                            },
+                        )
+                    })
+                    .collect(),
+                MetadataObject::Tag(tag) => vec![(tag.target, tag.target_kind)],
+            };
+            if pending.len() + children.len() > MAX_COUNT {
+                return Err(invalid("bundle reference queue exceeds work limit"));
+            }
+            pending.extend(children);
+        }
+        // Check tree depth and reachability using the same verification gate as refs.
+        crate::verify::walk(
+            repo,
+            roots.iter().map(|&id| (Kind::Commit, id)).collect(),
+            false,
+        )?;
+        Ok(values)
+    }
+
+    #[test]
+    fn typed_inventory_preserves_depth_limit_and_exact_records() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = Repository::initialize(root.path()).unwrap();
+        let person = Identity {
+            name: b"Fixture".to_vec(),
+            email: b"fixture@example.test".to_vec(),
+            seconds: 1,
+            offset_minutes: 0,
+        };
+        let make = |root, parents| {
+            repo.pool()
+                .put_metadata(&MetadataObject::Commit(Commit {
+                    root,
+                    parents,
+                    author: person.clone(),
+                    committer: person.clone(),
+                    message: b"fixture".to_vec(),
+                }))
+                .unwrap()
+        };
+        let blob = repo.pool().put_blob(b"file".as_slice(), 4).unwrap();
+        let mut tree = repo
+            .pool()
+            .put_metadata(&MetadataObject::Tree(vec![TreeEntry {
+                name: b"f".to_vec(),
+                mode: Mode::File,
+                child: blob,
+            }]))
+            .unwrap();
+        let shallow = make(tree, vec![]);
+        for _ in 0..255 {
+            tree = repo
+                .pool()
+                .put_metadata(&MetadataObject::Tree(vec![TreeEntry {
+                    name: b"d".to_vec(),
+                    mode: Mode::Directory,
+                    child: tree,
+                }]))
+                .unwrap();
+        }
+        let at_limit = make(tree, vec![shallow]);
+        let same = closure_many(&repo, &[shallow, at_limit]).unwrap();
+        assert_eq!(
+            same,
+            baseline_inventory(&repo, &[shallow, at_limit]).unwrap()
+        );
+        assert_eq!(same.len(), 259);
+        let deeper = repo
+            .pool()
+            .put_metadata(&MetadataObject::Tree(vec![TreeEntry {
+                name: b"d".to_vec(),
+                mode: Mode::Directory,
+                child: tree,
+            }]))
+            .unwrap();
+        let exceeds = make(deeper, vec![shallow]);
+        assert!(
+            closure_many(&repo, &[exceeds, shallow])
+                .unwrap_err()
+                .to_string()
+                .contains("depth 256")
+        );
+        assert!(baseline_inventory(&repo, &[exceeds, shallow]).is_err());
+    }
+
+    #[test]
+    #[ignore = "contained physical inventory timing"]
+    fn inventory_comparison() {
+        let parent =
+            std::env::var_os("RAVEL_INVENTORY_BENCH_DIR").expect("explicit benchmark parent");
+        let fixture = tempfile::tempdir_in(parent).unwrap();
+        let repo = Repository::initialize(fixture.path()).unwrap();
+        let person = Identity {
+            name: b"Fixture".to_vec(),
+            email: b"fixture@example.test".to_vec(),
+            seconds: 1,
+            offset_minutes: 0,
+        };
+        let mut blobs = Vec::new();
+        for i in 0..1024u32 {
+            blobs.push(repo.pool().put_blob(i.to_le_bytes().as_slice(), 4).unwrap());
+        }
+        let mut heads = Vec::new();
+        for n in 0..96usize {
+            let tree = repo
+                .pool()
+                .put_metadata(&MetadataObject::Tree(
+                    (0..128)
+                        .map(|j| TreeEntry {
+                            name: format!("file-{j:04}").into_bytes(),
+                            mode: Mode::File,
+                            child: blobs[(n * 11 + j) % blobs.len()],
+                        })
+                        .collect(),
+                ))
+                .unwrap();
+            let id = repo
+                .pool()
+                .put_metadata(&MetadataObject::Commit(Commit {
+                    root: tree,
+                    parents: heads.last().copied().into_iter().collect(),
+                    author: person.clone(),
+                    committer: person.clone(),
+                    message: format!("revision {n}").into_bytes(),
+                }))
+                .unwrap();
+            heads.push(id);
+        }
+        let roots = [heads[96 - 1], heads[73], heads[52]];
+        let expected = baseline_inventory(&repo, &roots).unwrap();
+        println!("round,objects,duplicate_walk_us,fused_walk_us");
+        for round in 0..6 {
+            let old = || {
+                let t = Instant::now();
+                let v = baseline_inventory(&repo, &roots).unwrap();
+                let time = t.elapsed().as_micros();
+                assert_eq!(v, expected);
+                time
+            };
+            let new = || {
+                let t = Instant::now();
+                let v = closure_many(&repo, &roots).unwrap();
+                let time = t.elapsed().as_micros();
+                assert_eq!(v, expected);
+                time
+            };
+            let (old, new) = if round % 2 == 0 {
+                (old(), new())
+            } else {
+                let fast = new();
+                (old(), fast)
+            };
+            println!("{round},{},{old},{new}", expected.len());
+        }
+    }
 }
