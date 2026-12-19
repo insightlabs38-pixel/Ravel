@@ -1,0 +1,336 @@
+--- a/src/project_exchange.rs
++++ b/src/project_exchange.rs
+@@ -800,19 +800,28 @@
+     })
+ }
+ 
++/// A canonical exact header bound to the requested Project and Snapshot.
++#[cfg(feature = "s3")]
++pub(crate) struct VerifiedRemoteBank(Selection);
++
++#[cfg(feature = "s3")]
++impl VerifiedRemoteBank {
++    pub(crate) fn prepare(data: &[u8], project: Uuid, snapshot: ObjectId) -> io::Result<Self> {
++        checked_bank_header(data, project, snapshot).map(Self)
++    }
++}
++
+ /// Populate the final private native pool directly when the entire selected
+ /// history needs one repository. For multiple independent pools retain the
+ /// verified donor strategy. Parse the authoritative header only once.
+ #[cfg(feature = "s3")]
+ pub(crate) fn restore_remote_project_bank(
+-    data: &[u8],
+-    (project, snapshot): (Uuid, ObjectId),
++    VerifiedRemoteBank(selection): VerifiedRemoteBank,
+     (into, reference): (&Path, &BranchName),
+     (expected, transferred): (&BTreeMap<ObjectId, Kind>, u64),
+     #[cfg(target_os = "linux")] large: &BTreeSet<ObjectId>,
+     fill: impl FnOnce(&crate::pool::LoosePool) -> io::Result<()>,
+ ) -> io::Result<ProjectExchangeReceipt> {
+-    let selection = checked_bank_header(data, project, snapshot)?;
+     let groups = selection.roots()?;
+     if groups.len() == 1 {
+         let (repository, group) = groups.into_iter().next().expect("one native repository");
+--- a/src/s3_remote/project_bank.rs
++++ b/src/s3_remote/project_bank.rs
+@@ -5,9 +5,9 @@
+     *,
+ };
+ use crate::project_exchange::{
+-    ComponentPathExport, ComponentProjection, ProjectObjectTransfer, export_banked_component_paths,
+-    restore_component_projection, restore_remote_project_bank, select_banked_component,
+-    verify_project_bank_header,
++    ComponentPathExport, ComponentProjection, ProjectObjectTransfer, VerifiedRemoteBank,
++    export_banked_component_paths, restore_component_projection, restore_remote_project_bank,
++    select_banked_component, verify_project_bank_header,
+ };
+ use std::{cell::Cell, collections::VecDeque};
+ 
+@@ -63,6 +63,13 @@
+     previous: Option<BankRecord>,
+ }
+ 
++struct BankInventory {
++    records: BTreeMap<ObjectId, Kind>,
++    bytes: u64,
++    #[cfg(target_os = "linux")]
++    large: std::collections::BTreeSet<ObjectId>,
++}
++
+ impl Descriptor {
+     fn row(&self, id: ObjectId, kind: Kind) -> io::Result<&BankRecord> {
+         // Descriptor validation has established sorted, canonical hex identities.
+@@ -75,23 +82,30 @@
+             .ok_or_else(|| invalid("S3 Project descriptor omits or misstates a selected object"))
+     }
+ 
+-    fn inventory(
+-        &self,
+-        project: Uuid,
+-        snapshot: ObjectId,
+-    ) -> io::Result<(BTreeMap<ObjectId, Kind>, u64)> {
++    fn inventory(&self, project: Uuid, snapshot: ObjectId) -> io::Result<BankInventory> {
+         let mut records = BTreeMap::new();
+-        let budget = self.validate(project, snapshot, |id, kind| {
++        #[cfg(target_os = "linux")]
++        let mut large = std::collections::BTreeSet::new();
++        let bytes = self.validate(project, snapshot, |id, kind, _row| {
+             records.insert(id, kind);
++            #[cfg(target_os = "linux")]
++            if kind == Kind::Blob && _row.bytes > TRANSFER_BATCH_BYTES as u64 {
++                large.insert(id);
++            }
+         })?;
+-        Ok((records, budget))
++        Ok(BankInventory {
++            records,
++            bytes,
++            #[cfg(target_os = "linux")]
++            large,
++        })
+     }
+ 
+-    fn validate(
+-        &self,
++    fn validate<'a>(
++        &'a self,
+         project: Uuid,
+         snapshot: ObjectId,
+-        mut visit: impl FnMut(ObjectId, Kind),
++        mut visit: impl FnMut(ObjectId, Kind, &'a BankRecord),
+     ) -> io::Result<u64> {
+         if !matches!(self.schema, 1 | 2)
+             || self.project != project
+@@ -153,7 +167,7 @@
+                 }
+             }
+             budget(&mut bytes, row.bytes)?;
+-            visit(id, kind);
++            visit(id, kind, row);
+             previous = Some(id);
+         }
+         Ok(bytes)
+@@ -649,6 +663,14 @@
+         project: Uuid,
+         snapshot: ObjectId,
+     ) -> io::Result<(Descriptor, usize)> {
++        let (descriptor, bytes) = self.decode_bank_descriptor(bank)?;
++        descriptor.validate(project, snapshot, |_, _, _| {})?;
++        Ok((descriptor, bytes))
++    }
++
++    // Digest and wire canonicality are checked here. Consumers must run
++    // typed validation before consulting the inventory or writing a stage.
++    fn decode_bank_descriptor(&self, bank: ObjectId) -> io::Result<(Descriptor, usize)> {
+         let key = self
+             .transport
+             .key(&format!("project-object-banks/{bank}"))?;
+@@ -660,7 +682,6 @@
+             return Err(invalid("S3 Project bank descriptor digest changed"));
+         }
+         let descriptor: Descriptor = decode(&raw.bytes)?;
+-        descriptor.validate(project, snapshot, |_, _| {})?;
+         Ok((descriptor, raw.bytes.len()))
+     }
+ 
+@@ -769,14 +790,13 @@
+             io::ErrorKind::Unsupported,
+             "component clone requires an object-bank ref; republish the exact Snapshot to migrate its legacy archive",
+         ))?.parse().map_err(io::Error::other)?;
+-        let descriptor = self.read_bank_descriptor(bank, project, snapshot)?;
++        let (descriptor, _) = self.decode_bank_descriptor(bank)?;
++        let mut rows = BTreeMap::new();
++        descriptor.validate(project, snapshot, |id, _, row| {
++            rows.insert(id, row);
++        })?;
+         let selected =
+             select_banked_component(descriptor.header.as_bytes(), project, snapshot, name)?;
+-        let rows: BTreeMap<_, _> = descriptor
+-            .records
+-            .iter()
+-            .map(|row| Ok((row.id.parse::<ObjectId>().map_err(io::Error::other)?, row)))
+-            .collect::<io::Result<_>>()?;
+         restore_component_projection(selected, into, |repo, commit| {
+             repo.pool().populate_provisional(|population| {
+                 self.fetch_component_metadata(population, &rows, commit)?;
+@@ -976,25 +996,18 @@
+         if let Some(path) = resume_dir {
+             super::resume::require_independent_paths(into, path)?;
+         }
+-        let descriptor = self.read_bank_descriptor(bank, project, snapshot)?;
+-        let (expected, transferred) = descriptor.inventory(project, snapshot)?;
+-        #[cfg(target_os = "linux")]
+-        let large = descriptor
+-            .records
+-            .iter()
+-            .filter(|row| row.kind == Kind::Blob as u8 && row.bytes > TRANSFER_BATCH_BYTES as u64)
+-            .map(|row| row.id.parse::<ObjectId>().map_err(io::Error::other))
+-            .collect::<io::Result<std::collections::BTreeSet<_>>>()?;
++        let (descriptor, _) = self.decode_bank_descriptor(bank)?;
++        let inventory = descriptor.inventory(project, snapshot)?;
++        let header = VerifiedRemoteBank::prepare(descriptor.header.as_bytes(), project, snapshot)?;
+         let cache = resume_dir
+             .map(|path| PartStage::open(path, &ResumePin::new(self.id, project, snapshot, bank)))
+             .transpose()?;
+         let result = restore_remote_project_bank(
+-            descriptor.header.as_bytes(),
+-            (project, snapshot),
++            header,
+             (into, reference),
+-            (&expected, transferred),
++            (&inventory.records, inventory.bytes),
+             #[cfg(target_os = "linux")]
+-            &large,
++            &inventory.large,
+             |pool| {
+                 pool.populate_provisional(|population| {
+                     self.install_bank_rows(population, descriptor.records.iter(), cache.as_ref())
+@@ -1161,7 +1174,7 @@
+         let snapshot = first.snapshot.parse().unwrap();
+         let mut verified = 0;
+         first
+-            .validate(first.project, snapshot, |_, _| verified += 1)
++            .validate(first.project, snapshot, |_, _, _| verified += 1)
+             .unwrap();
+         assert_eq!(verified, count);
+         println!(
+@@ -1515,3 +1528,51 @@
+         assert!(!destination.exists());
+     }
+ }
++
++#[cfg(test)]
++mod checked_restore_tests {
++    use super::*;
++    use object_store::memory::InMemory;
++
++    #[test]
++    fn bad_bank_header_refuses_before_a_resume_stage_or_destination_is_created() {
++        let remote = S3Remote {
++            transport: Transport {
++                store: Box::new(InMemory::new()),
++                runtime: tokio::runtime::Builder::new_current_thread()
++                    .enable_all()
++                    .build()
++                    .unwrap(),
++                prefix: Key::parse("wrong-exact-bank-header-fixture").unwrap(),
++            },
++            id: Uuid::new_v4(),
++        };
++        let project = Uuid::new_v4();
++        let snapshot = ObjectId([7; 32]);
++        let decoded = Descriptor {
++            schema: 1,
++            project,
++            snapshot: snapshot.to_string(),
++            header: "{}".into(),
++            records: Vec::new(),
++        };
++        let raw = encode(&decoded).unwrap();
++        let bank = blob_id(&raw);
++        let key = remote
++            .transport
++            .key(&format!("project-object-banks/{bank}"))
++            .unwrap();
++        remote.transport.put(&key, raw, PutMode::Create).unwrap();
++        let d = tempfile::tempdir().unwrap();
++        let into = d.path().join("not-published");
++        let resume = d.path().join("not-created");
++        let main = "main".parse().unwrap();
++        assert!(
++            remote
++                .restore_project_object_bank(bank, project, snapshot, &into, &main, Some(&resume))
++                .is_err()
++        );
++        assert!(!into.exists());
++        assert!(!resume.exists());
++    }
++}
+--- /dev/null
++++ b/scripts/s3-project-validate-once-holdout.py
+@@ -0,0 +1,84 @@
++#!/usr/bin/env python3
++"""Exact RustFS Project restore and component lookup over real published history."""
++import argparse
++import csv
++import os
++from pathlib import Path
++import runpy
++import shutil
++import subprocess
++import sys
++import tempfile
++import urllib.parse
++import uuid
++
++helpers = runpy.run_path(str(Path(__file__).with_name("packed-restore-holdout.py")))
++argv, execute, timed, digest = (helpers[k] for k in ("argv", "execute", "timed", "digest"))
++parser = argparse.ArgumentParser(description=__doc__)
++for name in ("baseline", "candidate", "ripgrep_bare", "scratch"):
++    parser.add_argument(name, type=lambda s: Path(s).resolve(strict=True))
++a = parser.parse_args()
++pin = "4ee6dbe422f05025a26388a8a863ba4b99e43bb7"
++git = ["git", "--git-dir", str(a.ripgrep_bare)]
++assert subprocess.check_output([*git, "rev-parse", "compat-holdout"], text=True).strip() == pin
++prior = subprocess.check_output([*git, "rev-parse", "compat-holdout~20"], text=True).strip()
++assert digest(a.baseline) != digest(a.candidate)
++endpoint = os.environ["RAVEL_S3_TEST_ENDPOINT"]
++assert urllib.parse.urlsplit(endpoint).hostname in ("127.0.0.1", "::1", "localhost")
++out = csv.writer(sys.stdout, lineterminator="\n")
++out.writerow(("scope", "snapshots", "pair", "arm", "ns", "cpu_s", "rss_kib", "head"))
++with tempfile.TemporaryDirectory(dir=a.scratch, prefix="ravel-s3-verify-once-") as d:
++    root = Path(d)
++    app, config, project = (root / k for k in ("app", "meta", "project"))
++    config.mkdir()
++    project.mkdir()
++    def old(at, *command):
++        return execute(argv(a.baseline, at, *command))
++    old(root, "git", "import", a.ripgrep_bare, "--branch", "compat-holdout", "--into", app)
++    pins = [old(app, "git", "map", x)["native"] for x in (pin, prior)]
++    old(config, "init")
++    (config / "settings").write_bytes(b"independently owned component\n")
++    old(config, "add", "settings")
++    old(config, "commit", "-m", "independent fixture",
++        "--author-name", "Fixture", "--author-email", "fixture@example.test")
++    old(project, "project", "init", "history-scoped-import")
++    for repo, name in ((app, "app"), (config, "config")):
++        old(project, "project", "component", "add", name, "--repo", repo, "--mount", name)
++    previous = 0
++    for snapshots, modes in ((4, ("full", "selected")), (384, ("full", "selected"))):
++        for n in range(previous, snapshots):
++            receipt = old(project, "project", "snapshot", "create",
++                          "--pin", f"app=commit:{pins[(n//10)%2]}")["snapshot"]
++        previous = snapshots
++        snap = receipt["id"]
++        profile = ("remote", "s3", "--endpoint", endpoint, "--bucket",
++                   os.environ["RAVEL_S3_TEST_BUCKET"], "--prefix", f"ravel-bank-plan/{uuid.uuid4()}")
++        old(project, *profile, "init")
++        pushed = old(project, *profile, "project-push", "--from", snap)["project_transfer"]
++        assert pushed["snapshot"] == snap
++        if snapshots > 4:
++            for local in (app, config, project):
++                shutil.rmtree(local)
++        for scope in modes:
++            expected = None
++            for pair in range(8):
++                variants = (("old", a.baseline), ("new", a.candidate))
++                for mode, exe in (variants if pair % 2 == 0 else variants[::-1]):
++                    target = root / "restored"
++                    operation = ["project-clone"] if scope == "full" else [
++                        "project-clone-component", "--component", "config",
++                    ]
++                    got, ns, cpu, rss = timed(argv(exe, root, *profile, *operation,
++                                                   "--project", pushed["project"], "--into", target))
++                    if expected is None:
++                        expected = got
++                    assert got == expected
++                    if scope == "full":
++                        proof = execute(argv(exe, target, "project", "doctor", "--all-refs", "--deep"))
++                        assert proof["verification"]["refs"] == {"main": snap}
++                    else:
++                        inspect = execute(argv(exe, target, "verify", "--deep"))
++                        assert inspect["verification"]["objects"]["commits"] == 1
++                    out.writerow((scope, snapshots, pair, mode, ns, cpu, rss, snap))
++                    sys.stdout.flush()
++                    shutil.rmtree(target)

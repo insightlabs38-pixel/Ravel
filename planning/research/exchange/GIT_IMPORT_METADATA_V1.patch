@@ -1,0 +1,206 @@
+--- a/src/git_exchange.rs
++++ b/src/git_exchange.rs
+@@ -574,10 +574,11 @@
+     bytes: u64,
+ }
+ 
+-impl ImportReader<'_, '_> {
++impl<'git> ImportReader<'git, '_> {
+     fn translate(&mut self, start: GitId, kind: GitKind) -> io::Result<Imported> {
+         let mut pending = vec![(start, kind, false)];
+         let mut active = HashSet::new();
++        let mut buffers = VerifiedGitBuffers::default();
+         while let Some((id, expected, finalizing)) = pending.pop() {
+             if let Some(existing) = self.map.get(&id) {
+                 if existing.kind != native_kind(expected) {
+@@ -590,7 +591,10 @@
+             {
+                 return Err(invalid("Git graph exceeds import work budget"));
+             }
+-            let raw = read_git_object(self.git, id, expected)?;
++            let raw = match finalizing.then(|| buffers.take(id)).flatten() {
++                Some(object) => object,
++                None => read_git_object(self.git, id, expected)?,
++            };
+             if let Some(limit) = self.limits.total_bytes.filter(|_| !finalizing) {
+                 self.bytes = self
+                     .bytes
+@@ -626,7 +630,8 @@
+                     return Err(invalid("Git graph contains a cycle"));
+                 }
+                 pending.push((id, expected, true));
+-                let children = git_children(raw)?;
++                let children = git_children(&raw)?;
++                buffers.retain(raw);
+                 if pending.len() + children.len() > self.limits.objects {
+                     return Err(invalid("Git dependency queue exceeds budget"));
+                 }
+@@ -778,40 +783,67 @@
+     ))
+ }
+ 
+-fn git_children(raw: gix::Object<'_>) -> io::Result<Vec<(GitId, GitKind)>> {
++/// Retain a bounded subset of already identity-verified metadata buffers
++/// across the dependency walk. Finalization still decodes and compares the
++/// same canonical payload. Wide objects and deep overflow use checked rereads.
++#[derive(Default)]
++struct VerifiedGitBuffers<'git> {
++    pending: HashMap<GitId, gix::Object<'git>>,
++    bytes: usize,
++}
++
++impl<'git> VerifiedGitBuffers<'git> {
++    const MAX_BYTES: usize = 2 << 20;
++    const MAX_OBJECT: usize = 64 << 10;
++    const MAX_ENTRIES: usize = 4096;
++
++    fn retain(&mut self, object: gix::Object<'git>) {
++        let capacity = object.data.capacity();
++        if capacity <= Self::MAX_OBJECT
++            && self.pending.len() < Self::MAX_ENTRIES
++            && self.bytes + capacity <= Self::MAX_BYTES
++        {
++            self.bytes += capacity;
++            let old = self.pending.insert(object.id, object);
++            debug_assert!(old.is_none());
++        }
++    }
++
++    fn take(&mut self, id: GitId) -> Option<gix::Object<'git>> {
++        let object = self.pending.remove(&id)?;
++        self.bytes -= object.data.capacity();
++        Some(object)
++    }
++}
++
++fn git_children(raw: &gix::Object<'_>) -> io::Result<Vec<(GitId, GitKind)>> {
+     match raw.kind {
+         GitKind::Commit => {
+-            let value = raw.try_into_commit().map_err(git_err)?;
+-            let commit = value.decode().map_err(git_err)?;
+-            check_git_commit_headers(value.id, &commit)?;
++            let commit = raw.try_to_commit_ref().map_err(git_err)?;
++            check_git_commit_headers(raw.id, &commit)?;
+             let mut result = vec![(commit.tree(), GitKind::Tree)];
+             result.extend(commit.parents().map(|id| (id, GitKind::Commit)));
+             Ok(result)
+         }
+-        GitKind::Tree => {
+-            let value = raw.try_into_tree().map_err(git_err)?;
+-            value
+-                .decode()
+-                .map_err(git_err)?
+-                .entries
+-                .into_iter()
+-                .map(|entry| {
+-                    let mode = from_git_mode(entry.mode.kind())?;
+-                    Ok((
+-                        entry.oid.to_owned(),
+-                        if mode == Mode::Directory {
+-                            GitKind::Tree
+-                        } else {
+-                            GitKind::Blob
+-                        },
+-                    ))
+-                })
+-                .collect()
+-        }
++        GitKind::Tree => objs::TreeRef::from_bytes(&raw.data, raw.id.kind())
++            .map_err(git_err)?
++            .entries
++            .into_iter()
++            .map(|entry| {
++                let mode = from_git_mode(entry.mode.kind())?;
++                Ok((
++                    entry.oid.to_owned(),
++                    if mode == Mode::Directory {
++                        GitKind::Tree
++                    } else {
++                        GitKind::Blob
++                    },
++                ))
++            })
++            .collect(),
+         GitKind::Tag => {
+-            let value = raw.try_into_tag().map_err(git_err)?;
+-            let tag = value.decode().map_err(git_err)?;
+-            check_git_tag_target(value.id, tag.target_kind, tag.pgp_signature.is_some())?;
++            let tag = raw.try_to_tag_ref().map_err(git_err)?;
++            check_git_tag_target(raw.id, tag.target_kind, tag.pgp_signature.is_some())?;
+             Ok(vec![(
+                 GitId::from_hex(tag.target).map_err(git_err)?,
+                 GitKind::Commit,
+--- /dev/null
++++ b/scripts/git-import-verified-metadata-holdout.py
+@@ -0,0 +1,71 @@
++#!/usr/bin/env python3
++"""Compare full Git migration with independently checked native and Git ref IDs."""
++import argparse
++import csv
++import hashlib
++from pathlib import Path
++import runpy
++import shutil
++import subprocess
++import sys
++import tempfile
++
++helpers = runpy.run_path(str(Path(__file__).with_name("packed-restore-holdout.py")))
++argv, execute, timed, digest = (helpers[k] for k in ("argv", "execute", "timed", "digest"))
++p = argparse.ArgumentParser(description=__doc__)
++for name in ("baseline", "candidate", "ripgrep_bare", "scratch"):
++    p.add_argument(name, type=lambda s: Path(s).resolve(strict=True))
++p.add_argument("--rounds", type=int, default=6)
++a = p.parse_args()
++assert a.rounds >= 4 and digest(a.baseline) != digest(a.candidate)
++pin = "4ee6dbe422f05025a26388a8a863ba4b99e43bb7"
++def git(root, *cmd):
++    return subprocess.check_output(["git", "-C", root, *cmd], text=True).strip()
++assert git(a.ripgrep_bare, "rev-parse", "compat-holdout") == pin
++out = csv.writer(sys.stdout, lineterminator="\n")
++out.writerow(("case", "commits", "pair", "arm", "ns", "cpu_s", "rss_kib", "git_tip"))
++with tempfile.TemporaryDirectory(dir=a.scratch, prefix="ravel-git-metadata-") as d:
++    top = Path(d)
++    def old(at, *cmd):
++        return execute(argv(a.baseline, at, *cmd))
++    source = top / "reference-native"
++    old(top, "git", "import", a.ripgrep_bare, "--branch", "compat-holdout", "--into", source)
++    sha256 = top / "sha256.git"
++    old(source, "git", "export", "--into", sha256, "--algorithm", "sha256")
++    git(sha256, "repack", "-ad")
++    assert git(sha256, "rev-parse", "--show-object-format") == "sha256"
++    opaque = top / "opaque"
++    subprocess.run(["git", "clone", "--quiet", "--single-branch", "--no-tags",
++                    "-b", "compat-holdout", a.ripgrep_bare, opaque], check=True)
++    (opaque / "opaque.bin").write_bytes(hashlib.shake_256(
++        b"opaque data outside the retained metadata class").digest(16 << 20))
++    git(opaque, "add", "opaque.bin")
++    git(opaque, "-c", "core.hooksPath=/dev/null", "-c", "user.name=Fixture",
++        "-c", "user.email=fixture@example.test", "-c", "commit.gpgsign=false",
++        "commit", "-m", "Append an opaque control file")
++    git(opaque, "repack", "-ad")
++    for case, git_root in (("ripgrep-sha1", a.ripgrep_bare), ("ripgrep-sha256", sha256),
++                           ("opaque", opaque)):
++        tip = git(git_root, "rev-parse", "compat-holdout")
++        commits = int(git(git_root, "rev-list", "--count", tip))
++        expected = None
++        for pair in range(a.rounds):
++            variants = (("old", a.baseline), ("new", a.candidate))
++            for arm, exe in (variants if pair % 2 == 0 else variants[::-1]):
++                dest, back = top / "migrated", top / "roundtrip.git"
++                report, wall, cpu, rss = timed(argv(exe, top, "git", "import", git_root,
++                                                   "--branch", "compat-holdout", "--into", dest))
++                source_pin = execute(argv(exe, dest, "git", "map", tip))
++                verified = execute(argv(exe, dest, "verify", "--deep"))["verification"]
++                exact = (report, source_pin, verified)
++                if expected is None:
++                    expected = exact
++                assert exact == expected and verified["objects"]["commits"] == commits
++                algo = report["import"]["algorithm"]
++                execute(argv(exe, dest, "git", "export", "--into", back, "--algorithm", algo))
++                assert git(back, "rev-parse", "compat-holdout") == tip
++                git(back, "fsck", "--strict", "--no-progress")
++                out.writerow((case, commits, pair, arm, wall, cpu, rss, tip))
++                sys.stdout.flush()
++                shutil.rmtree(dest)
++                shutil.rmtree(back)
