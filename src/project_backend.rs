@@ -1,8 +1,9 @@
 //! Coherent Project routing for a small set of digest-pinned local HTTP backends.
 use crate::{
     backend_config::BackendGeneration,
-    backend_runtime::{RuntimeHost, Slot, healthy, respond_at},
+    backend_runtime::{RuntimeHost, Slot, healthy, respond_at, respond_static_at},
     deployment_events::Wake,
+    preview::StaticSite,
     project::{METADATA, Project},
     project_release::{ReleaseEvidence, ReleaseSpec},
     run_store::RunStore,
@@ -20,7 +21,21 @@ use std::{
 };
 use uuid::Uuid;
 
-type Routes<'a> = BTreeMap<String, Arc<Slot<'a>>>;
+enum ServiceRoute<'a> {
+    Backend(Arc<Slot<'a>>),
+    Static(StaticSite),
+}
+
+impl<'a> ServiceRoute<'a> {
+    fn backend(&self) -> Option<&Arc<Slot<'a>>> {
+        match self {
+            Self::Backend(slot) => Some(slot),
+            Self::Static(_) => None,
+        }
+    }
+}
+
+type Routes<'a> = BTreeMap<String, ServiceRoute<'a>>;
 type Live<'a> = Arc<Routes<'a>>;
 
 #[derive(Debug, serde::Serialize)]
@@ -311,6 +326,7 @@ impl<'a> Supervisor<'a> {
     fn all_ready(&self, active: &Routes<'a>) -> bool {
         active
             .values()
+            .filter_map(ServiceRoute::backend)
             .all(|slot| healthy(&self.host.client, slot.route, &slot.health))
     }
 
@@ -369,13 +385,19 @@ fn prepare_services<'a>(
         if done.load(Ordering::Acquire) {
             return Err(io::ErrorKind::Interrupted.into());
         }
-        let spec = service
-            .backend
-            .ok_or_else(|| io::Error::other("missing backend definition"))?;
         let artifact = service.artifact.parse().map_err(io::Error::other)?;
+        let Some(spec) = service.backend else {
+            let site = StaticSite::load(store, artifact)?;
+            if !site.has_index() {
+                return Err(io::Error::other("static rollout service has no index.html"));
+            }
+            routes.insert(service.name, ServiceRoute::Static(site));
+            continue;
+        };
         let runtime = spec.fingerprint(artifact)?.to_string();
         let reused = prior
             .and_then(|active| active.get(&service.name))
+            .and_then(ServiceRoute::backend)
             .filter(|slot| {
                 slot.fingerprint == runtime && healthy(&host.client, slot.route, &slot.health)
             });
@@ -401,10 +423,13 @@ fn prepare_services<'a>(
                     })?,
             )
         };
-        routes.insert(service.name, slot);
+        routes.insert(service.name, ServiceRoute::Backend(slot));
     }
-    for (name, slot) in &routes {
-        if !healthy(&host.client, slot.route, &slot.health) {
+    for (name, route) in &routes {
+        if route
+            .backend()
+            .is_some_and(|slot| !healthy(&host.client, slot.route, &slot.health))
+        {
             return Err(io::Error::other(format!(
                 "service {name} lost readiness before activation"
             )));
@@ -449,14 +474,18 @@ fn serve(
                 (Some(routes), Some((name, path))) => (routes.get(name), Some(path)),
                 _ => (None, None),
             };
-            respond_at(
-                request,
-                &host.client,
-                port,
-                slot.map(|slot| slot.route),
-                forward.as_deref(),
-                active.is_some() && slot.is_none(),
-            );
+            if let (Some(ServiceRoute::Static(site)), Some(path)) = (slot, forward.as_deref()) {
+                respond_static_at(request, port, path, site);
+            } else {
+                respond_at(
+                    request,
+                    &host.client,
+                    port,
+                    slot.and_then(ServiceRoute::backend).map(|slot| slot.route),
+                    forward.as_deref(),
+                    active.is_some() && slot.is_none(),
+                );
+            }
             count += 1;
         }
     }

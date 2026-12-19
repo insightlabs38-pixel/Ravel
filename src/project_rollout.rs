@@ -493,6 +493,13 @@ fn validate_backend_shape(project: Uuid, id: &str, evidence: &ReleaseEvidence) -
     if evidence.migration != Migration::None || !(1..=4).contains(&evidence.services.len()) {
         return invalid("backend Project rollout requires 1–4 services and no migration");
     }
+    if evidence
+        .services
+        .iter()
+        .all(|service| service.backend.is_none())
+    {
+        return invalid("backend Project rollout requires at least one backend service");
+    }
     let mut ready = std::collections::BTreeSet::new();
     for service in &evidence.services {
         if !valid_name(&service.name)
@@ -501,16 +508,9 @@ fn validate_backend_shape(project: Uuid, id: &str, evidence: &ReleaseEvidence) -
         {
             return invalid("backend Project rollout service order is invalid");
         }
-        service
-            .backend
-            .as_ref()
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "every backend rollout service needs a backend definition",
-                )
-            })?
-            .check()?;
+        if let Some(spec) = &service.backend {
+            spec.check()?;
+        }
         service
             .artifact
             .parse::<ObjectId>()
@@ -539,25 +539,46 @@ fn backend_artifact_inventory(
     evidence: &ReleaseEvidence,
 ) -> io::Result<std::collections::BTreeMap<ObjectId, u64>> {
     const MAX_TOTAL: u64 = 256 << 20;
+    const MAX_STATIC_FILE: u64 = 4 << 20;
     use std::collections::{BTreeMap, btree_map::Entry};
     let mut unique = BTreeMap::new();
     let mut remaining = MAX_TOTAL;
+    let mut static_remaining = crate::preview::MAX_SITE;
     for service in &evidence.services {
         let artifact = service
             .artifact
             .parse::<ObjectId>()
             .map_err(io::Error::other)?;
-        let bytes = match unique.entry(artifact) {
+        let (bytes, index, largest) = match unique.entry(artifact) {
             Entry::Occupied(existing) => *existing.get(),
-            Entry::Vacant(new) => *new.insert(
-                store
-                    .artifact(artifact)?
-                    .entries
-                    .iter()
-                    .map(|row| row.bytes)
-                    .sum(),
-            ),
+            Entry::Vacant(new) => {
+                let manifest = store.artifact(artifact)?;
+                *new.insert((
+                    manifest.entries.iter().map(|row| row.bytes).sum(),
+                    manifest.entries.iter().any(|row| row.path == "index.html"),
+                    manifest
+                        .entries
+                        .iter()
+                        .map(|row| row.bytes)
+                        .max()
+                        .unwrap_or(0),
+                ))
+            }
         };
+        if service.backend.is_none() {
+            if !index {
+                return invalid("static rollout service has no index.html");
+            }
+            if largest > MAX_STATIC_FILE {
+                return invalid("a static route file exceeds the 4 MiB proxy response budget");
+            }
+            static_remaining = static_remaining.checked_sub(bytes).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "combined static rollout exceeds the memory budget",
+                )
+            })?;
+        }
         remaining = remaining.checked_sub(bytes).ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -565,7 +586,10 @@ fn backend_artifact_inventory(
             )
         })?;
     }
-    Ok(unique)
+    Ok(unique
+        .into_iter()
+        .map(|(id, (bytes, _, _))| (id, bytes))
+        .collect())
 }
 
 fn runtime_owner(c: &Connection, name: &str) -> io::Result<Option<Uuid>> {
@@ -680,6 +704,46 @@ fn invalid<T>(message: &str) -> io::Result<T> {
 #[cfg(all(test, feature = "backend", unix))]
 mod backend_observation_tests {
     use super::*;
+
+    #[test]
+    fn mixed_runtime_requires_a_backend_and_preserves_exact_dependency_order() {
+        let project = Uuid::new_v4();
+        let id = "1".repeat(64);
+        let image = format!("busybox@sha256:{}", "a".repeat(64));
+        let backend = crate::backend_config::BackendSpec::parse(&format!(
+            "schema=1\nimage='{image}'\ncontainer_port=8080\nhealth='/'\nargv=['true']\n"
+        ))
+        .unwrap();
+        let service =
+            |name: &str, requires: Vec<String>, backend| crate::project_release::ReleaseService {
+                name: name.into(),
+                task: name.into(),
+                attempt: 1,
+                artifact: id.clone(),
+                requires,
+                backend,
+            };
+        let mut plan = ReleaseEvidence {
+            schema: 1,
+            project,
+            snapshot: id.clone(),
+            content: id.clone(),
+            run: Uuid::new_v4(),
+            pipeline: id.clone(),
+            config: id.clone(),
+            migration: Migration::None,
+            services: vec![
+                service("api", vec![], Some(backend)),
+                service("web", vec!["api".into()], None),
+            ],
+        };
+        validate_backend_shape(project, &plan.identity().unwrap(), &plan).unwrap();
+        plan.services.swap(0, 1);
+        assert!(validate_backend_shape(project, &plan.identity().unwrap(), &plan).is_err());
+        plan.services.swap(0, 1);
+        plan.services[0].backend = None;
+        assert!(validate_backend_shape(project, &plan.identity().unwrap(), &plan).is_err());
+    }
 
     #[test]
     fn stale_backend_observation_cannot_replace_a_newer_problem_for_the_same_desired() {

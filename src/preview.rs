@@ -8,7 +8,7 @@ use std::{
     net::{SocketAddr, TcpListener, TcpStream},
     time::{Duration, Instant},
 };
-const MAX_SITE: u64 = 32 << 20;
+pub(crate) const MAX_SITE: u64 = 32 << 20;
 const MAX_REQUEST: usize = 8192;
 
 pub struct StaticSite {
@@ -83,6 +83,13 @@ impl StaticSite {
 
     pub(crate) fn has_index(&self) -> bool {
         self.files.contains_key("index.html")
+    }
+
+    pub(crate) fn response_body(&self, url: &str) -> Option<(&[u8], &'static str)> {
+        let path = request_path(url)?;
+        self.files
+            .get(&path)
+            .map(|body| (body.as_slice(), mime(&path)))
     }
 
     pub fn listen(addr: SocketAddr) -> io::Result<TcpListener> {
@@ -192,11 +199,8 @@ impl StaticSite {
                 false,
             );
         }
-        let Some(path) = request_path(url) else {
-            return reply(stream, 404, "Not Found", "text/plain", b"not found\n", head);
-        };
-        match self.files.get(&path) {
-            Some(bytes) => reply(stream, 200, "OK", mime(&path), bytes, head),
+        match self.response_body(url) {
+            Some((bytes, content_type)) => reply(stream, 200, "OK", content_type, bytes, head),
             None => reply(stream, 404, "Not Found", "text/plain", b"not found\n", head),
         }
     }
@@ -353,6 +357,63 @@ mod limits {
         charge(&mut remaining, &row(0), "too large").unwrap();
         assert_eq!(remaining, 0);
         assert!(charge(&mut remaining, &row(1), "too large").is_err());
+    }
+
+    #[cfg(all(feature = "backend", unix))]
+    #[test]
+    fn static_content_uses_the_same_local_get_and_head_contract_in_a_mixed_facade() {
+        use std::thread;
+        let site = StaticSite {
+            artifact: ObjectId([0; 32]),
+            files: BTreeMap::from([("index.html".into(), b"exact page".to_vec())]),
+        };
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let address = server.server_addr().to_ip().unwrap();
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                for path in ["/", "/?page=1", "/missing"] {
+                    let request = server
+                        .recv_timeout(Duration::from_secs(4))
+                        .unwrap()
+                        .unwrap();
+                    crate::backend_runtime::respond_static_at(request, address.port(), path, &site);
+                }
+            });
+            let request =
+                |method: &str, path: &str| {
+                    let mut connection =
+                        TcpStream::connect_timeout(&address, Duration::from_secs(2)).unwrap();
+                    connection
+                        .set_read_timeout(Some(Duration::from_secs(3)))
+                        .unwrap();
+                    write!(connection,
+                    "{method} {path} HTTP/1.0\r\nHost: localhost:{}\r\nConnection: close\r\n\r\n",
+                    address.port()).unwrap();
+                    let mut data = String::new();
+                    connection.read_to_string(&mut data).unwrap();
+                    data
+                };
+            let get = request("GET", "/web/");
+            let (headers, body) = get.split_once("\r\n\r\n").unwrap();
+            assert!(headers.starts_with("HTTP/1.0 200") || headers.starts_with("HTTP/1.1 200"));
+            assert!(
+                headers
+                    .to_ascii_lowercase()
+                    .contains("x-content-type-options: nosniff")
+            );
+            assert_eq!(body, "exact page");
+            let head = request("HEAD", "/web/?page=1");
+            let (headers, body) = head.split_once("\r\n\r\n").unwrap();
+            assert!(headers.to_ascii_lowercase().contains("content-length: 10"));
+            assert!(body.is_empty());
+            assert!(
+                request("GET", "/web/missing")
+                    .lines()
+                    .next()
+                    .unwrap()
+                    .contains(" 404 ")
+            );
+        });
     }
 
     #[test]

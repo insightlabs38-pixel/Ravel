@@ -1,6 +1,6 @@
 # Coherent Project backends
 
-Use a backend-enabled build, a local Docker daemon, and the exact digest-pinned images already present locally. Each named service in the release specification must include a `[services.backend]` runtime definition. Use one to four services and `migration = "none"`. The combined artifact budget is 256 MiB, counting each mounted copy. Static-only release plans continue to use the separate static rollout mode; mixed static and backend routes are not accepted.
+Use a backend-enabled build, a local Docker daemon, and the exact digest-pinned images already present locally. At least one named service must include a `[services.backend]` runtime definition. A service without it is native static content with an exact `index.html`. Use one to four services and `migration = "none"`. The combined artifact budget is 256 MiB, counting each mounted copy; the static share is capped at 32 MiB with files up to 4 MiB each. Static-only release plans still use the separate static rollout mode. Use a build supporting mixed rollouts for a mixed specification.
 
 ```sh
 ravel project rollout init-backend group --port 8910
@@ -11,9 +11,9 @@ ravel project rollout retry group --expect FAILED_GENERATION
 ravel project rollout rollback group --expect CURRENT_GENERATION --to PRIOR_GENERATION
 ```
 
-The supervisor verifies the recorded release, prepares the backends in dependency order, and checks every service before a single route-map swap. A candidate that cannot become ready does not replace existing routes. A raced update drops its unselected containers. A restarted supervisor can reconstitute the prior generation before trying a newer one. Identical healthy runtimes can be reused by name. The supervisor checks readiness after activation and can replace a failed service once per observed generation without restarting healthy peers. It withdraws the route group if that bounded repair fails; explicit retry can try again. The explicit retry targets the exact failed generation, and rollback publishes a new desired receipt for a prior plan.
+The supervisor verifies the recorded release, prepares the backends in dependency order, and checks the static bytes and every backend before a single route-map swap. A candidate that cannot become ready does not replace any route or expose candidate static files. A raced update drops its unselected containers. A restarted supervisor can reconstitute the prior generation before trying a newer one. Identical healthy runtimes can be reused by name. The supervisor checks readiness after activation and can replace a failed service once per observed generation without restarting healthy peers. It withdraws the route group if that bounded repair fails; explicit retry can try again. The explicit retry targets the exact failed generation, and rollback publishes a new desired receipt for a prior plan.
 
-The listener serves GET and HEAD only at `/SERVICE/...`, on loopback. It strips the service prefix, preserves the remainder of the origin request path and query, and does not follow backend redirects. Services retain the single-backend resource profile and verified read-only artifacts. Dependency declarations order readiness; no service discovery, automatic network isolation, public exposure, automatic migration, or continuous fault-tolerance guarantee is implied. A rollout is not a sandbox for untrusted project code.
+The listener serves GET and HEAD only at `/SERVICE/...`, on loopback. It strips the service prefix, preserves the remainder of the origin request path and query for backends, and does not follow backend redirects. A static service serves its verified index at its route root and exact files underneath it; HEAD returns metadata without the body. Services retain the single-backend resource profile and verified read-only artifacts. Dependency declarations order readiness; no service discovery, automatic network isolation, public exposure, automatic migration, or continuous fault-tolerance guarantee is implied. A rollout is not a sandbox for untrusted project code.
 
 ### Desired events and independent health checks
 
@@ -26,3 +26,10 @@ A late observer must match both the exact desired generation and the previously 
 Run `ravel project release-preflight RELEASE.toml --snapshot EXACT_SNAPSHOT --run FULL_RUN_ID` to exercise startup of up to eight pinned backend services from an exact published Snapshot and successful full Run. It verifies release inputs, starts each trusted digest in dependency order with the normal backend controls, and checks all services together. It then verifies cleanup. There is no rollout listener, desired/serving change, or implicit promotion; candidate container health ports are local temporary loopback ports. This is an advisory startup check, not protected validation, a traffic canary, or a guarantee about mutable external services. Only use trusted images/configuration, as for the normal backend runtime. Manual migrations and mixed service modes are refused.
 
 The probe has a distinct stable owner scope, not a serving rollout's owner. `ravel project release-preflight-recover` cleans an interrupted probe without needing the original release specification. It cannot select a production backend or route. Provider qualification checks a healthy and a failing candidate while the previous route retains its exact output, and a real process exit followed by scoped recovery.
+
+The mixed-provider regression fixture serves one actual Docker API and
+one native static page on the same loopback listener. A failed candidate
+API preserves both prior routes, a healthy candidate changes both, and
+rollback after restart restores both. An additional local test verifies
+that a missing index or oversized static file cannot replace the desired
+generation, without requiring Docker.

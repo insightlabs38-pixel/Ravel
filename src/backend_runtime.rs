@@ -569,49 +569,10 @@ pub(crate) fn respond_at(
     forwarded: Option<&str>,
     not_found: bool,
 ) {
-    let hosts = request
-        .headers()
-        .iter()
-        .filter(|h| h.field.equiv("Host"))
-        .collect::<Vec<_>>();
-    let valid_host = hosts.len() == 1 && {
-        let host = hosts[0].value.as_str();
-        host == "localhost"
-            || host == "127.0.0.1"
-            || host == format!("localhost:{port}")
-            || host == format!("127.0.0.1:{port}")
-    };
-    let raw = request.url();
-    let path = forwarded.unwrap_or(raw);
-    if !valid_host
-        || !raw.starts_with('/')
-        || raw.starts_with("//")
-        || raw.len() > 4096
-        || raw.contains(['\\', '\r', '\n', '#'])
-        || !path.starts_with('/')
-        || path.starts_with("//")
-        || path.len() > 4096
-        || path.contains(['\\', '\r', '\n', '#'])
-        || request
-            .headers()
-            .iter()
-            .any(|h| h.field.equiv("Transfer-Encoding"))
-        || request.body_length().is_some_and(|size| size > 0)
-    {
-        let _ = request.respond(
-            Response::from_string("Invalid local backend request")
-                .with_status_code(StatusCode(400)),
-        );
-        return;
-    }
-    let method = match *request.method() {
-        Method::Get => reqwest::Method::GET,
-        Method::Head => reqwest::Method::HEAD,
-        _ => {
-            let _ = request.respond(
-                Response::from_string("Backend facade supports GET and HEAD")
-                    .with_status_code(StatusCode(405)),
-            );
+    let (path, method) = match checked_local_read(&request, port, forwarded) {
+        Ok(admitted) => admitted,
+        Err((code, error)) => {
+            reject_local_read(request, code, error);
             return;
         }
     };
@@ -678,6 +639,85 @@ pub(crate) fn respond_at(
         }
     }
 }
+fn checked_local_read<'a>(
+    request: &'a Request,
+    port: u16,
+    forwarded: Option<&'a str>,
+) -> Result<(&'a str, reqwest::Method), (u16, &'static str)> {
+    let hosts = request
+        .headers()
+        .iter()
+        .filter(|h| h.field.equiv("Host"))
+        .collect::<Vec<_>>();
+    let valid_host = hosts.len() == 1 && {
+        let host = hosts[0].value.as_str();
+        host == "localhost"
+            || host == "127.0.0.1"
+            || host == format!("localhost:{port}")
+            || host == format!("127.0.0.1:{port}")
+    };
+    let raw = request.url();
+    let path = forwarded.unwrap_or(raw);
+    if !valid_host
+        || !raw.starts_with('/')
+        || raw.starts_with("//")
+        || raw.len() > 4096
+        || raw.contains(['\\', '\r', '\n', '#'])
+        || !path.starts_with('/')
+        || path.starts_with("//")
+        || path.len() > 4096
+        || path.contains(['\\', '\r', '\n', '#'])
+        || request
+            .headers()
+            .iter()
+            .any(|h| h.field.equiv("Transfer-Encoding"))
+        || request.body_length().is_some_and(|size| size > 0)
+    {
+        return Err((400, "Invalid local backend request"));
+    }
+    let method = match *request.method() {
+        Method::Get => reqwest::Method::GET,
+        Method::Head => reqwest::Method::HEAD,
+        _ => return Err((405, "Backend facade supports GET and HEAD")),
+    };
+    Ok((path, method))
+}
+
+fn reject_local_read(request: Request, code: u16, detail: &'static str) {
+    let _ = request.respond(Response::from_string(detail).with_status_code(StatusCode(code)));
+}
+
+pub(crate) fn respond_static_at(
+    request: Request,
+    port: u16,
+    path: &str,
+    site: &crate::preview::StaticSite,
+) {
+    if let Err((code, detail)) = checked_local_read(&request, port, Some(path)) {
+        reject_local_read(request, code, detail);
+        return;
+    }
+    let Some((body, content_type)) = site.response_body(path) else {
+        reject_local_read(request, 404, "No such static file");
+        return;
+    };
+    let headers = [
+        Header::from_bytes("Content-Type", content_type),
+        Header::from_bytes("X-Content-Type-Options", "nosniff"),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    // tiny_http omits the payload on HEAD while retaining the exact length.
+    let _ = request.respond(Response::new(
+        StatusCode(200),
+        headers,
+        io::Cursor::new(body),
+        Some(body.len()),
+        None,
+    ));
+}
+
 pub(crate) fn healthy(client: &Client, address: SocketAddr, path: &str) -> bool {
     client
         .get(format!("http://{address}{path}"))

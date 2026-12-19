@@ -40,6 +40,7 @@ on:
       - 'src/patch.rs'
       - 'tests/native_patch.rs'
       - 'src/deployment_events.rs'
+      - 'src/preview.rs'
       - 'src/pack_catalog.rs'
       - 'src/pack_catalog/**'
       - 'src/blob_pack.rs'

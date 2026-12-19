@@ -99,6 +99,104 @@ fn backend_promotion_retains_exact_provenance_and_enforces_expected_generation()
     );
 }
 
+#[test]
+fn mixed_rollout_promotion_verifies_static_files_before_changing_desired_state() {
+    use ravel::{
+        project::{ComponentSpec, Project},
+        project_release::ReleaseSpec,
+        snapshots::SnapshotSelector,
+    };
+    use std::collections::BTreeMap;
+    let temp = tempfile::tempdir().unwrap();
+    let app = temp.path().join("app");
+    let home = temp.path().join("project");
+    fs::create_dir(&app).unwrap();
+    fs::create_dir(&home).unwrap();
+    let repo = Repository::initialize(&app).unwrap();
+    let main = "main".parse().unwrap();
+    fs::write(
+        app.join("pipeline.toml"),
+        r#"
+schema=1
+name='mixed-local'
+[[tasks]]
+name='page'
+argv=['/bin/sh','-c','printf "verified page" > index.html']
+outputs=['index.html']
+[[tasks]]
+name='missing'
+argv=['/bin/sh','-c','printf "no root file" > leaf.txt']
+outputs=['leaf.txt']
+[[tasks]]
+name='oversized'
+argv=['/bin/sh','-c','head -c 4194305 /dev/zero > index.html']
+outputs=['index.html']
+"#,
+    )
+    .unwrap();
+    repo.stage_files(vec!["pipeline.toml".parse().unwrap()])
+        .unwrap();
+    repo.commit_staged(
+        &main,
+        Identity {
+            name: b"Fixture".to_vec(),
+            email: b"fixture@example.test".to_vec(),
+            seconds: 1,
+            offset_minutes: 0,
+        },
+        b"mixed release outputs".to_vec(),
+    )
+    .unwrap();
+    let project = Project::initialize(&home, "local-mixed").unwrap();
+    project
+        .add_component(
+            &repo,
+            ComponentSpec {
+                name: "app".into(),
+                mount: "app".into(),
+                role: "source".into(),
+                requires: vec![],
+            },
+        )
+        .unwrap();
+    let prepare = project
+        .prepare_snapshot(&main, None, &BTreeMap::new())
+        .unwrap();
+    let exact = SnapshotSelector::Id(project.resume_snapshot(prepare.operation).unwrap().id);
+    let plan = project
+        .pipeline_plan(&exact, "app", &"pipeline.toml".parse().unwrap())
+        .unwrap();
+    let store = RunStore::open(&home.join(".ravel-project"), true).unwrap();
+    let run = store
+        .run_trusted_host(&plan, |into| {
+            project.materialize_snapshot(&exact, into).map(|_| ())
+        })
+        .unwrap();
+    assert!(run.full_coverage);
+    let image = format!("busybox@sha256:{}", "a".repeat(64));
+    let release = |task| {
+        ReleaseSpec::parse(&format!(
+        "schema=1\nmigration='none'\n[[services]]\nname='api'\ntask='page'\n[services.backend]\nschema=1\nimage='{image}'\ncontainer_port=8080\nhealth='/'\nargv=['true']\n[[services]]\nname='web'\ntask='{task}'\nrequires=['api']\n"
+    )).unwrap()
+    };
+    project.rollout_init_backend("mixed", port()).unwrap();
+    let accepted = project
+        .rollout_promote("mixed", None, &exact, run.id, &release("page"))
+        .unwrap();
+    for (task, diagnostic) in [
+        ("missing", "no index.html"),
+        ("oversized", "4 MiB proxy response budget"),
+    ] {
+        let error = project
+            .rollout_promote("mixed", Some(accepted.id), &exact, run.id, &release(task))
+            .unwrap_err();
+        assert!(error.to_string().contains(diagnostic), "{error}");
+        let current = project.rollout_status("mixed").unwrap();
+        assert_eq!(current.desired, Some(accepted.id));
+        assert_eq!(current.serving, None); // This test never starts a provider.
+    }
+}
+
 #[cfg(target_os = "linux")]
 mod hosted {
     use super::*;
@@ -550,8 +648,69 @@ mod hosted {
         await_state(rollback.id, rollback.id, false);
         read("one");
         restarted.finished();
+        drop(restarted);
+
+        // The same verified plan can atomically combine a Docker API with
+        // a native static web surface. A bad new API must not leak its
+        // candidate's new static bytes before the combined plan is ready.
+        let mixed = |api| {
+            let text = spec_text(good);
+            let (mixed_text, _) = text.rsplit_once("[services.backend]").unwrap();
+            ReleaseSpec::parse(&mixed_text.replace(good, api)).unwrap()
+        };
+        let mixed_first = project
+            .rollout_promote(
+                "group",
+                Some(rollback.id),
+                &SnapshotSelector::Id(old),
+                old_run,
+                &mixed(good),
+            )
+            .unwrap();
+        let mut mixed_runner = Supervisor::start_project(&root, owner, 7);
+        await_state(mixed_first.id, mixed_first.id, false);
+        read("one");
+        assert_eq!(nodes(false).len(), 1);
+
+        let mixed_bad = project
+            .rollout_promote(
+                "group",
+                Some(mixed_first.id),
+                &SnapshotSelector::Id(next),
+                next_run,
+                &mixed("['/bin/false']"),
+            )
+            .unwrap();
+        await_state(mixed_bad.id, mixed_first.id, true);
+        read("one");
+        assert_eq!(nodes(false).len(), 1);
+
+        let mixed_ready = project
+            .rollout_promote(
+                "group",
+                Some(mixed_bad.id),
+                &SnapshotSelector::Id(next),
+                next_run,
+                &mixed(good),
+            )
+            .unwrap();
+        await_state(mixed_ready.id, mixed_ready.id, false);
+        read("two");
+        assert_head_at(fixed, "/web/?cache=ignore", "web:two".len());
+        mixed_runner.finished();
+        drop(mixed_runner);
+        let mixed_rollback = project
+            .rollout_rollback("group", mixed_ready.id, mixed_first.id)
+            .unwrap();
+        let mut mixed_restarted = Supervisor::start_project(&root, owner, 2);
+        await_state(mixed_rollback.id, mixed_rollback.id, false);
+        read("one");
+        mixed_restarted.finished();
     }
     fn assert_head(port: u16, size: usize) {
+        assert_head_at(port, "/", size);
+    }
+    fn assert_head_at(port: u16, path: &str, size: usize) {
         let address: SocketAddr = (Ipv4Addr::LOCALHOST, port).into();
         let mut stream = TcpStream::connect_timeout(&address, Duration::from_secs(2)).unwrap();
         stream
@@ -559,7 +718,7 @@ mod hosted {
             .unwrap();
         write!(
             stream,
-            "HEAD / HTTP/1.0\r\nHost: localhost:{port}\r\nConnection: close\r\n\r\n"
+            "HEAD {path} HTTP/1.0\r\nHost: localhost:{port}\r\nConnection: close\r\n\r\n"
         )
         .unwrap();
         let mut response = String::new();
