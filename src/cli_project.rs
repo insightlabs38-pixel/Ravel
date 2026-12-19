@@ -64,8 +64,10 @@ pub(super) enum ProjectCommand {
     },
     /// Verify one published Snapshot ancestry, its bindings and exact native retention.
     Doctor {
-        #[arg(default_value = "main")]
-        snapshot: ravel::snapshots::SnapshotSelector,
+        snapshot: Option<ravel::snapshots::SnapshotSelector>,
+        /// Check every published ref and deduplicate its shared ancestry.
+        #[arg(long, conflicts_with = "snapshot")]
+        all_refs: bool,
         #[arg(long)]
         deep: bool,
     },
@@ -367,8 +369,28 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
                 Ok(())
             }
         }
-        ProjectCommand::Doctor { snapshot, deep } => {
-            let report = project.verify_snapshot(snapshot, *deep)?;
+        ProjectCommand::Doctor {
+            all_refs: true,
+            deep,
+            ..
+        } => {
+            let report = project.verify_published_refs(*deep)?;
+            if cli.json {
+                writeln!(out, "{}", json!({"schema":1,"verification":report}))
+            } else {
+                writeln!(
+                    out,
+                    "Verified {} published refs, {} distinct Snapshots and {} repositories ({}).",
+                    report.refs.len(),
+                    report.snapshots,
+                    report.repositories,
+                    if report.deep { "deep" } else { "envelopes" }
+                )
+            }
+        }
+        ProjectCommand::Doctor { snapshot, deep, .. } => {
+            let default = "main".parse()?;
+            let report = project.verify_snapshot(snapshot.as_ref().unwrap_or(&default), *deep)?;
             if cli.json {
                 writeln!(out, "{}", json!({"schema":1,"verification":report}))
             } else {

@@ -28,6 +28,17 @@ pub struct ProjectVerification {
     pub deep: bool,
 }
 
+#[derive(Debug, Serialize)]
+pub struct ProjectRefVerification {
+    pub project: Uuid,
+    pub refs: BTreeMap<String, String>,
+    pub snapshots: usize,
+    pub pins: usize,
+    pub repositories: usize,
+    pub objects: VerifiedObjects,
+    pub deep: bool,
+}
+
 struct Native {
     repo: Repository,
     pins: Vec<(Uuid, Pin)>,
@@ -48,6 +59,28 @@ impl Project {
             .ok_or_else(|| io::Error::other("Snapshot history is empty"))?
             .id;
         self.verify_snapshot_closure(&snapshots, &bindings, head, deep)
+    }
+
+    /// Verify the union of every published Project ref, visiting shared ancestry once.
+    pub fn verify_published_refs(&self, deep: bool) -> io::Result<ProjectRefVerification> {
+        let (refs, (snapshots, _, bindings)) = self.exchange_ref_selection()?;
+        let anchor = refs
+            .first()
+            .ok_or_else(|| io::Error::other("no published Project refs"))?
+            .1;
+        let verified = self.verify_snapshot_closure(&snapshots, &bindings, anchor, deep)?;
+        Ok(ProjectRefVerification {
+            project: verified.project,
+            refs: refs
+                .into_iter()
+                .map(|(name, id)| (name.as_str().to_owned(), id.to_string()))
+                .collect(),
+            snapshots: verified.snapshots,
+            pins: verified.pins,
+            repositories: verified.repositories,
+            objects: verified.objects,
+            deep: verified.deep,
+        })
     }
 
     pub(crate) fn verify_snapshot_closure(

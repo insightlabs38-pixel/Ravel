@@ -95,14 +95,8 @@ pub fn verify_project_ref_archive(
     let destination = temp.path().join("project");
     let receipt = restore_ref_bundle(input, &destination)?;
     let project = Project::open(&destination)?;
-    let (refs, (snapshots, _, bindings)) = project.exchange_ref_selection()?;
-    let restored_refs = refs
-        .into_iter()
-        .map(|(name, id)| (name.as_str().to_owned(), id.to_string()))
-        .collect::<std::collections::BTreeMap<_, _>>();
-    let primary = receipt.snapshot.parse().map_err(io::Error::other)?;
-    let checked = project.verify_snapshot_closure(&snapshots, &bindings, primary, true)?;
-    if restored_refs != receipt.refs
+    let checked = project.verify_published_refs(true)?;
+    if checked.refs != receipt.refs
         || checked.project != receipt.project
         || checked.snapshots != receipt.snapshots
         || checked.repositories != receipt.repositories

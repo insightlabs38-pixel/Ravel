@@ -1640,6 +1640,38 @@ fn project_ref_archive_restores_divergent_refs_and_shared_closure_offline() {
     assert_eq!(review.parents, vec![first.parse().unwrap()]);
     assert!(review.pins.iter().any(|pin| pin.commit == lib_commit));
 
+    let verified = cli(&dest, &["project", "doctor", "--all-refs", "--deep"]);
+    assert_eq!(verified["verification"]["refs"], report["refs"]);
+    assert_eq!(verified["verification"]["snapshots"], 3);
+    assert_eq!(verified["verification"]["repositories"], 2);
+    assert_eq!(verified["verification"]["pins"], 4);
+    let lib_blob = ravel::object::blob_id(b"review only").to_string();
+    let blob_file = dest
+        .join(".ravel-project/repositories")
+        .join(lib.info().id.to_string())
+        .join(".ravel/pool/objects")
+        .join(&lib_blob[..2])
+        .join(&lib_blob[2..]);
+    let pristine = fs::read(&blob_file).unwrap();
+    let mut corrupt = pristine.clone();
+    *corrupt.last_mut().unwrap() ^= 1;
+    fs::write(&blob_file, corrupt).unwrap();
+    let _ = cli(&dest, &["project", "doctor", "main", "--deep"]);
+    let _ = cli(&dest, &["project", "doctor", "--all-refs"]);
+    let failure = Command::new(env!("CARGO_BIN_EXE_ravel"))
+        .arg("--at")
+        .arg(&dest)
+        .args(["project", "doctor", "--all-refs", "--deep"])
+        .output()
+        .unwrap();
+    assert!(!failure.status.success(), "{failure:?}");
+    assert!(String::from_utf8_lossy(&failure.stderr).contains(&lib_blob));
+    fs::write(blob_file, pristine).unwrap();
+    assert_eq!(
+        cli(&dest, &["project", "doctor", "--all-refs", "--deep"]),
+        verified
+    );
+
     let verify_archive = root.join("broken.ravel");
     let mut broken = fs::read(&archive).unwrap();
     let last = broken.len() - 1;
