@@ -278,6 +278,31 @@ impl Source {
         }
     }
 }
+#[cfg(unix)]
+fn write_watch_json(
+    mut out: impl Write,
+    event: &ravel::project_watch::WatchEvent,
+    recovered: Option<&RunReceipt>,
+) -> io::Result<()> {
+    #[derive(serde::Serialize)]
+    struct Output<'a> {
+        schema: u8,
+        watch: &'a ravel::project_watch::WatchEvent,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        recovered: Option<&'a RunReceipt>,
+    }
+    serde_json::to_writer(
+        &mut out,
+        &Output {
+            schema: 1,
+            watch: event,
+            recovered,
+        },
+    )
+    .map_err(io::Error::other)?;
+    writeln!(out)
+}
+
 pub(super) fn run(cli: &crate::Cli, c: &PipelineCommand) -> io::Result<()> {
     match c {
         PipelineCommand::Validate(args) => {
@@ -417,12 +442,20 @@ pub(super) fn run(cli: &crate::Cli, c: &PipelineCommand) -> io::Result<()> {
                     docker: *docker,
                 },
             )?;
+            let mut recovered = None;
             loop {
                 if let Some(event) = watch.step()? {
                     use ravel::project_watch::WatchEvent;
+                    let event = match event {
+                        WatchEvent::Recovered { receipt } if *once && cli.json => {
+                            recovered = Some(receipt);
+                            continue;
+                        }
+                        event => event,
+                    };
                     let mut out = io::stdout().lock();
                     if cli.json {
-                        writeln!(out, "{}", json!({"schema":1,"watch":event}))?;
+                        write_watch_json(&mut out, &event, recovered.as_ref())?;
                     } else {
                         match &event {
                             WatchEvent::Waiting => {
@@ -647,4 +680,38 @@ fn print(cli: &crate::Cli, receipt: &RunReceipt) -> io::Result<()> {
 }
 fn bad(s: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, s)
+}
+
+#[cfg(all(test, unix))]
+mod watch_output_tests {
+    use super::*;
+    use ravel::project_watch::WatchEvent;
+
+    #[test]
+    fn one_shot_watch_can_report_a_recovery_and_one_observation_as_single_json() {
+        let run = RunReceipt {
+            id: Uuid::new_v4(),
+            history: "history".into(),
+            content: "content".into(),
+            pipeline: "pipeline".into(),
+            config: "config".into(),
+            state: "interrupted".into(),
+            full_coverage: true,
+            cache_of: None,
+            retry_of: None,
+            impact: None,
+            projected_inputs: None,
+            attempts: vec![],
+        };
+        let mut out = Vec::new();
+        write_watch_json(&mut out, &WatchEvent::Waiting, Some(&run)).unwrap();
+        assert_eq!(out.iter().filter(|&&c| c == b'\n').count(), 1);
+        let parsed: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(parsed["watch"]["event"], "waiting");
+        assert_eq!(parsed["recovered"]["id"], run.id.to_string());
+        out.clear();
+        write_watch_json(&mut out, &WatchEvent::Waiting, None).unwrap();
+        let parsed: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert!(parsed.get("recovered").is_none());
+    }
 }
