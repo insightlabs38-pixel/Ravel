@@ -1,0 +1,36 @@
+[
+  {
+    "observation": {
+      "allocated_file_bytes": 10088448,
+      "artifact_links": 3,
+      "distinct_payloads": 2,
+      "logical_output_bytes": 20152513,
+      "observed_file_bytes": 10076308,
+      "observed_files": 2,
+      "output_paths": 3,
+      "unavailable_files": 0,
+      "unique_payload_bytes": 10076260
+    },
+    "run": "af94726c-f846-49ce-a57d-2407b3935797",
+    "scope": "repository",
+    "snapshot": null,
+    "source_payload_bytes": 10076253
+  },
+  {
+    "observation": {
+      "allocated_file_bytes": 10088448,
+      "artifact_links": 3,
+      "distinct_payloads": 2,
+      "logical_output_bytes": 20152513,
+      "observed_file_bytes": 10076308,
+      "observed_files": 2,
+      "output_paths": 3,
+      "unavailable_files": 0,
+      "unique_payload_bytes": 10076260
+    },
+    "run": "53b3ca2f-2baf-4203-a2fb-184007abea1f",
+    "scope": "project",
+    "snapshot": "4cd597061e83299f03eada2d168b2d7e4787a62d934c6c2807887d52a095a5fa",
+    "source_payload_bytes": 10076253
+  }
+]

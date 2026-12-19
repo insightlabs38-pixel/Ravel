@@ -177,6 +177,9 @@ pub(super) enum PipelineCommand {
         id: Uuid,
         #[arg(long)]
         project: bool,
+        /// Also report the observed storage of distinct outputs for this Run.
+        #[arg(long)]
+        usage: bool,
     },
     /// Export exact verified artifact files without replacing an existing destination.
     ExportArtifact {
@@ -953,19 +956,47 @@ pub(super) fn run(cli: &crate::Cli, c: &PipelineCommand) -> io::Result<()> {
                 Ok(())
             }
         }
-        PipelineCommand::Artifacts { id, project } => {
+        PipelineCommand::Artifacts { id, project, usage } => {
             let context = Source::context(cli, *project)?;
-            let rows = RunStore::open(&context.metadata(), false)?.run_artifacts(*id)?;
+            let (rows, observed) = if *usage {
+                let report =
+                    RunStore::open_read_only(&context.metadata())?.run_artifacts_with_usage(*id)?;
+                (report.outputs, Some(report.usage))
+            } else {
+                (
+                    RunStore::open(&context.metadata(), false)?.run_artifacts(*id)?,
+                    None,
+                )
+            };
             let mut out = io::stdout().lock();
             if cli.json {
-                writeln!(
-                    out,
-                    "{}",
-                    json!({"schema":1,"artifacts":rows.iter().map(|(task,value)|json!({"task":task,"artifact":value})).collect::<Vec<_>>()})
-                )
+                let mut result = json!({"schema":1,"artifacts":rows.iter().map(|(task,value)|json!({"task":task,"artifact":value})).collect::<Vec<_>>()});
+                if let Some(observed) = observed {
+                    result["usage"] = json!(observed);
+                }
+                writeln!(out, "{result}")
             } else {
                 for (task, value) in rows {
                     writeln!(out, "{task}: {}", value.id)?;
+                }
+                if let Some(observed) = observed {
+                    writeln!(
+                        out,
+                        "{} logical bytes across {} paths; {} unique expected payload bytes",
+                        observed.logical_output_bytes,
+                        observed.output_paths,
+                        observed.unique_payload_bytes
+                    )?;
+                    writeln!(
+                        out,
+                        "{} observed file bytes ({} files, {} unavailable)",
+                        observed.observed_file_bytes,
+                        observed.observed_files,
+                        observed.unavailable_files
+                    )?;
+                    if let Some(allocated) = observed.allocated_file_bytes {
+                        writeln!(out, "{allocated} allocated bytes across those files")?;
+                    }
                 }
                 Ok(())
             }

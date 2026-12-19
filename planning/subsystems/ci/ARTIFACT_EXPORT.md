@@ -53,3 +53,25 @@ wall medians were 119 → 89 ms (five of six); CPU rose from 21 to 28 ms.
 Measured peak was 11,410 → 11,722 KiB (large) and 11,438 → 11,816 KiB
 (small). No broad memory benefit is claimed for this change. The
 test accepted the same exact artifact IDs, modes and allocated output.
+
+### Report the footprint of one Run
+
+`pipeline artifacts RUN --usage` (add `--project` for a Project Run)
+reports logical output occurrences and bytes, distinct expected Blob
+bytes, and currently observed named loose-file lengths and allocations
+in that Run's runtime artifact pool. Repeated payload IDs count once
+for physical observation. Missing and nonregular locations are counted
+as unavailable, not followed or adopted. Allocated bytes are omitted
+from human output when unavailable.
+
+The report validates manifest records but only stats the payload files.
+It does not certify their contents, assign disk blocks exclusively to
+this Run, include database/log/deployment space, or give permission to
+remove files. Ordinary artifact listings are unchanged.
+
+[Exact realistic proof](../../research/ci/RUN_ARTIFACT_USAGE_PROOF.json):
+two independent native Repository/Project schedules each captured a
+real 10 MB archive twice and seven additional bytes. Both reported
+20,152,513 logical bytes, 10,076,260 unique payload bytes, two observed
+files and 10,088,448 allocated bytes. Reproduce with
+`python3 scripts/run-artifact-usage-holdout.py RAVEL OPAQUE_SAMPLE SCRATCH`.

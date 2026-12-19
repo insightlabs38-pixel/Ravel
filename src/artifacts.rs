@@ -1,5 +1,6 @@
 //! Verified immutable task outputs, with provenance kept separate from content.
 use crate::{format::Mode, object::ObjectId, path::RepoPath, pool::LoosePool, run_store::RunStore};
+use cap_fs_ext::DirExt;
 #[cfg(unix)]
 use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt};
 use cap_std::{
@@ -10,7 +11,7 @@ use rusqlite::OptionalExtension;
 #[cfg(unix)]
 use rusqlite::{TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
-use std::{fs, io, path::Path};
+use std::{collections::BTreeMap, fs, io, path::Path};
 use uuid::Uuid;
 
 const MAX_ARTIFACT_BYTES: u64 = 512 << 20;
@@ -28,6 +29,24 @@ pub struct Artifact {
     pub id: String,
     pub entries: Vec<ArtifactEntry>,
 }
+#[derive(Debug, Serialize)]
+pub struct ArtifactUsage {
+    pub artifact_links: usize,
+    pub output_paths: usize,
+    pub logical_output_bytes: u64,
+    pub distinct_payloads: usize,
+    pub unique_payload_bytes: u64,
+    pub observed_files: usize,
+    pub unavailable_files: usize,
+    pub observed_file_bytes: u64,
+    pub allocated_file_bytes: Option<u64>,
+}
+
+pub struct RunArtifactReport {
+    pub outputs: Vec<(String, Artifact)>,
+    pub usage: ArtifactUsage,
+}
+
 impl Artifact {
     pub(crate) fn validate_manifest(&self) -> io::Result<()> {
         self.checked_identity().map(|_| ())
@@ -227,6 +246,102 @@ impl RunStore {
         })
         .collect()
     }
+    /// Report named loose artifact files for one Run. This is an observation,
+    /// not a physical ownership or exclusive-retention estimate.
+    pub fn run_artifacts_with_usage(&self, run: Uuid) -> io::Result<RunArtifactReport> {
+        // Require an actual Run even when it has no artifact outputs.
+        self.receipt(run)?;
+        let outputs = self.run_artifacts(run)?;
+        let mut usage = ArtifactUsage {
+            artifact_links: outputs.len(),
+            output_paths: 0,
+            logical_output_bytes: 0,
+            distinct_payloads: 0,
+            unique_payload_bytes: 0,
+            observed_files: 0,
+            unavailable_files: 0,
+            observed_file_bytes: 0,
+            allocated_file_bytes: cfg!(unix).then_some(0),
+        };
+        let mut distinct = BTreeMap::new();
+        for (_, artifact) in &outputs {
+            for entry in &artifact.entries {
+                usage.output_paths += 1;
+                if usage.output_paths > 32_768 {
+                    return Err(invalid("Run artifact usage exceeds the output-path budget"));
+                }
+                add_footprint(&mut usage.logical_output_bytes, entry.bytes)?;
+                let id: ObjectId = entry.blob.parse().map_err(io::Error::other)?;
+                match distinct.entry(id) {
+                    std::collections::btree_map::Entry::Vacant(row) => {
+                        add_footprint(&mut usage.unique_payload_bytes, entry.bytes)?;
+                        row.insert(entry.bytes);
+                    }
+                    std::collections::btree_map::Entry::Occupied(row)
+                        if *row.get() != entry.bytes =>
+                    {
+                        return Err(invalid(
+                            "Run artifact manifests disagree about a payload length",
+                        ));
+                    }
+                    _ => (),
+                }
+            }
+        }
+        usage.distinct_payloads = distinct.len();
+        if !distinct.is_empty() {
+            let metadata = self
+                .root()
+                .parent()
+                .ok_or_else(|| invalid("runtime has no metadata parent"))?;
+            let runtime = Dir::open_ambient_dir(metadata, ambient_authority())?
+                .open_dir_nofollow("runtime")?;
+            let objects = match runtime.open_dir_nofollow("artifact-pool") {
+                Ok(pool) => match pool.open_dir_nofollow("objects") {
+                    Ok(dir) => Some(dir),
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+                    Err(error) => return Err(error),
+                },
+                Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+                Err(error) => return Err(error),
+            };
+            let mut shard_name = String::new();
+            let mut shard = None;
+            for id in distinct.keys() {
+                let name = id.to_string();
+                if shard_name.as_str() != &name[..2] {
+                    shard_name.clear();
+                    shard_name.push_str(&name[..2]);
+                    shard = objects
+                        .as_ref()
+                        .and_then(|dir| dir.open_dir_nofollow(&shard_name).ok());
+                }
+                let Some(observed) = shard
+                    .as_ref()
+                    .and_then(|dir| dir.symlink_metadata(&name[2..]).ok())
+                    .filter(|meta| meta.is_file())
+                else {
+                    usage.unavailable_files += 1;
+                    continue;
+                };
+                usage.observed_files += 1;
+                add_footprint(&mut usage.observed_file_bytes, observed.len())?;
+                #[cfg(unix)]
+                {
+                    use cap_std::fs::MetadataExt;
+                    usage.allocated_file_bytes = usage
+                        .allocated_file_bytes
+                        .zip(observed.blocks().checked_mul(512))
+                        .and_then(|(sum, blocks)| sum.checked_add(blocks));
+                }
+            }
+            if usage.unavailable_files != 0 {
+                usage.allocated_file_bytes = None;
+            }
+        }
+        Ok(RunArtifactReport { outputs, usage })
+    }
+
     pub fn artifact(&self, id: ObjectId) -> io::Result<Artifact> {
         let c = self.connection()?;
         if !schema(&c)? {
@@ -412,6 +527,13 @@ impl RunStore {
         cleanup.0 = None;
         Ok(value)
     }
+}
+
+fn add_footprint(total: &mut u64, amount: u64) -> io::Result<()> {
+    *total = total
+        .checked_add(amount)
+        .ok_or_else(|| invalid("Run artifact footprint overflow"))?;
+    Ok(())
 }
 
 fn require_output_modes(value: &Artifact) -> io::Result<()> {
