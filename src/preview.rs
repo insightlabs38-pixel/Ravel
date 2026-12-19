@@ -6,7 +6,7 @@ use std::{
     collections::BTreeMap,
     io::{self, Read, Write},
     net::{SocketAddr, TcpListener, TcpStream},
-    time::Duration,
+    time::{Duration, Instant},
 };
 const MAX_SITE: u64 = 32 << 20;
 const MAX_REQUEST: usize = 8192;
@@ -123,12 +123,20 @@ impl StaticSite {
     }
 
     pub(crate) fn respond(&self, stream: &mut TcpStream) -> io::Result<()> {
-        stream.set_read_timeout(Some(Duration::from_secs(2)))?;
         stream.set_write_timeout(Some(Duration::from_secs(2)))?;
-        let mut raw = Vec::new();
-        let start = std::time::Instant::now();
-        while !raw.ends_with(b"\r\n\r\n") {
-            if raw.len() >= MAX_REQUEST || start.elapsed() >= Duration::from_secs(2) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut raw = [0; MAX_REQUEST];
+        let len = match read_header(&mut raw, |chunk| {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            stream.set_read_timeout(Some(remaining))?;
+            stream.read(chunk)
+        })? {
+            Header::Complete(len) => len,
+            Header::Closed => return Ok(()),
+            Header::Limit => {
                 return reply(
                     stream,
                     431,
@@ -138,13 +146,8 @@ impl StaticSite {
                     false,
                 );
             }
-            let mut byte = [0];
-            if stream.read(&mut byte)? == 0 {
-                return Ok(());
-            }
-            raw.push(byte[0]);
-        }
-        let first = raw.split(|b| *b == b'\r').next().unwrap_or_default();
+        };
+        let first = raw[..len].split(|b| *b == b'\r').next().unwrap_or_default();
         let Ok(line) = std::str::from_utf8(first) else {
             return reply(
                 stream,
@@ -197,6 +200,38 @@ impl StaticSite {
             None => reply(stream, 404, "Not Found", "text/plain", b"not found\n", head),
         }
     }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Header {
+    Complete(usize),
+    Closed,
+    Limit,
+}
+
+fn read_header(
+    buffer: &mut [u8; MAX_REQUEST],
+    mut read: impl FnMut(&mut [u8]) -> io::Result<usize>,
+) -> io::Result<Header> {
+    let mut used = 0usize;
+    while used < buffer.len() {
+        let start = used.saturating_sub(3);
+        let count = match read(&mut buffer[used..]) {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            result => result?,
+        };
+        if count == 0 {
+            return Ok(Header::Closed);
+        }
+        used += count;
+        if let Some(end) = buffer[start..used]
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+        {
+            return Ok(Header::Complete(start + end + 4));
+        }
+    }
+    Ok(Header::Limit)
 }
 
 fn charge(remaining: &mut u64, artifact: &Artifact, message: &'static str) -> io::Result<()> {
@@ -318,5 +353,48 @@ mod limits {
         charge(&mut remaining, &row(0), "too large").unwrap();
         assert_eq!(remaining, 0);
         assert!(charge(&mut remaining, &row(1), "too large").is_err());
+    }
+
+    #[test]
+    fn request_header_is_bounded_and_handles_split_terminators() {
+        use std::io::Cursor;
+        let request = b"HEAD / HTTP/1.1\r\nHost: localhost\r\n\r\n";
+        let mut buffer = [0; MAX_REQUEST];
+        let mut source = Cursor::new(request);
+        let mut reads = 0;
+        let exact = read_header(&mut buffer, |chunk| {
+            reads += 1;
+            source.read(chunk)
+        });
+        assert_eq!(exact.unwrap(), Header::Complete(request.len()));
+        assert_eq!(reads, 1);
+        for split in 1..request.len() {
+            let mut source = Cursor::new(request);
+            let mut first = true;
+            let result = read_header(&mut buffer, |chunk| {
+                let limit = if first { split } else { chunk.len() };
+                first = false;
+                source.read(&mut chunk[..limit])
+            })
+            .unwrap();
+            assert_eq!(result, Header::Complete(request.len()), "{split}");
+            assert_eq!(&buffer[..request.len()], request);
+        }
+
+        let mut edge = [b'x'; MAX_REQUEST];
+        edge[MAX_REQUEST - 4..].copy_from_slice(b"\r\n\r\n");
+        assert_eq!(
+            read_header(&mut buffer, |chunk| Cursor::new(edge).read(chunk)).unwrap(),
+            Header::Complete(MAX_REQUEST)
+        );
+        edge[MAX_REQUEST - 1] = b'x';
+        assert_eq!(
+            read_header(&mut buffer, |chunk| Cursor::new(edge).read(chunk)).unwrap(),
+            Header::Limit
+        );
+        assert_eq!(
+            read_header(&mut buffer, |chunk| Cursor::new([]).read(chunk)).unwrap(),
+            Header::Closed
+        );
     }
 }
