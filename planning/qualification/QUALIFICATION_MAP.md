@@ -7,12 +7,16 @@ checkpoint does not substitute for an exact later build.
 
 | Current evidence | Supported scope |
 | --- | --- |
+| `8025f43` clean full local | 382 passed, 0 failed, 52 dedicated ignores; 1 MiB stack, exact Project CI/watch, coherent rollout and thin restore. Same exact source as the milestone archive. |
+| `8025f43` real Docker 50486323828 | 12 OCI, 2 Dev, 2 Backend passed; the bounded historical probe treated the reserved container exit as inconclusive and did not retry it. |
+| `6cdde17` portability 50485446990 and S3 50485447029 | Four native platforms and real RustFS passed with the bounded private Project restore path. |
 | `f287a48` full local | 376 passed, 0 failed, 52 dedicated ignores; 1 MiB CLI stack and protected Project CI/watch, exact rollout and thin restore. |
 | `f287a48` portability 50483814162 | Linux x86-64/ARM64, macOS and Windows passed. Native Windows directly exercised writable workspace relocation cuts and compact/late-corruption Project restore. |
 | `4185fac` real Docker 50484187334 | Pre-start policy read-back, isolated/focused native provider tasks, real cancellation/interruption, Compose and backend; 12 OCI, 2 Dev and 2 Backend passed. Linux loopback provider only. |
 | `57a4bc1` RustFS 50482852143 | Six real-provider cases, including a verified selected segmented Blob and a tiny sparse export without the large sibling payload. Not AWS/WAN qualification. |
 | `19b5ee1` signing 50483658520 | Exact hosted signing lane passed; portable local capsules do not imply public key trust. |
 | Exact private `f287a48` Linux x86-64 full archive | Extracted executable passed protected dogfood and separately moved an independent workspace, then restored compact full and thin backups with originals offline. |
+| `c02e792` build-path policy | Two independent clean builds of `f287a48` yielded byte-identical Linux x86-64 full archives on the same host and toolchain. Both binaries passed extracted-package verification. |
 
 The latest ordinary Windows operations include journaled regular-file
 transitions, merge/replay/reversal and clean staged removal; provider
