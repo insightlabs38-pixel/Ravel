@@ -1,10 +1,10 @@
 # Ravel execution state
 
-## Checkpoint: 19 December 2026, 18:52 UTC
+## Checkpoint: 19 December 2026, 19:20 UTC
 
 - Code Olympics Endurance development ends **21 December 18:00 UTC**. Work in `develop` with one source writer. Leave earlier hosted runs and `main` alone. Releases, tags, and submission remain owner-controlled. ZeroS3 stays paused.
 - The approved H12 directive supplements v2.2. Finish original implementation, research and qualification ahead of X1–X6. Public README and guides belong to the release phase; operational help and engineering evidence stay current.
-- Resume from the actual remote HEAD and exact receipts, not this timestamp. The latest clean combined Linux gate and private build are exact `2a9a31a`.
+- Resume from the actual remote HEAD and exact receipts, not this timestamp. The latest clean combined Linux gate and private build are exact `5684fc7`.
 
 ## Proven product path
 
@@ -98,7 +98,9 @@
 
 - The explicit keyed-array merge can carry an unambiguous insertion while another side changes a contained row, without inferring competing order. The real 35-row preset holdout passed comparison in both directions, explicit native resolve/continue, ordered parents and deep verification. [Scope](subsystems/vcs/JSON_DIFF.md#explicit-keyed-ordered-arrays).
 
-- Exact `2a9a31a` was qualified with **476 passes, zero failed** and extracted private Linux CLI verification for the actual preset merge and both exact partition paths. [Archive digest](qualification/LOCAL_PACKAGE.md#current-private-full-build).
+- Exact `2a9a31a` was qualified with **476 passes, zero failed** and extracted private Linux CLI verification for the actual preset merge and both exact partition paths. [Archive digest](qualification/LOCAL_PACKAGE.md#earlier-private-full-build-2a9a31a).
+
+- Remote Project discovery verifies exact metadata without component object reads. Full, selective and resumable Project transfers accept an explicit expected Snapshot and refuse a changed source ref before staging. Exact `5684fc7` private Linux build passed **477 tests, zero failed**, plus a fresh extraction's metadata-only and guarded full-restore receipts. [Build digest](qualification/LOCAL_PACKAGE.md#current-private-full-build) and [remote exchange scope](subsystems/exchange/SPARSE_PROJECT_EXPORT.md).
 
 ## Next
 
