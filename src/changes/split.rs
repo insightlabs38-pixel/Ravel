@@ -255,7 +255,9 @@ impl Repository {
                 .find(|&side| commit.message == source_message(from, side))
             {
                 (side, None, None)
-            } else if let Some(right) = super::combine::second_source(&commit.message, from) {
+            } else if let Some((right, policy)) =
+                super::combine::second_source(&commit.message, from)
+            {
                 let right = read_revision(&tx, self.info().id, right)?;
                 if right.change == predecessor.change
                     || right.change == child.change
@@ -266,7 +268,7 @@ impl Repository {
                     ));
                 }
                 (
-                    "combined",
+                    policy,
                     Some(RelatedSource {
                         change: right.change,
                         revision: right.id.to_string(),

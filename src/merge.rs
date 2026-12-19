@@ -397,6 +397,51 @@ impl Repository {
         self.three_way_plan(plan, &our_files)
     }
 
+    /// Combine verified same-base file projections for a detached Change.
+    /// This deliberately creates neither a merge draft nor an ordinary ref.
+    pub(crate) fn merge_change_trees(
+        &self,
+        [base, left, right]: [(ObjectId, &Files); 3],
+    ) -> io::Result<(ObjectId, usize)> {
+        let plan = self.three_way_nodes(
+            MergePlan {
+                branch: "detached-combine".parse().map_err(io::Error::other)?,
+                ours: Some(left.0),
+                theirs: right.0,
+                base: Some(base.0),
+                kind: MergeKind::ThreeWay,
+                files: Files::new(),
+                synthesized: BTreeMap::new(),
+                conflicts: Vec::new(),
+            },
+            left.1,
+            merge_paths(base.1, left.1, right.1),
+        )?;
+        if let Some(first) = plan.conflicts.first() {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                format!(
+                    "cannot combine {} conflicting path(s); first: {} ({:?}); nothing was published",
+                    plan.conflicts.len(),
+                    first.path.as_str(),
+                    first.kind
+                ),
+            ));
+        }
+        let changes = crate::transition::between(base.1, &plan.files)?.len();
+        if changes == 0 {
+            return Err(invalid("combined Changes have no net file changes"));
+        }
+        for (path, bytes) in &plan.synthesized {
+            self.pool().put_blob_expected(
+                bytes.as_slice(),
+                bytes.len() as u64,
+                plan.files[path].1,
+            )?;
+        }
+        Ok((self.materialize_replayed_files(&plan.files)?, changes))
+    }
+
     fn three_way_plan(&self, plan: MergePlan, our_files: &Files) -> io::Result<MergePlan> {
         let base_files = self.tree_files(plan.base)?;
         let their_files = self.tree_files(Some(plan.theirs))?;

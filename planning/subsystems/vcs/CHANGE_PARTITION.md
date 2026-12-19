@@ -12,14 +12,23 @@ Both names and both immutable revisions are installed in one transaction. A name
 
 The creation receipt and the exact generated Commit both bind each partition to its original frozen revision. `change source NAME` checks that derivation, including after the source advances. A subprocess exit between both inserts and database commit left neither output visible. Exact retry reopened both and independently recombining their disjoint edits rebuilt the original proposed Tree.
 
-## Combine disjoint revisions
+## Combine frozen revisions
 
 ```sh
 ravel change combine EXACT_LEFT EXACT_RIGHT --into combined
 ravel change source combined
 ```
 
-Combine starts with the same exact base for two distinct frozen Changes and creates a third Change whose proposal applies both net file deltas. It refuses overlapping file edits, incompatible file/directory structures, different bases, and empty deltas. It does not guess a merge resolution, advance either original, or read staged/working bytes. The new immutable Commit and creation receipt bind both source revision IDs; `change source` reports both. The integration fixture split and then independently combined a frozen mixed Change after its original revision had advanced. The resulting Tree exactly matched the frozen source, and a same-file overlap refused without creating a Change.
+Combine starts with the same exact base for two distinct frozen Changes and creates a third Change whose proposal applies both net file deltas. By default it refuses overlapping file edits, incompatible file/directory structures, different bases, and empty deltas. It does not guess a merge resolution, advance either original, or read staged/working bytes. The new immutable Commit and creation receipt bind both source revision IDs; `change source` reports both. The integration fixture split and then independently combined a frozen mixed Change after its original revision had advanced. The resulting Tree exactly matched the frozen source, and a same-file overlap refused without creating a Change.
+
+When the same file has independent changes, add `--merge-content` to use
+the native bounded three-way planner against the original exact base. A
+clean content merge can combine different text hunks or a compatible mode
+and byte change. Do not confuse it with fuzzy patch application: competing
+edits, unsupported file transitions, and ambiguous overlaps create no new
+Change. The result remains a single-parent proposal at the common base,
+not a merge of ordinary refs. `change source` reports `combined-content`
+and both original exact revision IDs, including after a source advances.
 
 ## Restack a frozen Change without rewriting it
 

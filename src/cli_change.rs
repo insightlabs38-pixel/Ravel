@@ -50,12 +50,15 @@ pub(super) enum ChangeCommand {
         #[arg(long)]
         author_email: Option<String>,
     },
-    /// Combine disjoint frozen Changes at the same exact base.
+    /// Combine frozen Changes at the same exact base without changing ordinary refs.
     Combine {
         left: ObjectId,
         right: ObjectId,
         #[arg(long)]
         into: String,
+        /// Allow the shared three-way planner to combine non-overlapping edits within a file.
+        #[arg(long)]
+        merge_content: bool,
         #[arg(long)]
         author_name: Option<String>,
         #[arg(long)]
@@ -242,11 +245,16 @@ pub(super) fn run(cli: &crate::Cli, command: &ChangeCommand) -> io::Result<()> {
             left,
             right,
             into,
+            merge_content,
             author_name,
             author_email,
         } => {
             let committer = crate::identity(author_name.as_deref(), author_email.as_deref())?;
-            let result = repo.combine_changes(into, *left, *right, committer)?;
+            let result = if *merge_content {
+                repo.combine_changes_merging_content(into, *left, *right, committer)?
+            } else {
+                repo.combine_changes(into, *left, *right, committer)?
+            };
             if cli.json {
                 writeln!(
                     out,

@@ -1,4 +1,4 @@
-//! Assemble disjoint exact Changes at one common base without editing refs.
+//! Assemble frozen Changes at one exact base without editing refs.
 use super::{
     Change, change_schema, invalid, read_revision, revision,
     split::{PATH_BYTE_BUDGET, TREE_ENTRY_BUDGET, insert_derived},
@@ -9,7 +9,7 @@ use crate::{
     object::ObjectId,
     path::RepoPath,
     repository::{Repository, database, sql_error},
-    transition::ordered_files,
+    transition::{Files, ordered_files},
 };
 use rusqlite::TransactionBehavior;
 use std::{collections::BTreeSet, io};
@@ -32,6 +32,29 @@ impl Repository {
         left: ObjectId,
         right: ObjectId,
         committer: Identity,
+    ) -> io::Result<CombinedChange> {
+        self.combine_changes_with(name, left, right, committer, false)
+    }
+
+    /// Resolve ordinary non-overlapping content edits with the shared exact
+    /// three-way planner. Unresolved ambiguity refuses the whole combination.
+    pub fn combine_changes_merging_content(
+        &self,
+        name: &str,
+        left: ObjectId,
+        right: ObjectId,
+        committer: Identity,
+    ) -> io::Result<CombinedChange> {
+        self.combine_changes_with(name, left, right, committer, true)
+    }
+
+    fn combine_changes_with(
+        &self,
+        name: &str,
+        left: ObjectId,
+        right: ObjectId,
+        committer: Identity,
+        merge_content: bool,
     ) -> io::Result<CombinedChange> {
         if !crate::project_manifest::valid_name(name) || name.parse::<Uuid>().is_ok() {
             return Err(invalid("invalid or ambiguous combined Change name"));
@@ -70,38 +93,27 @@ impl Repository {
                 return Err(invalid("combine requires exact portable file trees"));
             }
         }
-        let mut combined = old.clone();
-        let mut touched = BTreeSet::<RepoPath>::new();
-        for files in [&left_files, &right_files] {
-            let start = touched.len();
-            for (path, before, after) in ordered_files(&old, files) {
-                if before == after {
-                    continue;
-                }
-                if !touched.insert(path.clone()) {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        format!("both Changes edit {}", path.as_str()),
-                    ));
-                }
-                if let Some(value) = after {
-                    combined.insert(path.clone(), value);
-                } else {
-                    combined.remove(path);
-                }
-            }
-            if start == touched.len() {
-                return Err(invalid("both Changes must have a nonempty net change"));
-            }
+        if left_commit.root == base.root || right_commit.root == base.root {
+            return Err(invalid("both Changes must have a nonempty net change"));
         }
-        let root = self.materialize_files(&combined)?;
-        let description = format!("Combine Change revisions {left} and {right}");
+        let (root, paths) = if merge_content {
+            self.merge_change_trees([
+                (a.base, &old),
+                (a.proposed, &left_files),
+                (b.proposed, &right_files),
+            ])?
+        } else {
+            let (combined, paths) = disjoint_changes(&old, &left_files, &right_files)?;
+            (self.materialize_files(&combined)?, paths)
+        };
+        let message = source_message(left, right, merge_content);
+        let description = message.clone();
         let proposed = self.pool().put_metadata(&MetadataObject::Commit(Commit {
             root,
             parents: vec![a.base],
             author: committer.clone(),
             committer,
-            message: source_message(left, right),
+            message: message.into_bytes(),
         }))?;
         self.verify_commit_closure(proposed)?;
         let id = Uuid::new_v4();
@@ -128,20 +140,59 @@ impl Repository {
             left,
             right,
             change: combined,
-            paths: touched.len(),
+            paths,
         })
     }
 }
 
-fn source_message(left: ObjectId, right: ObjectId) -> Vec<u8> {
-    format!("Combine Change revisions {left} and {right}").into_bytes()
+fn disjoint_changes(old: &Files, left: &Files, right: &Files) -> io::Result<(Files, usize)> {
+    let mut combined = old.clone();
+    let mut touched = BTreeSet::<RepoPath>::new();
+    for files in [left, right] {
+        for (path, before, after) in ordered_files(old, files) {
+            if before == after {
+                continue;
+            }
+            if !touched.insert(path.clone()) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("both Changes edit {}", path.as_str()),
+                ));
+            }
+            if let Some(value) = after {
+                combined.insert(path.clone(), value);
+            } else {
+                combined.remove(path);
+            }
+        }
+    }
+    Ok((combined, touched.len()))
 }
 
-pub(super) fn second_source(message: &[u8], left: ObjectId) -> Option<ObjectId> {
+fn source_message(left: ObjectId, right: ObjectId, merge_content: bool) -> String {
+    let policy = if merge_content {
+        "Combine Change revisions with content merge "
+    } else {
+        "Combine Change revisions "
+    };
+    format!("{policy}{left} and {right}")
+}
+
+pub(super) fn second_source(message: &[u8], left: ObjectId) -> Option<(ObjectId, &'static str)> {
     let message = std::str::from_utf8(message).ok()?;
-    let fields = message.strip_prefix("Combine Change revisions ")?;
+    let (fields, merge_content, partition) = if let Some(fields) =
+        message.strip_prefix("Combine Change revisions with content merge ")
+    {
+        (fields, true, "combined-content")
+    } else {
+        (
+            message.strip_prefix("Combine Change revisions ")?,
+            false,
+            "combined",
+        )
+    };
     let (a, b) = fields.split_once(" and ")?;
     let a: ObjectId = a.parse().ok()?;
     let b: ObjectId = b.parse().ok()?;
-    (a == left && message.as_bytes() == source_message(a, b)).then_some(b)
+    (a == left && message == source_message(a, b, merge_content)).then_some((b, partition))
 }

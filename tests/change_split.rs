@@ -298,3 +298,119 @@ fn file_to_directory_changes_cannot_be_separated_across_partitions() {
         ["slot", "slot/leaf"]
     );
 }
+
+#[test]
+fn changes_can_combine_separate_hunks_in_one_file_without_touching_the_workspace() {
+    use ravel::object::blob_id;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let repo = Repository::initialize(root).unwrap();
+    let main = "main".parse().unwrap();
+    const BASE: &[u8] =
+        b"left setting = old\nkeep one\nkeep two\nkeep three\nright setting = old\n";
+    const LEFT: &[u8] =
+        b"left setting = new\nkeep one\nkeep two\nkeep three\nright setting = old\n";
+    const RIGHT: &[u8] =
+        b"left setting = old\nkeep one\nkeep two\nkeep three\nright setting = new\n";
+    const BOTH: &[u8] =
+        b"left setting = new\nkeep one\nkeep two\nkeep three\nright setting = new\n";
+    const CONFLICT: &[u8] =
+        b"left setting = other\nkeep one\nkeep two\nkeep three\nright setting = old\n";
+    fs::write(root.join("settings"), BASE).unwrap();
+    repo.stage_files(vec!["settings".parse().unwrap()]).unwrap();
+    let base = repo
+        .commit_staged(&main, person(), b"base".to_vec())
+        .unwrap();
+    let capture = |change: &str, tip, data: &[u8]| {
+        fs::write(root.join("settings"), data).unwrap();
+        repo.revise_change(
+            change,
+            RevisionCapture {
+                include: vec!["settings".parse().unwrap()],
+                remove: vec![],
+                author: person(),
+                message: "captured settings".into(),
+                expected: tip,
+            },
+        )
+        .unwrap()
+    };
+    let start = |name| {
+        repo.create_change(name, name, &Revision::Current)
+            .unwrap()
+            .current
+            .id
+    };
+    let left = capture("left-side", start("left-side"), LEFT);
+    let right = capture("right-side", start("right-side"), RIGHT);
+    let conflict = capture("conflict", start("conflict"), CONFLICT);
+    let newer = capture("left-side", left.id, CONFLICT);
+    fs::write(root.join("settings"), b"uncommitted working data").unwrap();
+    fs::write(root.join("unrelated"), b"independently staged bytes").unwrap();
+    repo.stage_files(vec!["unrelated".parse().unwrap()])
+        .unwrap();
+    let index = repo.staged_entries().unwrap();
+    let combine =
+        |left: ravel::object::ObjectId, right: ravel::object::ObjectId, name, content_merge| {
+            let left = left.to_string();
+            let right = right.to_string();
+            let mut args = vec![
+                "change",
+                "combine",
+                &left,
+                &right,
+                "--into",
+                name,
+                "--author-name",
+                "Test",
+                "--author-email",
+                "test@example.test",
+            ];
+            if content_merge {
+                args.push("--merge-content");
+            }
+            call(root, &args)
+        };
+    assert!(
+        !combine(left.id, right.id, "plain-refusal", false)
+            .status
+            .success()
+    );
+    let before = repo.pool().verify_blob(blob_id(BOTH));
+    assert!(before.is_err());
+    let refusal = combine(left.id, conflict.id, "conflicting-result", true);
+    assert!(!refusal.status.success());
+    assert!(String::from_utf8_lossy(&refusal.stderr).contains("settings (OverlappingContent)"));
+    assert!(repo.change("conflicting-result").is_err());
+    assert!(repo.pool().verify_blob(blob_id(BOTH)).is_err());
+    let combined = json(combine(left.id, right.id, "derived", true));
+    assert_eq!(combined["combined"]["paths"], 1);
+    let opened = Repository::open(root).unwrap();
+    let derived = opened.change("derived").unwrap();
+    let inspection = opened
+        .inspect_revision(&Revision::Commit(derived.current.proposed))
+        .unwrap();
+    assert_eq!(inspection.commit.parents, [base]);
+    let diff = opened
+        .diff_commit(Some(base), derived.current.proposed, true)
+        .unwrap();
+    assert_eq!(diff.len(), 1);
+    assert_eq!(
+        diff[0].after.as_deref(),
+        Some(blob_id(BOTH).to_string().as_str())
+    );
+    opened.pool().verify_blob(blob_id(BOTH)).unwrap();
+    let source = json(call(root, &["change", "source", "derived"]));
+    assert_eq!(source["source"]["partition"], "combined-content");
+    assert_eq!(source["source"]["revision"], left.id.to_string());
+    assert_eq!(source["source"]["other"]["revision"], right.id.to_string());
+    assert_eq!(opened.change("left-side").unwrap().current.id, newer.id);
+    assert_eq!(opened.change("right-side").unwrap().current.id, right.id);
+    assert_eq!(opened.staged_entries().unwrap(), index);
+    assert_eq!(opened.read_branch(&main).unwrap(), Some(base));
+    assert_eq!(
+        fs::read(root.join("settings")).unwrap(),
+        b"uncommitted working data"
+    );
+    opened.verify(true).unwrap();
+}
