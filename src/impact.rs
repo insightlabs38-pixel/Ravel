@@ -102,20 +102,10 @@ impl Project {
         if base.manifest != target.manifest {
             return Ok(full(&plan, base_id, "Project composition changed"));
         }
-        let mut cursor = target.clone();
-        for _ in 0..4096 {
-            if cursor.id == base.id {
-                break;
-            }
-            let Some(parent) = cursor.parents.first() else {
-                break;
-            };
-            match self.snapshot(*parent) {
-                Ok(Some(next)) => cursor = next,
-                _ => break,
-            }
-        }
-        if cursor.id != base.id {
+        if !self
+            .prove_snapshot_ancestor(&target, base.id, 4096)
+            .unwrap_or(false)
+        {
             return Ok(full(
                 &plan,
                 base_id,

@@ -71,6 +71,43 @@ type ExchangeSelection = (
     BTreeMap<Uuid, (Uuid, PathBuf)>,
 );
 impl Project {
+    /// Prove the exact recorded parent chain within the caller's edge budget.
+    /// Only a verified manifest is reused; each intermediate Snapshot is
+    /// reassembled from its own stored pins before trusting its parent.
+    pub(crate) fn prove_snapshot_ancestor(
+        &self,
+        target: &Snapshot,
+        ancestor: ObjectId,
+        max_edges: usize,
+    ) -> io::Result<bool> {
+        if target.id == ancestor {
+            return Ok(true);
+        }
+        let mut c = self.connection()?;
+        let tx = c.transaction().map_err(sql_error)?;
+        let mut pending = target.parents.first().copied();
+        let mut cached: Option<ManifestVersion> = None;
+        for _ in 0..max_edges {
+            let Some(id) = pending else {
+                break;
+            };
+            let Some(row) = read_snapshot_row(&tx, id)? else {
+                break;
+            };
+            let manifest = match cached.take() {
+                Some(manifest) if manifest.id == row.manifest => manifest,
+                _ => load_manifest(&tx, row.manifest)?,
+            };
+            let exact = verify_snapshot_row(&tx, id, row, &manifest)?;
+            if exact.id == ancestor {
+                return Ok(true);
+            }
+            pending = exact.parents.first().copied();
+            cached = Some(manifest);
+        }
+        Ok(false)
+    }
+
     pub(crate) fn exchange_selection(
         &self,
         selector: &SnapshotSelector,
@@ -1279,6 +1316,101 @@ mod tests {
                     expected.0.len(),
                     expected.1.len()
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn exact_snapshot_ancestry_checks_every_row_within_the_edge_bound() {
+        let t = tempfile::tempdir().unwrap();
+        let (project, _, _, pending) = fixture(t.path());
+        let branch = "main".parse().unwrap();
+        let first = project.resume_snapshot(pending.operation).unwrap();
+        let create = |id| {
+            let staged = project
+                .prepare_snapshot(&branch, Some(id), &BTreeMap::new())
+                .unwrap();
+            project.resume_snapshot(staged.operation).unwrap()
+        };
+        let second = create(first.id);
+        let head = create(second.id);
+        assert!(project.prove_snapshot_ancestor(&head, head.id, 0).unwrap());
+        assert!(!project.prove_snapshot_ancestor(&head, first.id, 1).unwrap());
+        assert!(project.prove_snapshot_ancestor(&head, first.id, 2).unwrap());
+        assert!(
+            !project
+                .prove_snapshot_ancestor(&first, head.id, 4096)
+                .unwrap()
+        );
+        let c = project.connection().unwrap();
+        c.execute(
+            "UPDATE snapshot_pins SET tree_id=?2 WHERE snapshot=?1",
+            params![&second.id.0[..], &[0x1fu8; 32][..]],
+        )
+        .unwrap();
+        assert!(project.prove_snapshot_ancestor(&head, first.id, 2).is_err());
+    }
+
+    #[test]
+    #[ignore = "native SQLite Project ancestry timing"]
+    fn published_ancestry_comparison() {
+        use std::{hint::black_box, time::Instant};
+        let folder = std::env::var_os("RAVEL_ANCESTRY_BENCH_DIR").expect("benchmark parent");
+        println!("history,shared_manifest,round,old_us,new_us");
+        for (history, shared) in [(768, true), (160, false), (2, true)] {
+            let t = tempfile::tempdir_in(&folder).unwrap();
+            let (project, _, _, pending) = fixture(t.path());
+            let main = "main".parse().unwrap();
+            let base = project.resume_snapshot(pending.operation).unwrap();
+            let mut head = base.clone();
+            for n in 1..history {
+                if !shared {
+                    let current = project.manifest().unwrap();
+                    let mut changed = current.manifest;
+                    changed.components[0].role = format!("group-{n:03}");
+                    project.apply_manifest(current.id, changed).unwrap();
+                }
+                let draft = project
+                    .prepare_snapshot(&main, Some(head.id), &BTreeMap::new())
+                    .unwrap();
+                head = project.resume_snapshot(draft.operation).unwrap();
+            }
+            let measure = |new| {
+                let started = Instant::now();
+                let result = if new {
+                    project
+                        .prove_snapshot_ancestor(&head, base.id, 4096)
+                        .unwrap()
+                } else {
+                    let mut cursor = head.clone();
+                    for _ in 0..4096 {
+                        if cursor.id == base.id {
+                            break;
+                        }
+                        let Some(parent) = cursor.parents.first() else {
+                            break;
+                        };
+                        let Some(previous) = project.snapshot(*parent).unwrap() else {
+                            break;
+                        };
+                        cursor = previous;
+                    }
+                    cursor.id == base.id
+                };
+                let time = started.elapsed().as_micros();
+                assert!(black_box(result));
+                time
+            };
+            let _ = measure(true);
+            let _ = measure(false);
+            for n in 0..8 {
+                let (a, b) = if n % 2 == 0 {
+                    (measure(false), measure(true))
+                } else {
+                    let candidate = measure(true);
+                    (measure(false), candidate)
+                };
+                println!("{history},{shared},{n},{a},{b}");
             }
         }
     }
