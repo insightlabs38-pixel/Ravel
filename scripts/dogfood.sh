@@ -89,6 +89,9 @@ printf '%s\n' '<h1>uncommitted working edit</h1>' > "$app/page"
 test "$("$binary" --json git check "$home/handoff.git" --branch handoff --scratch "$home" | json_path check.exact_ref_roundtrip)" = True
 "$binary" git import "$home/handoff.git" --branch handoff --into "$home/handoff-native" >/dev/null
 "$binary" --at "$home/handoff-native" verify --deep >/dev/null
+blame="$("$binary" --json --at "$home/handoff-native" blame page)"
+test "$(json_path blame.complete <<<"$blame")" = True
+test "$(json_path blame.lines.0.origin.line <<<"$blame")" = 1
 "$binary" --at "$home/handoff-native" materialize --into "$home/handoff-files" >/dev/null
 printf '%s\n' '<h1>Ravel verified site</h1>' >"$home/original-page"
 cmp "$home/original-page" "$home/handoff-files/page"

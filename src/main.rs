@@ -175,6 +175,14 @@ enum LocalCommand {
         #[arg(long)]
         from: Option<ravel::refs::BranchName>,
     },
+    /// Attribute exact committed lines along this path's first-parent history.
+    Blame {
+        path: ravel::path::RepoPath,
+        #[arg(long, default_value = "@")]
+        from: ravel::selector::Revision,
+        #[arg(long, default_value_t = 512)]
+        limit: usize,
+    },
     /// Show first-parent history, or walk all parents of a selected revision.
     Log {
         #[arg(long, default_value_t = 20)]
@@ -517,6 +525,9 @@ fn main() -> ExitCode {
             reflog(&cli, branch.as_ref(), *limit)
         }
         Command::Local(LocalCommand::Tag(args)) => tag(&cli, args),
+        Command::Local(LocalCommand::Blame { path, from, limit }) => {
+            blame(&cli, path, from, *limit)
+        }
         Command::Local(LocalCommand::Show { revision, stat }) => show(&cli, revision, *stat),
         Command::Local(LocalCommand::Diff {
             staged,
@@ -579,6 +590,7 @@ fn main() -> ExitCode {
         Command::Product(ProductCommand::Change { .. }) => "CHANGE",
         Command::Local(LocalCommand::Materialize { .. }) => "MATERIALIZE",
         Command::Exchange(ExchangeCommand::Reflog { .. }) => "REFLOG",
+        Command::Local(LocalCommand::Blame { .. }) => "BLAME",
         Command::Local(LocalCommand::Show { .. }) => "SHOW",
         Command::Local(LocalCommand::Tag(_)) => "TAG",
         Command::Local(LocalCommand::Diff { .. }) => "DIFF",
@@ -858,6 +870,59 @@ fn tag_json(value: &ravel::tags::TagRef) -> serde_json::Value {
         })
     });
     json!({"name":value.name.as_str(),"object":value.id.to_string(),"target":value.target.to_string(),"annotation":annotation})
+}
+
+fn blame(
+    cli: &Cli,
+    path: &ravel::path::RepoPath,
+    from: &ravel::selector::Revision,
+    limit: usize,
+) -> io::Result<()> {
+    let report = repository_at(cli)?.blame(from, path, limit)?;
+    let mut out = io::stdout().lock();
+    if cli.json {
+        #[derive(serde::Serialize)]
+        struct Output {
+            schema: u8,
+            blame: ravel::blame::Blame,
+        }
+        serde_json::to_writer(
+            &mut out,
+            &Output {
+                schema: 1,
+                blame: report,
+            },
+        )
+        .map_err(io::Error::other)?;
+        return writeln!(out);
+    }
+    for line in report.lines {
+        let commit = line
+            .origin
+            .as_ref()
+            .and_then(|origin| origin.commit.get(..12))
+            .unwrap_or("????????????");
+        let source = line
+            .origin
+            .as_ref()
+            .map(|origin| origin.line.to_string())
+            .unwrap_or_else(|| "?".into());
+        write!(out, "{commit} {source:>5} {:>5} | ", line.line)?;
+        for c in line.text.chars() {
+            if c.is_control() && !matches!(c, '\n' | '\t') {
+                write!(out, "\\u{{{:x}}}", u32::from(c))?;
+            } else {
+                write!(out, "{c}")?;
+            }
+        }
+        if !line.text.ends_with('\n') {
+            writeln!(out)?;
+        }
+    }
+    if let Some(boundary) = report.boundary {
+        writeln!(out, "Unresolved lines (?): {boundary}.")?;
+    }
+    Ok(())
 }
 
 fn show(cli: &Cli, revision: &ravel::selector::Revision, stat: bool) -> io::Result<()> {

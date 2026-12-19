@@ -4,6 +4,7 @@ pub mod backend_config;
 #[cfg(all(feature = "backend", unix))]
 pub mod backend_runtime;
 pub mod backup_verify;
+pub mod blame;
 pub mod blob_pack;
 pub mod bundle;
 pub mod change_review;
