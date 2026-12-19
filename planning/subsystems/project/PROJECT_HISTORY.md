@@ -8,6 +8,29 @@
 
 This is typed Project Snapshot history, separate from the repository commit-set language and the logical Change DAG.
 
+With explicit `--since`, verify the recorded first-parent chain through
+the exact ancestor, including the ancestor itself, and stop there. Earlier
+rows are outside the requested comparison; use unbounded history or
+Project doctor to inspect them. Missing or damaged rows inside the interval,
+an invalid baseline, and an unrelated ref still refuse. This changes
+neither export nor deep verification, and the same work budgets apply.
+
+Ten matched optimized CLI pairs over 320 published Snapshots pinned to
+real ripgrep history produced identical complete JSON. The last four
+changes took **8.32→4.06 ms** median wall; a 12-Snapshot literal path query
+**8.23→5.07 ms**, and a 192-Snapshot component interval **7.68→6.01 ms**.
+The 319-Snapshot control was flat. An independent warm SQLite fixture
+with 768 Snapshots and a four-row proof was **13.11→0.14 ms** (selection
+only, not total CLI). The corruption test proves that standalone history
+without a baseline still refuses a malformed earlier row and that any
+affected row in the explicitly requested interval is also refused.
+
+[CLI rows](../../research/project/PROJECT_HISTORY_INTERVAL_CLI.csv)
+and [native selection rows](../../research/project/PROJECT_HISTORY_INTERVAL_NATIVE.csv).
+Reproduce with `python3 scripts/project-history-interval-holdout.py OLD NEW RIPGREP_BARE SCRATCH`
+using the Git pin checked by the script.
+
+
 ## Compare composed file content
 
 Run `ravel project snapshot diff OLD NEW --patch` to review exact composed paths across the two published Snapshots. Without `--patch` it reports the usual bounded file statistics. The two ref selectors, their immutable manifests and local bindings are captured together. The output names both exact Snapshot, manifest and effective-content IDs, so a metadata or history-only change need not appear as a file edit.

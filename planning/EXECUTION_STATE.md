@@ -1,6 +1,6 @@
 # Ravel execution state
 
-## Checkpoint: 19 December 2026, 17:18 UTC
+## Checkpoint: 19 December 2026, 17:19 UTC
 
 - Code Olympics Endurance development ends **21 December 18:00 UTC**. Work in `develop` with one source writer. Leave earlier hosted runs and `main` alone. Releases, tags, and submission remain owner-controlled. ZeroS3 stays paused.
 - The approved H12 directive supplements v2.2. Finish original implementation, research and qualification ahead of X1–X6. Public README and guides belong to the release phase; operational help and engineering evidence stay current.
@@ -66,6 +66,8 @@
 - Single-repository S3 Project restores now write the verified final private pool directly. The exact 63 MiB fixture accounted **259,168→130,120** output blocks; the two-repository control retained independent copies and unchanged output counts. [Proof](subsystems/exchange/S3_REMOTE.md#direct-private-restore-for-one-native-repository).
 
 - S3 listings batch checked ref reads without changing sorted output or disappearance rules. The real 256-ref loopback inventory took **218→117 ms** median, all exact, with one ref unchanged. [Evidence](subsystems/exchange/S3_REMOTE.md#checked-branch-listing-batches).
+
+- Explicit Project history intervals now verify through the named ancestor without traversing older rows. The 320-Snapshot real Git-derived CLI fixture returned identical complete JSON; last-four median wall **8.32→4.06 ms**, full-range control flat. [Proof](subsystems/project/PROJECT_HISTORY.md).
 
 ## Next
 

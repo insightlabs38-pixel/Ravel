@@ -162,7 +162,10 @@ impl Project {
         let baseline = since
             .map(|selector| resolve_snapshot(&tx, selector).map(|row| row.id))
             .transpose()?;
-        Ok((collect_exchange::<true>(&tx, [exact])?, baseline))
+        Ok((
+            collect_exchange_through::<true>(&tx, [exact], baseline)?,
+            baseline,
+        ))
     }
 
     pub(crate) fn with_snapshot_trace<T>(
@@ -1020,6 +1023,14 @@ fn collect_exchange<const REUSE_MANIFEST: bool>(
     db: &Connection,
     heads: impl IntoIterator<Item = ObjectId>,
 ) -> io::Result<ExchangeSelection> {
+    collect_exchange_through::<REUSE_MANIFEST>(db, heads, None)
+}
+
+fn collect_exchange_through<const REUSE_MANIFEST: bool>(
+    db: &Connection,
+    heads: impl IntoIterator<Item = ObjectId>,
+    stop: Option<ObjectId>,
+) -> io::Result<ExchangeSelection> {
     let mut seen = BTreeSet::new();
     let mut history = Vec::new();
     let mut manifests = BTreeMap::new();
@@ -1064,6 +1075,14 @@ fn collect_exchange<const REUSE_MANIFEST: bool>(
             }
             next = current.parents.first().copied();
             history.push(current);
+            if stop == Some(id) {
+                break;
+            }
+        }
+        if stop.is_some_and(|base| !path.contains(&base)) {
+            return Err(invalid(
+                "Project history baseline is not an ancestor of the selected Snapshot",
+            ));
         }
         history[start..].reverse();
         seen.append(&mut path);
@@ -1587,6 +1606,120 @@ mod tests {
                     expected.0.len(),
                     expected.1.len()
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn history_range_verifies_its_baseline_and_interval_but_not_earlier_rows() {
+        use crate::project_history::ProjectHistoryFilter;
+        let t = tempfile::tempdir().unwrap();
+        let (project, app, _, pending) = fixture(t.path());
+        let branch = "main".parse().unwrap();
+        let first = project.resume_snapshot(pending.operation).unwrap();
+        let create = |branch, expected| {
+            let prepared = project
+                .prepare_snapshot(branch, expected, &BTreeMap::new())
+                .unwrap();
+            project.resume_snapshot(prepared.operation).unwrap()
+        };
+        let base = create(&branch, Some(first.id));
+        let middle = create(&branch, Some(base.id));
+        let head = create(&branch, Some(middle.id));
+        commit(&app, b"new off-interval content");
+        let divergent = create(&"other".parse().unwrap(), None);
+        let query = |since: Option<ObjectId>| {
+            let since = since.map(SnapshotSelector::Id);
+            project.query_snapshot_history(
+                &SnapshotSelector::Id(head.id),
+                since.as_ref(),
+                ProjectHistoryFilter::All,
+                1,
+            )
+        };
+        let check = || {
+            let interval = query(Some(base.id)).unwrap();
+            assert_eq!(interval.total, 2);
+            assert_eq!(interval.rows.len(), 1);
+            assert_eq!(interval.rows[0].snapshot, head.id.to_string());
+            assert_eq!(
+                interval.rows[0].previous.as_deref(),
+                Some(middle.id.to_string().as_str())
+            );
+        };
+        check();
+        assert_eq!(query(Some(head.id)).unwrap().total, 0);
+        assert!(query(Some(divergent.id)).is_err());
+        let connection = project.connection().unwrap();
+        let damage = |id: ObjectId| {
+            connection
+                .execute(
+                    "UPDATE snapshot_pins SET tree_id=?2 WHERE snapshot=?1",
+                    params![&id.0[..], &[0x1fu8; 32][..]],
+                )
+                .unwrap();
+        };
+        damage(first.id);
+        check();
+        assert!(query(None).is_err());
+        damage(middle.id);
+        assert!(query(Some(base.id)).is_err());
+        assert!(query(Some(middle.id)).is_err());
+        damage(head.id);
+        assert!(query(Some(head.id)).is_err());
+    }
+
+    #[test]
+    #[ignore = "warm explicit Project history interval A/B"]
+    fn history_interval_holdout() {
+        use std::time::Instant;
+        let directory = std::env::var_os("RAVEL_HISTORY_INTERVAL_DIR").expect("benchmark parent");
+        for (count, since) in [(768, 764), (768, 640), (160, 0), (3, 1)] {
+            let t = tempfile::tempdir_in(&directory).unwrap();
+            let (project, _, _, pending) = fixture(t.path());
+            let branch = "main".parse().unwrap();
+            let mut ids = vec![project.resume_snapshot(pending.operation).unwrap().id];
+            for _ in 1..count {
+                let pending = project
+                    .prepare_snapshot(&branch, ids.last().copied(), &BTreeMap::new())
+                    .unwrap();
+                ids.push(project.resume_snapshot(pending.operation).unwrap().id);
+            }
+            let c = project.connection().unwrap();
+            let target = *ids.last().unwrap();
+            let base = ids[since];
+            let regular = collect_exchange::<true>(&c, [target]).unwrap();
+            let measure = |bounded| {
+                let start = Instant::now();
+                let observed = if bounded {
+                    collect_exchange_through::<true>(&c, [target], Some(base)).unwrap()
+                } else {
+                    collect_exchange::<true>(&c, [target]).unwrap()
+                };
+                let elapsed = start.elapsed().as_secs_f64() * 1000.;
+                let actual = if bounded {
+                    &observed.0
+                } else {
+                    &observed.0[since..]
+                };
+                assert_eq!(actual, &regular.0[since..]);
+                assert_eq!(observed.2, regular.2);
+                elapsed
+            };
+            measure(false);
+            measure(true);
+            for round in 0..8 {
+                for bounded in if round % 2 == 0 {
+                    [false, true]
+                } else {
+                    [true, false]
+                } {
+                    println!(
+                        "interval,{count},{},{round},{bounded},{:.5}",
+                        count - since,
+                        measure(bounded)
+                    );
+                }
             }
         }
     }
