@@ -53,3 +53,11 @@ In the offline fixture, full Project restore refused after a 4 MiB sibling
 payload went missing, but application-only recovery verified both application
 commits and copied under 4 KiB. Removing a needed application Blob correctly
 prevented publishing a usable destination.
+
+For a wide fresh native clone, independently verified object population
+now uses up to four bounded workers on separate existing pool directory
+shards. No ref is published until all workers and their durability checks have
+finished. Small clones, existing destinations and ordinary fetch/push keep
+the serial path. On the actual 3,221-object source-history fixture the median
+fresh clone dropped from 10.51 to 5.54 seconds, with identical output and
+physical allocation. [Benchmarks and controls](../../research/exchange/PARALLEL_CLONE.md).

@@ -13,6 +13,7 @@ use std::{
     fs::{self, File},
     io::{self, Read, Write},
     path::Path,
+    sync::atomic::{AtomicU64, Ordering},
 };
 use uuid::Uuid;
 
@@ -291,28 +292,29 @@ fn copy_local_objects_with(
     if needed.is_empty() || needed.len() > MAX_COUNT {
         return Err(invalid("local transfer object count exceeds bounds"));
     }
-    let mut total = 0;
-    let mut populate = |population: &mut RecordPopulation<'_>| {
-        for (&id, &kind) in &needed {
-            if kind == Kind::Blob {
-                population.copy_exact_blob(source.pool(), id, |len| add_budget(&mut total, len))?;
-            } else {
-                let object = source.pool().get_metadata(id, kind)?;
-                let encoded = object.canonical().map_err(io::Error::other)?;
-                if encoded.len() as u64 > MAX_METADATA {
-                    return Err(invalid("local transfer metadata exceeds decoded limit"));
-                }
-                add_budget(&mut total, encoded.len() as u64)?;
-                population.put_metadata(&object, id)?;
-            }
-        }
-        Ok(())
-    };
-    if provisional_clone {
-        into.pool().populate_provisional(populate)?;
+    let workers = if provisional_clone && needed.len() >= 512 {
+        std::thread::available_parallelism()
+            .map_or(1, usize::from)
+            .min(4)
     } else {
-        populate(&mut into.pool().record_population())?;
-    }
+        1
+    };
+    let total = if workers > 1 {
+        populate_private_clone(source, into, &needed, workers)?
+    } else {
+        let mut total = 0;
+        let mut populate = |population: &mut RecordPopulation<'_>| {
+            copy_local_records(source, population, needed.iter(), |n| {
+                add_budget(&mut total, n)
+            })
+        };
+        if provisional_clone {
+            into.pool().populate_provisional(populate)?;
+        } else {
+            populate(&mut into.pool().record_population())?;
+        }
+        total
+    };
     let mut received = closure(into, root)?;
     received.retain(|id, _| !previous.contains_key(id));
     if received != needed {
@@ -327,6 +329,99 @@ fn copy_local_objects_with(
         base: base.map(|id| id.to_string()),
         payload_bytes: total,
     })
+}
+
+fn copy_local_records<'a>(
+    source: &Repository,
+    population: &mut RecordPopulation<'_>,
+    records: impl Iterator<Item = (&'a ObjectId, &'a Kind)>,
+    mut reserve: impl FnMut(u64) -> io::Result<()>,
+) -> io::Result<()> {
+    for (&id, &kind) in records {
+        if kind == Kind::Blob {
+            population.copy_exact_blob(source.pool(), id, &mut reserve)?;
+        } else {
+            let object = source.pool().get_metadata(id, kind)?;
+            let encoded = object.canonical().map_err(io::Error::other)?;
+            if encoded.len() as u64 > MAX_METADATA {
+                return Err(invalid("local transfer metadata exceeds decoded limit"));
+            }
+            reserve(encoded.len() as u64)?;
+            population.put_metadata(&object, id)?;
+        }
+    }
+    Ok(())
+}
+
+fn populate_private_clone(
+    source: &Repository,
+    into: &Repository,
+    needed: &BTreeMap<ObjectId, Kind>,
+    workers: usize,
+) -> io::Result<u64> {
+    use std::ops::Bound::{Excluded, Included, Unbounded};
+    let total = AtomicU64::new(0);
+    let prefix = |value: usize| {
+        let mut bytes = [0; 32];
+        bytes[0] = value as u8;
+        ObjectId(bytes)
+    };
+    // Split on existing physical shard boundaries, so worker directory
+    // barriers do not race other writers in the same shard.
+    let populate = |first, stop| {
+        let range = (
+            Included(prefix(first)),
+            if stop == 256 {
+                Unbounded
+            } else {
+                Excluded(prefix(stop))
+            },
+        );
+        into.pool().populate_provisional(|population| {
+            copy_local_records(source, population, needed.range(range), |n| {
+                total
+                    .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |old| {
+                        old.checked_add(n).filter(|size| *size <= MAX_BYTES)
+                    })
+                    .map(|_| ())
+                    .map_err(|_| invalid("bundle payload exceeds 2 GiB budget"))
+            })
+        })
+    };
+    std::thread::scope(|scope| {
+        let mut jobs = Vec::with_capacity(workers - 1);
+        let mut error = None;
+        for i in 1..workers {
+            let (first, stop) = (i * 256 / workers, (i + 1) * 256 / workers);
+            let populate = &populate;
+            match std::thread::Builder::new()
+                .name("ravel-clone-copy".into())
+                .spawn_scoped(scope, move || populate(first, stop))
+            {
+                Ok(handle) => jobs.push(handle),
+                // A host thread limit need not make an otherwise valid clone fail.
+                Err(_) => {
+                    if let Err(failure) = populate(first, stop) {
+                        error.get_or_insert(failure);
+                    }
+                }
+            }
+        }
+        if let Err(failure) = populate(0, 256 / workers) {
+            error.get_or_insert(failure);
+        }
+        for job in jobs {
+            let outcome = job
+                .join()
+                .map_err(|_| io::Error::other("private clone copy worker failed"))
+                .and_then(|v| v);
+            if let Err(failure) = outcome {
+                error.get_or_insert(failure);
+            }
+        }
+        error.map_or(Ok(()), Err)
+    })?;
+    Ok(total.load(Ordering::Relaxed))
 }
 
 pub(crate) fn publish(
@@ -982,5 +1077,72 @@ mod restore_publication_tests {
             }
             assert!(Repository::open(&into).is_err());
         }
+    }
+}
+
+#[cfg(test)]
+mod parallel_clone_tests {
+    use super::*;
+
+    #[test]
+    fn private_copy_workers_share_exact_inventory_and_refuse_wrong_source_bytes() {
+        let t = tempfile::tempdir().unwrap();
+        let from = t.path().join("from");
+        let to = t.path().join("to");
+        let refused = t.path().join("refused");
+        for root in [&from, &to, &refused] {
+            fs::create_dir(root).unwrap();
+        }
+        let source = Repository::initialize(&from).unwrap();
+        let destination = Repository::initialize(&to).unwrap();
+        let incomplete = Repository::initialize(&refused).unwrap();
+        let mut needed = BTreeMap::new();
+        let mut expected = 0u64;
+        let mut last_blob = None;
+        for n in 0..530 {
+            let body = format!("distinct local record {n}");
+            let id = source
+                .pool()
+                .put_blob(body.as_bytes(), body.len() as u64)
+                .unwrap();
+            needed.insert(id, Kind::Blob);
+            expected += body.len() as u64;
+            last_blob = Some(id);
+        }
+        let tree = MetadataObject::Tree(Vec::new());
+        let tree_id = source.pool().put_metadata(&tree).unwrap();
+        needed.insert(tree_id, Kind::Tree);
+        expected += tree.canonical().unwrap().len() as u64;
+        assert_eq!(
+            populate_private_clone(&source, &destination, &needed, 4).unwrap(),
+            expected
+        );
+        for (&id, &kind) in &needed {
+            if kind == Kind::Blob {
+                destination.pool().verify_blob(id).unwrap();
+            } else {
+                assert_eq!(
+                    destination
+                        .pool()
+                        .get_metadata(id, kind)
+                        .unwrap()
+                        .canonical()
+                        .unwrap(),
+                    tree.canonical().unwrap()
+                );
+            }
+        }
+
+        let broken = last_blob.unwrap().to_string();
+        let payload = from
+            .join(".ravel/pool/objects")
+            .join(&broken[..2])
+            .join(&broken[2..]);
+        fs::write(payload, b"wrong physical bytes in a disposable fixture").unwrap();
+        assert!(populate_private_clone(&source, &incomplete, &needed, 4).is_err());
+        assert_eq!(
+            incomplete.read_branch(&"main".parse().unwrap()).unwrap(),
+            None
+        );
     }
 }

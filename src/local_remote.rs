@@ -532,4 +532,57 @@ mod transfer_interruption_tests {
         clone.verify(true).unwrap();
         assert_eq!(remote.branches().unwrap(), vec![(branch, head)]);
     }
+
+    #[test]
+    fn wide_private_clone_joins_verified_copy_before_ref_publication() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("source");
+        fs::create_dir(&source).unwrap();
+        let repo = Repository::initialize(&source).unwrap();
+        let branch = "main".parse().unwrap();
+        let mut paths = Vec::new();
+        for index in 0..520 {
+            let name = format!("f-{index:04}");
+            fs::write(source.join(&name), name.as_bytes()).unwrap();
+            paths.push(name.parse().unwrap());
+        }
+        repo.stage_files(paths).unwrap();
+        let head = repo
+            .commit_staged(
+                &branch,
+                Identity {
+                    name: b"Fixture".to_vec(),
+                    email: b"fixture@example.test".to_vec(),
+                    seconds: 904,
+                    offset_minutes: 0,
+                },
+                b"many exact records".to_vec(),
+            )
+            .unwrap();
+        let remote_root = tmp.path().join("remote");
+        let remote = LocalRemote::initialize(&remote_root).unwrap();
+        let push = remote
+            .push(&repo, &Revision::Commit(head), &branch, None)
+            .unwrap();
+        let output = tmp.path().join("clone");
+        let cut = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "local_remote::transfer_interruption_tests::local_clone_child",
+            ])
+            .env("RAVEL_LOCAL_CLONE_CUT_REMOTE", &remote_root)
+            .env("RAVEL_LOCAL_CLONE_CUT_OUTPUT", &output)
+            .status()
+            .unwrap();
+        assert_eq!(cut.code(), Some(86));
+        assert!(!output.exists());
+        let clone = remote.clone_to(&branch, &output).unwrap();
+        assert_eq!(clone.objects, 522);
+        assert_eq!(clone.objects, push.objects);
+        assert_eq!(clone.payload_bytes, push.payload_bytes);
+        assert_eq!(clone.commit, head.to_string());
+        assert_eq!(fs::read(output.join("f-0519")).unwrap(), b"f-0519");
+        Repository::open(&output).unwrap().verify(true).unwrap();
+        assert_eq!(remote.branches().unwrap(), vec![(branch, head)]);
+    }
 }
