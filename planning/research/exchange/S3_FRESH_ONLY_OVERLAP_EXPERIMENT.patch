@@ -1,0 +1,400 @@
+--- a/src/s3_remote/project_bank.rs
++++ b/src/s3_remote/project_bank.rs
+@@ -296,6 +296,9 @@
+             .flat_map(|row| row.parts.iter())
+             .map(|part| (part.id.as_str(), part))
+             .collect::<BTreeMap<_, _>>();
++        // Bound speculative work to absent refs. Existing, independently
++        // witnessed refs keep serial part validation on their retry path.
++        let segmented_width = if old.is_none() { 2 } else { 1 };
+         let reconcile = previous == Some(target) && previous_header.is_some();
+         let mode = match old {
+             Some((_, version)) if version.e_tag.is_some() => PutMode::Update(version),
+@@ -357,12 +360,13 @@
+                         &mut transferred,
+                     )?;
+                     pending_bytes = 0;
+-                    let row = self.confirm_segmented_blob(
++                    let row = self.confirm_segmented_blob_width(
+                         &group.source,
+                         (id, blob_length),
+                         previous.as_ref(),
+                         &prior_parts,
+                         &mut transferred,
++                        segmented_width,
+                     )?;
+                     admitted.insert(id, row);
+                     seen.insert(id, (kind, len));
+@@ -453,14 +457,7 @@
+         admitted: &mut BTreeMap<ObjectId, BankRecord>,
+         receipt: &mut ProjectObjectTransfer,
+     ) -> io::Result<()> {
+-        let results = self
+-            .transport
+-            .runtime
+-            .block_on(futures_util::future::join_all(
+-                pending
+-                    .into_iter()
+-                    .map(|pending| self.confirm_project_record(pending)),
+-            ));
++        let results = self.confirm_project_batch(pending);
+         for result in results {
+             let (id, row, method) = result?;
+             match method {
+@@ -485,6 +482,19 @@
+         Ok(())
+     }
+ 
++    fn confirm_project_batch(
++        &self,
++        pending: Vec<Pending>,
++    ) -> Vec<io::Result<(ObjectId, BankRecord, Confirmation)>> {
++        self.transport
++            .runtime
++            .block_on(futures_util::future::join_all(
++                pending
++                    .into_iter()
++                    .map(|pending| self.confirm_project_record(pending)),
++            ))
++    }
++
+     async fn confirm_project_record(
+         &self,
+         item: Pending,
+@@ -586,29 +596,75 @@
+         self.transport.key(&format!("project-object-parts/v1/{id}"))
+     }
+ 
+-    fn confirm_segmented_blob(
++    fn confirm_segmented_blob_width(
+         &self,
+         source: &Repository,
+         (id, length): (ObjectId, u64),
+         previous: Option<&BankRecord>,
+         prior_parts: &BTreeMap<&str, &PartRecord>,
+         all: &mut ProjectObjectTransfer,
++        width: usize,
+     ) -> io::Result<BankRecord> {
++        assert!((1..=2).contains(&width));
+         let mut parts = Vec::new();
+-        let mut copied = 0;
+-        let mut compared = 0;
+-        let mut heads = 0;
++        let mut pending = Vec::<Pending>::with_capacity(width);
++        let mut tally = SegmentTally::default();
+         let mut remaining = length;
++        let flush = |pending: &mut Vec<Pending>,
++                     parts: &mut Vec<PartRecord>,
++                     tally: &mut SegmentTally|
++         -> io::Result<()> {
++            if pending.is_empty() {
++                return Ok(());
++            }
++            let mut record = |result: io::Result<(ObjectId, BankRecord, Confirmation)>| {
++                let (_, row, method) = result?;
++                match method {
++                    Confirmation::Uploaded => {
++                        tally.copied += row.bytes;
++                        tally.compared += row.bytes;
++                    }
++                    Confirmation::ComparedBytes => tally.compared += row.bytes,
++                    Confirmation::PriorVersion => tally.heads += 1,
++                }
++                parts.push(PartRecord {
++                    id: row.id,
++                    etag: row.etag,
++                    version: row.version,
++                });
++                Ok::<_, io::Error>(())
++            };
++            if pending.len() == 1 {
++                // Keep the ordinary retry route to one future and retain the
++                // tiny pending list. A fresh tail or repeated ID also uses it.
++                let input = pending.pop().expect("one pending part");
++                return record(
++                    self.transport
++                        .runtime
++                        .block_on(self.confirm_project_record(input)),
++                );
++            }
++            // Record results in input order, independent of request timing.
++            for result in
++                self.confirm_project_batch(std::mem::replace(pending, Vec::with_capacity(width)))
++            {
++                record(result)?;
++            }
++            Ok(())
++        };
+         // Each staged part is itself immutable and verified. A late source
+         // error can leave unreferenced parts, never a descriptor or a ref.
+         let mut put_part = |data: Vec<u8>| -> io::Result<()> {
+             let bytes = data.len() as u64;
++            remaining = remaining
++                .checked_sub(bytes)
++                .ok_or_else(|| invalid("segmented Blob exceeded declared length"))?;
+             let part = blob_id(&data);
+             let part_name = part.to_string();
+             let prior = if let Some(row) = previous {
+                 let old = row
+                     .parts
+-                    .get(parts.len())
++                    .get(parts.len() + pending.len())
+                     .ok_or_else(|| invalid("prior Project Blob ran out of declared parts"))?;
+                 if old.id != part_name {
+                     return Err(invalid("prior Project Blob part identity differs"));
+@@ -625,50 +681,39 @@
+                 version: old.version.clone(),
+                 parts: Vec::new(),
+             });
+-            let (_, result, method) =
+-                self.transport
+-                    .runtime
+-                    .block_on(self.confirm_project_record(Pending {
+-                        id: part,
+-                        kind: Kind::Blob,
+-                        data,
+-                        key: self.part_key(part)?,
+-                        previous: prior,
+-                    }))?;
+-            match method {
+-                Confirmation::Uploaded => {
+-                    copied += bytes;
+-                    compared += bytes;
+-                }
+-                Confirmation::ComparedBytes => compared += bytes,
+-                Confirmation::PriorVersion => heads += 1,
++            // Do not race ourselves on the same conditional object create.
++            if pending.iter().any(|input| input.id == part) {
++                flush(&mut pending, &mut parts, &mut tally)?;
+             }
+-            remaining = remaining
+-                .checked_sub(bytes)
+-                .ok_or_else(|| invalid("segmented Blob exceeded declared length"))?;
+-            parts.push(PartRecord {
+-                id: result.id,
+-                etag: result.etag,
+-                version: result.version,
++            pending.push(Pending {
++                id: part,
++                kind: Kind::Blob,
++                data,
++                key: self.part_key(part)?,
++                previous: prior,
+             });
++            if pending.len() == width {
++                flush(&mut pending, &mut parts, &mut tally)?;
++            }
+             Ok(())
+         };
+         let mut dest = PartWriter::new(&mut put_part);
+         source.pool().copy_blob_sized(id, length, &mut dest)?;
+         dest.finish()?;
++        flush(&mut pending, &mut parts, &mut tally)?;
+         if remaining != 0 || parts.len() as u64 != length.div_ceil(PART as u64) {
+             return Err(invalid("segmented Blob did not fill its declared length"));
+         }
+-        if copied == 0 {
++        if tally.copied == 0 {
+             all.verified_reused_records += 1;
+             all.verified_reused_bytes += length;
+         } else {
+             all.copied_records += 1;
+-            all.copied_bytes += copied;
+-            all.verified_reused_bytes += length - copied;
++            all.copied_bytes += tally.copied;
++            all.verified_reused_bytes += length - tally.copied;
+         }
+-        all.provider_object_read_bytes += compared;
+-        all.provider_head_reuses += heads;
++        all.provider_object_read_bytes += tally.compared;
++        all.provider_head_reuses += tally.heads;
+         Ok(BankRecord {
+             id: id.to_string(),
+             kind: Kind::Blob as u8,
+@@ -1231,6 +1276,13 @@
+     Ok(object)
+ }
+ 
++#[derive(Default)]
++struct SegmentTally {
++    copied: u64,
++    compared: u64,
++    heads: usize,
++}
++
+ pub(super) struct PartWriter<F> {
+     data: Vec<u8>,
+     push: F,
+@@ -1402,6 +1454,172 @@
+                 }
+             }
+         }
++    }
++
++    fn in_memory_bank(delay_ms: u64, name: &str) -> S3Remote {
++        use object_store::throttle::{ThrottleConfig, ThrottledStore};
++        let delay = std::time::Duration::from_millis(delay_ms);
++        S3Remote {
++            transport: Transport {
++                store: Box::new(ThrottledStore::new(
++                    InMemory::new(),
++                    ThrottleConfig {
++                        wait_get_per_call: delay,
++                        wait_put_per_call: delay,
++                        ..Default::default()
++                    },
++                )),
++                runtime: tokio::runtime::Builder::new_current_thread()
++                    .enable_all()
++                    .build()
++                    .unwrap(),
++                prefix: Key::parse(name).unwrap(),
++            },
++            id: Uuid::new_v4(),
++        }
++    }
++
++    #[test]
++    fn batched_segment_confirmation_preserves_order_counts_and_exact_witnesses() {
++        let dir = tempfile::tempdir().unwrap();
++        let source = Repository::initialize(dir.path()).unwrap();
++        let mut data = vec![5; 2 * PART];
++        data.extend([9; 17]);
++        let len = data.len() as u64;
++        let id = source.pool().put_blob(data.as_slice(), len).unwrap();
++        let distinct = blob_id(&[9; 17]).to_string();
++        let repeated = blob_id(&data[..PART]).to_string();
++        for width in [1, 2] {
++            let remote = in_memory_bank(0, "segment-order-exact-test");
++            let mut receipt = ProjectObjectTransfer::default();
++            let row = remote
++                .confirm_segmented_blob_width(
++                    &source,
++                    (id, len),
++                    None,
++                    &BTreeMap::new(),
++                    &mut receipt,
++                    width,
++                )
++                .unwrap();
++            let recorded = row.parts.iter().map(|p| p.id.as_str()).collect::<Vec<_>>();
++            assert_eq!(
++                recorded,
++                [repeated.as_str(), repeated.as_str(), distinct.as_str()]
++            );
++            assert_eq!(receipt.copied_records, 1);
++            assert_eq!(receipt.copied_bytes, (PART + 17) as u64);
++            assert_eq!(receipt.verified_reused_bytes, PART as u64);
++            assert_eq!(receipt.provider_object_read_bytes, len);
++            let mut reconstructed = Vec::new();
++            remote
++                .stream_project_parts(&row, |bytes| {
++                    reconstructed.extend_from_slice(bytes);
++                    Ok(())
++                })
++                .unwrap();
++            assert_eq!(reconstructed, data);
++            let mut repeated_receipt = ProjectObjectTransfer::default();
++            let repeated_row = remote
++                .confirm_segmented_blob_width(
++                    &source,
++                    (id, len),
++                    Some(&row),
++                    &BTreeMap::new(),
++                    &mut repeated_receipt,
++                    width,
++                )
++                .unwrap();
++            assert_eq!(encode(&repeated_row).unwrap(), encode(&row).unwrap());
++            assert_eq!(repeated_receipt.provider_head_reuses, 3);
++            assert_eq!(repeated_receipt.copied_bytes, 0);
++            assert_eq!(repeated_receipt.provider_object_read_bytes, 0);
++            let mut wrong = row;
++            wrong.parts[2].id = repeated.clone();
++            assert!(
++                remote
++                    .confirm_segmented_blob_width(
++                        &source,
++                        (id, len),
++                        Some(&wrong),
++                        &BTreeMap::new(),
++                        &mut ProjectObjectTransfer::default(),
++                        width,
++                    )
++                    .is_err()
++            );
++        }
++    }
++
++    #[test]
++    #[ignore = "measures native source and immutable S3 part admissions with injected delay"]
++    fn project_segment_confirmation_width_holdout() {
++        use std::time::Instant;
++        let root = std::env::var_os("RAVEL_S3_SEGMENT_BENCH_SCRATCH").expect("explicit scratch");
++        let dir = tempfile::tempdir_in(root).unwrap();
++        let source = Repository::initialize(dir.path()).unwrap();
++        let asset = std::fs::read(
++            std::env::var_os("RAVEL_PROJECT_UPLOAD_ASSET").expect("explicit prior build artifact"),
++        )
++        .unwrap();
++        let len = MAX_OBJECT + PART + 17;
++        let mut data = Vec::with_capacity(len);
++        let mut parts_expected = Vec::new();
++        while data.len() < len {
++            let bytes = (len - data.len()).min(PART);
++            let offset = parts_expected.len() * 12317;
++            let part = &asset[offset..offset + bytes];
++            parts_expected.push(blob_id(part).to_string());
++            data.extend_from_slice(part);
++        }
++        let id = source.pool().put_blob(data.as_slice(), len as u64).unwrap();
++        drop(data);
++        println!(
++            "delay_ms,pair,width,phase,bytes,parts,wall_ns,upload_bytes,read_bytes,head_reuses"
++        );
++        for delay in [0, 10, 40] {
++            for pair in 1..=4 {
++                let widths = if pair % 2 == 0 { [2, 1] } else { [1, 2] };
++                for width in widths {
++                    let remote = in_memory_bank(delay, "segment-confirmation-width-holdout");
++                    let mut prior = None;
++                    for phase in ["upload", "witness"] {
++                        let mut receipt = ProjectObjectTransfer::default();
++                        let now = Instant::now();
++                        let row = remote
++                            .confirm_segmented_blob_width(
++                                &source,
++                                (id, len as u64),
++                                prior.as_ref(),
++                                &BTreeMap::new(),
++                                &mut receipt,
++                                width,
++                            )
++                            .unwrap();
++                        let elapsed = now.elapsed().as_nanos();
++                        assert_eq!(row.bytes, len as u64);
++                        let parts = row.parts.iter().map(|p| p.id.clone()).collect::<Vec<_>>();
++                        assert_eq!(parts, parts_expected);
++                        if phase == "upload" {
++                            assert_eq!(receipt.copied_bytes, len as u64);
++                            assert_eq!(receipt.provider_object_read_bytes, len as u64);
++                        } else {
++                            assert_eq!(receipt.copied_bytes, 0);
++                            assert_eq!(receipt.provider_object_read_bytes, 0);
++                            assert_eq!(receipt.provider_head_reuses, parts.len());
++                        }
++                        println!(
++                            "{delay},{pair},{width},{phase},{len},{},{elapsed},{},{},{}",
++                            parts.len(),
++                            receipt.copied_bytes,
++                            receipt.provider_object_read_bytes,
++                            receipt.provider_head_reuses
++                        );
++                        prior = Some(row);
++                    }
++                }
++            }
++        }
+     }
+ 
+     #[test]

@@ -75,3 +75,29 @@ paths. Use a fresh disposable instance per pair, never an owner bucket.
 Raw rows: [latency model](S3_SEGMENT_OVERLAP_MODEL.csv),
 [real stage](S3_SEGMENT_OVERLAP_RUSTFS.csv),
 [separate RSS](S3_SEGMENT_OVERLAP_RSS.csv), [invalid full-CLI comparison, retained as A/A](S3_SEGMENT_OVERLAP_CLI.csv).
+
+## Fresh-only overlap with the streamed reader: held
+
+This comparison is not the older buffered-reader experiment. On the
+current exact streamed Project path, the trial kept two pending parts
+only when the target ref was absent. It kept one pending part on
+witnessed updates or retries with an existing ref. The CSV's width
+column names the binary variant, not the concurrency of its witnessed
+phase. The native tests passed 28 cases with six dedicated ignores.
+
+On real loopback RustFS with independent restores, fresh median wall
+time was 577 → 400 ms (five of six pairs), CPU 205 → 189 ms. Fresh peak
+client memory rose from 34,014 to 46,450 KiB, about 12.1 MiB. Existing
+witnessed refs were 78.5 → 76.9 ms, three of six, at nearly unchanged
+peak (33,002 → 33,118 KiB). Each paired phase matched exact transfer
+counters and restored bytes. The fresh memory increase exceeded the
+8.5 MiB budget despite the observed throughput improvement, so the
+shipped default remains serial.
+
+[Raw pairs](S3_FRESH_ONLY_OVERLAP_RUSTFS.csv) and
+[experiment patch](S3_FRESH_ONLY_OVERLAP_EXPERIMENT.patch). Rebuild the
+`f22a1ec` baseline and patched variant after separate release crate
+cleans, prove distinct executable hashes, then use the same disposable
+fixture and `scripts/s3-segment-overlap-cli-holdout.py` runner described above.
+Baseline SHA-256 `1079bdf120549371b827ddba00376a142d022617c4c4b10c5f460f677c6f6892`;
+trial `eb843406fb9312da5be5f4d0a11fed500fa711e7b6eb8f98c90e271f102b9764`.
