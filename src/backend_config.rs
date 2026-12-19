@@ -28,7 +28,7 @@ impl BackendSpec {
         spec.check()?;
         Ok(spec)
     }
-    fn check(&self) -> io::Result<()> {
+    pub(crate) fn check(&self) -> io::Result<()> {
         if self.schema != 1
             || !valid_image(&self.image)
             || self.container_port < 1024
@@ -76,7 +76,7 @@ impl BackendSpec {
         }
         Ok(text)
     }
-    fn fingerprint(&self, artifact: ObjectId) -> io::Result<ObjectId> {
+    pub(crate) fn fingerprint(&self, artifact: ObjectId) -> io::Result<ObjectId> {
         let mut h = blake3::Hasher::new();
         h.update(b"RAVEL\0LOCAL-BACKEND\0v1\0");
         h.update(&artifact.0);

@@ -572,6 +572,62 @@ outputs=['index.html']
     )
     .unwrap();
     refuse(&args, "dependencies contain a cycle");
+    #[cfg(feature = "backend")]
+    {
+        let backend = format!(
+            "[services.backend]\nschema=1\nimage='fixture/app@sha256:{}'\nargv=['serve']\ncontainer_port=8080\nhealth='/ready'\n",
+            "a".repeat(64)
+        );
+        fs::write(&service_spec, format!("{header}{api}{backend}{web}")).unwrap();
+        let dynamic = cli(&dir, &args);
+        assert_ne!(dynamic["plan"]["id"], plan["plan"]["id"]);
+        assert_eq!(dynamic["plan"]["evidence"]["snapshot"], exact);
+        assert_eq!(
+            dynamic["plan"]["evidence"]["services"][0]["backend"]["health"],
+            "/ready"
+        );
+        assert_eq!(
+            dynamic["plan"]["evidence"]["services"][0]["artifact"],
+            evidence["services"][0]["artifact"]
+        );
+        let changed = backend.replace("8080", "8081");
+        fs::write(&service_spec, format!("{header}{api}{changed}{web}")).unwrap();
+        let replanned = cli(&dir, &args);
+        assert_ne!(replanned["plan"]["id"], dynamic["plan"]["id"]);
+        let rollout = cli(
+            &dir,
+            &[
+                "project",
+                "rollout",
+                "init",
+                "no-downgrade",
+                "--port",
+                "49152",
+            ],
+        );
+        assert!(rollout["rollout"]["desired"].is_null());
+        refuse(
+            &[
+                "project",
+                "rollout",
+                "promote",
+                "no-downgrade",
+                spec,
+                "--snapshot",
+                exact,
+                "--run",
+                run,
+            ],
+            "static Project rollout cannot activate a backend",
+        );
+        assert!(
+            cli(&dir, &["project", "rollout", "status", "no-downgrade"])["rollout"]["desired"]
+                .is_null()
+        );
+        let invalid = backend.replace("/ready", "//external/");
+        fs::write(&service_spec, format!("{header}{api}{invalid}{web}")).unwrap();
+        refuse(&args, "portable");
+    }
     fs::write(&service_spec, format!("{header}{api}{web}")).unwrap();
     let mut successor = repo
         .inspect_revision(&Revision::Commit(old))

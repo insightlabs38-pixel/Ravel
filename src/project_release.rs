@@ -35,6 +35,8 @@ struct ServiceSpec {
     task: String,
     #[serde(default)]
     requires: Vec<String>,
+    #[cfg(feature = "backend")]
+    backend: Option<crate::backend_config::BackendSpec>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -57,12 +59,16 @@ pub struct ReleaseEvidence {
 }
 
 #[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct ReleaseService {
     pub name: String,
     pub task: String,
     pub attempt: u32,
     pub artifact: String,
     pub requires: Vec<String>,
+    #[cfg(feature = "backend")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub backend: Option<crate::backend_config::BackendSpec>,
 }
 
 impl ReleaseSpec {
@@ -73,6 +79,12 @@ impl ReleaseSpec {
         let spec: Self = toml::from_str(text).map_err(io::Error::other)?;
         if spec.schema != 1 || !(1..=64).contains(&spec.services.len()) {
             return invalid("Project release needs schema 1 and 1–64 services");
+        }
+        #[cfg(feature = "backend")]
+        for service in &spec.services {
+            if let Some(backend) = &service.backend {
+                backend.check()?;
+            }
         }
         Ok(spec)
     }
@@ -169,6 +181,8 @@ impl Project {
                 attempt: attempt.attempt,
                 artifact: artifact.id.clone(),
                 requires,
+                #[cfg(feature = "backend")]
+                backend: service.backend.clone(),
             });
         }
         let evidence = ReleaseEvidence {

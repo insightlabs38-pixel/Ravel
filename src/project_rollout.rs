@@ -275,6 +275,14 @@ fn load(
     if !(1..=64).contains(&evidence.services.len()) {
         return invalid("invalid Project rollout service count");
     }
+    #[cfg(feature = "backend")]
+    if evidence
+        .services
+        .iter()
+        .any(|service| service.backend.is_some())
+    {
+        return invalid("a static Project rollout cannot activate a backend service");
+    }
     let artifacts = evidence
         .services
         .iter()
