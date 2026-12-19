@@ -93,6 +93,14 @@ impl Repository {
         project: Uuid,
         pins: &[(Uuid, Pin)],
     ) -> io::Result<()> {
+        self.verify_pin_rows_impl::<true>(project, pins)
+    }
+
+    fn verify_pin_rows_impl<const BORROWED: bool>(
+        &self,
+        project: Uuid,
+        pins: &[(Uuid, Pin)],
+    ) -> io::Result<()> {
         let mut db = database(&self.info().root.join(".ravel"), false)?;
         let tx = db.transaction().map_err(sql_error)?;
         if schema(&tx)? < 11 {
@@ -102,22 +110,35 @@ impl Repository {
             "SELECT commit_id,tree_id FROM project_pins WHERE project=?1 AND operation=?2 AND component=?3"
         ).map_err(sql_error)?;
         let project = project.to_string();
+        let mut operation_text = Uuid::encode_buffer();
+        let mut component_text = Uuid::encode_buffer();
         for (operation, pin) in pins {
             if self.info().id != pin.repository {
                 return Err(invalid(
                     "Project pin retention belongs to a different repository",
                 ));
             }
-            let found: Option<(Vec<u8>, Vec<u8>)> = receipt
-                .query_row(
-                    params![project, operation.to_string(), pin.component.to_string()],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .optional()
-                .map_err(sql_error)?;
-            if !found.is_some_and(|(commit, tree)| {
-                commit.as_slice() == pin.commit.0 && tree.as_slice() == pin.tree.0
-            }) {
+            let observed = if BORROWED {
+                use rusqlite::types::ValueRef;
+                let operation: &str = operation.hyphenated().encode_lower(&mut operation_text);
+                let component: &str = pin.component.hyphenated().encode_lower(&mut component_text);
+                receipt.query_row([project.as_str(), operation, component], |r| {
+                    Ok(matches!(r.get_ref(0)?, ValueRef::Blob(bytes) if bytes == pin.commit.0)
+                        && matches!(r.get_ref(1)?, ValueRef::Blob(bytes) if bytes == pin.tree.0))
+                }).optional().map_err(sql_error)? == Some(true)
+            } else {
+                let found: Option<(Vec<u8>, Vec<u8>)> = receipt
+                    .query_row(
+                        params![project, operation.to_string(), pin.component.to_string()],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()
+                    .map_err(sql_error)?;
+                found.is_some_and(|(commit, tree)| {
+                    commit.as_slice() == pin.commit.0 && tree.as_slice() == pin.tree.0
+                })
+            };
+            if !observed {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     format!(
@@ -177,4 +198,93 @@ fn matches_pin(c: &Connection, project: Uuid, operation: Uuid, pin: &Pin) -> io:
 }
 fn invalid(value: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, value)
+}
+
+#[cfg(test)]
+mod borrowed_receipt_tests {
+    use super::*;
+    use crate::format::Identity;
+    use std::{fs, hint::black_box, path::Path, time::Instant};
+
+    fn fixture(root: &Path, count: usize) -> (Repository, Uuid, Vec<(Uuid, Pin)>) {
+        let repo = Repository::initialize(root).unwrap();
+        fs::write(root.join("file"), b"immutable").unwrap();
+        repo.stage_files(vec!["file".parse().unwrap()]).unwrap();
+        let commit = repo
+            .commit_staged(
+                &"main".parse().unwrap(),
+                Identity {
+                    name: b"Fixture".to_vec(),
+                    email: b"fixture@example.test".to_vec(),
+                    seconds: 1,
+                    offset_minutes: 0,
+                },
+                b"pin root".to_vec(),
+            )
+            .unwrap();
+        let pin = Pin {
+            component: Uuid::new_v4(),
+            repository: repo.info().id,
+            commit,
+            tree: load_commit(&repo, commit).unwrap().root,
+        };
+        let project = Uuid::new_v4();
+        let rows: Vec<_> = (1..=count)
+            .map(|n| (Uuid::from_u128(n as u128), pin))
+            .collect();
+        repo.retain_exchange_pins(project, &rows).unwrap();
+        (repo, project, rows)
+    }
+
+    #[test]
+    fn borrowed_receipt_bytes_preserve_exact_matching_and_damage_refusal() {
+        let t = tempfile::tempdir().unwrap();
+        let (repo, project, rows) = fixture(t.path(), 8);
+        repo.verify_pin_rows_impl::<false>(project, &rows).unwrap();
+        repo.verify_project_pin_rows(project, &rows).unwrap();
+        let db = database(&repo.info().root.join(".ravel"), false).unwrap();
+        for query in [
+            "UPDATE project_pins SET tree_id=zeroblob(32) WHERE operation=?1",
+            "DELETE FROM project_pins WHERE operation=?1",
+        ] {
+            db.execute(query, [rows[2].0.to_string()]).unwrap();
+            let old = repo
+                .verify_pin_rows_impl::<false>(project, &rows)
+                .unwrap_err();
+            let current = repo.verify_project_pin_rows(project, &rows).unwrap_err();
+            assert_eq!(old.kind(), current.kind());
+            assert_eq!(old.to_string(), current.to_string());
+        }
+    }
+
+    #[test]
+    #[ignore = "warm SQLite project retention check A/B"]
+    fn project_pin_receipt_comparison() {
+        for count in [128, 32_768] {
+            let t = tempfile::tempdir().unwrap();
+            let (repo, project, rows) = fixture(t.path(), count);
+            for round in 0..8 {
+                let measure = |stock| {
+                    let repeats = if count < 1024 { 50 } else { 1 };
+                    let now = Instant::now();
+                    for _ in 0..repeats {
+                        black_box(if stock {
+                            repo.verify_pin_rows_impl::<false>(project, &rows)
+                        } else {
+                            repo.verify_project_pin_rows(project, &rows)
+                        })
+                        .unwrap();
+                    }
+                    now.elapsed().as_micros() / repeats
+                };
+                let (a, b) = if round % 2 == 0 {
+                    (measure(true), measure(false))
+                } else {
+                    let b = measure(false);
+                    (measure(true), b)
+                };
+                println!("{count},{round},{a},{b}");
+            }
+        }
+    }
 }
