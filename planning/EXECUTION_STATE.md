@@ -10,10 +10,10 @@ README, install/command guides and demo belong to the release phase.
 
 ## Current checkpoint
 
-- **Known-good package: `46eb0b9`.** Full Linux: 509 passed, zero failed,
+- **Known-good package: `a4e31e9`.** Full Linux: 511 passed, zero failed,
   65 dedicated ignores. Strict lint, 1 MiB, protected Project dogfood and
-  installed exact 571-file Project restore passed. Eight real hosted
-  RustFS tests also passed. [Exact digest and earlier builds](qualification/LOCAL_PACKAGE.md).
+  installed exact packed clone and storage observation passed.
+  Eight real hosted RustFS tests also passed. [Exact digest and earlier builds](qualification/LOCAL_PACKAGE.md).
 - **Remote workspace:** verified local/S3 plain Project workspace export
   materializes selected exact pins with optional dependencies; the
   [native matrix](https://github.com/insightlabs38-pixel/Ravel/actions/runs/50529054434)
@@ -44,8 +44,8 @@ controls, four native platforms and installed offline Project restore
 passed. Initial packed-clone publication now matches exact inventory
 during the full verification walk. Writable Project proof reuse was held
 after the paired controls showed higher peak memory. Bound-pool
-diagnostics are now available from doctor --storage. Next: combined
-package qualification and development log lifecycle. The
+diagnostics are now available from doctor --storage and qualified in
+the private package. Next: development log lifecycle. The
 private metadata-index reconstruction proved exact recovery without
 changing live formats; small-record read coalescing was held. H60:
 reassess candidate, real platforms/providers and defects. H66: aim for

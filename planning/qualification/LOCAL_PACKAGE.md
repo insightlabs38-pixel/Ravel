@@ -18,6 +18,21 @@ script from that revision rather than expect an unstamped binary to qualify.
 
 ## Current private full build
 
+Exact Linux x86-64 source `a4e31e9a5a6552d26849a177295e9d4d470ab1bfb862b5e5ae0c3f2294ccf0e4`:
+10,079,309 bytes, SHA-256
+`1cbe41d6906036247fa6b38edb0ed778d48535909b4318547adb8c21a6932b29`.
+Full qualification passed **511 tests, zero failed**, with 65 dedicated
+ignores; strict lint, format, 1 MiB CLI stack and protected Project
+dogfood passed. The unpacked binary independently made an exact packed
+clone of the Ravel 355-commit fixture, observed all storage groups
+without changing objects or refs, and distinguished the three new
+ordinary loose records after a successor Commit.
+[Installed receipt](BOUND_STORAGE_INSTALLED_PROOF.json).
+The [separate exact hosted RustFS lane](https://github.com/insightlabs38-pixel/Ravel/actions/runs/50554922048/job/155992090089)
+passed all eight actual provider tests. No public release.
+
+## Earlier private full build: 46eb0b9
+
 Exact Linux x86-64 source `46eb0b98f7d323942a7e84855649d34555fb262f3b6156e9c0619d318c9710e5`:
 10,074,486 bytes, SHA-256
 `de4119c858186ccd5603f57e775810b9fe9f742afffa63b8cd8ae9416dd45b23`.
