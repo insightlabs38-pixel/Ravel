@@ -895,15 +895,41 @@ fn coherent_project_rollout_restarts_preserves_all_mounts_and_rolls_back() {
     assert!(!stale.status.success());
     assert!(String::from_utf8_lossy(&stale.stderr).contains("desired generation changed"));
 
+    let rejected_retry = |expect: &str| {
+        let result = Command::new(env!("CARGO_BIN_EXE_ravel"))
+            .arg("--at")
+            .arg(&dir)
+            .args(["project", "rollout", "retry", "demo", "--expect", expect])
+            .output()
+            .unwrap();
+        assert!(!result.status.success());
+        assert!(String::from_utf8_lossy(&result.stderr).contains("exact desired generation"));
+    };
+    let request_retry = |expect: &str| {
+        let state = cli(
+            &dir,
+            &["project", "rollout", "retry", "demo", "--expect", expect],
+        );
+        assert_eq!(state["rollout"]["desired"], expect);
+        assert_eq!(state["rollout"]["serving"], first.as_str());
+        assert!(state["rollout"]["problem"].is_null());
+    };
+    rejected_retry(&first);
+    request_retry(&bad);
+    wait(&bad, &first, true);
+    assert_eq!(body("api"), "api:generation-one");
+    assert_eq!(body("web"), "web:generation-one");
+
     fs::write(&file, intact).unwrap();
-    let second = promote(next, &next_run, Some(&bad));
-    wait(&second, &second, false);
+    request_retry(&bad);
+    wait(&bad, &bad, false);
     assert_eq!(body("api"), "api:generation-two");
     assert_eq!(body("web"), "web:generation-two");
+    rejected_retry(&bad);
     let rollback = cli(
         &dir,
         &[
-            "project", "rollout", "rollback", "demo", "--expect", &second, "--to", &first,
+            "project", "rollout", "rollback", "demo", "--expect", &bad, "--to", &first,
         ],
     );
     let rollback = rollback["generation"]["id"].as_str().unwrap();

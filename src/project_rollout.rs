@@ -77,6 +77,29 @@ impl Project {
         status(&self.rollout_store(false)?.connection()?, name)
     }
 
+    /// Ask the supervisor to recheck this exact failed generation, not a new release.
+    pub fn rollout_retry(&self, name: &str, expected: Uuid) -> io::Result<ProjectRolloutStatus> {
+        let mut c = self.rollout_store(false)?.connection()?;
+        let tx = c
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sql_error)?;
+        let current = status(&tx, name)?;
+        if current.desired != Some(expected) || current.problem.is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "Project rollout retry requires the exact desired generation with a recorded problem",
+            ));
+        }
+        tx.execute(
+            "UPDATE project_rollouts SET problem=NULL WHERE name=?1",
+            [name],
+        )
+        .map_err(sql_error)?;
+        let pending = status(&tx, name)?;
+        tx.commit().map_err(sql_error)?;
+        Ok(pending)
+    }
+
     pub fn rollout_promote(
         &self,
         name: &str,
@@ -176,13 +199,16 @@ impl Project {
                 .ok()
                 .map(|site| (id, site))
         });
-        let mut tried = None;
+        let mut tried: Option<(Option<Uuid>, bool)> = None;
         let mut served = 0usize;
         let mut checked = std::time::Instant::now() - Duration::from_secs(1);
         while limit.is_none_or(|n| served < n) {
             if checked.elapsed() >= Duration::from_millis(100) {
-                let desired = status(&c, name)?.desired;
-                if tried != Some(desired) {
+                let current = status(&c, name)?;
+                let desired = current.desired;
+                if tried.is_none_or(|(generation, failed)| {
+                    generation != desired || (failed && current.problem.is_none())
+                }) {
                     let next = desired
                         .map(|id| {
                             let (release, evidence) = generation(&c, name, id)?;
@@ -203,10 +229,11 @@ impl Project {
                         params![serving,problem,name,desired.map(|id|id.to_string())],
                     ).map_err(sql_error)?;
                     if changed == 1 {
+                        let failed = next.is_err();
                         if let Ok(next) = next {
                             live = next;
                         }
-                        tried = Some(desired);
+                        tried = Some((desired, failed));
                     }
                 }
                 checked = std::time::Instant::now();

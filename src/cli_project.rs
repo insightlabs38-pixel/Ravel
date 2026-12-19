@@ -120,6 +120,12 @@ pub(super) enum RolloutCommand {
     Status {
         name: String,
     },
+    /// Recheck the exact failed desired generation without creating another generation.
+    Retry {
+        name: String,
+        #[arg(long)]
+        expect: uuid::Uuid,
+    },
     Promote {
         name: String,
         input: PathBuf,
@@ -290,6 +296,10 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
             }
             RolloutCommand::Status { name } => {
                 let status = project.rollout_status(name)?;
+                print_rollout(cli, &mut out, &status)
+            }
+            RolloutCommand::Retry { name, expect } => {
+                let status = project.rollout_retry(name, *expect)?;
                 print_rollout(cli, &mut out, &status)
             }
             RolloutCommand::Promote {
