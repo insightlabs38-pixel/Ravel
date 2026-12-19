@@ -1,12 +1,12 @@
 //! Durable provenance for replaying one exact native commit delta.
 use crate::{
-    merge_state::Choice,
     object::ObjectId,
     path::RepoPath,
     repository::{Repository, database, sql_error},
     workspace::schema,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use serde::Serialize;
 use std::{collections::BTreeMap, io};
 use uuid::Uuid;
 
@@ -14,6 +14,15 @@ use uuid::Uuid;
 pub struct ReplaySource {
     pub commit: ObjectId,
     pub parent: Option<ObjectId>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+#[repr(u8)]
+pub enum Choice {
+    Ours = 1,
+    Theirs = 2,
+    Base = 3,
 }
 
 pub type ReplayChoices = BTreeMap<RepoPath, Choice>;
@@ -50,7 +59,7 @@ pub(crate) fn ensure_schema(tx: &Transaction<'_>) -> io::Result<()> {
 }
 
 pub(crate) fn ensure_choice_schema(tx: &Transaction<'_>) -> io::Result<()> {
-    crate::merge_state::ensure_file_schema(tx)?;
+    ensure_file_schema(tx)?;
     if schema(tx)? < 15 {
         tx.execute_batch(
             "ALTER TABLE replay_intents ADD COLUMN choices TEXT NOT NULL DEFAULT '[]';
@@ -58,6 +67,23 @@ pub(crate) fn ensure_choice_schema(tx: &Transaction<'_>) -> io::Result<()> {
              PRAGMA user_version=15;",
         )
         .map_err(sql_error)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn ensure_file_schema(tx: &Transaction<'_>) -> io::Result<()> {
+    ensure_schema(tx)?;
+    if schema(tx)? < 14 {
+        tx.execute_batch(
+            "CREATE TABLE merge_file_resolutions(
+                operation TEXT NOT NULL,
+                path TEXT NOT NULL,
+                node BLOB NOT NULL CHECK(length(node)=33),
+                PRIMARY KEY(operation,path),
+                FOREIGN KEY(operation,path) REFERENCES merge_choices(operation,path) ON DELETE CASCADE
+             ) WITHOUT ROWID, STRICT;
+             PRAGMA user_version=14;",
+        ).map_err(sql_error)?;
     }
     Ok(())
 }

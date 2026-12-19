@@ -11,18 +11,10 @@ use crate::{
     workspace::{active_branch, schema},
 };
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
-use serde::Serialize;
 use std::io;
 use uuid::Uuid;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-#[repr(u8)]
-pub enum Choice {
-    Ours = 1,
-    Theirs = 2,
-    Base = 3,
-}
+pub use crate::replay::Choice;
 
 #[derive(Debug)]
 pub struct ConflictChoice {
@@ -289,7 +281,7 @@ impl Repository {
         let tx = db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql_error)?;
-        ensure_file_schema(&tx)?;
+        crate::replay::ensure_file_schema(&tx)?;
         if active_branch(&tx)? != draft.branch
             || read_branch(&tx, &draft.branch)? != Some(draft.ours)
         {
@@ -330,23 +322,6 @@ impl Repository {
                 .map_err(sql_error)?
                 == 1)
     }
-}
-
-pub(crate) fn ensure_file_schema(tx: &rusqlite::Transaction<'_>) -> io::Result<()> {
-    crate::replay::ensure_schema(tx)?;
-    if schema(tx)? < 14 {
-        tx.execute_batch(
-            "CREATE TABLE merge_file_resolutions(
-                operation TEXT NOT NULL,
-                path TEXT NOT NULL,
-                node BLOB NOT NULL CHECK(length(node)=33),
-                PRIMARY KEY(operation,path),
-                FOREIGN KEY(operation,path) REFERENCES merge_choices(operation,path) ON DELETE CASCADE
-             ) WITHOUT ROWID, STRICT;
-             PRAGMA user_version=14;"
-        ).map_err(sql_error)?;
-    }
-    Ok(())
 }
 
 fn encode_node(node: Option<(Mode, ObjectId)>) -> Option<[u8; 33]> {

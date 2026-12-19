@@ -6,7 +6,9 @@ use cap_std::{
     ambient_authority,
     fs::{Dir, OpenOptions},
 };
-use rusqlite::{OptionalExtension, TransactionBehavior, params};
+use rusqlite::OptionalExtension;
+#[cfg(unix)]
+use rusqlite::{TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use std::{fs, io, path::Path};
 use uuid::Uuid;
