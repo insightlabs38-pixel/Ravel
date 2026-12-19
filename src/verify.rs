@@ -79,6 +79,29 @@ impl Repository {
     ) -> io::Result<Verification> {
         let mut db = database(&self.info().root.join(".ravel"), false)?;
         let tx = db.transaction().map_err(sql_error)?;
+        let (roots, mut result) = self.capture_verification_roots(&tx, deep)?;
+        tx.commit().map_err(sql_error)?;
+        result.objects = walk_with_blob_check(
+            self,
+            roots,
+            |_, id| {
+                if let Some(marks) = marks.as_deref_mut() {
+                    marks.insert(id);
+                }
+                Ok(())
+            },
+            check_blob,
+        )?;
+        Ok(result)
+    }
+
+    /// Capture coherent typed retained roots from the caller's exact transaction.
+    /// Byte and graph verification are completed after releasing metadata locks.
+    pub(crate) fn capture_verification_roots(
+        &self,
+        tx: &rusqlite::Connection,
+        deep: bool,
+    ) -> io::Result<(Vec<(Kind, ObjectId)>, Verification)> {
         {
             let mut q = tx.prepare("PRAGMA quick_check").map_err(sql_error)?;
             let mut lines = q.query([]).map_err(sql_error)?;
@@ -100,8 +123,8 @@ impl Repository {
                 return Err(invalid("SQLite metadata contains a broken foreign key"));
             }
         }
-        let branch = active_branch(&tx)?;
-        let version = schema(&tx)?;
+        let branch = active_branch(tx)?;
+        let version = schema(tx)?;
         let mut roots = HashSet::new();
         let (mut branches, mut tags) = (0usize, 0usize);
         {
@@ -124,7 +147,7 @@ impl Repository {
                     }
                     "tag" => {
                         let name: TagName = name.parse().map_err(io::Error::other)?;
-                        let tag = read_tag(self, &tx, &name)?;
+                        let tag = read_tag(self, tx, &name)?;
                         if tag.id != id {
                             return Err(invalid("tag changed within verification snapshot"));
                         }
@@ -140,15 +163,15 @@ impl Repository {
                 root(&mut roots, kind, id)?;
             }
         }
-        let (_, staged) = index::snapshot(&tx)?;
+        let (_, staged) = index::snapshot(tx)?;
         for entry in &staged {
             root(&mut roots, Kind::Blob, entry.id)?;
         }
-        let staged_count = staged.len() + index::removals(&tx)?.len();
+        let staged_count = staged.len() + index::removals(tx)?.len();
         if staged_count > OBJECT_BUDGET {
             return Err(invalid("staged index exceeds verification budget"));
         }
-        let pending = read_pending_switch(&tx)?;
+        let pending = read_pending_switch(tx)?;
         if let Some(pending) = &pending {
             if let Some(old) = pending.plan.old_tip {
                 root(&mut roots, Kind::Commit, old)?;
@@ -329,34 +352,25 @@ impl Repository {
                 }
             }
         }
-        tx.commit().map_err(sql_error)?;
         let retained_roots = roots.len() - before_retention;
         let mut roots: Vec<_> = roots.into_iter().collect();
         roots.sort_unstable_by_key(|(kind, id)| (*kind as u8, *id));
-        let objects = walk_with_blob_check(
-            self,
+        Ok((
             roots,
-            |_, id| {
-                if let Some(marks) = marks.as_deref_mut() {
-                    marks.insert(id);
-                }
-                Ok(())
+            Verification {
+                deep,
+                active_branch: branch.as_str().to_owned(),
+                branches,
+                tags,
+                staged: staged_count,
+                pending_worktree: pending.map(|p| p.operation),
+                pending_merge,
+                retained_roots,
+                project_pins,
+                change_revisions,
+                objects: VerifiedObjects::default(),
             },
-            check_blob,
-        )?;
-        Ok(Verification {
-            deep,
-            active_branch: branch.as_str().to_owned(),
-            branches,
-            tags,
-            staged: staged_count,
-            pending_worktree: pending.map(|p| p.operation),
-            pending_merge,
-            retained_roots,
-            project_pins,
-            change_revisions,
-            objects,
-        })
+        ))
     }
 }
 

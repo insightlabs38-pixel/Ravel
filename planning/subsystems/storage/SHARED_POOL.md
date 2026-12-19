@@ -45,3 +45,39 @@ Eight interleaved warm ext4 CLI pairs over three independent repositories (real 
 If committed packs overlap or routes have been replaced, the packed census reports the count and framed bytes for records that serve both locator views, the active route only, the legacy locator only, or neither view in the captured catalog. It computes exact spans from the verified index boundaries, including each record header and its encoded body, without an extra payload pass. Pack headers, footer/index bytes, and SQLite bytes remain outside those role counters. The existing allocated filesystem totals are separate.
 
 The new totals distinguish bytes still required by older readers from copies selected by the current fallback route. “Neither” does not mean safe to remove: a reader can still hold an older captured route and the root census is not a global retention lock. No files or locators are removed. A four-pack fixture reconciled every byte against complete file sizes, counted all four roles before and after relayout, and matched shallow and deep output. The existing concurrent catalog-snapshot and process-cut tests remain unchanged.
+
+### Capture coherent registered repository roots
+
+`ravel pool audit PATH --freeze-roots [--deep]` is an explicit advisory
+mode. It opens and validates enrolled physical peers, reserves the shared
+enrollment writer and each registered repository's SQLite writer, then
+captures the exact typed root union while those reservations overlap.
+This uses SQLite's single-writer [transaction semantics](https://www.sqlite.org/lang_transaction.html)
+and independent-connection [isolation](https://www.sqlite.org/isolation.html).
+A changed enrollment, missing member, busy writer or pending worktree/merge
+journal refuses the capture rather than returning an incomplete "frozen"
+claim. Reservations are attempted without busy waits. The mode admits up to
+16 members; checkpoints reject a capture that exceeds the 250 ms observation
+window. This is not a hard real-time promise.
+
+The locked phase reads recorded roots, including stage, Project pins and
+retained history. It releases the reservations before the typed graph walk,
+the deep Blob checks and the physical scan. The receipt reports captured
+root count and measured reservation time. Packed routes, unregistered files,
+other Project/runtime databases, and holders of older reader handles are not
+fenced. The snapshot does not authorize reclamation; default audit is
+unchanged. No files or refs are removed or moved.
+
+Eight rotated pairs per depth on ext4 used actual source files, exact
+Project Snapshot pin generations and staged entries across four overlapping
+or eight spread member repositories. Every audit report matched the ordinary
+advisory mode after removing the extra receipt. Writer reservation medians
+were 1.03–1.12 ms (four members) and 2.21–4.27 ms (eight); the longest
+observation was 13.33 ms. Independent busy writers caused refusal in 6.57 ms
+and 13.30 ms, with ordinary audits still usable. These are measured hold
+times, not a storage-reclamation or general timing guarantee.
+
+[Raw cases](../../research/storage/FROZEN_ROOT_CAPTURE.csv); candidate
+optimized binary SHA-256
+`9a53838fe300bf67bb17e4abda21729e47d23598194a1d4b3f9404432343b55d`.
+Run `python3 scripts/frozen-root-holdout.py RAVEL GIT_ROOT b2e5797 EXT4_SCRATCH`.

@@ -1,6 +1,7 @@
 //! An explicit machine-local immutable object pool with durable repository
 //! enrollment. The registry is not yet a garbage-collection authority.
 use crate::{
+    format::Kind,
     io::{publish_new, read_bounded},
     object::ObjectId,
     pool::LoosePool,
@@ -13,13 +14,14 @@ use cap_std::{
     ambient_authority,
     fs::{Dir, OpenOptions},
 };
-use rusqlite::{OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashSet,
     fs::{self, File},
     io,
     path::{Path, PathBuf},
+    time::{Duration, Instant},
 };
 use uuid::Uuid;
 
@@ -33,7 +35,7 @@ pub struct SharedPool {
     id: Uuid,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Eq, PartialEq, Serialize)]
 pub struct PoolMember {
     pub repository: Uuid,
     pub root: PathBuf,
@@ -54,7 +56,21 @@ pub struct PoolAudit {
     pub packed: Option<PackedPoolAudit>,
     pub retained_objects_observed: usize,
     pub objects_unseen_in_observed_roots: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub frozen_root_capture: Option<FrozenRootCapture>,
 }
+#[derive(Debug, Serialize)]
+pub struct FrozenRootCapture {
+    pub typed_roots: usize,
+    pub writer_reservation_us: u64,
+}
+
+struct FrozenRoots {
+    members: Vec<PoolMember>,
+    roots: Vec<(Kind, ObjectId)>,
+    receipt: FrozenRootCapture,
+}
+
 #[derive(Debug, Serialize)]
 pub struct PackedPoolAudit {
     #[serde(flatten)]
@@ -136,12 +152,17 @@ impl SharedPool {
         self.id
     }
     pub fn members(&self) -> io::Result<Vec<PoolMember>> {
-        let c = database(&self.root, false)?;
+        self.read_members(&database(&self.root, false)?, 4096)
+    }
+
+    fn read_members(&self, c: &Connection, limit: usize) -> io::Result<Vec<PoolMember>> {
         let mut query = c
-            .prepare("SELECT repository,root FROM members ORDER BY repository LIMIT 4097")
+            .prepare("SELECT repository,root FROM members ORDER BY repository LIMIT ?1")
             .map_err(sql_error)?;
         let members = query
-            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            .query_map([limit + 1], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })
             .map_err(sql_error)?
             .map(|row| {
                 let (id, path) = row.map_err(sql_error)?;
@@ -156,8 +177,10 @@ impl SharedPool {
                 Ok(PoolMember { repository, root })
             })
             .collect::<io::Result<Vec<_>>>()?;
-        if members.len() > 4096 {
-            return Err(invalid("shared pool enrollment display exceeds its bound"));
+        if members.len() > limit {
+            return Err(invalid(
+                "shared pool enrollment exceeds its observation bound",
+            ));
         }
         Ok(members)
     }
@@ -168,7 +191,22 @@ impl SharedPool {
         self.audit_with(deep, || {})
     }
 
-    fn audit_with(&self, deep: bool, mut verified_read: impl FnMut()) -> io::Result<PoolAudit> {
+    fn audit_with(&self, deep: bool, verified_read: impl FnMut()) -> io::Result<PoolAudit> {
+        self.audit_observed(deep, false, verified_read)
+    }
+
+    /// Capture one advisory root set across cooperating registered writers.
+    /// Neither the later physical scan nor any reclamation is fenced.
+    pub fn audit_frozen_roots(&self, deep: bool) -> io::Result<PoolAudit> {
+        self.audit_observed(deep, true, || {})
+    }
+
+    fn audit_observed(
+        &self,
+        deep: bool,
+        freeze: bool,
+        mut verified_read: impl FnMut(),
+    ) -> io::Result<PoolAudit> {
         const VERIFIED_BLOB_MEMO: usize = 65_536;
         const LIMIT: usize = 1_000_000;
         let root = Dir::open_ambient_dir(&self.root, ambient_authority())?;
@@ -196,44 +234,65 @@ impl SharedPool {
                 format!("open shared pool objects directory: {err}"),
             )
         })?;
-        let members = self.members()?;
         let identity = same_file::Handle::from_file(root.try_clone()?.into_std_file())?;
-        let mut checked_blobs = HashSet::new();
-        let mut retained = HashSet::new();
-        let mut uncertain = Vec::new();
-        for member in &members {
-            let result = Repository::open(&member.root).and_then(|repo| {
-                if repo.info().id != member.repository
-                    || repo.info().pool_id != self.id
-                    || repo.pool().open_identity()? != identity
-                {
-                    return Err(invalid(
-                        "shared pool observation found a different repository or physical pool",
-                    ));
-                }
-                if !deep {
-                    return repo.retained_object_ids(false);
-                }
-                repo.retained_with_blob_check(true, |id| {
-                    // Scope a positive proof to this physical pool and this
-                    // audit only. Every member still walks its own typed graph.
-                    if !checked_blobs.contains(&id) {
-                        repo.pool().verify_blob(id)?;
-                        verified_read();
-                        if checked_blobs.len() < VERIFIED_BLOB_MEMO {
-                            checked_blobs.insert(id);
-                        }
-                    }
-                    Ok(())
-                })
-            });
-            match result {
-                Ok(ids) => {
-                    extend_retained(&mut retained, ids, LIMIT)?;
-                }
-                Err(_) => uncertain.push(member.repository),
+        let (members, uncertain, mut retained, frozen) = if freeze {
+            let frozen = self.capture_frozen_roots(deep, &identity, || {})?;
+            let pool = self.objects()?;
+            if pool.open_identity()? != identity {
+                return Err(invalid(
+                    "shared pool changed after capturing registered roots",
+                ));
             }
-        }
+            let mut retained = HashSet::new();
+            crate::verify::walk_in_pool(
+                &pool,
+                frozen.roots,
+                |_, id| {
+                    retained.insert(id);
+                    Ok(())
+                },
+                |id| {
+                    if deep {
+                        pool.verify_blob(id).map(|()| verified_read())
+                    } else {
+                        pool.blob_envelope(id)
+                    }
+                },
+            )?;
+            (frozen.members, Vec::new(), retained, Some(frozen.receipt))
+        } else {
+            let members = self.members()?;
+            let mut checked_blobs = HashSet::new();
+            let mut retained = HashSet::new();
+            let mut uncertain = Vec::new();
+            for member in &members {
+                let result = Repository::open(&member.root).and_then(|repo| {
+                    self.verify_observed_member(&repo, member, &identity)?;
+                    if !deep {
+                        return repo.retained_object_ids(false);
+                    }
+                    repo.retained_with_blob_check(true, |id| {
+                        // Scope a positive proof to this physical pool and this
+                        // audit only. Every member still walks its own typed graph.
+                        if !checked_blobs.contains(&id) {
+                            repo.pool().verify_blob(id)?;
+                            verified_read();
+                            if checked_blobs.len() < VERIFIED_BLOB_MEMO {
+                                checked_blobs.insert(id);
+                            }
+                        }
+                        Ok(())
+                    })
+                });
+                match result {
+                    Ok(ids) => {
+                        extend_retained(&mut retained, ids, LIMIT)?;
+                    }
+                    Err(_) => uncertain.push(member.repository),
+                }
+            }
+            (members, uncertain, retained, None)
+        };
         let retained_root_count = retained.len();
         let mut physical_objects = 0usize;
         let mut retained_present = 0usize;
@@ -342,6 +401,109 @@ impl SharedPool {
             retained_objects_observed: retained_present,
             objects_unseen_in_observed_roots: all_observed
                 .then_some(physical_objects - retained_present),
+            frozen_root_capture: frozen,
+        })
+    }
+
+    fn verify_observed_member(
+        &self,
+        repo: &Repository,
+        member: &PoolMember,
+        identity: &same_file::Handle,
+    ) -> io::Result<()> {
+        if repo.info().id != member.repository
+            || repo.info().pool_id != self.id
+            || &repo.pool().open_identity()? != identity
+        {
+            return Err(invalid(
+                "shared pool observation found a different repository or physical pool",
+            ));
+        }
+        Ok(())
+    }
+
+    fn capture_frozen_roots(
+        &self,
+        deep: bool,
+        physical: &same_file::Handle,
+        captured: impl FnOnce(),
+    ) -> io::Result<FrozenRoots> {
+        const MAX_MEMBERS: usize = 16;
+        const MAX_TYPED_ROOTS: usize = 1_000_000;
+        const CAPTURE_CHECK: Duration = Duration::from_millis(250);
+        let mut registry = database(&self.root, false)?;
+        registry.busy_timeout(Duration::ZERO).map_err(sql_error)?;
+        let members = self.read_members(&registry, MAX_MEMBERS)?;
+        if members.is_empty() {
+            return Err(invalid(
+                "a frozen root capture requires registered repositories",
+            ));
+        }
+        // Resolve and open physical peers before reserving any writer.
+        let mut reservations = Vec::with_capacity(members.len());
+        for member in &members {
+            let repo = Repository::open(&member.root)?;
+            self.verify_observed_member(&repo, member, physical)?;
+            let member_db = database(&repo.info().root.join(".ravel"), false)?;
+            member_db.busy_timeout(Duration::ZERO).map_err(sql_error)?;
+            reservations.push((repo, member_db));
+        }
+        let membership = registry
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(root_lock_error)?;
+        let started = Instant::now();
+        if self.read_members(&membership, MAX_MEMBERS)? != members {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "shared pool enrollment changed; retry the root capture",
+            ));
+        }
+        let check_time = || {
+            if started.elapsed() > CAPTURE_CHECK {
+                Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "shared root capture exceeded its observation window",
+                ))
+            } else {
+                Ok(())
+            }
+        };
+        for (_, member_db) in &reservations {
+            check_time()?;
+            member_db
+                .execute_batch("BEGIN IMMEDIATE")
+                .map_err(root_lock_error)?;
+        }
+        let mut roots = HashSet::new();
+        // All reservations precede the first root read. Unlike the default
+        // advisory scan, the selected DB states overlap in time.
+        for (repo, c) in &reservations {
+            check_time()?;
+            crate::journal::ensure_idle(c)?;
+            let (member_roots, _) = repo.capture_verification_roots(c, deep)?;
+            for root in member_roots {
+                if roots.insert(root) && roots.len() > MAX_TYPED_ROOTS {
+                    return Err(invalid(
+                        "frozen shared root capture exceeds its typed-root budget",
+                    ));
+                }
+            }
+        }
+        captured();
+        check_time()?;
+        drop(reservations);
+        drop(membership);
+        let writer_reservation_us = started.elapsed().as_micros().try_into().unwrap_or(u64::MAX);
+        let mut roots: Vec<_> = roots.into_iter().collect();
+        roots.sort_unstable_by_key(|(kind, id)| (*kind as u8, *id));
+        let receipt = FrozenRootCapture {
+            typed_roots: roots.len(),
+            writer_reservation_us,
+        };
+        Ok(FrozenRoots {
+            members,
+            roots,
+            receipt,
         })
     }
 
@@ -453,6 +615,21 @@ impl SharedPool {
         Ok(())
     }
 }
+fn root_lock_error(error: rusqlite::Error) -> io::Error {
+    if let rusqlite::Error::SqliteFailure(detail, _) = &error {
+        if matches!(
+            detail.code,
+            rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+        ) {
+            return io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "shared root capture refused a busy writer; retry after publication",
+            );
+        }
+    }
+    sql_error(error)
+}
+
 fn extend_retained(
     retained: &mut HashSet<ObjectId>,
     ids: HashSet<ObjectId>,
@@ -701,5 +878,154 @@ mod relocation_tests {
                 b"exact native Blob"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod frozen_root_tests {
+    use super::*;
+    use crate::{format::Identity, object::blob_id};
+
+    fn fixture() -> (tempfile::TempDir, SharedPool, Vec<Repository>) {
+        let t = tempfile::tempdir().unwrap();
+        let pool = SharedPool::initialize(&t.path().join("shared")).unwrap();
+        let mut repos = Vec::new();
+        for name in ["app", "lib"] {
+            let path = t.path().join(name);
+            fs::create_dir(&path).unwrap();
+            let repo = Repository::initialize_shared(&path, &pool).unwrap();
+            fs::write(path.join("file"), name.as_bytes()).unwrap();
+            repo.stage_files(vec!["file".parse().unwrap()]).unwrap();
+            repo.commit_staged(
+                &"main".parse().unwrap(),
+                Identity {
+                    name: b"Fixture".to_vec(),
+                    email: b"fixture@example.test".to_vec(),
+                    seconds: 1,
+                    offset_minutes: 0,
+                },
+                name.as_bytes().to_vec(),
+            )
+            .unwrap();
+            repos.push(repo);
+        }
+        (t, pool, repos)
+    }
+
+    fn lock(db: &Path) -> Connection {
+        let c = database(db, false).unwrap();
+        c.busy_timeout(Duration::ZERO).unwrap();
+        c
+    }
+
+    #[test]
+    fn one_frozen_capture_reserves_all_registered_writers_but_not_future_publication() {
+        let (_scope, pool, repos) = fixture();
+        fs::write(repos[0].info().root.join("staged"), b"captured staged root").unwrap();
+        repos[0]
+            .stage_files(vec!["staged".parse().unwrap()])
+            .unwrap();
+        let prior_staged = blob_id(b"captured staged root");
+        let identity = pool.objects().unwrap().open_identity().unwrap();
+        let frozen = pool
+            .capture_frozen_roots(true, &identity, || {
+                let registry = lock(&pool.root);
+                let e = registry.execute_batch("BEGIN IMMEDIATE").unwrap_err();
+                assert_eq!(root_lock_error(e).kind(), io::ErrorKind::WouldBlock);
+                for repo in &repos {
+                    let c = lock(&repo.info().root.join(".ravel"));
+                    let e = c.execute_batch("BEGIN IMMEDIATE").unwrap_err();
+                    assert_eq!(root_lock_error(e).kind(), io::ErrorKind::WouldBlock);
+                    let branches: usize = c
+                        .query_row("SELECT COUNT(*) FROM refs", [], |r| r.get(0))
+                        .unwrap();
+                    assert_eq!(branches, 1);
+                }
+            })
+            .unwrap();
+        assert_eq!(frozen.members.len(), 2);
+        assert!(frozen.roots.contains(&(Kind::Blob, prior_staged)));
+        let future = blob_id(b"future staged root");
+        fs::write(repos[1].info().root.join("future"), b"future staged root").unwrap();
+        repos[1]
+            .stage_files(vec!["future".parse().unwrap()])
+            .unwrap();
+        assert!(!frozen.roots.contains(&(Kind::Blob, future)));
+        let current = pool.audit_frozen_roots(true).unwrap();
+        let common = pool.audit(true).unwrap();
+        assert_eq!(
+            current.frozen_root_capture.unwrap().typed_roots,
+            frozen.receipt.typed_roots + 1
+        );
+        assert_eq!(
+            current.retained_objects_observed,
+            common.retained_objects_observed
+        );
+        assert_eq!(current.physical_objects, common.physical_objects);
+        assert_eq!(
+            current.objects_unseen_in_observed_roots,
+            common.objects_unseen_in_observed_roots
+        );
+    }
+
+    #[test]
+    fn frozen_refusal_releases_previously_acquired_writer_reservations() {
+        let (_scope, pool, _) = fixture();
+        let peers = pool.members().unwrap();
+        let later = lock(&peers[1].root.join(".ravel"));
+        later.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let error = pool.audit_frozen_roots(false).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        let earlier = lock(&peers[0].root.join(".ravel"));
+        earlier.execute_batch("BEGIN IMMEDIATE; ROLLBACK").unwrap();
+        let registry = lock(&pool.root);
+        registry.execute_batch("BEGIN IMMEDIATE; ROLLBACK").unwrap();
+        assert_eq!(pool.audit(false).unwrap().observed, 2);
+        later.execute_batch("ROLLBACK").unwrap();
+        assert_eq!(pool.audit_frozen_roots(false).unwrap().observed, 2);
+    }
+}
+
+#[cfg(all(test, any(unix, windows)))]
+mod frozen_pending_tests {
+    use super::*;
+    use crate::format::Identity;
+
+    #[test]
+    fn a_pending_worktree_removal_never_becomes_a_frozen_inventory_claim() {
+        let t = tempfile::tempdir().unwrap();
+        let pool = SharedPool::initialize(&t.path().join("shared")).unwrap();
+        let root = t.path().join("repo");
+        fs::create_dir(&root).unwrap();
+        let repo = Repository::initialize_shared(&root, &pool).unwrap();
+        fs::write(root.join("file"), b"exact pending old file").unwrap();
+        repo.stage_files(vec!["file".parse().unwrap()]).unwrap();
+        repo.commit_staged(
+            &"main".parse().unwrap(),
+            Identity {
+                name: b"A".to_vec(),
+                email: b"a@example.test".to_vec(),
+                seconds: 1,
+                offset_minutes: 0,
+            },
+            b"one".to_vec(),
+        )
+        .unwrap();
+        let (operation, _) = repo
+            .record_worktree_removal(vec!["file".parse().unwrap()])
+            .unwrap();
+        assert_eq!(pool.audit(true).unwrap().observed, 1);
+        assert_eq!(
+            pool.audit_frozen_roots(true).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert!(root.join("file").is_file());
+        assert!(repo.cancel_prepared_switch(operation).unwrap());
+        assert!(
+            pool.audit_frozen_roots(true)
+                .unwrap()
+                .frozen_root_capture
+                .is_some()
+        );
     }
 }

@@ -23,6 +23,9 @@ pub(super) enum PoolCommand {
         path: PathBuf,
         #[arg(long)]
         deep: bool,
+        /// Capture registered repository roots while reserving their metadata writers.
+        #[arg(long)]
+        freeze_roots: bool,
     },
 }
 pub(super) fn run(cli: &crate::Cli, command: &PoolCommand) -> io::Result<()> {
@@ -47,8 +50,18 @@ pub(super) fn run(cli: &crate::Cli, command: &PoolCommand) -> io::Result<()> {
             )
         };
     }
-    if let PoolCommand::Audit { path, deep } = command {
-        let audit = SharedPool::open(path)?.audit(*deep)?;
+    if let PoolCommand::Audit {
+        path,
+        deep,
+        freeze_roots,
+    } = command
+    {
+        let pool = SharedPool::open(path)?;
+        let audit = if *freeze_roots {
+            pool.audit_frozen_roots(*deep)?
+        } else {
+            pool.audit(*deep)?
+        };
         let mut out = io::stdout().lock();
         if cli.json {
             return writeln!(out, "{}", json!({"schema":1,"advisory":true,"audit":audit}));
@@ -63,6 +76,13 @@ pub(super) fn run(cli: &crate::Cli, command: &PoolCommand) -> io::Result<()> {
             "Observed {} of {} repositories, {} retained loose objects",
             audit.observed, audit.registered, audit.retained_objects_observed
         )?;
+        if let Some(roots) = &audit.frozen_root_capture {
+            writeln!(
+                out,
+                "Captured {} typed roots while reserving registered writers ({} μs); the physical scan ran after release.",
+                roots.typed_roots, roots.writer_reservation_us
+            )?;
+        }
         if let Some(packed) = &audit.packed {
             writeln!(
                 out,
