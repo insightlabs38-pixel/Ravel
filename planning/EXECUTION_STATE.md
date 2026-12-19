@@ -18,6 +18,7 @@
 
 - `0b4d8ae`: clean Linux all-feature gate **242 passed, 0 failures, 40 dedicated/measurement ignores**; strict lint and formatting; 1 MiB CLI smoke; integrated two-repository protected CI/watch, static rollout, and offline thin restore.
 - `0b4d8ae` hosted default CI run 50452092798 passed. Hosted four-platform portability run 50452092821 passed. `fb8952b` default, S3 and all four platform jobs passed independently. Keep older runs.
+- `00a046c`: clean Linux all-feature gate **255 passed, 0 failures, 40 dedicated/measurement ignores**, strict lint, formatting, and the fully integrated workflow including reused Project remote objects.
 - H12 Git durability: on Linux/macOS final bare export appears by no-replace move; compatibility fallback refuses incomplete markers within Ravel. An explicit durability mode flushes payloads and is slower; the ordinary path is not sold as power-loss proof. Separate proof covers process cuts, late collisions, and exact Git refs/HEAD/fsck. See [Git exchange](subsystems/exchange/GIT_EXCHANGE.md).
 
 ## Next actions

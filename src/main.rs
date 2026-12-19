@@ -2182,7 +2182,7 @@ fn switch(cli: &Cli, args: &SwitchArgs) -> io::Result<()> {
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing branch"))?;
     match repo.switch_identical(name) {
         Ok(changed) => switch_result(cli, name, changed, None),
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
             let operation = repo.record_switch_intent(name)?;
             apply_switch(&repo, operation)?;
@@ -2192,7 +2192,7 @@ fn switch(cli: &Cli, args: &SwitchArgs) -> io::Result<()> {
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn apply_switch(repo: &Repository, operation: uuid::Uuid) -> io::Result<()> {
     repo.apply_pending_switch(operation).map_err(|err| io::Error::new(
         err.kind(),
@@ -2200,7 +2200,7 @@ fn apply_switch(repo: &Repository, operation: uuid::Uuid) -> io::Result<()> {
     ))
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 fn apply_switch(_: &Repository, _: uuid::Uuid) -> io::Result<()> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
@@ -2208,13 +2208,13 @@ fn apply_switch(_: &Repository, _: uuid::Uuid) -> io::Result<()> {
     ))
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn clean_switch(cli: &Cli, repo: &Repository, operation: uuid::Uuid) -> io::Result<()> {
     repo.cleanup_completed_switch(operation)?;
     switch_action(cli, operation, "cleaned up")
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 fn clean_switch(_: &Cli, _: &Repository, _: uuid::Uuid) -> io::Result<()> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,

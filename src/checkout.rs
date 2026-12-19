@@ -11,16 +11,57 @@ use crate::{
     status::compare_file,
     transition::{Endpoint, Forward, Transition, between, roll_forward},
 };
+#[cfg(windows)]
+use cap_fs_ext::{FollowSymlinks, MetadataExt, OpenOptionsFollowExt};
+#[cfg(unix)]
+use cap_std::fs::{DirBuilderExt, MetadataExt};
 use cap_std::{
     ambient_authority,
-    fs::{Dir, DirBuilder, DirBuilderExt, MetadataExt, OpenOptions},
+    fs::{Dir, DirBuilder, OpenOptions},
 };
-use std::{io, os::unix::fs::PermissionsExt};
+use std::io;
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use uuid::Uuid;
 
 type FileState = (Mode, ObjectId);
 
 impl Repository {
+    #[cfg(windows)]
+    pub(crate) fn validate_windows_checkout(
+        &self,
+        plan: &crate::workspace::SwitchPlan,
+    ) -> io::Result<()> {
+        if plan.advances_branch() || plan.replay_source().is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "this advancing Windows worktree journal needs a supported executor",
+            ));
+        }
+        let root = Dir::open_ambient_dir(&self.info().root, ambient_authority())?;
+        let device = root.dir_metadata()?.dev();
+        let mut spelling = WindowsSpelling::new();
+        for (path, step) in &plan.changes {
+            let (old, new) = match *step {
+                Transition::Add { new } => (None, Some(new)),
+                Transition::Remove { old } => (Some(old), None),
+                Transition::Replace { old, new } => (Some(old), Some(new)),
+            };
+            if old
+                .into_iter()
+                .chain(new)
+                .any(|state| state.0 != Mode::File)
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "Windows writable checkout only supports ordinary regular files",
+                ));
+            }
+            windows_exact_path(&root, path, device, &mut spelling)?;
+        }
+        Ok(())
+    }
+
     /// Finish the exact planned operation. An unexpected working file stops
     /// recovery without discarding the journal or the operation's backups.
     pub fn apply_pending_switch(&self, operation: Uuid) -> io::Result<()> {
@@ -45,6 +86,9 @@ impl Repository {
             };
         };
         let plan = &pending.plan;
+        #[cfg(windows)]
+        self.validate_windows_checkout(plan)?;
+        #[cfg(unix)]
         if let Some(replay) = plan.replay_source() {
             self.verify_replay_intent(plan, replay)?;
         }
@@ -69,7 +113,9 @@ impl Repository {
         let metadata = open_parent(root.try_clone()?, ".ravel")?;
         let key = format!("switch-{operation}");
         if !pending.applying {
+            #[cfg_attr(not(unix), allow(unused_mut))]
             let mut builder = DirBuilder::new();
+            #[cfg(unix)]
             builder.mode(0o700);
             match metadata.create_dir_with(&key, &builder) {
                 Ok(()) => (),
@@ -271,7 +317,15 @@ impl Item {
         let mut reuse = false;
         if present(scratch, &self.partial)? {
             if matches_file(scratch, &self.partial, (mode, id))? {
-                scratch.open(&self.partial)?.into_std().sync_all()?;
+                let mut sync = OpenOptions::new();
+                #[cfg(unix)]
+                sync.read(true);
+                #[cfg(windows)]
+                sync.write(true).follow(FollowSymlinks::No);
+                scratch
+                    .open_with(&self.partial, &sync)?
+                    .into_std()
+                    .sync_all()?;
                 reuse = true;
             } else {
                 self.clear_partial(scratch)?;
@@ -286,12 +340,15 @@ impl Item {
                 .into_std();
             let write = (|| {
                 repo.pool().copy_blob(id, &mut file)?;
-                let perms = if mode == Mode::Executable {
-                    0o700
-                } else {
-                    0o600
-                };
-                file.set_permissions(std::fs::Permissions::from_mode(perms))?;
+                #[cfg(unix)]
+                {
+                    let perms = if mode == Mode::Executable {
+                        0o700
+                    } else {
+                        0o600
+                    };
+                    file.set_permissions(std::fs::Permissions::from_mode(perms))?;
+                }
                 file.sync_all()
             })();
             drop(file);
@@ -362,8 +419,19 @@ impl Item {
 }
 
 fn same_file(left: &Dir, from: &str, right: &Dir, to: &str) -> io::Result<bool> {
-    let l = left.symlink_metadata(from)?;
-    let r = right.symlink_metadata(to)?;
+    #[cfg(unix)]
+    let (l, r) = (left.symlink_metadata(from)?, right.symlink_metadata(to)?);
+    #[cfg(windows)]
+    let (l, r) = {
+        if !left.symlink_metadata(from)?.is_file() || !right.symlink_metadata(to)?.is_file() {
+            return Ok(false);
+        }
+        let mut options = OpenOptions::new();
+        options.read(true).follow(FollowSymlinks::No);
+        let l = left.open_with(from, &options)?.metadata()?;
+        let r = right.open_with(to, &options)?.metadata()?;
+        (l, r)
+    };
     Ok(l.is_file() && r.is_file() && l.dev() == r.dev() && l.ino() == r.ino())
 }
 
@@ -420,6 +488,80 @@ fn parent_of<'a>(
     Ok((Some(cursor), leaf))
 }
 
+#[cfg(windows)]
+struct WindowsSpelling {
+    directories:
+        std::collections::HashMap<(u64, u64), std::collections::HashSet<std::ffi::OsString>>,
+    remaining: usize,
+}
+
+#[cfg(windows)]
+impl WindowsSpelling {
+    fn new() -> Self {
+        Self {
+            directories: std::collections::HashMap::new(),
+            remaining: 1_000_000,
+        }
+    }
+}
+
+#[cfg(windows)]
+fn windows_exact_path(
+    root: &Dir,
+    path: &RepoPath,
+    device: u64,
+    spelling: &mut WindowsSpelling,
+) -> io::Result<()> {
+    use std::collections::hash_map::Entry;
+    let mut cursor = root.try_clone()?;
+    let mut parts = path.as_str().split('/').peekable();
+    while let Some(part) = parts.next() {
+        let meta = cursor.dir_metadata()?;
+        if meta.dev() != device {
+            return Err(invalid("switch crosses filesystem boundaries"));
+        }
+        let child = match cursor.symlink_metadata(part) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        let names = match spelling.directories.entry((meta.dev(), meta.ino())) {
+            Entry::Vacant(entry) => {
+                let mut entries = std::collections::HashSet::new();
+                for item in cursor.entries()? {
+                    if entries.len() >= 100_000 {
+                        return Err(invalid(
+                            "Windows checkout directory exceeds spelling check budget",
+                        ));
+                    }
+                    spelling.remaining = spelling.remaining.checked_sub(1).ok_or_else(|| {
+                        invalid("Windows checkout exceeds total spelling check budget")
+                    })?;
+                    entries.insert(item?.file_name());
+                }
+                entry.insert(entries)
+            }
+            Entry::Occupied(entry) => entry.into_mut(),
+        };
+        if !names.contains(std::ffi::OsStr::new(part)) {
+            return Err(invalid(
+                "Windows checkout path casing differs from the physical entry",
+            ));
+        }
+        if parts.peek().is_none() {
+            if child.permissions().readonly() {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "read-only Windows worktree file was left untouched",
+                ));
+            }
+            break;
+        }
+        cursor = open_directory(cursor, part)?;
+    }
+    Ok(())
+}
+
 fn remove_empty_scratch(metadata: &Dir, scratch: &Dir, key: &str) -> io::Result<()> {
     if scratch.entries()?.next().transpose()?.is_some() {
         return Err(invalid("unrecognized checkout files were retained"));
@@ -429,8 +571,16 @@ fn remove_empty_scratch(metadata: &Dir, scratch: &Dir, key: &str) -> io::Result<
     sync_dir(metadata)
 }
 
+#[cfg(unix)]
 fn sync_dir(dir: &Dir) -> io::Result<()> {
     dir.open(".")?.into_std().sync_all()
+}
+
+/// Directory-handle flushing is not portable on Windows. File payloads and
+/// the SQLite ref transaction are flushed; only process-cut recovery is claimed.
+#[cfg(windows)]
+fn sync_dir(_: &Dir) -> io::Result<()> {
+    Ok(())
 }
 
 fn invalid(message: &'static str) -> io::Error {
@@ -447,7 +597,7 @@ fn path_conflict(path: &RepoPath) -> io::Error {
     )
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::format::Identity;
@@ -1053,5 +1203,162 @@ mod tests {
             fs::read(root.join("keep")).unwrap(),
             b"unrelated local edits"
         );
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+    use crate::{
+        format::{Commit, Identity, Kind, MetadataObject, TreeEntry},
+        refs::BranchName,
+    };
+    use std::{fs, path::Path, process::Command};
+
+    fn who() -> Identity {
+        Identity {
+            name: b"Fixture".to_vec(),
+            email: b"fixture@example.test".to_vec(),
+            seconds: 65700,
+            offset_minutes: 0,
+        }
+    }
+
+    fn ordinary_commit(repo: &Repository, root: &Path, bytes: &[u8]) -> ObjectId {
+        fs::write(root.join("tracked"), bytes).unwrap();
+        repo.stage_files(vec!["tracked".parse().unwrap()]).unwrap();
+        repo.commit_staged(
+            &"main".parse().unwrap(),
+            who(),
+            b"native Windows fixture".to_vec(),
+        )
+        .unwrap()
+    }
+
+    fn fixture(root: &Path) -> (Repository, ObjectId, ObjectId, BranchName) {
+        let repo = Repository::initialize(root).unwrap();
+        let before = ordinary_commit(&repo, root, b"earlier exact bytes");
+        let after = ordinary_commit(&repo, root, b"later exact bytes");
+        let destination = "earlier".parse().unwrap();
+        repo.compare_and_set_branch(&destination, None, before)
+            .unwrap();
+        (repo, before, after, destination)
+    }
+
+    #[test]
+    fn native_windows_checkout_cut_child() {
+        let Some(root) = std::env::var_os("RAVEL_WINDOWS_SWITCH_CUT_ROOT") else {
+            return;
+        };
+        let operation = std::env::var("RAVEL_WINDOWS_SWITCH_CUT_OP")
+            .unwrap()
+            .parse()
+            .unwrap();
+        let phase = std::env::var("RAVEL_WINDOWS_SWITCH_CUT_PHASE").unwrap();
+        let repo = Repository::open(Path::new(&root)).unwrap();
+        repo.apply_switch_with(operation, |point, _| {
+            if point == phase {
+                std::process::exit(89);
+            }
+        })
+        .unwrap();
+        panic!("Windows checkout cut boundary not reached");
+    }
+
+    #[test]
+    fn windows_regular_switch_recovers_after_backup_install_and_ref_commit() {
+        for phase in ["stage-durable", "backup", "install", "after-commit"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let (repo, before, after, destination) = fixture(tmp.path());
+            let operation = repo.record_switch_intent(&destination).unwrap();
+            let cut = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "checkout::windows_tests::native_windows_checkout_cut_child",
+                ])
+                .env("RAVEL_WINDOWS_SWITCH_CUT_ROOT", tmp.path())
+                .env("RAVEL_WINDOWS_SWITCH_CUT_OP", operation.to_string())
+                .env("RAVEL_WINDOWS_SWITCH_CUT_PHASE", phase)
+                .status()
+                .unwrap();
+            assert_eq!(cut.code(), Some(89), "{phase}");
+            let fresh = Repository::open(tmp.path()).unwrap();
+            fresh.apply_pending_switch(operation).unwrap();
+            assert_eq!(fresh.current_branch().unwrap(), destination, "{phase}");
+            assert_eq!(fresh.read_branch(&destination).unwrap(), Some(before));
+            assert_eq!(
+                fresh.read_branch(&"main".parse().unwrap()).unwrap(),
+                Some(after)
+            );
+            assert_eq!(
+                fs::read(tmp.path().join("tracked")).unwrap(),
+                b"earlier exact bytes"
+            );
+            assert!(fresh.pending_switch().unwrap().is_none());
+            fresh.verify(true).unwrap();
+        }
+    }
+
+    #[test]
+    fn windows_checkout_refuses_alias_readonly_and_foreign_modes_before_journaling() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (repo, _, after, destination) = fixture(tmp.path());
+        let exact = tmp.path().join("tracked");
+        let renamed = tmp.path().join("renaming-intermediate");
+        let alias = tmp.path().join("Tracked");
+        fs::rename(&exact, &renamed).unwrap();
+        fs::rename(&renamed, &alias).unwrap();
+        let resolves_alias = exact.is_file();
+        let error = repo.record_switch_intent(&destination).unwrap_err();
+        if resolves_alias {
+            assert!(error.to_string().contains("casing"), "{error}");
+        }
+        assert!(repo.pending_switch().unwrap().is_none());
+        assert_eq!(fs::read(&alias).unwrap(), b"later exact bytes");
+        fs::rename(&alias, &renamed).unwrap();
+        fs::rename(&renamed, &exact).unwrap();
+        let original = fs::metadata(&exact).unwrap().permissions();
+        let mut readonly = original.clone();
+        readonly.set_readonly(true);
+        fs::set_permissions(&exact, readonly).unwrap();
+        let error = repo.record_switch_intent(&destination).unwrap_err();
+        fs::set_permissions(&exact, original).unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert!(repo.pending_switch().unwrap().is_none());
+
+        let current = repo.pool().get_metadata(after, Kind::Commit).unwrap();
+        let MetadataObject::Commit(c) = current else {
+            panic!("fixture missing commit");
+        };
+        let MetadataObject::Tree(tree) = repo.pool().get_metadata(c.root, Kind::Tree).unwrap()
+        else {
+            panic!("fixture missing tree");
+        };
+        let tree = repo
+            .pool()
+            .put_metadata(&MetadataObject::Tree(vec![TreeEntry {
+                name: b"tracked".to_vec(),
+                mode: Mode::Executable,
+                child: tree[0].child,
+            }]))
+            .unwrap();
+        let foreign = repo
+            .pool()
+            .put_metadata(&MetadataObject::Commit(Commit {
+                root: tree,
+                parents: vec![after],
+                author: who(),
+                committer: who(),
+                message: b"foreign executable".to_vec(),
+            }))
+            .unwrap();
+        let special = "foreign".parse().unwrap();
+        repo.compare_and_set_branch(&special, None, foreign)
+            .unwrap();
+        let error = repo.record_switch_intent(&special).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+        assert!(repo.pending_switch().unwrap().is_none());
+        assert_eq!(fs::read(exact).unwrap(), b"later exact bytes");
+        assert_eq!(repo.current_branch().unwrap().as_str(), "main");
     }
 }

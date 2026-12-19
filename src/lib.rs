@@ -88,7 +88,7 @@ pub mod verify;
 pub mod workspace;
 mod worktree_ignore;
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 mod checkout;
 
 pub mod text_diff;

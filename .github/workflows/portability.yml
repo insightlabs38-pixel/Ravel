@@ -1,41 +1,4 @@
-# Qualification point: exact Git export readiness, durable mode, and divergence comparison.
-# Qualification point: private Git import readiness and exact process cut.
-# Qualification point: composed Snapshot line provenance and nested help.
-# Qualification point: split CLI parser frames under the Windows main-stack limit.
-# Qualification point: compact pack v2 plus raw compatibility and process cut.
-# Qualification point: fresh restore-member directory barriers and process cut.
-# Qualification point: restore thin backups without staging a full archive.
-# Qualification point: direct thin Project backup and publication cut.
-# Qualification point: verified framed Blob copies on one handle.
-# Qualification point: reused Project restore metadata with exact readiness and pin validation.
-# Qualification point: deep diagnosis of every Project ref and shared closure.
-# Qualification point: exact composed Change Set review across manifest changes.
-# Qualification point: selected local Git import and disposable exact round-trip.
-# Qualification point: targeted Blob pack repair, footer recovery, and interruption retry.
-# Qualification point: reconstruct a named-ref Project archive from exact offline increments.
-# Qualification point: explicit multi-step offline stack resolution and transaction cut.
-# Qualification point: exact foreground Project CI watch on Unix.
-# Qualification point: verify exact multi-ref Project backup and branch names.
-# Qualification point: scoped OCI receipts remain portable outside Unix execution.
-# Qualification point: exact non-destructive Project Snapshot revert and fork refs.
-# Qualification point: shared portable replay receipt types and migration.
-# Qualification point: v15 exact resolved replay and repository schema readers.
-# Qualification point: guarded Run startup, exact retry and static header limits.
-# Qualification point: schema v14 edited merge resolutions with legacy choices.
-# Qualification point: retain common journal SQL imports for Windows.
-# Qualification point: portable CAS tree construction for offline stack replay.
-# Qualification point: completed clean replay, inactive stack replay, and sparse native paths.
-# Qualification point: native replay provenance migration and recoverable clean cherry-pick.
-# Qualification point: grouped safe export, sparse Project materialization, and backup verification.
-# Qualification point: coherent Project static rollout, CI bisect, and explicit pack CLI.
-# Qualification point: Project doctor, Snapshot release plans, and raw Blob packs.
-# Qualification point: shared pools and bounded duplicate-object staging.
-# Qualification point: portable Project Snapshot archives and restore.
-# Qualification point: pinned Project source through static deployment.
-# Qualification point: composed multi-repository Project workspaces.
-# Requalify explicit lock release in the concurrent subprocess fixture.
-# Requalify non-main imported HEAD on fresh runners.
-# Qualification point: standalone source snapshots and local Git exchange.
+# Cover platform-sensitive routes automatically and allow pinned manual milestones.
 name: Portability smoke
 on:
   push:
@@ -43,6 +6,8 @@ on:
     paths:
       - '.github/workflows/portability.yml'
       - 'src/local_project_remote.rs'
+      - 'src/checkout.rs'
+      - 'tests/checkout_portable.rs'
   workflow_dispatch:
 permissions:
   contents: read

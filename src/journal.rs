@@ -25,6 +25,8 @@ impl Repository {
     pub fn record_switch_intent(&self, destination: &BranchName) -> io::Result<Uuid> {
         let _worktree = self.lock_worktree(true)?;
         let plan = self.prepare_switch(destination)?;
+        #[cfg(windows)]
+        self.validate_windows_checkout(&plan)?;
         if plan.changes.is_empty() {
             return invalid("no file changes; use the metadata-only switch");
         }
@@ -251,7 +253,7 @@ impl Repository {
     /// Discard an intent only if filesystem application has not begun.
     pub fn cancel_prepared_switch(&self, operation: Uuid) -> io::Result<bool> {
         let _worktree = self.lock_worktree(true)?;
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         {
             let Some(pending) = self
                 .pending_switch()?
@@ -528,7 +530,7 @@ fn record_completion(
     Ok(())
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(crate) fn begin_apply(repo: &Repository, pending: &PendingSwitch) -> io::Result<()> {
     let mut db = database(&repo.info().root.join(".ravel"), false)?;
     let tx = db
@@ -556,7 +558,7 @@ pub(crate) fn begin_apply(repo: &Repository, pending: &PendingSwitch) -> io::Res
     tx.commit().map_err(sql_error)
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(crate) fn finish_apply(repo: &Repository, pending: &PendingSwitch) -> io::Result<()> {
     let mut db = database(&repo.info().root.join(".ravel"), false)?;
     let tx = db
@@ -594,7 +596,7 @@ pub(crate) fn finish_apply(repo: &Repository, pending: &PendingSwitch) -> io::Re
     tx.commit().map_err(sql_error)
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(crate) fn switch_completed(repo: &Repository, operation: Uuid) -> io::Result<bool> {
     let c = database(&repo.info().root.join(".ravel"), false)?;
     if schema(&c)? < 6 {
@@ -608,7 +610,7 @@ pub(crate) fn switch_completed(repo: &Repository, operation: Uuid) -> io::Result
     .map_err(sql_error)
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(crate) fn cleanup_tips(
     repo: &Repository,
     operation: Uuid,
@@ -628,7 +630,7 @@ pub(crate) fn cleanup_tips(
     .transpose()
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(crate) fn finish_cleanup(repo: &Repository, operation: Uuid) -> io::Result<()> {
     let c = database(&repo.info().root.join(".ravel"), false)?;
     c.execute(
