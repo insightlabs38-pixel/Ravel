@@ -218,7 +218,14 @@ fn watch_follows_exact_ref_reuses_only_its_receipt_and_serves_after_failed_build
     served("first page");
 
     let failed = fx.publish("", PIPE);
-    let failure = event();
+    // Shorter than the fallback reconciliation interval; this requires
+    // the publication wake path rather than a routine timeout poll.
+    let failure = serde_json::from_str::<Value>(
+        &rx.recv_timeout(Duration::from_secs(5))
+            .expect("watched publication did not wake"),
+    )
+    .unwrap()["watch"]
+        .clone();
     assert_eq!(failure["receipt"]["history"], failed);
     assert_eq!(failure["receipt"]["state"], "failed");
     assert_eq!(

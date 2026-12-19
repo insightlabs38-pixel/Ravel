@@ -470,8 +470,14 @@ pub(super) fn run(cli: &crate::Cli, c: &PipelineCommand) -> io::Result<()> {
                     docker: *docker,
                 },
             )?;
+            let wake = if *once {
+                None
+            } else {
+                Some(watch.listen_for_ref_updates()?)
+            };
             let mut recovered = None;
             loop {
+                let epoch = wake.as_ref().map(|wake| wake.epoch()).transpose()?;
                 if let Some(event) = watch.step()? {
                     use ravel::project_watch::WatchEvent;
                     let event = match event {
@@ -538,8 +544,8 @@ pub(super) fn run(cli: &crate::Cli, c: &PipelineCommand) -> io::Result<()> {
                         }
                     }
                 }
-                if !once {
-                    std::thread::sleep(std::time::Duration::from_millis(500));
+                if let (Some(wake), Some(epoch)) = (&wake, epoch) {
+                    wake.wait_after(epoch)?;
                 }
             }
         }

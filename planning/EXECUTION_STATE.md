@@ -8,7 +8,7 @@
 
 ## Proven workflow
 
-1. Native repository: stage, build canonical objects, branch/switch, commit, diff, merge, replay with recorded resolutions, operation history/undo, verify, and immutable history/blame. Writable worktree operations are qualified on Unix; the Windows matrix is not a claim of writable checkout/replay.
+1. Native repository: stage, build canonical objects, branch/switch, commit, diff, merge, replay with recorded resolutions, operation history/undo, verify, and immutable history/blame. Ordinary journaled switch now writes and recovers on Windows; merge/replay still have separate platform gates.
 2. Model C: independent repositories and Project manifests, stable Changes, frozen proposals, Change Sets and exact published Snapshot pins. Prepare/resume validates durable repository receipts and refuses stale publication. Reviews and line provenance operate on immutable snapshots, including multiple pools.
 3. Snapshot → protected CI → verified artifacts → immutable deployment. A real local watch creates an exact Run once. An unchanged component stays pinned; failure/rollback keeps prior healthy content. Static hosting requires no Docker. Optional OCI/provider capabilities have separate gates and trust boundaries.
 4. Exchange and recovery: local SHA-1 Git import/export/check/divergence; deterministic native bundles, local filesystem transfers, raw/optional compact Blob packs, exact named-ref Project backup/change-only increments and offline restoration. Optional S3 uses explicit endpoint and conditional publication. No implicit network or hash-algorithm conversion in ordinary native operations.
@@ -19,6 +19,7 @@
 - `0b4d8ae`: clean Linux all-feature gate **242 passed, 0 failures, 40 dedicated/measurement ignores**; strict lint and formatting; 1 MiB CLI smoke; integrated two-repository protected CI/watch, static rollout, and offline thin restore.
 - `0b4d8ae` hosted default CI run 50452092798 passed. Hosted four-platform portability run 50452092821 passed. `fb8952b` default, S3 and all four platform jobs passed independently. Keep older runs.
 - `00a046c`: clean Linux all-feature gate **255 passed, 0 failures, 40 dedicated/measurement ignores**, strict lint, formatting, and the fully integrated workflow including reused Project remote objects.
+- `9777096`: all four hosted platform jobs passed (50454407081). The native Windows job actually exercised ordinary add/replace/remove and dirty refusal, four process-exit recovery points, and alias/readonly/foreign-mode refusal. This is not a power-loss or Windows merge/replay claim.
 - H12 Git durability: on Linux/macOS final bare export appears by no-replace move; compatibility fallback refuses incomplete markers within Ravel. An explicit durability mode flushes payloads and is slower; the ordinary path is not sold as power-loss proof. Separate proof covers process cuts, late collisions, and exact Git refs/HEAD/fsck. See [Git exchange](subsystems/exchange/GIT_EXCHANGE.md).
 
 ## Next actions
@@ -26,5 +27,6 @@
 - Standalone filesystem remotes now copy verified native objects directly. The final four-pair ext4 run cut the 1,024-file clone 2.98→1.74 s and the 48 MiB clone 459→205 ms; every receipt matched and both cut/retry paths passed. See [local remote](subsystems/exchange/LOCAL_REMOTE.md).
 - Filesystem Project remotes now publish exact named refs from a verified object bank, reusing shared component/generation payloads. Both ext4 physical holds reduced update time and allocation; disjoint initial ingest was slower. The old full-archive local ref migrates at the same Snapshot. Offline bundle and S3 formats remain unchanged. Next: native Windows checkout/recovery, then deeper original queue work.
 - Retain rejected experiments in [the canonical engineering backlog](backlog/IDEAS.md). Do not enable live packed-only refs, pool reclamation, or sharded Project remote increments before authority, recovery and holdout evidence.
+- Continuous Project CI watch now wakes on exact local ref publication and reconciles missed hints from a durable coalesced epoch. One-shot, authorization and immutable Run semantics stay intact. Deployment lifecycle event consolidation and multi-task isolation/cache remain active design gaps.
 - Keep the release candidate tied to an exact tested commit. Full end-to-end gate: `bash scripts/qualify-local.sh --full`. Packaged binary validation: `bash scripts/package-local.sh REV NEW_ARCHIVE.tar.gz full`. Provider-specific tests and physical holdouts are separate.
 - Prior development decisions and measurements remain in earlier commits of this file and the linked per-subsystem notes. This checkpoint is for restart, not a replacement for exact history.

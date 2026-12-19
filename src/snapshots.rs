@@ -337,6 +337,8 @@ impl Project {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql_error)?;
         let selected = resolve_snapshot(&tx, from)?;
+        #[cfg(unix)]
+        crate::project_events::ensure_outbox(&tx)?;
         if tx
             .execute(
                 "INSERT INTO snapshot_refs(name,id) VALUES(?1,?2) ON CONFLICT(name) DO NOTHING",
@@ -351,6 +353,8 @@ impl Project {
             ));
         }
         tx.commit().map_err(sql_error)?;
+        #[cfg(unix)]
+        crate::project_events::notify(&c, name);
         Ok(selected.id)
     }
 
@@ -764,6 +768,8 @@ impl Project {
         cut("before-publication", 0);
         tx.commit().map_err(sql_error)?;
         cut("after-publication", 0);
+        #[cfg(unix)]
+        crate::project_events::notify(&db, &intent.reference);
         Ok(intent.snapshot)
     }
 
@@ -1133,6 +1139,8 @@ fn publish(c: &Connection, intent: &SnapshotIntent) -> io::Result<()> {
     if read_snapshot(c, snapshot.id)?.as_ref() != Some(snapshot) {
         return Err(invalid("published Snapshot pins do not match"));
     }
+    #[cfg(unix)]
+    crate::project_events::ensure_outbox(c)?;
     c.execute("INSERT INTO snapshot_refs(name,id) VALUES(?1,?2) ON CONFLICT(name) DO UPDATE SET id=excluded.id",
         params![intent.reference.as_str(),&snapshot.id.0[..]]).map_err(sql_error)?;
     if c.execute(

@@ -20,6 +20,8 @@ use serde::Serialize;
 use std::{fs::File, io};
 use uuid::Uuid;
 
+pub use crate::project_events::RefWake;
+
 pub struct WatchSpec {
     pub reference: BranchName,
     pub component: String,
@@ -134,6 +136,10 @@ impl<'a> ProjectWatch<'a> {
             recover,
             _owner: lock,
         })
+    }
+
+    pub fn listen_for_ref_updates(&self) -> io::Result<RefWake<'a>> {
+        RefWake::open(self.project, &self.spec.reference)
     }
 
     fn claimed_run(&self, history: ObjectId) -> io::Result<Option<RunReceipt>> {
