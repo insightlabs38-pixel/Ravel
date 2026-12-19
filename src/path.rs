@@ -90,6 +90,76 @@ impl RepoPath {
 /// Conservative portable comparison used before physical publication. The
 /// filesystem's no-clobber operation remains the final authority.
 pub(crate) fn portable_spelling(value: &str) -> String {
+    if value.is_ascii() {
+        return value.to_ascii_lowercase();
+    }
+    unicode_spelling(value)
+}
+
+fn unicode_spelling(value: &str) -> String {
     use unicode_normalization::UnicodeNormalization;
     value.nfd().flat_map(char::to_lowercase).nfd().collect()
+}
+
+#[cfg(test)]
+mod spelling_tests {
+    use super::*;
+    use std::{hint::black_box, time::Instant};
+
+    #[test]
+    fn ascii_shortcut_agrees_with_unicode_policy_for_every_byte_and_path_shape() {
+        for byte in 0..=127u8 {
+            let raw = format!("AbC/{}{}-File", byte as char, (127 - byte) as char);
+            assert_eq!(portable_spelling(&raw), unicode_spelling(&raw));
+        }
+        for raw in [
+            "",
+            "à/A",
+            "A\u{300}/a",
+            "İ/Σ/ß",
+            "cafe\u{301}/FILE",
+            "가/가",
+            "work/🦀/Main",
+        ] {
+            assert_eq!(portable_spelling(raw), unicode_spelling(raw));
+        }
+    }
+
+    #[test]
+    #[ignore = "portable spelling primitive benchmark"]
+    fn portable_spelling_comparison() {
+        for unicode_rate in [0, 5, 100] {
+            let names: Vec<_> = (0..32_768)
+                .map(|n| {
+                    format!(
+                        "Project-{}/Source/FILE-{n:06}{}",
+                        n / 128,
+                        if n % 100 < unicode_rate { "-Café" } else { "" }
+                    )
+                })
+                .collect();
+            let expected: Vec<_> = names.iter().map(|s| unicode_spelling(s)).collect();
+            for r in 0..8 {
+                let measure = |operation: fn(&str) -> String| {
+                    let t = Instant::now();
+                    let proposed = black_box(
+                        names
+                            .iter()
+                            .map(|s| operation(black_box(s)))
+                            .collect::<Vec<_>>(),
+                    );
+                    let us = t.elapsed().as_micros();
+                    assert_eq!(proposed, expected);
+                    us
+                };
+                let (a, b) = if r % 2 == 0 {
+                    (measure(unicode_spelling), measure(portable_spelling))
+                } else {
+                    let b = measure(portable_spelling);
+                    (measure(unicode_spelling), b)
+                };
+                println!("{unicode_rate},{r},{},{a},{b}", names.len());
+            }
+        }
+    }
 }
