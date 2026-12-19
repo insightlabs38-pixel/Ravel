@@ -97,3 +97,42 @@ fn unavailable_or_replaced_shared_pool_never_falls_back_to_private_storage() {
     fs::rename(away, pool_root).unwrap();
     assert_eq!(Repository::open(&repo).unwrap().info().pool_id, pool.id());
 }
+
+#[test]
+fn shared_pool_audit_observes_staged_roots_and_never_suggests_deletion_when_members_are_missing() {
+    let t = tempfile::tempdir().unwrap();
+    let pool = SharedPool::initialize(&t.path().join("pool")).unwrap();
+    let a = folder(t.path(), "one");
+    let b = folder(t.path(), "two");
+    let one = Repository::initialize_shared(&a, &pool).unwrap();
+    Repository::initialize_shared(&b, &pool).unwrap();
+    fs::write(a.join("stage"), b"retained").unwrap();
+    one.stage_files(vec!["stage".parse().unwrap()]).unwrap();
+    let orphan = one.pool().put_blob(&b"unobserved"[..], 10).unwrap();
+    let before = pool.audit(true).unwrap();
+    assert_eq!(before.registered, 2);
+    assert_eq!(before.observed, 2);
+    assert_eq!(before.retained_objects_observed, 1);
+    assert_eq!(before.physical_objects, 2);
+    assert_eq!(before.object_file_bytes, 24 + 8 + 24 + 10);
+    assert_eq!(before.objects_unseen_in_observed_roots, Some(1));
+
+    let output = Command::new(env!("CARGO_BIN_EXE_ravel"))
+        .args(["--json", "pool", "audit"])
+        .arg(pool.root())
+        .arg("--deep")
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let status: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(status["advisory"], true);
+    assert_eq!(status["audit"]["retained_objects_observed"], 1);
+
+    fs::rename(&b, t.path().join("moved")).unwrap();
+    let degraded = pool.audit(true).unwrap();
+    assert_eq!(degraded.observed, 1);
+    assert_eq!(degraded.unverified_repositories.len(), 1);
+    assert!(degraded.objects_unseen_in_observed_roots.is_none());
+    assert_eq!(degraded.physical_objects, 2);
+    one.pool().verify_blob(orphan).unwrap();
+}

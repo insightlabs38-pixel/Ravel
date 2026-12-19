@@ -46,6 +46,20 @@ pub struct Verification {
 
 impl Repository {
     pub fn verify(&self, deep: bool) -> io::Result<Verification> {
+        self.verify_marked(deep, None)
+    }
+
+    pub(crate) fn retained_object_ids(&self, deep: bool) -> io::Result<HashSet<ObjectId>> {
+        let mut ids = HashSet::new();
+        self.verify_marked(deep, Some(&mut ids))?;
+        Ok(ids)
+    }
+
+    fn verify_marked(
+        &self,
+        deep: bool,
+        marks: Option<&mut HashSet<ObjectId>>,
+    ) -> io::Result<Verification> {
         let mut db = database(&self.info().root.join(".ravel"), false)?;
         let tx = db.transaction().map_err(sql_error)?;
         {
@@ -264,7 +278,7 @@ impl Repository {
         let retained_roots = roots.len() - before_retention;
         let mut roots: Vec<_> = roots.into_iter().collect();
         roots.sort_unstable_by_key(|(kind, id)| (*kind as u8, *id));
-        let objects = walk(self, roots, deep)?;
+        let objects = walk_marked(self, roots, deep, marks)?;
         Ok(Verification {
             deep,
             active_branch: branch.as_str().to_owned(),
@@ -294,6 +308,15 @@ pub(crate) fn walk(
     roots: Vec<(Kind, ObjectId)>,
     deep: bool,
 ) -> io::Result<VerifiedObjects> {
+    walk_marked(repo, roots, deep, None)
+}
+
+fn walk_marked(
+    repo: &Repository,
+    roots: Vec<(Kind, ObjectId)>,
+    deep: bool,
+    mut marks: Option<&mut HashSet<ObjectId>>,
+) -> io::Result<VerifiedObjects> {
     let mut pending: Vec<_> = roots.into_iter().map(|(kind, id)| (kind, id, 0)).collect();
     let mut trees = HashMap::new();
     let mut seen = HashSet::new();
@@ -318,6 +341,9 @@ pub(crate) fn walk(
         work += 1;
         if work > OBJECT_BUDGET || pending.len() > OBJECT_BUDGET {
             return Err(invalid("object verification exceeds work budget"));
+        }
+        if let Some(marks) = marks.as_deref_mut() {
+            marks.insert(id);
         }
         if kind == Kind::Blob {
             if deep {

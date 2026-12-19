@@ -2,12 +2,14 @@
 //! enrollment. The registry is not yet a garbage-collection authority.
 use crate::{
     io::{publish_new, read_bounded},
+    object::ObjectId,
     pool::LoosePool,
-    repository::{database, read_pool_id, sql_error},
+    repository::{Repository, database, read_pool_id, sql_error},
 };
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::HashSet,
     fs::{self, File},
     io,
     path::{Path, PathBuf},
@@ -26,6 +28,20 @@ pub struct SharedPool {
 pub struct PoolMember {
     pub repository: Uuid,
     pub root: PathBuf,
+}
+#[derive(Debug, Serialize)]
+pub struct PoolAudit {
+    pub pool: Uuid,
+    pub deep: bool,
+    pub registered: usize,
+    pub observed: usize,
+    pub unverified_repositories: Vec<Uuid>,
+    pub physical_objects: usize,
+    pub object_file_bytes: u64,
+    pub allocated_object_bytes: Option<u64>,
+    pub unexpected_entries: usize,
+    pub retained_objects_observed: usize,
+    pub objects_unseen_in_observed_roots: Option<usize>,
 }
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -102,21 +118,139 @@ impl SharedPool {
     pub fn members(&self) -> io::Result<Vec<PoolMember>> {
         let c = database(&self.root, false)?;
         let mut query = c
-            .prepare("SELECT repository,root FROM members ORDER BY repository")
+            .prepare("SELECT repository,root FROM members ORDER BY repository LIMIT 4097")
             .map_err(sql_error)?;
-        query
+        let members = query
             .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
             .map_err(sql_error)?
             .map(|row| {
                 let (id, path) = row.map_err(sql_error)?;
                 let repository = Uuid::parse_str(&id).map_err(io::Error::other)?;
                 let root = PathBuf::from(path);
-                if repository.is_nil() || repository.to_string() != id || !root.is_absolute() {
+                if repository.get_version_num() != 4
+                    || repository.to_string() != id
+                    || !root.is_absolute()
+                {
                     return Err(invalid("invalid shared pool member record"));
                 }
                 Ok(PoolMember { repository, root })
             })
-            .collect()
+            .collect::<io::Result<Vec<_>>>()?;
+        if members.len() > 4096 {
+            return Err(invalid("shared pool enrollment display exceeds its bound"));
+        }
+        Ok(members)
+    }
+
+    /// Advisory inventory. Per-repository read transactions are coherent,
+    /// but they do not freeze other participants or writers across the pool.
+    pub fn audit(&self, deep: bool) -> io::Result<PoolAudit> {
+        const LIMIT: usize = 1_000_000;
+        let members = self.members()?;
+        let mut retained = HashSet::new();
+        let mut uncertain = Vec::new();
+        for member in &members {
+            let result = Repository::open(&member.root).and_then(|repo| {
+                if repo.info().id != member.repository || repo.info().pool_id != self.id {
+                    return Err(invalid(
+                        "shared pool observation found a different repository",
+                    ));
+                }
+                repo.retained_object_ids(deep)
+            });
+            match result {
+                Ok(ids) => {
+                    retained.extend(ids);
+                    if retained.len() > LIMIT {
+                        return Err(invalid("shared pool root union exceeds its budget"));
+                    }
+                }
+                Err(_) => uncertain.push(member.repository),
+            }
+        }
+        let mut physical_objects = 0usize;
+        let mut retained_present = 0usize;
+        let mut file_bytes = 0u64;
+        #[cfg(unix)]
+        let mut allocated = Some(0u64);
+        #[cfg(not(unix))]
+        let allocated = None;
+        let mut unexpected = 0usize;
+        let mut examined = 0usize;
+        let objects = self.root.join("objects");
+        if !fs::symlink_metadata(&objects)?.is_dir() {
+            return Err(invalid("shared pool objects are not an ordinary directory"));
+        }
+        for shard in fs::read_dir(objects)? {
+            let shard = shard?;
+            examined += 1;
+            if examined > LIMIT {
+                return Err(invalid("shared pool inventory exceeds its budget"));
+            }
+            let prefix = shard.file_name();
+            let Some(prefix) = prefix
+                .to_str()
+                .filter(|name| name.len() == 2 && is_hex(name))
+            else {
+                unexpected += 1;
+                continue;
+            };
+            if !shard.file_type()?.is_dir() {
+                unexpected += 1;
+                continue;
+            }
+            for entry in fs::read_dir(shard.path())? {
+                let entry = entry?;
+                examined += 1;
+                if examined > LIMIT {
+                    return Err(invalid("shared pool inventory exceeds its budget"));
+                }
+                let suffix = entry.file_name();
+                let id: Option<ObjectId> = suffix
+                    .to_str()
+                    .filter(|name| name.len() == 62 && is_hex(name))
+                    .and_then(|name| format!("{prefix}{name}").parse().ok());
+                let meta = entry.metadata()?;
+                if !meta.is_file() || id.is_none() {
+                    unexpected += 1;
+                    continue;
+                }
+                physical_objects += 1;
+                if id.is_some_and(|id| retained.contains(&id)) {
+                    retained_present += 1;
+                }
+                file_bytes = file_bytes
+                    .checked_add(meta.len())
+                    .ok_or_else(|| invalid("shared pool byte total overflow"))?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    allocated = allocated.and_then(|bytes| {
+                        meta.blocks()
+                            .checked_mul(512)
+                            .and_then(|n| bytes.checked_add(n))
+                    });
+                }
+            }
+        }
+        let all_observed = uncertain.is_empty()
+            && !members.is_empty()
+            && unexpected == 0
+            && retained_present == retained.len();
+        Ok(PoolAudit {
+            pool: self.id,
+            deep,
+            registered: members.len(),
+            observed: members.len() - uncertain.len(),
+            unverified_repositories: uncertain,
+            physical_objects,
+            object_file_bytes: file_bytes,
+            allocated_object_bytes: allocated,
+            unexpected_entries: unexpected,
+            retained_objects_observed: retained_present,
+            objects_unseen_in_observed_roots: all_observed
+                .then_some(physical_objects - retained_present),
+        })
     }
 
     pub(crate) fn objects(&self) -> io::Result<LoosePool> {
@@ -186,6 +320,10 @@ impl SharedPool {
         }
         Ok(())
     }
+}
+fn is_hex(s: &str) -> bool {
+    s.bytes()
+        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 fn require_member(c: &rusqlite::Connection, repository: Uuid, root: &str) -> io::Result<()> {
     let stored: Option<String> = c

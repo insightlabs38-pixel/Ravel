@@ -12,11 +12,36 @@ pub(super) enum PoolCommand {
     Init { path: PathBuf },
     /// List repository enrollments without changing any objects or refs.
     Status { path: PathBuf },
+    /// Inspect physical storage and observed roots, without reclaiming objects.
+    Audit {
+        path: PathBuf,
+        #[arg(long)]
+        deep: bool,
+    },
 }
 pub(super) fn run(cli: &crate::Cli, command: &PoolCommand) -> io::Result<()> {
+    if let PoolCommand::Audit { path, deep } = command {
+        let audit = SharedPool::open(path)?.audit(*deep)?;
+        let mut out = io::stdout().lock();
+        if cli.json {
+            return writeln!(out, "{}", json!({"schema":1,"advisory":true,"audit":audit}));
+        }
+        writeln!(
+            out,
+            "Shared pool {}: {} physical objects, {} stored bytes",
+            audit.pool, audit.physical_objects, audit.object_file_bytes
+        )?;
+        writeln!(
+            out,
+            "Observed {} of {} repositories, {} retained objects",
+            audit.observed, audit.registered, audit.retained_objects_observed
+        )?;
+        return writeln!(out, "Advisory only. No objects were removed.");
+    }
     let pool = match command {
         PoolCommand::Init { path } => SharedPool::initialize(path)?,
         PoolCommand::Status { path } => SharedPool::open(path)?,
+        PoolCommand::Audit { .. } => unreachable!(),
     };
     let members = pool.members()?;
     let mut out = io::stdout().lock();
