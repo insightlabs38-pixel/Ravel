@@ -177,11 +177,12 @@ enum LocalCommand {
         #[command(flatten)]
         keyed_array: JsonArrayArgs,
     },
-    /// List branches, or create a branch from an existing committed tip.
+    /// List branches, or create a branch at an exact revision without switching.
     Branch {
         name: Option<ravel::refs::BranchName>,
-        #[arg(long)]
-        from: Option<ravel::refs::BranchName>,
+        /// An existing branch, tag:NAME, commit:FULL_ID, or @ for the current tip.
+        #[arg(long, value_parser = parse_branch_source)]
+        from: Option<ravel::selector::Revision>,
     },
     /// Rename a committed branch under an exact-tip guard, without moving working files.
     BranchRename {
@@ -190,7 +191,7 @@ enum LocalCommand {
         #[arg(long)]
         expect: ravel::object::ObjectId,
     },
-    /// List or create immutable tags. Use tag:NAME to select one.
+    /// List, inspect or create immutable tags. Use tag:NAME to select a revision.
     Tag(TagArgs),
     /// Inspect a verified commit or tag and optionally summarize its changes.
     Show {
@@ -438,8 +439,17 @@ enum OpCommand {
 
 #[derive(Args)]
 struct TagArgs {
-    /// Omit to list tags.
+    /// Omit to list tags instead of creating one.
     name: Option<ravel::tags::TagName>,
+    /// Inspect one verified tag without creating or moving it.
+    #[arg(long, conflicts_with_all = ["name", "limit", "after"])]
+    show: Option<ravel::tags::TagName>,
+    /// Return a page of up to 1000 tags in exact name order.
+    #[arg(long, conflicts_with = "name", value_parser = clap::value_parser!(u16).range(1..=1000))]
+    limit: Option<u16>,
+    /// Start strictly after this name, even if it does not exist.
+    #[arg(long, requires = "limit")]
+    after: Option<ravel::tags::TagName>,
     #[arg(long, requires = "name")]
     target: Option<ravel::selector::Revision>,
     /// Create an annotated tag instead of a lightweight tag.
@@ -1125,7 +1135,9 @@ fn commit(cli: &Cli, message: &str, name: Option<&str>, email: Option<&str>) -> 
 fn tag(cli: &Cli, args: &TagArgs) -> io::Result<()> {
     let repo = repository_at(cli)?;
     let mut out = io::stdout().lock();
-    let tags = if let Some(name) = &args.name {
+    let (tags, next_after) = if let Some(name) = &args.show {
+        (vec![repo.tag(name)?], None)
+    } else if let Some(name) = &args.name {
         let target = repo
             .inspect_revision(
                 args.target
@@ -1143,13 +1155,20 @@ fn tag(cli: &Cli, args: &TagArgs) -> io::Result<()> {
                 ))
             })
             .transpose()?;
-        vec![repo.create_tag(name, target, annotated)?]
+        (vec![repo.create_tag(name, target, annotated)?], None)
+    } else if let Some(limit) = args.limit {
+        let page = repo.tag_page(args.after.as_ref(), limit)?;
+        (page.tags, page.next_after)
     } else {
-        repo.tags()?
+        (repo.tags()?, None)
     };
     if cli.json {
         let rows: Vec<_> = tags.iter().map(tag_json).collect();
-        writeln!(out, "{}", json!({"schema":1,"tags":rows}))
+        let mut result = json!({"schema":1,"tags":rows});
+        if args.limit.is_some() {
+            result["next_after"] = json!(next_after.as_ref().map(ravel::tags::TagName::as_str));
+        }
+        writeln!(out, "{result}")
     } else {
         for tag in tags {
             let category = if tag.annotation.is_some() {
@@ -1158,6 +1177,27 @@ fn tag(cli: &Cli, args: &TagArgs) -> io::Result<()> {
                 "lightweight"
             };
             writeln!(out, "{} -> {} ({category})", tag.name.as_str(), tag.target)?;
+            if args.show.is_some() {
+                writeln!(out, "Object: {}", tag.id)?;
+                if let Some(annotation) = &tag.annotation {
+                    writeln!(
+                        out,
+                        "Tagger: {} <{}>\n",
+                        String::from_utf8_lossy(&annotation.tagger.name).escape_debug(),
+                        String::from_utf8_lossy(&annotation.tagger.email).escape_debug(),
+                    )?;
+                    for line in String::from_utf8_lossy(&annotation.message).lines() {
+                        writeln!(out, "{}", line.escape_debug())?;
+                    }
+                }
+            }
+        }
+        if let (Some(limit), Some(next)) = (args.limit, next_after) {
+            writeln!(
+                out,
+                "Next page: tag --limit {limit} --after={}",
+                next.as_str()
+            )?;
         }
         Ok(())
     }
@@ -2415,20 +2455,36 @@ fn unstage(cli: &Cli, paths: Vec<ravel::path::RepoPath>) -> io::Result<()> {
     }
 }
 
+fn parse_branch_source(value: &str) -> io::Result<ravel::selector::Revision> {
+    // Historically a bare value here was always a branch, even if all
+    // 64 characters are hex. Commit selectors are explicit in this command.
+    match value.parse::<ravel::refs::BranchName>() {
+        Ok(name) => Ok(ravel::selector::Revision::Branch(name)),
+        Err(_) => value.parse(),
+    }
+}
+
 fn branch(
     cli: &Cli,
     name: Option<&ravel::refs::BranchName>,
-    from: Option<&ravel::refs::BranchName>,
+    from: Option<&ravel::selector::Revision>,
 ) -> io::Result<()> {
     use ravel::refs::RefUpdate;
     let repo = repository_at(cli)?;
     let default = repo.current_branch()?;
     let mut out = io::stdout().lock();
     if let Some(name) = name {
-        let source = from.unwrap_or(&default);
-        let id = repo.read_branch(source)?.ok_or_else(|| {
-            io::Error::new(io::ErrorKind::NotFound, "source branch has no commits")
-        })?;
+        use ravel::selector::Revision;
+        let branch_tip = |source| {
+            repo.read_branch(source)?.ok_or_else(|| {
+                io::Error::new(io::ErrorKind::NotFound, "source branch has no commits")
+            })
+        };
+        let id = match from {
+            None | Some(Revision::Current) => branch_tip(&default)?,
+            Some(Revision::Branch(source)) => branch_tip(source)?,
+            Some(revision) => repo.inspect_revision(revision)?.id,
+        };
         if repo.compare_and_set_branch(name, None, id)? != RefUpdate::Applied {
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,

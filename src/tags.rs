@@ -35,6 +35,11 @@ pub struct TagRef {
     pub annotation: Option<Tag>,
 }
 
+pub struct TagPage {
+    pub tags: Vec<TagRef>,
+    pub next_after: Option<TagName>,
+}
+
 impl Repository {
     pub fn create_tag(
         &self,
@@ -100,20 +105,62 @@ impl Repository {
         })
     }
 
-    pub fn tags(&self) -> io::Result<Vec<TagRef>> {
+    pub fn tag(&self, name: &TagName) -> io::Result<TagRef> {
         let c = database(&self.info().root.join(".ravel"), false)?;
-        let mut query = c
-            .prepare("SELECT name,object_id FROM refs WHERE namespace='tag' ORDER BY name")
-            .map_err(sql_error)?;
-        let mut rows = query.query([]).map_err(sql_error)?;
-        let mut result = Vec::new();
+        read_tag(self, &c, name)
+    }
+
+    pub fn tags(&self) -> io::Result<Vec<TagRef>> {
+        Ok(self.read_tag_listing(None, None)?.tags)
+    }
+
+    /// A bounded view, ordered by the exact (case-sensitive) native ref name.
+    /// Each page observes current refs; it does not pin a multi-page snapshot.
+    pub fn tag_page(&self, after: Option<&TagName>, limit: u16) -> io::Result<TagPage> {
+        if !(1..=1000).contains(&limit) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "tag page limit must be between 1 and 1000",
+            ));
+        }
+        self.read_tag_listing(after, Some(usize::from(limit)))
+    }
+
+    fn read_tag_listing(
+        &self,
+        after: Option<&TagName>,
+        limit: Option<usize>,
+    ) -> io::Result<TagPage> {
+        const MAX_TAGS: usize = 100_000;
+        const MAX_ANNOTATIONS: usize = 32 << 20;
+        let cap = limit.unwrap_or(MAX_TAGS);
+        let c = database(&self.info().root.join(".ravel"), false)?;
+        // Seek on the existing (namespace,name) key for subsequent pages.
+        // Do not filter out malformed names on the initial or full listing.
+        let sql = if after.is_some() {
+            "SELECT name,object_id FROM refs WHERE namespace='tag' AND name>?1 ORDER BY name LIMIT ?2"
+        } else {
+            "SELECT name,object_id FROM refs WHERE namespace='tag' ORDER BY name LIMIT ?1"
+        };
+        let mut query = c.prepare(sql).map_err(sql_error)?;
+        let mut rows = match after {
+            Some(name) => query.query(params![name.as_str(), cap + 1]),
+            None => query.query([cap + 1]),
+        }
+        .map_err(sql_error)?;
+        let mut tags: Vec<TagRef> = Vec::new();
         let mut annotation_bytes = 0;
+        let mut next_after = None;
         while let Some(row) = rows.next().map_err(sql_error)? {
-            if result.len() >= 100_000 {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "tag list exceeds output limit",
-                ));
+            if tags.len() == cap {
+                if limit.is_none() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "tag list exceeds output limit; use --limit",
+                    ));
+                }
+                next_after = tags.last().map(|tag| tag.name.clone());
+                break;
             }
             let name = row
                 .get::<_, String>(0)
@@ -123,19 +170,24 @@ impl Repository {
             let id = decode_id(row.get::<_, Vec<u8>>(1).map_err(sql_error)?)?;
             let value = decode_ref(self, &name, id)?;
             if let Some(annotation) = &value.annotation {
-                annotation_bytes += annotation.message.len()
+                let bytes = annotation.message.len()
                     + annotation.tagger.email.len()
                     + annotation.tagger.name.len();
-                if annotation_bytes > 32 << 20 {
+                if annotation_bytes + bytes > MAX_ANNOTATIONS {
+                    if limit.is_some() && !tags.is_empty() {
+                        next_after = tags.last().map(|tag| tag.name.clone());
+                        break;
+                    }
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidInput,
-                        "tag list exceeds annotation output limit",
+                        "tag list exceeds annotation output limit; use --limit",
                     ));
                 }
+                annotation_bytes += bytes;
             }
-            result.push(value);
+            tags.push(value);
         }
-        Ok(result)
+        Ok(TagPage { tags, next_after })
     }
 }
 

@@ -10,6 +10,9 @@ README, install/command guides and demo belong to the release phase.
 
 ## Current checkpoint
 
+- **Release anchors:** inspect one native tag or page by exact name; create
+  a branch from `tag:NAME` or `commit:FULL_ID` without switching. The
+  [263-Commit workflow](subsystems/vcs/TAG_INVENTORY.md) passed deep verification.
 - **Known-good package: `a4e31e9`.** Full Linux: 511 passed, zero failed,
   65 dedicated ignores. Strict lint, 1 MiB, protected Project dogfood and
   installed exact packed clone and storage observation passed.
@@ -46,7 +49,8 @@ during the full verification walk. Writable Project proof reuse was held
 after the paired controls showed higher peak memory. Bound-pool
 diagnostics are now available from doctor --storage and qualified in
 the private package. Development startup logs are attempt-bound;
-exact real Compose qualification is pending. The
+[real Compose](https://github.com/insightlabs38-pixel/Ravel/actions/runs/50555554909/job/155994058850)
+qualified fresh and replacement failures. The
 private metadata-index reconstruction proved exact recovery without
 changing live formats; small-record read coalescing was held. H60:
 reassess candidate, real platforms/providers and defects. H66: aim for
