@@ -1,10 +1,10 @@
 # Ravel execution state
 
-## Checkpoint: 19 December 2026, 16:18 UTC
+## Checkpoint: 19 December 2026, 16:23 UTC
 
 - Code Olympics Endurance development ends **21 December 18:00 UTC**. Work in `develop` with one source writer. Leave earlier hosted runs and `main` alone. Releases, tags, and submission remain owner-controlled. ZeroS3 stays paused.
 - The approved H12 directive supplements v2.2. Finish original implementation, research and qualification ahead of X1–X6. Public README and guides belong to the release phase; operational help and engineering evidence stay current.
-- Resume from the actual remote HEAD and exact receipts, not this timestamp. The latest clean combined Linux gate and privately delivered build are exact `c331ea2`.
+- Resume from the actual remote HEAD and exact receipts, not this timestamp. The latest clean combined Linux gate and privately delivered build are exact `62cf38e`.
 
 ## Proven product path
 
@@ -40,10 +40,10 @@
 - `629dfea` directly verifies ordinary selected S3 files while streaming into the new private tree. Real 63 MiB Project input used 77→15 MiB peak process memory, byte-exact with a wall tradeoff. [RustFS job](https://github.com/insightlabs38-pixel/Ravel/actions/runs/50498931412/job/155817720910) passed six actual provider cases.
 - `0795760` resumes exact segmented Project S3 reads from a bounded, rechecked local part stage. [Real RustFS](https://github.com/insightlabs38-pixel/Ravel/actions/runs/50495606667/job/155807576733) independently restored 134,218,242 logical part bytes with no new part GETs on repeat. This is not an offline clone. `8c6ead0` eliminated a second whole-Blob transfer file for checked segments.
 - `4d5971e` clean combined Linux gate: **409 passed, 0 failed, 53 dedicated ignores**, 1 MiB stack and protected dogfood. Streaming packed restore reduced peak scratch; real figures and controls are in [packed storage](subsystems/storage/BLOB_PACK.md). The APFS first-writer failure was fixed and verified across all four native hosts at `62dffa7`.
-- Exact `c331ea2` is the latest privately delivered Linux x86-64 full build: **436 passed, 0 failed**, strict lint, format, 1 MiB and protected dogfood. Extracted exact topology round trip passed. Actual v16 rejects verification and writes on packed v17 single and named restores. [Build proof and digest](qualification/LOCAL_PACKAGE.md#current-private-full-build).
+- Exact `62cf38e` is the latest privately delivered Linux x86-64 full build: **445 passed, 0 failed**, strict lint, format, 1 MiB and protected dogfood. The extracted topology round trip passed on a 322-commit fixture. Actual v16 rejects verification and writes on both packed v17 restore modes. [Build proof and digest](qualification/LOCAL_PACKAGE.md#current-private-full-build).
 - [Qualification map](qualification/QUALIFICATION_MAP.md) records earlier exact milestones and provider/platform boundaries. The [deferred ideas](backlog/IDEAS.md) are not shipped capabilities.
 
 ## Next
 
-- Next: finish independent provider/platform gates and the next exact combined one-command checkpoint and private build. The 256 KiB S3 output-buffer prototype was held; optional warm packaging reproduced both known private archives byte-for-byte.
+- Next: qualify bounded loose-pool accounting and continue the original storage/portability work. No reclamation or public release is authorized. The 256 KiB S3 output-buffer prototype was held; optional warm packaging reproduced both known private archives byte-for-byte.
 - Continue original storage lifecycle, portability and backup depth before X1–X6. No unrelated ref promotion. Use `bash scripts/qualify-local.sh --full` for combined Linux and `bash scripts/package-local.sh REV NEW_ARCHIVE.tar.gz full` for an exact private candidate.

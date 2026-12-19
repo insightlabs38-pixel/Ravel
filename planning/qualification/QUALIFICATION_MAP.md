@@ -7,7 +7,10 @@ checkpoint does not substitute for an exact later build.
 
 | Current evidence | Supported scope |
 | --- | --- |
-| Exact `c331ea2` clean full Linux and private Linux x86-64 package | 436 passed, no failures, 56 dedicated ignores, strict Clippy, formatting and 1 MiB stack. Extracted Project/round-trip and actual v16 compatibility fences passed. [Archive digest](LOCAL_PACKAGE.md#current-private-full-build). |
+| Exact `62cf38e` clean combined Linux and private Linux x86-64 package | 445 passed, 0 failed, 56 dedicated ignores; strict all-feature lint and 1 MiB main stack. Extracted protected Project and reversible native topology over a 322-commit Git fixture; v16/v17 boundaries passed. [Archive digest](LOCAL_PACKAGE.md#current-private-full-build). |
+| `264dab3` real S3 50509511202 and native matrix 50509511297 | Both passed exact source after duplicate large staging changes. Independent local 22.98 MB real artifact holdout improved repeated staging, with identical receipts and old-style verification refusal. |
+| `416eb95` hosted OCI 50507966861; `2678771` native matrix 50507700566 | Exact materialization and ordinary staging lanes passed. [Native Windows](https://github.com/insightlabs38-pixel/Ravel/actions/runs/50507700566/job/155844825851) ran the opt-in scoped removals CLI and index race gates. |
+| Exact `c331ea2` clean full Linux and private Linux x86-64 package | 436 passed, no failures, 56 dedicated ignores, strict Clippy, formatting and 1 MiB stack. Extracted Project/round-trip and actual v16 compatibility fences passed. [Earlier archive digest](LOCAL_PACKAGE.md#earlier-private-full-build-c331ea2). |
 | `79a45a4` [real RustFS](https://github.com/insightlabs38-pixel/Ravel/actions/runs/50505855001/job/155839116855) | Exact hosted provider lane passed. Separate local real 32,768-path Project verified every selected byte in six complete groups. |
 | `f7a2a29` [native portability](https://github.com/insightlabs38-pixel/Ravel/actions/runs/50505602398) | Both Linux architectures, macOS and Windows passed; actual macOS job 155838327248 ran structural process cuts. Windows remains ordinary-file only. |
 | `d0dad3a` hosted CI 50504594052, signing 50504594064 and OCI 50504594027 | Exact all three lanes passed for cache diagnostics. Separate `54dcf7e` real Docker verified mixed runtime promotion, failed candidate, and restart rollback. |

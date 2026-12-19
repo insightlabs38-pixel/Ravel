@@ -18,6 +18,18 @@ script from that revision rather than expect an unstamped binary to qualify.
 
 ## Current private full build
 
+Exact Linux x86-64 source `62cf38e2406edba7099e0b68a37cf13685d072e2d693e1eb643ea353b218c1e3`:
+9,797,564 bytes; SHA-256
+`635dd4916d2a769a0bde6fe03e76e51010af04186e8215a91b524a2b1cb61131`.
+The clean combined all-feature gate passed 445 tests, no failures,
+56 dedicated ignores, formatting, strict lint, 1 MiB CLI and protected
+Project dogfood. Extraction repeated the protected workflow and the
+reversible topology fixture over 322 Git commits. Actual v16 refused
+verification and writes on both packed v17 receivers while still
+accepting ordinary restores. This is a private candidate, not a release.
+
+## Earlier private full build: c331ea2
+
 Exact Linux x86-64 source `c331ea2c52e1aff127f793b0d763221d786eba38da7f7039d00057c9aaebd381`:
 9,794,207 bytes; SHA-256
 `5f9bd8fb8cf7c47527064380e194dec9e8c91ef71bc59b1db822ba7b5b049a6b`.
