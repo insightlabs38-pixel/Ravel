@@ -1,0 +1,91 @@
+--- a/src/s3_remote.rs
++++ b/src/s3_remote.rs
+@@ -1019,11 +1019,59 @@
+ }
+ fn decode<T: Serialize + serde::de::DeserializeOwned>(bytes: &[u8]) -> io::Result<T> {
+     let value = serde_json::from_slice(bytes).map_err(io::Error::other)?;
+-    if encode(&value)? != bytes {
+-        return Err(invalid("S3 control object is not canonical"));
++    // Retain the small ref/marker path. A large descriptor otherwise
++    // transiently holds both its input and a full canonical duplicate.
++    if bytes.len() < 256 << 10 {
++        if encode(&value)? != bytes {
++            return Err(invalid("S3 control object is not canonical"));
++        }
++    } else {
++        compare_canonical_json(&value, bytes)?;
+     }
+     Ok(value)
+ }
++
++fn compare_canonical_json(value: &impl Serialize, bytes: &[u8]) -> io::Result<()> {
++    let mut comparison = CanonicalBytes {
++        remaining: bytes,
++        differed: false,
++    };
++    serde_json::to_writer(&mut comparison, value).map_err(|error| {
++        if comparison.differed {
++            invalid("S3 control object is not canonical")
++        } else {
++            io::Error::other(error)
++        }
++    })?;
++    if !comparison.remaining.is_empty() {
++        return Err(invalid("S3 control object is not canonical"));
++    }
++    Ok(())
++}
++
++struct CanonicalBytes<'a> {
++    remaining: &'a [u8],
++    differed: bool,
++}
++
++impl io::Write for CanonicalBytes<'_> {
++    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
++        match self.remaining.strip_prefix(bytes) {
++            Some(rest) => {
++                self.remaining = rest;
++                Ok(bytes.len())
++            }
++            None => {
++                self.differed = true;
++                Err(invalid("S3 control object is not canonical"))
++            }
++        }
++    }
++
++    fn flush(&mut self) -> io::Result<()> {
++        Ok(())
++    }
++}
+ fn expect_precondition(result: io::Result<()>) -> io::Result<()> {
+     match result {
+         Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(()),
+@@ -1099,6 +1147,26 @@
+     }
+ 
+     #[test]
++    fn large_canonical_controls_keep_exact_json_encoding_requirements() {
++        let text = format!("{}\n\t猫", "a".repeat(280 << 10));
++        let canonical = encode(&text).unwrap();
++        assert_eq!(decode::<String>(&canonical).unwrap(), text);
++        let mut trailing = canonical.clone();
++        trailing.extend_from_slice(b" \n");
++        assert_eq!(
++            decode::<String>(&trailing).unwrap_err().kind(),
++            io::ErrorKind::InvalidData
++        );
++        let mut alternate = Vec::from(&canonical[..1]);
++        alternate.extend_from_slice(br"\u0061");
++        alternate.extend_from_slice(&canonical[2..]);
++        assert_eq!(serde_json::from_slice::<String>(&alternate).unwrap(), text);
++        assert!(decode::<String>(&alternate).is_err());
++        assert!(compare_canonical_json(&text, &canonical[..canonical.len() - 1]).is_err());
++        assert_eq!(decode::<String>(br#""small""#).unwrap(), "small");
++    }
++
++    #[test]
+     fn s3_object_store_transfers_exact_incremental_closure_and_never_publishes_corrupt_bytes() {
+         let t = tempfile::tempdir().unwrap();
+         let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());

@@ -1050,6 +1050,45 @@ mod tests {
     use object_store::memory::InMemory;
 
     #[test]
+    #[ignore = "requires one canonical S3 descriptor fixture on disk"]
+    fn canonical_descriptor_decode_holdout() {
+        let file = std::env::var_os("RAVEL_S3_DESCRIPTOR").unwrap();
+        let body = fs::read(file).unwrap();
+        let count: usize = std::env::var("RAVEL_S3_DESCRIPTOR_ROWS")
+            .unwrap()
+            .parse()
+            .unwrap();
+        let start = std::time::Instant::now();
+        let first: Descriptor = match std::env::var("RAVEL_S3_DESCRIPTOR_ARM").as_deref() {
+            Ok("buffered") => {
+                let value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(encode(&value).unwrap(), body);
+                value
+            }
+            Ok("direct") if body.len() >= super::TILED_CONTROL_MIN => {
+                let value = serde_json::from_slice(&body).unwrap();
+                let mut sink = super::CanonicalBytes::new(&body);
+                let serialized = serde_json::to_writer(&mut sink, &value).map_err(io::Error::other);
+                sink.finish(serialized).unwrap();
+                value
+            }
+            _ => decode(&body).unwrap(),
+        };
+        let snapshot = first.snapshot.parse().unwrap();
+        let mut verified = 0;
+        first
+            .validate(first.project, snapshot, |_, _| verified += 1)
+            .unwrap();
+        assert_eq!(verified, count);
+        println!(
+            "decode-receipt:{verified}:{}:{}",
+            body.len(),
+            start.elapsed().as_nanos()
+        );
+        std::hint::black_box(first);
+    }
+
+    #[test]
     fn project_path_export_verifies_the_pin_and_only_reads_selected_paths() {
         use crate::{format::Identity, project::ComponentSpec};
         let temp = tempfile::tempdir().unwrap();

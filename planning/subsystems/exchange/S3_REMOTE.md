@@ -124,3 +124,40 @@ Project fixture validated both sparse export modes on ordinary 12 MiB
 files. [Raw receipts](../../research/exchange/S3_SPARSE_RAW_EXT4.csv),
 [build pin](../../research/exchange/S3_SPARSE_RAW_EXT4.meta), and
 [loopback reproducer](../../../scripts/s3-sparse-memory-holdout.py).
+
+### Wide native Project controls
+
+JSON control bodies below 4 MiB keep the use of the ordinary canonical
+buffer. Larger controls are parsed normally and compared byte-for-byte
+against canonical serialization emitted through a 32 KiB buffer. The
+authenticated descriptor digest, completeness, typed records, path limits,
+and selected object bytes remain verified. Noncanonical equivalent JSON,
+trailing bytes and malformed shapes are still rejected.
+
+Six interleaved groups on pinned loopback RustFS exported one precise file
+from each native Project. At 32,768 unique paths, a 4,589,119-byte descriptor
+and 1,671,417 selected native-object bytes were the same in every arm.
+Median wall was 91.1→63.9 ms and process CPU 64.3→47.9 ms, each improved
+in all six comparisons. Peak process RSS was 28,406→27,820 KiB; this is a
+modest end-to-end memory difference, not the parser's isolated savings.
+The 64-path control did not enter the new path and was mixed. No speedup is
+claimed for smaller inventories, different providers, or WAN transfers.
+
+On the separate descriptor-only fixture at 23.86 MB, peak RSS fell
+88,492→65,306 KiB and median decode/validation 106.88→94.84 ms. The shape
+fixture excludes HTTP, trees and payload authentication; don't interpret it
+as an end-to-end receipt. A direct unbuffered comparison arm recovered
+similar memory but had less consistent CPU/latency on RustFS. The
+[direct-only control patch](../../research/exchange/S3_WIDE_CONTROL_DIRECT_ONLY.patch)
+is retained, not enabled.
+
+[Real RustFS rows](../../research/exchange/S3_WIDE_CONTROL_RUSTFS.csv)
+and [binary/provider record](../../research/exchange/S3_WIDE_CONTROL_RUSTFS.meta);
+[isolated rows](../../research/exchange/S3_WIDE_CONTROL_SHAPE.csv) and
+[fixture/binary hashes](../../research/exchange/S3_WIDE_CONTROL_SHAPE.meta).
+Rerun on a disposable loopback provider with
+`python3 scripts/s3-wide-descriptor-holdout.py OLD_RAVEL NEW_RAVEL EXT4_SCRATCH`
+and optional `--direct DIRECT_RAVEL`. The C helper isolates child RSS from
+Python's setup footprint. For shaped controls, build the optimized
+`canonical_descriptor_decode_holdout` lib test and run
+`python3 scripts/s3-descriptor-decode-holdout.py TEST_BINARY EXT4_SCRATCH`.
