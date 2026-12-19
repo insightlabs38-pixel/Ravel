@@ -1,5 +1,6 @@
 //! Local Run and Attempt records. A receipt identifies inputs; it grants no authority.
 use crate::{
+    impact::Impact,
     object::ObjectId,
     pipeline::{Pipeline, PipelinePlan},
     repository::{database, sql_error},
@@ -12,6 +13,8 @@ use std::{
 };
 use uuid::Uuid;
 
+pub(crate) const IMPACT_SKIP_REASON: &str = "outside declared path impact";
+
 pub struct RunStore {
     root: PathBuf,
 }
@@ -23,6 +26,9 @@ pub struct RunReceipt {
     pub pipeline: String,
     pub config: String,
     pub state: String,
+    pub full_coverage: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub impact: Option<serde_json::Value>,
     pub attempts: Vec<AttemptReceipt>,
 }
 #[derive(Debug, Serialize)]
@@ -72,20 +78,36 @@ impl RunStore {
                     ALTER TABLE runs ADD COLUMN created_seconds INTEGER NOT NULL DEFAULT 0;
                     PRAGMA user_version=2;").map_err(sql_error)?;
             }
-            if version(&tx)? != 2 {
+            if version(&tx)? == 2 {
+                tx.execute_batch("ALTER TABLE runs ADD COLUMN impact TEXT; PRAGMA user_version=3;")
+                    .map_err(sql_error)?;
+            }
+            if version(&tx)? != 3 {
                 return Err(invalid("unknown runtime schema"));
             }
             tx.commit().map_err(sql_error)?;
         }
-        if !matches!(version(&database(&store.root, false)?)?, 1..=2) {
+        if !matches!(version(&database(&store.root, false)?)?, 1..=3) {
             return Err(invalid("unknown runtime schema"));
         }
         Ok(store)
     }
     pub fn record(&self, plan: &PipelinePlan) -> io::Result<Uuid> {
+        self.record_with_impact(plan, None)
+    }
+
+    pub(crate) fn record_with_impact(
+        &self,
+        plan: &PipelinePlan,
+        impact: Option<&Impact>,
+    ) -> io::Result<Uuid> {
         if plan.definition.identity()? != plan.pipeline || plan.definition.order()? != plan.order {
             return Err(invalid("Run plan does not match its pipeline identity"));
         }
+        let impact = impact
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(io::Error::other)?;
         let id = Uuid::new_v4();
         let mut c = self.connection()?;
         let tx = c
@@ -99,10 +121,17 @@ impl RunStore {
                 &plan.content.0[..],
                 &plan.pipeline.0[..],
                 &plan.config.0[..],
-                plan.definition.canonical()?
+                plan.definition.canonical()?,
             ],
         )
         .map_err(sql_error)?;
+        if let Some(impact) = impact {
+            tx.execute(
+                "UPDATE runs SET impact=?1 WHERE id=?2",
+                params![impact, id.to_string()],
+            )
+            .map_err(sql_error)?;
+        }
         crate::deployment_follow::ensure_run_sequence(&tx)?;
         tx.execute("INSERT INTO ordered_runs(run) VALUES(?1)", [id.to_string()])
             .map_err(sql_error)?;
@@ -119,32 +148,44 @@ impl RunStore {
     pub fn receipt(&self, id: Uuid) -> io::Result<RunReceipt> {
         let mut c = self.connection()?;
         let tx = c.transaction().map_err(sql_error)?;
-        let (history, content, pipeline, config, state) = tx
-            .query_row(
-                "SELECT history,content,pipeline,config,state FROM runs WHERE id=?1",
-                [id.to_string()],
-                |r| {
-                    Ok((
-                        r.get::<_, Vec<u8>>(0)?,
-                        r.get::<_, Vec<u8>>(1)?,
-                        r.get::<_, Vec<u8>>(2)?,
-                        r.get::<_, Vec<u8>>(3)?,
-                        r.get::<_, String>(4)?,
-                    ))
-                },
-            )
+        let query = if version(&tx)? >= 3 {
+            "SELECT history,content,pipeline,config,state,impact FROM runs WHERE id=?1"
+        } else {
+            "SELECT history,content,pipeline,config,state,NULL FROM runs WHERE id=?1"
+        };
+        let (history, content, pipeline, config, state, impact) = tx
+            .query_row(query, [id.to_string()], |r| {
+                Ok((
+                    r.get::<_, Vec<u8>>(0)?,
+                    r.get::<_, Vec<u8>>(1)?,
+                    r.get::<_, Vec<u8>>(2)?,
+                    r.get::<_, Vec<u8>>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, Option<String>>(5)?,
+                ))
+            })
             .optional()
             .map_err(sql_error)?
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "Run not found"))?;
         let mut q=tx.prepare("SELECT task,attempt,state,exit_code,reason FROM attempts WHERE run=?1 ORDER BY ordinal,attempt").map_err(sql_error)?;
         let attempts = q
             .query_map([id.to_string()], |r| {
+                let state: String = r.get(2)?;
+                let reason: Option<String> = r.get(4)?;
+                let state = if impact.is_some()
+                    && state == "blocked"
+                    && reason.as_deref() == Some(IMPACT_SKIP_REASON)
+                {
+                    "skipped".into()
+                } else {
+                    state
+                };
                 Ok(AttemptReceipt {
                     task: r.get(0)?,
                     attempt: r.get(1)?,
-                    state: r.get(2)?,
+                    state,
                     exit_code: r.get(3)?,
-                    reason: r.get(4)?,
+                    reason,
                 })
             })
             .map_err(sql_error)?
@@ -157,6 +198,12 @@ impl RunStore {
             pipeline: hex(pipeline)?,
             config: hex(config)?,
             state,
+            full_coverage: impact.is_none(),
+            impact: impact
+                .as_deref()
+                .map(serde_json::from_str)
+                .transpose()
+                .map_err(io::Error::other)?,
             attempts,
         })
     }
@@ -257,7 +304,7 @@ fn hex(bytes: Vec<u8>) -> io::Result<String> {
     )
     .to_string())
 }
-fn version(c: &Connection) -> io::Result<u32> {
+pub(crate) fn version(c: &Connection) -> io::Result<u32> {
     c.query_row("PRAGMA user_version", [], |r| r.get(0))
         .map_err(sql_error)
 }

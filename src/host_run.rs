@@ -1,11 +1,12 @@
 //! Run lifecycle, logs and artifacts shared by explicitly authorized trusted
 //! host execution and the local Linux Docker provider.
 use crate::{
+    impact::Impact,
     oci::{self, Docker},
     path::RepoPath,
     pipeline::{PipelinePlan, Task},
     restore::open_parent,
-    run_store::{RunReceipt, RunStore},
+    run_store::{IMPACT_SKIP_REASON, RunReceipt, RunStore},
 };
 use cap_std::{ambient_authority, fs::Dir};
 use rusqlite::{TransactionBehavior, params};
@@ -35,7 +36,7 @@ impl RunStore {
                 "OCI tasks cannot run on the host",
             ));
         }
-        self.run_tasks(plan, materialize)
+        self.run_tasks(plan, None, materialize)
     }
 
     pub fn run_local_docker(
@@ -49,15 +50,60 @@ impl RunStore {
                 "Docker mode requires a pinned image in every task",
             ));
         }
-        self.run_tasks(plan, materialize)
+        self.run_tasks(plan, None, materialize)
+    }
+
+    pub fn run_focused(
+        &self,
+        plan: &PipelinePlan,
+        impact: &Impact,
+        local_docker: bool,
+        materialize: impl FnOnce(&Path) -> io::Result<()>,
+    ) -> io::Result<RunReceipt> {
+        if local_docker != plan.definition.uses_oci()
+            || impact.target != plan.history.to_string()
+            || impact.pipeline != plan.pipeline.to_string()
+            || impact.tasks.len() != plan.order.len()
+            || !impact
+                .tasks
+                .iter()
+                .zip(&plan.order)
+                .all(|(task, name)| task.name == *name)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "focused Run selection does not match its pinned pipeline and provider",
+            ));
+        }
+        let selected: BTreeSet<_> = impact
+            .tasks
+            .iter()
+            .filter(|t| t.selected)
+            .map(|t| t.name.as_str())
+            .collect();
+        if (impact.full && selected.len() != plan.order.len())
+            || plan
+                .definition
+                .tasks
+                .iter()
+                .filter(|t| selected.contains(t.name.as_str()))
+                .any(|task| !task.needs.iter().all(|dep| selected.contains(dep.as_str())))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "focused Run selection omits required tasks",
+            ));
+        }
+        self.run_tasks(plan, Some(impact), materialize)
     }
 
     fn run_tasks(
         &self,
         plan: &PipelinePlan,
+        impact: Option<&Impact>,
         materialize: impl FnOnce(&Path) -> io::Result<()>,
     ) -> io::Result<RunReceipt> {
-        let id = self.record(plan)?;
+        let id = self.record_with_impact(plan, impact)?;
         let run = self.root().join(id.to_string());
         fs::create_dir(&run)?;
         let lock = fs::OpenOptions::new()
@@ -73,6 +119,25 @@ impl RunStore {
             [id.to_string()],
         )
         .map_err(crate::repository::sql_error)?;
+        if impact.is_some_and(|selection| selection.tasks.iter().all(|task| !task.selected)) {
+            if self.cancellation_requested(id)? {
+                finish(self, id, "cancelled", Some("cancelled by request"))?;
+            } else {
+                for task in &plan.order {
+                    attempt(
+                        &c,
+                        id,
+                        task,
+                        "queued",
+                        "blocked",
+                        None,
+                        Some(IMPACT_SKIP_REASON),
+                    )?;
+                }
+                finish(self, id, "succeeded", None)?;
+            }
+            return self.receipt(id);
+        }
         if let Err(error) = materialize(&captured) {
             finish(self, id, "failed", Some("source materialization failed"))?;
             return Err(io::Error::new(error.kind(), format!("Run {id}: {error}")));
@@ -96,6 +161,18 @@ impl RunStore {
             if self.cancellation_requested(id)? {
                 finish(self, id, "cancelled", Some("cancelled by request"))?;
                 return self.receipt(id);
+            }
+            if impact.is_some_and(|impact| !impact.tasks[i].selected) {
+                attempt(
+                    &c,
+                    id,
+                    task_name,
+                    "queued",
+                    "blocked",
+                    None,
+                    Some(IMPACT_SKIP_REASON),
+                )?;
+                continue;
             }
             let task = def
                 .tasks

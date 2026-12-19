@@ -59,9 +59,10 @@ impl RunStore {
         run: Uuid,
         task: &str,
     ) -> io::Result<Generation> {
-        if self.receipt(run)?.state != "succeeded" {
+        let evidence = self.receipt(run)?;
+        if evidence.state != "succeeded" || !evidence.full_coverage {
             return Err(invalid(
-                "only a successful Run can provide deployment provenance",
+                "only a successful full Run can provide deployment provenance",
             ));
         }
         let artifact = self

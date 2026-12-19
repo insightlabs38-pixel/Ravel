@@ -126,6 +126,15 @@ fn pinned_container_run_exports_verified_bytes_and_never_falls_back() {
     assert_eq!(fs::read(t.path().join("input")).unwrap(), b"working edit\n");
     assert!(!t.path().join("output").exists());
     assert_removed(&name(run));
+    let focused = cli(t.path())
+        .args(["run", "pipeline.toml", "--docker", "--focus-from", "@"])
+        .output()
+        .unwrap();
+    let focused_run = json(&focused);
+    assert!(focused.status.success(), "{focused_run}");
+    assert_eq!(focused_run["run"]["full_coverage"], false);
+    assert_eq!(focused_run["run"]["attempts"][0]["state"], "succeeded");
+    assert_removed(&name(&focused_run["run"]));
 }
 
 #[test]

@@ -75,15 +75,31 @@ impl RunStore {
         };
         let pipeline: ObjectId = follow.pipeline.parse().map_err(io::Error::other)?;
         let mut c = self.connection()?;
-        let candidate=c.query_row(
+        let coverage = if crate::run_store::version(&c)? >= 3 {
+            " AND runs.impact IS NULL"
+        } else {
+            ""
+        };
+        let query = format!(
             "SELECT ordered_runs.sequence,runs.id,artifact_provenance.artifact
              FROM ordered_runs JOIN runs ON runs.id=ordered_runs.run
              JOIN artifact_provenance ON artifact_provenance.run=runs.id
-             WHERE runs.pipeline=?1 AND runs.state='succeeded' AND artifact_provenance.task=?2 AND ordered_runs.sequence>?3
-             ORDER BY ordered_runs.sequence DESC LIMIT 1",
-            params![&pipeline.0[..],follow.task,follow.after_run_sequence],
-            |r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,Vec<u8>>(2)?)),
-        ).optional();
+             WHERE runs.pipeline=?1 AND runs.state='succeeded' AND artifact_provenance.task=?2 AND ordered_runs.sequence>?3{coverage}
+             ORDER BY ordered_runs.sequence DESC LIMIT 1"
+        );
+        let candidate = c
+            .query_row(
+                &query,
+                params![&pipeline.0[..], follow.task, follow.after_run_sequence],
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, Vec<u8>>(2)?,
+                    ))
+                },
+            )
+            .optional();
         // A newly configured rule can exist before the first artifact pool capture.
         let candidate = match candidate {
             Ok(value) => value,

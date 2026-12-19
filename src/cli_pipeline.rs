@@ -34,6 +34,9 @@ pub(super) enum PipelineCommand {
         trusted_host: bool,
         #[arg(long)]
         docker: bool,
+        /// Run the conservative impact set only; never creates full validation evidence.
+        #[arg(long, conflicts_with = "proposal")]
+        focus_from: Option<String>,
     },
     /// Inspect a durable Run and its attempts.
     Status {
@@ -153,12 +156,44 @@ impl Source {
             Self::Project(project) => project.info().root.join(".ravel-project"),
         }
     }
+    fn impact(
+        &self,
+        source: &SourceArgs,
+        baseline: &str,
+        pinned: Option<ravel::object::ObjectId>,
+    ) -> io::Result<ravel::impact::Impact> {
+        match self {
+            Self::Native(repo) => {
+                let target = pinned
+                    .map(Revision::Commit)
+                    .or_else(|| source.from.clone())
+                    .unwrap_or(Revision::Current);
+                repo.pipeline_impact(&target, &baseline.parse::<Revision>()?, &source.path)
+            }
+            Self::Project(project) => {
+                let target = pinned
+                    .map(SnapshotSelector::Id)
+                    .or_else(|| source.snapshot.clone())
+                    .ok_or_else(|| bad("Project impact requires a Snapshot"))?;
+                project.pipeline_impact(
+                    &target,
+                    &baseline.parse::<SnapshotSelector>()?,
+                    source
+                        .component
+                        .as_deref()
+                        .ok_or_else(|| bad("Project impact requires a component"))?,
+                    &source.path,
+                )
+            }
+        }
+    }
     #[cfg(unix)]
     fn run(
         &self,
         plan: &PipelinePlan,
         proposal: Option<Uuid>,
         docker: bool,
+        impact: Option<&ravel::impact::Impact>,
     ) -> io::Result<RunReceipt> {
         if docker != plan.definition.uses_oci() {
             return Err(bad(
@@ -177,7 +212,9 @@ impl Source {
                     .map(|_| ()),
             },
         };
-        if docker {
+        if let Some(impact) = impact {
+            store.run_focused(plan, impact, docker, materialize)
+        } else if docker {
             store.run_local_docker(plan, materialize)
         } else {
             store.run_trusted_host(plan, materialize)
@@ -213,25 +250,7 @@ pub(super) fn run(cli: &crate::Cli, c: &PipelineCommand) -> io::Result<()> {
                 ));
             }
             let mode = Source::context(cli, source.snapshot.is_some())?;
-            let decision = match mode {
-                Source::Native(repo) => repo.pipeline_impact(
-                    source.from.as_ref().unwrap_or(&Revision::Current),
-                    &baseline.parse::<Revision>()?,
-                    &source.path,
-                )?,
-                Source::Project(project) => project.pipeline_impact(
-                    source
-                        .snapshot
-                        .as_ref()
-                        .ok_or_else(|| bad("Project impact requires a Snapshot"))?,
-                    &baseline.parse::<SnapshotSelector>()?,
-                    source
-                        .component
-                        .as_deref()
-                        .ok_or_else(|| bad("Project impact requires a component"))?,
-                    &source.path,
-                )?,
-            };
+            let decision = mode.impact(source, baseline, None)?;
             let mut out = io::stdout().lock();
             if cli.json {
                 writeln!(
@@ -258,6 +277,7 @@ pub(super) fn run(cli: &crate::Cli, c: &PipelineCommand) -> io::Result<()> {
             source,
             trusted_host,
             docker,
+            focus_from,
         } => {
             if !trusted_host && !docker {
                 return Err(bad(
@@ -268,7 +288,12 @@ pub(super) fn run(cli: &crate::Cli, c: &PipelineCommand) -> io::Result<()> {
             {
                 let context =
                     Source::context(cli, source.snapshot.is_some() || source.proposal.is_some())?;
-                let receipt = context.run(&context.plan(source)?, source.proposal, *docker)?;
+                let plan = context.plan(source)?;
+                let impact = focus_from
+                    .as_deref()
+                    .map(|base| context.impact(source, base, Some(plan.history)))
+                    .transpose()?;
+                let receipt = context.run(&plan, source.proposal, *docker, impact.as_ref())?;
                 print(cli, &receipt)?;
                 if receipt.state != "succeeded" {
                     return Err(io::Error::other(format!(
@@ -280,7 +305,7 @@ pub(super) fn run(cli: &crate::Cli, c: &PipelineCommand) -> io::Result<()> {
             }
             #[cfg(not(unix))]
             {
-                let _ = (source, docker);
+                let _ = (source, docker, focus_from);
                 Err(io::Error::new(
                     io::ErrorKind::Unsupported,
                     "pipeline execution is not qualified on this platform",
@@ -428,7 +453,12 @@ fn print(cli: &crate::Cli, receipt: &RunReceipt) -> io::Result<()> {
     if cli.json {
         writeln!(out, "{}", json!({"schema":1,"run":receipt}))
     } else {
-        writeln!(out, "Run {}: {}", receipt.id, receipt.state)?;
+        let coverage = if receipt.full_coverage {
+            "full pipeline"
+        } else {
+            "focused coverage"
+        };
+        writeln!(out, "Run {}: {} ({coverage})", receipt.id, receipt.state)?;
         for a in &receipt.attempts {
             writeln!(out, "  {}: {}", a.task, a.state)?;
         }

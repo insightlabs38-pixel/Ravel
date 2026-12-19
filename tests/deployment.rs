@@ -100,6 +100,45 @@ fn supervisor_keeps_stable_address_across_promotion_and_rollback() {
         store.refresh_deployment("demo").unwrap().desired,
         Some(back.id)
     );
+    // A focused Run can emit a real artifact, but cannot publish it via
+    // either an explicit promotion or an existing automatic follow rule.
+    let focused_plan = repo
+        .pipeline_plan(&Revision::Current, &"pipeline.toml".parse().unwrap())
+        .unwrap();
+    let focused_impact = repo
+        .pipeline_impact(
+            &Revision::Current,
+            &Revision::Current,
+            &"pipeline.toml".parse().unwrap(),
+        )
+        .unwrap();
+    let focused = store
+        .run_focused(&focused_plan, &focused_impact, false, |into| {
+            repo.materialize(&Revision::Commit(focused_plan.history), into)
+                .map(|_| ())
+        })
+        .unwrap();
+    assert_eq!(focused.state, "succeeded");
+    assert_eq!(focused.attempts[0].state, "succeeded");
+    assert!(!focused.full_coverage);
+    assert_eq!(store.run_artifacts(focused.id).unwrap().len(), 1);
+    assert!(
+        store
+            .promote("demo", Some(back.id), focused.id, "web")
+            .is_err()
+    );
+    assert_eq!(
+        store.refresh_deployment("demo").unwrap().desired,
+        Some(back.id)
+    );
+    assert!(
+        store
+            .deployment_follow("demo")
+            .unwrap()
+            .unwrap()
+            .last_run
+            .is_none()
+    );
     let three = build(b"<h1>third</h1>");
     let promoted = store.refresh_deployment("demo").unwrap().desired.unwrap();
     assert_ne!(promoted, back.id);
@@ -298,6 +337,39 @@ fn protected_publication_requires_exact_proposal_run_not_content_equivalence() {
         );
         serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap()
     };
+    let frozen = project
+        .proposal_pipeline_plan(first.operation, "app", &"pipeline.toml".parse().unwrap())
+        .unwrap();
+    let runtime = RunStore::open(&p.join(".ravel-project"), true).unwrap();
+    let focus = ravel::impact::Impact {
+        baseline: None,
+        target: frozen.history.to_string(),
+        pipeline: frozen.pipeline.to_string(),
+        full: true,
+        fallback: Some("baseline unavailable"),
+        changed_regions: vec![],
+        tasks: vec![ravel::impact::ImpactTask {
+            name: "check".into(),
+            selected: true,
+            reason: "full fallback",
+            trigger: None,
+        }],
+    };
+    let provisional = runtime
+        .run_focused(&frozen, &focus, false, |into| {
+            project
+                .materialize_proposal(first.operation, into)
+                .map(|_| ())
+        })
+        .unwrap();
+    assert_eq!(provisional.state, "succeeded");
+    assert_eq!(provisional.attempts[0].state, "succeeded");
+    assert!(!provisional.full_coverage);
+    assert!(
+        project
+            .attest_snapshot(first.operation, provisional.id)
+            .is_err()
+    );
     let op = first.operation.to_string();
     let run = cli(&[
         "pipeline",

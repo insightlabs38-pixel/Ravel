@@ -30,6 +30,7 @@ impl Project {
         if evidence.history != intent.snapshot.id.to_string()
             || evidence.content != intent.snapshot.content.to_string()
             || evidence.pipeline != pipeline
+            || !evidence.full_coverage
             || evidence.state != "succeeded"
             || evidence.attempts.is_empty()
             || evidence

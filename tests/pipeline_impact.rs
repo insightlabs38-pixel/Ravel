@@ -225,3 +225,163 @@ fn project_impact_uses_mounted_pins_and_falls_back_on_composition_changes() {
     assert_eq!(fallback.fallback, Some("Project composition changed"));
     assert!(fallback.full && fallback.tasks.iter().all(|t| t.selected));
 }
+
+#[cfg(unix)]
+#[test]
+fn focused_cli_runs_only_selected_tasks_and_persists_distinct_coverage() {
+    let t = tempfile::tempdir().unwrap();
+    let repo = Repository::initialize(t.path()).unwrap();
+    let definition = "schema=1\nname='site'\n[[tasks]]\nname='site'\nargv=['cp','page','index.html']\ninputs=['page']\noutputs=['index.html']\n[[tasks]]\nname='other'\nargv=['false']\ninputs=['foreign']\n";
+    let base = commit(&repo, &[("pipeline.toml", definition), ("page", "older")]);
+    let head = commit(&repo, &[("page", "pinned")]);
+    fs::write(t.path().join("page"), "not committed").unwrap();
+    let cli = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_ravel"))
+            .args(["--json", "--at"])
+            .arg(t.path())
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap()
+    };
+    let v = cli(&[
+        "pipeline",
+        "run",
+        "pipeline.toml",
+        "--trusted-host",
+        "--focus-from",
+        &base.to_string(),
+    ]);
+    let r = &v["run"];
+    let id = r["id"].as_str().unwrap();
+    assert_eq!(r["history"], head.to_string());
+    assert_eq!(r["impact"]["baseline"], base.to_string());
+    assert_eq!(r["state"], "succeeded");
+    assert_eq!(r["full_coverage"], false);
+    assert_eq!(r["attempts"][0]["task"], "other");
+    assert_eq!(r["attempts"][0]["state"], "skipped");
+    assert_eq!(r["attempts"][1]["state"], "succeeded");
+    assert_eq!(cli(&["pipeline", "status", id]), v);
+    let store = ravel::run_store::RunStore::open(&t.path().join(".ravel"), false).unwrap();
+    let artifact = store
+        .run_artifacts(id.parse().unwrap())
+        .unwrap()
+        .pop()
+        .unwrap()
+        .1;
+    let output = t.path().join("export");
+    store
+        .materialize_artifact(artifact.id.parse().unwrap(), &output)
+        .unwrap();
+    assert_eq!(fs::read(output.join("index.html")).unwrap(), b"pinned");
+    assert_eq!(fs::read(t.path().join("page")).unwrap(), b"not committed");
+
+    let clean = cli(&[
+        "pipeline",
+        "run",
+        "pipeline.toml",
+        "--trusted-host",
+        "--focus-from",
+        &head.to_string(),
+    ]);
+    assert_eq!(clean["run"]["state"], "succeeded");
+    assert_eq!(clean["run"]["full_coverage"], false);
+    assert!(
+        clean["run"]["attempts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|task| task["state"] == "skipped")
+    );
+    assert!(
+        !store
+            .root()
+            .join(clean["run"]["id"].as_str().unwrap())
+            .join("source")
+            .exists()
+    );
+}
+
+#[test]
+fn schema_two_runs_reopen_and_migrate_without_reclassifying_old_receipts() {
+    let t = tempfile::tempdir().unwrap();
+    let repo = Repository::initialize(t.path()).unwrap();
+    commit(&repo, &[("pipeline.toml", PIPELINE)]);
+    let plan = repo
+        .pipeline_plan(&Revision::Current, &"pipeline.toml".parse().unwrap())
+        .unwrap();
+    let meta = t.path().join(".ravel");
+    let runtime = ravel::run_store::RunStore::open(&meta, true).unwrap();
+    let id = runtime.record(&plan).unwrap();
+    let database = rusqlite::Connection::open(runtime.root().join("state.sqlite")).unwrap();
+    database
+        .execute_batch("ALTER TABLE runs DROP COLUMN impact; PRAGMA user_version=2;")
+        .unwrap();
+    drop(database);
+
+    let legacy = ravel::run_store::RunStore::open(&meta, false).unwrap();
+    assert!(legacy.receipt(id).unwrap().full_coverage);
+    let legacy_second = legacy.record(&plan).unwrap();
+    let reopened = ravel::run_store::RunStore::open(&meta, true).unwrap();
+    for old in [id, legacy_second] {
+        let receipt = reopened.receipt(old).unwrap();
+        assert!(receipt.full_coverage);
+        assert!(receipt.impact.is_none());
+        assert_eq!(receipt.history, plan.history.to_string());
+        assert_eq!(receipt.state, "planned");
+    }
+}
+
+#[test]
+fn very_wide_changed_region_falls_back_instead_of_truncating_the_decision() {
+    use ravel::format::{MetadataObject, Mode, TreeEntry};
+    let t = tempfile::tempdir().unwrap();
+    let repo = Repository::initialize(t.path()).unwrap();
+    let base = commit(&repo, &[("pipeline.toml", PIPELINE)]);
+    let mut updated = repo
+        .inspect_revision(&Revision::Commit(base))
+        .unwrap()
+        .commit;
+    let stable = repo
+        .pool()
+        .get_metadata(updated.root, ravel::format::Kind::Tree)
+        .unwrap();
+    let MetadataObject::Tree(mut rows) = stable else {
+        panic!("missing fixture tree")
+    };
+    let content = rows[0].child;
+    rows.extend((0..4097).map(|i| TreeEntry {
+        name: format!("a{i:04}").into_bytes(),
+        mode: Mode::File,
+        child: content,
+    }));
+    rows.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+    updated.root = repo
+        .pool()
+        .put_metadata(&MetadataObject::Tree(rows))
+        .unwrap();
+    updated.parents = vec![base];
+    let after = repo
+        .pool()
+        .put_metadata(&MetadataObject::Commit(updated))
+        .unwrap();
+    let impact = repo
+        .pipeline_impact(
+            &Revision::Commit(after),
+            &Revision::Commit(base),
+            &"pipeline.toml".parse().unwrap(),
+        )
+        .unwrap();
+    assert!(impact.full);
+    assert!(impact.changed_regions.is_empty());
+    assert!(impact.tasks.iter().all(|task| task.selected));
+    assert_eq!(
+        impact.fallback,
+        Some("complete path impact could not be proven")
+    );
+}
