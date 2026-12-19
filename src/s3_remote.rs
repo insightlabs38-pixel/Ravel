@@ -22,8 +22,11 @@ use std::{collections::BTreeMap, fs, io, path::Path, time::Duration};
 use uuid::Uuid;
 
 mod project_bank;
+mod repository_segments;
 
 const MAX_OBJECT: usize = 64 << 20;
+const PART: usize = 8 << 20;
+const MAX_SEGMENTED_BLOB: u64 = 512 << 20;
 const MAX_TOTAL: u64 = 2 << 30;
 const MAX_COUNT: usize = 1_000_000;
 const MAX_CONTROL: usize = 4096;
@@ -273,6 +276,7 @@ impl Transport {
         Ok((objects, bytes))
     }
 
+    #[cfg(test)]
     fn fetch_objects(
         &self,
         requests: Vec<(ObjectId, Kind, Key)>,
@@ -287,25 +291,45 @@ impl Transport {
         size_check: impl Fn(ObjectId, u64) -> io::Result<()>,
         mut install: impl FnMut(ObjectId, Kind, Vec<u8>) -> io::Result<()>,
     ) -> io::Result<()> {
+        self.fetch_objects_inner(requests, size_check, false, |id, kind, data| {
+            install(
+                id,
+                kind,
+                data.ok_or_else(|| missing("S3 remote object is missing"))?,
+            )
+        })
+    }
+
+    fn fetch_objects_inner(
+        &self,
+        requests: Vec<(ObjectId, Kind, Key)>,
+        size_check: impl Fn(ObjectId, u64) -> io::Result<()>,
+        segmented: bool,
+        mut install: impl FnMut(ObjectId, Kind, Option<Vec<u8>>) -> io::Result<()>,
+    ) -> io::Result<()> {
         let size_check = &size_check;
         let responses =
             self.runtime
                 .block_on(futures_util::future::join_all(requests.into_iter().map(
                     |(id, kind, key)| async move {
-                        let response = self
-                            .start_get(&key)
-                            .await?
-                            .ok_or_else(|| missing("S3 remote object is missing"))?;
+                        let Some(response) = self.start_get(&key).await? else {
+                            if segmented && kind == Kind::Blob {
+                                return Ok((id, kind, None));
+                            }
+                            return Err(missing("S3 remote object is missing"));
+                        };
                         if response.meta.size > MAX_OBJECT as u64 {
                             return Err(invalid("S3 response exceeds its transfer limit"));
                         }
                         size_check(id, response.meta.size)?;
-                        Ok::<_, io::Error>((id, kind, response))
+                        Ok::<_, io::Error>((id, kind, Some(response)))
                     },
                 )));
         let mut batch = Vec::new();
         let mut bytes = 0;
-        let mut flush = |items: Vec<(ObjectId, Kind, GetResult)>| -> io::Result<()> {
+        let flush = |items: Vec<(ObjectId, Kind, GetResult)>,
+                     install: &mut dyn FnMut(ObjectId, Kind, Option<Vec<u8>>) -> io::Result<()>|
+         -> io::Result<()> {
             let data =
                 self.runtime
                     .block_on(futures_util::future::join_all(items.into_iter().map(
@@ -316,22 +340,30 @@ impl Transport {
                     )));
             for result in data {
                 let (id, kind, bytes) = result?;
-                install(id, kind, bytes)?;
+                install(id, kind, Some(bytes))?;
             }
             Ok(())
         };
         for result in responses {
             let (id, kind, response) = result?;
+            let Some(response) = response else {
+                if !batch.is_empty() {
+                    flush(std::mem::take(&mut batch), &mut install)?;
+                    bytes = 0;
+                }
+                install(id, kind, None)?;
+                continue;
+            };
             let size = response.meta.size as usize;
             if !batch.is_empty() && bytes + size > TRANSFER_BATCH_BYTES {
-                flush(std::mem::take(&mut batch))?;
+                flush(std::mem::take(&mut batch), &mut install)?;
                 bytes = 0;
             }
             bytes += size;
             batch.push((id, kind, response));
         }
         if !batch.is_empty() {
-            flush(batch)?;
+            flush(batch, &mut install)?;
         }
         Ok(())
     }
@@ -508,8 +540,29 @@ impl S3Remote {
         let mut batch_bytes = 0;
         let reconcile = expected == Some(head);
         for (&id, &kind) in &closure {
-            let local = encode_object(repo, id, kind)?;
-            budget(&mut bytes, local.len())?;
+            let local = if kind == Kind::Blob {
+                let length = repo.pool().blob_length(id)?;
+                if length > MAX_OBJECT as u64 {
+                    budget(&mut bytes, length)?;
+                    if !batch.is_empty() {
+                        let (objects, payload) = self
+                            .transport
+                            .confirm_batch(std::mem::take(&mut batch), reconcile)?;
+                        transferred += objects;
+                        transferred_bytes += payload;
+                        batch_bytes = 0;
+                    }
+                    let (objects, payload) =
+                        self.confirm_repository_segments(repo, id, length, reconcile)?;
+                    transferred += objects;
+                    transferred_bytes += payload;
+                    continue;
+                }
+                encode_blob_sized(repo, id, length)?
+            } else {
+                encode_object(repo, id, kind)?
+            };
+            budget(&mut bytes, local.len() as u64)?;
             if !batch.is_empty()
                 && (batch.len() == TRANSFER_BATCH_OBJECTS
                     || batch_bytes + local.len() > TRANSFER_BATCH_BYTES)
@@ -743,53 +796,66 @@ impl S3Remote {
                 ready.insert(id, kind);
                 requests.push((id, kind, key));
             }
-            self.transport.fetch_objects(requests, |id, kind, data| {
-                budget(&mut bytes, data.len())?;
-                let stored = if kind == Kind::Blob {
-                    repo.pool()
-                        .put_blob_expected(data.as_slice(), data.len() as u64, id)?
-                } else {
-                    let object = MetadataObject::decode(kind, &data).map_err(io::Error::other)?;
-                    if object.canonical().map_err(io::Error::other)? != data {
-                        return Err(invalid("S3 metadata bytes are not canonical"));
-                    }
-                    let stored = repo.pool().put_metadata_expected(&object, id)?;
+            self.transport.fetch_objects_inner(
+                requests,
+                |_, _| Ok(()),
+                true,
+                |id, kind, data| {
+                    let Some(data) = data else {
+                        self.install_repository_segments(repo, id, &mut bytes)?;
+                        received.insert(id, kind);
+                        return Ok(());
+                    };
+                    budget(&mut bytes, data.len() as u64)?;
+                    let stored = if kind == Kind::Blob {
+                        repo.pool()
+                            .put_blob_expected(data.as_slice(), data.len() as u64, id)?
+                    } else {
+                        let object =
+                            MetadataObject::decode(kind, &data).map_err(io::Error::other)?;
+                        if object.canonical().map_err(io::Error::other)? != data {
+                            return Err(invalid("S3 metadata bytes are not canonical"));
+                        }
+                        let stored = repo.pool().put_metadata_expected(&object, id)?;
+                        if stored != id {
+                            return Err(invalid(
+                                "S3 metadata does not match the declared object identity",
+                            ));
+                        }
+                        match object {
+                            MetadataObject::Commit(c) => {
+                                pending.push((c.root, Kind::Tree));
+                                pending.extend(c.parents.into_iter().map(|id| (id, Kind::Commit)));
+                            }
+                            MetadataObject::Tree(entries) => {
+                                pending.extend(entries.into_iter().map(|e| {
+                                    (
+                                        e.child,
+                                        if e.mode == Mode::Directory {
+                                            Kind::Tree
+                                        } else {
+                                            Kind::Blob
+                                        },
+                                    )
+                                }))
+                            }
+                            MetadataObject::Tag(_) => {
+                                return Err(invalid(
+                                    "S3 commit closure unexpectedly contains a tag",
+                                ));
+                            }
+                        }
+                        stored
+                    };
                     if stored != id {
                         return Err(invalid(
-                            "S3 metadata does not match the declared object identity",
+                            "S3 object bytes do not match the declared identity",
                         ));
                     }
-                    match object {
-                        MetadataObject::Commit(c) => {
-                            pending.push((c.root, Kind::Tree));
-                            pending.extend(c.parents.into_iter().map(|id| (id, Kind::Commit)));
-                        }
-                        MetadataObject::Tree(entries) => {
-                            pending.extend(entries.into_iter().map(|e| {
-                                (
-                                    e.child,
-                                    if e.mode == Mode::Directory {
-                                        Kind::Tree
-                                    } else {
-                                        Kind::Blob
-                                    },
-                                )
-                            }))
-                        }
-                        MetadataObject::Tag(_) => {
-                            return Err(invalid("S3 commit closure unexpectedly contains a tag"));
-                        }
-                    }
-                    stored
-                };
-                if stored != id {
-                    return Err(invalid(
-                        "S3 object bytes do not match the declared identity",
-                    ));
-                }
-                received.insert(id, kind);
-                Ok(())
-            })?;
+                    received.insert(id, kind);
+                    Ok(())
+                },
+            )?;
         }
         if let Some(base) = base {
             if base != tip.head && repo.commit_merge_bases(base, tip.head)?.as_slice() != [base] {
@@ -815,13 +881,7 @@ impl S3Remote {
 
 fn encode_object(repo: &Repository, id: ObjectId, kind: Kind) -> io::Result<Vec<u8>> {
     if kind == Kind::Blob {
-        let len = repo.pool().blob_length(id)?;
-        if len > MAX_OBJECT as u64 {
-            return Err(invalid("S3 single-object profile is limited to 64 MiB"));
-        }
-        let mut bytes = Vec::with_capacity(len as usize);
-        repo.pool().copy_blob(id, &mut bytes)?;
-        Ok(bytes)
+        encode_blob_sized(repo, id, repo.pool().blob_length(id)?)
     } else {
         let bytes = repo
             .pool()
@@ -834,6 +894,15 @@ fn encode_object(repo: &Repository, id: ObjectId, kind: Kind) -> io::Result<Vec<
         Ok(bytes)
     }
 }
+fn encode_blob_sized(repo: &Repository, id: ObjectId, len: u64) -> io::Result<Vec<u8>> {
+    if len > MAX_OBJECT as u64 {
+        return Err(invalid("S3 single-object profile is limited to 64 MiB"));
+    }
+    let mut bytes = Vec::with_capacity(len as usize);
+    repo.pool().copy_blob_sized(id, len, &mut bytes)?;
+    Ok(bytes)
+}
+
 fn receipt(
     source_repository: Uuid,
     head: ObjectId,
@@ -849,9 +918,9 @@ fn receipt(
         payload_bytes,
     }
 }
-fn budget(total: &mut u64, len: usize) -> io::Result<()> {
+fn budget(total: &mut u64, len: u64) -> io::Result<()> {
     *total = total
-        .checked_add(len as u64)
+        .checked_add(len)
         .filter(|n| *n <= MAX_TOTAL)
         .ok_or_else(|| invalid("S3 transfer exceeds total byte limit"))?;
     Ok(())

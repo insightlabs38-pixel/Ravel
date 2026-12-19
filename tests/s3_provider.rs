@@ -744,3 +744,104 @@ fn real_s3_component_projection_recovers_selected_small_or_segmented_repo() {
         projected.object_bytes, projected_asset.object_bytes, whole.object_bytes
     );
 }
+
+#[test]
+#[ignore = "requires an isolated S3-compatible fixture bucket"]
+fn segmented_standalone_blob_transfers_only_one_edited_part_on_real_provider() {
+    use std::io::{Read, Seek, SeekFrom, Write};
+    let endpoint = std::env::var("RAVEL_S3_TEST_ENDPOINT").unwrap();
+    let bucket = std::env::var("RAVEL_S3_TEST_BUCKET").unwrap();
+    let prefix = format!("ravel-qualification/{}", uuid::Uuid::new_v4());
+    let config = S3Config {
+        endpoint: &endpoint,
+        bucket: &bucket,
+        region: "us-east-1",
+        prefix: &prefix,
+    };
+    let remote = S3Remote::initialize(&config).unwrap();
+    let t = tempfile::tempdir().unwrap();
+    let source = t.path().join("native");
+    fs::create_dir(&source).unwrap();
+    let repo = Repository::initialize(&source).unwrap();
+    let branch = "main".parse().unwrap();
+    let author = Identity {
+        name: b"A".to_vec(),
+        email: b"a@example.test".to_vec(),
+        seconds: 1,
+        offset_minutes: 0,
+    };
+    let payload = source.join("payload");
+    let mut file = fs::File::create(&payload).unwrap();
+    let mut block = vec![0; 512 << 10];
+    for n in 0..129u16 {
+        block.fill(n as u8);
+        file.write_all(&block).unwrap();
+    }
+    file.sync_all().unwrap();
+    drop(file);
+    let commit = |message: &[u8]| {
+        repo.stage_files(vec!["payload".parse().unwrap()]).unwrap();
+        repo.commit_staged(&branch, author.clone(), message.to_vec())
+            .unwrap()
+    };
+    let base = commit(b"base");
+    let first = remote
+        .push(&repo, &Revision::Commit(base), &branch, None)
+        .unwrap();
+    assert_eq!(first.objects, 3);
+    assert!((64 << 20) < first.payload_bytes && first.payload_bytes < (65 << 20));
+    let assert_same = |left: &std::path::Path, right: &std::path::Path| {
+        let mut left = fs::File::open(left).unwrap();
+        let mut right = fs::File::open(right).unwrap();
+        let len = left.metadata().unwrap().len();
+        assert_eq!(right.metadata().unwrap().len(), len);
+        let mut a = vec![0; 64 << 10];
+        let mut b = vec![0; a.len()];
+        for _ in 0..len.div_ceil(a.len() as u64) {
+            left.read_exact(&mut a).unwrap();
+            right.read_exact(&mut b).unwrap();
+            assert!(a == b, "standalone segmented clone bytes differ");
+        }
+    };
+    let old = t.path().join("old");
+    remote.clone_to(&branch, &old).unwrap();
+    assert_same(&old.join("payload"), &payload);
+    let mut file = fs::OpenOptions::new().write(true).open(&payload).unwrap();
+    file.seek(SeekFrom::Start(64 << 20)).unwrap();
+    file.write_all(&[42]).unwrap();
+    file.sync_all().unwrap();
+    drop(file);
+    let next = commit(b"one byte");
+    let update = remote
+        .push(&repo, &Revision::Commit(next), &branch, Some(base))
+        .unwrap();
+    assert_eq!(update.objects, 3);
+    assert!(update.payload_bytes > (512 << 10) && update.payload_bytes < (513 << 10));
+    assert!(
+        remote
+            .push(&repo, &Revision::Commit(next), &branch, Some(base))
+            .is_err()
+    );
+    let retry = remote
+        .push(&repo, &Revision::Commit(next), &branch, Some(next))
+        .unwrap();
+    assert_eq!((retry.objects, retry.payload_bytes), (0, 0));
+    let old_repo = Repository::open(&old).unwrap();
+    let tracking = "tracking".parse().unwrap();
+    let fetched = remote
+        .fetch(&branch, &old_repo, &tracking, Some(base))
+        .unwrap();
+    assert_eq!(fetched.objects, 3);
+    assert_eq!(old_repo.read_branch(&tracking).unwrap(), Some(next));
+    assert_eq!(old_repo.read_branch(&branch).unwrap(), Some(base));
+    assert!(old_repo.verify(true).is_ok());
+    let restored = t.path().join("latest");
+    remote.clone_to(&branch, &restored).unwrap();
+    drop(remote);
+    assert_same(&restored.join("payload"), &payload);
+    assert!(Repository::open(&restored).unwrap().verify(true).is_ok());
+    eprintln!(
+        "standalone initial/new object bytes: {}/{}; one changed 512 KiB tail part; exact local clone and incremental fetch",
+        first.payload_bytes, update.payload_bytes
+    );
+}

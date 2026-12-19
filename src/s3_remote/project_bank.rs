@@ -8,8 +8,6 @@ use std::collections::VecDeque;
 
 const MAX_BANK_OBJECTS: usize = 131_072;
 const MAX_WITNESS: usize = 1024;
-const PART: usize = 8 << 20;
-const MAX_SEGMENTED_BLOB: u64 = 512 << 20;
 const MAX_BANK_PARTS: usize = 65_536;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -122,7 +120,7 @@ impl Descriptor {
                     }
                 }
             }
-            budget(&mut bytes, row.bytes as usize)?;
+            budget(&mut bytes, row.bytes)?;
             records.insert(id, kind);
             previous = Some(id);
         }
@@ -237,7 +235,7 @@ impl S3Remote {
                     if prior_kind != kind {
                         return Err(invalid("Project bank uses one ID as multiple kinds"));
                     }
-                    budget(&mut receipt.object_bytes, len)?;
+                    budget(&mut receipt.object_bytes, len as u64)?;
                     continue;
                 }
                 if seen.len() == MAX_BANK_OBJECTS {
@@ -264,7 +262,7 @@ impl S3Remote {
                         ));
                     }
                     let len = blob_length as usize;
-                    budget(&mut receipt.object_bytes, len)?;
+                    budget(&mut receipt.object_bytes, len as u64)?;
                     self.confirm_project_records(
                         std::mem::take(&mut pending),
                         &mut admitted,
@@ -293,7 +291,7 @@ impl S3Remote {
                     encode_object(&group.source, id, kind)?
                 };
                 let len = data.len();
-                budget(&mut receipt.object_bytes, len)?;
+                budget(&mut receipt.object_bytes, len as u64)?;
                 if !pending.is_empty()
                     && (pending.len() == TRANSFER_BATCH_OBJECTS
                         || pending_bytes + len > TRANSFER_BATCH_BYTES)
@@ -486,7 +484,7 @@ impl S3Remote {
         ))
     }
 
-    fn part_key(&self, id: ObjectId) -> io::Result<Key> {
+    pub(super) fn part_key(&self, id: ObjectId) -> io::Result<Key> {
         self.transport.key(&format!("project-object-parts/v1/{id}"))
     }
 
@@ -662,7 +660,7 @@ impl S3Remote {
                 let mut bytes = 0;
                 for (&id, &kind) in &inventory {
                     let row = find_row(&rows, id, kind)?;
-                    budget(&mut bytes, row.bytes as usize)?;
+                    budget(&mut bytes, row.bytes)?;
                     if kind == Kind::Blob {
                         blobs.push(row);
                     }
@@ -873,18 +871,18 @@ fn checked_metadata(kind: Kind, data: &[u8]) -> io::Result<MetadataObject> {
     Ok(object)
 }
 
-struct PartWriter<F> {
+pub(super) struct PartWriter<F> {
     data: Vec<u8>,
     push: F,
 }
 impl<F: FnMut(Vec<u8>) -> io::Result<()>> PartWriter<F> {
-    fn new(push: F) -> Self {
+    pub(super) fn new(push: F) -> Self {
         Self {
             data: Vec::with_capacity(PART),
             push,
         }
     }
-    fn finish(mut self) -> io::Result<()> {
+    pub(super) fn finish(mut self) -> io::Result<()> {
         if !self.data.is_empty() {
             (self.push)(std::mem::take(&mut self.data))?;
         }
