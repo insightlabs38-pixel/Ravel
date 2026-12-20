@@ -95,21 +95,53 @@ pub struct Commit {
 pub struct GitCommitWitness {
     /// Exact original Git object name, 20 bytes for SHA-1 or 32 for SHA-256.
     pub source_id: Vec<u8>,
-    pub headers: Vec<GitSignatureHeader>,
+    pub headers: Vec<GitCommitHeader>,
     /// Original Git message encoding label. Message bytes are never rewritten.
     pub encoding: Option<Vec<u8>>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct GitSignatureHeader {
-    pub sha256: bool,
-    pub body: Vec<u8>,
+pub enum GitCommitHeader {
+    Signature {
+        sha256: bool,
+        body: Vec<u8>,
+    },
+    /// An embedded annotated Git tag bound to an ordered native parent.
+    MergeTag {
+        parent_index: u32,
+        body: Vec<u8>,
+    },
+}
+
+impl GitCommitHeader {
+    pub(crate) fn wire_name(&self) -> &'static str {
+        match self {
+            Self::Signature { sha256: false, .. } => "gpgsig",
+            Self::Signature { sha256: true, .. } => "gpgsig-sha256",
+            Self::MergeTag { .. } => "mergetag",
+        }
+    }
+
+    pub(crate) fn body(&self) -> &[u8] {
+        match self {
+            Self::Signature { body, .. } | Self::MergeTag { body, .. } => body,
+        }
+    }
 }
 
 const GIT_WITNESS: &[u8] = b"RGIT\x01";
 const GIT_WITNESS_ENCODING: &[u8] = b"RGIT\x02";
-const GIT_WITNESS_LIMIT: usize = 64 << 10;
+const GIT_WITNESS_MERGE: &[u8] = b"RGIT\x03";
+pub(crate) const GIT_WITNESS_LIMIT: usize = 64 << 10;
 const GIT_ENCODING_LIMIT: usize = 128;
+
+pub struct SourceMergeTag {
+    pub name: Vec<u8>,
+    pub git_target: String,
+    pub native_parent: ObjectId,
+    /// One-based position in the merge's ordered parent list.
+    pub parent_number: usize,
+}
 
 impl Commit {
     pub fn source_message_encoding(&self) -> Option<&str> {
@@ -117,6 +149,40 @@ impl Commit {
             .as_ref()
             .and_then(|w| w.encoding.as_deref())
             .and_then(|label| std::str::from_utf8(label).ok())
+    }
+
+    /// Exact source annotations bound to committed native ancestry. This does
+    /// not create native tag refs or validate the embedded signatures.
+    pub fn source_merge_tags(&self) -> Result<Vec<SourceMergeTag>> {
+        let Some(witness) = &self.git_witness else {
+            return Ok(Vec::new());
+        };
+        let algorithm = match witness.source_id.len() {
+            20 => gix::hash::Kind::Sha1,
+            32 => gix::hash::Kind::Sha256,
+            _ => return Err(FormatError("invalid Git commit witness source identity")),
+        };
+        witness
+            .headers
+            .iter()
+            .filter_map(|header| match header {
+                GitCommitHeader::MergeTag { parent_index, body } => Some((*parent_index, body)),
+                _ => None,
+            })
+            .map(|(index, body)| {
+                let tag = decode_git_merge_tag(body, algorithm)?;
+                let native_parent = *self
+                    .parents
+                    .get(index as usize)
+                    .ok_or(FormatError("Git merge tag does not name a native parent"))?;
+                Ok(SourceMergeTag {
+                    name: tag.name.to_vec(),
+                    git_target: tag.target().to_string(),
+                    native_parent,
+                    parent_number: index as usize + 1,
+                })
+            })
+            .collect()
     }
 
     /// A display hint, not conversion of the retained original message.
@@ -143,9 +209,15 @@ impl Commit {
 }
 
 impl GitCommitWitness {
-    fn validate(&self) -> Result<()> {
+    fn has_merge_tags(&self) -> bool {
+        self.headers
+            .iter()
+            .any(|header| matches!(header, GitCommitHeader::MergeTag { .. }))
+    }
+
+    fn validate(&self, parents: usize) -> Result<()> {
         if !matches!(self.source_id.len(), 20 | 32)
-            || self.headers.len() > 2
+            || self.headers.len() > u8::MAX as usize
             || (self.headers.is_empty() && self.encoding.is_none())
         {
             return Err(FormatError("invalid Git commit witness shape"));
@@ -161,20 +233,56 @@ impl GitCommitWitness {
             }
         }
         let mut seen = [false; 2];
-        let mut total = 0;
+        let mut remaining = GIT_WITNESS_LIMIT;
         for header in &self.headers {
-            let index = usize::from(header.sha256);
-            if seen[index] || header.body.is_empty() || header.body.contains(&0) {
-                return Err(FormatError("duplicate or malformed Git signature header"));
+            let body = header.body();
+            if body.is_empty() || body.contains(&0) {
+                return Err(FormatError("malformed Git witness header"));
             }
-            seen[index] = true;
-            total += header.body.len();
-            if total > GIT_WITNESS_LIMIT {
-                return Err(FormatError("Git commit witness exceeds its byte limit"));
+            remaining = remaining
+                .checked_sub(body.len())
+                .ok_or(FormatError("Git commit witness exceeds its byte limit"))?;
+            match header {
+                GitCommitHeader::Signature { sha256, .. } => {
+                    let index = usize::from(*sha256);
+                    if std::mem::replace(&mut seen[index], true) {
+                        return Err(FormatError("duplicate Git signature header"));
+                    }
+                }
+                GitCommitHeader::MergeTag { parent_index, .. } => {
+                    if parents < 2 || *parent_index as usize >= parents {
+                        return Err(FormatError(
+                            "Git merge tag does not name an ordered merge parent",
+                        ));
+                    }
+                    let algorithm = if self.source_id.len() == 20 {
+                        gix::hash::Kind::Sha1
+                    } else {
+                        gix::hash::Kind::Sha256
+                    };
+                    decode_git_merge_tag(body, algorithm)?;
+                }
             }
         }
         Ok(())
     }
+}
+
+pub(crate) fn decode_git_merge_tag(
+    bytes: &[u8],
+    algorithm: gix::hash::Kind,
+) -> Result<gix::objs::TagRef<'_>> {
+    let tag = gix::objs::TagRef::from_bytes(bytes, algorithm)
+        .map_err(|_| FormatError("invalid embedded Git merge tag"))?;
+    if tag.target_kind != gix::objs::Kind::Commit || tag.name.is_empty() || tag.tagger.is_none() {
+        return Err(FormatError(
+            "embedded Git merge tag does not describe a tagged Commit",
+        ));
+    }
+    if tag.target().is_null() {
+        return Err(FormatError("embedded Git merge tag has a null Commit"));
+    }
+    Ok(tag)
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -297,8 +405,11 @@ impl MetadataObject {
                 out.identity(&commit.committer)?;
                 out.bytes(&commit.message)?;
                 if let Some(witness) = &commit.git_witness {
-                    witness.validate()?;
-                    out.push(if witness.encoding.is_some() {
+                    witness.validate(commit.parents.len())?;
+                    let merge = witness.has_merge_tags();
+                    out.push(if merge {
+                        GIT_WITNESS_MERGE
+                    } else if witness.encoding.is_some() {
                         GIT_WITNESS_ENCODING
                     } else {
                         GIT_WITNESS
@@ -306,9 +417,20 @@ impl MetadataObject {
                     out.push(&[witness.source_id.len() as u8])?;
                     out.push(&witness.source_id)?;
                     out.push(&[witness.headers.len() as u8])?;
+                    if merge {
+                        out.push(&[u8::from(witness.encoding.is_some())])?;
+                    }
                     for header in &witness.headers {
-                        out.push(&[u8::from(header.sha256)])?;
-                        out.bytes(&header.body)?;
+                        match header {
+                            GitCommitHeader::Signature { sha256, .. } => {
+                                out.push(&[u8::from(*sha256)])?
+                            }
+                            GitCommitHeader::MergeTag { parent_index, .. } => {
+                                out.push(&[2])?;
+                                out.push(&parent_index.to_le_bytes())?;
+                            }
+                        }
+                        out.bytes(header.body())?;
                     }
                     if let Some(label) = &witness.encoding {
                         out.bytes(label)?;
@@ -380,7 +502,7 @@ impl MetadataObject {
                     git_witness: if input.0.is_empty() {
                         None
                     } else {
-                        Some(Box::new(input.git_witness()?))
+                        Some(Box::new(input.git_witness(count)?))
                     },
                 })
             }
@@ -471,13 +593,14 @@ impl Encoder {
 struct Decoder<'a>(&'a [u8]);
 
 impl<'a> Decoder<'a> {
-    fn git_witness(&mut self) -> Result<GitCommitWitness> {
-        if self.0.len() > GIT_WITNESS_LIMIT + 60 + GIT_ENCODING_LIMIT + 4 {
+    fn git_witness(&mut self, parents: usize) -> Result<GitCommitWitness> {
+        if self.0.len() > GIT_WITNESS_LIMIT + 9 * u8::MAX as usize + 60 + GIT_ENCODING_LIMIT + 4 {
             return Err(FormatError("invalid Git commit witness extension"));
         }
-        let encoding = match self.take(GIT_WITNESS.len())? {
-            marker if marker == GIT_WITNESS => false,
-            marker if marker == GIT_WITNESS_ENCODING => true,
+        let schema = match self.take(GIT_WITNESS.len())? {
+            marker if marker == GIT_WITNESS => 1,
+            marker if marker == GIT_WITNESS_ENCODING => 2,
+            marker if marker == GIT_WITNESS_MERGE => 3,
             _ => return Err(FormatError("invalid Git commit witness extension")),
         };
         let width = usize::from(self.byte()?);
@@ -486,22 +609,37 @@ impl<'a> Decoder<'a> {
         }
         let source_id = self.take(width)?.to_owned();
         let count = self.byte()?;
-        if count > 2 || (count == 0 && !encoding) {
+        let has_encoding = if schema == 3 {
+            match self.byte()? {
+                0 => false,
+                1 => true,
+                _ => return Err(FormatError("invalid Git commit witness encoding flag")),
+            }
+        } else {
+            schema == 2
+        };
+        if (schema < 3 && count > 2) || (count == 0 && !has_encoding) {
             return Err(FormatError("invalid Git commit witness header count"));
         }
         let mut headers = Vec::with_capacity(count.into());
         for _ in 0..count {
-            let sha256 = match self.byte()? {
-                0 => false,
-                1 => true,
-                _ => return Err(FormatError("unknown Git signature header")),
-            };
-            headers.push(GitSignatureHeader {
-                sha256,
-                body: self.bytes()?.to_owned(),
+            headers.push(match self.byte()? {
+                id @ (0 | 1) => GitCommitHeader::Signature {
+                    sha256: id == 1,
+                    body: self.bytes()?.to_owned(),
+                },
+                2 if schema == 3 => {
+                    let mut slot = [0; 4];
+                    slot.copy_from_slice(self.take(4)?);
+                    GitCommitHeader::MergeTag {
+                        parent_index: u32::from_le_bytes(slot),
+                        body: self.bytes()?.to_owned(),
+                    }
+                }
+                _ => return Err(FormatError("unknown Git commit witness header")),
             });
         }
-        let encoding = if encoding {
+        let encoding = if has_encoding {
             Some(self.bytes()?.to_owned())
         } else {
             None
@@ -511,7 +649,10 @@ impl<'a> Decoder<'a> {
             headers,
             encoding,
         };
-        witness.validate()?;
+        if schema == 3 && !witness.has_merge_tags() {
+            return Err(FormatError("Git merge witness has no embedded tag"));
+        }
+        witness.validate(parents)?;
         Ok(witness)
     }
 

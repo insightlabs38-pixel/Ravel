@@ -2199,6 +2199,169 @@ fn scoped_git_sources_preserve_gitlinks_without_opening_submodule_donors() {
 }
 
 #[test]
+fn embedded_git_release_tag_keeps_exact_merge_ancestry_and_survives_native_backup() {
+    if !external_git() {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let key = temp.path().join("merge-fixture-key");
+    let generated = Command::new("ssh-keygen")
+        .args(["-q", "-t", "ed25519", "-N", "", "-f"])
+        .arg(&key)
+        .output();
+    if generated
+        .as_ref()
+        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+    {
+        return;
+    }
+    assert!(generated.unwrap().status.success());
+    let public = fs::read_to_string(temp.path().join("merge-fixture-key.pub")).unwrap();
+    let allowed = temp.path().join("allowed-signers");
+    fs::write(&allowed, format!("reviewer@example.test {public}")).unwrap();
+    let key_format = format!("user.signingKey={}", key.display());
+    let allowed_format = format!("gpg.ssh.allowedSignersFile={}", allowed.display());
+    for algorithm in ["sha1", "sha256"] {
+        let home = temp.path().join(algorithm);
+        fs::create_dir(&home).unwrap();
+        let source = source_with_algorithm(&home, "source", algorithm);
+        git(&source, &["checkout", "-b", "contributor"]);
+        fs::write(source.join("feature"), b"independently reviewed change\n").unwrap();
+        git(&source, &["add", "feature"]);
+        git(&source, &["commit", "-m", "feature"]);
+        let reviewed = git(&source, &["rev-parse", "HEAD"]);
+        git(
+            &source,
+            &[
+                "-c",
+                "gpg.format=ssh",
+                "-c",
+                &key_format,
+                "tag",
+                "-s",
+                "-m",
+                "reviewed feature",
+                "reviewed",
+            ],
+        );
+        git(&source, &["checkout", "main"]);
+        fs::write(source.join("baseline"), b"independent main change\n").unwrap();
+        git(&source, &["add", "baseline"]);
+        git(&source, &["commit", "-m", "baseline"]);
+        git(
+            &source,
+            &[
+                "-c",
+                "gpg.format=ssh",
+                "-c",
+                &key_format,
+                "-c",
+                &allowed_format,
+                "merge",
+                "--no-ff",
+                "--no-edit",
+                "-S",
+                "reviewed",
+            ],
+        );
+        let tip = git(&source, &["rev-parse", "HEAD"]);
+        let raw = git(&source, &["cat-file", "commit", &tip]);
+        assert!(raw.contains(&format!("mergetag object {reviewed}\n")));
+        assert!(raw.contains("gpgsig"));
+        let strict = ravel::git_exchange::import_branch(
+            &source,
+            &home.join("strict"),
+            &"main".parse().unwrap(),
+        )
+        .unwrap_err();
+        assert!(strict.to_string().contains("embedded merge tag"));
+        let native = home.join("native");
+        let report =
+            ravel::git_exchange::import_preserving_signatures(&source, &native, None, false)
+                .unwrap();
+        assert_eq!(report.preserved_merge_tags, 1);
+        assert_eq!(report.preserved_signed_commits, 1);
+        let archive = home.join("archive");
+        Repository::open(&native)
+            .unwrap()
+            .archive_refs(&archive)
+            .unwrap();
+        fs::rename(&source, home.join("offline-source")).unwrap();
+        fs::rename(&native, home.join("offline-native")).unwrap();
+        let recovered = home.join("recovered");
+        cli(
+            &home,
+            &[
+                "bundle",
+                "restore-refs",
+                archive.to_str().unwrap(),
+                "--into",
+                recovered.to_str().unwrap(),
+            ],
+        );
+        let show = cli(&recovered, &["show", "branch:main"]);
+        assert_eq!(show["git_merge_tags"][0]["name"], "reviewed");
+        assert_eq!(show["git_merge_tags"][0]["git_target"], reviewed);
+        assert_eq!(show["git_merge_tags"][0]["parent_number"], 2);
+        assert_eq!(
+            show["git_merge_tags"][0]["native_parent"],
+            show["parents"][1]
+        );
+        let returned = home.join("returned.git");
+        cli(&recovered, &["verify", "--deep"]);
+        if let Some(previous) = std::env::var_os("RAVEL_PRE_MERGE_TAG_BINARY") {
+            let old = Command::new(previous)
+                .arg("--at")
+                .arg(&recovered)
+                .args(["verify", "--deep"])
+                .output()
+                .unwrap();
+            assert!(!old.status.success());
+            assert!(
+                String::from_utf8_lossy(&old.stderr)
+                    .contains("invalid Git commit witness extension")
+            );
+        }
+        cli(
+            &recovered,
+            &[
+                "git",
+                "export",
+                "--algorithm",
+                algorithm,
+                "--into",
+                returned.to_str().unwrap(),
+            ],
+        );
+        assert_eq!(git(&returned, &["rev-parse", "HEAD"]), tip);
+        assert_eq!(git(&returned, &["cat-file", "commit", &tip]), raw);
+        git(&returned, &["fsck", "--strict"]);
+        git(
+            &returned,
+            &[
+                "-c",
+                "gpg.format=ssh",
+                "-c",
+                &allowed_format,
+                "verify-commit",
+                &tip,
+            ],
+        );
+        git(
+            &returned,
+            &[
+                "-c",
+                "gpg.format=ssh",
+                "-c",
+                &allowed_format,
+                "verify-tag",
+                "reviewed",
+            ],
+        );
+    }
+}
+
+#[test]
 fn git_signed_release_tags_roundtrip_and_verify_independently_after_native_backup() {
     if !external_git() {
         return;

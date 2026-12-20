@@ -197,8 +197,21 @@ to match the original exactly and refuses a different format or edited
 signed payload. An ordinary native descendant receives no imported
 signature. Ravel does not sign, validate trust in, or reinterpret preserved
 Git signatures. Verify them with Git and your existing trust configuration.
-Embedded merge tags, encoding and other extra headers remain unsupported
-and are never silently dropped.
+With `--preserve-signed`, Ravel also retains
+[embedded Git merge tags](https://git-scm.com/docs/signature-format).
+An embedded annotation must name an actual ordered merge parent; it does
+not add a tag ref. `show --json` reports the source tag name and the exact
+native parent. Bare export checks the binding and reconstructs the full
+Git Commit, including header order. Older readers refuse this new
+extension; previous unsigned, signed-only and encoding witnesses retain
+their original bytes. Signature trust remains Git's job.
+
+Real Git SSH-signed tags merged into independently signed Git Commits
+in both object formats round-tripped byte-for-byte after native backup
+and offline restore. Git verified the returned Commit and tag. A wider
+QEMU v2.10.0 trial (55,397 Commits) hit a separate portability boundary:
+history contains `hw/misc/aux.c` and `include/hw/misc/aux.h`, which native
+worktrees reserve as Windows device basenames.
 
 Independent Git verified real SSH-signed commits after offline reverse
 export in both Git object formats. A full ripgrep branch (2,381 commits,

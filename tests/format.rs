@@ -110,7 +110,7 @@ fn canonical_decoder_requires_tree_order_and_complete_fields() {
 
 #[test]
 fn opaque_git_witness_is_bounded_unique_and_keeps_ordinary_commit_bytes() {
-    use ravel::format::{GitCommitWitness, GitSignatureHeader};
+    use ravel::format::{GitCommitHeader, GitCommitWitness};
     let mut commit = Commit {
         git_witness: None,
         root: blob_id(b"root"),
@@ -123,7 +123,7 @@ fn opaque_git_witness_is_bounded_unique_and_keeps_ordinary_commit_bytes() {
     let signed = GitCommitWitness {
         source_id: vec![11; 20],
         encoding: None,
-        headers: vec![GitSignatureHeader {
+        headers: vec![GitCommitHeader::Signature {
             sha256: false,
             body: b"opaque\nfixture".to_vec(),
         }],
@@ -152,8 +152,54 @@ fn opaque_git_witness_is_bounded_unique_and_keeps_ordinary_commit_bytes() {
     commit.git_witness = Some(Box::new(duplicate));
     assert!(MetadataObject::Commit(commit.clone()).canonical().is_err());
     let mut large = signed;
-    large.headers[0].body = vec![b'x'; (64 << 10) + 1];
+    large.headers[0] = GitCommitHeader::Signature {
+        sha256: false,
+        body: vec![b'x'; (64 << 10) + 1],
+    };
     commit.git_witness = Some(Box::new(large));
+    assert!(MetadataObject::Commit(commit).canonical().is_err());
+}
+
+#[test]
+fn embedded_git_merge_tag_preserves_its_ordered_native_parent() {
+    use ravel::format::{GitCommitHeader, GitCommitWitness};
+    let mut commit = Commit {
+        git_witness: None,
+        root: blob_id(b"root"),
+        parents: vec![blob_id(b"left"), blob_id(b"right")],
+        author: person(),
+        committer: person(),
+        message: b"merge".to_vec(),
+    };
+    let ordinary = MetadataObject::Commit(commit.clone()).canonical().unwrap();
+    let target = "ab".repeat(20);
+    let body = format!("object {target}\ntype commit\ntag review-tip\ntagger Fixture <fixture@example.test> 1 +0000\n\nannotation\n").into_bytes();
+    commit.git_witness = Some(Box::new(GitCommitWitness {
+        source_id: vec![11; 20],
+        encoding: Some(b"ISO-8859-1".to_vec()),
+        headers: vec![
+            GitCommitHeader::MergeTag {
+                parent_index: 1,
+                body,
+            },
+            GitCommitHeader::Signature {
+                sha256: false,
+                body: b"opaque fixture".to_vec(),
+            },
+        ],
+    }));
+    let native = MetadataObject::Commit(commit.clone());
+    let raw = native.canonical().unwrap();
+    assert_eq!(&raw[ordinary.len()..ordinary.len() + 5], b"RGIT\x03");
+    assert_eq!(MetadataObject::decode(Kind::Commit, &raw).unwrap(), native);
+    assert!(MetadataObject::decode(Kind::Commit, &raw[..raw.len() - 1]).is_err());
+    let tags = commit.source_merge_tags().unwrap();
+    assert_eq!(tags.len(), 1);
+    assert_eq!(tags[0].name, b"review-tip");
+    assert_eq!(tags[0].git_target, target);
+    assert_eq!(tags[0].parent_number, 2);
+    assert_eq!(tags[0].native_parent, commit.parents[1]);
+    commit.parents.pop();
     assert!(MetadataObject::Commit(commit).canonical().is_err());
 }
 
@@ -208,7 +254,7 @@ fn tag_signature_extension_is_distinct_canonical_and_limited() {
 
 #[test]
 fn git_encoding_witness_retains_original_bytes_and_safe_display_independently_of_signatures() {
-    use ravel::format::{GitCommitWitness, GitSignatureHeader};
+    use ravel::format::{GitCommitHeader, GitCommitWitness};
     let mut commit = Commit {
         root: blob_id(b"root"),
         parents: vec![],
@@ -220,7 +266,7 @@ fn git_encoding_witness_retains_original_bytes_and_safe_display_independently_of
     let ordinary = MetadataObject::Commit(commit.clone()).canonical().unwrap();
     for signatures in [
         Vec::new(),
-        vec![GitSignatureHeader {
+        vec![GitCommitHeader::Signature {
             sha256: false,
             body: b"fixture".to_vec(),
         }],

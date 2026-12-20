@@ -3,8 +3,8 @@
 //! trusted local Git executable; no hooks, filters, checkout or network fetch.
 use crate::{
     format::{
-        Commit, GitCommitWitness, GitSignatureHeader, GitTagSignature, Identity, Kind,
-        MetadataObject, Mode, Tag, TreeEntry, git_tag_signature_offset,
+        Commit, GIT_WITNESS_LIMIT, GitCommitHeader, GitCommitWitness, GitTagSignature, Identity,
+        Kind, MetadataObject, Mode, Tag, TreeEntry, decode_git_merge_tag, git_tag_signature_offset,
     },
     object::ObjectId,
     operations::{Event, OperationKind, record},
@@ -148,6 +148,7 @@ pub struct GitImport {
     pub preserved_signed_tags: usize,
     #[serde(skip_serializing_if = "is_zero")]
     pub preserved_encoded_commits: usize,
+    pub preserved_merge_tags: usize,
     #[serde(skip_serializing_if = "is_zero")]
     pub locally_recovered_objects: usize,
 }
@@ -449,6 +450,7 @@ fn import_resolved(
     let mut preserved_signed_commits = 0;
     let mut preserved_signed_tags = 0;
     let mut preserved_encoded_commits = 0;
+    let mut preserved_merge_tags = 0;
     let mut locally_recovered_objects = 0;
     Repository::initialize_git_import(into, |local| {
         let map = local.pool().populate_provisional(|pool| {
@@ -464,6 +466,7 @@ fn import_resolved(
                 preserved_signed_commits: 0,
                 preserved_signed_tags: 0,
                 preserved_encoded_commits: 0,
+                preserved_merge_tags: 0,
             };
             for &commit in refs.branch.values() {
                 reader.translate(commit, GitKind::Commit)?;
@@ -484,6 +487,7 @@ fn import_resolved(
             preserved_signed_commits = reader.preserved_signed_commits;
             preserved_signed_tags = reader.preserved_signed_tags;
             preserved_encoded_commits = reader.preserved_encoded_commits;
+            preserved_merge_tags = reader.preserved_merge_tags;
             locally_recovered_objects = reader.locally_recovered_objects;
             Ok(reader.map)
         })?;
@@ -515,6 +519,7 @@ fn import_resolved(
         preserved_signed_commits,
         preserved_signed_tags,
         preserved_encoded_commits,
+        preserved_merge_tags,
         locally_recovered_objects,
     };
     Ok((report, refs))
@@ -882,6 +887,7 @@ struct ImportReader<'a, 'pool> {
     preserved_signed_commits: usize,
     preserved_signed_tags: usize,
     preserved_encoded_commits: usize,
+    preserved_merge_tags: usize,
 }
 
 impl<'a> ImportReader<'a, '_> {
@@ -1030,31 +1036,54 @@ impl<'a> ImportReader<'a, '_> {
                     self.limits.preserve_encoding,
                 )?;
                 let encoding = decoded.encoding.map(|label| label.to_vec());
-                let git_witness = if decoded.extra_headers.is_empty() && encoding.is_none() {
-                    None
-                } else {
-                    self.preserved_signed_commits += usize::from(!decoded.extra_headers.is_empty());
-                    self.preserved_encoded_commits += usize::from(encoding.is_some());
-                    Some(Box::new(GitCommitWitness {
-                        encoding,
-                        source_id: object.id.as_bytes().to_vec(),
-                        headers: decoded
-                            .extra_headers
-                            .iter()
-                            .map(|(name, body)| {
-                                let name: &[u8] = name.as_ref();
-                                GitSignatureHeader {
-                                    sha256: name == b"gpgsig-sha256",
-                                    body: body.to_vec(),
-                                }
-                            })
-                            .collect(),
-                    }))
-                };
                 let author = from_signature(decoded.author().map_err(git_err)?)?;
                 let committer = from_signature(decoded.committer().map_err(git_err)?)?;
                 let tree = decoded.tree();
                 let parents: Vec<_> = decoded.parents().collect();
+                let git_witness = if decoded.extra_headers.is_empty() && encoding.is_none() {
+                    None
+                } else {
+                    let mut signed = false;
+                    let mut headers = Vec::new();
+                    for (name, body) in &decoded.extra_headers {
+                        let name: &[u8] = name.as_ref();
+                        headers.push(match name {
+                            b"gpgsig" | b"gpgsig-sha256" => {
+                                signed = true;
+                                GitCommitHeader::Signature {
+                                    sha256: name == b"gpgsig-sha256",
+                                    body: body.to_vec(),
+                                }
+                            }
+                            b"mergetag" => {
+                                let tag = decode_git_merge_tag(body, object.id.kind())
+                                    .map_err(io::Error::other)?;
+                                let parent_index = parents
+                                    .iter()
+                                    .position(|id| *id == tag.target())
+                                    .filter(|_| parents.len() >= 2)
+                                    .ok_or_else(|| {
+                                        invalid("embedded Git merge tag does not point to a parent")
+                                    })?;
+                                self.preserved_merge_tags += 1;
+                                GitCommitHeader::MergeTag {
+                                    parent_index: parent_index
+                                        .try_into()
+                                        .map_err(io::Error::other)?,
+                                    body: body.to_vec(),
+                                }
+                            }
+                            _ => return Err(invalid("unsupported Git witness header")),
+                        });
+                    }
+                    self.preserved_signed_commits += usize::from(signed);
+                    self.preserved_encoded_commits += usize::from(encoding.is_some());
+                    Some(Box::new(GitCommitWitness {
+                        encoding,
+                        source_id: object.id.as_bytes().to_vec(),
+                        headers,
+                    }))
+                };
                 let native = Commit {
                     root: self.mapped(tree, Kind::Tree)?,
                     parents: parents
@@ -1066,7 +1095,7 @@ impl<'a> ImportReader<'a, '_> {
                     message: decoded.message.to_vec(),
                     git_witness,
                 };
-                exact(&object.data, &git_commit(&native, tree, parents))?;
+                exact(&object.data, &git_commit(&native, tree, parents)?)?;
                 MetadataObject::Commit(native)
             }
             GitKind::Tree => {
@@ -1196,11 +1225,25 @@ fn check_git_commit_headers(
     let mut categories = git_commit_header_categories(decoded);
     if preserve_signed {
         categories.remove("signature metadata");
+        categories.remove("embedded merge tag");
     }
     if preserve_encoding {
         categories.remove("encoding");
     }
     if categories.is_empty() {
+        if decoded.extra_headers.len() > u8::MAX as usize
+            || decoded
+                .extra_headers
+                .iter()
+                .try_fold(GIT_WITNESS_LIMIT, |remaining, (_, next)| {
+                    remaining.checked_sub(next.len())
+                })
+                .is_none()
+        {
+            return Err(invalid(
+                "Git commit witness exceeds its bounded header representation",
+            ));
+        }
         return Ok(());
     }
     let categories = categories.into_iter().collect::<Vec<_>>().join(", ");
@@ -1530,8 +1573,20 @@ fn git_signature(value: &Identity) -> gix::actor::Signature {
     }
 }
 
-fn git_commit(value: &Commit, tree: GitId, parents: Vec<GitId>) -> objs::Commit {
-    objs::Commit {
+fn git_commit(value: &Commit, tree: GitId, parents: Vec<GitId>) -> io::Result<objs::Commit> {
+    let mut extra_headers = Vec::new();
+    for header in value.git_witness.iter().flat_map(|w| &w.headers) {
+        if let GitCommitHeader::MergeTag { body, parent_index } = header {
+            let tag = decode_git_merge_tag(body, tree.kind()).map_err(io::Error::other)?;
+            if parents.get(*parent_index as usize).copied() != Some(tag.target()) {
+                return Err(invalid(
+                    "native parent no longer matches the preserved Git merge tag",
+                ));
+            }
+        }
+        extra_headers.push((header.wire_name().into(), header.body().to_vec().into()));
+    }
+    Ok(objs::Commit {
         tree,
         parents: parents.into_iter().collect(),
         author: git_signature(&value.author),
@@ -1542,20 +1597,8 @@ fn git_commit(value: &Commit, tree: GitId, parents: Vec<GitId>) -> objs::Commit 
             .and_then(|w| w.encoding.clone())
             .map(Into::into),
         message: value.message.clone().into(),
-        extra_headers: value
-            .git_witness
-            .iter()
-            .flat_map(|w| &w.headers)
-            .map(|header| {
-                let name = if header.sha256 {
-                    "gpgsig-sha256"
-                } else {
-                    "gpgsig"
-                };
-                (name.into(), header.body.clone().into())
-            })
-            .collect(),
-    }
+        extra_headers,
+    })
 }
 
 fn git_tag(value: &Tag, target: GitId) -> objs::Tag {
@@ -2204,7 +2247,7 @@ impl ExportWriter<'_> {
                 }
                 let written = self
                     .git
-                    .write_object(git_commit(&commit, tree, parents))
+                    .write_object(git_commit(&commit, tree, parents)?)
                     .map_err(git_err)?
                     .detach();
                 if commit

@@ -1556,6 +1556,14 @@ fn show(cli: &Cli, revision: &ravel::selector::Revision, stat: bool) -> io::Resu
             row["source_encoding"] = json!(label);
             row["message_bytes"] = json!(commit.message);
         }
+        let merge_tags = commit.source_merge_tags().map_err(io::Error::other)?;
+        if !merge_tags.is_empty() {
+            row["git_merge_tags"] = json!(merge_tags.into_iter().map(|tag| json!({
+                "name": String::from_utf8_lossy(&tag.name),
+                "name_bytes": tag.name, "git_target": tag.git_target,
+                "native_parent": tag.native_parent.to_string(), "parent_number": tag.parent_number,
+            })).collect::<Vec<_>>());
+        }
         writeln!(out, "{row}")
     } else {
         if let Some(tag) = found.tag {
