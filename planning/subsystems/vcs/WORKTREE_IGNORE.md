@@ -57,3 +57,17 @@ ordinary scan avoided that cost. [Final pairs](../../research/vcs/STATUS_SELECTE
 [first pairs](../../research/vcs/STATUS_SELECTED_UNTRACKED_FIRST.csv),
 and [first-variant source patch](../../research/vcs/STATUS_SELECTED_UNTRACKED_FIRST.patch).
 Reproduce with `python3 scripts/status-untracked-scope-holdout.py OLD NEW RAVEL_ROOT SCRATCH REV`.
+
+### Common filename suffixes
+
+A single leading star before a literal filename suffix is supported:
+`*.log` and `**/*.log` match at any depth, `/*.bak` only at the root,
+and `logs/*.json` only under the literal parent `logs`. A trailing
+slash limits the match to directories and their descendants.
+These rules are case-sensitive. General wildcard expressions, bracket
+classes and negation remain unsupported.
+
+Matches affect untracked discovery and recursive add. A tracked edit
+remains visible, and an explicit add can still select an ignored file.
+Native tests cover both nested and rooted names, directory-only
+inheritance, tracked edits, recursive add, and explicit add.

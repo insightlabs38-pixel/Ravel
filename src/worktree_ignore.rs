@@ -2,7 +2,11 @@
 use crate::path::RepoPath;
 use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt};
 use cap_std::fs::{Dir, OpenOptions};
-use std::{collections::BTreeSet, io, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io,
+    path::Path,
+};
 
 const FILE: &str = ".ravelignore";
 const MAX_BYTES: u64 = 64 << 10;
@@ -14,6 +18,38 @@ pub(crate) struct IgnoreRules {
     directory: BTreeSet<String>,
     any_name: BTreeSet<String>,
     directory_name: BTreeSet<String>,
+    suffix_name: SuffixRules,
+    suffix_rooted: BTreeMap<String, SuffixRules>,
+}
+
+#[derive(Default)]
+struct SuffixRules {
+    any: BTreeSet<String>,
+    directory: BTreeSet<String>,
+}
+
+impl SuffixRules {
+    fn add(&mut self, suffix: String, only_directory: bool) {
+        if only_directory {
+            self.directory.insert(suffix);
+        } else {
+            self.any.insert(suffix);
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.any.is_empty() && self.directory.is_empty()
+    }
+
+    fn matches(&self, basename: &str, is_directory: bool) -> bool {
+        if self.is_empty() {
+            return false;
+        }
+        basename.match_indices('.').any(|(offset, _)| {
+            let tail = &basename[offset..];
+            self.any.contains(tail) || (is_directory && self.directory.contains(tail))
+        })
+    }
 }
 
 impl IgnoreRules {
@@ -63,7 +99,7 @@ impl IgnoreRules {
                 io::Error::new(
                     io::ErrorKind::InvalidData,
                     format!(
-                        ".ravelignore line {} needs a literal portable root-relative path or **/NAME",
+                        ".ravelignore line {} needs a literal portable path, **/NAME, or *.SUFFIX",
                         index + 1
                     ),
                 )
@@ -82,6 +118,26 @@ impl IgnoreRules {
                 || (name_rule && name.contains('/'))
             {
                 return Err(bad());
+            }
+            let (parent, basename) = name.rsplit_once('/').unwrap_or(("", name));
+            if let Some(suffix) = basename.strip_prefix('*') {
+                if suffix.len() < 2 || !suffix.starts_with('.') {
+                    return Err(bad());
+                }
+                // The sole wildcard is the leading star in a basename.
+                // Parse the remaining suffix using the ordinary portable
+                // component rules, rather than building a glob automaton.
+                let suffix: RepoPath = suffix.parse().map_err(|_| bad())?;
+                let rule = if name_rule || (parent.is_empty() && !line.trim().starts_with('/')) {
+                    &mut result.suffix_name
+                } else {
+                    if !parent.is_empty() {
+                        let _: RepoPath = parent.parse().map_err(|_| bad())?;
+                    }
+                    result.suffix_rooted.entry(parent.to_owned()).or_default()
+                };
+                rule.add(suffix.as_str().to_owned(), only_directory);
+                continue;
             }
             let parsed: RepoPath = name.parse().map_err(|_| bad())?;
             let set = match (name_rule, only_directory) {
@@ -106,20 +162,72 @@ impl IgnoreRules {
         {
             return true;
         }
-        if self.any_name.is_empty() && self.directory_name.is_empty() {
+        if !self.any_name.is_empty() || !self.directory_name.is_empty() {
+            let mut parts = path.rsplit('/');
+            let leaf = parts.next().unwrap_or(path);
+            if self.any_name.contains(leaf)
+                || (is_directory && self.directory_name.contains(leaf))
+                || parts
+                    .any(|name| self.any_name.contains(name) || self.directory_name.contains(name))
+            {
+                return true;
+            }
+        }
+        if self.suffix_name.is_empty() && self.suffix_rooted.is_empty() {
             return false;
         }
-        let mut parts = path.rsplit('/');
-        let leaf = parts.next().unwrap_or(path);
-        self.any_name.contains(leaf)
-            || (is_directory && self.directory_name.contains(leaf))
-            || parts.any(|name| self.any_name.contains(name) || self.directory_name.contains(name))
+        let matches = |entry: &str, directory| {
+            let (parent, basename) = entry.rsplit_once('/').unwrap_or(("", entry));
+            self.suffix_name.matches(basename, directory)
+                || self
+                    .suffix_rooted
+                    .get(parent)
+                    .is_some_and(|rule| rule.matches(basename, directory))
+        };
+        matches(path, is_directory)
+            || path
+                .match_indices('/')
+                .any(|(cut, _)| matches(&path[..cut], true))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::IgnoreRules;
+
+    #[test]
+    fn suffixes_distinguish_literal_parents_and_unanchored_basenames() {
+        let rules = IgnoreRules::parse("*.log\n**/*.swp\n/*.bak\ncache/*.tar.gz/\n").unwrap();
+        for (path, is_dir) in [
+            ("root.log", false),
+            ("nested/root.log", false),
+            ("deep/vim.swp", false),
+            ("root.bak", false),
+            ("cache/data.tar.gz", true),
+            ("cache/data.tar.gz/chunk", false),
+        ] {
+            assert!(rules.matches(path, is_dir), "{path}");
+        }
+        for (path, is_dir) in [
+            ("nested/root.bak", false),
+            ("pkg/cache/data.tar.gz", true),
+            ("cache/data.tar.gz", false),
+            ("cache/inner/data.tar.gz", true),
+            ("root.log.keep", false),
+            ("foo.LOG", false),
+        ] {
+            assert!(!rules.matches(path, is_dir), "{path}");
+        }
+        for rule in [
+            "**/*",
+            "file*.log",
+            "*.log?",
+            "nested*/*.log",
+            "**/nested/*.log",
+        ] {
+            assert!(IgnoreRules::parse(rule).is_err(), "{rule}");
+        }
+    }
 
     #[test]
     fn literal_name_rules_apply_to_real_directories_and_ancestors() {

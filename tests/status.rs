@@ -126,7 +126,7 @@ fn native_ignore_prunes_only_untracked_paths_and_explains_ignored_roots() {
     assert_eq!(removed.staged, Some(Change::Deleted));
     assert_eq!(removed.working, Some(Change::Ignored));
 
-    fs::write(root.join(".ravelignore"), "*.log\n").unwrap();
+    fs::write(root.join(".ravelignore"), "prefix*.log\n").unwrap();
     assert!(
         repo.workspace_status(true)
             .unwrap_err()
