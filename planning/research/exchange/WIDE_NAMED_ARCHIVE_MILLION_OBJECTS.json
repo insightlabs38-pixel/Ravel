@@ -1,0 +1,16 @@
+{
+  "exact_active_commit": "5500abae516106fc2a20b7d5b08fb82571745bbb629f8031778e4112ae132b9f",
+  "archive_bytes": 72153271,
+  "recovered_objects": {
+    "commits": 382,
+    "trees": 1255,
+    "blobs": 1001278,
+    "tags": 0
+  },
+  "pack_rows": [
+    1000000,
+    1278
+  ],
+  "default_refused_before_publication": true,
+  "original_native_sender_offline": true
+}

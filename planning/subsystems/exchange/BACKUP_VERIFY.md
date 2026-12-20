@@ -143,6 +143,20 @@ offline. The 2 GiB file matched exactly. Default and undersized admissions
 refused without publishing an output. The wide fixture intentionally
 repeats bytes; its encoded size is not a compression claim.
 
+The independent `--object-budget` applies to named archive writes, restores
+and rehearsal. The default stays at one million typed objects. Choose
+`bundle verify-refs --packed` to verify through a fresh packed repository.
+A larger packed restore starts a second pack within the private destination
+when the first reaches its format limit; no ref becomes visible until all
+packs, the footer and the typed closure match. A one-pack receipt is
+unchanged, while wide receipts include `additional_packs`.
+
+A [QOI-derived mixed real/synthetic holdout](../../research/exchange/WIDE_NAMED_ARCHIVE_MILLION_OBJECTS.json)
+restored and independently verified 1,002,915 objects in two packs
+(1,000,000 and 1,278 Blob rows). The exact native tip matched with the
+sender offline; default admission refused before creating a destination.
+A process cut after sealing the first pack left no visible repository.
+
 ### Wide portable Project archives
 
 Supply `--byte-budget BYTES` independently to a full Project archive writer,

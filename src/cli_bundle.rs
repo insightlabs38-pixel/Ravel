@@ -64,6 +64,9 @@ pub(super) enum BundleCommand {
         /// Independently admit this many named refs (default 8,192).
         #[arg(long, value_parser = clap::value_parser!(u32).range(1..=131_072))]
         ref_budget: Option<u32>,
+        /// Independently admit this many typed objects (default one million).
+        #[arg(long)]
+        object_budget: Option<usize>,
     },
     /// Restore an archive's repository identity, branch names and tags.
     RestoreRefs {
@@ -82,10 +85,16 @@ pub(super) enum BundleCommand {
         /// Independently admit this many named refs (default 8,192).
         #[arg(long, value_parser = clap::value_parser!(u32).range(1..=131_072))]
         ref_budget: Option<u32>,
+        /// Independently admit this many typed objects (default one million).
+        #[arg(long)]
+        object_budget: Option<usize>,
     },
     /// Rehearse restoring every archived native ref in disposable scratch.
     VerifyRefs {
         input: PathBuf,
+        /// Verify through an independently restored packed pool in scratch.
+        #[arg(long)]
+        packed: bool,
         #[arg(long)]
         scratch: Option<PathBuf>,
         /// Independently admit this many decoded object bytes (default 2 GiB).
@@ -94,6 +103,9 @@ pub(super) enum BundleCommand {
         /// Independently admit this many named refs (default 8,192).
         #[arg(long, value_parser = clap::value_parser!(u32).range(1..=131_072))]
         ref_budget: Option<u32>,
+        /// Independently admit this many typed objects (default one million).
+        #[arg(long)]
+        object_budget: Option<usize>,
     },
     /// Restore a native bundle into a fresh repository.
     Restore {
@@ -108,10 +120,12 @@ pub(super) enum BundleCommand {
 fn archive_budget(
     bytes: Option<u64>,
     refs: Option<u32>,
+    objects: Option<usize>,
 ) -> ravel::repository_archive::RepositoryArchiveBudget {
     ravel::repository_archive::RepositoryArchiveBudget {
         payload_bytes: bytes,
         refs: refs.map(|n| n as usize),
+        objects,
     }
 }
 
@@ -148,13 +162,14 @@ pub(super) fn run(cli: &crate::Cli, command: &BundleCommand) -> io::Result<()> {
         checkout: true,
         byte_budget,
         ref_budget,
+        object_budget,
     } = command
     {
         let receipt = ravel::repository_archive::restore_refs_checkout_with_admission(
             input,
             into,
             *packed,
-            archive_budget(*byte_budget, *ref_budget),
+            archive_budget(*byte_budget, *ref_budget, *object_budget),
         )?;
         let mut out = io::stdout().lock();
         return if cli.json {
@@ -184,23 +199,21 @@ pub(super) fn run(cli: &crate::Cli, command: &BundleCommand) -> io::Result<()> {
         checkout: false,
         byte_budget,
         ref_budget,
+        object_budget,
     } = command
     {
         let receipt = ravel::repository_archive::restore_refs_packed_with_admission(
             input,
             into,
-            archive_budget(*byte_budget, *ref_budget),
+            archive_budget(*byte_budget, *ref_budget, *object_budget),
         )?;
         let mut out = io::stdout().lock();
         return if cli.json {
-            writeln!(
-                out,
-                "{}",
-                json!({
-                    "schema":1, "archive":receipt.archive, "pack":receipt.pack,
-                    "minimum_repository_schema":receipt.minimum_repository_schema,
-                })
-            )
+            writeln!(out, "{}", {
+                let mut result = serde_json::to_value(&receipt).map_err(io::Error::other)?;
+                result["schema"] = json!(1);
+                result
+            })
         } else {
             writeln!(
                 out,
@@ -213,6 +226,11 @@ pub(super) fn run(cli: &crate::Cli, command: &BundleCommand) -> io::Result<()> {
                     ""
                 },
                 receipt.pack.entries
+                    + receipt
+                        .additional_packs
+                        .iter()
+                        .map(|pack| pack.entries)
+                        .sum::<usize>()
             )
         };
     }
@@ -226,6 +244,7 @@ pub(super) fn run(cli: &crate::Cli, command: &BundleCommand) -> io::Result<()> {
             archive_active,
             byte_budget,
             ref_budget,
+            object_budget,
         } => {
             let selection =
                 (!branches.is_empty()).then(|| ravel::repository_archive::ArchiveRefSelection {
@@ -239,7 +258,7 @@ pub(super) fn run(cli: &crate::Cli, command: &BundleCommand) -> io::Result<()> {
                     into,
                     *compact,
                     selection,
-                    archive_budget(*byte_budget, *ref_budget),
+                    archive_budget(*byte_budget, *ref_budget, *object_budget),
                 )?,
                 false,
             ))
@@ -249,28 +268,40 @@ pub(super) fn run(cli: &crate::Cli, command: &BundleCommand) -> io::Result<()> {
             into,
             byte_budget,
             ref_budget,
+            object_budget,
             ..
         } => Some((
             ravel::repository_archive::restore_refs_with_admission(
                 input,
                 into,
-                archive_budget(*byte_budget, *ref_budget),
+                archive_budget(*byte_budget, *ref_budget, *object_budget),
             )?,
             false,
         )),
         BundleCommand::VerifyRefs {
             input,
+            packed,
             scratch,
             byte_budget,
             ref_budget,
-        } => Some((
-            ravel::repository_archive::verify_refs_with_admission(
-                input,
-                scratch.as_deref(),
-                archive_budget(*byte_budget, *ref_budget),
-            )?,
-            true,
-        )),
+            object_budget,
+        } => {
+            let budget = archive_budget(*byte_budget, *ref_budget, *object_budget);
+            let receipt = if *packed {
+                ravel::repository_archive::verify_packed_refs_with_admission(
+                    input,
+                    scratch.as_deref(),
+                    budget,
+                )?
+            } else {
+                ravel::repository_archive::verify_refs_with_admission(
+                    input,
+                    scratch.as_deref(),
+                    budget,
+                )?
+            };
+            Some((receipt, true))
+        }
         _ => None,
     } {
         let mut out = io::stdout().lock();

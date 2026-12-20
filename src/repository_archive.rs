@@ -26,6 +26,7 @@ const HEADER_BYTES_PER_REF: usize = 384;
 pub struct RepositoryArchiveBudget {
     pub payload_bytes: Option<u64>,
     pub refs: Option<usize>,
+    pub objects: Option<usize>,
 }
 
 impl From<Option<u64>> for RepositoryArchiveBudget {
@@ -33,6 +34,7 @@ impl From<Option<u64>> for RepositoryArchiveBudget {
         Self {
             payload_bytes,
             refs: None,
+            objects: None,
         }
     }
 }
@@ -53,11 +55,30 @@ impl RepositoryArchiveBudget {
         MAX_HEADER.max(refs * HEADER_BYTES_PER_REF + 1024)
     }
 
-    fn compact_limits(self, header: usize) -> io::Result<compact::Limits> {
-        self.payload_bytes
-            .map_or(Ok(compact::Limits::with_header(header)), |limit| {
-                compact::Limits::with_header_budget(header, limit)
-            })
+    fn object_limit(self) -> io::Result<usize> {
+        let objects = crate::verify::graph_budget(self.objects)?;
+        if u32::try_from(objects).is_err() {
+            return Err(invalid(
+                "repository archive object budget exceeds its wire count",
+            ));
+        }
+        Ok(objects)
+    }
+
+    fn compact_limits(self, header: usize, objects: usize) -> io::Result<compact::Limits> {
+        if objects == bundle::MAX_COUNT {
+            return self
+                .payload_bytes
+                .map_or(Ok(compact::Limits::with_header(header)), |limit| {
+                    compact::Limits::with_header_budget(header, limit)
+                });
+        }
+        let native = self
+            .payload_bytes
+            .unwrap_or(bundle::MAX_BYTES)
+            .checked_add(objects as u64 * 41 + header as u64 + 128)
+            .ok_or_else(|| invalid("repository archive decoded byte budget overflows"))?;
+        compact::Limits::with_wire_budget(native)
     }
 }
 
@@ -117,6 +138,8 @@ pub struct ArchiveRefSelection<'a> {
 pub struct PackedRepositoryArchive {
     pub archive: RepositoryArchive,
     pub pack: crate::pool::PackAttachment,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub additional_packs: Vec<crate::pool::PackAttachment>,
     pub minimum_repository_schema: u32,
 }
 
@@ -298,14 +321,15 @@ impl Header {
         Ok(roots)
     }
 
-    fn closure(&self, repo: &Repository) -> io::Result<BTreeMap<ObjectId, Kind>> {
+    fn closure(&self, repo: &Repository, objects: usize) -> io::Result<BTreeMap<ObjectId, Kind>> {
         // Emission or provisional ingestion verifies every Blob byte.
-        self.closure_checked(repo, |_| Ok(()))
+        self.closure_checked(repo, objects, |_| Ok(()))
     }
 
     fn closure_checked(
         &self,
         repo: &Repository,
+        objects: usize,
         check_blob: impl FnMut(ObjectId) -> io::Result<()>,
     ) -> io::Result<BTreeMap<ObjectId, Kind>> {
         let roots = self.roots()?;
@@ -315,9 +339,10 @@ impl Header {
             }
         }
         let mut records = BTreeMap::new();
-        crate::verify::walk_in_pool(
-            repo.pool(),
+        crate::verify::walk_with_blob_check_and_budget(
+            repo,
             roots,
+            objects,
             |kind, id| {
                 if records.insert(id, kind).is_some_and(|prior| prior != kind) {
                     return Err(invalid("archive uses one identity as multiple kinds"));
@@ -410,17 +435,18 @@ impl Repository {
         budget: RepositoryArchiveBudget,
     ) -> io::Result<RepositoryArchive> {
         let refs = budget.ref_limit()?;
+        let object_limit = budget.object_limit()?;
         let header_limit = budget.header_limit(refs);
         let limits = compressed
-            .then(|| budget.compact_limits(header_limit))
+            .then(|| budget.compact_limits(header_limit, object_limit))
             .transpose()?;
         let header = Header::capture_bounded(self, selection.as_ref(), refs)?;
         let encoded = serde_json::to_vec(&header).map_err(io::Error::other)?;
         if encoded.len() > header_limit {
             return Err(invalid("repository archive header exceeds its byte limit"));
         }
-        let objects = header.closure(self)?;
-        if !(1..=bundle::MAX_COUNT).contains(&objects.len()) {
+        let objects = header.closure(self, object_limit)?;
+        if !(1..=object_limit).contains(&objects.len()) {
             return Err(invalid("bundle object count exceeds bounds"));
         }
         let byte_budget = budget.payload_bytes;
@@ -493,6 +519,8 @@ pub struct CheckedOutRepositoryArchive {
     pub checkout: crate::materialize::Materialized,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pack: Option<crate::pool::PackAttachment>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub additional_packs: Vec<crate::pool::PackAttachment>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub minimum_repository_schema: Option<u32>,
 }
@@ -533,6 +561,7 @@ pub fn restore_refs_checkout_with_admission(
             .checkout
             .ok_or_else(|| invalid("archive checkout lost its receipt"))?,
         pack: result.pack,
+        additional_packs: result.additional_packs,
         minimum_repository_schema: packed.then_some(bundle::PACKED_RESTORE_SCHEMA),
     })
 }
@@ -566,6 +595,7 @@ pub fn restore_refs_packed_with_admission(
         pack: result
             .pack
             .ok_or_else(|| invalid("named-ref packed restore lost its receipt"))?,
+        additional_packs: result.additional_packs,
         minimum_repository_schema: bundle::PACKED_RESTORE_SCHEMA,
     })
 }
@@ -573,6 +603,7 @@ pub fn restore_refs_packed_with_admission(
 struct RestoreLayout {
     archive: RepositoryArchive,
     pack: Option<crate::pool::PackAttachment>,
+    additional_packs: Vec<crate::pool::PackAttachment>,
     checkout: Option<crate::materialize::Materialized>,
 }
 
@@ -583,13 +614,31 @@ fn restore_refs_layout(
     with_checkout: bool,
     budget: impl Into<RepositoryArchiveBudget>,
 ) -> io::Result<RestoreLayout> {
-    let budget = budget.into();
+    restore_refs_layout_with_pack_rows(
+        input,
+        into,
+        packed,
+        with_checkout,
+        budget.into(),
+        crate::blob_pack::MAX_ROWS,
+    )
+}
+
+fn restore_refs_layout_with_pack_rows(
+    input: &Path,
+    into: &Path,
+    packed: bool,
+    with_checkout: bool,
+    budget: RepositoryArchiveBudget,
+    rows_per_pack: usize,
+) -> io::Result<RestoreLayout> {
     let refs = budget.ref_limit()?;
+    let object_limit = budget.object_limit()?;
     let byte_budget = budget.payload_bytes;
     let header_limit = budget.header_limit(refs);
     let mut reader = HashReader::new(compact::Input::open(
         crate::io::open_regular_nofollow(input)?,
-        budget.compact_limits(header_limit)?,
+        budget.compact_limits(header_limit, object_limit)?,
     )?);
     let mut magic = [0; MAGIC.len()];
     reader.read_exact(&mut magic)?;
@@ -611,30 +660,39 @@ fn restore_refs_layout(
     }
     header.roots()?;
     let count = u32::from_le_bytes(read(&mut reader)?) as usize;
+    if !(1..=object_limit).contains(&count) {
+        return Err(invalid(
+            "named-ref archive exceeds its admitted object count",
+        ));
+    }
     bundle::restore_new(
         into,
         |target| {
             let mut bytes = 0;
-            let mut attachment = None;
+            let mut attachments = Vec::new();
             let mut checkout = None;
             Repository::initialize_bundle_restore(target, Some(header.repository), |repo| {
                 let (actual, builder) = if packed {
-                    let (records, builder) = bundle::read_private_packed_records(
+                    let (records, completed, builder) = read_named_packed_records(
                         repo,
                         count,
                         &mut reader,
                         &mut bytes,
                         byte_budget,
+                        object_limit,
+                        rows_per_pack,
                     )?;
-                    (records, Some(builder))
+                    attachments = completed;
+                    (records, builder)
                 } else {
                     (
-                        bundle::read_private_records_with_budget(
+                        bundle::read_private_records_with_admission(
                             repo.pool(),
                             count,
                             &mut reader,
                             &mut bytes,
                             byte_budget,
+                            object_limit,
                         )?,
                         None,
                     )
@@ -647,12 +705,19 @@ fn restore_refs_layout(
                         "repository archive checksum mismatch or trailing bytes",
                     ));
                 }
-                let expected = if let Some(builder) = builder {
-                    attachment = Some(builder.publish()?);
+                let expected = if packed {
+                    if let Some(builder) = builder {
+                        attachments.push(builder.publish()?);
+                    }
+                    if attachments.is_empty() {
+                        return Err(invalid(
+                            "packed named-ref restore requires at least one Blob",
+                        ));
+                    }
                     bundle::restore_cut("packed-refs-before-verify");
-                    header.closure_checked(repo, |id| repo.pool().verify_blob(id))?
+                    header.closure_checked(repo, object_limit, |id| repo.pool().verify_blob(id))?
                 } else {
-                    header.closure(repo)?
+                    header.closure(repo, object_limit)?
                 };
                 if actual != expected {
                     return Err(invalid(
@@ -678,14 +743,77 @@ fn restore_refs_layout(
                 }
                 Ok(())
             })?;
+            let mut packs = attachments.into_iter();
             Ok(RestoreLayout {
                 archive: header.receipt(count, bytes),
-                pack: attachment,
+                pack: packs.next(),
+                additional_packs: packs.collect(),
                 checkout,
             })
         },
         || {},
     )
+}
+
+type NamedPackedRecords = (
+    BTreeMap<ObjectId, Kind>,
+    Vec<crate::pool::PackAttachment>,
+    Option<crate::pack_catalog::RestorePack>,
+);
+
+/// Large named closures can span independently verified native packs. All
+/// pack publication here is inside the unpublished destination repository.
+fn read_named_packed_records(
+    repo: &Repository,
+    count: usize,
+    input: &mut impl Read,
+    total: &mut u64,
+    byte_budget: Option<u64>,
+    object_limit: usize,
+    rows_per_pack: usize,
+) -> io::Result<NamedPackedRecords> {
+    use crate::blob_pack::MAX_BYTES as PACK_BYTES;
+    let mut attachments = Vec::new();
+    let mut pack: Option<crate::pack_catalog::RestorePack> = None;
+    let mut rows = 0;
+    let mut bytes = 0u64;
+    let inventory = repo.pool().populate_provisional(|population| {
+        bundle::read_record_inventory_with_admission(
+            count,
+            input,
+            total,
+            byte_budget,
+            object_limit,
+            |source, id, kind, len| {
+                if kind != Kind::Blob {
+                    return bundle::write_bundle_record(population, source, id, kind, len);
+                }
+                if len > PACK_BYTES {
+                    return Err(invalid("named-ref Blob exceeds its physical pack budget"));
+                }
+                if rows == rows_per_pack || bytes > PACK_BYTES - len {
+                    attachments.push(
+                        pack.take()
+                            .ok_or_else(|| invalid("named-ref archive lost a staged pack"))?
+                            .publish()?,
+                    );
+                    bundle::restore_cut("packed-refs-between-packs");
+                    rows = 0;
+                    bytes = 0;
+                }
+                if pack.is_none() {
+                    pack = Some(repo.pool().begin_private_restore_pack()?);
+                }
+                pack.as_mut()
+                    .ok_or_else(|| invalid("named-ref archive lost its staged pack"))?
+                    .push(source, id, len)?;
+                rows += 1;
+                bytes += len;
+                Ok(())
+            },
+        )
+    })?;
+    Ok((inventory, attachments, pack))
 }
 
 fn install_refs(repo: &Repository, header: &Header) -> io::Result<()> {
@@ -759,15 +887,36 @@ pub fn verify_refs_with_admission(
     scratch: Option<&Path>,
     budget: RepositoryArchiveBudget,
 ) -> io::Result<RepositoryArchive> {
+    verify_refs_layout(input, scratch, budget, false)
+}
+
+pub fn verify_packed_refs_with_admission(
+    input: &Path,
+    scratch: Option<&Path>,
+    budget: RepositoryArchiveBudget,
+) -> io::Result<RepositoryArchive> {
+    verify_refs_layout(input, scratch, budget, true)
+}
+
+fn verify_refs_layout(
+    input: &Path,
+    scratch: Option<&Path>,
+    budget: RepositoryArchiveBudget,
+    packed: bool,
+) -> io::Result<RepositoryArchive> {
     let temp = match scratch {
         Some(path) => tempfile::tempdir_in(path)?,
         None => tempfile::tempdir()?,
     };
     let location = temp.path().join("repository");
-    let receipt = restore_refs_with_admission(input, &location, budget)?;
+    let receipt = if packed {
+        restore_refs_packed_with_admission(input, &location, budget)?.archive
+    } else {
+        restore_refs_with_admission(input, &location, budget)?
+    };
     let repo = Repository::open(&location)?;
     let actual = Header::capture_bounded(&repo, None, budget.ref_limit()?)?;
-    let deep = repo.verify(true)?;
+    let deep = repo.verify_with_object_budget(true, budget.objects)?;
     let count = deep.objects.commits + deep.objects.trees + deep.objects.blobs + deep.objects.tags;
     if actual.repository != receipt.repository
         || actual.refs != receipt.refs
@@ -798,6 +947,105 @@ mod packed_tests {
     use super::*;
     use crate::format::Identity;
     use std::{fs, process::Command};
+
+    #[test]
+    fn explicit_named_archive_object_budget_keeps_exact_bytes_and_refuses_before_visibility() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("source");
+        fs::create_dir(&root).unwrap();
+        let repo = Repository::initialize(&root).unwrap();
+        fs::write(root.join("one"), b"archive admission fixture").unwrap();
+        repo.stage_files(vec!["one".parse().unwrap()]).unwrap();
+        let tip = repo
+            .commit_staged(
+                &"main".parse().unwrap(),
+                Identity {
+                    name: b"Fixture".to_vec(),
+                    email: b"fixture@example.test".to_vec(),
+                    seconds: 1,
+                    offset_minutes: 0,
+                },
+                b"exact three objects".to_vec(),
+            )
+            .unwrap();
+        let narrow = RepositoryArchiveBudget {
+            objects: Some(2),
+            ..Default::default()
+        };
+        let exact = RepositoryArchiveBudget {
+            objects: Some(3),
+            ..Default::default()
+        };
+        for compact in [false, true] {
+            let path = |name| temp.path().join(format!("{name}-{compact}"));
+            let ordinary = path("ordinary");
+            let admitted = path("admitted");
+            let cancelled = path("denied");
+            assert!(
+                repo.archive_refs_with_admission(&cancelled, compact, None, narrow)
+                    .is_err()
+            );
+            assert!(!cancelled.exists());
+            repo.archive_refs_with_admission(&ordinary, compact, None, Default::default())
+                .unwrap();
+            repo.archive_refs_with_admission(&admitted, compact, None, exact)
+                .unwrap();
+            assert_eq!(fs::read(&ordinary).unwrap(), fs::read(&admitted).unwrap());
+            assert!(restore_refs_packed_with_admission(&admitted, &cancelled, narrow).is_err());
+            assert!(!cancelled.exists());
+            let result =
+                restore_refs_packed_with_admission(&admitted, &path("packed"), exact).unwrap();
+            assert_eq!(result.archive.objects, 3);
+            assert_eq!(result.pack.entries, 1);
+            assert!(result.additional_packs.is_empty());
+            let proof = verify_packed_refs_with_admission(&admitted, None, exact).unwrap();
+            assert_eq!(proof.refs[0].id, tip.to_string());
+        }
+    }
+
+    #[test]
+    fn named_record_reader_splits_the_physical_pack_inside_one_private_restore() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("source");
+        let target = temp.path().join("target");
+        fs::create_dir(&source).unwrap();
+        fs::create_dir(&target).unwrap();
+        let repo = Repository::initialize(&source).unwrap();
+        let mut objects = BTreeMap::new();
+        for n in 0..5 {
+            let body = [n; 31];
+            let id = repo
+                .pool()
+                .put_blob(body.as_slice(), body.len() as u64)
+                .unwrap();
+            objects.insert(id, Kind::Blob);
+        }
+        let mut wire = Vec::new();
+        bundle::write_records_with_budget(&repo, &objects, &mut wire, &mut 0, None).unwrap();
+        Repository::initialize_bundle_restore(&target, None, |repo| {
+            let (seen, mut packs, tail) = read_named_packed_records(
+                repo,
+                objects.len(),
+                &mut wire.as_slice(),
+                &mut 0,
+                None,
+                objects.len(),
+                2,
+            )?;
+            assert_eq!(seen, objects);
+            assert_eq!(
+                packs.iter().map(|pack| pack.entries).collect::<Vec<_>>(),
+                [2, 2]
+            );
+            packs.push(tail.unwrap().publish()?);
+            assert_eq!(packs.last().unwrap().entries, 1);
+            for id in objects.keys() {
+                repo.pool().verify_blob(*id)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    }
 
     #[test]
     fn named_archive_budgets_are_independent_and_preserve_wire_bytes() {
@@ -871,7 +1119,7 @@ mod packed_tests {
         }
         assert!(
             RepositoryArchiveBudget::from(Some(u64::MAX))
-                .compact_limits(MAX_HEADER)
+                .compact_limits(MAX_HEADER, bundle::MAX_COUNT)
                 .is_err()
         );
     }
@@ -884,6 +1132,16 @@ mod packed_tests {
         let output = std::env::var_os("RAVEL_TEST_PACKED_REFS_OUTPUT").unwrap();
         if std::env::var_os("RAVEL_TEST_CHECKOUT_REFS").is_some() {
             restore_refs_checkout(Path::new(&input), Path::new(&output), true).unwrap();
+        } else if std::env::var_os("RAVEL_TEST_PACKED_REFS_SPLIT").is_some() {
+            restore_refs_layout_with_pack_rows(
+                Path::new(&input),
+                Path::new(&output),
+                true,
+                false,
+                Default::default(),
+                1,
+            )
+            .unwrap();
         } else {
             restore_refs_packed(Path::new(&input), Path::new(&output)).unwrap();
         }
@@ -943,6 +1201,21 @@ mod packed_tests {
             assert_eq!(result.status.code(), Some(exit), "{boundary}: {result:?}");
             assert!(!output.exists());
         }
+        let boundary = "packed-refs-between-packs";
+        let result = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "repository_archive::packed_tests::packed_named_cut_child",
+            ])
+            .env("RAVEL_TEST_PACKED_REFS_INPUT", &input)
+            .env("RAVEL_TEST_PACKED_REFS_OUTPUT", &output)
+            .env("RAVEL_TEST_PACKED_REFS_SPLIT", "1")
+            .env("RAVEL_TEST_BUNDLE_CUT", boundary)
+            .output()
+            .unwrap();
+        assert_eq!(result.status.code(), Some(81), "{boundary}: {result:?}");
+        assert!(!output.exists());
+
         for boundary in [
             "refs-before-checkout",
             "refs-after-checkout",
@@ -1065,6 +1338,7 @@ mod selected_archive_scale_tests {
             let budget = RepositoryArchiveBudget {
                 payload_bytes: Some(8192),
                 refs: Some(MAX_REFS + 1),
+                objects: None,
             };
             let complete = root.join("wide-compact-refs");
             let receipt = repo

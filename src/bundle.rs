@@ -26,7 +26,7 @@ pub(crate) use packed_restore::{
     PACKED_RESTORE_SCHEMA, copy_and_publish_private_packed_clone,
     copy_and_publish_private_packed_clone_with_budget,
     copy_and_publish_private_packed_clone_with_policy, copy_and_publish_private_packed_inventory,
-    fence_reader, fence_reader_with_layout, read_private_packed_records,
+    fence_reader, fence_reader_with_layout,
 };
 pub use packed_restore::{PackedRestoreReceipt, restore_packed};
 
@@ -745,9 +745,20 @@ fn read_record_inventory<R: Read>(
     reader: &mut R,
     total: &mut u64,
     budget: Option<u64>,
+    store: impl FnMut(&mut R, ObjectId, Kind, u64) -> io::Result<()>,
+) -> io::Result<BTreeMap<ObjectId, Kind>> {
+    read_record_inventory_with_admission(count, reader, total, budget, MAX_COUNT, store)
+}
+
+pub(crate) fn read_record_inventory_with_admission<R: Read>(
+    count: usize,
+    reader: &mut R,
+    total: &mut u64,
+    budget: Option<u64>,
+    count_limit: usize,
     mut store: impl FnMut(&mut R, ObjectId, Kind, u64) -> io::Result<()>,
 ) -> io::Result<BTreeMap<ObjectId, Kind>> {
-    if count == 0 || count > MAX_COUNT {
+    if count == 0 || count > count_limit {
         return Err(invalid("bundle object count exceeds bounds"));
     }
     let mut received = BTreeMap::new();
@@ -767,7 +778,7 @@ fn read_record_inventory<R: Read>(
     Ok(received)
 }
 
-fn write_bundle_record(
+pub(crate) fn write_bundle_record(
     into: &mut RecordPopulation<'_>,
     reader: &mut impl Read,
     id: ObjectId,
@@ -833,7 +844,18 @@ pub(crate) fn read_private_records_with_budget(
     total: &mut u64,
     budget: Option<u64>,
 ) -> io::Result<BTreeMap<ObjectId, Kind>> {
-    if count == 0 || count > MAX_COUNT {
+    read_private_records_with_admission(pool, count, reader, total, budget, MAX_COUNT)
+}
+
+pub(crate) fn read_private_records_with_admission(
+    pool: &crate::pool::LoosePool,
+    count: usize,
+    reader: &mut impl Read,
+    total: &mut u64,
+    budget: Option<u64>,
+    count_limit: usize,
+) -> io::Result<BTreeMap<ObjectId, Kind>> {
+    if count == 0 || count > count_limit {
         return Err(invalid("bundle object count exceeds bounds"));
     }
     let workers = std::thread::available_parallelism()
@@ -841,9 +863,14 @@ pub(crate) fn read_private_records_with_budget(
         .min(4);
     if count < 512 || workers < 2 {
         return pool.populate_provisional(|p| {
-            read_record_inventory(count, reader, total, budget, |reader, id, kind, len| {
-                write_bundle_record(p, reader, id, kind, len)
-            })
+            read_record_inventory_with_admission(
+                count,
+                reader,
+                total,
+                budget,
+                count_limit,
+                |reader, id, kind, len| write_bundle_record(p, reader, id, kind, len),
+            )
         });
     }
     read_private_records_parallel(pool, count, reader, total, workers, budget)

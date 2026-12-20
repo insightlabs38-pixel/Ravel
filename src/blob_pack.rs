@@ -31,8 +31,8 @@ use codec::{COMPACT_MAX, COMPACT_MIN, Decoder, Frame};
 const MAGIC: &[u8; 8] = b"RVPK\0\x01\0\0";
 const PREFIX: u64 = 12;
 const ROW: u64 = 40;
-const MAX_ROWS: usize = 1_000_000;
-const MAX_BYTES: u64 = 16 << 30;
+pub(crate) const MAX_ROWS: usize = 1_000_000;
+pub(crate) const MAX_BYTES: u64 = 16 << 30;
 const MAX_DONORS: usize = 16;
 
 #[derive(Debug, Serialize)]
