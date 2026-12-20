@@ -33,9 +33,19 @@ jobs:
         run: |
           export CARGO_TARGET_DIR="$RUNNER_TEMP/ravel-landlock-lab"
           cargo +1.85.1 build --locked --release --target x86_64-unknown-linux-gnu
-          "$CARGO_TARGET_DIR/x86_64-unknown-linux-gnu/release/ravel-landlock-safe-launch-lab"
-          "$CARGO_TARGET_DIR/x86_64-unknown-linux-gnu/release/ravel-landlock-safe-launch-lab" --tcp-fixture
           cargo +1.85.1 test --locked --release --target x86_64-unknown-linux-gnu descriptor_tests
-          "$CARGO_TARGET_DIR/x86_64-unknown-linux-gnu/release/ravel-landlock-safe-launch-lab" --descriptor-table-fixture
-          "$CARGO_TARGET_DIR/x86_64-unknown-linux-gnu/release/ravel-landlock-safe-launch-lab" --socket-filter-fixture
-          "$CARGO_TARGET_DIR/x86_64-unknown-linux-gnu/release/ravel-landlock-safe-launch-lab" --inet-socket-fixture
+          python3 - "$CARGO_TARGET_DIR/x86_64-unknown-linux-gnu/release/ravel-landlock-safe-launch-lab" <<'PYTHON'
+          import subprocess
+          import sys
+
+          fixture = sys.argv[1]
+          for argv in (
+              ["--descriptor-table-fixture"],
+              [],
+              ["--tcp-fixture"],
+              ["--socket-filter-fixture"],
+              ["--inet-socket-fixture"],
+          ):
+              subprocess.run([fixture, *argv], stdin=subprocess.DEVNULL,
+                             close_fds=True, check=True)
+          PYTHON

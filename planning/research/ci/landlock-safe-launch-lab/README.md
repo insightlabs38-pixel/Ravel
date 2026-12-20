@@ -87,3 +87,10 @@ This verifies only this fixed supervisor's launch precondition. It
 does not claim arbitrary runtime descriptor isolation, sanitize the
 contents of the standard streams, enforce a general syscall policy,
 or make the laboratory an execution provider.
+
+The [direct hosted shell attempt](https://github.com/insightlabs38-pixel/Ravel/actions/runs/50564804484/job/156023262047)
+refused before launching a worker because an unexpected descriptor was
+present. The revised hosted harness starts the otherwise unchanged
+fixture with only its standard streams. The fixture still independently
+checks and refuses before installing the policy. The original refusal
+is evidence for the precondition, not a successful combined-policy run.
