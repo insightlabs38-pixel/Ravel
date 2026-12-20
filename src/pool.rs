@@ -218,7 +218,7 @@ impl LoosePool {
         &self.catalog
     }
 
-    fn root(&self) -> &Path {
+    pub(crate) fn root(&self) -> &Path {
         self.objects
             .parent()
             .expect("object directory has pool root")

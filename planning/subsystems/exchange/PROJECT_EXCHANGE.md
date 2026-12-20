@@ -37,6 +37,14 @@ retained a 65 MiB file while fetching both repositories’ 24 newly needed Blob
 bytes; an exact retry fetched no Blob bytes. Provider metadata validation and
 all native deep checks still run.
 
+On Unix, add `--resume-dir /independent/private/path` to retain verified
+segmented parts for the same remote, Project, Snapshot and descriptor.
+An already checked part can serve a later tracked receive without a provider
+body read. Use a new directory when those identities change. A resume
+directory must not overlap the Project, any bound repository, or any bound
+pool. The receipt reports network Blob bytes separately from reused part
+bytes; whole native Blob and closure verification still gate tracking visibility.
+
 Review and verification work offline. The read-only plan compares exact
 component pins against a verified common Snapshot or a previously accepted
 upstream baseline. It keeps independent local commits, takes non-conflicting

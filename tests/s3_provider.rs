@@ -1929,3 +1929,158 @@ fn incremental_project_fetch_reuses_large_local_bodies_and_reconciles_two_reposi
         next.id
     );
 }
+
+#[cfg(unix)]
+#[test]
+#[ignore = "requires an isolated S3-compatible fixture bucket"]
+fn pinned_project_fetch_restores_segmented_blob_from_verified_resume_parts() {
+    use ravel::{
+        project::{ComponentSpec, Project},
+        snapshots::SnapshotSelector,
+    };
+    use std::{
+        collections::BTreeMap,
+        io::{Read, Write},
+    };
+    let endpoint = std::env::var("RAVEL_S3_TEST_ENDPOINT").unwrap();
+    let bucket = std::env::var("RAVEL_S3_TEST_BUCKET").unwrap();
+    let prefix = format!("ravel-project-fetch-resume/{}", uuid::Uuid::new_v4());
+    let remote = S3Remote::initialize(&S3Config {
+        endpoint: &endpoint,
+        bucket: &bucket,
+        region: "us-east-1",
+        prefix: &prefix,
+    })
+    .unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    let root = scratch.path();
+    let donor = root.join("donor");
+    let producer = root.join("producer");
+    let receiver = root.join("receiver");
+    let cache = root.join("exact-parts");
+    fs::create_dir(&donor).unwrap();
+    fs::create_dir(&producer).unwrap();
+    let repo = Repository::initialize(&donor).unwrap();
+    let project = Project::initialize(&producer, "fetch-resume").unwrap();
+    let branch = "main".parse().unwrap();
+    let tracking = "peer".parse().unwrap();
+    let commit = |name: &str| {
+        repo.stage_files(vec![name.parse().unwrap()]).unwrap();
+        repo.commit_staged(
+            &branch,
+            Identity {
+                name: b"Fixture".to_vec(),
+                email: b"fixture@example.test".to_vec(),
+                seconds: 1,
+                offset_minutes: 0,
+            },
+            name.as_bytes().to_vec(),
+        )
+        .unwrap()
+    };
+    fs::write(donor.join("base"), b"small baseline").unwrap();
+    commit("base");
+    project
+        .add_component(
+            &repo,
+            ComponentSpec {
+                name: "data".into(),
+                mount: "data".into(),
+                role: "source".into(),
+                requires: vec![],
+            },
+        )
+        .unwrap();
+    let propose = project
+        .prepare_snapshot(&branch, None, &BTreeMap::new())
+        .unwrap();
+    let first = project.resume_snapshot(propose.operation).unwrap();
+    remote
+        .push_project(&project, &SnapshotSelector::Id(first.id), &branch, None)
+        .unwrap();
+    remote
+        .clone_project_at(
+            project.info().id,
+            &branch,
+            &receiver,
+            &branch,
+            Some(first.id),
+        )
+        .unwrap();
+    let receiver = Project::open(&receiver).unwrap();
+
+    const PART: usize = 8 << 20;
+    const TOTAL: u64 = 8 * PART as u64 + 27;
+    let material = vec![0x62; PART];
+    let mut body = fs::File::create(donor.join("new")).unwrap();
+    for _ in 0..8 {
+        body.write_all(&material).unwrap();
+    }
+    body.write_all(&[0x41; 27]).unwrap();
+    drop(body);
+    commit("new");
+    let propose = project
+        .prepare_snapshot(
+            &branch,
+            Some(first.id),
+            &BTreeMap::from([("data".into(), Revision::Current)]),
+        )
+        .unwrap();
+    let next = project.resume_snapshot(propose.operation).unwrap();
+    remote
+        .push_project(
+            &project,
+            &SnapshotSelector::Id(next.id),
+            &branch,
+            Some(first.id),
+        )
+        .unwrap();
+
+    let prohibited = receiver.info().root.join("not-private-scratch");
+    assert!(
+        remote
+            .fetch_project_resuming(&receiver, &branch, &tracking, next.id, None, &prohibited)
+            .is_err()
+    );
+    assert!(!prohibited.exists());
+    assert!(receiver.snapshot_tracking_refs().unwrap().is_empty());
+
+    let other = root.join("cache-donor");
+    let (_, seeded) = remote
+        .clone_project_resuming_at(
+            project.info().id,
+            &branch,
+            &other,
+            &branch,
+            Some(next.id),
+            &cache,
+        )
+        .unwrap();
+    assert_eq!(seeded.fetched_bytes, PART as u64 + 27);
+    fs::remove_dir_all(other).unwrap(); // Private fixture; only the verified resume parts survive.
+    let (loaded, parts) = remote
+        .fetch_project_resuming(&receiver, &branch, &tracking, next.id, None, &cache)
+        .unwrap();
+    let bytes = loaded.provider.unwrap();
+    assert_eq!(bytes.blob_bytes, 0);
+    assert_eq!(bytes.reused_part_bytes, TOTAL);
+    assert_eq!(parts.fetched_parts, 0);
+    assert_eq!(parts.reused_parts, 9);
+    assert_eq!(receiver.snapshot_ref(&branch).unwrap(), Some(first.id));
+    drop(remote);
+    fs::rename(donor, root.join("donor-offline")).unwrap();
+    let files = root.join("offline");
+    let selected = SnapshotSelector::Tracking(tracking);
+    receiver.verify_snapshot(&selected, true).unwrap();
+    receiver.materialize_snapshot(&selected, &files).unwrap();
+    let mut actual = fs::File::open(files.join("data/new")).unwrap();
+    let mut read = vec![0; PART];
+    for _ in 0..8 {
+        actual.read_exact(&mut read).unwrap();
+        assert_eq!(read, material);
+    }
+    let mut tail = [0; 27];
+    actual.read_exact(&mut tail).unwrap();
+    assert_eq!(tail, [0x41; 27]);
+    assert_eq!(actual.read(&mut [0]).unwrap(), 0);
+}

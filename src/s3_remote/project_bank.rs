@@ -776,6 +776,54 @@ impl S3Remote {
         expected_snapshot: ObjectId,
         expected_tracking: Option<ObjectId>,
     ) -> io::Result<crate::project_exchange::ProjectFetchReceipt> {
+        self.fetch_project_with_stage(
+            project,
+            branch,
+            tracking,
+            expected_snapshot,
+            expected_tracking,
+            None,
+        )
+        .map(|(receipt, _)| receipt)
+    }
+
+    /// Reuse verified, exact-bank staged parts on an interrupted Project fetch.
+    pub fn fetch_project_resuming(
+        &self,
+        project: &Project,
+        branch: &BranchName,
+        tracking: &BranchName,
+        expected_snapshot: ObjectId,
+        expected_tracking: Option<ObjectId>,
+        resume_dir: &Path,
+    ) -> io::Result<(
+        crate::project_exchange::ProjectFetchReceipt,
+        ResumePartStats,
+    )> {
+        let (receipt, stats) = self.fetch_project_with_stage(
+            project,
+            branch,
+            tracking,
+            expected_snapshot,
+            expected_tracking,
+            Some(resume_dir),
+        )?;
+        let stats = stats.ok_or_else(|| invalid("missing S3 Project fetch resume evidence"))?;
+        Ok((receipt, stats))
+    }
+
+    fn fetch_project_with_stage(
+        &self,
+        project: &Project,
+        branch: &BranchName,
+        tracking: &BranchName,
+        expected_snapshot: ObjectId,
+        expected_tracking: Option<ObjectId>,
+        resume: Option<&Path>,
+    ) -> io::Result<(
+        crate::project_exchange::ProjectFetchReceipt,
+        Option<ResumePartStats>,
+    )> {
         use crate::project_exchange::{ProjectFetchProvider, ProjectReceivePlan};
         use crate::snapshots::{TrackingExpectation, TrackingSource};
         let id = project.info().id;
@@ -795,6 +843,13 @@ impl S3Remote {
         let (expected, _) = descriptor.inventory(id, snapshot)?;
         let plan =
             ProjectReceivePlan::new(project, &request, descriptor.header.as_bytes(), snapshot)?;
+
+        let cache = resume
+            .map(|path| {
+                plan.check_scratch(|owned| super::resume::require_independent_paths(owned, path))?;
+                PartStage::open(path, &ResumePin::new(self.id, id, snapshot, bank))
+            })
+            .transpose()?;
 
         // Native metadata establishes the exact typed closure before any live
         // pool is touched. Unchanged Blob bodies never enter this stage.
@@ -830,19 +885,26 @@ impl S3Remote {
                     budget(&mut bytes, row.bytes)?;
                     if kind == Kind::Blob {
                         provider.blob_objects += 1;
-                        provider.blob_bytes += row.bytes;
+                        if cache.is_none() || row.parts.is_empty() {
+                            provider.blob_bytes += row.bytes;
+                        }
                         blobs.push(row);
                     } else {
                         population.put_metadata(&metadata.get_metadata(id, kind)?, id)?;
                     }
                 }
-                self.install_bank_rows(&mut population, blobs.into_iter(), None)?;
+                self.install_bank_rows(&mut population, blobs.into_iter(), cache.as_ref())?;
                 Ok(bytes)
             },
             || {},
         )?;
+        let stats = cache.as_ref().map(PartStage::stats);
+        if let Some(stats) = stats {
+            provider.blob_bytes += stats.fetched_bytes;
+            provider.reused_part_bytes = stats.reused_bytes;
+        }
         receipt.provider = Some(provider);
-        Ok(receipt)
+        Ok((receipt, stats))
     }
 
     /// Verify the exact Project head metadata without downloading component objects.

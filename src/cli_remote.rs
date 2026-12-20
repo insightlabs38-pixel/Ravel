@@ -603,6 +603,9 @@ enum S3Command {
         expect_snapshot: ObjectId,
         #[arg(long)]
         expect_tracking: Option<ObjectId>,
+        /// Reuse verified parts in an independent, exact-pinned private directory.
+        #[arg(long)]
+        resume_dir: Option<PathBuf>,
     },
     /// Describe exact Project component pins without downloading any object bodies.
     ProjectDescribe {
@@ -790,17 +793,30 @@ fn s3(cli: &crate::Cli, args: &S3Args) -> io::Result<serde_json::Value> {
             tracking,
             expect_snapshot,
             expect_tracking,
+            resume_dir,
         } => {
             let at = cli.at.clone().map_or_else(std::env::current_dir, Ok)?;
             let project = crate::cli_project::project_at(&at)?;
-            let receipt = remote.fetch_project(
-                &project,
-                branch,
-                tracking,
-                *expect_snapshot,
-                *expect_tracking,
-            )?;
-            json!({"schema":1,"project_fetch":receipt})
+            if let Some(dir) = resume_dir {
+                let (receipt, stats) = remote.fetch_project_resuming(
+                    &project,
+                    branch,
+                    tracking,
+                    *expect_snapshot,
+                    *expect_tracking,
+                    dir,
+                )?;
+                json!({"schema":1,"project_fetch":receipt,"resume_parts":stats})
+            } else {
+                let receipt = remote.fetch_project(
+                    &project,
+                    branch,
+                    tracking,
+                    *expect_snapshot,
+                    *expect_tracking,
+                )?;
+                json!({"schema":1,"project_fetch":receipt})
+            }
         }
         S3Command::ProjectDescribe { project, branch } => {
             json!({"schema":1,"branch":branch.as_str(),

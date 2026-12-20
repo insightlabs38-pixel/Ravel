@@ -26,6 +26,8 @@ pub struct ProjectFetchProvider {
     pub metadata_bytes: u64,
     pub blob_objects: usize,
     pub blob_bytes: u64,
+    #[serde(skip_serializing_if = "zero_u64")]
+    pub reused_part_bytes: u64,
 }
 
 pub(crate) fn fetch_filesystem_project(
@@ -119,6 +121,19 @@ impl<'p, 'r> ProjectReceivePlan<'p, 'r> {
             repositories,
             locations,
         })
+    }
+
+    #[cfg(feature = "s3")]
+    pub(crate) fn check_scratch(
+        &self,
+        mut check: impl FnMut(&Path) -> io::Result<()>,
+    ) -> io::Result<()> {
+        check(&self.project.info().root)?;
+        for repo in self.repositories.values() {
+            check(&repo.info().root)?;
+            check(repo.pool().root())?;
+        }
+        Ok(())
     }
 
     pub(crate) fn inventory(
