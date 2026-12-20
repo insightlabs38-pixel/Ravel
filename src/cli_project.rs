@@ -98,8 +98,11 @@ pub(super) enum ProjectCommand {
         #[arg(long)]
         deep: bool,
         /// Report recorded CI and rollout state without starting or probing anything.
-        #[arg(long, conflicts_with_all = ["snapshot", "all_refs", "deep"])]
+        #[arg(long, conflicts_with_all = ["snapshot", "all_refs", "deep", "storage"])]
         runtime: bool,
+        /// Observe physical object pools bound to one exact published Snapshot.
+        #[arg(long, conflicts_with_all = ["all_refs", "deep", "runtime"])]
+        storage: bool,
     },
     /// Verify one full Run and show a coherent multi-service release plan without deploying.
     ReleasePlan {
@@ -538,6 +541,55 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
                     for id in runs {
                         writeln!(out, "New Run: {id}")?;
                     }
+                }
+                Ok(())
+            }
+        }
+        ProjectCommand::Doctor {
+            snapshot,
+            storage: true,
+            ..
+        } => {
+            let default = "main".parse().map_err(io::Error::other)?;
+            let report = project.observe_snapshot_storage(snapshot.as_ref().unwrap_or(&default))?;
+            if cli.json {
+                writeln!(out, "{}", json!({"schema":1, "storage":report}))
+            } else {
+                writeln!(
+                    out,
+                    "Observed {} physical pools for Snapshot {}.",
+                    report.pools.len(),
+                    report.snapshot
+                )?;
+                for pool in report.pools {
+                    writeln!(
+                        out,
+                        "  {}: {} published components, {} loose bytes",
+                        pool.pool,
+                        pool.components.len(),
+                        pool.storage.loose.file_bytes
+                    )?;
+                    if let Some(packed) = pool.storage.blob_packs {
+                        writeln!(
+                            out,
+                            "    {} committed Blob pack bytes, {} catalog bytes",
+                            packed.committed_pack_file_bytes, packed.catalog_file_bytes
+                        )?;
+                    }
+                    if let Some(grouped) = pool.storage.grouped_metadata {
+                        writeln!(
+                            out,
+                            "    {} grouped metadata records, {} file bytes",
+                            grouped.records, grouped.file_bytes
+                        )?;
+                    }
+                }
+                for unavailable in report.unavailable {
+                    writeln!(
+                        out,
+                        "  {} unavailable: {}",
+                        unavailable.component.name, unavailable.reason
+                    )?;
                 }
                 Ok(())
             }

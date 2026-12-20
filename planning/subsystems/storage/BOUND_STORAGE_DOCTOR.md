@@ -25,3 +25,23 @@ and exact snapshot identity were rechecked. The ordinary attachment
 test also verifies a loose/packed duplicate is shown in both physical
 observations. [Real command receipt](../../qualification/BOUND_STORAGE_DOCTOR_PROOF.json).
 Reproduce with `python3 scripts/bound-storage-observation-proof.py RAVEL RAVEL_GIT EXT4_SCRATCH`.
+
+## Pools behind one published Project Snapshot
+
+`ravel project doctor [SNAPSHOT] --storage` groups bound components by
+the verified physical directory, not by UUID alone. It observes each
+physical pool once, with separate loose, packed Blob and grouped metadata
+figures. The report covers up to 32 physical pools for an exact published
+Snapshot, not every pool on the system. Unavailable bindings are named
+and make the result incomplete. It does not freeze concurrent storage,
+verify all reachable payloads, assign ownership, or authorize removal.
+Use ordinary `project doctor --deep` for content verification.
+
+A Project combined two owners of one shared loose pool with a grouped
+receiver of 355 actual Ravel Git commits. Both rows matched independent
+standalone observations, including 2,400 grouped metadata records and
+2,407 packed Blobs. With one shared owner offline, the known physical
+observation stayed the same and the missing binding was marked. A
+separate native test counted two physical copies with the same pool UUID
+separately. [Exact receipt](../../qualification/PROJECT_POOL_STORAGE_PROOF.json).
+Reproduce with `python3 scripts/project-pool-storage-dogfood.py RAVEL RAVEL_GIT EXT4_SCRATCH`.

@@ -37,6 +37,42 @@ pub struct ProjectRefVerification {
     pub deep: bool,
 }
 
+#[derive(Debug, Serialize)]
+pub struct ProjectPoolStorage {
+    pub project: Uuid,
+    pub snapshot: String,
+    pub scope: &'static str,
+    pub advisory: bool,
+    pub complete: bool,
+    pub pools: Vec<ObservedPool>,
+    pub unavailable: Vec<UnavailablePool>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ObservedPool {
+    pub pool: Uuid,
+    pub components: Vec<StorageComponent>,
+    pub storage: crate::pool::BoundStorageObservation,
+}
+
+#[derive(Debug, Serialize)]
+pub struct StorageComponent {
+    pub component: Uuid,
+    pub repository: Uuid,
+    pub name: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct UnavailablePool {
+    pub component: StorageComponent,
+    pub reason: String,
+}
+
+struct PoolObservationGroup {
+    native: Repository,
+    owners: Vec<StorageComponent>,
+}
+
 struct Native {
     repo: Repository,
     pins: Vec<(Uuid, Pin)>,
@@ -44,6 +80,106 @@ struct Native {
 }
 
 impl Project {
+    /// Inspect each physical pool bound to a selected published Snapshot
+    /// once. No union of reachable objects or reclamation authority is implied.
+    pub fn observe_snapshot_storage(
+        &self,
+        selector: &SnapshotSelector,
+    ) -> io::Result<ProjectPoolStorage> {
+        let (snapshot, manifest, locations) =
+            self.with_snapshot_trace(selector, |snapshot, trace| {
+                let manifest = trace.manifest(snapshot.manifest)?.manifest.clone();
+                Ok((snapshot, manifest, trace.bindings().clone()))
+            })?;
+        let mut groups =
+            std::collections::HashMap::<same_file::Handle, PoolObservationGroup>::new();
+        let mut unavailable = Vec::new();
+        let components: BTreeMap<_, _> = manifest
+            .components
+            .iter()
+            .map(|row| (row.id, row))
+            .collect();
+        for pin in &snapshot.pins {
+            let component = components
+                .get(&pin.component)
+                .ok_or_else(|| io::Error::other("missing bound storage component in manifest"))?;
+            let owner = StorageComponent {
+                component: pin.component,
+                repository: pin.repository,
+                name: component.name.clone(),
+            };
+            let opened = bound_repository(&locations, pin.component, pin.repository)
+                .and_then(|repo| Ok((repo.pool().open_identity()?, repo)));
+            let (handle, repo) = match opened {
+                Ok(value) => value,
+                Err(error) => {
+                    unavailable.push(UnavailablePool {
+                        component: owner,
+                        reason: error.to_string(),
+                    });
+                    continue;
+                }
+            };
+            if groups.len() >= 32 && !groups.contains_key(&handle) {
+                return invalid("Project storage observation exceeds 32 physical pools");
+            }
+            match groups.entry(handle) {
+                std::collections::hash_map::Entry::Occupied(mut old) => {
+                    if old.get().native.info().pool_id != repo.info().pool_id {
+                        return invalid("one physical Project pool reports different identities");
+                    }
+                    old.get_mut().owners.push(owner);
+                }
+                std::collections::hash_map::Entry::Vacant(free) => {
+                    free.insert(PoolObservationGroup {
+                        native: repo,
+                        owners: vec![owner],
+                    });
+                }
+            }
+        }
+        let mut pools = Vec::with_capacity(groups.len());
+        for (identity, mut group) in groups {
+            group.owners.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+            let pool = group.native.pool();
+            let checked = (|| {
+                if pool.open_identity()? != identity {
+                    return invalid("physical pool changed before Project storage observation");
+                }
+                let seen = pool.observe_bound_storage()?;
+                if pool.open_identity()? != identity {
+                    return invalid("physical pool changed during Project storage observation");
+                }
+                Ok(seen)
+            })();
+            match checked {
+                Ok(storage) => pools.push(ObservedPool {
+                    pool: group.native.info().pool_id,
+                    components: group.owners,
+                    storage,
+                }),
+                Err(error) => {
+                    let reason = error.to_string();
+                    unavailable.extend(group.owners.into_iter().map(|component| UnavailablePool {
+                        component,
+                        reason: reason.clone(),
+                    }));
+                }
+            }
+        }
+        pools.sort_unstable_by(|a, b| a.components[0].name.cmp(&b.components[0].name));
+        unavailable.sort_unstable_by(|a, b| a.component.name.cmp(&b.component.name));
+        Ok(ProjectPoolStorage {
+            project: snapshot.project,
+            snapshot: snapshot.id.to_string(),
+            scope: "published_snapshot_bound_pools",
+            advisory: true,
+            complete: unavailable.is_empty(),
+            pools,
+            unavailable,
+        })
+    }
+
     /// Inspect native objects and retention for one explicitly selected ancestry.
     /// No working files, repair, new refs, or runtime processes are involved.
     pub fn verify_snapshot(

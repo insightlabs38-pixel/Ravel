@@ -1,0 +1,145 @@
+{
+    "after_one_offline": {
+        "advisory": true,
+        "complete": false,
+        "pools": [
+            {
+                "components": [
+                    {
+                        "component": "45402dc9-6d85-487d-ad71-ea9f60ac1eac",
+                        "name": "first",
+                        "repository": "c97040c2-4cc5-45fa-8827-80ae94101d03"
+                    }
+                ],
+                "pool": "f3e6f10a-b634-408d-b6c1-dd702b46d90b",
+                "storage": {
+                    "advisory": true,
+                    "loose": {
+                        "allocated_bytes": 16384,
+                        "file_bytes": 483,
+                        "ordinary_files": 4,
+                        "other_entries": 0
+                    },
+                    "scope": "bound_object_pool"
+                }
+            },
+            {
+                "components": [
+                    {
+                        "component": "3c2fa123-a832-4d76-b21d-ec1d7ebed826",
+                        "name": "main",
+                        "repository": "66b83f5e-43ac-44a9-8510-106cb73e728f"
+                    }
+                ],
+                "pool": "02012490-9358-4484-b15e-6bfa668f9e74",
+                "storage": {
+                    "advisory": true,
+                    "blob_packs": {
+                        "allocated_committed_and_catalog_bytes": 13324288,
+                        "catalog_file_bytes": 118784,
+                        "committed_files": 1,
+                        "committed_pack_file_bytes": 13198257,
+                        "distinct_blobs": 2407,
+                        "record_copies": 2407,
+                        "unregistered_entries": 0
+                    },
+                    "grouped_metadata": {
+                        "allocated_bytes": 2764800,
+                        "file_bytes": 2764311,
+                        "records": 2400
+                    },
+                    "loose": {
+                        "allocated_bytes": 0,
+                        "file_bytes": 0,
+                        "ordinary_files": 0,
+                        "other_entries": 0
+                    },
+                    "scope": "bound_object_pool"
+                }
+            }
+        ],
+        "project": "1dd39038-5b2b-465f-9724-a040c7477b36",
+        "scope": "published_snapshot_bound_pools",
+        "snapshot": "24eb537bd2aac0abf23a041c5c6002767059e5e16d547db556004f9e0772aa16",
+        "unavailable": [
+            {
+                "component": {
+                    "component": "9ac873bb-d4fc-4b1a-90e5-3bf2ee655abe",
+                    "name": "second",
+                    "repository": "ab41d35d-f95b-4ec4-acb2-656e7d7ee8f2"
+                },
+                "reason": "No such file or directory (os error 2)"
+            }
+        ]
+    },
+    "complete": {
+        "advisory": true,
+        "complete": true,
+        "pools": [
+            {
+                "components": [
+                    {
+                        "component": "45402dc9-6d85-487d-ad71-ea9f60ac1eac",
+                        "name": "first",
+                        "repository": "c97040c2-4cc5-45fa-8827-80ae94101d03"
+                    },
+                    {
+                        "component": "9ac873bb-d4fc-4b1a-90e5-3bf2ee655abe",
+                        "name": "second",
+                        "repository": "ab41d35d-f95b-4ec4-acb2-656e7d7ee8f2"
+                    }
+                ],
+                "pool": "f3e6f10a-b634-408d-b6c1-dd702b46d90b",
+                "storage": {
+                    "advisory": true,
+                    "loose": {
+                        "allocated_bytes": 16384,
+                        "file_bytes": 483,
+                        "ordinary_files": 4,
+                        "other_entries": 0
+                    },
+                    "scope": "bound_object_pool"
+                }
+            },
+            {
+                "components": [
+                    {
+                        "component": "3c2fa123-a832-4d76-b21d-ec1d7ebed826",
+                        "name": "main",
+                        "repository": "66b83f5e-43ac-44a9-8510-106cb73e728f"
+                    }
+                ],
+                "pool": "02012490-9358-4484-b15e-6bfa668f9e74",
+                "storage": {
+                    "advisory": true,
+                    "blob_packs": {
+                        "allocated_committed_and_catalog_bytes": 13324288,
+                        "catalog_file_bytes": 118784,
+                        "committed_files": 1,
+                        "committed_pack_file_bytes": 13198257,
+                        "distinct_blobs": 2407,
+                        "record_copies": 2407,
+                        "unregistered_entries": 0
+                    },
+                    "grouped_metadata": {
+                        "allocated_bytes": 2764800,
+                        "file_bytes": 2764311,
+                        "records": 2400
+                    },
+                    "loose": {
+                        "allocated_bytes": 0,
+                        "file_bytes": 0,
+                        "ordinary_files": 0,
+                        "other_entries": 0
+                    },
+                    "scope": "bound_object_pool"
+                }
+            }
+        ],
+        "project": "1dd39038-5b2b-465f-9724-a040c7477b36",
+        "scope": "published_snapshot_bound_pools",
+        "snapshot": "24eb537bd2aac0abf23a041c5c6002767059e5e16d547db556004f9e0772aa16",
+        "unavailable": []
+    },
+    "git_pin": "71018a3e02d402313719e7084872696acadbfc46275ba58c91722aa4f68102f9"
+}

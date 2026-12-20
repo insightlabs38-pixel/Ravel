@@ -22,6 +22,8 @@ on:
       - 'tests/bundle.rs'
       - 'tests/packed_restore.rs'
       - 'src/project_workspace.rs'
+      - 'src/project_verify.rs'
+      - 'tests/project_pool_storage.rs'
       - 'src/project_writable_workspace.rs'
       - 'src/project_writable_workspace/**'
       - 'src/snapshots.rs'
