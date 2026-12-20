@@ -1,0 +1,179 @@
+{
+  "build": {
+    "arch": "x86_64",
+    "features": [
+      "backend",
+      "s3",
+      "signing"
+    ],
+    "os": "linux",
+    "revision": "05c48454cd87d4fe73af0103a218cc7f8b8b47237dcb0813daeb9cb21424eb37",
+    "schema": 1,
+    "version": "0.1.0"
+  },
+  "archive": {
+    "bytes": 10219978,
+    "sha256": "ca7ebbbd05470e0fe6c27c11fc04efe7dc30834170e9500b9ea505a247d4c461"
+  },
+  "linux_gate": {
+    "passed": 532,
+    "failed": 0,
+    "dedicated_ignores": 66,
+    "reported_test_groups": 78,
+    "strict_lint": true,
+    "protected_project_workflow": true,
+    "one_mib_stack": true
+  },
+  "installed_local_remote": {
+    "behind": {
+      "branch": "main",
+      "local": "b121b9abfff8579a7f95ad11d78c6353f98e87e3719987279bea22228c9f941b",
+      "local_only": 0,
+      "merge_bases": [
+        "b121b9abfff8579a7f95ad11d78c6353f98e87e3719987279bea22228c9f941b"
+      ],
+      "relation": "behind",
+      "remote": "5c12a120ac4947d75c18784024f9552237352627ff34cfa7ff6e8ffcfdd1316f",
+      "remote_only": 1,
+      "scope": "verified_commit_ancestry"
+    },
+    "diverged": {
+      "branch": "main",
+      "local": "dc2c315567c90199e9a3a472fd2d1a9470cef0ff7284897a69c6a557d271f635",
+      "local_only": 1,
+      "merge_bases": [
+        "b121b9abfff8579a7f95ad11d78c6353f98e87e3719987279bea22228c9f941b"
+      ],
+      "relation": "diverged",
+      "remote": "5c12a120ac4947d75c18784024f9552237352627ff34cfa7ff6e8ffcfdd1316f",
+      "remote_only": 1,
+      "scope": "verified_commit_ancestry"
+    },
+    "git_pin": "b2e5797f6ebdac9998c35459681d4671c3276e8465bbc37a7386a55e833a7428",
+    "remote_commit_not_adopted": true,
+    "source_commits": 242,
+    "working_bytes_and_remote_refs_preserved": true
+  },
+  "installed_shared_pool_move": {
+    "exact_staged_file_and_project_snapshot_preserved": true,
+    "frozen_refused_with_zero_or_one_rebound_member": true,
+    "git_pin": "b2e5797f6ebdac9998c35459681d4671c3276e8465bbc37a7386a55e833a7428",
+    "observed_members_after": 2,
+    "physical_move_is_fixture_only": true,
+    "published_snapshot": "580c4a37c0cfa1b089ca3cf13418e0f42d6c507adb0b9c2828450585023c2b0d",
+    "retained_objects": 39,
+    "root_set_before_and_after": "dbcd9754be80a81a4d91dc1bbaa093c22b989cd14920d368985187681a3a7aa0"
+  },
+  "installed_frozen_root_and_archive": [
+    {
+      "archived_project_receipt": {
+        "exchange": {
+          "object_bytes": 3676203,
+          "objects": 102,
+          "project": "2604055c-a584-4e3f-865a-5a2c8db0528d",
+          "repositories": 2,
+          "snapshot": "d3f46409e442af4872de8c7faea2d4a2c43611ce8ec913648dce82318bbb6b1d",
+          "snapshots": 1
+        },
+        "schema": 1
+      },
+      "available_owners_before_archive": 2,
+      "destructive_operations": false,
+      "exact_published_snapshot": "d3f46409e442af4872de8c7faea2d4a2c43611ce8ec913648dce82318bbb6b1d",
+      "fixture": "overlap",
+      "matched_materialized_files": 98,
+      "observed_loose_allocated_before_stage": 3039232,
+      "observed_retained_before_stage": 54,
+      "observed_retained_with_stage": 56,
+      "optional_root_receipt": {
+        "after_unstage": "8fcdedc0523aa76a85e4ea01246dceabe8f5f41f6838620121c5752a48306b22",
+        "before_stage": "8fcdedc0523aa76a85e4ea01246dceabe8f5f41f6838620121c5752a48306b22",
+        "physical_objects_after_unstage": 56,
+        "physical_objects_before_stage": 54,
+        "stale_receipt_refused": true,
+        "while_staged": "b431dfeb051eaec0ad73a06745f937123f616f917e067d249bf665222d72ae3f"
+      },
+      "original_owners_offline": true,
+      "pin": "b2e5797f6ebdac9998c35459681d4671c3276e8465bbc37a7386a55e833a7428",
+      "project_archive": {
+        "allocated_bytes": 2277376,
+        "bytes": 2275026,
+        "sha256": "567bfd40b14f8311c2eb49271525c0567530890ff9a61eaf6bf626a41f8d6b3c",
+        "write_ns": 21075666
+      },
+      "repo_only_archives": {
+        "app": {
+          "allocated_bytes": 1224704,
+          "bytes": 1223751,
+          "sha256": "531638f4b2b79ba8f802fe17eb9b6ba762563691dfdc7f8164372e0f93f71098",
+          "write_ns": 13311798
+        },
+        "dependency": {
+          "allocated_bytes": 1228800,
+          "bytes": 1225044,
+          "sha256": "cd626ffc9c91a972ee428099fa44041d21de98702eba7d802633814f6b22adcf",
+          "write_ns": 16518402
+        }
+      },
+      "stage_not_archived": true,
+      "typed_roots_before_stage": 2,
+      "typed_roots_with_stage": 4,
+      "verified_project_repositories": 2
+    },
+    {
+      "archived_project_receipt": {
+        "exchange": {
+          "object_bytes": 3742434,
+          "objects": 102,
+          "project": "7dcce4b7-33f9-4f46-b384-1402d57e37ac",
+          "repositories": 2,
+          "snapshot": "97198c5ad44e593344c25681c4cded575af09cecbae6b7291ad0b73036b9960d",
+          "snapshots": 1
+        },
+        "schema": 1
+      },
+      "available_owners_before_archive": 2,
+      "destructive_operations": false,
+      "exact_published_snapshot": "97198c5ad44e593344c25681c4cded575af09cecbae6b7291ad0b73036b9960d",
+      "fixture": "disjoint",
+      "matched_materialized_files": 98,
+      "observed_loose_allocated_before_stage": 4001792,
+      "observed_retained_before_stage": 102,
+      "observed_retained_with_stage": 104,
+      "optional_root_receipt": {
+        "after_unstage": "4c3d134871cb7471a6ea636cdbf69396796ada289da04e33d0d574db03d1998a",
+        "before_stage": "4c3d134871cb7471a6ea636cdbf69396796ada289da04e33d0d574db03d1998a",
+        "physical_objects_after_unstage": 104,
+        "physical_objects_before_stage": 102,
+        "stale_receipt_refused": true,
+        "while_staged": "7c1e5e4692a18d3b95c6882dbabd03a119fe3275fc6844969bc8927cb2778438"
+      },
+      "original_owners_offline": true,
+      "pin": "b2e5797f6ebdac9998c35459681d4671c3276e8465bbc37a7386a55e833a7428",
+      "project_archive": {
+        "allocated_bytes": 2457600,
+        "bytes": 2457550,
+        "sha256": "ff81509dd50d5e4221e2c041a580a95750ab0cc91ba70fb16270865d8add6bd3",
+        "write_ns": 22865049
+      },
+      "repo_only_archives": {
+        "app": {
+          "allocated_bytes": 1224704,
+          "bytes": 1223749,
+          "sha256": "7747cc439b15c7b30122eb26f3085ae9aaee77139aeb4d614b02c9dc131e54bf",
+          "write_ns": 11761891
+        },
+        "dependency": {
+          "allocated_bytes": 1245184,
+          "bytes": 1241875,
+          "sha256": "5a0cea7c98d7fe5d980c78c9e76b117045ef2ff2d43a294819be8c4936fcd1cb",
+          "write_ns": 12807830
+        }
+      },
+      "stage_not_archived": true,
+      "typed_roots_before_stage": 2,
+      "typed_roots_with_stage": 4,
+      "verified_project_repositories": 2
+    }
+  ]
+}

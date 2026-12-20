@@ -18,6 +18,19 @@ script from that revision rather than expect an unstamped binary to qualify.
 
 ## Current private full build
 
+Exact Linux x86-64 source `05c48454cd87d4fe73af0103a218cc7f8b8b47237dcb0813daeb9cb21424eb37`:
+10,219,978 bytes, SHA-256 `ca7ebbbd05470e0fe6c27c11fc04efe7dc30834170e9500b9ea505a247d4c461`.
+Full Linux qualification passed **532 tests, zero failures**, with
+66 dedicated ignores, strict lint and the 1 MiB CLI stack check.
+The unpacked build verified a 242-commit remote comparison, preserved
+the exact shared-pool root receipt over an offline move, and distinguished
+a published Project archive from staged retention in two independent
+fixtures. The ordinary protected Project workflow passed.
+[Exact installed receipt](ANCESTRY_AND_RETENTION_INSTALLED_PROOF.json).
+Private build only; no public release.
+
+## Previous workspace and physical pool build
+
 Exact Linux x86-64 source `3c812b67316455098f02a8fd0a7a95a6e5489a523f4fe3f7b387951ad9537600`:
 10,209,439 bytes, SHA-256 `90852bcf5449712bc63bd8c7a32ed7d875d69c5543b476acaa7d2173a94184cd`. Full Linux qualification passed
 **530 tests, zero failures**, with 66 dedicated ignores.
