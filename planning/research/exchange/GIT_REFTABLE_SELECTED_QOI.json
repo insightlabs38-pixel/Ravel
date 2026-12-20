@@ -1,0 +1,21 @@
+{
+  "branches": 2,
+  "donor_offline": true,
+  "exact_export_refs": true,
+  "git_fsck_strict": true,
+  "independent_reftable_export": true,
+  "reftable_files_unchanged": true,
+  "tags": 1,
+  "tip": "97bacc86a9c4abf5a2d452102dc26546c4c670b9",
+  "upstream": "https://github.com/phoboslab/qoi",
+  "verified_commits": 379,
+  "wide_selected_capture": {
+    "all_ref_import_refused": true,
+    "moving_source_ref_ignored": true,
+    "offline_exact_return": true,
+    "retained_branches": 2,
+    "retained_tags": 1,
+    "selected_head": "dc4b97471a6bc65a2dd207391c18a1c3da544bfa",
+    "unselected_refs": 10131
+  }
+}

@@ -31,12 +31,24 @@ pub fn capture_ref_set(
     branches: &[BranchName],
     tags: &[TagName],
 ) -> io::Result<RefSet> {
+    capture_ref_set_with_reftable(source, head, branches, tags, false)
+}
+
+pub fn capture_ref_set_with_reftable(
+    source: &Path,
+    head: &BranchName,
+    branches: &[BranchName],
+    tags: &[TagName],
+    approved_reftable: bool,
+) -> io::Result<RefSet> {
     let git = open_local_layout(source, shallow::Layout::Optional, true)?;
-    if reftable::uses_reftable(&git) {
-        return Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "capture requires a Git files ref store; use an explicit manifest for reftable",
-        ));
+    let table = reftable::uses_reftable(&git);
+    if table != approved_reftable {
+        return Err(invalid(if table {
+            "capturing a Git reftable requires explicit --reftable approval"
+        } else {
+            "--reftable requires a Git reftable ref store"
+        }));
     }
     let branch_names: BTreeSet<_> = branches.iter().map(BranchName::as_str).collect();
     let tag_names: BTreeSet<_> = tags.iter().map(TagName::as_str).collect();
@@ -49,21 +61,40 @@ pub fn capture_ref_set(
         return Err(invalid("Git ref-set exceeds the selected ref budget"));
     }
     let algorithm = GitAlgorithm::from_hash(git.object_hash())?;
+    let table = if table {
+        Some(reftable::SelectedRefs::open(source, &git)?)
+    } else {
+        None
+    };
     let observe = || {
+        let observed = table
+            .as_ref()
+            .map(|table| table.observe(algorithm, head, &branch_names, &tag_names))
+            .transpose()?;
         let lookup = |namespace: &str, names: &BTreeSet<&str>| {
             let mut selected = BTreeMap::new();
             for name in names {
                 let exact = format!("refs/{namespace}/{name}");
-                let reference = git
-                    .try_find_reference(exact.as_str())
-                    .map_err(git_err)?
-                    .ok_or_else(|| {
-                        io::Error::new(
-                            io::ErrorKind::NotFound,
-                            format!("selected local Git ref {exact} is absent"),
-                        )
-                    })?;
-                insert_ref(&mut selected, name, &reference)?;
+                let absent = || {
+                    io::Error::new(
+                        io::ErrorKind::NotFound,
+                        format!("selected local Git ref {exact} is absent"),
+                    )
+                };
+                if let Some(observed) = &observed {
+                    let map = if namespace == "heads" {
+                        &observed.branch
+                    } else {
+                        &observed.tag
+                    };
+                    selected.insert((*name).to_owned(), *map.get(*name).ok_or_else(absent)?);
+                } else {
+                    let reference = git
+                        .try_find_reference(exact.as_str())
+                        .map_err(git_err)?
+                        .ok_or_else(absent)?;
+                    insert_ref(&mut selected, name, &reference)?;
+                }
             }
             check_portable_names(&selected)?;
             Ok::<_, io::Error>(

@@ -23,6 +23,7 @@ on:
       - 'tests/git_exchange.rs'
       - 'tests/git_large_blobs.rs'
       - 'tests/windows_git_modes.rs'
+      - 'tests/git_reftable_selection.rs'
       - 'src/repository.rs'
       - 'src/repository_archive.rs'
       - 'tests/repository_archive.rs'
@@ -139,6 +140,9 @@ jobs:
       - name: Verify oversized packed Git Blob round-trip on Windows
         if: matrix.platform == 'windows-2022'
         run: cargo +1.85.1 test --locked --test git_large_blobs -- --ignored
+      - name: Verify exact reftable branch and tag capture on native Windows
+        if: matrix.platform == 'windows-2022'
+        run: cargo +1.85.1 test --locked --test git_reftable_selection -- --ignored
       - name: Verify native Windows offline signed output restore
         if: matrix.platform == 'windows-2022'
         run: cargo +1.85.1 test --locked --features signing --lib portable_signed_capsule_restores_without_runtime_store

@@ -2,7 +2,7 @@
 //! Git is used only to enumerate refs; Gitoxide still reads sealed objects.
 use super::*;
 use std::{
-    io::{BufRead, BufReader, Read},
+    io::{BufRead, BufReader, Read, Seek, Write},
     process::{Child, ChildStdout, Stdio},
 };
 
@@ -159,9 +159,13 @@ struct Capture {
 
 impl Capture {
     fn open(exe: &Path, dir: &Path, args: &[&str]) -> io::Result<Self> {
+        Self::open_with_input(exe, dir, args, Stdio::null())
+    }
+
+    fn open_with_input(exe: &Path, dir: &Path, args: &[&str], input: Stdio) -> io::Result<Self> {
         let mut child = large_stream::local_git(exe, dir)
             .args(args)
-            .stdin(Stdio::null())
+            .stdin(input)
             .stderr(Stdio::null())
             .stdout(Stdio::piped())
             .spawn()?;
@@ -214,7 +218,7 @@ fn scalar(exe: &Path, dir: &Path, args: &[&str]) -> io::Result<String> {
     if raw.contains(&b'\n') || raw.contains(&0) {
         return Err(invalid("unexpected multiline Git reference metadata"));
     }
-    utf8(raw.strip_suffix(b"\n").unwrap_or(raw)).map(ToOwned::to_owned)
+    utf8(raw.strip_suffix(b"\r").unwrap_or(raw)).map(ToOwned::to_owned)
 }
 
 fn attached(exe: &Path, dir: &Path) -> io::Result<BranchName> {
@@ -237,7 +241,7 @@ fn capture_refs(
 ) -> io::Result<SourceRefs> {
     let head = selected.cloned().map_or_else(|| attached(exe, dir), Ok)?;
     let limit = format!("--count={}", MAX_REFS + 1);
-    let mut capture = Capture::open(
+    let capture = Capture::open(
         exe,
         dir,
         &[
@@ -246,6 +250,109 @@ fn capture_refs(
             "--format=%(refname)%00%(objectname)%00%(symref)",
         ],
     )?;
+    let result = stream_refs(capture, algorithm, head)?;
+    if selected.is_none() {
+        if attached(exe, dir)? != result.head {
+            return Err(changed("reftable HEAD moved during capture"));
+        }
+        if !result.branch.contains_key(result.head.as_str()) {
+            return Err(invalid("attached reftable HEAD is not a retained branch"));
+        }
+    }
+    Ok(result)
+}
+
+pub(super) struct SelectedRefs {
+    admin: PathBuf,
+    config: Vec<u8>,
+    directory_identity: same_file::Handle,
+    exe: PathBuf,
+}
+
+impl SelectedRefs {
+    pub(super) fn open(directory: &Path, git: &gix::Repository) -> io::Result<Self> {
+        let admin = git_directory(directory)?;
+        if git.git_dir() != admin {
+            return Err(invalid(
+                "expected an ordinary reftable administrative directory",
+            ));
+        }
+        let config = check_admin(&admin)?;
+        let directory_identity = same_file::Handle::from_path(&admin)?;
+        let exe = large_stream::absolute_git_executable()?;
+        Ok(Self {
+            admin,
+            config,
+            directory_identity,
+            exe,
+        })
+    }
+
+    pub(super) fn observe(
+        &self,
+        algorithm: GitAlgorithm,
+        head: &BranchName,
+        branches: &BTreeSet<&str>,
+        tags: &BTreeSet<&str>,
+    ) -> io::Result<SourceRefs> {
+        self.check_context()?;
+        // A temporary file bounds our input by the already validated names,
+        // avoids Windows command-line limits, and cannot deadlock on two pipes.
+        let mut patterns = tempfile::tempfile()?;
+        for (namespace, names) in [("heads", branches), ("tags", tags)] {
+            for name in names {
+                // Git's unadorned patterns also match descendants. A
+                // one-byte character class anchors the complete glob. Branch
+                // and tag names were parsed and are nonempty portable ASCII.
+                let (prefix, last) = name.split_at(name.len() - 1);
+                writeln!(patterns, "refs/{namespace}/{prefix}[{last}]")?;
+            }
+        }
+        writeln!(patterns, "refs/replace")?;
+        patterns.rewind()?;
+        let limit = format!("--count={}", MAX_REFS + 1);
+        let capture = Capture::open_with_input(
+            &self.exe,
+            &self.admin,
+            &[
+                "for-each-ref",
+                "--stdin",
+                &limit,
+                "--format=%(refname)%00%(objectname)%00%(symref)",
+            ],
+            Stdio::from(patterns),
+        )?;
+        let result = stream_refs(capture, algorithm, head.clone())?;
+        self.check_context()?;
+        if result
+            .branch
+            .keys()
+            .any(|name| !branches.contains(name.as_str()))
+            || result.tag.keys().any(|name| !tags.contains(name.as_str()))
+            || result.ignored != 0
+        {
+            return Err(invalid("Git returned an unrequested ref for exact capture"));
+        }
+        Ok(result)
+    }
+
+    fn check_context(&self) -> io::Result<()> {
+        if same_file::Handle::from_path(&self.admin)? != self.directory_identity
+            || check_admin(&self.admin)? != self.config
+        {
+            return Err(changed(
+                "reftable administrative directory or configuration changed",
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn stream_refs(
+    mut capture: Capture,
+    algorithm: GitAlgorithm,
+    head: BranchName,
+) -> io::Result<SourceRefs> {
     let mut result = SourceRefs {
         algorithm,
         head,
@@ -274,7 +381,7 @@ fn capture_refs(
             .strip_suffix(b"\n")
             .ok_or_else(|| invalid("truncated Git reftable record"))?;
         let mut fields = record
-            .strip_suffix(b"\n")
+            .strip_suffix(b"\r")
             .unwrap_or(record)
             .split(|byte| *byte == 0);
         let (Some(name), Some(object), Some(symref), None) =
@@ -298,6 +405,7 @@ fn capture_refs(
         let id = GitId::from_hex(object).map_err(git_err)?;
         if !symref.is_empty()
             || id.is_null()
+            || id.to_string().as_bytes() != object
             || GitAlgorithm::from_hash(id.kind())? != algorithm
             || map.insert(name.to_owned(), id).is_some()
         {
@@ -305,13 +413,5 @@ fn capture_refs(
         }
     }
     capture.finish()?;
-    if selected.is_none() {
-        if attached(exe, dir)? != result.head {
-            return Err(changed("reftable HEAD moved during capture"));
-        }
-        if !result.branch.contains_key(result.head.as_str()) {
-            return Err(invalid("attached reftable HEAD is not a retained branch"));
-        }
-    }
     Ok(result)
 }

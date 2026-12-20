@@ -67,6 +67,49 @@ def main():
         assert refs == run("git", "-C", returned_table, "show-ref", "--heads", "--tags")
         run("git", "-C", returned_table, "fsck", "--strict")
         run("git", "-C", returned_table, "refs", "verify", "--strict")
+        selected_proof = None
+        if os.environ.get("RAVEL_REFTABLE_SELECTED_PROOF") == "1":
+            # Keep exact Git object closure; only the reference inventory changes.
+            # Submit one transaction so the fixture doesn't measure subprocess churn.
+            wide = root / "wide.git"
+            shutil.copytree(root / "donor-offline", wide)
+            unrelated = 10_131
+            rows = b"".join(
+                f"create refs/heads/noise/branch-{i:05} {PIN}\n".encode()
+                for i in range(unrelated)
+            )
+            subprocess.run(["git", "-C", wide, "update-ref", "--stdin"], input=rows, check=True)
+            refused = subprocess.run(
+                [binary, "git", "import", wide, "--reftable", "--into", root / "all"],
+                capture_output=True,
+            )
+            assert refused.returncode and b"reference count" in refused.stderr
+            assert not (root / "all").exists()
+            manifest = root / "selected.json"
+            manifest.write_bytes(run(
+                binary, "git", "capture-ref-set", wide, "--reftable",
+                "--head", "holdout-older", "--branch", "main", "--tag", "holdout-pin",
+            ))
+            original_selection = json.loads(manifest.read_bytes())
+            assert original_selection["head"] == "holdout-older"
+            assert len(original_selection["branches"]) == 2
+            assert len(original_selection["tags"]) == 1
+            run("git", "-C", wide, "update-ref", "refs/heads/main", OLDER)
+            pinned = root / "pinned"
+            run(binary, "git", "import", wide, "--ref-set", manifest, "--preserve-signed", "--into", pinned)
+            wide.rename(root / "wide-offline.git")
+            replay = root / "selected-replay.git"
+            run(binary, "--at", pinned, "git", "export", "--algorithm", "sha1", "--reftable", "--into", replay)
+            assert run("git", "-C", replay, "show-ref", "--heads", "--tags") == refs
+            assert run("git", "-C", replay, "rev-parse", "HEAD").strip().decode() == OLDER
+            run("git", "-C", replay, "fsck", "--strict")
+            run("git", "-C", replay, "refs", "verify", "--strict")
+            selected_proof = {
+                "unselected_refs": unrelated, "retained_branches": 2, "retained_tags": 1,
+                "selected_head": OLDER, "all_ref_import_refused": True,
+                "moving_source_ref_ignored": True, "offline_exact_return": True,
+            }
+
         print(json.dumps({
             "independent_reftable_export": True,
             "upstream": "https://github.com/phoboslab/qoi",
@@ -78,6 +121,7 @@ def main():
             "donor_offline": True,
             "branches": receipt["branches"],
             "tags": receipt["tags"],
+            "wide_selected_capture": selected_proof,
         }, sort_keys=True))
 
 

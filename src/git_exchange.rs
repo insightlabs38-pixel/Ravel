@@ -34,7 +34,7 @@ pub use direct_pin::{GitImportOptions, import_exact_commit};
 pub type GitPinImport = GitImportOptions;
 mod inspect;
 mod ref_set;
-pub use ref_set::{RefSet, capture_ref_set, import_pinned_ref_set};
+pub use ref_set::{RefSet, capture_ref_set, capture_ref_set_with_reftable, import_pinned_ref_set};
 mod large_stream;
 mod packed_export;
 pub use bridge::{

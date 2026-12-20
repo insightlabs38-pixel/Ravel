@@ -295,6 +295,13 @@ can be loose or packed files. It does not lock a shared source or prove
 that all selected names were atomically moved together. Review the
 recorded IDs before trusting them; import verifies the full closure.
 
+For a local reftable, add `--reftable` to explicitly authorize trusted Git
+to read only the selected full names. A missing name does not match a
+descendant, and a symbolic selected ref is refused. The [QOI receipt](../../research/exchange/GIT_REFTABLE_SELECTED_QOI.json)
+retained two branches and one tag amid 10,131 unrelated refs, preserved
+the recorded tip after that source ref moved, and passed strict Git fsck
+after exporting to a new reftable with the original offline.
+
 Combine the manifest with `--local-partial` and repeated
 `--missing-from LOCAL_GIT` to restore approved roots from complementary
 offline stores. The source can have no local branches. Only the manifest

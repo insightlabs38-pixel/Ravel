@@ -440,6 +440,9 @@ enum GitCommand {
         branches: Vec<ravel::refs::BranchName>,
         #[arg(long = "tag")]
         tags: Vec<ravel::tags::TagName>,
+        /// Use approved local Git to read a reftable instead of the Git files ref store.
+        #[arg(long)]
+        reftable: bool,
     },
     /// Show the exact independent Git submodule pins in a native revision.
     Gitlinks {
@@ -1896,8 +1899,11 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
             head,
             branches,
             tags,
+            reftable,
         } => {
-            let manifest = git_exchange::capture_ref_set(source, head, branches, tags)?;
+            let manifest = git_exchange::capture_ref_set_with_reftable(
+                source, head, branches, tags, *reftable,
+            )?;
             writeln!(
                 out,
                 "{}",
