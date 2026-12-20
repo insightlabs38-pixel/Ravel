@@ -379,6 +379,9 @@ enum GitCommand {
         /// Explicit common Git repository for an attached linked worktree.
         #[arg(long)]
         linked_common: Option<PathBuf>,
+        /// Stream oversized Blobs through trusted local Git, up to this total byte budget.
+        #[arg(long)]
+        large_blob_budget: Option<u64>,
     },
     /// Inspect selected local Git history without creating a native repository.
     Inspect {
@@ -426,6 +429,9 @@ enum GitCommand {
         /// Also flush all exported payload files before publishing (slower).
         #[arg(long)]
         durable: bool,
+        /// Write oversized Blobs with bounded native streaming, up to this total byte budget.
+        #[arg(long)]
+        large_blob_budget: Option<u64>,
     },
     /// Preview or fetch a pinned local Git branch into an inactive native branch.
     BridgeFetch {
@@ -1533,6 +1539,7 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
             checkout,
             preserve_signed,
             linked_common,
+            large_blob_budget,
         } => {
             let report = if let Some(common) = linked_common {
                 git_exchange::import_linked_worktree(
@@ -1542,6 +1549,16 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
                     branch.as_ref(),
                     *checkout,
                     *preserve_signed,
+                    *large_blob_budget,
+                )?
+            } else if let Some(bytes) = large_blob_budget {
+                git_exchange::import_with_large_blob_budget(
+                    source,
+                    into,
+                    branch.as_ref(),
+                    *checkout,
+                    *preserve_signed,
+                    *bytes,
                 )?
             } else if *preserve_signed {
                 git_exchange::import_preserving_signatures(
@@ -1686,13 +1703,22 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
             branch,
             algorithm,
             durable,
+            large_blob_budget,
         } => {
             let repo = repository_at(cli)?;
             let options = git_exchange::GitExportOptions {
                 durable: *durable,
                 algorithm: *algorithm,
             };
-            let report = if let Some(revision) = from {
+            let report = if let Some(bytes) = large_blob_budget {
+                let default = "main".parse().map_err(io::Error::other)?;
+                let selection = from
+                    .as_ref()
+                    .map(|revision| (revision, branch.as_ref().unwrap_or(&default)));
+                git_exchange::export_with_large_blob_budget(
+                    &repo, selection, into, options, *bytes,
+                )?
+            } else if let Some(revision) = from {
                 let default = "main".parse().map_err(io::Error::other)?;
                 git_exchange::export_revision_with_options(
                     &repo,

@@ -1,0 +1,158 @@
+#![cfg(any(target_os = "linux", target_os = "macos", windows))]
+
+use std::{
+    fs,
+    io::Write,
+    path::Path,
+    process::{Command, Stdio},
+};
+
+fn git(root: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .current_dir(root)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", root.join("nonexistent-config"))
+        .args([
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.test",
+            "-c",
+            "commit.gpgSign=false",
+        ])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).unwrap().trim_end().to_owned()
+}
+fn cli(at: &Path, args: &[&str], okay: bool) {
+    let out = Command::new(env!("CARGO_BIN_EXE_ravel"))
+        .arg("--at")
+        .arg(at)
+        .args(args)
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.success(),
+        okay,
+        "{args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+#[ignore = "large actual Git fixture; run the dedicated bounded large-Blob lane"]
+fn packed_large_git_blob_round_trips_with_an_explicit_streaming_budget() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let git_dir = root.join("source");
+    fs::create_dir(&git_dir).unwrap();
+    git(
+        &git_dir,
+        &["init", "--object-format=sha256", "--initial-branch=main"],
+    );
+    let size = (65 << 20) + 131;
+    let mut child = Command::new("git")
+        .current_dir(&git_dir)
+        .args(["hash-object", "-w", "--stdin"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut block = vec![0; 64 << 10];
+    {
+        let mut input = child.stdin.take().unwrap();
+        for (i, left) in (0..size).step_by(block.len()).enumerate() {
+            block[..8].copy_from_slice(&(i as u64).to_le_bytes());
+            input
+                .write_all(&block[..(size - left).min(block.len())])
+                .unwrap();
+        }
+    }
+    let hashed = child.wait_with_output().unwrap();
+    assert!(hashed.status.success());
+    let object = String::from_utf8(hashed.stdout).unwrap().trim().to_owned();
+    git(
+        &git_dir,
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("100644,{object},large.bin"),
+        ],
+    );
+    git(&git_dir, &["commit", "-m", "oversized packed payload"]);
+    git(&git_dir, &["repack", "-ad"]);
+    let tip = git(&git_dir, &["rev-parse", "HEAD"]);
+    let under = (size - 1).to_string();
+    let exact = size.to_string();
+    let refused = root.join("too-small");
+    cli(
+        root,
+        &[
+            "git",
+            "import",
+            git_dir.to_str().unwrap(),
+            "--into",
+            refused.to_str().unwrap(),
+            "--large-blob-budget",
+            &under,
+        ],
+        false,
+    );
+    assert!(!refused.exists());
+    let native = root.join("native");
+    cli(
+        root,
+        &[
+            "git",
+            "import",
+            git_dir.to_str().unwrap(),
+            "--into",
+            native.to_str().unwrap(),
+            "--large-blob-budget",
+            &exact,
+        ],
+        true,
+    );
+    cli(&native, &["verify", "--deep"], true);
+    let out = root.join("returned");
+    cli(
+        &native,
+        &[
+            "git",
+            "export",
+            "--algorithm",
+            "sha256",
+            "--into",
+            out.to_str().unwrap(),
+            "--large-blob-budget",
+            &under,
+        ],
+        false,
+    );
+    assert!(!out.exists());
+    cli(
+        &native,
+        &[
+            "git",
+            "export",
+            "--algorithm",
+            "sha256",
+            "--into",
+            out.to_str().unwrap(),
+            "--large-blob-budget",
+            &exact,
+        ],
+        true,
+    );
+    assert_eq!(git(&out, &["rev-parse", "HEAD"]), tip);
+    assert_eq!(git(&out, &["rev-parse", "HEAD:large.bin"]), object);
+    assert_eq!(git(&out, &["cat-file", "-s", &object]), exact);
+    git(&out, &["fsck", "--strict"]);
+}

@@ -20,6 +20,7 @@ pub fn import_linked_worktree(
     branch: Option<&BranchName>,
     checkout: bool,
     preserve_signed: bool,
+    large_blob_budget: Option<u64>,
 ) -> io::Result<GitImport> {
     if !cfg!(any(target_os = "linux", target_os = "macos", windows)) {
         return Err(io::Error::new(
@@ -37,6 +38,7 @@ pub fn import_linked_worktree(
     }
     let limits = ImportLimits {
         preserve_signed,
+        large_blob_budget,
         ..NORMAL_IMPORT
     };
     crate::bundle::restore_new(

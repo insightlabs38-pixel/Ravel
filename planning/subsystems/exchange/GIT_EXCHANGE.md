@@ -310,3 +310,25 @@ export retains mode 100755 after a Windows edit. Case aliases, read-only
 replacement, symlinks and structural in-place switches remain under
 their existing guards. Git's own Windows interoperability similarly
 distinguishes tracked mode from [filesystem mode reporting](https://git-scm.com/docs/git-config#Documentation/git-config.txt-corefileMode).
+
+### Bounded oversized Blobs
+
+Pass `--large-blob-budget BYTES` to Git import or export to allow explicitly
+budgeted Blobs larger than the native Gitoxide buffered-object path. The
+budget counts each unique oversized Blob once for that operation; Git
+metadata retains its existing bounded native decoder. Import uses the
+trusted local Git executable for Blob streaming only, with no replacement
+refs, lazy fetch or prompts, and independently verifies the Git object ID
+and exact length before installing native refs. Export streams verified
+native bytes into Gitoxide's object database. The ordinary small-object
+path neither invokes Git nor changes compatibility. Native Ravel does not
+claim a particular peak memory bound for the external Git process when
+Git itself unpacks arbitrary delta chains.
+
+The focused packed SHA-256 test transfers 65 MiB + 131 bytes, refuses
+a budget one byte too small, and independently verifies the reconstructed
+Git object and Commit. A separate packed SHA-1 holdout contained 91,741,072
+bytes of real executable assets without running them. With the source
+offline, reverse export matched the exact Git refs, object IDs, and
+independently checked payload bytes. [Receipt](../../research/exchange/GIT_LARGE_BLOB_HOLDOUT.json)
+and [reproducer](../../../scripts/git-large-blob-holdout.sh).

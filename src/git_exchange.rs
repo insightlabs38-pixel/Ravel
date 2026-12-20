@@ -29,6 +29,7 @@ use uuid::Uuid;
 mod bridge;
 mod bridge_push;
 mod inspect;
+mod large_stream;
 pub use bridge::{GitBridgeFetch, GitBridgeRequest, fetch_bridge};
 pub use bridge_push::{GitBridgePush, GitBridgePushRequest, push_bridge};
 pub use inspect::{
@@ -45,16 +46,19 @@ const EXPORT_INCOMPLETE: &str = "RAVEL-EXPORT-INCOMPLETE";
 struct ImportLimits {
     objects: usize,
     total_bytes: Option<u64>,
+    large_blob_budget: Option<u64>,
     preserve_signed: bool,
 }
 const NORMAL_IMPORT: ImportLimits = ImportLimits {
     objects: MAX_OBJECTS,
     total_bytes: None,
+    large_blob_budget: None,
     preserve_signed: false,
 };
 const DISPOSABLE_CHECK: ImportLimits = ImportLimits {
     objects: 65_536,
     total_bytes: Some(512 << 20),
+    large_blob_budget: None,
     preserve_signed: false,
 };
 
@@ -234,6 +238,44 @@ pub fn import_preserving_signatures(
     }
 }
 
+/// Stream oversized Git Blobs using the trusted local Git executable.
+/// Keep the destination private until every exact object and ref verifies.
+pub fn import_with_large_blob_budget(
+    source: &Path,
+    into: &Path,
+    branch: Option<&BranchName>,
+    checkout: bool,
+    preserve_signed: bool,
+    bytes: u64,
+) -> io::Result<GitImport> {
+    large_stream::supported_platform()?;
+    let limits = ImportLimits {
+        large_blob_budget: Some(bytes),
+        preserve_signed,
+        ..NORMAL_IMPORT
+    };
+    let git = open_local(source)?;
+    crate::bundle::restore_new(
+        into,
+        |target| {
+            Ok(import_preopened(
+                git,
+                target,
+                branch,
+                ImportSettings {
+                    limits,
+                    checkout,
+                    precreated: true,
+                },
+                || Ok(()),
+                || {},
+            )?
+            .0)
+        },
+        || {},
+    )
+}
+
 mod linked;
 pub use linked::import_linked_worktree;
 
@@ -324,6 +366,7 @@ fn import_preopened(
                 map: HashMap::new(),
                 limits,
                 bytes: 0,
+                large_bytes_left: limits.large_blob_budget,
                 preserved_signed_commits: 0,
             };
             for &commit in refs.branch.values() {
@@ -690,6 +733,7 @@ struct ImportReader<'a, 'pool> {
     map: HashMap<GitId, Imported>,
     limits: ImportLimits,
     bytes: u64,
+    large_bytes_left: Option<u64>,
     preserved_signed_commits: usize,
 }
 
@@ -708,6 +752,30 @@ impl ImportReader<'_, '_> {
                 || pending.len() >= self.limits.objects
             {
                 return Err(invalid("Git graph exceeds import work budget"));
+            }
+            if expected == GitKind::Blob && self.large_bytes_left.is_some() {
+                let header = self.git.find_header(id).map_err(git_err)?;
+                if header.kind() != expected {
+                    return Err(invalid("Git Blob header disagrees with its tree entry"));
+                }
+                if header.size() > MAX_OBJECT_BYTES {
+                    let remaining = self
+                        .large_bytes_left
+                        .as_mut()
+                        .expect("stream opt-in checked");
+                    *remaining = remaining.checked_sub(header.size()).ok_or_else(|| {
+                        invalid("Git large-Blob import exceeds the approved byte budget")
+                    })?;
+                    let native = large_stream::import_blob(self.git, self.pool, id, header.size())?;
+                    self.map.insert(
+                        id,
+                        Imported {
+                            id: native,
+                            kind: Kind::Blob,
+                        },
+                    );
+                    continue;
+                }
             }
             let raw = read_git_object(self.git, id, expected)?;
             if let Some(limit) = self.limits.total_bytes.filter(|_| !finalizing) {
@@ -1351,7 +1419,80 @@ fn export_refs_with(
     options: GitExportOptions,
     before_publish: impl FnOnce(),
 ) -> io::Result<GitExport> {
-    crate::verify::walk(source, refs.iter().map(|r| (r.kind, r.id)).collect(), true)?;
+    export_refs_budgeted(
+        source,
+        into,
+        head,
+        refs,
+        source_revision,
+        (options, None),
+        before_publish,
+    )
+}
+
+pub fn export_with_large_blob_budget(
+    source: &Repository,
+    selection: Option<(&Revision, &BranchName)>,
+    into: &Path,
+    options: GitExportOptions,
+    bytes: u64,
+) -> io::Result<GitExport> {
+    large_stream::supported_platform()?;
+    let (head, refs, pinned) = if let Some((revision, branch)) = selection {
+        let pinned = source.inspect_revision(revision)?.id;
+        (
+            branch.clone(),
+            vec![NativeRef {
+                name: format!("refs/heads/{}", branch.as_str()),
+                id: pinned,
+                kind: Kind::Commit,
+            }],
+            Some(pinned),
+        )
+    } else {
+        let (head, refs) = read_native_refs(source)?;
+        (head, refs, None)
+    };
+    export_refs_budgeted(
+        source,
+        into,
+        &head,
+        refs,
+        pinned,
+        (options, Some(bytes)),
+        || {},
+    )
+}
+
+fn export_refs_budgeted(
+    source: &Repository,
+    into: &Path,
+    head: &BranchName,
+    refs: Vec<NativeRef>,
+    source_revision: Option<ObjectId>,
+    limits: (GitExportOptions, Option<u64>),
+    before_publish: impl FnOnce(),
+) -> io::Result<GitExport> {
+    let (options, large_blob_budget) = limits;
+    let roots = refs.iter().map(|row| (row.kind, row.id)).collect();
+    if let Some(mut remaining) = large_blob_budget {
+        crate::verify::walk_with_blob_check(
+            source,
+            roots,
+            |_, _| Ok(()),
+            |id| {
+                let size = source.pool().blob_length(id)?;
+                if size > MAX_OBJECT_BYTES {
+                    remaining = remaining.checked_sub(size).ok_or_else(|| {
+                        invalid("Git large-Blob export exceeds the approved byte budget")
+                    })?;
+                }
+                source.pool().verify_blob(id)
+            },
+        )?;
+    } else {
+        crate::verify::walk(source, roots, true)?;
+    }
     if into.file_name().is_none() {
         return Err(invalid("Git export requires a new destination directory"));
     }
@@ -1412,6 +1553,7 @@ fn export_refs_with(
         git: &git,
         local: source,
         map: HashMap::new(),
+        large_bytes_left: large_blob_budget,
     };
     let mut edits = Vec::with_capacity(refs.len() + 1);
     let (mut branches, mut tags) = (0, 0);
@@ -1642,6 +1784,7 @@ struct ExportWriter<'a> {
     git: &'a gix::Repository,
     local: &'a Repository,
     map: HashMap<ObjectId, (GitId, Kind)>,
+    large_bytes_left: Option<u64>,
 }
 
 impl ExportWriter<'_> {
@@ -1660,12 +1803,20 @@ impl ExportWriter<'_> {
             }
             if kind == Kind::Blob {
                 let size = self.local.pool().blob_length(id)?;
-                if size > MAX_OBJECT_BYTES {
-                    return Err(invalid("native Blob exceeds Git export size bound"));
-                }
-                let mut data = Vec::with_capacity(size as usize);
-                self.local.pool().copy_blob(id, &mut data)?;
-                let exported = self.git.write_blob(data).map_err(git_err)?.detach();
+                let exported = if size > MAX_OBJECT_BYTES {
+                    let remaining = self
+                        .large_bytes_left
+                        .as_mut()
+                        .ok_or_else(|| invalid("native Blob exceeds Git export size bound"))?;
+                    *remaining = remaining.checked_sub(size).ok_or_else(|| {
+                        invalid("Git large-Blob export exceeds the approved byte budget")
+                    })?;
+                    large_stream::export_blob(self.git, self.local, id, size)?
+                } else {
+                    let mut data = Vec::with_capacity(size as usize);
+                    self.local.pool().copy_blob(id, &mut data)?;
+                    self.git.write_blob(data).map_err(git_err)?.detach()
+                };
                 self.map.insert(id, (exported, kind));
                 continue;
             }

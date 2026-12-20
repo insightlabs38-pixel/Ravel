@@ -97,6 +97,7 @@ pub fn push_bridge(
         git: &staging,
         local: source,
         map: HashMap::new(),
+        large_bytes_left: None,
     };
     let tip = exporter.translate(request.expected_native, Kind::Commit)?;
     if expected.is_some_and(|old| {

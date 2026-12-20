@@ -138,6 +138,7 @@ pub fn fetch_bridge(
             }
         },
         bytes: 0,
+        large_bytes_left: None,
         preserved_signed_commits: 0,
     };
     let tip = importer.translate(expected, GitKind::Commit)?;
