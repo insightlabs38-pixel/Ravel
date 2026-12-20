@@ -238,6 +238,8 @@ def pack(commit, output, profile, expected_target):
                    cwd=root).strip()
     epoch = int(run("git", "show", "--no-patch", "--format=%ct", revision, cwd=root))
     features = ["backend", "s3", "signing"] if profile == "full" else []
+    if profile == "full" and os.name == "nt":
+        features.append("windows-host")
     if output.suffix != ".zip" or os.path.lexists(output):
         raise ValueError("destination must be a new .zip file")
     target = next(line.removeprefix("host: ") for line in run("rustc", "-vV").splitlines()

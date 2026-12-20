@@ -775,7 +775,51 @@ pub(super) fn run(cli: &crate::Cli, c: &PipelineCommand) -> io::Result<()> {
                 }
                 Ok(())
             }
-            #[cfg(not(unix))]
+            #[cfg(all(windows, feature = "windows-host"))]
+            {
+                if !trusted_host
+                    || *docker
+                    || source.snapshot.is_some()
+                    || source.proposal.is_some()
+                    || source.component.is_some()
+                    || focus_from.is_some()
+                    || observed_from.is_some()
+                    || !depfile.is_empty()
+                    || *reuse
+                    || *reuse_scoped
+                    || host_cache_scope.is_some()
+                    || *host_cache_observe
+                    || host_cache_from_project.is_some()
+                {
+                    return Err(bad(
+                        "Windows trusted execution currently supports serial standalone pipelines only",
+                    ));
+                }
+                let context = Source::context(cli, false)?;
+                let plan = context.plan(source)?;
+                let Source::Native(repo) = &context else {
+                    return Err(bad(
+                        "Windows trusted execution requires a standalone repository",
+                    ));
+                };
+                let receipt = RunStore::open(&context.metadata(), true)?.run_windows_trusted(
+                    &plan,
+                    *retry_of,
+                    |at| {
+                        repo.materialize(&Revision::Commit(plan.history), at)
+                            .map(|_| ())
+                    },
+                )?;
+                print(cli, &receipt)?;
+                if receipt.state != "succeeded" {
+                    return Err(io::Error::other(format!(
+                        "Run {} finished {}",
+                        receipt.id, receipt.state
+                    )));
+                }
+                Ok(())
+            }
+            #[cfg(not(any(unix, all(windows, feature = "windows-host"))))]
             {
                 let _ = (
                     source,
@@ -1143,15 +1187,21 @@ pub(super) fn run(cli: &crate::Cli, c: &PipelineCommand) -> io::Result<()> {
             site.serve(listener, *requests)
         }
         PipelineCommand::Recover { id, project } => {
-            #[cfg(unix)]
+            #[cfg(any(unix, all(windows, feature = "windows-host")))]
             {
+                #[cfg(all(windows, feature = "windows-host"))]
+                if *project {
+                    return Err(bad(
+                        "Windows trusted recovery supports standalone repositories only",
+                    ));
+                }
                 let context = Source::context(cli, *project)?;
                 print(
                     cli,
                     &RunStore::open(&context.metadata(), false)?.recover_interrupted(*id)?,
                 )
             }
-            #[cfg(not(unix))]
+            #[cfg(not(any(unix, all(windows, feature = "windows-host"))))]
             {
                 let _ = (id, project);
                 Err(io::Error::new(

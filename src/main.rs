@@ -669,6 +669,8 @@ struct SwitchArgs {
 }
 
 fn main() -> ExitCode {
+    #[cfg(all(windows, feature = "windows-host"))]
+    ravel::windows_pipeline::dispatch_worker();
     let cli = Cli::parse();
     let result = match &cli.command {
         Command::Local(LocalCommand::BuildInfo) => build_info(&cli),
@@ -996,6 +998,7 @@ fn build_info(cli: &Cli) -> io::Result<()> {
         (cfg!(feature = "backend"), "backend"),
         (cfg!(feature = "s3"), "s3"),
         (cfg!(feature = "signing"), "signing"),
+        (cfg!(all(windows, feature = "windows-host")), "windows-host"),
     ]
     .into_iter()
     .filter_map(|(enabled, name)| enabled.then_some(name))

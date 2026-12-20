@@ -1,0 +1,469 @@
+//! Explicit, trusted serial native executables under an owned Windows Job.
+//! Process lifetime is controlled; this is not a sandbox.
+use crate::{
+    owned_run::{OWNED_LAUNCH, attempt, finish, finish_from},
+    pipeline::{PipelinePlan, Task},
+    run_store::{RunReceipt, RunScope, RunStore},
+};
+use cap_std::{ambient_authority, fs::Dir};
+use std::{
+    collections::BTreeSet,
+    env,
+    ffi::{OsStr, OsString},
+    fs::{self, File},
+    io::{self, Read, Write},
+    os::windows::io::AsRawHandle,
+    path::{Path, PathBuf},
+    process::{Command, ExitStatus, Stdio},
+    thread,
+    time::{Duration, Instant},
+};
+use uuid::Uuid;
+use win32job::{ExtendedLimitInfo, Job};
+
+const WORKER: &str = "__ravel_owned_task_worker";
+const LOG_CAP: usize = 1 << 20;
+
+/// Internal entry point for the Ravel executable's gated helper.
+#[doc(hidden)]
+pub fn dispatch_worker() {
+    let mut args = env::args_os().skip(1);
+    if args.next().as_deref() != Some(OsStr::new(WORKER)) {
+        return;
+    }
+    let result = (|| {
+        let mut gate = [0];
+        // No process can start until the owner assigned this exact helper.
+        io::stdin().read_exact(&mut gate)?;
+        if gate != *b"G" {
+            return Err(bad("invalid owned Windows task gate"));
+        }
+        let program = args
+            .next()
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute() && is_executable(p))
+            .ok_or_else(|| bad("invalid owned Windows executable"))?;
+        Command::new(program)
+            .args(args)
+            .stdin(Stdio::null())
+            .status()
+    })();
+    match result {
+        Ok(status) => std::process::exit(status.code().unwrap_or(1)),
+        Err(error) => {
+            eprintln!("Windows task helper: {}", error.to_string().escape_debug());
+            std::process::exit(1);
+        }
+    }
+}
+
+fn bad(message: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, message)
+}
+
+fn is_executable(path: &Path) -> bool {
+    path.extension()
+        .and_then(OsStr::to_str)
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+}
+
+impl RunStore {
+    /// Run a frozen, serial native Windows pipeline. The caller must select
+    /// the trusted-host provider explicitly and materialize its exact source.
+    pub fn run_windows_trusted(
+        &self,
+        plan: &PipelinePlan,
+        retry_of: Option<Uuid>,
+        materialize: impl FnOnce(&Path) -> io::Result<()>,
+    ) -> io::Result<RunReceipt> {
+        if plan.definition.uses_oci() || plan.definition.isolated_jobs.is_some() {
+            return Err(bad(
+                "Windows trusted execution supports serial native tasks only",
+            ));
+        }
+        let system_root = env::var_os("SystemRoot")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .ok_or_else(|| bad("Windows SystemRoot is unavailable"))?;
+        let (id, run, _owner) = self.begin_owned_execution(plan, RunScope::Full, retry_of, None)?;
+        let db = self.connection()?;
+        if db
+            .execute(
+                "UPDATE runs SET state='running' WHERE id=?1 AND state='planned'",
+                [id.to_string()],
+            )
+            .map_err(crate::repository::sql_error)?
+            != 1
+        {
+            return Err(io::Error::other("Run changed before Windows launch"));
+        }
+        let captured = run.join("source");
+        if let Err(error) = materialize(&captured) {
+            finish(self, id, "failed", Some("source materialization failed"))?;
+            return Err(io::Error::new(error.kind(), format!("Run {id}: {error}")));
+        }
+        let frozen = self.definition(id)?;
+        let source = Dir::open_ambient_dir(&captured, ambient_authority())?;
+        let scratch = run.join("temp");
+        fs::create_dir(&scratch)?;
+        let mut passed = BTreeSet::new();
+        for (index, name) in plan.order.iter().enumerate() {
+            if self.cancellation_requested(id)? {
+                finish(self, id, "cancelled", Some("cancelled by request"))?;
+                return self.receipt(id);
+            }
+            let task = frozen
+                .tasks
+                .iter()
+                .find(|task| &task.name == name)
+                .ok_or_else(|| io::Error::other("missing frozen Windows task"))?;
+            if !task.needs.iter().all(|needed| passed.contains(needed)) {
+                attempt(
+                    &db,
+                    id,
+                    name,
+                    "queued",
+                    "blocked",
+                    None,
+                    Some("dependency did not succeed"),
+                )?;
+                continue;
+            }
+            attempt(&db, id, name, "queued", "running", None, None)?;
+            let result = run_task(task, &source, &run, &system_root, index, || {
+                self.cancellation_requested(id)
+            });
+            match result {
+                Ok((status, Stop::Completed)) if status.success() => {
+                    match self.capture_outputs(id, task, &captured) {
+                        Ok(Some(_)) => {
+                            passed.insert(name.clone());
+                        }
+                        Ok(None) => {
+                            attempt(&db, id, name, "running", "succeeded", status.code(), None)?;
+                            passed.insert(name.clone());
+                        }
+                        Err(error) => {
+                            attempt(
+                                &db,
+                                id,
+                                name,
+                                "running",
+                                "failed",
+                                status.code(),
+                                Some(&error.to_string()),
+                            )?;
+                        }
+                    }
+                }
+                Ok((_, Stop::Cancelled)) => {
+                    attempt(
+                        &db,
+                        id,
+                        name,
+                        "running",
+                        "cancelled",
+                        None,
+                        Some("cancelled by request"),
+                    )?;
+                    finish(self, id, "cancelled", Some("cancelled by request"))?;
+                    return self.receipt(id);
+                }
+                Ok((_, Stop::Deadline)) => {
+                    attempt(
+                        &db,
+                        id,
+                        name,
+                        "running",
+                        "failed",
+                        None,
+                        Some("task deadline exceeded"),
+                    )?;
+                }
+                Ok((status, Stop::Completed)) => {
+                    attempt(
+                        &db,
+                        id,
+                        name,
+                        "running",
+                        "failed",
+                        status.code(),
+                        Some("command failed"),
+                    )?;
+                }
+                Err(error) => {
+                    attempt(
+                        &db,
+                        id,
+                        name,
+                        "running",
+                        "failed",
+                        None,
+                        Some(&error.to_string()),
+                    )?;
+                }
+            }
+        }
+        finish(
+            self,
+            id,
+            if passed.len() == plan.order.len() {
+                "succeeded"
+            } else {
+                "failed"
+            },
+            None,
+        )?;
+        self.receipt(id)
+    }
+
+    /// Mark a stopped serial Windows Run without repeating its commands.
+    pub fn recover_interrupted(&self, id: Uuid) -> io::Result<RunReceipt> {
+        let current = self.receipt(id)?;
+        if !matches!(current.state.as_str(), "planned" | "running")
+            || self.definition(id)?.uses_oci()
+        {
+            return Ok(current);
+        }
+        let path = self.root().join(id.to_string()).join("owner.lock");
+        let mut owner = match fs::OpenOptions::new().read(true).write(true).open(path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound && current.state == "planned" => {
+                return Ok(current);
+            }
+            result => result?,
+        };
+        fs2::FileExt::try_lock_exclusive(&owner)?;
+        let current = self.receipt(id)?;
+        if matches!(current.state.as_str(), "planned" | "running") {
+            let mut marker = [0; OWNED_LAUNCH.len()];
+            owner.read_exact(&mut marker)?;
+            if &marker != OWNED_LAUNCH {
+                return Err(bad("Run ownership marker changed"));
+            }
+            finish_from(
+                self,
+                id,
+                &current.state,
+                "interrupted",
+                Some("runner exited before writing its terminal receipt"),
+            )?;
+        }
+        self.receipt(id)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Stop {
+    Completed,
+    Deadline,
+    Cancelled,
+}
+
+fn task_path(
+    task: &Task,
+    source: &Dir,
+    run: &Path,
+    system_root: &Path,
+) -> io::Result<(PathBuf, PathBuf, OsString)> {
+    let captured = fs::canonicalize(run.join("source"))?;
+    let (directory, cap) = if let Some(directory) = &task.directory {
+        let cap = crate::restore::open_parent(source.try_clone()?, directory)?;
+        (captured.join(directory), cap)
+    } else {
+        (captured.clone(), source.try_clone()?)
+    };
+    // Only the operating system's standard tool directories participate in
+    // implicit discovery. An ambient PATH or a dirty working repo cannot
+    // shadow a pinned command.
+    let safe_path: Vec<_> = [
+        system_root.join("System32"),
+        system_root.join("System32/WindowsPowerShell/v1.0"),
+        system_root.to_owned(),
+    ]
+    .into_iter()
+    .filter_map(|p| fs::canonicalize(p).ok())
+    .filter(|p| !p.starts_with(&captured))
+    .collect();
+    let typed = task
+        .argv
+        .first()
+        .ok_or_else(|| bad("empty Windows task command"))?;
+    let arg = Path::new(typed);
+    let program = if arg.is_absolute() {
+        arg.to_path_buf()
+    } else if typed.contains(['/', '\\']) {
+        let text = typed.replace('\\', "/");
+        let text = text.strip_prefix("./").unwrap_or(&text);
+        let relative: crate::path::RepoPath = text.parse().map_err(io::Error::other)?;
+        let (parent, leaf) = relative
+            .as_str()
+            .rsplit_once('/')
+            .unwrap_or(("", relative.as_str()));
+        let dir = if parent.is_empty() {
+            cap
+        } else {
+            crate::restore::open_parent(cap, parent)?
+        };
+        if !dir.symlink_metadata(leaf)?.is_file() {
+            return Err(bad("Windows task command is not an ordinary executable"));
+        }
+        directory.join(relative.as_str())
+    } else {
+        let exe = if arg.extension().is_none() {
+            format!("{typed}.exe")
+        } else {
+            typed.clone()
+        };
+        let name: crate::path::RepoPath = exe.parse().map_err(io::Error::other)?;
+        safe_path
+            .iter()
+            .map(|path| path.join(name.as_str()))
+            .find(|path| path.is_file())
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "Windows task executable not found on the approved PATH",
+                )
+            })?
+    };
+    if !is_executable(&program) || !program.is_file() {
+        return Err(bad("Windows trusted tasks require a native .exe program"));
+    }
+    Ok((
+        fs::canonicalize(program)?,
+        directory,
+        env::join_paths(&safe_path).map_err(io::Error::other)?,
+    ))
+}
+
+fn run_task(
+    task: &Task,
+    source: &Dir,
+    run: &Path,
+    system_root: &Path,
+    index: usize,
+    cancel: impl Fn() -> io::Result<bool>,
+) -> io::Result<(ExitStatus, Stop)> {
+    let (program, directory, path) = task_path(task, source, run, system_root)?;
+    let mut keys = BTreeSet::new();
+    for key in task.environment.keys() {
+        let folded = key.to_ascii_uppercase();
+        if matches!(
+            folded.as_str(),
+            "PATH" | "SYSTEMROOT" | "WINDIR" | "TEMP" | "TMP"
+        ) || !keys.insert(folded)
+        {
+            return Err(bad(
+                "Windows task environment overrides a reserved or aliased key",
+            ));
+        }
+    }
+    let out = File::create_new(run.join(format!("{index}.stdout")))?;
+    let err = File::create_new(run.join(format!("{index}.stderr")))?;
+    let mut limits = ExtendedLimitInfo::new();
+    limits.limit_kill_on_job_close();
+    let job = Job::create_with_limit_info(&limits).map_err(io::Error::other)?;
+    let deadline = Instant::now() + Duration::from_secs(u64::from(task.timeout_seconds));
+    let mut child = Command::new(env::current_exe()?)
+        .arg(WORKER)
+        .arg(program)
+        .args(&task.argv[1..])
+        .current_dir(directory)
+        .env_clear()
+        .env("SystemRoot", system_root)
+        .env("WINDIR", system_root)
+        .env("PATH", path)
+        .env("TEMP", run.join("temp"))
+        .env("TMP", run.join("temp"))
+        .envs(&task.environment)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let mut gate = child
+        .stdin
+        .take()
+        .ok_or_else(|| bad("missing owned Windows startup pipe"))?;
+    if let Err(error) = job.assign_process(child.as_raw_handle() as isize) {
+        drop(gate);
+        let _ = child.wait();
+        return Err(io::Error::other(error));
+    }
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| bad("missing Windows task stdout"))?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| bad("missing Windows task stderr"))?;
+
+    thread::scope(|scope| {
+        let log_out = scope.spawn(|| bounded_log(stdout, out));
+        let log_err = scope.spawn(|| bounded_log(stderr, err));
+        let waited = (|| {
+            if cancel()? {
+                return Ok((None, Stop::Cancelled));
+            }
+            if Instant::now() >= deadline {
+                return Ok((None, Stop::Deadline));
+            }
+            gate.write_all(b"G")?;
+            drop(gate);
+            let mut status = None;
+            let mut next_check = Instant::now();
+            let end = loop {
+                status = status.or(child.try_wait()?);
+                if status.is_some()
+                    && job
+                        .query_basic_and_io_accounting_info()
+                        .map_err(io::Error::other)?
+                        .active_processes
+                        == 0
+                {
+                    break Stop::Completed;
+                }
+                if Instant::now() >= deadline {
+                    break Stop::Deadline;
+                }
+                if Instant::now() >= next_check {
+                    if cancel()? {
+                        break Stop::Cancelled;
+                    }
+                    next_check = Instant::now() + Duration::from_millis(50);
+                }
+                thread::sleep(Duration::from_millis(10));
+            };
+            Ok::<_, io::Error>((status, end))
+        })();
+        // Assignment is proven locally. Normal completion requires an
+        // empty Job; all other outcomes close it before waiting for pipes.
+        drop(job);
+        let status = child.wait();
+        let out = log_out
+            .join()
+            .map_err(|_| io::Error::other("Windows stdout logger stopped"))?;
+        let err = log_err
+            .join()
+            .map_err(|_| io::Error::other("Windows stderr logger stopped"))?;
+        out?;
+        err?;
+        let (observed, stopped) = waited?;
+        Ok((observed.map_or(status, Ok)?, stopped))
+    })
+}
+
+fn bounded_log(mut stream: impl Read, mut log: File) -> io::Result<()> {
+    let mut written = 0;
+    let mut buffer = [0; 32 << 10];
+    loop {
+        let n = stream.read(&mut buffer)?;
+        if n == 0 {
+            break;
+        }
+        let keep = n.min(LOG_CAP - written);
+        log.write_all(&buffer[..keep])?;
+        written += keep;
+    }
+    log.sync_all()
+}

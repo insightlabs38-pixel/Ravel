@@ -43,7 +43,7 @@ mod local_project_remote;
 pub mod local_remote;
 pub mod materialize;
 pub mod merge;
-#[cfg(any(unix, windows))]
+#[cfg(any(unix, all(windows, feature = "windows-host")))]
 pub mod merge_state;
 pub mod object;
 #[cfg(unix)]
@@ -51,6 +51,8 @@ mod oci;
 #[cfg(unix)]
 mod oci_cache;
 pub mod operations;
+#[cfg(any(unix, all(windows, feature = "windows-host")))]
+mod owned_run;
 mod pack_catalog;
 pub mod patch;
 pub mod path;
@@ -111,10 +113,12 @@ pub mod transition;
 mod tree_review;
 mod validation;
 pub mod verify;
+#[cfg(all(windows, feature = "windows-host"))]
+pub mod windows_pipeline;
 pub mod workspace;
 mod worktree_ignore;
 
-#[cfg(any(unix, windows))]
+#[cfg(any(unix, all(windows, feature = "windows-host")))]
 mod checkout;
 
 pub mod text_diff;

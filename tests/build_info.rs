@@ -30,6 +30,7 @@ fn build_info_reports_only_compiled_identity_without_needing_a_repository() {
             (cfg!(feature = "backend"), "backend"),
             (cfg!(feature = "s3"), "s3"),
             (cfg!(feature = "signing"), "signing"),
+            (cfg!(all(windows, feature = "windows-host")), "windows-host"),
         ]
         .into_iter()
         .filter_map(|(compiled, feature)| compiled.then_some(feature))

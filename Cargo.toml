@@ -10,6 +10,7 @@ rust-version = "1.85"
 publish = false
 
 [features]
+windows-host = ["dep:win32job"]
 signing = ["dep:ed25519-dalek", "dep:rand_core", "dep:zeroize"]
 backend = ["dep:tiny_http", "dep:reqwest"]
 s3 = ["dep:object_store", "dep:tokio", "dep:futures-util", "dep:url"]
@@ -51,3 +52,4 @@ rustix = { version = "=1.1.6", features = ["event", "fs", "process"] }
 
 [target."cfg(windows)".dependencies]
 atomicwrites = "=0.4.4"
+win32job = { git = "https://github.com/ohadravid/win32job-rs", rev = "9c980106cf7ac69cd471539300c21aca67c2e066", optional = true }

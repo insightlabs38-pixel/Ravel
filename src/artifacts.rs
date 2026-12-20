@@ -1,14 +1,14 @@
 //! Verified immutable task outputs, with provenance kept separate from content.
 use crate::{format::Mode, object::ObjectId, path::RepoPath, pool::LoosePool, run_store::RunStore};
 use cap_fs_ext::DirExt;
-#[cfg(unix)]
+#[cfg(any(unix, all(windows, feature = "windows-host")))]
 use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt};
 use cap_std::{
     ambient_authority,
     fs::{Dir, OpenOptions},
 };
 use rusqlite::OptionalExtension;
-#[cfg(unix)]
+#[cfg(any(unix, all(windows, feature = "windows-host")))]
 use rusqlite::{TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, fs, io, path::Path};
@@ -66,7 +66,7 @@ impl Artifact {
 }
 
 impl RunStore {
-    #[cfg(unix)]
+    #[cfg(any(unix, all(windows, feature = "windows-host")))]
     pub(crate) fn capture_outputs(
         &self,
         run: Uuid,
@@ -149,7 +149,7 @@ impl RunStore {
         Ok(Some(artifact))
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, all(windows, feature = "windows-host")))]
     fn writable_artifact_pool(&self) -> io::Result<LoosePool> {
         let pool_path = self.root().join("artifact-pool");
         match fs::create_dir(&pool_path) {
@@ -609,7 +609,7 @@ impl Drop for IncompletePrivateArtifact<'_> {
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, all(windows, feature = "windows-host")))]
 fn store_manifest(
     tx: &rusqlite::Transaction<'_>,
     id: ObjectId,

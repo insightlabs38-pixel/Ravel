@@ -1,0 +1,215 @@
+#![cfg(all(windows, feature = "windows-host"))]
+
+use ravel::{format::Identity, repository::Repository};
+use serde_json::Value;
+use std::{fs, path::Path, process::Command};
+
+fn write_plan(repo: &Repository, root: &Path, task: &str) {
+    fs::write(root.join("pipeline.toml"), task).unwrap();
+    repo.stage_files(vec!["pipeline.toml".parse().unwrap()])
+        .unwrap();
+    repo.commit_staged(
+        &"main".parse().unwrap(),
+        Identity {
+            name: b"Fixture".to_vec(),
+            email: b"fixture@example.test".to_vec(),
+            seconds: 1,
+            offset_minutes: 0,
+        },
+        task.as_bytes().to_vec(),
+    )
+    .unwrap();
+}
+
+fn run(root: &Path, success: bool) -> Value {
+    let result = Command::new(env!("CARGO_BIN_EXE_ravel"))
+        .arg("--at")
+        .arg(root)
+        .args([
+            "--json",
+            "pipeline",
+            "run",
+            "pipeline.toml",
+            "--trusted-host",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        result.status.success(),
+        success,
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let receipt: Value = serde_json::from_slice(&result.stdout).unwrap();
+    receipt["run"].clone()
+}
+
+#[test]
+fn windows_serial_pipeline_captures_verified_outputs_and_leaves_source_untouched() {
+    let root = tempfile::tempdir().unwrap();
+    let repo = Repository::initialize(root.path()).unwrap();
+    write_plan(
+        &repo,
+        root.path(),
+        "schema=1\nname='windows-host'\n[[tasks]]\nname='write'\nargv=['cmd.exe','/d','/c','echo candidate>result.txt']\noutputs=['result.txt']\n[[tasks]]\nname='read'\nneeds=['write']\nargv=['cmd.exe','/d','/c','type result.txt']\n[[tasks]]\nname='logger'\nneeds=['read']\nargv=['powershell.exe','-NoProfile','-NonInteractive','-Command','[Console]::Out.Write(\"x\" * 1100000); [Console]::Error.Write(\"bounded stderr\")']\n",
+    );
+    // Use pinned bytes, never the working file that the user might edit.
+    fs::write(root.path().join("pipeline.toml"), "not a valid pipeline").unwrap();
+    let receipt = run(root.path(), true);
+    assert_eq!(receipt["state"], "succeeded");
+    assert_eq!(receipt["full_coverage"], true);
+    assert!(!root.path().join("result.txt").exists());
+    assert_eq!(
+        fs::read_to_string(root.path().join("pipeline.toml")).unwrap(),
+        "not a valid pipeline"
+    );
+    let store = ravel::run_store::RunStore::open_read_only(&root.path().join(".ravel")).unwrap();
+    let id = receipt["id"].as_str().unwrap().parse().unwrap();
+    assert_eq!(store.log(id, "read", false).unwrap(), b"candidate\r\n");
+    let large = store.log(id, "logger", false).unwrap();
+    assert_eq!(large.len(), 1 << 20);
+    assert!(large.iter().all(|&byte| byte == b'x'));
+    assert_eq!(store.log(id, "logger", true).unwrap(), b"bounded stderr");
+    let artifacts = store.run_artifacts(id).unwrap();
+    assert_eq!(artifacts.len(), 1);
+    assert_eq!(artifacts[0].0, "write");
+    let into = root.path().join("output");
+    let artifact = &artifacts[0].1;
+    store
+        .materialize_artifact(artifact.id.parse().unwrap(), &into)
+        .unwrap();
+    assert_eq!(fs::read(into.join("result.txt")).unwrap(), b"candidate\r\n");
+}
+
+#[test]
+fn windows_timeout_is_not_success_even_if_termination_exit_code_is_zero() {
+    let root = tempfile::tempdir().unwrap();
+    let repo = Repository::initialize(root.path()).unwrap();
+    write_plan(
+        &repo,
+        root.path(),
+        "schema=1\nname='windows-timeout'\n[[tasks]]\nname='timeout'\nargv=['powershell.exe','-NoProfile','-NonInteractive','-Command','Start-Sleep -Seconds 20']\ntimeout_seconds=1\n[[tasks]]\nname='dependent'\nneeds=['timeout']\nargv=['cmd.exe','/d','/c','echo unexpected']\n",
+    );
+    let receipt = run(root.path(), false);
+    assert_eq!(receipt["state"], "failed");
+    for task in receipt["attempts"].as_array().unwrap() {
+        if task["task"] == "timeout" {
+            assert_eq!(task["reason"], "task deadline exceeded");
+        } else {
+            assert_eq!(task["state"], "blocked");
+        }
+    }
+}
+
+#[test]
+fn windows_cancellation_and_owner_exit_leave_exact_terminal_receipts() {
+    use std::{
+        process::Stdio,
+        thread,
+        time::{Duration, Instant},
+    };
+    for interrupted in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let repo = Repository::initialize(root.path()).unwrap();
+        let began = root.path().join("task-started");
+        let ended = root.path().join("task-ended");
+        let quoted = |p: &Path| toml::Value::String(p.to_str().unwrap().to_owned()).to_string();
+        write_plan(
+            &repo,
+            root.path(),
+            &format!(
+                "schema=1\nname='windows-lifecycle'\n[[tasks]]\nname='gate'\nargv=['powershell.exe','-NoProfile','-NonInteractive','-Command','Set-Content -LiteralPath $env:RAVEL_FIXTURE_READY -Value started; Start-Sleep -Seconds 4; Set-Content -LiteralPath $env:RAVEL_FIXTURE_ENDED -Value unexpected']\n[tasks.environment]\nRAVEL_FIXTURE_READY={}\nRAVEL_FIXTURE_ENDED={}\n",
+                quoted(&began),
+                quoted(&ended),
+            ),
+        );
+        struct Owned(std::process::Child);
+        impl Drop for Owned {
+            fn drop(&mut self) {
+                if !matches!(self.0.try_wait(), Ok(Some(_))) {
+                    let _ = self.0.kill();
+                    let _ = self.0.wait();
+                }
+            }
+        }
+        let mut owner = Owned(
+            Command::new(env!("CARGO_BIN_EXE_ravel"))
+                .arg("--at")
+                .arg(root.path())
+                .args([
+                    "--json",
+                    "pipeline",
+                    "run",
+                    "pipeline.toml",
+                    "--trusted-host",
+                ])
+                .stdout(Stdio::null())
+                .stderr(Stdio::inherit())
+                .spawn()
+                .unwrap(),
+        );
+        let deadline = Instant::now() + Duration::from_secs(12);
+        while !began.is_file() {
+            assert!(
+                owner.0.try_wait().unwrap().is_none(),
+                "owner exited before task announced readiness"
+            );
+            assert!(
+                Instant::now() < deadline,
+                "trusted Windows task did not start"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        let cutoff = Instant::now();
+        let store =
+            ravel::run_store::RunStore::open_read_only(&root.path().join(".ravel")).unwrap();
+        let active = store.recent(1).unwrap();
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].state, "running");
+        let id = active[0].id;
+        let apply = |verb: &str| {
+            let status = Command::new(env!("CARGO_BIN_EXE_ravel"))
+                .arg("--at")
+                .arg(root.path())
+                .args(["pipeline", verb, &id.to_string()])
+                .status()
+                .unwrap();
+            assert!(status.success(), "{verb} failed with {status}");
+        };
+        if interrupted {
+            owner.0.kill().unwrap();
+            owner.0.wait().unwrap();
+            apply("recover");
+        } else {
+            apply("cancel");
+            let deadline = cutoff + Duration::from_secs(3);
+            loop {
+                if let Some(status) = owner.0.try_wait().unwrap() {
+                    assert!(!status.success());
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "cancelled Windows CLI did not terminate"
+                );
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+        assert_eq!(
+            store.receipt(id).unwrap().state,
+            if interrupted {
+                "interrupted"
+            } else {
+                "cancelled"
+            }
+        );
+        assert!(store.run_artifacts(id).unwrap().is_empty());
+        thread::sleep(
+            (cutoff + Duration::from_millis(4300)).saturating_duration_since(Instant::now()),
+        );
+        assert!(
+            !ended.exists(),
+            "a terminated Windows task wrote a successful completion marker"
+        );
+    }
+}
