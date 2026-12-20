@@ -26,9 +26,12 @@ ulimit -s 1024
 "$binary" project rollout trace-artifact --help >/dev/null
 "$binary" dev status --help >/dev/null
 "$binary" git import --help >/dev/null
+"$binary" git export --help >/dev/null
 "$binary" git bridge-push --help >/dev/null
 "$binary" git compare --help >/dev/null
 "$binary" remote project-push --help >/dev/null
+"$binary" remote project-clone-component --help >/dev/null
+"$binary" pool recover-checkpoint --help >/dev/null
 if "$binary" remote --help | grep -qE '^  s3([[:space:]]|$)'; then
     "$binary" remote s3 probe-conditional-writes --help >/dev/null
     "$binary" remote s3 project-fetch --help >/dev/null

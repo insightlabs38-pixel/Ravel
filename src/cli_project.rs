@@ -31,6 +31,166 @@ impl From<ProbeProvider> for ravel::project_bisect::BisectProvider {
 
 // Clap debug builders keep temporaries for every command in a family.
 // Keep the wire names and registration order flat while splitting builders.
+// Keep heavy argument builders in separate frames from the family builder.
+#[derive(clap::Args)]
+pub(super) struct ProjectBisectArgs {
+    #[arg(long)]
+    good: ravel::snapshots::SnapshotSelector,
+    #[arg(long)]
+    bad: ravel::snapshots::SnapshotSelector,
+    #[arg(long)]
+    task: String,
+    #[arg(long = "run", required = true)]
+    runs: Vec<uuid::Uuid>,
+    /// Authorize execution in private inputs using the same provider as the existing evidence.
+    #[arg(long, requires_all = ["pipeline", "component"], value_enum)]
+    probe: Option<ProbeProvider>,
+    /// Pipeline file in the published probe Snapshot, relative to its component.
+    #[arg(long, requires = "probe")]
+    pipeline: Option<ravel::path::RepoPath>,
+    #[arg(long, requires = "probe")]
+    component: Option<String>,
+    /// Maximum number of additional Runs; default 4, maximum 12.
+    #[arg(long, requires = "probe", value_parser = clap::value_parser!(u8).range(1..=12))]
+    probe_budget: Option<u8>,
+}
+
+#[cfg(unix)]
+#[derive(clap::Args)]
+pub(super) struct ProjectBisectCompositionArgs {
+    #[arg(long)]
+    good: ravel::snapshots::SnapshotSelector,
+    #[arg(long)]
+    bad: ravel::snapshots::SnapshotSelector,
+    #[arg(long)]
+    task: String,
+    #[arg(long = "run", required = true)]
+    runs: Vec<uuid::Uuid>,
+    #[arg(long)]
+    pipeline: ravel::path::RepoPath,
+    #[arg(long)]
+    component: String,
+    /// Explicitly run the pinned pipeline using the same provider as the accepted anchors.
+    #[arg(long, value_enum)]
+    provider: ProbeProvider,
+    /// Explore a bounded frontier instead of exhaustively trying every subset.
+    #[arg(long)]
+    adaptive: bool,
+    /// Reuse checked observations in this exact independent ledger.
+    #[arg(long, requires = "adaptive")]
+    resume: bool,
+    #[arg(long, default_value_t = 12, value_parser = clap::value_parser!(u8).range(1..))]
+    budget: u8,
+    #[arg(long, default_value_t = 2, value_parser = clap::value_parser!(u8).range(1..=2))]
+    repeats: u8,
+    /// New independent directory for the plan, report, and all experimental Runs.
+    #[arg(long)]
+    into: PathBuf,
+}
+
+#[derive(clap::Args)]
+pub(super) struct ProjectExportReleaseOutputsArgs {
+    archive: PathBuf,
+    #[arg(long)]
+    expect: ObjectId,
+    #[arg(long)]
+    artifact: ObjectId,
+    #[arg(long)]
+    into: PathBuf,
+    /// Select exact output paths; omit to restore all files of the artifact.
+    #[arg(long = "select")]
+    paths: Vec<ravel::path::RepoPath>,
+    /// Explicit logical byte budget for the selected files.
+    #[arg(long)]
+    artifact_budget: Option<u64>,
+}
+
+#[derive(clap::Args)]
+pub(super) struct ProjectPreviewReleaseArchiveArgs {
+    archive: PathBuf,
+    #[arg(long)]
+    expect: ObjectId,
+    #[arg(long = "service")]
+    services: Vec<String>,
+    #[arg(long, default_value_t = 0)]
+    port: u16,
+    #[arg(long)]
+    requests: Option<usize>,
+    #[arg(long)]
+    artifact_budget: Option<u64>,
+}
+
+#[cfg(any(unix, all(windows, feature = "windows-host")))]
+#[derive(clap::Args)]
+pub(super) struct ProjectRebuildReleaseArchiveArgs {
+    archive: PathBuf,
+    #[arg(long)]
+    expect: ObjectId,
+    #[arg(long)]
+    component: String,
+    #[arg(long)]
+    pipeline: ravel::path::RepoPath,
+    #[arg(long, conflicts_with = "docker", required_unless_present = "docker")]
+    trusted_host: bool,
+    #[arg(long)]
+    docker: bool,
+    #[arg(long)]
+    artifact_budget: Option<u64>,
+    #[arg(long)]
+    output_budget: Option<u64>,
+}
+
+#[cfg(any(unix, all(windows, feature = "windows-host")))]
+#[derive(clap::Args)]
+pub(super) struct ProjectPreviewProposalArgs {
+    operation: uuid::Uuid,
+    #[arg(long)]
+    pipeline: ravel::path::RepoPath,
+    #[arg(long)]
+    component: String,
+    #[arg(long)]
+    task: String,
+    #[arg(long, conflicts_with = "docker", required_unless_present = "docker")]
+    trusted_host: bool,
+    #[arg(long)]
+    docker: bool,
+    #[arg(long, default_value_t = 0)]
+    port: u16,
+    #[arg(long)]
+    requests: Option<usize>,
+    /// Keep the non-authoritative preview ledger in a new independent directory.
+    #[arg(long)]
+    evidence: Option<PathBuf>,
+    /// Maximum captured artifact bytes for each task.
+    #[arg(long)]
+    output_budget: Option<u64>,
+    /// Keep verified preview bodies on disk under this logical byte budget.
+    #[arg(long)]
+    spool_budget: Option<u64>,
+}
+
+#[derive(clap::Args)]
+pub(super) struct ProjectDoctorArgs {
+    snapshot: Option<ravel::snapshots::SnapshotSelector>,
+    /// Check every published ref and deduplicate its shared ancestry.
+    #[arg(long, conflicts_with = "snapshot")]
+    all_refs: bool,
+    #[arg(long)]
+    deep: bool,
+    /// Report recorded CI and rollout state without starting or probing anything.
+    #[arg(long, conflicts_with_all = ["snapshot", "all_refs", "deep", "storage"])]
+    runtime: bool,
+    /// Include local artifact storage and its recorded deployment roles.
+    #[arg(long, requires = "runtime")]
+    artifact_storage: bool,
+    /// Verify exact artifact bytes instead of just observing their envelopes.
+    #[arg(long, requires = "artifact_storage")]
+    artifact_deep: bool,
+    /// Observe physical object pools bound to one exact published Snapshot.
+    #[arg(long, conflicts_with_all = ["all_refs", "deep", "runtime"])]
+    storage: bool,
+}
+
 #[derive(Subcommand)]
 pub(super) enum ProjectCommand {
     /// Initialize a Project without converting any repository.
@@ -70,59 +230,10 @@ pub(super) enum ProjectCommand {
         command: crate::cli_snapshot::SnapshotCommand,
     },
     /// Find a Project regression boundary from exact Runs; execute probes only on explicit request.
-    Bisect {
-        #[arg(long)]
-        good: ravel::snapshots::SnapshotSelector,
-        #[arg(long)]
-        bad: ravel::snapshots::SnapshotSelector,
-        #[arg(long)]
-        task: String,
-        #[arg(long = "run", required = true)]
-        runs: Vec<uuid::Uuid>,
-        /// Authorize execution in private inputs using the same provider as the existing evidence.
-        #[arg(long, requires_all = ["pipeline", "component"], value_enum)]
-        probe: Option<ProbeProvider>,
-        /// Pipeline file in the published probe Snapshot, relative to its component.
-        #[arg(long, requires = "probe")]
-        pipeline: Option<ravel::path::RepoPath>,
-        #[arg(long, requires = "probe")]
-        component: Option<String>,
-        /// Maximum number of additional Runs; default 4, maximum 12.
-        #[arg(long, requires = "probe", value_parser = clap::value_parser!(u8).range(1..=12))]
-        probe_budget: Option<u8>,
-    },
+    Bisect(ProjectBisectArgs),
     /// Test controlled combinations of published component pins in an independent ledger.
     #[cfg(unix)]
-    BisectComposition {
-        #[arg(long)]
-        good: ravel::snapshots::SnapshotSelector,
-        #[arg(long)]
-        bad: ravel::snapshots::SnapshotSelector,
-        #[arg(long)]
-        task: String,
-        #[arg(long = "run", required = true)]
-        runs: Vec<uuid::Uuid>,
-        #[arg(long)]
-        pipeline: ravel::path::RepoPath,
-        #[arg(long)]
-        component: String,
-        /// Explicitly run the pinned pipeline using the same provider as the accepted anchors.
-        #[arg(long, value_enum)]
-        provider: ProbeProvider,
-        /// Explore a bounded frontier instead of exhaustively trying every subset.
-        #[arg(long)]
-        adaptive: bool,
-        /// Reuse checked observations in this exact independent ledger.
-        #[arg(long, requires = "adaptive")]
-        resume: bool,
-        #[arg(long, default_value_t = 12, value_parser = clap::value_parser!(u8).range(1..))]
-        budget: u8,
-        #[arg(long, default_value_t = 2, value_parser = clap::value_parser!(u8).range(1..=2))]
-        repeats: u8,
-        /// New independent directory for the plan, report, and all experimental Runs.
-        #[arg(long)]
-        into: PathBuf,
-    },
+    BisectComposition(ProjectBisectCompositionArgs),
     /// Follow exact artifact content backwards through recorded Project evidence.
     ArtifactLineage {
         id: ObjectId,
@@ -144,103 +255,17 @@ pub(super) enum ProjectCommand {
         artifact_budget: Option<u64>,
     },
     /// Restore exact selected output files from a release content bank, without a Runtime.
-    ExportReleaseOutputs {
-        archive: PathBuf,
-        #[arg(long)]
-        expect: ObjectId,
-        #[arg(long)]
-        artifact: ObjectId,
-        #[arg(long)]
-        into: PathBuf,
-        /// Select exact output paths; omit to restore all files of the artifact.
-        #[arg(long = "select")]
-        paths: Vec<ravel::path::RepoPath>,
-        /// Explicit logical byte budget for the selected files.
-        #[arg(long)]
-        artifact_budget: Option<u64>,
-    },
+    ExportReleaseOutputs(ProjectExportReleaseOutputsArgs),
     /// Serve verified outputs from an exact offline release, without loading its source.
-    PreviewReleaseArchive {
-        archive: PathBuf,
-        #[arg(long)]
-        expect: ObjectId,
-        #[arg(long = "service")]
-        services: Vec<String>,
-        #[arg(long, default_value_t = 0)]
-        port: u16,
-        #[arg(long)]
-        requests: Option<usize>,
-        #[arg(long)]
-        artifact_budget: Option<u64>,
-    },
+    PreviewReleaseArchive(ProjectPreviewReleaseArchiveArgs),
     /// Rebuild an independently pinned offline static release and compare its task outputs.
     #[cfg(any(unix, all(windows, feature = "windows-host")))]
-    RebuildReleaseArchive {
-        archive: PathBuf,
-        #[arg(long)]
-        expect: ObjectId,
-        #[arg(long)]
-        component: String,
-        #[arg(long)]
-        pipeline: ravel::path::RepoPath,
-        #[arg(long, conflicts_with = "docker", required_unless_present = "docker")]
-        trusted_host: bool,
-        #[arg(long)]
-        docker: bool,
-        #[arg(long)]
-        artifact_budget: Option<u64>,
-        #[arg(long)]
-        output_budget: Option<u64>,
-    },
+    RebuildReleaseArchive(ProjectRebuildReleaseArchiveArgs),
     /// Build and serve a private preview of an exact prepared proposal.
     #[cfg(any(unix, all(windows, feature = "windows-host")))]
-    PreviewProposal {
-        operation: uuid::Uuid,
-        #[arg(long)]
-        pipeline: ravel::path::RepoPath,
-        #[arg(long)]
-        component: String,
-        #[arg(long)]
-        task: String,
-        #[arg(long, conflicts_with = "docker", required_unless_present = "docker")]
-        trusted_host: bool,
-        #[arg(long)]
-        docker: bool,
-        #[arg(long, default_value_t = 0)]
-        port: u16,
-        #[arg(long)]
-        requests: Option<usize>,
-        /// Keep the non-authoritative preview ledger in a new independent directory.
-        #[arg(long)]
-        evidence: Option<PathBuf>,
-        /// Maximum captured artifact bytes for each task.
-        #[arg(long)]
-        output_budget: Option<u64>,
-        /// Keep verified preview bodies on disk under this logical byte budget.
-        #[arg(long)]
-        spool_budget: Option<u64>,
-    },
+    PreviewProposal(ProjectPreviewProposalArgs),
     /// Verify one published Snapshot ancestry, its bindings and exact native retention.
-    Doctor {
-        snapshot: Option<ravel::snapshots::SnapshotSelector>,
-        /// Check every published ref and deduplicate its shared ancestry.
-        #[arg(long, conflicts_with = "snapshot")]
-        all_refs: bool,
-        #[arg(long)]
-        deep: bool,
-        /// Report recorded CI and rollout state without starting or probing anything.
-        #[arg(long, conflicts_with_all = ["snapshot", "all_refs", "deep", "storage"])]
-        runtime: bool,
-        /// Include local artifact storage and its recorded deployment roles.
-        #[arg(long, requires = "runtime")]
-        artifact_storage: bool,
-        /// Verify exact artifact bytes instead of just observing their envelopes.
-        #[arg(long, requires = "artifact_storage")]
-        artifact_deep: bool,
-        /// Observe physical object pools bound to one exact published Snapshot.
-        #[arg(long, conflicts_with_all = ["all_refs", "deep", "runtime"])]
-        storage: bool,
-    },
+    Doctor(ProjectDoctorArgs),
     /// Verify one full Run and show a coherent multi-service release plan without deploying.
     ReleasePlan {
         input: PathBuf,
@@ -490,7 +515,7 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
         return crate::cli_rollout::print_release_archive(cli, &mut out, &receipt);
     }
     #[cfg(any(unix, all(windows, feature = "windows-host")))]
-    if let ProjectCommand::RebuildReleaseArchive {
+    if let ProjectCommand::RebuildReleaseArchive(ProjectRebuildReleaseArchiveArgs {
         archive,
         expect,
         component,
@@ -499,7 +524,7 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
         docker,
         artifact_budget,
         output_budget,
-    } = command
+    }) = command
     {
         let report = ravel::release_archive::rebuild_static_generation_archive(
             archive,
@@ -540,14 +565,14 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
         }
         return Ok(());
     }
-    if let ProjectCommand::PreviewReleaseArchive {
+    if let ProjectCommand::PreviewReleaseArchive(ProjectPreviewReleaseArchiveArgs {
         archive,
         expect,
         services,
         port,
         requests,
         artifact_budget,
-    } = command
+    }) = command
     {
         let mut preview = ravel::release_archive::preview_static_generation_archive(
             archive,
@@ -574,14 +599,14 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
         drop(out);
         return preview.serve(listener, *requests);
     }
-    if let ProjectCommand::ExportReleaseOutputs {
+    if let ProjectCommand::ExportReleaseOutputs(ProjectExportReleaseOutputsArgs {
         archive,
         expect,
         artifact,
         into,
         paths,
         artifact_budget,
-    } = command
+    }) = command
     {
         let report = ravel::release_archive::export_outputs(
             archive,
@@ -650,7 +675,7 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
     let project = project_at(&at)?;
     match command {
         #[cfg(any(unix, all(windows, feature = "windows-host")))]
-        ProjectCommand::RebuildReleaseArchive { .. } => {
+        ProjectCommand::RebuildReleaseArchive(ProjectRebuildReleaseArchiveArgs { .. }) => {
             Err(invalid("expected an offline release archive"))
         }
         ProjectCommand::Init { .. }
@@ -661,11 +686,11 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
         | ProjectCommand::Archive(ArchiveCommand::VerifyBundleRefs { .. })
         | ProjectCommand::Archive(ArchiveCommand::VerifyBundle { .. })
         | ProjectCommand::VerifyReleaseArchive { .. }
-        | ProjectCommand::ExportReleaseOutputs { .. }
-        | ProjectCommand::PreviewReleaseArchive { .. }
+        | ProjectCommand::ExportReleaseOutputs(ProjectExportReleaseOutputsArgs { .. })
+        | ProjectCommand::PreviewReleaseArchive(ProjectPreviewReleaseArchiveArgs { .. })
         | ProjectCommand::ArtifactLineage { .. } => Err(invalid("expected an existing Project")),
         #[cfg(unix)]
-        ProjectCommand::BisectComposition {
+        ProjectCommand::BisectComposition(ProjectBisectCompositionArgs {
             good,
             bad,
             task,
@@ -678,7 +703,7 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
             budget,
             repeats,
             into,
-        } => {
+        }) => {
             let spec = ravel::project_bisect::CompositionExperiment {
                 good,
                 bad,
@@ -736,7 +761,7 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
             }
         }
         #[cfg(any(unix, all(windows, feature = "windows-host")))]
-        ProjectCommand::PreviewProposal {
+        ProjectCommand::PreviewProposal(ProjectPreviewProposalArgs {
             operation,
             pipeline,
             component,
@@ -748,7 +773,7 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
             evidence,
             output_budget,
             spool_budget,
-        } => {
+        }) => {
             drop(out);
             project.preview_proposal(
                 ravel::project_preview::ProposalPreview {
@@ -778,7 +803,7 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
                 },
             )
         }
-        ProjectCommand::Bisect {
+        ProjectCommand::Bisect(ProjectBisectArgs {
             good,
             bad,
             task,
@@ -787,7 +812,7 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
             pipeline,
             component,
             probe_budget,
-        } => {
+        }) => {
             let (report, fresh) = if let Some(provider) = probe {
                 #[cfg(unix)]
                 {
@@ -894,11 +919,11 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
                 Ok(())
             }
         }
-        ProjectCommand::Doctor {
+        ProjectCommand::Doctor(ProjectDoctorArgs {
             snapshot,
             storage: true,
             ..
-        } => {
+        }) => {
             let default = "main".parse().map_err(io::Error::other)?;
             let report = project.observe_snapshot_storage(snapshot.as_ref().unwrap_or(&default))?;
             if cli.json {
@@ -943,22 +968,22 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
                 Ok(())
             }
         }
-        ProjectCommand::Doctor {
+        ProjectCommand::Doctor(ProjectDoctorArgs {
             runtime: true,
             artifact_storage,
             artifact_deep,
             ..
-        } => crate::runtime_doctor(
+        }) => crate::runtime_doctor(
             cli,
             &project.info().root,
             true,
             artifact_storage.then_some(*artifact_deep),
         ),
-        ProjectCommand::Doctor {
+        ProjectCommand::Doctor(ProjectDoctorArgs {
             all_refs: true,
             deep,
             ..
-        } => {
+        }) => {
             let report = project.verify_published_refs(*deep)?;
             if cli.json {
                 writeln!(out, "{}", json!({"schema":1,"verification":report}))
@@ -973,7 +998,7 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
                 )
             }
         }
-        ProjectCommand::Doctor { snapshot, deep, .. } => {
+        ProjectCommand::Doctor(ProjectDoctorArgs { snapshot, deep, .. }) => {
             let default = "main".parse()?;
             let report = project.verify_snapshot(snapshot.as_ref().unwrap_or(&default), *deep)?;
             if cli.json {

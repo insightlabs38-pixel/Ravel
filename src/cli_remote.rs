@@ -5,6 +5,89 @@ use std::{
     io::{self, Write},
     path::PathBuf,
 };
+// Keep heavy argument builders in separate frames from the family builder.
+#[derive(clap::Args)]
+pub(super) struct RemoteInitArgs {
+    path: PathBuf,
+    /// Initialize from a local native repository without sharing its pool.
+    #[arg(long, requires = "seed_commit")]
+    seed: Option<PathBuf>,
+    /// Exact native Commit to retain as the new remote's main branch.
+    #[arg(long, requires = "seed")]
+    seed_commit: Option<ObjectId>,
+    /// Override the decoded transfer-byte budget for this build.
+    #[arg(long, requires = "seed")]
+    byte_budget: Option<u64>,
+}
+
+#[derive(clap::Args)]
+pub(super) struct RemotePushArgs {
+    path: PathBuf,
+    #[arg(long, default_value = "@")]
+    from: Revision,
+    #[arg(long, default_value = "main")]
+    branch: BranchName,
+    #[arg(long)]
+    expect: Option<ObjectId>,
+    /// Admit this many decoded filesystem transfer bytes instead of 2 GiB.
+    #[arg(long)]
+    byte_budget: Option<u64>,
+}
+
+#[derive(clap::Args)]
+pub(super) struct RemoteFetchArgs {
+    path: PathBuf,
+    #[arg(long, default_value = "main")]
+    branch: BranchName,
+    #[arg(long)]
+    into: BranchName,
+    #[arg(long)]
+    base: Option<ObjectId>,
+    /// Refuse if the named ref no longer points to this exact Commit.
+    #[arg(long)]
+    expect_head: Option<ObjectId>,
+    /// Admit this many decoded filesystem transfer bytes instead of 2 GiB.
+    #[arg(long)]
+    byte_budget: Option<u64>,
+}
+
+#[derive(clap::Args)]
+pub(super) struct RemoteCloneArgs {
+    path: PathBuf,
+    #[arg(long, default_value = "main")]
+    branch: BranchName,
+    /// Refuse if the named ref no longer points to this exact Commit.
+    #[arg(long)]
+    expect_head: Option<ObjectId>,
+    #[arg(long)]
+    into: PathBuf,
+    /// Publish a fresh packed layout that requires the packed repository reader.
+    #[arg(long)]
+    packed: bool,
+    /// Admit this many decoded local transfer bytes instead of the usual 2 GiB.
+    #[arg(long)]
+    byte_budget: Option<u64>,
+    /// Verify and publish repository history without materializing working files.
+    #[arg(long, requires = "packed")]
+    no_checkout: bool,
+    /// Copy an exact verified source pack instead of encoding it a second time when possible.
+    #[arg(long, requires = "packed")]
+    reuse_pack: bool,
+}
+
+#[derive(clap::Args)]
+pub(super) struct RemotePullArgs {
+    path: PathBuf,
+    #[arg(long, default_value = "main")]
+    branch: BranchName,
+    /// Refuse before fetching or changing the worktree if this ref advanced.
+    #[arg(long)]
+    expect_head: Option<ObjectId>,
+    /// Admit this many decoded filesystem transfer bytes instead of 2 GiB.
+    #[arg(long)]
+    byte_budget: Option<u64>,
+}
+
 #[derive(Subcommand)]
 pub(super) enum RemoteCommand {
     /// Use a verified, explicitly configured S3-compatible remote.
@@ -19,18 +102,7 @@ pub(super) enum RemoteCommand {
         #[command(flatten)]
         remote: S3Args,
     },
-    Init {
-        path: PathBuf,
-        /// Initialize from a local native repository without sharing its pool.
-        #[arg(long, requires = "seed_commit")]
-        seed: Option<PathBuf>,
-        /// Exact native Commit to retain as the new remote's main branch.
-        #[arg(long, requires = "seed")]
-        seed_commit: Option<ObjectId>,
-        /// Override the decoded transfer-byte budget for this build.
-        #[arg(long, requires = "seed")]
-        byte_budget: Option<u64>,
-    },
+    Init(RemoteInitArgs),
     List {
         path: PathBuf,
     },
@@ -51,57 +123,11 @@ pub(super) enum RemoteCommand {
     #[command(flatten)]
     Project(FileProjectCommand),
     /// Publish a fast-forward at the expected ref (omit --expect for a new ref).
-    Push {
-        path: PathBuf,
-        #[arg(long, default_value = "@")]
-        from: Revision,
-        #[arg(long, default_value = "main")]
-        branch: BranchName,
-        #[arg(long)]
-        expect: Option<ObjectId>,
-        /// Admit this many decoded filesystem transfer bytes instead of 2 GiB.
-        #[arg(long)]
-        byte_budget: Option<u64>,
-    },
+    Push(RemotePushArgs),
     /// Receive into a new inactive tracking branch without editing files.
-    Fetch {
-        path: PathBuf,
-        #[arg(long, default_value = "main")]
-        branch: BranchName,
-        #[arg(long)]
-        into: BranchName,
-        #[arg(long)]
-        base: Option<ObjectId>,
-        /// Refuse if the named ref no longer points to this exact Commit.
-        #[arg(long)]
-        expect_head: Option<ObjectId>,
-        /// Admit this many decoded filesystem transfer bytes instead of 2 GiB.
-        #[arg(long)]
-        byte_budget: Option<u64>,
-    },
+    Fetch(RemoteFetchArgs),
     /// Restore and verify a working clone into a fresh location.
-    Clone {
-        path: PathBuf,
-        #[arg(long, default_value = "main")]
-        branch: BranchName,
-        /// Refuse if the named ref no longer points to this exact Commit.
-        #[arg(long)]
-        expect_head: Option<ObjectId>,
-        #[arg(long)]
-        into: PathBuf,
-        /// Publish a fresh packed layout that requires the packed repository reader.
-        #[arg(long)]
-        packed: bool,
-        /// Admit this many decoded local transfer bytes instead of the usual 2 GiB.
-        #[arg(long)]
-        byte_budget: Option<u64>,
-        /// Verify and publish repository history without materializing working files.
-        #[arg(long, requires = "packed")]
-        no_checkout: bool,
-        /// Copy an exact verified source pack instead of encoding it a second time when possible.
-        #[arg(long, requires = "packed")]
-        reuse_pack: bool,
-    },
+    Clone(RemoteCloneArgs),
     /// Export exact selected paths without cloning repository history.
     ExportPaths {
         path: PathBuf,
@@ -116,17 +142,7 @@ pub(super) enum RemoteCommand {
         into: PathBuf,
     },
     /// Apply a guarded fast-forward to the active worktree.
-    Pull {
-        path: PathBuf,
-        #[arg(long, default_value = "main")]
-        branch: BranchName,
-        /// Refuse before fetching or changing the worktree if this ref advanced.
-        #[arg(long)]
-        expect_head: Option<ObjectId>,
-        /// Admit this many decoded filesystem transfer bytes instead of 2 GiB.
-        #[arg(long)]
-        byte_budget: Option<u64>,
-    },
+    Pull(RemotePullArgs),
 }
 fn named_head(branch: &BranchName, head: Option<ObjectId>) -> serde_json::Value {
     json!({"schema":1,"branch":branch.as_str(),"head":head.map(|id| id.to_string())})
@@ -292,12 +308,12 @@ pub(super) fn run(cli: &crate::Cli, c: &RemoteCommand) -> io::Result<()> {
             crate::cli_zeros3::probe(program, &remote.endpoint, &remote.region)?;
             s3(cli, remote)?
         }
-        RemoteCommand::Init {
+        RemoteCommand::Init(RemoteInitArgs {
             path,
             seed,
             seed_commit,
             byte_budget,
-        } => {
+        }) => {
             if let (Some(source), Some(tip)) = (seed, seed_commit) {
                 let repo = ravel::repository::Repository::open(source)?;
                 let seeded = LocalRemote::initialize_seeded(path, &repo, *tip, *byte_budget)?;
@@ -432,26 +448,26 @@ pub(super) fn run(cli: &crate::Cli, c: &RemoteCommand) -> io::Result<()> {
         RemoteCommand::Project(FileProjectCommand::Refs { path, project }) => {
             json!({"schema":1,"project_refs":LocalRemote::open(path)?.project_refs(*project)?})
         }
-        RemoteCommand::Push {
+        RemoteCommand::Push(RemotePushArgs {
             path,
             from,
             branch,
             expect,
             byte_budget,
-        } => {
+        }) => {
             json!({"schema":1,"transfer":LocalRemote::open(path)?.push_with_budget(&crate::repository_at(cli)?,from,branch,*expect,*byte_budget)?})
         }
-        RemoteCommand::Fetch {
+        RemoteCommand::Fetch(RemoteFetchArgs {
             path,
             branch,
             into,
             base,
             expect_head,
             byte_budget,
-        } => {
+        }) => {
             json!({"schema":1,"transfer":LocalRemote::open(path)?.fetch_at_with_budget(branch,&crate::repository_at(cli)?,into,*base,*expect_head,*byte_budget)?})
         }
-        RemoteCommand::Clone {
+        RemoteCommand::Clone(RemoteCloneArgs {
             path,
             branch,
             expect_head,
@@ -460,7 +476,7 @@ pub(super) fn run(cli: &crate::Cli, c: &RemoteCommand) -> io::Result<()> {
             byte_budget,
             no_checkout,
             reuse_pack,
-        } => {
+        }) => {
             let remote = LocalRemote::open(path)?;
             if *packed {
                 let packed = remote.clone_to_packed_at_with_options(
@@ -498,12 +514,12 @@ pub(super) fn run(cli: &crate::Cli, c: &RemoteCommand) -> io::Result<()> {
         } => {
             json!({"schema":1,"export":LocalRemote::open(path)?.export_paths_at(branch,paths,*expect_head,into)?})
         }
-        RemoteCommand::Pull {
+        RemoteCommand::Pull(RemotePullArgs {
             path,
             branch,
             expect_head,
             byte_budget,
-        } => {
+        }) => {
             #[cfg(any(unix, windows))]
             {
                 json!({"schema":1,"commit":LocalRemote::open(path)?.pull_fast_forward_at_with_budget(branch,&crate::repository_at(cli)?,*expect_head,*byte_budget)?.to_string()})
