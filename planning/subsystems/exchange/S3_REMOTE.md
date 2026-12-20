@@ -699,3 +699,20 @@ Exact composed paths now share the lazy catalog across their selected
 mounts. A [two-mount RustFS export](../../research/exchange/S3_PAGED_COMPOSED_PATHS_RUSTFS.json)
 read 72,082 bytes of a 340,517-byte catalog and matched both selected
 files. Whole-component workspace exports retain the complete-catalog check.
+
+### Direct packed component receiver
+
+Add `--packed` to `project-clone-component` to stream checked raw or
+segmented Blob bodies directly into the fresh repository's packed
+catalog. Substantial decoded metadata uses grouped storage; small ones
+retain ordinary metadata. The receiver independently verifies its full
+pinned closure before publishing a ref and exposing the new directory.
+Older readers cannot open the resulting packed profile. Remote wire
+formats and the ordinary receiver are unchanged.
+
+The [RustFS Ravel/QOI application holdout](../../research/exchange/S3_PACKED_COMPONENT_RAVEL_QOI.json)
+restored 8,152 exact objects and reduced allocated receiver bytes from
+179.1 MB to 103.9 MB. The 72 MiB segmented file and all closure receipts
+matched with the originals offline. The other component remained
+independent. These are storage figures for one real history with a
+deliberately compressible large file, not a general latency result.

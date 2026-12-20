@@ -965,6 +965,9 @@ struct S3ProjectCloneComponentArgs {
     /// Explicitly admit this many decoded Project object bytes.
     #[arg(long)]
     byte_budget: Option<u64>,
+    /// Stream the selected component into a verified packed native repository.
+    #[arg(long)]
+    packed: bool,
 }
 
 #[cfg(feature = "s3")]
@@ -1233,9 +1236,10 @@ fn s3(cli: &crate::Cli, args: &S3Args) -> io::Result<serde_json::Value> {
             component,
             expect_snapshot,
             into,
+            packed,
             ..
         })) => {
-            json!({"schema":1,"projection":remote.clone_project_component_at(*project,branch,component,*expect_snapshot,into)?})
+            json!({"schema":1,"projection":remote.clone_project_component_with_packed(*project,branch,component,*expect_snapshot,into,*packed)?})
         }
         S3Command::Project(S3ProjectCommand::ExportPaths {
             project,

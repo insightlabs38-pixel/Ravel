@@ -866,6 +866,71 @@ pub(crate) struct SelectedComponent {
     requires: Vec<String>,
 }
 
+#[cfg(feature = "s3")]
+pub(crate) fn restore_streamed_packed_component(
+    selected: SelectedComponent,
+    into: &Path,
+    fill: impl FnOnce(&Repository, ObjectId) -> io::Result<PackedComponentRecords>,
+) -> io::Result<ComponentProjection> {
+    let mut packed = None;
+    bundle::restore_new(
+        into,
+        |target| {
+            Repository::initialize_bundle_restore(target, Some(selected.repository), |repo| {
+                let data = fill(repo, selected.commit)?;
+                let schema = bundle::fence_reader_with_layout(repo, data.metadata.as_ref())?;
+                if load_commit(repo, selected.commit)?.root != selected.tree
+                    || repo.publish_exact_initial_inventory(
+                        &"main".parse().map_err(io::Error::other)?,
+                        selected.commit,
+                        &data.records,
+                    )? != crate::refs::RefUpdate::Applied
+                {
+                    return Err(invalid(
+                        "packed remote component differs from its exact Snapshot pin",
+                    ));
+                }
+                bundle::restore_cut("packed-component-before-ready");
+                packed = Some(bundle::PackedRestoreReceipt {
+                    bundle: bundle::BundleReceipt {
+                        commit: selected.commit.to_string(),
+                        source_repository: selected.repository,
+                        objects: data.records.len(),
+                        base: None,
+                        payload_bytes: data.bytes,
+                    },
+                    pack: data.blobs,
+                    minimum_repository_schema: schema,
+                    metadata_pack: data.metadata.as_ref().map(|layout| layout.summary()),
+                    metadata_groups: data
+                        .metadata
+                        .as_ref()
+                        .map(|layout| layout.group_count())
+                        .filter(|&count| count > 1),
+                    reused_blob_pack: false,
+                });
+                Ok(())
+            })?;
+            Ok(())
+        },
+        || bundle::restore_cut("packed-component-before-visible"),
+    )?;
+    let storage = packed.ok_or_else(|| invalid("missing packed remote component receipt"))?;
+    Ok(selected.receipt(
+        storage.bundle.objects,
+        storage.bundle.payload_bytes,
+        Some(storage),
+    ))
+}
+
+#[cfg(feature = "s3")]
+pub(crate) struct PackedComponentRecords {
+    pub(crate) records: BTreeMap<ObjectId, Kind>,
+    pub(crate) bytes: u64,
+    pub(crate) blobs: crate::pool::PackAttachment,
+    pub(crate) metadata: Option<crate::pool::MetadataGroupLayout>,
+}
+
 impl SelectedComponent {
     pub(crate) fn owner_identity(&self) -> (Uuid, Uuid) {
         (self.component, self.repository)

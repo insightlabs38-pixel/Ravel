@@ -1171,6 +1171,38 @@ fn real_s3_component_projection_recovers_selected_small_or_segmented_repo() {
     stream.read_to_end(&mut one).unwrap();
     assert_eq!(one, b"last incomplete part");
     assert!(!asset_files.join("app").exists());
+    let packed_assets = temp.path().join("packed-assets");
+    let packed_projection = remote
+        .clone_project_component_with_packed(
+            project.info().id,
+            &branch,
+            "assets",
+            Some(snapshot.id),
+            &packed_assets,
+            true,
+        )
+        .unwrap();
+    assert_eq!(packed_projection.commit, projected_asset.commit);
+    assert_eq!(packed_projection.repository, projected_asset.repository);
+    assert_eq!(packed_projection.objects, projected_asset.objects);
+    assert_eq!(packed_projection.object_bytes, projected_asset.object_bytes);
+    assert_eq!(packed_projection.packed_storage.unwrap().pack.entries, 1);
+    let packed_repo = Repository::open(&packed_assets).unwrap();
+    assert_eq!(packed_repo.verify(true).unwrap().objects.commits, 1);
+    let packed_files = temp.path().join("packed-files");
+    packed_repo
+        .materialize(&Revision::Current, &packed_files)
+        .unwrap();
+    let mut verified = fs::File::open(packed_files.join("large")).unwrap();
+    let mut resume = vec![0; PART];
+    for group in 0..8u8 {
+        verified.read_exact(&mut resume).unwrap();
+        assert!(resume.iter().all(|&v| v == group));
+    }
+    resume.clear();
+    verified.read_to_end(&mut resume).unwrap();
+    assert_eq!(resume, b"last incomplete part");
+    assert!(!packed_files.join("app").exists());
     println!(
         "S3 projected exact native closure: app {} bytes/{app_ms} ms, assets {} bytes/{assets_ms} ms, whole {} bytes",
         projected.object_bytes, projected_asset.object_bytes, whole.object_bytes

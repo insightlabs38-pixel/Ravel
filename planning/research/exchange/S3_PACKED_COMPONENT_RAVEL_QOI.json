@@ -1,0 +1,46 @@
+{
+  "source_git_pins": [
+    "566b71e04048276e7ce87585a100bfcaa4a74cedc05d2a8f38a15f9cc11387a6",
+    "97bacc86a9c4abf5a2d452102dc26546c4c670b9"
+  ],
+  "exact_snapshot": "1b1be6adfa413c046b58f68a9ffe007b8b6953fb4e34286d7c1da78975ecb0de",
+  "large_blob_bytes": 75497472,
+  "published_project_bytes": 160014431,
+  "whole_project_bytes": 160014431,
+  "tracking_copied_bytes": 75498181,
+  "app_only_bytes": 157048891,
+  "lib_only_bytes": 2965540,
+  "sibling_path_selected_at_default_budget": true,
+  "compared_materialized_bytes": true,
+  "multiple_deep_verifications": true,
+  "originals_offline": true,
+  "under_budget_no_publication": true,
+  "packed_component": {
+    "ordinary_allocated_bytes": 179097600,
+    "packed_allocated_bytes": 103886848,
+    "exact_projection": true,
+    "exact_materialized_blob": true,
+    "under_budget_and_stale_refused": true,
+    "storage": {
+      "bundle": {
+        "base": null,
+        "commit": "db4ae5bf922e55bd31447dc3eafd68b0c5ce90d804dbecc673e4990efcf03c5c",
+        "objects": 8152,
+        "payload_bytes": 157048891,
+        "source_repository": "2abe5ce9-f7de-4494-9f7a-554bdaaa8120"
+      },
+      "metadata_pack": {
+        "bytes": 5712327,
+        "records": 4314
+      },
+      "minimum_repository_schema": 18,
+      "pack": {
+        "bytes": 97813679,
+        "entries": 3838,
+        "new_pack": true,
+        "newly_registered": 3838,
+        "pack": "ef2dcc9ad98dd0c8b0daf0920d7ddc72d1fdcaf3b55343211ebe8e8b01257fd3"
+      }
+    }
+  }
+}

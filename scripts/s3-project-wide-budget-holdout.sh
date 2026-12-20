@@ -94,11 +94,39 @@ s3 . project-clone-component --project "$project" --component app --expect-snaps
 r app-only verify --deep >"$root/app-deep.json"
 r app-only materialize --path ravel-project-wide.bin --into "$root/recovered" >/dev/null
 sha256sum "$root/recovered/ravel-project-wide.bin" |cut -d' ' -f1 |cmp - "$root/expected.sha256"
-jq -cn --arg app "$app_pin" --arg lib "$lib_pin" --arg exact "$tip" --argjson blob "$image_bytes"     --slurpfile push "$root/push.json" --slurpfile clone "$root/clone.json"     --slurpfile fetch "$root/fetch.json" --slurpfile lib_only "$root/selected-lib.json"     --slurpfile app_only "$root/selected-app.json"     '{source_git_pins:[$app,$lib],exact_snapshot:$exact,large_blob_bytes:$blob,
+packed_proof=null
+if [[ "${RAVEL_S3_PROJECT_PACKED_COMPONENT_PROOF:-0}" == 1 ]]; then
+    deny_budget s3 . project-clone-component --project "$project" --component app --packed \
+        --expect-snapshot "$tip" --into "$root/packed-refused" --byte-budget 1
+    test ! -e "$root/packed-refused"
+    if s3 . project-clone-component --project "$project" --component app --packed \
+        --expect-snapshot "$initial" --into "$root/stale-packed" --byte-budget "$cap" >"$root/stale.json" 2>&1; then
+        echo 'Unexpected stale packed component success' >&2; exit 1
+    fi
+    test ! -e "$root/stale-packed"
+    s3 . project-clone-component --project "$project" --component app --packed \
+        --expect-snapshot "$tip" --into "$root/app-packed" --byte-budget "$cap" >"$root/packed-app.json"
+    r app-packed verify --deep >"$root/packed-deep.json"
+    jq -e '.projection.packed_storage.pack.entries > 0' "$root/packed-app.json" >/dev/null
+    jq -S '.projection | del(.packed_storage)' "$root/packed-app.json" >"$root/packed-logical.json"
+    jq -S '.projection' "$root/selected-app.json" | cmp - "$root/packed-logical.json"
+    jq -S '.verification' "$root/packed-deep.json" >"$root/packed-deep.sorted"
+    jq -S '.verification' "$root/app-deep.json" | cmp - "$root/packed-deep.sorted"
+    r app-packed materialize --path ravel-project-wide.bin --into "$root/recovered-packed" >/dev/null
+    sha256sum "$root/recovered-packed/ravel-project-wide.bin" |cut -d' ' -f1 |
+        cmp - "$root/expected.sha256"
+    loose_allocated=$(du -s -B1 "$root/app-only"|cut -f1)
+    pack_allocated=$(du -s -B1 "$root/app-packed"|cut -f1)
+    packed_proof=$(jq -c --argjson loose "$loose_allocated" --argjson packed "$pack_allocated"         '{ordinary_allocated_bytes:$loose,packed_allocated_bytes:$packed,exact_projection:true,
+          exact_materialized_blob:true,under_budget_and_stale_refused:true,
+          storage:.projection.packed_storage}' "$root/packed-app.json")
+fi
+jq -cn --arg app "$app_pin" --arg lib "$lib_pin" --arg exact "$tip" --argjson blob "$image_bytes" --argjson packed "$packed_proof" --slurpfile push "$root/push.json" --slurpfile clone "$root/clone.json"     --slurpfile fetch "$root/fetch.json" --slurpfile lib_only "$root/selected-lib.json"     --slurpfile app_only "$root/selected-app.json"     '{source_git_pins:[$app,$lib],exact_snapshot:$exact,large_blob_bytes:$blob,
       published_project_bytes:$push[0].project_transfer.object_bytes,
       whole_project_bytes:$clone[0].project_transfer.object_bytes,
       tracking_copied_bytes:$fetch[0].project_fetch.copied_bytes,
       app_only_bytes:$app_only[0].projection.object_bytes,
       lib_only_bytes:$lib_only[0].projection.object_bytes,
       sibling_path_selected_at_default_budget:true,compared_materialized_bytes:true,
-      multiple_deep_verifications:true,originals_offline:true,under_budget_no_publication:true}'
+      multiple_deep_verifications:true,originals_offline:true,under_budget_no_publication:true,
+      packed_component:$packed}'

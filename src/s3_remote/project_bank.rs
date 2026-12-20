@@ -5,12 +5,13 @@ use super::{
     *,
 };
 use crate::project_exchange::{
-    BankWorkspaceScope, ComponentPathExport, ComponentProjection, ProjectObjectTransfer,
-    RemoteWorkspaceExport, RemoteWorkspaceSelection, SelectedComponent, export_banked_component,
-    export_banked_workspace, restore_component_projection, restore_remote_project_bank,
-    select_banked_component, select_banked_workspace, verify_project_bank_header,
+    BankWorkspaceScope, ComponentPathExport, ComponentProjection, PackedComponentRecords,
+    ProjectObjectTransfer, RemoteWorkspaceExport, RemoteWorkspaceSelection, SelectedComponent,
+    export_banked_component, export_banked_workspace, restore_component_projection,
+    restore_remote_project_bank, restore_streamed_packed_component, select_banked_component,
+    select_banked_workspace, verify_project_bank_header,
 };
-use std::{cell::Cell, collections::VecDeque};
+use std::{cell::Cell, collections::VecDeque, io::Read};
 
 #[derive(Default)]
 struct SparseBudget {
@@ -1378,6 +1379,20 @@ impl S3Remote {
         expected: Option<ObjectId>,
         into: &Path,
     ) -> io::Result<ComponentProjection> {
+        self.clone_project_component_with_packed(project, reference, name, expected, into, false)
+    }
+
+    /// Put exactly one selected component's verified data directly into a
+    /// private packed receiver, without staging loose Blob bodies.
+    pub fn clone_project_component_with_packed(
+        &self,
+        project: Uuid,
+        reference: &BranchName,
+        name: &str,
+        expected: Option<ObjectId>,
+        into: &Path,
+        packed: bool,
+    ) -> io::Result<ComponentProjection> {
         let (snapshot, bank) =
             self.selected_bank_head(project, reference, expected, "component clone")?;
         let (descriptor, _) = self.decode_bank_descriptor(bank, project, snapshot)?;
@@ -1387,6 +1402,51 @@ impl S3Remote {
         })?;
         let selected =
             select_banked_component(descriptor.header.as_bytes(), project, snapshot, name)?;
+        let blob_rows = |inventory: &BTreeMap<ObjectId, Kind>| {
+            inventory
+                .iter()
+                .filter(|(_, kind)| **kind == Kind::Blob)
+                .map(|(&id, &kind)| find_row(&rows, id, kind))
+                .collect::<io::Result<Vec<_>>>()
+        };
+        if packed {
+            return restore_streamed_packed_component(selected, into, |repo, commit| {
+                let mut metadata = crate::pool::MetadataIngest::new(repo.pool())?;
+                let (records, bytes) = repo.pool().populate_provisional(|population| {
+                    self.fetch_component_metadata_into(&rows, commit, |id, object| {
+                        let observed = match metadata.store(object)? {
+                            Some(found) => found,
+                            None => population.put_metadata(object, id)?,
+                        };
+                        if observed != id {
+                            return Err(invalid(
+                                "component metadata differs from its declared identity",
+                            ));
+                        }
+                        Ok(())
+                    })
+                })?;
+                let blobs = blob_rows(&records)?;
+                if blobs.is_empty() {
+                    return Err(invalid(
+                        "packed component needs at least one Blob; use ordinary clone",
+                    ));
+                }
+                let metadata = metadata.install(repo.pool())?;
+                let mut builder = repo.pool().begin_private_restore_pack()?;
+                self.install_bank_rows_into(
+                    BankInstall::Packed(&mut builder),
+                    blobs.into_iter(),
+                    None,
+                )?;
+                Ok(PackedComponentRecords {
+                    records,
+                    bytes,
+                    blobs: builder.publish()?,
+                    metadata,
+                })
+            });
+        }
         restore_component_projection(selected, into, |repo, commit| {
             repo.pool().populate_provisional(|population| {
                 let (admitted, bytes) = self.fetch_component_metadata(population, &rows, commit)?;
@@ -1397,12 +1457,7 @@ impl S3Remote {
                         "remote component inventory differs from its verified closure",
                     ));
                 }
-                let blobs = inventory
-                    .iter()
-                    .filter(|(_, kind)| **kind == Kind::Blob)
-                    .map(|(&id, &kind)| find_row(&rows, id, kind))
-                    .collect::<io::Result<Vec<_>>>()?;
-                self.install_bank_rows(population, blobs.into_iter(), None)?;
+                self.install_bank_rows(population, blob_rows(&inventory)?.into_iter(), None)?;
                 Ok((inventory, bytes))
             })
         })
@@ -1413,6 +1468,22 @@ impl S3Remote {
         population: &mut crate::pool::RecordPopulation<'_>,
         rows: &BTreeMap<ObjectId, &BankRecord>,
         root: ObjectId,
+    ) -> io::Result<(BTreeMap<ObjectId, Kind>, u64)> {
+        self.fetch_component_metadata_into(rows, root, |id, object| {
+            if population.put_metadata(object, id)? != id {
+                return Err(invalid(
+                    "component metadata differs from its declared identity",
+                ));
+            }
+            Ok(())
+        })
+    }
+
+    fn fetch_component_metadata_into(
+        &self,
+        rows: &BTreeMap<ObjectId, &BankRecord>,
+        root: ObjectId,
+        mut store: impl FnMut(ObjectId, &MetadataObject) -> io::Result<()>,
     ) -> io::Result<(BTreeMap<ObjectId, Kind>, u64)> {
         let mut queue = VecDeque::new();
         let mut typed = BTreeMap::new();
@@ -1460,11 +1531,7 @@ impl S3Remote {
                 |id, size| exact_size(&lengths, id, size),
                 |id, kind, data| {
                     let object = checked_metadata(kind, &data)?;
-                    if population.put_metadata(&object, id)? != id {
-                        return Err(invalid(
-                            "component metadata differs from its declared identity",
-                        ));
-                    }
+                    store(id, &object)?;
                     match object {
                         MetadataObject::Commit(commit) => {
                             include(commit.root, Kind::Tree, &mut queue)?;
@@ -1511,6 +1578,15 @@ impl S3Remote {
         rows: impl Iterator<Item = &'a BankRecord>,
         cache: Option<&PartStage>,
     ) -> io::Result<()> {
+        self.install_bank_rows_into(BankInstall::Loose(population), rows, cache)
+    }
+
+    fn install_bank_rows_into<'a>(
+        &self,
+        mut destination: BankInstall<'_, '_>,
+        rows: impl Iterator<Item = &'a BankRecord>,
+        cache: Option<&PartStage>,
+    ) -> io::Result<()> {
         let mut expected = rows.peekable();
         while let Some(row) = expected.peek() {
             if !row.parts.is_empty() {
@@ -1521,9 +1597,7 @@ impl S3Remote {
                 // checks the exact complete length and identity before
                 // persisting it; no whole-object transfer spool is needed.
                 let reader = self.project_segment_reader(row, cache)?;
-                if population.put_blob(reader, row.bytes, id)? != id {
-                    return Err(invalid("segmented Blob has incorrect logical identity"));
-                }
+                destination.put_blob(reader, row.bytes, id)?;
                 continue;
             }
             let mut lengths = BTreeMap::new();
@@ -1541,28 +1615,18 @@ impl S3Remote {
                 batch,
                 |id, size| exact_size(&lengths, id, size),
                 ObjectReadMode::Project,
-                |id, kind, data| {
-                    let stored = match data {
-                        FetchedBody::Buffered(data) if kind == Kind::Blob => {
-                            population.put_blob(data.as_slice(), data.len() as u64, id)?
-                        }
-                        FetchedBody::Buffered(data) => {
-                            population.put_metadata(&checked_metadata(kind, &data)?, id)?
-                        }
-                        FetchedBody::RawStream(response) => {
-                            let (size, reader) = self.transport.raw_blob_reader(*response)?;
-                            population.put_blob(reader, size, id)?
-                        }
-                        FetchedBody::Segmented => {
-                            return Err(invalid("Project raw record has no body"));
-                        }
-                    };
-                    if stored != id {
-                        return Err(invalid(
-                            "restored Project object has incorrect logical identity",
-                        ));
+                |id, kind, data| match data {
+                    FetchedBody::Buffered(data) if kind == Kind::Blob => {
+                        destination.put_blob(data.as_slice(), data.len() as u64, id)
                     }
-                    Ok(())
+                    FetchedBody::Buffered(data) => {
+                        destination.put_metadata(&checked_metadata(kind, &data)?, id)
+                    }
+                    FetchedBody::RawStream(response) => {
+                        let (size, reader) = self.transport.raw_blob_reader(*response)?;
+                        destination.put_blob(reader, size, id)
+                    }
+                    FetchedBody::Segmented => Err(invalid("Project raw record has no body")),
                 },
             )?;
         }
@@ -1618,6 +1682,39 @@ impl S3Remote {
             },
         )?;
         Ok((result, cache.as_ref().map(PartStage::stats)))
+    }
+}
+
+enum BankInstall<'a, 'pool> {
+    Loose(&'a mut crate::pool::RecordPopulation<'pool>),
+    Packed(&'a mut crate::pack_catalog::RestorePack),
+}
+
+impl BankInstall<'_, '_> {
+    fn put_blob(&mut self, mut input: impl Read, length: u64, id: ObjectId) -> io::Result<()> {
+        match self {
+            Self::Packed(writer) => writer.push(&mut input, id, length),
+            Self::Loose(pool) => {
+                if pool.put_blob(input, length, id)? != id {
+                    return Err(invalid(
+                        "restored Project Blob has incorrect logical identity",
+                    ));
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn put_metadata(&mut self, object: &MetadataObject, id: ObjectId) -> io::Result<()> {
+        let Self::Loose(pool) = self else {
+            return Err(invalid("packed Blob lane received non-Blob metadata"));
+        };
+        if pool.put_metadata(object, id)? != id {
+            return Err(invalid(
+                "restored Project object has incorrect logical identity",
+            ));
+        }
+        Ok(())
     }
 }
 
