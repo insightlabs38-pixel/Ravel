@@ -55,6 +55,20 @@ reject r project project bundle-delta-live "$root/base" --into "$root/refused" -
 test ! -e "$root/refused"
 r project project bundle-delta-live "$root/base" --into "$root/delta" --base-byte-budget "$cap" --target-byte-budget "$cap" >"$root/delta.json"
 r project project bundle-refs --into "$root/expected" --byte-budget "$cap" >"$root/expected.json"
+if [[ "${RAVEL_THIN_COMPARE_PACKED:-0}" == 1 ]]; then
+    base_objects=$(jq -er .exchange.objects "$root/base.json")
+    target_objects=$(jq -er .exchange.objects "$root/expected.json")
+    r . project bundle-delta "$root/base" "$root/expected" --into "$root/file-delta" \
+        --base-byte-budget "$cap" --target-byte-budget "$cap" \
+        --base-object-budget "$base_objects" --target-object-budget "$target_objects" >"$root/file-delta.json"
+    cmp <(jq -er '.delta | [.base_digest, .target_digest][]' "$root/file-delta.json") \
+        <(jq -er '.delta | [.base_digest, .target_digest][]' "$root/delta.json")
+    r . project expand-bundle "$root/base" "$root/file-delta" --into "$root/file-expanded" \
+        --base-byte-budget "$cap" --target-byte-budget "$cap" \
+        --base-object-budget "$base_objects" --target-object-budget "$target_objects" >/dev/null
+    cmp "$root/file-expanded" "$root/expected"
+    rm -- "$root/file-expanded"
+fi
 sha256sum "$root/expected" | cut -d' ' -f1 >"$root/expected.sha"
 rm -- "$root/expected"
 for label in project app lib; do mv "$root/$label" "$root/$label-offline"; done
@@ -82,6 +96,47 @@ printf 'small new application revision\n' | cmp - "$root/files/app/tiny"
 for label in app lib; do
     sha256sum "$root/files/$label/base-wide.bin" |cut -d' ' -f1|cmp - "$root/$label.sha"
 done
+if [[ "${RAVEL_THIN_COMPARE_PACKED:-0}" == 1 ]]; then
+    for slice in base target; do
+        allowed_base="$base_objects"; allowed_target="$target_objects"
+        if [[ "$slice" == base ]]; then allowed_base=$((base_objects - 1))
+        else allowed_target=$((target_objects - 1)); fi
+        if r . project restore-refs "$root/delta" --base "$root/base" --packed --into "$root/refused-count" \
+            --base-byte-budget "$cap" --target-byte-budget "$cap" \
+            --base-object-budget "$allowed_base" --target-object-budget "$allowed_target" \
+            >"$root/no.out" 2>"$root/no.err"; then exit 1; fi
+        test ! -e "$root/refused-count"
+        grep -Eq 'object budget|verification.*budget|too many Project increment segments' "$root/no.err"
+    done
+    r . project restore-refs "$root/delta" --base "$root/base" --packed --into "$root/packed" \
+        --base-byte-budget "$cap" --target-byte-budget "$cap" \
+        --base-object-budget "$base_objects" --target-object-budget "$target_objects" >"$root/packed.json"
+    mkdir "$root/check-packed"
+    r . project verify-bundle-refs "$root/delta" --base "$root/base" --packed --scratch "$root/check-packed" \
+        --base-byte-budget "$cap" --target-byte-budget "$cap" \
+        --base-object-budget "$base_objects" --target-object-budget "$target_objects" >"$root/packed-rehearsal.json"
+    test -z "$(ls -A "$root/check-packed")"
+    cmp <(jq -cS .exchange "$root/expected.json") <(jq -cS '.exchange | del(.packed_repositories)' "$root/packed.json")
+    cmp <(jq -cS .exchange "$root/expected.json") <(jq -cS '.exchange | del(.packed_repositories)' "$root/packed-rehearsal.json")
+    r packed project workspace create check --from "$head" >/dev/null
+    r packed project workspace materialize check --into "$root/packed-files" >/dev/null
+    cmp "$root/files/app/tiny" "$root/packed-files/app/tiny"
+    for label in app lib; do
+        sha256sum "$root/packed-files/$label/base-wide.bin" |cut -d' ' -f1|cmp - "$root/$label.sha"
+    done
+    jq -ecn --arg app "$ap" --arg lib "$lp" --argjson base "$base_objects" --argjson target "$target_objects" \
+        --argjson thin_bytes "$(wc -c <"$root/delta")" --slurpfile proof "$root/packed.json" \
+        --slurpfile delta "$root/delta.json" '
+        $proof[0].exchange as $e
+        | select(($e.packed_repositories | length) == 2)
+        | {source_git_pins:[$app,$lib],base_object_count:$base,target_object_count:$target,
+           thin_bytes:$thin_bytes,decoded_target_bytes:$e.object_bytes,
+           both_increment_writers_reconstruct_exact_target:true,
+           target_archive_digest:$delta[0].delta.target_digest,
+           exact_refs:$e.refs,exact_files:true,object_budgets_independent:true,
+           verified_pack_rows:[$e.packed_repositories[].packs[].entries],
+           source_offline:true,packed_rehearsal_cleaned_scratch:true}'
+fi
 jq -cn --arg app "$ap" --arg lib "$lp" --arg before "$base" --arg after "$head" \
     --argjson each "$each" --argjson delta_size "$(stat -c %s "$root/delta")" \
     --slurpfile original "$root/base.json" --slurpfile target "$root/expected.json" --slurpfile delta "$root/delta.json" \

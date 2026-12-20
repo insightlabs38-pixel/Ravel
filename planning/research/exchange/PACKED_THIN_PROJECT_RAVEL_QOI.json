@@ -1,0 +1,24 @@
+{
+  "source_git_pins": [
+    "8e84d382c52f5c51e728d262a9cc000898a55c63a0665519c6527c57ebd43718",
+    "ffb2d2cb74a1de60819b21b939f7209aa53e91c1"
+  ],
+  "base_object_count": 10525,
+  "target_object_count": 10528,
+  "thin_bytes": 3575,
+  "decoded_target_bytes": 126341110,
+  "both_increment_writers_reconstruct_exact_target": true,
+  "target_archive_digest": "630264b869a5bc64c344958757caef742d4fd947d3853caa3ec06884e829b7c0",
+  "exact_refs": {
+    "main": "f8ced07db36ba431e9e2bcb3c893f50f7cf244aa49ce56c5d137a58204dc2884",
+    "previous": "02ada6397ae5d3415354ae1daa0b264ed7dccd33f1f4194f44670eca3184d4ad"
+  },
+  "exact_files": true,
+  "object_budgets_independent": true,
+  "verified_pack_rows": [
+    279,
+    4443
+  ],
+  "source_offline": true,
+  "packed_rehearsal_cleaned_scratch": true
+}

@@ -164,7 +164,7 @@ Add `--packed` to `project restore`, `restore-refs`, `verify-bundle` or
 bytes work unchanged. Each independent repository owns its verified
 Blob packs; metadata and ref visibility still require the exact complete
 archive. A checksum failure or interruption cannot publish half a Project.
-Incremental backups retain their separate restore path.
+Incremental backups can also stream directly into packs with `--base`.
 
 A [two-history holdout](../../research/exchange/PACKED_PROJECT_ARCHIVE_RAVEL_QOI.json)
 restored 10,525 objects from real Ravel and QOI histories. The allocated
@@ -189,7 +189,13 @@ It resumed the same prepared operation after default admission refused,
 then restored 1,012,503 exact objects and both named refs with the sender
 offline. One repository used two Blob packs and the other used one. The
 packed rehearsal independently reopened the Project and removed its scratch.
-Thin increments still use their separate base and target budgets.
+Thin increments still use separate admission for both inputs. Pass
+`--base-object-budget` and `--target-object-budget` in addition to their
+existing byte budgets. A [Ravel/QOI recovery](../../research/exchange/PACKED_THIN_PROJECT_RAVEL_QOI.json)
+restored the exact 10,528-object target from its 10,525-object base and a
+3,575-byte increment. Both live and file-based increments reconstructed
+the same full archive; the packed restore and disposable rehearsal succeeded
+without either sender. Each undersized object budget refused independently.
 
 
 Supply `--byte-budget BYTES` independently to a full Project archive writer,

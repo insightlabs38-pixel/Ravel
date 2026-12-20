@@ -102,13 +102,18 @@ impl ProjectArchiveBudget {
         if objects == MAX_OBJECTS {
             return archive_compact_limits(self.payload_bytes);
         }
+        bundle::compact::Limits::with_wire_budget(self.wire_limit(objects)?)
+    }
+
+    fn wire_limit(self, objects: usize) -> io::Result<u64> {
+        if objects == MAX_OBJECTS {
+            return archive_wire_limit(self.payload_bytes);
+        }
         let wire_overhead = (MAX_HEADER + MAX_REPOSITORIES * 20 + 64) as u64 + objects as u64 * 41;
-        let wire = self
-            .payload_bytes
+        self.payload_bytes
             .unwrap_or(bundle::MAX_BYTES)
             .checked_add(wire_overhead)
-            .ok_or_else(|| invalid("Project decoded archive budget overflows its wire limit"))?;
-        bundle::compact::Limits::with_wire_budget(wire)
+            .ok_or_else(|| invalid("Project decoded archive budget overflows its wire limit"))
     }
 }
 
@@ -767,11 +772,32 @@ pub fn restore_ref_delta_with_budgets(
     restore_delta_with(base, increment, into, admission, || {})
 }
 
+pub fn restore_ref_delta_with_packing(
+    base: &Path,
+    increment: &Path,
+    into: &Path,
+    admission: delta::DeltaBudgets,
+    packed: bool,
+) -> io::Result<ProjectExchangeReceipt> {
+    restore_delta_with_layout(base, increment, into, admission, packed, || {})
+}
+
 fn restore_delta_with(
     base: &Path,
     increment: &Path,
     into: &Path,
     admission: delta::DeltaBudgets,
+    before_ready: impl FnOnce(),
+) -> io::Result<ProjectExchangeReceipt> {
+    restore_delta_with_layout(base, increment, into, admission, false, before_ready)
+}
+
+fn restore_delta_with_layout(
+    base: &Path,
+    increment: &Path,
+    into: &Path,
+    admission: delta::DeltaBudgets,
+    packed: bool,
     before_ready: impl FnOnce(),
 ) -> io::Result<ProjectExchangeReceipt> {
     let scratch = into
@@ -784,7 +810,11 @@ fn restore_delta_with(
         BufReader::new(source),
         into,
         None,
-        admission.target.into(),
+        FullArchiveRestore {
+            byte_budget: admission.target,
+            object_limit: admission.target_archive().objects()?,
+            packed,
+        },
         |actual, _| {
             if actual != project {
                 return Err(invalid("Project increment does not match its base Project"));
@@ -3093,17 +3123,13 @@ mod project_publication_directory_tests {
         commit("base", &[11; 2048]);
         let before = update(None);
         let base = root.join("base");
-        let base_bytes = project
-            .write_ref_bundle_compact(&main, &base)
-            .unwrap()
-            .object_bytes;
+        let base_receipt = project.write_ref_bundle_compact(&main, &base).unwrap();
+        let base_bytes = base_receipt.object_bytes;
         commit("target", &[99; 4096]);
         let after = update(Some(before));
         let target = root.join("target");
-        let target_bytes = project
-            .write_ref_bundle(&main, &target)
-            .unwrap()
-            .object_bytes;
+        let target_receipt = project.write_ref_bundle(&main, &target).unwrap();
+        let target_bytes = target_receipt.object_bytes;
         assert!(target_bytes > base_bytes);
         let old = root.join("ordinary-thin");
         let thin = root.join("exact-thin");
@@ -3113,6 +3139,8 @@ mod project_publication_directory_tests {
         let match_both = delta::DeltaBudgets {
             base: Some(base_bytes),
             target: Some(target_bytes),
+            base_objects: Some(base_receipt.objects),
+            target_objects: Some(target_receipt.objects),
         };
         let short_base = delta::DeltaBudgets {
             base: Some(base_bytes - 1),
@@ -3122,7 +3150,21 @@ mod project_publication_directory_tests {
             target: Some(target_bytes - 1),
             ..match_both
         };
-        for budget in [short_base, short_target] {
+        let short_base_objects = delta::DeltaBudgets {
+            base_objects: Some(base_receipt.objects - 1),
+            ..match_both
+        };
+        let short_target_objects = delta::DeltaBudgets {
+            target_objects: Some(target_receipt.objects - 1),
+            ..match_both
+        };
+        let insufficient = [
+            short_base,
+            short_target,
+            short_base_objects,
+            short_target_objects,
+        ];
+        for budget in insufficient {
             assert!(
                 project
                     .write_ref_delta_with_budgets(&main, &base, &deny, budget)
@@ -3138,9 +3180,10 @@ mod project_publication_directory_tests {
         assert_eq!(fs::read(&old).unwrap(), fs::read(&thin).unwrap());
         let from_file = delta::create_with_budgets(&base, &target, &file, match_both).unwrap();
         assert_eq!(live.target_digest, from_file.target_digest);
-        for budget in [short_base, short_target] {
+        for budget in insufficient {
             assert!(delta::expand_with_budgets(&base, &thin, &deny, budget).is_err());
             assert!(restore_ref_delta_with_budgets(&base, &thin, &deny, budget).is_err());
+            assert!(restore_ref_delta_with_packing(&base, &thin, &deny, budget, true).is_err());
             assert!(!deny.exists());
         }
         let replay = root.join("reconstructed-archive");
@@ -3150,6 +3193,22 @@ mod project_publication_directory_tests {
             restore_ref_delta_with_budgets(&base, &thin, &restored, match_both).unwrap();
         assert_eq!(recovered.snapshot, after.to_string());
         assert_eq!(recovered.object_bytes, target_bytes);
+        let packed_path = root.join("packed");
+        let packed =
+            restore_ref_delta_with_packing(&base, &thin, &packed_path, match_both, true).unwrap();
+        assert_eq!(packed.refs, recovered.refs);
+        assert_eq!(packed.objects, target_receipt.objects);
+        assert_eq!(packed.packed_repositories[0].packs[0].entries, 2);
+        let proof = crate::backup_verify::verify_project_ref_delta_with_packing(
+            &base,
+            &thin,
+            Some(root),
+            match_both,
+            true,
+        )
+        .unwrap();
+        assert_eq!(proof.snapshot, after.to_string());
+        assert_eq!(proof.objects, packed.objects);
     }
 
     #[test]

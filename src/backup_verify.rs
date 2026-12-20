@@ -4,7 +4,7 @@ use crate::{
     project::Project,
     project_exchange::{
         ProjectArchiveBudget, ProjectExchangeReceipt, restore_archive_with_admission,
-        restore_ref_delta_with_budgets,
+        restore_ref_delta_with_packing,
     },
     repository::Repository,
 };
@@ -185,8 +185,18 @@ pub fn verify_project_ref_delta_with_budgets(
     parent: Option<&Path>,
     admission: crate::project_exchange::delta::DeltaBudgets,
 ) -> io::Result<ProjectExchangeReceipt> {
-    verify_project_refs(parent, None, |destination| {
-        restore_ref_delta_with_budgets(base, input, destination, admission)
+    verify_project_ref_delta_with_packing(base, input, parent, admission, false)
+}
+
+pub fn verify_project_ref_delta_with_packing(
+    base: &Path,
+    input: &Path,
+    parent: Option<&Path>,
+    admission: crate::project_exchange::delta::DeltaBudgets,
+    packed: bool,
+) -> io::Result<ProjectExchangeReceipt> {
+    verify_project_refs(parent, admission.target_objects, |destination| {
+        restore_ref_delta_with_packing(base, input, destination, admission, packed)
     })
 }
 

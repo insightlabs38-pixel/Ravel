@@ -376,6 +376,12 @@ pub(super) struct DeltaBudgetArgs {
     /// Independently admit this many decoded object bytes from the exact target.
     #[arg(long, requires = "base")]
     target_byte_budget: Option<u64>,
+    /// Independently bound typed objects in the exact input backup.
+    #[arg(long)]
+    base_object_budget: Option<usize>,
+    /// Independently bound typed objects in the reconstructed target archive.
+    #[arg(long)]
+    target_object_budget: Option<usize>,
 }
 
 impl From<DeltaBudgetArgs> for ravel::project_exchange::delta::DeltaBudgets {
@@ -383,6 +389,8 @@ impl From<DeltaBudgetArgs> for ravel::project_exchange::delta::DeltaBudgets {
         Self {
             base: value.base_byte_budget,
             target: value.target_byte_budget,
+            base_objects: value.base_object_budget,
+            target_objects: value.target_object_budget,
         }
     }
 }
@@ -439,7 +447,7 @@ pub(super) enum ArchiveCommand {
         #[arg(long, conflicts_with = "base")]
         object_budget: Option<usize>,
         /// Use independent verified Blob packs instead of loose restores.
-        #[arg(long, conflicts_with = "base")]
+        #[arg(long)]
         packed: bool,
         #[command(flatten)]
         admission: DeltaBudgetArgs,
@@ -459,7 +467,7 @@ pub(super) enum ArchiveCommand {
         #[arg(long, conflicts_with = "base")]
         object_budget: Option<usize>,
         /// Use independent verified Blob packs instead of loose restores.
-        #[arg(long, conflicts_with = "base")]
+        #[arg(long)]
         packed: bool,
         #[command(flatten)]
         admission: DeltaBudgetArgs,
@@ -626,12 +634,18 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
         admission,
     }) = command
     {
+        if base.is_none()
+            && (admission.base_object_budget.is_some() || admission.target_object_budget.is_some())
+        {
+            return Err(invalid("thin Project object budgets require --base"));
+        }
         let receipt = match base {
-            Some(base) => ravel::project_exchange::restore_ref_delta_with_budgets(
+            Some(base) => ravel::project_exchange::restore_ref_delta_with_packing(
                 base,
                 input,
                 into,
                 (*admission).into(),
+                *packed,
             )?,
             None => ravel::project_exchange::restore_archive_with_admission(
                 input,
@@ -653,12 +667,18 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
         admission,
     }) = command
     {
+        if base.is_none()
+            && (admission.base_object_budget.is_some() || admission.target_object_budget.is_some())
+        {
+            return Err(invalid("thin Project object budgets require --base"));
+        }
         let receipt = match base {
-            Some(base) => ravel::backup_verify::verify_project_ref_delta_with_budgets(
+            Some(base) => ravel::backup_verify::verify_project_ref_delta_with_packing(
                 base,
                 input,
                 scratch.as_deref(),
                 (*admission).into(),
+                *packed,
             )?,
             None => ravel::backup_verify::verify_project_archive_with_admission(
                 input,
