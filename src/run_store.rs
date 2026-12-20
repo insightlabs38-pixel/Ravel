@@ -15,6 +15,8 @@ use std::{
 use uuid::Uuid;
 
 pub(crate) const VERIFIED_OCI_FAILURE: &str = "verified Docker task exited nonzero";
+/// The owned Windows helper started a task and observed its exit.
+pub(crate) const VERIFIED_WINDOWS_FAILURE: &str = "verified Windows command failure";
 
 pub(crate) const IMPACT_SKIP_REASON: &str = "outside declared path impact";
 

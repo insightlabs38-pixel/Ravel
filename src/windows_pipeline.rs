@@ -3,7 +3,7 @@
 use crate::{
     owned_run::{OWNED_LAUNCH, attempt, finish, finish_from},
     pipeline::{PipelinePlan, Task},
-    run_store::{RunReceipt, RunScope, RunStore},
+    run_store::{RunReceipt, RunScope, RunStore, VERIFIED_WINDOWS_FAILURE},
 };
 use cap_std::{ambient_authority, fs::Dir};
 use std::{
@@ -23,6 +23,9 @@ use win32job::{ExtendedLimitInfo, Job};
 
 const WORKER: &str = "__ravel_owned_task_worker";
 const LOG_CAP: usize = 1 << 20;
+// A worker-side start/wait error is not a task's observed exit. This
+// reserved status is also inconclusive if a task returns it deliberately.
+const WORKER_START_FAILURE: i32 = -255;
 
 /// Internal entry point for the Ravel executable's gated helper.
 #[doc(hidden)]
@@ -49,10 +52,10 @@ pub fn dispatch_worker() {
             .status()
     })();
     match result {
-        Ok(status) => std::process::exit(status.code().unwrap_or(1)),
+        Ok(status) => std::process::exit(status.code().unwrap_or(WORKER_START_FAILURE)),
         Err(error) => {
             eprintln!("Windows task helper: {}", error.to_string().escape_debug());
-            std::process::exit(1);
+            std::process::exit(WORKER_START_FAILURE);
         }
     }
 }
@@ -260,15 +263,15 @@ impl RunStore {
                     )?;
                 }
                 Ok((status, Stop::Completed)) => {
-                    attempt(
-                        &db,
-                        id,
-                        name,
-                        "running",
-                        "failed",
-                        status.code(),
-                        Some("command failed"),
-                    )?;
+                    let (code, reason) = if status.code() == Some(WORKER_START_FAILURE) {
+                        (
+                            None,
+                            "owned Windows worker could not start or observe the task",
+                        )
+                    } else {
+                        (status.code(), VERIFIED_WINDOWS_FAILURE)
+                    };
+                    attempt(&db, id, name, "running", "failed", code, Some(reason))?;
                 }
                 Err(error) => {
                     attempt(

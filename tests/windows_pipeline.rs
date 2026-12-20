@@ -149,6 +149,122 @@ fn windows_serial_pipeline_captures_verified_outputs_and_leaves_source_untouched
 }
 
 #[test]
+fn windows_historical_probe_uses_exact_checkout_and_ignores_worker_launch_failure() {
+    let temp = tempfile::tempdir().unwrap();
+    fixture(temp.path());
+    let root = temp.path().join("repo");
+    fs::create_dir(&root).unwrap();
+    let repo = Repository::initialize(&root).unwrap();
+    let main = "main".parse().unwrap();
+    fs::copy(
+        temp.path().join("pinned native task.exe"),
+        root.join("probe.exe"),
+    )
+    .unwrap();
+    fs::write(root.join("indicator.txt"), b"allow first").unwrap();
+    repo.stage_files(vec![
+        "probe.exe".parse().unwrap(),
+        "indicator.txt".parse().unwrap(),
+    ])
+    .unwrap();
+    write_plan(
+        &repo,
+        &root,
+        "schema=1\nname='history'\n[[tasks]]\nname='gate'\nargv=['./probe.exe','historical-gate']\n",
+    );
+    let good = repo.read_branch(&main).unwrap().unwrap().to_string();
+    let good_run = run(&root, true);
+    let commit = |path: &str, bytes: &[u8]| {
+        fs::write(root.join(path), bytes).unwrap();
+        repo.stage_files(vec![path.parse().unwrap()]).unwrap();
+        repo.commit_staged(
+            &main,
+            Identity {
+                name: b"Fixture".to_vec(),
+                email: b"fixture@example.test".to_vec(),
+                seconds: 1,
+                offset_minutes: 0,
+            },
+            bytes.to_vec(),
+        )
+        .unwrap()
+        .to_string()
+    };
+    let middle = commit("indicator.txt", b"allow exact middle");
+    let bad = commit("indicator.txt", b"deny exact endpoint");
+    let bad_run = run(&root, false);
+    assert_eq!(bad_run["attempts"][0]["exit_code"], 7);
+    assert_eq!(
+        bad_run["attempts"][0]["reason"],
+        "verified Windows command failure"
+    );
+    let invalid = commit("probe.exe", b"ordinary file, not a Windows executable");
+    let infra = run(&root, false);
+    assert!(infra["attempts"][0]["exit_code"].is_null());
+    assert_eq!(
+        infra["attempts"][0]["reason"],
+        "owned Windows worker could not start or observe the task"
+    );
+    fs::write(root.join("indicator.txt"), b"dirty file").unwrap();
+
+    let invoke = |end: &str, failing_run: &Value, provider: Option<&str>| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_ravel"));
+        command.arg("--at").arg(&root).args([
+            "--json",
+            "pipeline",
+            "bisect",
+            "--good",
+            &format!("commit:{good}"),
+            "--bad",
+            &format!("commit:{end}"),
+            "--task",
+            "gate",
+            "--run",
+            good_run["id"].as_str().unwrap(),
+            "--run",
+            failing_run["id"].as_str().unwrap(),
+        ]);
+        if let Some(provider) = provider {
+            command.args([
+                "--probe",
+                provider,
+                "--pipeline",
+                "pipeline.toml",
+                "--probe-budget",
+                "1",
+            ]);
+        }
+        command.output().unwrap()
+    };
+    let refused = invoke(&bad, &bad_run, Some("docker"));
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("only the native trusted-host"));
+    let observed = invoke(&bad, &bad_run, Some("trusted-host"));
+    assert!(
+        observed.status.success(),
+        "{}; {}",
+        String::from_utf8_lossy(&observed.stderr),
+        diagnostics(&root)
+    );
+    let observed: Value = serde_json::from_slice(&observed.stdout).unwrap();
+    assert_eq!(observed["bisect"]["latest_good"], middle);
+    assert_eq!(observed["bisect"]["earliest_bad"], bad);
+    assert_eq!(observed["probes"]["runs"].as_array().unwrap().len(), 1);
+    let reported = invoke(&invalid, &infra, None);
+    assert!(reported.status.success());
+    let reported: Value = serde_json::from_slice(&reported.stdout).unwrap();
+    assert!(reported["bisect"]["earliest_bad"].is_null());
+    let rows = reported["bisect"]["observations"].as_array().unwrap();
+    let failed = rows.iter().find(|row| row["commit"] == invalid).unwrap();
+    assert_eq!(failed["inconclusive"][0], infra["id"]);
+    assert_eq!(fs::read(root.join("indicator.txt")).unwrap(), b"dirty file");
+    assert_eq!(
+        repo.read_branch(&main).unwrap().unwrap().to_string(),
+        invalid
+    );
+}
+
+#[test]
 fn windows_project_run_checks_exact_two_component_snapshot_without_release_authority() {
     use ravel::{
         project::{ComponentSpec, Project},

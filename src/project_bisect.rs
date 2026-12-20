@@ -224,14 +224,14 @@ fn check_project_evidence(task: &str, ids: &[Uuid]) -> io::Result<()> {
     Ok(())
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, all(windows, feature = "windows-host")))]
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub enum BisectProvider {
     TrustedHost,
     Docker,
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, all(windows, feature = "windows-host")))]
 impl BisectProvider {
     fn name(self) -> &'static str {
         match self {
@@ -249,7 +249,7 @@ pub struct BisectProbeSpec<'a> {
     pub budget: u8,
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, all(windows, feature = "windows-host")))]
 #[derive(Debug, Serialize)]
 pub struct BisectProbes<R = BisectReport> {
     pub report: R,
@@ -321,13 +321,13 @@ impl Project {
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, all(windows, feature = "windows-host")))]
 enum Probe {
     Run(Uuid),
     Stop(&'static str),
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, all(windows, feature = "windows-host")))]
 fn run_exact_probe(
     metadata: &std::path::Path,
     provider: BisectProvider,
@@ -350,11 +350,14 @@ fn run_exact_probe(
         return Ok(Probe::Stop("pipeline_changed"));
     }
     let store = RunStore::open(metadata, true)?;
+    #[cfg(unix)]
     let run = if docker {
         store.run_local_docker(&plan, materialize)?
     } else {
         store.run_trusted_host(&plan, materialize)?
     };
+    #[cfg(all(windows, feature = "windows-host"))]
+    let run = store.run_windows_trusted(&plan, None, materialize)?;
     Ok(Probe::Run(run.id))
 }
 
@@ -441,7 +444,7 @@ impl crate::repository::Repository {
 
     /// Use the same pinned fresh-execution checks as Project bisect. Never
     /// switch the author's checkout or turn skipped observations into labels.
-    #[cfg(unix)]
+    #[cfg(any(unix, all(windows, feature = "windows-host")))]
     pub fn bisect_probe(
         &self,
         good: &crate::selector::Revision,
@@ -450,6 +453,13 @@ impl crate::repository::Repository {
         prior: &[Uuid],
         spec: RepositoryBisectProbe<'_>,
     ) -> io::Result<BisectProbes<CommitBisectReport>> {
+        #[cfg(windows)]
+        if spec.provider != BisectProvider::TrustedHost {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "Windows repository bisect runs only the native trusted-host provider",
+            ));
+        }
         if !(1..=12).contains(&spec.budget)
             || prior.len().saturating_add(usize::from(spec.budget)) > 256
         {
@@ -499,7 +509,7 @@ impl crate::repository::Repository {
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, all(windows, feature = "windows-host")))]
 pub struct RepositoryBisectProbe<'a> {
     pub path: &'a crate::path::RepoPath,
     pub provider: BisectProvider,
@@ -652,6 +662,8 @@ fn classify_fresh(
                 && a.reason.as_deref()
                     == Some(if docker {
                         VERIFIED_OCI_FAILURE
+                    } else if cfg!(windows) {
+                        crate::run_store::VERIFIED_WINDOWS_FAILURE
                     } else {
                         "command failed"
                     })

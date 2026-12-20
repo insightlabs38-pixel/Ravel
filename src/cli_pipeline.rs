@@ -566,7 +566,7 @@ pub(super) fn run(cli: &crate::Cli, c: &PipelineCommand) -> io::Result<()> {
                 ));
             };
             let (report, fresh) = if let Some(provider) = probe {
-                #[cfg(unix)]
+                #[cfg(any(unix, all(windows, feature = "windows-host")))]
                 {
                     use ravel::project_bisect::RepositoryBisectProbe;
                     let result = repo.bisect_probe(
@@ -584,7 +584,7 @@ pub(super) fn run(cli: &crate::Cli, c: &PipelineCommand) -> io::Result<()> {
                     )?;
                     (result.report, Some((result.runs, result.stop)))
                 }
-                #[cfg(not(unix))]
+                #[cfg(not(any(unix, all(windows, feature = "windows-host"))))]
                 {
                     let _ = (provider, pipeline, probe_budget);
                     return Err(io::Error::new(

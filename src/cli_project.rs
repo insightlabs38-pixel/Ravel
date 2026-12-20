@@ -19,7 +19,7 @@ pub(super) enum ProbeProvider {
     Docker,
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, all(windows, feature = "windows-host")))]
 impl From<ProbeProvider> for ravel::project_bisect::BisectProvider {
     fn from(provider: ProbeProvider) -> Self {
         match provider {

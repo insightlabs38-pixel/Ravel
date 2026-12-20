@@ -20,6 +20,13 @@ fn main() -> io::Result<()> {
             bytes.extend(fs::read("lib/text")?);
             fs::write("index.html", bytes)
         }
+        Some("historical-gate") => {
+            if fs::read("indicator.txt")?.starts_with(b"allow") {
+                Ok(())
+            } else {
+                std::process::exit(7)
+            }
+        }
         Some("logger") => {
             io::stdout().write_all(&vec![b'x'; 1_100_000])?;
             io::stderr().write_all(b"bounded stderr")

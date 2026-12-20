@@ -202,3 +202,13 @@ plan independently, takes an exclusive ledger lease, reuses exact recorded
 observations, and completes any undersampled probe before planning another.
 A resumed report is retained as `REPORT-BUDGET.json` alongside the original;
 the experimental evidence never becomes protected validation.
+
+### Standalone Windows probes
+
+Build with `windows-host` to use an explicitly trusted, serial native
+Windows pipeline for standalone `pipeline bisect --probe trusted-host`.
+The probe uses the same pinned pipeline bytes and a private exact source
+checkout; it does not switch the author's branch. Docker and protected
+Project probes are not enabled by this path. A Windows helper start or
+observation failure is inconclusive, as are older Windows failure receipts
+that did not distinguish this from an observed task exit.

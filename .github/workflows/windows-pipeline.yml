@@ -10,6 +10,7 @@ on:
       - 'src/owned_run.rs'
       - 'src/artifacts.rs'
       - 'src/cli_pipeline.rs'
+      - 'src/project_bisect.rs'
       - 'src/cli_project.rs'
       - 'src/project_preview.rs'
       - 'src/preview/**'
