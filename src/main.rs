@@ -412,9 +412,9 @@ enum GitCommand {
         /// Read a partial clone offline. Missing objects are never fetched.
         #[arg(long, conflicts_with_all = ["linked_common", "complete_donor", "from_commit"])]
         local_partial: bool,
-        /// Supply missing exact objects from this approved complete offline local repository.
+        /// Supply missing exact objects from approved offline repositories. Repeat to add donors in order.
         #[arg(long, requires = "local_partial")]
-        missing_from: Option<PathBuf>,
+        missing_from: Vec<PathBuf>,
     },
     /// Show the exact independent Git submodule pins in a native revision.
     Gitlinks {
@@ -1710,15 +1710,16 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
                 large_blob_budget: *large_blob_budget,
             };
             let report = if *local_partial {
-                git_exchange::import_local_partial(
+                git_exchange::import_local_partial_with_donors(
                     source,
                     into,
                     branch.as_ref(),
                     options,
-                    git_exchange::GitPartialOptions {
-                        reftable: *reftable,
-                        donor: missing_from.as_deref(),
-                    },
+                    *reftable,
+                    &missing_from
+                        .iter()
+                        .map(PathBuf::as_path)
+                        .collect::<Vec<_>>(),
                 )?
             } else if let Some(pin) = from_commit {
                 git_exchange::import_exact_commit(source, into, pin, options)?

@@ -485,7 +485,13 @@ when other refs have missing objects. This does not fetch from a promisor
 remote. A missing selected object reports its exact Git ID and does not
 publish the destination.
 
-If you have a verified local copy, add `--missing-from COMPLETE_GIT`.
+Add `--missing-from LOCAL_GIT` for an explicitly trusted offline object
+store. Repeat the option to consult several stores in that order. Each
+may be complete or partial: two partial clones can jointly provide exact
+objects neither has on its own. The donor refs never enter the result,
+and an invalid known object is not treated as a miss. All object formats
+must agree; repeated paths and attempts to borrow from the source itself
+refuse. No promisor remote or alternates are consulted.
 The selected source still supplies authoritative refs and locally
 available objects. The donor supplies only objects absent from that
 source, with exact type, size and content verification. A damaged local
@@ -525,3 +531,13 @@ Both Git object formats passed exact independent Git round-trips after
 native offline archive restore. A QOI holdout retained 380 Commits,
 including 219 signed source Commits and an added Latin-1 change.
 Reproduce with `bash scripts/git-encoding-holdout.sh RAVEL QOI_BARE SCRATCH`.
+
+### Larger packed interoperability holdout
+
+The explicit large-Blob path round-tripped one real 544,122,880-byte Rust
+toolchain tar in both SHA-1 and SHA-256 repositories. The packed inputs were
+about 189 MB; a fresh reverse Git export reproduced the exact tip and Blob
+and passed independent `git fsck --strict`, with the source offline.
+[Exact receipt](../../research/exchange/GIT_DENSE_TOOLCHAIN.json).
+Reproduce with `scripts/git-large-blob-holdout.sh`, passing the two pieces
+of the same toolchain tar used by the S3 holdout and the selected algorithm.

@@ -1,0 +1,30 @@
+{
+  "schema": 1,
+  "source": "Deterministic native Rust 1.85.1 bin/lib/share tar, split into two input pieces",
+  "debug_binary_sha256": "b47d6bd57cce9a0bdf235256a27c73050f7ca8b9a2234de2c7e3925106c46eec",
+  "qualification_commit": "24a6e92a4a763033a0d9bd84b16977157b18cfd17535f10e21fe619a41295e18",
+  "results": [
+    {
+      "algorithm": "sha1",
+      "blob": "a210a5d5f4b8972f50fda834bf19ebab1352580e",
+      "commit": "70bca5205b4ab2225cf8595bd10caafc15a05274",
+      "gnu_time_max_rss_kib_export": null,
+      "gnu_time_max_rss_kib_import": null,
+      "independent_content_and_fsck_verified": true,
+      "input_pack_bytes": 188823533,
+      "logical_bytes": 544122880,
+      "sender_offline": true
+    },
+    {
+      "algorithm": "sha256",
+      "blob": "4687c29f5e217d8a737e8e7b67068c11d9ea481cd19c1817fcc8672739e63f15",
+      "commit": "94138d6eea710880278e7709170114c7dc666280408492f8fa07265b7af2dd30",
+      "gnu_time_max_rss_kib_export": null,
+      "gnu_time_max_rss_kib_import": null,
+      "independent_content_and_fsck_verified": true,
+      "input_pack_bytes": 188823571,
+      "logical_bytes": 544122880,
+      "sender_offline": true
+    }
+  ]
+}

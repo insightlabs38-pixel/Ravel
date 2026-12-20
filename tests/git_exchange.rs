@@ -2675,7 +2675,12 @@ fn literal_partial_git_clones_import_offline_and_recover_only_exact_missing_obje
         git(&donor, &["config", "uploadpack.allowFilter", "true"]);
         git(&donor, &["checkout", "-b", "incomplete"]);
         fs::write(donor.join("missing-bytes"), b"only in secondary branch\n").unwrap();
-        git(&donor, &["add", "missing-bytes"]);
+        fs::write(
+            donor.join("missing-too"),
+            b"a distinct independently stored object\n",
+        )
+        .unwrap();
+        git(&donor, &["add", "missing-bytes", "missing-too"]);
         git(&donor, &["commit", "-m", "independent work"]);
         let missing = git(&donor, &["rev-parse", "HEAD:missing-bytes"]);
         git(&donor, &["checkout", "main"]);
@@ -2714,6 +2719,36 @@ fn literal_partial_git_clones_import_offline_and_recover_only_exact_missing_obje
             assert_eq!(
                 git(&partial, &["hash-object", "-w", staged.to_str().unwrap()]),
                 git(&donor, &["rev-parse", &format!("main:{path}")])
+            );
+        }
+        let cache_names = ["approved-cache-a", "approved-cache-b"];
+        for (name, path) in cache_names
+            .into_iter()
+            .zip(["missing-bytes", "missing-too"])
+        {
+            git(
+                &home,
+                &[
+                    "clone",
+                    "--no-local",
+                    "--no-checkout",
+                    "--filter=blob:none",
+                    donor.to_str().unwrap(),
+                    name,
+                ],
+            );
+            let cache = home.join(name);
+            let file = home.join("donated-object");
+            let bytes = Command::new("git")
+                .current_dir(&donor)
+                .args(["show", &format!("incomplete:{path}")])
+                .output()
+                .unwrap();
+            assert!(bytes.status.success());
+            fs::write(&file, bytes.stdout).unwrap();
+            assert_eq!(
+                git(&cache, &["hash-object", "-w", file.to_str().unwrap()]),
+                git(&donor, &["rev-parse", &format!("incomplete:{path}")])
             );
         }
         let remote = home.join("approved-donor");
@@ -2795,12 +2830,86 @@ fn literal_partial_git_clones_import_offline_and_recover_only_exact_missing_obje
             String::from_utf8_lossy(&recovered.stderr)
         );
         let report: serde_json::Value = serde_json::from_slice(&recovered.stdout).unwrap();
-        assert_eq!(report["import"]["locally_recovered_objects"], 1);
+        assert_eq!(report["import"]["locally_recovered_objects"], 2);
         assert_eq!(report["import"]["branches"], 2);
         assert_eq!(report["import"]["tags"], 1);
         assert_eq!(pack_snapshot(&partial), packs);
         assert_eq!(fs::read(partial.join(".git/config")).unwrap(), config);
         assert!(!donor.exists());
+        let caches = cache_names.map(|name| home.join(name));
+        let cache_bytes = caches.each_ref().map(|cache| {
+            (
+                pack_snapshot(cache),
+                fs::read(cache.join(".git/config")).unwrap(),
+            )
+        });
+        let stitched = home.join("stitched");
+        let first = caches[0].to_str().unwrap();
+        let second = caches[1].to_str().unwrap();
+        assert!(
+            !attempted(&stitched, &["--local-partial", "--missing-from", first])
+                .status
+                .success()
+        );
+        assert!(!stitched.exists());
+        assert!(
+            !attempted(
+                &stitched,
+                &[
+                    "--local-partial",
+                    "--missing-from",
+                    first,
+                    "--missing-from",
+                    first
+                ]
+            )
+            .status
+            .success()
+        );
+        assert!(!stitched.exists());
+        let combined = attempted(
+            &stitched,
+            &[
+                "--local-partial",
+                "--missing-from",
+                first,
+                "--missing-from",
+                second,
+            ],
+        );
+        assert!(
+            combined.status.success(),
+            "{}",
+            String::from_utf8_lossy(&combined.stderr)
+        );
+        let combined: serde_json::Value = serde_json::from_slice(&combined.stdout).unwrap();
+        assert_eq!(combined["import"]["locally_recovered_objects"], 2);
+        for (index, cache) in caches.iter().enumerate() {
+            assert_eq!(pack_snapshot(cache), cache_bytes[index].0);
+            assert_eq!(
+                fs::read(cache.join(".git/config")).unwrap(),
+                cache_bytes[index].1
+            );
+            fs::rename(cache, home.join(format!("cache-{index}-offline"))).unwrap();
+        }
+        cli(&stitched, &["verify", "--deep"]);
+        let combined_return = home.join("combined-return");
+        cli(
+            &stitched,
+            &[
+                "git",
+                "export",
+                "--algorithm",
+                algorithm,
+                "--into",
+                combined_return.to_str().unwrap(),
+            ],
+        );
+        assert_eq!(
+            git(&combined_return, &["show-ref", "--heads", "--tags"]),
+            refs
+        );
+        git(&combined_return, &["fsck", "--strict"]);
         fs::rename(&partial, home.join("offline-partial")).unwrap();
         fs::rename(&remote, home.join("offline-donor")).unwrap();
         cli(&full, &["verify", "--deep"]);

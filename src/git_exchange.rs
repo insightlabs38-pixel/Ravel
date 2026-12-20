@@ -338,7 +338,7 @@ mod partial;
 mod reftable;
 mod shallow;
 pub use linked::import_linked_worktree;
-pub use partial::{GitPartialOptions, import_local_partial};
+pub use partial::{GitPartialOptions, import_local_partial, import_local_partial_with_donors};
 pub use reftable::import_reftable;
 pub use shallow::import_shallow_from_donor;
 
@@ -396,7 +396,7 @@ fn import_selection_with(
 
 #[derive(Clone, Copy)]
 struct PartialBodies<'a> {
-    donor: Option<&'a gix::Repository>,
+    donors: &'a [gix::Repository],
 }
 
 struct ImportSettings<'a> {
@@ -888,7 +888,7 @@ impl<'a> ImportReader<'a, '_> {
         if let Some(header) = self.git.try_find_header(id).map_err(git_err)? {
             return Ok((self.git, header, false));
         }
-        if let Some(donor) = partial.donor {
+        for donor in partial.donors {
             if let Some(header) = donor.try_find_header(id).map_err(git_err)? {
                 return Ok((donor, header, true));
             }
