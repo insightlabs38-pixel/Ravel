@@ -18,6 +18,11 @@ if [[ $# == 3 ]]; then
     test -f "$asset" && test -r "$asset"
     test "$(wc -c <"$asset")" -ge 9437184
 fi
+interrupt="${RAVEL_ZEROS3_FIXTURE_INTERRUPT:-0}"
+if [[ "$interrupt" != 0 && "$interrupt" != 1 ]] || [[ "$interrupt" == 1 && -z "$asset" ]]; then
+    printf 'Interrupted resume requires RAVEL_ZEROS3_FIXTURE_INTERRUPT=1 and the large opaque sample.\n' >&2
+    exit 2
+fi
 d=$(mktemp -d "$scratch/ravel-zeros3-provider-fixture.XXXXXX")
 pid=""
 stop() {
@@ -84,6 +89,9 @@ if [[ -z "$asset" ]]; then
 else
     driver="$root/zeros3-segmented-proof.py"
     python3 "$driver" publish "$binary" "$program" "$d/client" "$asset"
+    if [[ "$interrupt" == 1 ]]; then
+        python3 "$driver" cut "$binary" "$program" "$d/client" "$asset"
+    fi
     previous=$pid
     stop
     start

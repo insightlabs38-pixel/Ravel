@@ -2,10 +2,12 @@
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import subprocess
 import sys
+import time
 from urllib.parse import urlsplit
 import uuid
 
@@ -73,6 +75,37 @@ if phase=="publish":
     state.write_text(json.dumps({"prefix":prefix,"snapshot":snap,"project":pushed["project"],
                                  "payload":sha(app/"payload"),"pushed":pushed},sort_keys=True))
     print(state.read_text())
+elif phase=="cut":
+    proof=json.loads(state.read_text())
+    conn=remote(proof["prefix"])
+    into=work/"interrupted"
+    stage=work/"held-parts"
+    args=("project-clone","--project",proof["project"],"--expect-snapshot",proof["snapshot"],
+          "--resume-dir",stage,"--into",into)
+    child=subprocess.Popen([tool,"--json","--at",work,*conn,*args],
+                           stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+    deadline=time.monotonic()+15
+    try:
+        while child.poll() is None and time.monotonic()<deadline:
+            if any(re.fullmatch(r"part-[a-f0-9]{64}",path.name) for path in stage.glob("part-*")):
+                break
+            time.sleep(.002)
+        else:
+            raise AssertionError("interrupted clone did not expose a verified private part")
+        child.kill()
+        child.communicate(timeout=5)
+    finally:
+        if child.poll() is None:
+            child.kill()
+            child.communicate(timeout=5)
+    sizes=[path.stat().st_size for path in stage.glob("part-*") if re.fullmatch(r"part-[a-f0-9]{64}",path.name)]
+    assert child.returncode<0 and not into.exists()
+    assert 1<=len(sizes)<10 and 0<sum(sizes)<size, sizes
+    proof["cut_kept_verified_records"]=len(sizes)
+    proof["cut_kept_verified_bytes"]=sum(sizes)
+    state.write_text(json.dumps(proof,sort_keys=True))
+    print(json.dumps({"before_provider_restart":proof["cut_kept_verified_bytes"],
+                      "parts":proof["cut_kept_verified_records"],"destination_visible":False}))
 elif phase=="verify":
     proof=json.loads(state.read_text())
     conn=remote(proof["prefix"])
@@ -86,19 +119,35 @@ elif phase=="verify":
     assert sha(selected/"app/payload")==proof["payload"] and not (selected/"lib").exists()
     shutil.rmtree(selected)
     restored=work/"restored"
-    clone=cli(work,*conn,"project-clone","--project",project_id,"--expect-snapshot",snap,
-              "--into",restored)["project_transfer"]
-    assert clone["snapshot"]==snap and clone["repositories"]==2
-    assert cli(restored,"project","doctor","--deep","--all-refs")["verification"]["snapshots"]==1
-    cli(restored,"project","workspace","create","verify","--from","main")
-    paths=work/"files"
-    cli(restored,"project","workspace","materialize","verify","--into",paths)
-    assert sha(paths/"app/payload")==proof["payload"] and (paths/"lib/note").read_bytes()==b"independent pinned library\n"
-    shutil.rmtree(paths); shutil.rmtree(restored)
+    held=proof.get("cut_kept_verified_bytes")
+    options=("--resume-dir",work/"held-parts") if held is not None else ()
+    # Only the remote and retained private parts are available while cloning.
+    for donor in (app,lib):
+        donor.rename(work/("offline-"+donor.name))
+    try:
+        transfer=cli(work,*conn,"project-clone","--project",project_id,"--expect-snapshot",snap,
+                     *options,"--into",restored)
+        clone=transfer["project_transfer"]
+        resume=transfer.get("resume_parts")
+        if held is not None:
+            assert resume["reused_bytes"]==held and resume["fetched_bytes"]==size-held, resume
+            assert resume["reused_parts"]==proof["cut_kept_verified_records"], resume
+            assert resume["reused_parts"]+resume["fetched_parts"]==10, resume
+        assert clone["snapshot"]==snap and clone["repositories"]==2
+        assert cli(restored,"project","doctor","--deep","--all-refs")["verification"]["snapshots"]==1
+        cli(restored,"project","workspace","create","verify","--from","main")
+        paths=work/"files"
+        cli(restored,"project","workspace","materialize","verify","--into",paths)
+        assert sha(paths/"app/payload")==proof["payload"] and (paths/"lib/note").read_bytes()==b"independent pinned library\n"
+        shutil.rmtree(paths); shutil.rmtree(restored)
+    finally:
+        for donor in (app,lib):
+            (work/("offline-"+donor.name)).rename(donor)
     reconciled=cli(project,*conn,"project-push","--from",snap,"--expect",snap)["project_transfer"]
     assert reconciled["object_transfer"]["copied_bytes"]==0
     print(json.dumps({"status":"qualified-segmented-restart","snapshot":snap,
         "selected_bytes":r["transferred_object_bytes"],"descriptor_bytes":r["transferred_descriptor_bytes"],
-        "clone":clone,"reconciled":reconciled,"physical_payload_sha256":proof["payload"]},sort_keys=True))
+        "clone":clone,"reconciled":reconciled,"physical_payload_sha256":proof["payload"],
+        **({"resume_after_interruption":resume} if held is not None else {})},sort_keys=True))
 else:
     raise ValueError(phase)

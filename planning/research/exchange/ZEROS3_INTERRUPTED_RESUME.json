@@ -1,0 +1,141 @@
+{
+  "stock_zeros3_revision": "2ac9caba60cc050a595cefef7b791aa718803c0e",
+  "stock_zeros3_sha256": "152fc213126539bb86f50ae45cd145c99806163baadb0f5770ab8c283011c589",
+  "ravel_revision": "a4e31e9a5a6552d26849a177295e9d4d470ab1bfb862b5e5ae0c3f2294ccf0e4",
+  "ravel_binary_sha256": "205c803e9cbc0790965da8719bf4f0627a2d5e3ccb0c9fbc216f569b9a3fc5d1",
+  "source_layout": "two owners offline through clone, verification and export",
+  "cases": [
+    {
+      "cut": {
+        "before_provider_restart": 8388608,
+        "parts": 1,
+        "destination_visible": false
+      },
+      "result": {
+        "clone": {
+          "object_bytes": 75497979,
+          "objects": 6,
+          "project": "eb3fa64f-9f4e-4834-bbea-e8127ef4822d",
+          "repositories": 2,
+          "snapshot": "8d0a1b4b3a8a9c111d50c00e1f1e2d401febb637eedcd252eaf3af367d7b0bcb",
+          "snapshots": 1
+        },
+        "descriptor_bytes": 3658,
+        "physical_payload_sha256": "fccfa297d959958d4d519c9ad680fec4464ec60b66b3f381feb3affea1eca275",
+        "reconciled": {
+          "object_bytes": 75497979,
+          "object_transfer": {
+            "copied_bytes": 0,
+            "copied_records": 0,
+            "provider_head_reuses": 15,
+            "verified_reused_bytes": 75497979,
+            "verified_reused_records": 6
+          },
+          "objects": 6,
+          "project": "eb3fa64f-9f4e-4834-bbea-e8127ef4822d",
+          "repositories": 2,
+          "snapshot": "8d0a1b4b3a8a9c111d50c00e1f1e2d401febb637eedcd252eaf3af367d7b0bcb",
+          "snapshots": 1
+        },
+        "resume_after_interruption": {
+          "fetched_bytes": 67108881,
+          "fetched_parts": 9,
+          "retained_bytes": 75497489,
+          "reused_bytes": 8388608,
+          "reused_parts": 1
+        },
+        "selected_bytes": 75497722,
+        "snapshot": "8d0a1b4b3a8a9c111d50c00e1f1e2d401febb637eedcd252eaf3af367d7b0bcb",
+        "status": "qualified-segmented-restart"
+      }
+    },
+    {
+      "cut": {
+        "before_provider_restart": 8388608,
+        "parts": 1,
+        "destination_visible": false
+      },
+      "result": {
+        "clone": {
+          "object_bytes": 75497979,
+          "objects": 6,
+          "project": "f3cc5861-9aae-4407-b9d5-a3c4ade1419c",
+          "repositories": 2,
+          "snapshot": "bc52f2edf48e9293990b90e7b49d247677e21bdd1dcfcd80882afcfaeb5965b0",
+          "snapshots": 1
+        },
+        "descriptor_bytes": 3658,
+        "physical_payload_sha256": "fccfa297d959958d4d519c9ad680fec4464ec60b66b3f381feb3affea1eca275",
+        "reconciled": {
+          "object_bytes": 75497979,
+          "object_transfer": {
+            "copied_bytes": 0,
+            "copied_records": 0,
+            "provider_head_reuses": 15,
+            "verified_reused_bytes": 75497979,
+            "verified_reused_records": 6
+          },
+          "objects": 6,
+          "project": "f3cc5861-9aae-4407-b9d5-a3c4ade1419c",
+          "repositories": 2,
+          "snapshot": "bc52f2edf48e9293990b90e7b49d247677e21bdd1dcfcd80882afcfaeb5965b0",
+          "snapshots": 1
+        },
+        "resume_after_interruption": {
+          "fetched_bytes": 67108881,
+          "fetched_parts": 9,
+          "retained_bytes": 75497489,
+          "reused_bytes": 8388608,
+          "reused_parts": 1
+        },
+        "selected_bytes": 75497722,
+        "snapshot": "bc52f2edf48e9293990b90e7b49d247677e21bdd1dcfcd80882afcfaeb5965b0",
+        "status": "qualified-segmented-restart"
+      }
+    },
+    {
+      "cut": {
+        "before_provider_restart": 8388608,
+        "parts": 1,
+        "destination_visible": false
+      },
+      "result": {
+        "clone": {
+          "object_bytes": 75497979,
+          "objects": 6,
+          "project": "2cdc6f4f-4556-431a-899b-7cfe2e00fec8",
+          "repositories": 2,
+          "snapshot": "7c80193ca5c4f7718f8e05bfb06a3aa7e2d53dc5d69d1d1ccf2a1dc8e4ac1a6a",
+          "snapshots": 1
+        },
+        "descriptor_bytes": 3658,
+        "physical_payload_sha256": "fccfa297d959958d4d519c9ad680fec4464ec60b66b3f381feb3affea1eca275",
+        "reconciled": {
+          "object_bytes": 75497979,
+          "object_transfer": {
+            "copied_bytes": 0,
+            "copied_records": 0,
+            "provider_head_reuses": 15,
+            "verified_reused_bytes": 75497979,
+            "verified_reused_records": 6
+          },
+          "objects": 6,
+          "project": "2cdc6f4f-4556-431a-899b-7cfe2e00fec8",
+          "repositories": 2,
+          "snapshot": "7c80193ca5c4f7718f8e05bfb06a3aa7e2d53dc5d69d1d1ccf2a1dc8e4ac1a6a",
+          "snapshots": 1
+        },
+        "resume_after_interruption": {
+          "fetched_bytes": 67108881,
+          "fetched_parts": 9,
+          "retained_bytes": 75497489,
+          "reused_bytes": 8388608,
+          "reused_parts": 1
+        },
+        "selected_bytes": 75497722,
+        "snapshot": "7c80193ca5c4f7718f8e05bfb06a3aa7e2d53dc5d69d1d1ccf2a1dc8e4ac1a6a",
+        "status": "qualified-segmented-restart"
+      }
+    }
+  ]
+}

@@ -57,3 +57,19 @@ Use `RAVEL_ZEROS3_FIXTURE_SCRATCH` to choose a local disposable parent
 with spare space if the default temporary filesystem is small. The
 script owns the test processes and directories; it never stops a
 server from an existing Ravel configuration.
+
+### Resume after both client interruption and provider restart
+
+Set `RAVEL_ZEROS3_FIXTURE_INTERRUPT=1` on the large-sample qualification.
+The fixture kills its own Ravel client after the first verified part
+appears in private resume storage. It then cleanly stops and starts its
+stock ZeroS3 provider on the original store, before retrying the exact
+Snapshot. No destination is visible at the interruption.
+
+In three actual loopback runs, each retry reused an 8 MiB verified part
+and downloaded the other nine. Both original repository roots stayed
+offline through restore, deep verification and independent materialization.
+The full payload and companion bytes matched, and same-ref reconciliation
+uploaded zero object bytes. This is process interruption and normal
+provider restart, not a power-loss or WAN claim.
+[Exact receipts](../../research/exchange/ZEROS3_INTERRUPTED_RESUME.json).
