@@ -836,3 +836,9 @@ The output used 2.14 GB of allocated repository storage for 6.73 GB of
 decoded objects. For the same native histories, the compact bank catalog
 used 18.01 MB versus 46.74 MB in the earlier plain-catalog run. These
 are exact byte results, not end-to-end timing comparisons.
+
+Add `--progress` to the packed whole-Project receiver to write JSON
+phases to stderr while stdout remains the normal receipt. Intermediate
+object counts and sealed repositories are still private; only
+`published` means the destination is visible. A failed transfer never
+emits that terminal phase.

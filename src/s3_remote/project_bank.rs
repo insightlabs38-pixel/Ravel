@@ -30,6 +30,33 @@ fn serialize_bank_object_id<S: serde::Serializer>(
     serializer.collect_str(value)
 }
 
+/// Verified progress from a whole packed receive. Intermediate repositories
+/// are private. Only Published asserts that the destination is visible.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(tag = "phase", rename_all = "snake_case")]
+pub enum PackedProjectProgress {
+    Catalog {
+        objects: usize,
+        decoded_bytes: u64,
+    },
+    Metadata {
+        repository: Uuid,
+        checked: usize,
+    },
+    Blobs {
+        repository: Uuid,
+        checked: usize,
+        total: usize,
+    },
+    Sealed {
+        repository: Uuid,
+    },
+    Published {
+        repositories: usize,
+        objects: usize,
+    },
+}
+
 /// Physical installation policy for one selected exact Project component.
 #[derive(Clone, Copy, Default)]
 pub struct S3ComponentCloneOptions<'a> {
@@ -1236,11 +1263,32 @@ impl S3Remote {
     /// The caller must pin the Snapshot even when resolving a named ref.
     pub fn clone_packed_project(
         &self,
+        exact: (Uuid, ObjectId),
+        branch: &BranchName,
+        bank: Option<ObjectId>,
+        destination: (&Path, &BranchName),
+        resume_dir: Option<&Path>,
+    ) -> io::Result<(ProjectExchangeReceipt, Option<ResumePartStats>)> {
+        self.clone_packed_project_with_progress(
+            exact,
+            branch,
+            bank,
+            destination,
+            resume_dir,
+            |_| {},
+        )
+    }
+
+    /// Report checked local state while streaming a packed Project. Reporting
+    /// never substitutes for final exact closure and atomic publication.
+    pub fn clone_packed_project_with_progress(
+        &self,
         (project, snapshot): (Uuid, ObjectId),
         branch: &BranchName,
         bank: Option<ObjectId>,
         (into, reference): (&Path, &BranchName),
         resume_dir: Option<&Path>,
+        progress: impl FnMut(PackedProjectProgress),
     ) -> io::Result<(ProjectExchangeReceipt, Option<ResumePartStats>)> {
         match fs::symlink_metadata(into) {
             Ok(_) => {
@@ -1263,7 +1311,13 @@ impl S3Remote {
             super::resume::require_independent_paths(into, path)?;
         }
         let descriptor = self.read_bank_descriptor(bank, project, snapshot)?;
-        let (expected, _) = descriptor.inventory(project, snapshot, self.project_byte_budget)?;
+        let (expected, decoded_bytes) =
+            descriptor.inventory(project, snapshot, self.project_byte_budget)?;
+        let mut progress = progress;
+        progress(PackedProjectProgress::Catalog {
+            objects: expected.len(),
+            decoded_bytes,
+        });
         let cache = resume_dir
             .map(|path| PartStage::open(path, &ResumePin::new(self.id, project, snapshot, bank)))
             .transpose()?;
@@ -1274,16 +1328,36 @@ impl S3Remote {
             &expected,
             self.project_byte_budget,
             |repo, roots, remaining| {
+                let repository = repo.info().id;
+                let mut checked = 0;
+                progress(PackedProjectProgress::Metadata {
+                    repository,
+                    checked,
+                });
                 let mut metadata = crate::pool::MetadataIngest::new(repo.pool())?;
                 let (records, bytes) = repo.pool().populate_provisional(|population| {
                     self.fetch_bank_metadata_into(
                         |id, kind| Ok(descriptor.row(id, kind)?.bytes),
                         roots,
                         Some(remaining),
-                        |id, object| match metadata.store(object)? {
-                            Some(observed) if observed == id => Ok(()),
-                            Some(_) => Err(invalid("packed Project metadata identity differs")),
-                            None => install_component_metadata(population, id, object),
+                        |id, object| {
+                            match metadata.store(object)? {
+                                Some(observed) if observed == id => (),
+                                Some(_) => {
+                                    return Err(invalid(
+                                        "packed Project metadata identity differs",
+                                    ));
+                                }
+                                None => install_component_metadata(population, id, object)?,
+                            }
+                            checked += 1;
+                            if checked % 4096 == 0 {
+                                progress(PackedProjectProgress::Metadata {
+                                    repository,
+                                    checked,
+                                });
+                            }
+                            Ok(())
                         },
                     )
                 })?;
@@ -1295,20 +1369,42 @@ impl S3Remote {
                     .collect::<io::Result<Vec<_>>>()?;
                 let has_blobs = !blobs.is_empty();
                 if has_blobs {
+                    let mut checked = 0;
+                    let total = blobs.len();
+                    progress(PackedProjectProgress::Blobs {
+                        repository,
+                        checked,
+                        total,
+                    });
                     let mut builder = repo.pool().begin_private_restore_pack()?;
-                    self.install_bank_rows_into(
+                    self.install_bank_rows_with_progress(
                         BankInstall::Packed(&mut builder),
                         blobs.into_iter(),
                         cache.as_ref(),
+                        || {
+                            checked += 1;
+                            if checked % 4096 == 0 || checked == total {
+                                progress(PackedProjectProgress::Blobs {
+                                    repository,
+                                    checked,
+                                    total,
+                                });
+                            }
+                        },
                     )?;
                     builder.publish()?;
                 }
                 if metadata.is_some() || has_blobs {
                     bundle::fence_reader_with_layout(repo, metadata.as_ref())?;
                 }
+                progress(PackedProjectProgress::Sealed { repository });
                 Ok((records, bytes))
             },
         )?;
+        progress(PackedProjectProgress::Published {
+            repositories: result.repositories,
+            objects: result.objects,
+        });
         Ok((result, cache.as_ref().map(PartStage::stats)))
     }
 
@@ -1827,9 +1923,19 @@ impl S3Remote {
 
     fn install_bank_rows_into<'a>(
         &self,
+        destination: BankInstall<'_, '_>,
+        rows: impl Iterator<Item = &'a BankRecord>,
+        cache: Option<&PartStage>,
+    ) -> io::Result<()> {
+        self.install_bank_rows_with_progress(destination, rows, cache, || {})
+    }
+
+    fn install_bank_rows_with_progress<'a>(
+        &self,
         mut destination: BankInstall<'_, '_>,
         rows: impl Iterator<Item = &'a BankRecord>,
         cache: Option<&PartStage>,
+        mut completed: impl FnMut(),
     ) -> io::Result<()> {
         let mut expected = rows.peekable();
         while let Some(row) = expected.peek() {
@@ -1842,6 +1948,7 @@ impl S3Remote {
                 // persisting it; no whole-object transfer spool is needed.
                 let reader = self.project_segment_reader(row, cache)?;
                 destination.put_blob(reader, row.bytes, id)?;
+                completed();
                 continue;
             }
             let mut lengths = BTreeMap::new();
@@ -1859,18 +1966,22 @@ impl S3Remote {
                 batch,
                 |id, size| exact_size(&lengths, id, size),
                 ObjectReadMode::Project,
-                |id, kind, data| match data {
-                    FetchedBody::Buffered(data) if kind == Kind::Blob => {
-                        destination.put_blob(data.as_slice(), data.len() as u64, id)
-                    }
-                    FetchedBody::Buffered(data) => {
-                        destination.put_metadata(&checked_metadata(kind, &data)?, id)
-                    }
-                    FetchedBody::RawStream(response) => {
-                        let (size, reader) = self.transport.raw_blob_reader(*response)?;
-                        destination.put_blob(reader, size, id)
-                    }
-                    FetchedBody::Segmented => Err(invalid("Project raw record has no body")),
+                |id, kind, data| {
+                    match data {
+                        FetchedBody::Buffered(data) if kind == Kind::Blob => {
+                            destination.put_blob(data.as_slice(), data.len() as u64, id)
+                        }
+                        FetchedBody::Buffered(data) => {
+                            destination.put_metadata(&checked_metadata(kind, &data)?, id)
+                        }
+                        FetchedBody::RawStream(response) => {
+                            let (size, reader) = self.transport.raw_blob_reader(*response)?;
+                            destination.put_blob(reader, size, id)
+                        }
+                        FetchedBody::Segmented => Err(invalid("Project raw record has no body")),
+                    }?;
+                    completed();
+                    Ok(())
                 },
             )?;
         }
@@ -2929,13 +3040,15 @@ mod tests {
             assert!(!packed.exists(), "interrupted whole Project became visible");
         }
         let ordinary = t.path().join("entire-ordinary-project");
+        let mut phases = Vec::new();
         let (whole, _) = remote
-            .clone_packed_project(
+            .clone_packed_project_with_progress(
                 (project_id, snapshot.id),
                 &branch,
                 Some(bank),
                 (&packed, &branch),
                 None,
+                |phase| phases.push(phase),
             )
             .unwrap();
         let baseline = remote
@@ -2945,6 +3058,33 @@ mod tests {
         assert_eq!(whole.objects, baseline.objects);
         assert_eq!(whole.object_bytes, baseline.object_bytes);
         assert_eq!(whole.repositories, 2);
+        assert!(matches!(
+            phases.first(),
+            Some(PackedProjectProgress::Catalog { .. })
+        ));
+        assert_eq!(
+            phases.last(),
+            Some(&PackedProjectProgress::Published {
+                repositories: 2,
+                objects: whole.objects,
+            })
+        );
+        assert_eq!(
+            phases
+                .iter()
+                .filter(|event| matches!(event, PackedProjectProgress::Sealed { .. }))
+                .count(),
+            2
+        );
+        assert_eq!(
+            phases
+                .iter()
+                .filter(|event| matches!(event,
+            PackedProjectProgress::Blobs { checked, total, .. } if checked == total))
+                .count(),
+            2
+        );
+
         let restored = Project::open(&packed).unwrap();
         assert_eq!(
             restored
@@ -3014,6 +3154,39 @@ mod tests {
                 .block_on(remote.transport.store.delete(&key))
                 .unwrap();
         };
+        let missing_body = remote
+            .transport
+            .key(&format!("objects/{}", blob_id(b"wide-39")))
+            .unwrap();
+        remote
+            .transport
+            .runtime
+            .block_on(remote.transport.store.delete(&missing_body))
+            .unwrap();
+        let fails_after_catalog = t.path().join("missing-required-body");
+        let mut failed_phases = Vec::new();
+        assert!(
+            remote
+                .clone_packed_project_with_progress(
+                    (project_id, snapshot.id),
+                    &branch,
+                    Some(bank),
+                    (&fails_after_catalog, &branch),
+                    None,
+                    |event| failed_phases.push(event),
+                )
+                .is_err()
+        );
+        assert!(matches!(
+            failed_phases.first(),
+            Some(PackedProjectProgress::Catalog { .. })
+        ));
+        assert!(
+            !failed_phases
+                .iter()
+                .any(|event| matches!(event, PackedProjectProgress::Published { .. }))
+        );
+        assert!(!fails_after_catalog.exists());
         remove(pages.iter().find(|page| !needed(page)).unwrap());
         let no_whole = t.path().join("packed-missing-sibling-page");
         assert!(

@@ -937,6 +937,9 @@ struct S3ProjectCloneArgs {
     /// Stream verified history into independent packed repository pools.
     #[arg(long, requires = "expect_snapshot")]
     packed: bool,
+    /// Write structured transfer phases to stderr, leaving stdout for the receipt.
+    #[arg(long, requires = "packed")]
+    progress: bool,
 }
 
 #[cfg(feature = "s3")]
@@ -1228,6 +1231,7 @@ fn s3(cli: &crate::Cli, args: &S3Args) -> io::Result<serde_json::Value> {
             resume_dir,
             bank,
             packed,
+            progress,
             ..
         })) => {
             if *packed {
@@ -1237,12 +1241,20 @@ fn s3(cli: &crate::Cli, args: &S3Args) -> io::Result<serde_json::Value> {
                         "a packed Project clone needs --expect-snapshot",
                     )
                 })?;
-                let (receipt, stats) = remote.clone_packed_project(
+                let (receipt, stats) = remote.clone_packed_project_with_progress(
                     (*project, snapshot),
                     branch,
                     *bank,
                     (into, reference),
                     resume_dir.as_deref(),
+                    |phase| {
+                        if *progress {
+                            let mut stderr = std::io::stderr().lock();
+                            if serde_json::to_writer(&mut stderr, &phase).is_ok() {
+                                let _ = writeln!(stderr);
+                            }
+                        }
+                    },
                 )?;
                 let mut result = json!({
                     "schema": 1,

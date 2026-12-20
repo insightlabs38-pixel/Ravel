@@ -47,11 +47,11 @@ if s3 . project-clone --packed --project "$project" --bank "$bank" --expect-snap
 test ! -e "$root/refused-budget"
 for mode in ordinary packed; do
     options=()
-    [[ "$mode" != packed ]] || options+=(--packed)
+    [[ "$mode" != packed ]] || options+=(--packed --progress)
     python3 - "$root/$mode.time" "$bin" --json remote s3 --endpoint "$RAVEL_S3_TEST_ENDPOINT" \
         --region us-east-1 --bucket "$RAVEL_S3_TEST_BUCKET" --prefix "$prefix" project-clone \
         "${options[@]}" --project "$project" --expect-snapshot "$snapshot" --bank "$bank" --into "$root/$mode" \
-        >"$root/$mode.json" <<'PYTHON'
+        >"$root/$mode.json" 2>"$root/$mode.progress" <<'PYTHON'
 import pathlib
 import resource
 import subprocess
@@ -87,6 +87,8 @@ for generation in first tip; do
     done
 done
 jq -e '.storage == "packed_independent_repositories"' "$root/packed.json" >/dev/null
+jq -se '.[0].phase=="catalog" and .[-1].phase=="published"
+  and ([.[] | select(.phase=="sealed")]|length)==2' "$root/packed.progress" >/dev/null
 jq -cn --arg engine "$engine_pin" --arg qoi "$qoi_pin" --arg provider RustFS \
     --argjson ordinary_bytes "$(cat "$root/ordinary.bytes")" --argjson packed_bytes "$(cat "$root/packed.bytes")" \
     --arg ordinary_time "$(cat "$root/ordinary.time")" --arg packed_time "$(cat "$root/packed.time")" \
