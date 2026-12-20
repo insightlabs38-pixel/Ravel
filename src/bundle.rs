@@ -344,26 +344,28 @@ fn copy_local_objects_with(
     provisional_clone: bool,
     budget: Option<u64>,
 ) -> io::Result<BundleReceipt> {
-    let mut needed = if base.is_none() {
-        closure_for_full_emission(source, &[root])?
-    } else {
-        closure(source, root)?
-    };
-    let previous = if let Some(base) = base {
-        if source.commit_merge_bases(base, root)?.as_slice() != [base] || base == root {
+    let (needed, previous) = if let Some(base) = base {
+        if base == root {
             return Err(invalid(
                 "incremental transfer requires a strict ancestor base",
             ));
         }
-        let source_base = closure(source, base)?;
-        let into_base = closure_verified(into, base)?;
-        if source_base != into_base {
+        // Preserve both independent base checks. In particular, no branch
+        // tip, stored cache, or past verification can stand in for this
+        // receiver's deep proof at the time of the transfer.
+        let previous = crate::verify::capture_local_transfer_base(into.pool(), base)?;
+        if &closure(source, base)? != previous.inventory() {
             return Err(invalid("local transfer base inventories differ"));
         }
-        needed.retain(|id, _| !source_base.contains_key(id));
-        into_base
+        let needed = crate::verify::local_transfer_extension(source.pool(), root, &previous)?;
+        if previous.inventory().len() + needed.len() > MAX_COUNT {
+            return Err(invalid(
+                "local transfer closure exceeds object count bounds",
+            ));
+        }
+        (needed, Some(previous))
     } else {
-        BTreeMap::new()
+        (closure_for_full_emission(source, &[root])?, None)
     };
     if needed.is_empty() || needed.len() > MAX_COUNT {
         return Err(invalid("local transfer object count exceeds bounds"));
@@ -386,8 +388,11 @@ fn copy_local_objects_with(
             |n| add_local_transfer_budget(&mut total, n, budget),
         )?;
     }
-    let mut received = closure(into, root)?;
-    received.retain(|id, _| !previous.contains_key(id));
+    let received = if let Some(previous) = &previous {
+        crate::verify::local_transfer_extension(into.pool(), root, previous)?
+    } else {
+        closure(into, root)?
+    };
     if received != needed {
         return Err(invalid(
             "installed local transfer inventory differs from exact closure",
@@ -1324,6 +1329,179 @@ mod inventory_benchmark {
                 .contains("depth 256")
         );
         assert!(baseline_inventory(&repo, &[exceeds, shallow]).is_err());
+        let base = crate::verify::capture_local_transfer_base(repo.pool(), shallow).unwrap();
+        let accepted =
+            crate::verify::local_transfer_extension(repo.pool(), at_limit, &base).unwrap();
+        assert_eq!(
+            accepted,
+            same.into_iter()
+                .filter(|(id, _)| !base.inventory().contains_key(id))
+                .collect()
+        );
+        let bad = crate::verify::local_transfer_extension(repo.pool(), exceeds, &base).unwrap_err();
+        assert!(bad.to_string().contains("depth 256"));
+        let unrelated = make(tree, vec![]);
+        assert!(
+            crate::verify::local_transfer_extension(repo.pool(), unrelated, &base)
+                .unwrap_err()
+                .to_string()
+                .contains("strict ancestor")
+        );
+        let wrong_kind = repo
+            .pool()
+            .put_metadata(&MetadataObject::Tree(vec![TreeEntry {
+                name: b"x".to_vec(),
+                mode: Mode::File,
+                child: crate::history::load_commit(&repo, shallow).unwrap().root,
+            }]))
+            .unwrap();
+        let wrong_kind = make(wrong_kind, vec![shallow]);
+        assert!(
+            crate::verify::local_transfer_extension(repo.pool(), wrong_kind, &base)
+                .unwrap_err()
+                .to_string()
+                .contains("different type")
+        );
+    }
+
+    #[test]
+    #[ignore = "paired complete local transfer on 128- and 8192-commit native histories"]
+    fn verified_receiver_frontier_matches_complete_range_transfer() {
+        fn original(
+            source: &Repository,
+            into: &Repository,
+            root: ObjectId,
+            base: ObjectId,
+        ) -> io::Result<(usize, u64)> {
+            let mut needed = closure(source, root)?;
+            if source.commit_merge_bases(base, root)?.as_slice() != [base] || base == root {
+                return Err(invalid(
+                    "incremental transfer requires a strict ancestor base",
+                ));
+            }
+            let source_base = closure(source, base)?;
+            let into_base = closure_verified(into, base)?;
+            if source_base != into_base {
+                return Err(invalid("local transfer base inventories differ"));
+            }
+            needed.retain(|id, _| !source_base.contains_key(id));
+            let mut bytes = 0;
+            copy_local_records(
+                source.pool(),
+                &mut into.pool().record_population(),
+                needed.iter(),
+                |n| add_local_transfer_budget(&mut bytes, n, None),
+            )?;
+            let mut received = closure(into, root)?;
+            received.retain(|id, _| !into_base.contains_key(id));
+            assert_eq!(received, needed);
+            Ok((needed.len(), bytes))
+        }
+        let temp = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        for name in ["source", "original", "frontier"] {
+            fs::create_dir(temp.path().join(name)).unwrap();
+        }
+        let master = Repository::initialize(&temp.path().join("source")).unwrap();
+        let original_receiver = Repository::initialize(&temp.path().join("original")).unwrap();
+        let new_receiver = Repository::initialize(&temp.path().join("frontier")).unwrap();
+        let person = Identity {
+            name: b"Fixture".to_vec(),
+            email: b"fixture@example.test".to_vec(),
+            seconds: 1,
+            offset_minutes: 0,
+        };
+        let make_tree = |label: &str, common| {
+            let blob = master
+                .pool()
+                .put_blob(label.as_bytes(), label.len() as u64)
+                .unwrap();
+            master
+                .pool()
+                .put_metadata(&MetadataObject::Tree(vec![
+                    TreeEntry {
+                        name: b"common".to_vec(),
+                        mode: Mode::File,
+                        child: common,
+                    },
+                    TreeEntry {
+                        name: b"edit".to_vec(),
+                        mode: Mode::File,
+                        child: blob,
+                    },
+                ]))
+                .unwrap()
+        };
+        let make_commit = |tree, parents, index: usize| {
+            master
+                .pool()
+                .put_metadata(&MetadataObject::Commit(Commit {
+                    root: tree,
+                    parents,
+                    author: person.clone(),
+                    committer: person.clone(),
+                    message: index.to_string().into_bytes(),
+                    git_witness: None,
+                }))
+                .unwrap()
+        };
+        let common = master
+            .pool()
+            .put_blob(b"retained common".as_slice(), 15)
+            .unwrap();
+        let mut parent = None;
+        for (start, end) in [(0usize, 128usize), (128, 8192)] {
+            for i in start..end {
+                parent = Some(make_commit(
+                    make_tree(&format!("historical revision {i}"), common),
+                    parent.into_iter().collect(),
+                    i,
+                ));
+            }
+            let base = parent.unwrap();
+            copy_local_objects(&master, &original_receiver, base, None).unwrap();
+            copy_local_objects(&master, &new_receiver, base, None).unwrap();
+            for round in 0..5 {
+                let next = make_commit(
+                    make_tree(&format!("successor for pair {end}:{round}"), common),
+                    vec![base],
+                    round,
+                );
+                let candidate = || {
+                    let start = Instant::now();
+                    let receipt =
+                        copy_local_objects(&master, &new_receiver, next, Some(base)).unwrap();
+                    (
+                        start.elapsed().as_micros(),
+                        (receipt.objects, receipt.payload_bytes),
+                    )
+                };
+                let baseline = || {
+                    let start = Instant::now();
+                    let receipt = original(&master, &original_receiver, next, base).unwrap();
+                    (start.elapsed().as_micros(), receipt)
+                };
+                let (a, b) = if round % 2 == 0 {
+                    (baseline(), candidate())
+                } else {
+                    let b = candidate();
+                    (baseline(), b)
+                };
+                assert_eq!(a.1, b.1);
+                let expected = closure_verified(&master, next).unwrap();
+                assert_eq!(
+                    closure_verified(&original_receiver, next).unwrap(),
+                    expected
+                );
+                assert_eq!(closure_verified(&new_receiver, next).unwrap(), expected);
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "base_commits":end,"pair":round,"original_us":a.0,"frontier_us":b.0,
+                        "exact_objects":a.1.0,"exact_payload_bytes":a.1.1,"deep_destination_inventory_equal":true
+                    })
+                );
+            }
+        }
     }
 
     #[test]

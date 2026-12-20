@@ -593,9 +593,12 @@ fn walk_in_pool_checked(
         budget,
         visit,
         check_blob,
-        check_commit_tree,
         |id, kind| pool.get_walk_metadata(id, kind, &mut decoder),
-        |id| crate::git_exchange::verify_gitlink_blob(pool, id),
+        WalkChecks {
+            commit_tree: check_commit_tree,
+            gitlink: |id| crate::git_exchange::verify_gitlink_blob(pool, id),
+        },
+        WalkEvidence::Complete,
     )
 }
 
@@ -620,13 +623,16 @@ pub(crate) fn walk_in_pool_measured(
                 charge(pool.blob_length(id)?)
             }
         },
-        |_, _| Ok(()),
         |id, kind| {
             let (object, size) = pool.get_walk_metadata_sized(id, kind, &mut decoder)?;
             charge(size)?;
             Ok(object)
         },
-        |id| crate::git_exchange::verify_gitlink_blob(pool, id),
+        WalkChecks {
+            commit_tree: |_, _| Ok(()),
+            gitlink: |id| crate::git_exchange::verify_gitlink_blob(pool, id),
+        },
+        WalkEvidence::Complete,
     )
 }
 
@@ -647,10 +653,150 @@ pub(crate) fn walk_from_metadata(
         OBJECT_BUDGET,
         visit,
         check_blob,
-        check_commit_tree,
         metadata,
-        |_| Ok(()),
+        WalkChecks {
+            commit_tree: check_commit_tree,
+            gitlink: |_| Ok(()),
+        },
+        WalkEvidence::Complete,
     )
+}
+
+struct WalkChecks<C, G> {
+    commit_tree: C,
+    gitlink: G,
+}
+
+/// This witness exists only for one transfer and can only be made by a
+/// completed, deep verification of the receiver's exact local base.
+pub(crate) struct LocalTransferBase {
+    base: ObjectId,
+    objects: BTreeMap<ObjectId, Kind>,
+    heights: HashMap<ObjectId, u16>,
+}
+
+impl LocalTransferBase {
+    pub(crate) fn inventory(&self) -> &BTreeMap<ObjectId, Kind> {
+        &self.objects
+    }
+}
+
+enum WalkEvidence<'a> {
+    Complete,
+    RememberHeights(&'a mut HashMap<ObjectId, u16>),
+    Prune {
+        base: &'a LocalTransferBase,
+        reached_base: &'a mut bool,
+    },
+}
+
+impl WalkEvidence<'_> {
+    fn completed_tree(&mut self, id: ObjectId, height: u16) {
+        if let Self::RememberHeights(heights) = self {
+            heights.insert(id, height);
+        }
+    }
+
+    fn covered(&mut self, kind: Kind, id: ObjectId) -> io::Result<Option<u16>> {
+        let Self::Prune { base, reached_base } = self else {
+            return Ok(None);
+        };
+        let Some(&known) = base.objects.get(&id) else {
+            return Ok(None);
+        };
+        if kind != known {
+            return Err(invalid(
+                "local transfer references a base object with a different type",
+            ));
+        }
+        if kind == Kind::Commit && id == base.base {
+            **reached_base = true;
+        }
+        if kind == Kind::Tree {
+            return base
+                .heights
+                .get(&id)
+                .copied()
+                .map(Some)
+                .ok_or_else(|| invalid("verified receiver base lacks a completed Tree height"));
+        }
+        Ok(Some(0))
+    }
+}
+
+pub(crate) fn capture_local_transfer_base(
+    pool: &crate::pool::LoosePool,
+    base: ObjectId,
+) -> io::Result<LocalTransferBase> {
+    let mut objects = BTreeMap::new();
+    let mut heights = HashMap::new();
+    let mut decoder = crate::pool::MetadataWalkDecoder::default();
+    walk_from_metadata_typed(
+        vec![(Kind::Commit, base)],
+        OBJECT_BUDGET,
+        |kind, id| remember_type(&mut objects, kind, id),
+        |id| pool.verify_blob(id),
+        |id, kind| pool.get_walk_metadata(id, kind, &mut decoder),
+        WalkChecks {
+            commit_tree: |_, _| Ok(()),
+            gitlink: |id| crate::git_exchange::verify_gitlink_blob(pool, id),
+        },
+        WalkEvidence::RememberHeights(&mut heights),
+    )?;
+    Ok(LocalTransferBase {
+        base,
+        objects,
+        heights,
+    })
+}
+
+pub(crate) fn local_transfer_extension(
+    pool: &crate::pool::LoosePool,
+    root: ObjectId,
+    base: &LocalTransferBase,
+) -> io::Result<BTreeMap<ObjectId, Kind>> {
+    if root == base.base {
+        return Err(invalid(
+            "incremental transfer requires a strict ancestor base",
+        ));
+    }
+    let mut extension = BTreeMap::new();
+    let mut reached_base = false;
+    let mut decoder = crate::pool::MetadataWalkDecoder::default();
+    walk_from_metadata_typed(
+        vec![(Kind::Commit, root)],
+        OBJECT_BUDGET,
+        |kind, id| remember_type(&mut extension, kind, id),
+        |id| pool.blob_envelope(id),
+        |id, kind| pool.get_walk_metadata(id, kind, &mut decoder),
+        WalkChecks {
+            commit_tree: |_, _| Ok(()),
+            gitlink: |id| crate::git_exchange::verify_gitlink_blob(pool, id),
+        },
+        WalkEvidence::Prune {
+            base,
+            reached_base: &mut reached_base,
+        },
+    )?;
+    if !reached_base {
+        return Err(invalid(
+            "incremental transfer requires a strict ancestor base",
+        ));
+    }
+    Ok(extension)
+}
+
+fn remember_type(
+    objects: &mut BTreeMap<ObjectId, Kind>,
+    kind: Kind,
+    id: ObjectId,
+) -> io::Result<()> {
+    if objects.insert(id, kind).is_some_and(|prior| prior != kind) {
+        return Err(invalid(
+            "object appears with different types in a local transfer",
+        ));
+    }
+    Ok(())
 }
 
 fn walk_from_metadata_typed(
@@ -658,9 +804,12 @@ fn walk_from_metadata_typed(
     budget: usize,
     mut visit: impl FnMut(Kind, ObjectId) -> io::Result<()>,
     mut check_blob: impl FnMut(ObjectId) -> io::Result<()>,
-    mut check_commit_tree: impl FnMut(ObjectId, ObjectId) -> io::Result<()>,
     mut metadata: impl FnMut(ObjectId, Kind) -> io::Result<MetadataObject>,
-    mut check_gitlink: impl FnMut(ObjectId) -> io::Result<()>,
+    mut checks: WalkChecks<
+        impl FnMut(ObjectId, ObjectId) -> io::Result<()>,
+        impl FnMut(ObjectId) -> io::Result<()>,
+    >,
+    mut evidence: WalkEvidence<'_>,
 ) -> io::Result<VerifiedObjects> {
     struct TreeFinish {
         after: usize,
@@ -692,11 +841,21 @@ fn walk_from_metadata_typed(
         {
             let TreeFinish { id, height, .. } = finishing.pop().expect("frame exists");
             heights.insert(id, Some(height));
+            evidence.completed_tree(id, height);
             complete_height(finishing.last_mut(), height);
         }
         let Some((kind, id, depth)) = pending.pop() else {
             break;
         };
+        if let Some(height) = evidence.covered(kind, id)? {
+            if kind == Kind::Tree {
+                if depth + height > TREE_DEPTH {
+                    return Err(invalid("tree closure exceeds depth 256"));
+                }
+                complete_height(finishing.last_mut(), height);
+            }
+            continue;
+        }
         if kind == Kind::Tree {
             if depth > TREE_DEPTH {
                 return Err(invalid("tree closure exceeds depth 256"));
@@ -730,7 +889,7 @@ fn walk_from_metadata_typed(
         }
         match metadata(id, kind).map_err(|err| with_object(err, kind, id))? {
             MetadataObject::Commit(commit) => {
-                check_commit_tree(id, commit.root)?;
+                (checks.commit_tree)(id, commit.root)?;
                 count.commits += 1;
                 if pending.len() + commit.parents.len() + 1 > budget {
                     return Err(walk_budget("verification queue exceeds budget"));
@@ -753,7 +912,7 @@ fn walk_from_metadata_typed(
                                 "Git submodule pins exceed verification budget",
                             ));
                         }
-                        check_gitlink(entry.child)
+                        (checks.gitlink)(entry.child)
                             .map_err(|error| with_object(error, Kind::Blob, entry.child))?;
                     }
                     let kind = if entry.mode == Mode::Directory {
@@ -772,6 +931,7 @@ fn walk_from_metadata_typed(
                     });
                 } else {
                     heights.insert(id, Some(0));
+                    evidence.completed_tree(id, 0);
                     complete_height(finishing.last_mut(), 0);
                 }
             }

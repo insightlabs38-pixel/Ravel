@@ -8,6 +8,9 @@ The owner controls the video merge, public releases and submission.
 H12 and H33 supplement v2.2. Work from evidence, not prompt labels.
 
 ## Qualified checkpoints
+- **Duet integration on Linux** `379dd32`: 724 passed, no failures,
+  93 dedicated ignores; 1 MiB stack, protected Project and exact thin
+  restore held. Later task cache and transfer changes have focused receipts.
 
 - **Integrated Linux checkpoint** `843ab58`: 704 passed, no failures,
   91 dedicated ignores; strict qualification, 1 MiB CLI, protected
