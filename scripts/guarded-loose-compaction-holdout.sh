@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # Disposable guarded pool with real Ravel and QOI source histories.
+# RAVEL_TEST_QUARANTINE=1 also checks safe quarantine of a superseded pack.
 set -euo pipefail
 if [[ "$#" != 8 ]]; then
     echo 'Usage: guarded-loose-compaction-holdout.sh NEW_RAVEL OLD_RAVEL SCRATCH RAVEL_GIT OLD_PIN NEW_PIN QOI_GIT QOI_PIN' >&2
@@ -42,16 +43,43 @@ echo 'leave this independent staged data untouched' >"$root/companion/loose-only
 extra=$(run companion add loose-only | jq -er '.staged[0].object')
 mapfile -t ids < <(jq -r '.staged[].object' "$root/first-stage" "$root/next-stage" "$root/companion-stage" | sort -u)
 test "${#ids[@]}" -gt 100
-run engine pack create --compact --into "$root/donor.pack" "${ids[@]}" >/dev/null
-pack=$(run engine pack attach "$root/donor.pack" | jq -er .attachment.pack)
 roots=$(run . pool audit "$root/bank" --deep --freeze-roots | jq -er .audit.frozen_root_capture.root_set)
 alloc_before=$(du -s -B1 "$root/bank/objects" | cut -f1)
-flags=()
-for id in "${ids[@]}"; do flags+=(--blob "$id"); done
-run . pool compact-loose "$root/bank" --expect-pool "$pool" --expect-root-set "$roots" --expect-pack "$pack" "${flags[@]}" >"$root/plan"
-test "$(jq -er .loose_compaction.removed_loose_files "$root/plan")" -eq 0
-run . pool compact-loose "$root/bank" --expect-pool "$pool" --expect-root-set "$roots" --expect-pack "$pack" "${flags[@]}" --apply >"$root/apply"
-test "$(jq -er .loose_compaction.removed_loose_files "$root/apply")" -eq "${#ids[@]}"
+attach() {
+    local path=$1; shift
+    run engine pack create --compact --into "$path" "$@" >/dev/null
+    run engine pack attach "$path" | jq -er .attachment.pack
+}
+compact() {
+    local pack=$1 out=$2; shift 2
+    local flags=() id
+    for id in "$@"; do flags+=(--blob "$id"); done
+    run . pool compact-loose "$root/bank" --expect-pool "$pool" --expect-root-set "$roots" --expect-pack "$pack" "${flags[@]}" >"$out.plan"
+    test "$(jq -er .loose_compaction.removed_loose_files "$out.plan")" -eq 0
+    run . pool compact-loose "$root/bank" --expect-pool "$pool" --expect-root-set "$roots" --expect-pack "$pack" "${flags[@]}" --apply >"$out"
+    test "$(jq -er .loose_compaction.removed_loose_files "$out")" -eq "$#"
+}
+printf '%s\n' null >"$root/quarantine.json"
+if [[ "${RAVEL_TEST_QUARANTINE:-0}" == 1 ]]; then
+    split=$(("${#ids[@]}" / 2))
+    pack=$(attach "$root/donor.pack" "${ids[@]:0:split}")
+    alternate=$(attach "$root/overlapping.pack" "${ids[0]}" "${ids[@]:split}")
+    compact "$pack" "$root/apply" "${ids[@]:0:split}"
+    compact "$alternate" "$root/apply-other" "${ids[@]:split}"
+    replaced=$(run engine pack repack --from "$pack" --from "$alternate" --compact | jq -er .repacking.target)
+    plan=$(run . pool quarantine-pack "$root/bank" --expect-pool "$pool" --expect-root-set "$roots" --pack "$pack" | jq -er .pack_quarantine.plan)
+    test -f "$root/bank/packs/$pack.pack"
+    test ! -e "$root/bank/pack-quarantine"
+    run . pool quarantine-pack "$root/bank" --expect-pool "$pool" --expect-root-set "$roots" --pack "$pack" --expect-plan "$plan" >"$root/quarantine.json"
+    test ! -e "$root/bank/packs/$pack.pack"
+    test -f "$root/bank/packs/$replaced.pack"
+    cmp "$root/donor.pack" "$root/bank/pack-quarantine/$pack.pack"
+    run . pool quarantine-pack "$root/bank" --expect-pool "$pool" --expect-root-set "$roots" --pack "$pack" --expect-plan "$plan" >"$root/retry.json"
+    test "$(jq -er '.pack_quarantine.registered_before | not' "$root/retry.json")" = true
+else
+    pack=$(attach "$root/donor.pack" "${ids[@]}")
+    compact "$pack" "$root/apply" "${ids[@]}"
+fi
 alloc_after=$(du -s -B1 "$root/bank/objects" | cut -f1)
 test "$alloc_before" -gt "$alloc_after"
 test -f "$root/bank/objects/${extra:0:2}/${extra:2}"
@@ -71,15 +99,26 @@ test "$(run . pool audit "$root/bank" --deep --freeze-roots | jq -er .audit.froz
 "$previous" --at "$root/project" project doctor --deep "$snapshot" >/dev/null
 run project project doctor --deep "$snapshot" >/dev/null
 run project project bundle "$snapshot" --into "$root/recovery.rav" >/dev/null
+reattached=false
+if [[ "${RAVEL_TEST_QUARANTINE:-0}" == 1 ]]; then
+    restored=$("$previous" --json --at "$root/engine" pack attach "$root/bank/pack-quarantine/$pack.pack")
+    test "$(jq -er .attachment.pack <<<"$restored")" = "$pack"
+    test "$(jq -er .attachment.new_pack <<<"$restored")" = true
+    "$previous" --at "$root/engine" verify --deep >/dev/null
+    run project project doctor --deep "$snapshot" >/dev/null
+    cmp "$root/donor.pack" "$root/bank/pack-quarantine/$pack.pack"
+    reattached=true
+fi
 mv "$root/engine" "$root/engine-offline"
 mv "$root/companion" "$root/companion-offline"
 mv "$root/bank" "$root/bank-offline"
 run offline project verify-bundle "$root/recovery.rav" --scratch "$root/offline" >/dev/null
 jq -ecn --arg older "$older" --arg newer "$newer" --arg qoi "$qoi_pin" \
   --arg early "$early" --arg late "$late" --arg companion "$video" --arg snapshot "$snapshot" \
-  --argjson before "$alloc_before" --argjson after "$alloc_after" --slurpfile apply "$root/apply" '
+  --argjson before "$alloc_before" --argjson after "$alloc_after" --argjson reattached "$reattached" --slurpfile apply "$root/apply" --slurpfile quarantine "$root/quarantine.json" '
   {git_sources:{engine_old:$older,engine_new:$newer,qoi:$qoi}, native_pins:[$early,$late,$companion],
    loose_namespace_allocated_bytes:{before:$before,after:$after},
-   compaction:$apply[0].loose_compaction, same_roots:true, two_readers_verified:true,
+   compaction:$apply[0].loose_compaction,
+   quarantine:$quarantine[0].pack_quarantine, archived_pack_compatibly_reattached:$reattached, same_roots:true, two_readers_verified:true,
    old_and_new_trees_exact:true, retained_unique_staged_data:true,
    verified_offline_snapshot:$snapshot}'

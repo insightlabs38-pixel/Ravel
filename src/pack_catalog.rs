@@ -14,6 +14,8 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+#[cfg(unix)]
+pub(crate) mod quarantine;
 mod relayout;
 pub(crate) mod staging;
 pub use relayout::{PackRelayout, PackRelayoutLimits, PackRelayoutPreview};

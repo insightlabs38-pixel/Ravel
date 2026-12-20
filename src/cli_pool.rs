@@ -48,6 +48,20 @@ pub(super) enum PoolCommand {
         #[arg(long)]
         apply: bool,
     },
+    /// Preview or quarantine one completely superseded guarded pack (Unix).
+    #[cfg(unix)]
+    QuarantinePack {
+        path: PathBuf,
+        #[arg(long)]
+        expect_pool: uuid::Uuid,
+        #[arg(long)]
+        expect_root_set: ravel::object::ObjectId,
+        #[arg(long)]
+        pack: ravel::object::ObjectId,
+        /// Apply only this exact plan. The quarantined pack is never deleted.
+        #[arg(long)]
+        expect_plan: Option<ravel::object::ObjectId>,
+    },
     /// List repository enrollments without changing any objects or refs.
     Status { path: PathBuf },
     /// Rebind the selected repository to its same relocated shared pool; never removes storage.
@@ -136,6 +150,43 @@ pub(super) enum PoolCommand {
     },
 }
 pub(super) fn run(cli: &crate::Cli, command: &PoolCommand) -> io::Result<()> {
+    #[cfg(unix)]
+    if let PoolCommand::QuarantinePack {
+        path,
+        expect_pool,
+        expect_root_set,
+        pack,
+        expect_plan,
+    } = command
+    {
+        let receipt = SharedPool::quarantine_guarded_pack(
+            path,
+            *expect_pool,
+            *expect_root_set,
+            *pack,
+            *expect_plan,
+        )?;
+        let mut out = io::stdout().lock();
+        return if cli.json {
+            writeln!(out, "{}", json!({"schema":1,"pack_quarantine":receipt}))
+        } else {
+            writeln!(out, "Exact plan: {}", receipt.plan)?;
+            if receipt.applied {
+                writeln!(
+                    out,
+                    "Pack {} retained at {}; current routes and object IDs are unchanged.",
+                    receipt.pack, receipt.archived_name
+                )
+            } else {
+                writeln!(
+                    out,
+                    "Pack {}: {} legacy locators to preserve. No files moved.",
+                    receipt.pack, receipt.moved_legacy_locators
+                )
+            }
+        };
+    }
+
     #[cfg(unix)]
     if let PoolCommand::CompactLoose {
         path,
@@ -517,7 +568,7 @@ pub(super) fn run(cli: &crate::Cli, command: &PoolCommand) -> io::Result<()> {
         }
         PoolCommand::Status { path } => SharedPool::open(path)?,
         #[cfg(unix)]
-        PoolCommand::CompactLoose { .. } => unreachable!(),
+        PoolCommand::CompactLoose { .. } | PoolCommand::QuarantinePack { .. } => unreachable!(),
         PoolCommand::Audit { .. }
         | PoolCommand::Rebind { .. }
         | PoolCommand::Checkpoint { .. }

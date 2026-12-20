@@ -31,6 +31,8 @@ use std::{
 use uuid::Uuid;
 
 pub use crate::pack_catalog::PackedInventory;
+#[cfg(unix)]
+pub use crate::pack_catalog::quarantine::PackQuarantine;
 mod checkpoint;
 #[cfg(unix)]
 mod loose_compaction;
@@ -294,6 +296,40 @@ impl SharedPool {
         } else {
             pool.audit_frozen_largest_unseen_at(limit, Some(expected_roots))
         }
+    }
+
+    /// Quarantine a fully superseded registered pack, or preview the exact
+    /// legacy remapping required to do so. Never deletes the archived copy.
+    #[cfg(unix)]
+    pub fn quarantine_guarded_pack(
+        path: &Path,
+        expected_pool: Uuid,
+        expected_roots: ObjectId,
+        pack: ObjectId,
+        expect_plan: Option<ObjectId>,
+    ) -> io::Result<PackQuarantine> {
+        let lease = maintenance::exclusive(path, expected_pool)?;
+        let pool = Self::open_with_lease(path, Some(lease.clone()))?;
+        if pool.id != expected_pool || !pool.is_maintenance_owner() {
+            return Err(invalid(
+                "guarded shared pool changed during pack quarantine opening",
+            ));
+        }
+        let verify_roots = || pool.audit_frozen_roots_at(true, expected_roots).map(|_| ());
+        verify_roots()?;
+        let root = Dir::open_ambient_dir(&pool.root, ambient_authority())?;
+        if !lease.covers_directory(&root)? {
+            return Err(invalid("guarded pool moved after its quarantine proof"));
+        }
+        crate::pack_catalog::quarantine::retire(
+            &root,
+            &pool.root,
+            expected_pool,
+            expected_roots,
+            pack,
+            expect_plan,
+            verify_roots,
+        )
     }
 
     pub(crate) fn is_maintenance_owner(&self) -> bool {

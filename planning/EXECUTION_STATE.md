@@ -8,6 +8,14 @@ The owner controls the video merge, public releases and submission.
 H12 and H33 supplement v2.2. Work from evidence, not prompt labels.
 
 ## Qualified checkpoints
+- **Integrated Linux** `88c5a06`: 759 passed, no failures, 94 dedicated
+  ignores; 1 MiB CLI, protected Project, coherent rollout, thin restore
+  and offline historical preview. GNU Windows all-feature/all-target
+  cross-check passed; not native execution.
+- **Guarded pack quarantine**: moved one wholly superseded pack into
+  a verified quarantine and updated 113 legacy locators on Ravel + QOI.
+  Active routes and roots stayed exact; the archive remains on disk.
+  [Real receipt](research/storage/GUARDED_PACK_QUARANTINE_REAL.json).
 - **Guarded duplicate compaction:** a Ravel + QOI Project retired 226
   exact duplicate loose files without changing any roots, locators or
   packs. Both native readers verified, and the Project Snapshot recovered

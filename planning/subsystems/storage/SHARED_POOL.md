@@ -388,3 +388,33 @@ trees and QOI materialized exactly, and the portable Project Snapshot
 verified after both owners and their shared pool were moved offline.
 The process-cut fixture also verified continuation between two removals.
 [Real receipt](../../research/storage/GUARDED_LOOSE_COMPACTION_REAL.json).
+
+### Quarantine a completely superseded pack
+
+On Unix, preview `ravel pool quarantine-pack PATH --expect-pool UUID
+--expect-root-set ROOT --pack PACK` in a guarded pool. Apply only the
+returned plan with `--expect-plan PLAN`. A pack with any current route
+is refused. For remaining legacy locators, the replacement is the
+earliest surviving pack containing each Blob, which need not be the
+active route. The command rechecks exact roots and pack contents under
+the exclusive lease. Published object IDs and active routes stay intact.
+
+The checked pack is linked into `pack-quarantine/` before a single
+catalog transaction changes legacy locators and records the quarantine.
+Only after that transaction and a second deep proof does Ravel remove
+the old live name. Retrying with the exact plan completes an interrupted
+move. The archived name is never deleted here, including on retries.
+It stays on the same filesystem and does **not** free the archived
+pack's blocks. This is a recoverable quarantine, not unreachable-object
+garbage collection or a backup on another device.
+An operator who wants the exact physical pack back in the live catalog
+may explicitly attach the archived file with normal `ravel pack attach`.
+
+The same Ravel + QOI Project trial quarantined an 836,745-byte pack and
+reassigned 113 legacy locators without rerouting current readers. Both
+versions verified packed-only histories and the portable offline
+Snapshot; the older compatible reader could reattach the exact archive.
+The native fixture covered five process exits, including before and
+after the catalog commit, with an earlier surviving legacy owner
+distinct from the current route.
+[Real receipt](../../research/storage/GUARDED_PACK_QUARANTINE_REAL.json).
