@@ -27,8 +27,10 @@ use std::{
 };
 use uuid::Uuid;
 
+mod borrowed;
 mod bridge;
 mod bridge_push;
+pub use borrowed::{BorrowedGitImport, import_borrowed_commit};
 mod direct_pin;
 pub use direct_pin::{GitImportOptions, import_exact_commit};
 pub type GitPinImport = GitImportOptions;

@@ -9,7 +9,7 @@ H12 and H33 supplement v2.2. Work from evidence, not prompt labels.
 
 ## Qualified checkpoints
 
-- **Integrated Linux checkpoint** `f1e7639`: 696 passed, no failures,
+- **Integrated Linux checkpoint** `b8bfc82`: 699 passed, no failures,
   91 dedicated ignores; strict qualification, 1 MiB CLI, protected
   Project, coherent rollout, exact thin restore and last-healthy recovery.
   Later features are tracked by their focused receipts, not this count.
@@ -29,7 +29,8 @@ H12 and H33 supplement v2.2. Work from evidence, not prompt labels.
 - **Windows Git export:** [native Windows 2022 at `43ffe86`](https://github.com/insightlabs38-pixel/Ravel/actions/runs/50663612649/job/156331655728)
   matched Git's literal link-file output without requiring or creating
   symlinks. Linux amd64/arm64 and macOS portability also passed at that
-  exact revision.
+  exact revision. Native Windows 2022 at `f1e7639` also passed
+  selected Gitlinks/LFS, patch budget, scratchless checking and Project edits.
 - **Wide native Project:** [QEMU + QOI over RustFS](research/exchange/S3_PACKED_QEMU_QOI_WHOLE.json)
   restored two independent owners, 328,390 objects, 6.73 GB decoded into
   2.14 GB allocated, with the original Project offline. Both exact pins

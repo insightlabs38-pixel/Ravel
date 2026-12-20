@@ -1,0 +1,28 @@
+{
+  "ordinary": {
+    "real_qoi_git_base": "ffb2d2cb74a1de60819b21b939f7209aa53e91c1",
+    "exact_borrowed_commit": "3211c38686062403ee3a0661fc98b91d5ab56a95",
+    "primary_copy_bytes": 1106,
+    "primary_copy_files": 6,
+    "donor_recovered_objects": 934,
+    "exact_output_and_git_refs": true,
+    "sources_offline": true,
+    "alternate_hint_ignored_and_unchanged": true,
+    "newer_head_not_selected": true,
+    "exact_budget_accepted_and_one_byte_less_refused": true
+  },
+  "wide": {
+    "base": "ffb2d2cb74a1de60819b21b939f7209aa53e91c1",
+    "history_git_commit": "ad6d477b2d6353a61c04a1b86216b9e8bacdc14b",
+    "exact_git_tip": "31f44183c71ee536d952b8198dff0dbf509f7475",
+    "primary_copy_bytes": 330194,
+    "donor_recovered_objects": 934,
+    "logical_wide_bytes": 75497472,
+    "sha256": "ad16fea6a9ac3d05545d6b0f36cd770b5fca94bc0db9ad413f9f44c85a4dbf1e",
+    "exact_historical_blob": true,
+    "sources_offline": true,
+    "opted_in_exact_large_budget": true,
+    "one_byte_below_left_no_output": true,
+    "independent_reverse_strict_fsck": true
+  }
+}

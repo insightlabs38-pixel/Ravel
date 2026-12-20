@@ -380,6 +380,26 @@ enum ExchangeCommand {
 
 #[derive(Subcommand)]
 enum GitCommand {
+    /// Import an exact Commit from a shared Git clone using an explicit independent local donor.
+    ImportBorrowed {
+        source: PathBuf,
+        #[arg(long)]
+        from_commit: String,
+        #[arg(long)]
+        donor: PathBuf,
+        #[arg(long)]
+        into: PathBuf,
+        /// Materialize the exact result as an ordinary native working tree.
+        #[arg(long)]
+        checkout: bool,
+        /// Maximum stored bytes copied from the clone's own object database.
+        #[arg(long, default_value_t = 512 << 20)]
+        primary_copy_budget: u64,
+        /// Admit trusted local Git streaming of oversized selected Blobs.
+        #[arg(long)]
+        large_blob_budget: Option<u64>,
+    },
+
     /// Import complete local SHA-1 or SHA-256 history into a new native repository.
     Import {
         source: PathBuf,
@@ -1917,6 +1937,41 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
     use ravel::git_exchange;
     let mut out = io::stdout().lock();
     match command {
+        GitCommand::ImportBorrowed {
+            source,
+            from_commit,
+            donor,
+            into,
+            checkout,
+            primary_copy_budget,
+            large_blob_budget,
+        } => {
+            let result = git_exchange::import_borrowed_commit(
+                source,
+                donor,
+                into,
+                from_commit,
+                *primary_copy_budget,
+                git_exchange::GitImportOptions {
+                    checkout: *checkout,
+                    preserve_signed: true,
+                    preserve_gitlinks: true,
+                    preserve_encoding: true,
+                    large_blob_budget: *large_blob_budget,
+                    compact_blobs: true,
+                    ..Default::default()
+                },
+            )?;
+            if cli.json {
+                writeln!(out, "{}", json!({"schema":1,"borrowed_git_import":result}))
+            } else {
+                writeln!(
+                    out,
+                    "Imported {} from a checked independent donor; {} primary bytes copied.",
+                    result.exact_git_commit, result.primary_bytes
+                )
+            }
+        }
         GitCommand::Import {
             source,
             into,

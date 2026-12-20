@@ -1155,3 +1155,27 @@ A [ripgrep-derived local donor](../../research/exchange/GIT_BOUND_LFS_RIPGREP.js
 restored a 72 MiB asset after the superproject went offline, while decoding
 1,520 bytes of Git donor data. Its identical sibling remained a pointer,
 and an LFS budget one byte short left no output directory.
+
+### Import an exact Commit from a shared clone
+
+```sh
+ravel git import-borrowed SHARED_CLONE --from-commit FULL_GIT_OID \
+  --donor COMPLETE_LOCAL_DONOR --into NEW_RAVEL_REPOSITORY
+```
+
+A [shared Git clone](https://git-scm.com/docs/gitrepository-layout#Documentation/gitrepository-layout.txt-objectsinfoalternates)
+can contain its own new Commit while borrowing older objects. Ravel
+copies only ordinary records from the clone's primary object directory
+into an isolated bare view. It does not follow the alternates file or
+read the clone's advertised HEAD. The explicitly supplied independent
+donor can fill missing objects by exact ID; it is not a source of refs.
+Use `--primary-copy-budget` for stored bytes in the temporary primary view
+and `--large-blob-budget` to admit wide selected objects. Neither enables
+network fetches, alternate chains, or HTTP alternates.
+
+The [QOI trials](../../research/exchange/GIT_BORROWED_QOI_ROUNDTRIP.json)
+recovered 934 exact donor objects. The narrow case copied 1,106 primary
+bytes and refused one byte less. The wide case recovered an exact 72 MiB
+historical Blob after both original owners went offline and reverse
+export passed strict Git fsck. Synthetic SHA-1 and SHA-256 fixtures also
+retain the exact pinned Commit with an ignored, stale alternate hint.

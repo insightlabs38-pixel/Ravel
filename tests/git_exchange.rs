@@ -5830,3 +5830,119 @@ fn bound_gitlink_hydrates_only_the_explicit_duplicate_lfs_path() {
     assert!(!empty_store.exists());
     assert_eq!(git(&component, &["rev-parse", "HEAD"]), pin);
 }
+
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[test]
+fn borrowed_git_clones_import_unique_and_donor_objects_without_using_the_hint() {
+    if !external_git() {
+        return;
+    }
+    let family = tempfile::tempdir().unwrap();
+    for algorithm in ["sha1", "sha256"] {
+        let root = family.path().join(algorithm);
+        fs::create_dir(&root).unwrap();
+        let donor = source_with_algorithm(&root, "approved-independent", algorithm);
+        let old = git(&donor, &["rev-parse", "HEAD"]);
+        let shared = root.join("borrowed");
+        git(
+            &root,
+            &[
+                "clone",
+                "--shared",
+                donor.to_str().unwrap(),
+                shared.to_str().unwrap(),
+            ],
+        );
+        fs::write(
+            shared.join("new"),
+            b"only the borrowed clone owns this Blob",
+        )
+        .unwrap();
+        git(&shared, &["add", "new"]);
+        git(&shared, &["commit", "-m", "unique borrowed clone history"]);
+        let expected = git(&shared, &["rev-parse", "HEAD"]);
+        let output = root.join("native");
+        let marker = shared.join(".git/objects/info/alternates");
+        assert!(marker.is_file());
+        let obsolete = root.join("not-used-as-a-donor");
+        let literal = format!("{}\n", obsolete.display());
+        fs::write(&marker, &literal).unwrap();
+        let attempt = |budget: &str| {
+            Command::new(env!("CARGO_BIN_EXE_ravel"))
+                .arg("--at")
+                .arg(&root)
+                .arg("--json")
+                .args([
+                    "git",
+                    "import-borrowed",
+                    shared.to_str().unwrap(),
+                    "--from-commit",
+                    &expected,
+                    "--donor",
+                    donor.to_str().unwrap(),
+                    "--into",
+                    output.to_str().unwrap(),
+                    "--primary-copy-budget",
+                    budget,
+                    "--checkout",
+                ])
+                .output()
+                .unwrap()
+        };
+        assert!(!attempt("1").status.success() && !output.exists());
+        let okay = attempt("1048576");
+        assert!(okay.status.success(), "{okay:?}");
+        let report: serde_json::Value = serde_json::from_slice(&okay.stdout).unwrap();
+        assert!(
+            report["borrowed_git_import"]["primary_bytes"]
+                .as_u64()
+                .unwrap()
+                < 1 << 20
+        );
+        assert!(
+            report["borrowed_git_import"]["translated"]["locally_recovered_objects"]
+                .as_u64()
+                .unwrap()
+                > 0
+        );
+        assert_eq!(
+            report["borrowed_git_import"]["translated"]["algorithm"],
+            algorithm
+        );
+        assert_eq!(fs::read_to_string(&marker).unwrap(), literal);
+        assert_eq!(report["borrowed_git_import"]["exact_git_commit"], expected);
+        fs::rename(&shared, root.join("borrowed-unavailable")).unwrap();
+        fs::rename(&donor, root.join("approved-unavailable")).unwrap();
+        assert_eq!(
+            fs::read(output.join("new")).unwrap(),
+            b"only the borrowed clone owns this Blob"
+        );
+        assert_eq!(
+            fs::read(output.join("nested/core")).unwrap(),
+            b"original text\n"
+        );
+        assert_eq!(
+            cli(&output, &["git", "map", &expected])["native"],
+            cli(&output, &["show", "@"])["id"]
+        );
+        assert!(
+            cli(&output, &["git", "map", &old])["native"]
+                .as_str()
+                .is_some()
+        );
+        let back = root.join("git-restored");
+        cli(
+            &output,
+            &[
+                "git",
+                "export",
+                "--into",
+                back.to_str().unwrap(),
+                "--algorithm",
+                algorithm,
+            ],
+        );
+        assert_eq!(git(&back, &["rev-parse", "refs/heads/main"]), expected);
+        git(&back, &["fsck", "--strict"]);
+    }
+}
