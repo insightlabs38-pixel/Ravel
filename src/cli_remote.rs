@@ -59,6 +59,9 @@ pub(super) enum RemoteCommand {
         branch: BranchName,
         #[arg(long)]
         expect: Option<ObjectId>,
+        /// Admit this many decoded filesystem transfer bytes instead of 2 GiB.
+        #[arg(long)]
+        byte_budget: Option<u64>,
     },
     /// Receive into a new inactive tracking branch without editing files.
     Fetch {
@@ -72,6 +75,9 @@ pub(super) enum RemoteCommand {
         /// Refuse if the named ref no longer points to this exact Commit.
         #[arg(long)]
         expect_head: Option<ObjectId>,
+        /// Admit this many decoded filesystem transfer bytes instead of 2 GiB.
+        #[arg(long)]
+        byte_budget: Option<u64>,
     },
     /// Restore and verify a working clone into a fresh location.
     Clone {
@@ -87,7 +93,7 @@ pub(super) enum RemoteCommand {
         #[arg(long)]
         packed: bool,
         /// Admit this many decoded local transfer bytes instead of the usual 2 GiB.
-        #[arg(long, requires = "packed")]
+        #[arg(long)]
         byte_budget: Option<u64>,
         /// Verify and publish repository history without materializing working files.
         #[arg(long, requires = "packed")]
@@ -117,6 +123,9 @@ pub(super) enum RemoteCommand {
         /// Refuse before fetching or changing the worktree if this ref advanced.
         #[arg(long)]
         expect_head: Option<ObjectId>,
+        /// Admit this many decoded filesystem transfer bytes instead of 2 GiB.
+        #[arg(long)]
+        byte_budget: Option<u64>,
     },
 }
 fn named_head(branch: &BranchName, head: Option<ObjectId>) -> serde_json::Value {
@@ -420,8 +429,9 @@ pub(super) fn run(cli: &crate::Cli, c: &RemoteCommand) -> io::Result<()> {
             from,
             branch,
             expect,
+            byte_budget,
         } => {
-            json!({"schema":1,"transfer":LocalRemote::open(path)?.push(&crate::repository_at(cli)?,from,branch,*expect)?})
+            json!({"schema":1,"transfer":LocalRemote::open(path)?.push_with_budget(&crate::repository_at(cli)?,from,branch,*expect,*byte_budget)?})
         }
         RemoteCommand::Fetch {
             path,
@@ -429,8 +439,9 @@ pub(super) fn run(cli: &crate::Cli, c: &RemoteCommand) -> io::Result<()> {
             into,
             base,
             expect_head,
+            byte_budget,
         } => {
-            json!({"schema":1,"transfer":LocalRemote::open(path)?.fetch_at(branch,&crate::repository_at(cli)?,into,*base,*expect_head)?})
+            json!({"schema":1,"transfer":LocalRemote::open(path)?.fetch_at_with_budget(branch,&crate::repository_at(cli)?,into,*base,*expect_head,*byte_budget)?})
         }
         RemoteCommand::Clone {
             path,
@@ -467,7 +478,7 @@ pub(super) fn run(cli: &crate::Cli, c: &RemoteCommand) -> io::Result<()> {
                 }
                 reply
             } else {
-                json!({"schema":1,"transfer":remote.clone_to_at(branch,*expect_head,into)?})
+                json!({"schema":1,"transfer":remote.clone_to_at_with_budget(branch,*expect_head,into,*byte_budget)?})
             }
         }
         RemoteCommand::ExportPaths {
@@ -483,14 +494,15 @@ pub(super) fn run(cli: &crate::Cli, c: &RemoteCommand) -> io::Result<()> {
             path,
             branch,
             expect_head,
+            byte_budget,
         } => {
             #[cfg(any(unix, windows))]
             {
-                json!({"schema":1,"commit":LocalRemote::open(path)?.pull_fast_forward_at(branch,&crate::repository_at(cli)?,*expect_head)?.to_string()})
+                json!({"schema":1,"commit":LocalRemote::open(path)?.pull_fast_forward_at_with_budget(branch,&crate::repository_at(cli)?,*expect_head,*byte_budget)?.to_string()})
             }
             #[cfg(not(any(unix, windows)))]
             {
-                let _ = (path, branch, expect_head);
+                let _ = (path, branch, expect_head, byte_budget);
                 return Err(io::Error::new(
                     io::ErrorKind::Unsupported,
                     "fast-forward worktree pull is not qualified on this platform",

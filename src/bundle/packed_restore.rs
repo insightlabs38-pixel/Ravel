@@ -179,6 +179,7 @@ pub(crate) fn copy_and_publish_private_packed_clone_with_policy(
             &records,
             &mut total,
             super::PrivateRecordScope::Metadata,
+            None,
         )?;
     }
     let reused_blob_pack = reusable.is_some();

@@ -201,7 +201,18 @@ impl LocalRemote {
         branch: &BranchName,
         expected: Option<ObjectId>,
     ) -> io::Result<BundleReceipt> {
-        self.push_with(source, revision, branch, expected, || {})
+        self.push_with_budget(source, revision, branch, expected, None)
+    }
+
+    pub fn push_with_budget(
+        &self,
+        source: &Repository,
+        revision: &Revision,
+        branch: &BranchName,
+        expected: Option<ObjectId>,
+        budget: Option<u64>,
+    ) -> io::Result<BundleReceipt> {
+        self.push_with(source, revision, branch, expected, budget, || {})
     }
 
     fn push_with(
@@ -210,6 +221,7 @@ impl LocalRemote {
         revision: &Revision,
         branch: &BranchName,
         expected: Option<ObjectId>,
+        budget: Option<u64>,
         before_publish: impl FnOnce(),
     ) -> io::Result<BundleReceipt> {
         if source.info().root == self.store.info().root {
@@ -229,7 +241,8 @@ impl LocalRemote {
                 payload_bytes: 0,
             });
         }
-        let receipt = bundle::copy_local_objects(source, &self.store, head, expected)?;
+        let receipt =
+            bundle::copy_local_objects_budgeted(source, &self.store, head, expected, budget)?;
         before_publish();
         bundle::publish(&self.store, branch, expected, head)?;
         Ok(receipt)
@@ -252,6 +265,18 @@ impl LocalRemote {
         base: Option<ObjectId>,
         expected: Option<ObjectId>,
     ) -> io::Result<BundleReceipt> {
+        self.fetch_at_with_budget(branch, destination, into, base, expected, None)
+    }
+
+    pub fn fetch_at_with_budget(
+        &self,
+        branch: &BranchName,
+        destination: &Repository,
+        into: &BranchName,
+        base: Option<ObjectId>,
+        expected: Option<ObjectId>,
+        budget: Option<u64>,
+    ) -> io::Result<BundleReceipt> {
         if destination.info().root == self.store.info().root {
             return Err(invalid("remote store cannot fetch to itself"));
         }
@@ -260,7 +285,8 @@ impl LocalRemote {
         if destination.current_branch()? == *into || destination.read_branch(into)?.is_some() {
             return Err(invalid("fetch requires a new inactive branch"));
         }
-        let receipt = bundle::copy_local_objects(&self.store, destination, remote, base)?;
+        let receipt =
+            bundle::copy_local_objects_budgeted(&self.store, destination, remote, base, budget)?;
         bundle::publish_tracking(destination, into, remote)?;
         Ok(receipt)
     }
@@ -313,7 +339,17 @@ impl LocalRemote {
         expected: Option<ObjectId>,
         into: &Path,
     ) -> io::Result<BundleReceipt> {
-        self.clone_with(branch, expected, into, || {}, || {})
+        self.clone_to_at_with_budget(branch, expected, into, None)
+    }
+
+    pub fn clone_to_at_with_budget(
+        &self,
+        branch: &BranchName,
+        expected: Option<ObjectId>,
+        into: &Path,
+        budget: Option<u64>,
+    ) -> io::Result<BundleReceipt> {
+        self.clone_with(branch, expected, into, budget, || {}, || {})
     }
 
     /// Construct an independent packed working clone; no source pool or ref
@@ -418,6 +454,7 @@ impl LocalRemote {
         branch: &BranchName,
         expected: Option<ObjectId>,
         into: &Path,
+        budget: Option<u64>,
         before_ref: impl FnOnce(),
         before_visible: impl FnOnce(),
     ) -> io::Result<BundleReceipt> {
@@ -428,10 +465,11 @@ impl LocalRemote {
         fs::create_dir(&native)?;
         let mut receipt = None;
         let repo = Repository::initialize_restored(&native, uuid::Uuid::new_v4(), |repo| {
-            receipt = Some(bundle::copy_provisional_clone_objects(
+            receipt = Some(bundle::copy_provisional_clone_objects_budgeted(
                 &self.store,
                 repo,
                 tip,
+                budget,
             )?);
             before_ref();
             bundle::publish(repo, &"main".parse().map_err(io::Error::other)?, None, tip)
@@ -455,6 +493,17 @@ impl LocalRemote {
         destination: &Repository,
         expected: Option<ObjectId>,
     ) -> io::Result<ObjectId> {
+        self.pull_fast_forward_at_with_budget(branch, destination, expected, None)
+    }
+
+    #[cfg(any(unix, windows))]
+    pub fn pull_fast_forward_at_with_budget(
+        &self,
+        branch: &BranchName,
+        destination: &Repository,
+        expected: Option<ObjectId>,
+        budget: Option<u64>,
+    ) -> io::Result<ObjectId> {
         let tip = self.tip(branch)?;
         require_remote_commit(tip, expected)?;
         let active = destination.current_branch()?;
@@ -462,7 +511,7 @@ impl LocalRemote {
         if base == Some(tip) {
             return Ok(tip);
         }
-        bundle::copy_local_objects(&self.store, destination, tip, base)?;
+        bundle::copy_local_objects_budgeted(&self.store, destination, tip, base, budget)?;
         // Use the original base as the CAS bound, rather than recomputing a
         // fresh merge that might absorb a competing local change.
         let operation = destination.record_advance_intent(&active, base, tip)?;
@@ -1319,6 +1368,7 @@ mod transfer_interruption_tests {
                 &Revision::Current,
                 &"main".parse().unwrap(),
                 Some(base),
+                None,
                 || {
                     std::process::exit(85);
                 },
@@ -1396,6 +1446,7 @@ mod transfer_interruption_tests {
                 &Revision::Commit(intended),
                 &main,
                 Some(before),
+                None,
                 || bundle::publish(&remote.store, &main, Some(before), winner).unwrap(),
             )
             .unwrap_err();
@@ -1404,6 +1455,106 @@ mod transfer_interruption_tests {
         assert_eq!(remote.store.read_branch(&other).unwrap(), Some(winner));
         assert_eq!(repo.read_branch(&main).unwrap(), Some(winner));
     }
+    #[test]
+    #[cfg(any(unix, windows))]
+    fn explicit_local_budgets_bound_push_fetch_clone_and_pull_publication() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("source");
+        fs::create_dir(&root).unwrap();
+        let source = Repository::initialize(&root).unwrap();
+        let base = commit(&source, "base.txt", b"original");
+        let remote = LocalRemote::initialize(&t.path().join("remote")).unwrap();
+        let main = "main".parse().unwrap();
+        let start = remote
+            .push(&source, &Revision::Commit(base), &main, None)
+            .unwrap();
+        let working_path = t.path().join("working");
+        remote
+            .clone_to_at_with_budget(&main, Some(base), &working_path, Some(start.payload_bytes))
+            .unwrap();
+        let working = Repository::open(&working_path).unwrap();
+        let target = commit(&source, "next.txt", &vec![b'B'; 128 << 10]);
+        let at_target = Revision::Commit(target);
+
+        assert!(
+            remote
+                .push_with_budget(&source, &at_target, &main, Some(base), Some(1))
+                .is_err()
+        );
+        assert_eq!(remote.head(&main).unwrap(), Some(base));
+        let pushed = remote
+            .push_with_budget(&source, &at_target, &main, Some(base), Some(1 << 20))
+            .unwrap();
+        let decoded = pushed.payload_bytes;
+        assert!(decoded >= 128 << 10);
+        assert_eq!(remote.head(&main).unwrap(), Some(target));
+        let incoming = "incoming".parse().unwrap();
+        assert!(
+            remote
+                .fetch_at_with_budget(
+                    &main,
+                    &working,
+                    &incoming,
+                    Some(base),
+                    Some(target),
+                    Some(decoded - 1)
+                )
+                .is_err()
+        );
+        assert!(working.read_branch(&incoming).unwrap().is_none());
+        let pulled = remote
+            .fetch_at_with_budget(
+                &main,
+                &working,
+                &incoming,
+                Some(base),
+                Some(target),
+                Some(decoded),
+            )
+            .unwrap();
+        assert_eq!(pulled.payload_bytes, decoded);
+        assert_eq!(working.read_branch(&incoming).unwrap(), Some(target));
+        assert_eq!(working.read_branch(&main).unwrap(), Some(base));
+        assert!(!working_path.join("next.txt").exists());
+
+        assert!(
+            remote
+                .pull_fast_forward_at_with_budget(&main, &working, Some(target), Some(decoded - 1))
+                .is_err()
+        );
+        assert_eq!(working.read_branch(&main).unwrap(), Some(base));
+        assert!(!working_path.join("next.txt").exists());
+        assert_eq!(
+            remote
+                .pull_fast_forward_at_with_budget(&main, &working, Some(target), Some(decoded))
+                .unwrap(),
+            target
+        );
+        assert_eq!(
+            fs::read(working_path.join("next.txt")).unwrap(),
+            vec![b'B'; 128 << 10]
+        );
+
+        let fresh = t.path().join("fresh");
+        assert!(
+            remote
+                .clone_to_at_with_budget(&main, Some(target), &fresh, Some(decoded - 1))
+                .is_err()
+        );
+        assert!(!fresh.exists());
+        remote
+            .clone_to_at_with_budget(&main, Some(target), &fresh, Some(1 << 20))
+            .unwrap();
+        assert_eq!(
+            Repository::open(&fresh)
+                .unwrap()
+                .read_branch(&main)
+                .unwrap(),
+            Some(target)
+        );
+        Repository::open(&fresh).unwrap().verify(true).unwrap();
+    }
+
     #[test]
     fn local_clone_child() {
         let Some(remote) = std::env::var_os("RAVEL_LOCAL_CLONE_CUT_REMOTE") else {
@@ -1416,6 +1567,7 @@ mod transfer_interruption_tests {
                 &"main".parse().unwrap(),
                 None,
                 Path::new(&into),
+                None,
                 || {
                     if std::env::var_os("RAVEL_LOCAL_FINAL_CLONE_CUT").is_none() {
                         std::process::exit(86);
@@ -1554,6 +1706,7 @@ mod transfer_interruption_tests {
                 &branch,
                 None,
                 &output,
+                None,
                 || {},
                 || {
                     assert!(!output.exists());

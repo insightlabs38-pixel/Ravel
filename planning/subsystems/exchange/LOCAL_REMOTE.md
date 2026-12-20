@@ -176,3 +176,21 @@ The common base, remote and local refs, and a dirty local file matched;
 the client did not acquire the remote Commit during comparison.
 [Exact receipt](../../qualification/LOCAL_REMOTE_COMPARE_PROOF.json).
 Reproduce with `python3 scripts/local-remote-compare-dogfood.py RAVEL RAVEL_GIT EXT4_SCRATCH`.
+
+### Larger native filesystem transfers
+
+`push`, `fetch`, `pull`, and ordinary `clone` accept
+`--byte-budget BYTES`. They retain the 2 GiB decoded default. Clone charges
+the full selected history; an incremental transfer charges the exact
+object inventory beyond the verified base, including data already copied
+by an interrupted attempt. The limit does not change S3 or archive wire
+formats. A refusal leaves refs and working files untouched, although
+already verified immutable objects may remain in an existing pool.
+
+A [real QOI history with two controlled large files](../../research/exchange/STANDALONE_FILESYSTEM_WIDE_BUDGET.json)
+needed 2,164,261,576 decoded delta bytes. An explicit 3 GiB budget admitted
+the guarded push, tracking-only fetch, pull, and full ordinary clone.
+The original native source was offline for receive. Both materialized
+copies matched the expected bytes, and independent deep checks passed.
+Lower-budget controls published nothing. Reproduce with
+`scripts/filesystem-repository-wide-holdout.sh`.

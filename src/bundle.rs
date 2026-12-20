@@ -304,7 +304,18 @@ pub(crate) fn copy_local_objects(
     root: ObjectId,
     base: Option<ObjectId>,
 ) -> io::Result<BundleReceipt> {
-    copy_local_objects_with(source, into, root, base, false)
+    copy_local_objects_budgeted(source, into, root, base, None)
+}
+
+/// Standalone filesystem transfers may explicitly override the decoded budget.
+pub(crate) fn copy_local_objects_budgeted(
+    source: &Repository,
+    into: &Repository,
+    root: ObjectId,
+    base: Option<ObjectId>,
+    budget: Option<u64>,
+) -> io::Result<BundleReceipt> {
+    copy_local_objects_with(source, into, root, base, false, budget)
 }
 
 /// Only while initializing an independently provisioned private clone pool.
@@ -313,7 +324,16 @@ pub(crate) fn copy_provisional_clone_objects(
     into: &Repository,
     root: ObjectId,
 ) -> io::Result<BundleReceipt> {
-    copy_local_objects_with(source, into, root, None, true)
+    copy_provisional_clone_objects_budgeted(source, into, root, None)
+}
+
+pub(crate) fn copy_provisional_clone_objects_budgeted(
+    source: &Repository,
+    into: &Repository,
+    root: ObjectId,
+    budget: Option<u64>,
+) -> io::Result<BundleReceipt> {
+    copy_local_objects_with(source, into, root, None, true, budget)
 }
 
 fn copy_local_objects_with(
@@ -322,6 +342,7 @@ fn copy_local_objects_with(
     root: ObjectId,
     base: Option<ObjectId>,
     provisional_clone: bool,
+    budget: Option<u64>,
 ) -> io::Result<BundleReceipt> {
     let mut needed = if base.is_none() {
         closure_for_full_emission(source, &[root])?
@@ -349,13 +370,20 @@ fn copy_local_objects_with(
     }
     let mut total = 0;
     if provisional_clone {
-        copy_private_pool_records(source.pool(), into.pool(), &needed, &mut total)?;
+        copy_private_pool_records_scoped(
+            source.pool(),
+            into.pool(),
+            &needed,
+            &mut total,
+            PrivateRecordScope::All,
+            budget,
+        )?;
     } else {
         copy_local_records(
             source.pool(),
             &mut into.pool().record_population(),
             needed.iter(),
-            |n| add_budget(&mut total, n),
+            |n| add_local_transfer_budget(&mut total, n, budget),
         )?;
     }
     let mut received = closure(into, root)?;
@@ -405,7 +433,7 @@ pub(crate) fn copy_private_pool_records(
     records: &BTreeMap<ObjectId, Kind>,
     total: &mut u64,
 ) -> io::Result<()> {
-    copy_private_pool_records_scoped(source, into, records, total, PrivateRecordScope::All)
+    copy_private_pool_records_scoped(source, into, records, total, PrivateRecordScope::All, None)
 }
 
 #[derive(Clone, Copy)]
@@ -426,6 +454,7 @@ fn copy_private_pool_records_scoped(
     records: &BTreeMap<ObjectId, Kind>,
     total: &mut u64,
     scope: PrivateRecordScope,
+    budget: Option<u64>,
 ) -> io::Result<()> {
     if records.is_empty() || records.len() > MAX_COUNT {
         return Err(invalid("private transfer object count exceeds bounds"));
@@ -451,13 +480,13 @@ fn copy_private_pool_records_scoped(
                 source,
                 population,
                 records.iter().filter(|(_, kind)| scope.includes(**kind)),
-                |n| add_budget(&mut charged, n),
+                |n| add_local_transfer_budget(&mut charged, n, budget),
             )
         })?;
         *total = charged;
         return Ok(());
     }
-    *total = populate_private_clone(source, into, records, workers, *total, scope)?;
+    *total = populate_private_clone(source, into, records, workers, *total, scope, budget)?;
     Ok(())
 }
 
@@ -468,6 +497,7 @@ fn populate_private_clone(
     workers: usize,
     already: u64,
     scope: PrivateRecordScope,
+    budget: Option<u64>,
 ) -> io::Result<u64> {
     use std::ops::Bound::{Excluded, Included, Unbounded};
     let total = AtomicU64::new(already);
@@ -497,10 +527,11 @@ fn populate_private_clone(
                 |n| {
                     total
                         .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |old| {
-                            old.checked_add(n).filter(|size| *size <= MAX_BYTES)
+                            old.checked_add(n)
+                                .filter(|size| *size <= budget.unwrap_or(MAX_BYTES))
                         })
                         .map(|_| ())
-                        .map_err(|_| invalid("bundle payload exceeds 2 GiB budget"))
+                        .map_err(|_| invalid(local_transfer_budget_message(budget)))
                 },
             )
         })
@@ -981,6 +1012,25 @@ fn read<const N: usize>(reader: &mut impl Read) -> io::Result<[u8; N]> {
     reader.read_exact(&mut bytes)?;
     Ok(bytes)
 }
+fn local_transfer_budget_message(budget: Option<u64>) -> &'static str {
+    if budget.is_some() {
+        "filesystem repository transfer exceeds the decoded byte budget"
+    } else {
+        "bundle payload exceeds 2 GiB budget"
+    }
+}
+
+fn add_local_transfer_budget(total: &mut u64, bytes: u64, budget: Option<u64>) -> io::Result<()> {
+    let next = total
+        .checked_add(bytes)
+        .ok_or_else(|| invalid("local transfer byte count overflow"))?;
+    if next > budget.unwrap_or(MAX_BYTES) {
+        return Err(invalid(local_transfer_budget_message(budget)));
+    }
+    *total = next;
+    Ok(())
+}
+
 pub(crate) fn add_budget(total: &mut u64, bytes: u64) -> io::Result<()> {
     *total = total
         .checked_add(bytes)
@@ -1496,7 +1546,8 @@ mod parallel_clone_tests {
                 &needed,
                 4,
                 0,
-                PrivateRecordScope::All
+                PrivateRecordScope::All,
+                Some(expected),
             )
             .unwrap(),
             expected
@@ -1517,6 +1568,18 @@ mod parallel_clone_tests {
             }
         }
 
+        let over_budget = populate_private_clone(
+            source.pool(),
+            incomplete.pool(),
+            &needed,
+            4,
+            0,
+            PrivateRecordScope::All,
+            Some(expected - 1),
+        )
+        .unwrap_err();
+        assert!(over_budget.to_string().contains("decoded byte budget"));
+
         let broken = last_blob.unwrap().to_string();
         let payload = from
             .join(".ravel/pool/objects")
@@ -1530,7 +1593,8 @@ mod parallel_clone_tests {
                 &needed,
                 4,
                 0,
-                PrivateRecordScope::All
+                PrivateRecordScope::All,
+                None,
             )
             .is_err()
         );
