@@ -392,13 +392,14 @@ enum ExchangeCommand {
 
 #[derive(Subcommand)]
 enum GitCommand {
-    /// Import an exact Commit from a shared Git clone using an explicit independent local donor.
+    /// Import an exact Commit from a shared Git clone using only approved local donors.
     ImportBorrowed {
         source: PathBuf,
         #[arg(long)]
         from_commit: String,
-        #[arg(long)]
-        donor: PathBuf,
+        /// An approved independent local object store; repeat for multiple donors.
+        #[arg(long, required = true)]
+        donor: Vec<PathBuf>,
         #[arg(long)]
         into: PathBuf,
         /// Materialize the exact result as an ordinary native working tree.
@@ -407,7 +408,7 @@ enum GitCommand {
         /// Maximum stored bytes copied from the clone's own object database.
         #[arg(long, default_value_t = 512 << 20)]
         primary_copy_budget: u64,
-        /// Independently bound decoded Git object bytes from both local stores.
+        /// Independently bound decoded Git object bytes across the local stores.
         #[arg(long)]
         decoded_byte_budget: Option<u64>,
         /// Admit trusted local Git streaming of oversized selected Blobs.
@@ -589,9 +590,9 @@ enum GitCommand {
         /// Verify one exact Git Commit independent of current refs.
         #[arg(long, conflicts_with_all = ["branch", "ref_set", "reftable", "local_partial"])]
         from_commit: Option<String>,
-        /// Use this explicit independent local donor for a shared clone.
+        /// Use this explicit independent local donor for a shared clone (repeatable).
         #[arg(long, requires = "from_commit", conflicts_with_all = ["linked_common", "missing_from"])]
-        borrowed_donor: Option<PathBuf>,
+        borrowed_donor: Vec<PathBuf>,
         /// Bound stored primary data copied from the shared clone.
         #[arg(long, requires = "borrowed_donor")]
         primary_copy_budget: Option<u64>,
@@ -1990,9 +1991,10 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
             decoded_byte_budget,
             large_blob_budget,
         } => {
-            let result = git_exchange::import_borrowed_commit(
+            let donors: Vec<_> = donor.iter().map(PathBuf::as_path).collect();
+            let result = git_exchange::import_borrowed_from_donors(
                 source,
-                donor,
+                &donors,
                 into,
                 from_commit,
                 *primary_copy_budget,
@@ -2012,7 +2014,7 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
             } else {
                 writeln!(
                     out,
-                    "Imported {} from a checked independent donor; {} primary bytes copied.",
+                    "Imported {} with approved local donors; {} primary bytes copied.",
                     result.exact_git_commit, result.primary_bytes
                 )
             }
@@ -2373,7 +2375,8 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
             large_blob_budget,
         } => {
             let donors: Vec<_> = missing_from.iter().map(PathBuf::as_path).collect();
-            let input = if let Some(donor) = borrowed_donor {
+            let borrowed: Vec<_> = borrowed_donor.iter().map(PathBuf::as_path).collect();
+            let input = if !borrowed.is_empty() {
                 let commit = from_commit.as_deref().ok_or_else(|| {
                     io::Error::new(
                         io::ErrorKind::InvalidInput,
@@ -2382,7 +2385,7 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
                 })?;
                 git_exchange::GitCheckInput::Borrowed {
                     commit,
-                    donor,
+                    donors: &borrowed,
                     primary_copy_budget: primary_copy_budget.unwrap_or(512 << 20),
                 }
             } else if let Some(manifest) = ref_set {

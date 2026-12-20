@@ -5975,3 +5975,120 @@ fn borrowed_git_clones_import_unique_and_donor_objects_without_using_the_hint() 
         git(&back, &["fsck", "--strict"]);
     }
 }
+
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[test]
+fn shared_clone_can_restore_from_two_independently_insufficient_git_stores() {
+    if !external_git() {
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path();
+    let first = source_with_algorithm(root, "history-owner", "sha1");
+    let exact_blob = git(&first, &["rev-parse", "HEAD:nested/core"]);
+    let shared = root.join("borrowed");
+    git(
+        root,
+        &[
+            "clone",
+            "--shared",
+            first.to_str().unwrap(),
+            shared.to_str().unwrap(),
+        ],
+    );
+    fs::write(shared.join("unique"), b"from borrowing repository").unwrap();
+    git(&shared, &["add", "unique"]);
+    git(&shared, &["commit", "-m", "only local successor"]);
+    let expected = git(&shared, &["rev-parse", "HEAD"]);
+
+    let second = root.join("body-owner");
+    git(
+        root,
+        &[
+            "init",
+            "--bare",
+            "--object-format=sha1",
+            second.to_str().unwrap(),
+        ],
+    );
+    let relative = format!("{}/{}", &exact_blob[..2], &exact_blob[2..]);
+    let source = first.join(".git/objects").join(&relative);
+    let target = second.join("objects").join(relative);
+    fs::create_dir_all(target.parent().unwrap()).unwrap();
+    fs::rename(source, &target).unwrap();
+    let original_marker = shared.join(".git/objects/info/alternates");
+    fs::write(&original_marker, "not-approved-and-never-read\n").unwrap();
+
+    let into = root.join("independent");
+    let run = |donors: &[&Path]| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_ravel"));
+        cmd.arg("--json")
+            .args(["git", "import-borrowed"])
+            .arg(&shared)
+            .args(["--from-commit", &expected, "--checkout", "--into"])
+            .arg(&into);
+        for donor in donors {
+            cmd.arg("--donor").arg(donor);
+        }
+        cmd.output().unwrap()
+    };
+    for wrong in [
+        &[first.as_path()][..],
+        &[second.as_path()][..],
+        &[first.as_path(), first.as_path()][..],
+    ] {
+        assert!(!run(wrong).status.success());
+        assert!(!into.exists());
+    }
+    let result = run(&[&second, &first]);
+    assert!(result.status.success(), "{result:?}");
+    let scratch = root.join("scratch");
+    fs::create_dir(&scratch).unwrap();
+    let check = cli(
+        root,
+        &[
+            "git",
+            "check",
+            shared.to_str().unwrap(),
+            "--from-commit",
+            &expected,
+            "--borrowed-donor",
+            first.to_str().unwrap(),
+            "--borrowed-donor",
+            second.to_str().unwrap(),
+            "--packed",
+            "--scratch",
+            scratch.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(check["check"]["exact_ref_roundtrip"], true);
+    assert!(fs::read_dir(scratch).unwrap().next().is_none());
+    assert_eq!(
+        fs::read_to_string(original_marker).unwrap(),
+        "not-approved-and-never-read\n"
+    );
+    for path in [&shared, &first, &second] {
+        fs::rename(path, path.with_extension("offline")).unwrap();
+    }
+    assert_eq!(
+        fs::read(into.join("nested/core")).unwrap(),
+        b"original text\n"
+    );
+    assert_eq!(
+        fs::read(into.join("unique")).unwrap(),
+        b"from borrowing repository"
+    );
+    let back = root.join("returned");
+    cli(
+        &into,
+        &[
+            "git",
+            "export",
+            "--packed",
+            "--into",
+            back.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(git(&back, &["rev-parse", "refs/heads/main"]), expected);
+    git(&back, &["fsck", "--strict"]);
+}

@@ -30,6 +30,28 @@ pub fn import_borrowed_commit(
     decoded_budget: Option<u64>,
     options: GitImportOptions,
 ) -> io::Result<BorrowedGitImport> {
+    import_borrowed_from_donors(
+        source,
+        &[donor],
+        into,
+        commit,
+        copy_budget,
+        decoded_budget,
+        options,
+    )
+}
+
+/// Use ordered approved stores to recover missing exact Git objects; no
+/// donor can choose a ref or cause another location to be opened.
+pub fn import_borrowed_from_donors(
+    source: &Path,
+    donors: &[&Path],
+    into: &Path,
+    commit: &str,
+    copy_budget: u64,
+    decoded_budget: Option<u64>,
+    options: GitImportOptions,
+) -> io::Result<BorrowedGitImport> {
     if decoded_budget == Some(0) {
         return Err(invalid("decoded borrowed Git byte budget must be positive"));
     }
@@ -37,7 +59,7 @@ pub fn import_borrowed_commit(
     limits.total_bytes = decoded_budget.or(limits.total_bytes);
     import_borrowed_with_limits(
         source,
-        donor,
+        donors,
         into,
         commit,
         copy_budget,
@@ -49,7 +71,7 @@ pub fn import_borrowed_commit(
 
 pub(super) fn import_borrowed_with_limits(
     source: &Path,
-    donor: &Path,
+    donor_paths: &[&Path],
     into: &Path,
     commit: &str,
     copy_budget: u64,
@@ -65,10 +87,9 @@ pub(super) fn import_borrowed_with_limits(
     }
     let algorithm = GitAlgorithm::from_hash(pin.kind())?;
     let gitdir = git_directory(source)?;
-    let donor_path = git_directory(donor)?;
-    if gitdir == donor_path {
+    if !(1..=64).contains(&donor_paths.len()) {
         return Err(invalid(
-            "shared clone and approved donor must be independent",
+            "borrowed Git recovery needs 1–64 approved local donor stores",
         ));
     }
     let destination_parent = into
@@ -76,11 +97,32 @@ pub(super) fn import_borrowed_with_limits(
         .filter(|path| !path.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."))
         .canonicalize()?;
-    if destination_parent.starts_with(fs::canonicalize(source)?)
-        || destination_parent.starts_with(fs::canonicalize(donor)?)
-    {
+    let mut locations = HashSet::from([gitdir.clone()]);
+    let mut donors = Vec::with_capacity(donor_paths.len());
+    let cache = (8 << 20).min((64 << 20) / donor_paths.len());
+    for path in donor_paths {
+        if destination_parent.starts_with(fs::canonicalize(path)?) {
+            return Err(invalid(
+                "borrowed import output must be outside all Git repositories",
+            ));
+        }
+        let mut donor = open_local(path)?;
+        if !locations.insert(donor.git_dir().canonicalize()?) {
+            return Err(invalid(
+                "shared clone and approved donors must be distinct local repositories",
+            ));
+        }
+        if donor.object_hash() != pin.kind() {
+            return Err(invalid(
+                "borrowed import donor uses a different Git object format",
+            ));
+        }
+        donor.object_cache_size(cache);
+        donors.push(donor);
+    }
+    if destination_parent.starts_with(fs::canonicalize(source)?) {
         return Err(invalid(
-            "borrowed import output must be outside both Git repositories",
+            "borrowed import output must be outside all Git repositories",
         ));
     }
     let original = Dir::open_ambient_dir(&gitdir, ambient_authority())?;
@@ -98,13 +140,6 @@ pub(super) fn import_borrowed_with_limits(
         Ok(_) => return Err(invalid("HTTP alternate layouts are not supported")),
         Err(error) => return Err(error),
     }
-    let mut donor = open_local(donor)?;
-    if donor.object_hash() != pin.kind() {
-        return Err(invalid(
-            "borrowed import donor uses a different Git object format",
-        ));
-    }
-    donor.object_cache_size(8 << 20);
     let local_view = tempfile::tempdir_in(&destination_parent)?;
     setup_view(local_view.path(), algorithm)?;
     let mut tally = Primary {
@@ -119,7 +154,6 @@ pub(super) fn import_borrowed_with_limits(
         &mut tally,
     )?;
     let git = open_local(local_view.path())?;
-    let donors = [donor];
     let roots = SourceRefs {
         algorithm,
         head: "main".parse().map_err(io::Error::other)?,

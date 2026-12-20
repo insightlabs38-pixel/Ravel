@@ -30,7 +30,7 @@ use uuid::Uuid;
 mod borrowed;
 mod bridge;
 mod bridge_push;
-pub use borrowed::{BorrowedGitImport, import_borrowed_commit};
+pub use borrowed::{BorrowedGitImport, import_borrowed_commit, import_borrowed_from_donors};
 mod direct_pin;
 pub use direct_pin::{GitImportOptions, import_exact_commit};
 pub type GitPinImport = GitImportOptions;
@@ -676,7 +676,7 @@ pub enum GitCheckInput<'a> {
     Commit(&'a str),
     Borrowed {
         commit: &'a str,
-        donor: &'a Path,
+        donors: &'a [&'a Path],
         primary_copy_budget: u64,
     },
     Linked {
@@ -775,12 +775,12 @@ pub fn check_input(
         ),
         GitCheckInput::Borrowed {
             commit,
-            donor,
+            donors,
             primary_copy_budget,
         } => {
             let (imported, selected) = borrowed::import_borrowed_with_limits(
                 source,
-                donor,
+                donors,
                 into,
                 commit,
                 primary_copy_budget,

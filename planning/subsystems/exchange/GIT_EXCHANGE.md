@@ -1194,3 +1194,12 @@ of both the temporary primary copy budget and the per-Blob allowance.
 The [QOI rehearsal](../../research/exchange/GIT_BORROWED_QOI_REHEARSAL.json)
 used 1,106 stored primary bytes, recovered 934 objects from the donor and
 left no destination. The ordinary archive and import paths are unchanged.
+
+Repeat `--donor` on import or `--borrowed-donor` on check when no
+single local store contains the full closure. Unlike
+[Git's dissociation workflow](https://git-scm.com/docs/git-clone#Documentation/git-clone.txt---dissociate),
+this reads only named stores and never follows an alternates path. The
+[split QOI holdout](../../research/exchange/GIT_BORROWED_MULTIPLE_QOI.json)
+refused each donor alone, recovered 934 objects with both, and verified
+the same checked commit with donor order reversed. The packed export
+passed strict Git fsck after all three participating stores were offline.
