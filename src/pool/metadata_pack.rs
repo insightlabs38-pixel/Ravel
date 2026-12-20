@@ -5,7 +5,7 @@ use crate::io::{open_regular_nofollow, read_bounded};
 use std::os::unix::fs::FileExt;
 use std::{
     collections::BTreeMap,
-    io::{BufWriter, Cursor, SeekFrom},
+    io::{BufReader, BufWriter, Cursor, SeekFrom},
 };
 
 const MAGIC: &[u8; 8] = b"RVMETA1\0";
@@ -252,23 +252,18 @@ impl LoosePool {
         &self,
         source: &LoosePool,
         paths: &BTreeMap<ObjectId, Kind>,
-        mut charge: impl FnMut(u64) -> io::Result<()>,
+        charge: impl FnMut(u64) -> io::Result<()>,
     ) -> io::Result<Option<GroupedMetadataStorage>> {
         let count = paths.values().filter(|&&kind| kind != Kind::Blob).count();
         if !(512..=MAX_ROWS).contains(&count) {
             return Ok(None);
         }
-        if self.metadata_pack.get().is_some() {
-            return invalid("fresh clone already has a metadata pack");
-        }
-        let mut tmp = NamedTempFile::new_in(&self.objects)?;
-        let mut entries = Vec::with_capacity(count);
-        let mut offset = PACK_HEADER;
-        let mut decoder = MetadataWalkDecoder::default();
-        {
-            let mut dst = BufWriter::new(tmp.as_file_mut());
-            dst.write_all(&[0; PACK_HEADER as usize])?;
-            for (&id, &kind) in paths.iter().filter(|(_, kind)| **kind != Kind::Blob) {
+        self.write_sorted_metadata_group(
+            count,
+            paths
+                .iter()
+                .filter_map(|(&id, &kind)| (kind != Kind::Blob).then_some((id, kind))),
+            |id, kind| {
                 let wire = match source.metadata_pack.get().filter(|p| p.kind(id).is_some()) {
                     Some(pack) => pack.exact_wire(id, kind)?,
                     None => {
@@ -284,6 +279,32 @@ impl LoosePool {
                         raw
                     }
                 };
+                Ok(wire)
+            },
+            charge,
+        )
+        .map(Some)
+    }
+
+    fn write_sorted_metadata_group(
+        &self,
+        count: usize,
+        objects: impl IntoIterator<Item = (ObjectId, Kind)>,
+        mut wire_record: impl FnMut(ObjectId, Kind) -> io::Result<Vec<u8>>,
+        mut charge: impl FnMut(u64) -> io::Result<()>,
+    ) -> io::Result<GroupedMetadataStorage> {
+        if self.metadata_pack.get().is_some() {
+            return invalid("fresh clone already has a metadata pack");
+        }
+        let mut tmp = NamedTempFile::new_in(&self.objects)?;
+        let mut entries = Vec::with_capacity(count);
+        let mut offset = PACK_HEADER;
+        let mut decoder = MetadataWalkDecoder::default();
+        {
+            let mut dst = BufWriter::new(tmp.as_file_mut());
+            dst.write_all(&[0; PACK_HEADER as usize])?;
+            for (id, kind) in objects {
+                let wire = wire_record(id, kind)?;
                 let len = wire.len() as u64;
                 if !within_data_budget(count, offset - PACK_HEADER + len) {
                     return invalid("metadata pack exceeds its data budget");
@@ -300,6 +321,9 @@ impl LoosePool {
                 });
                 dst.write_all(&wire)?;
                 offset += len;
+            }
+            if entries.len() != count {
+                return invalid("metadata group record count differs from its inventory");
             }
             for entry in &entries {
                 dst.write_all(&entry.encode())?;
@@ -321,7 +345,7 @@ impl LoosePool {
             bytes: size,
         };
         self.attach_declared_metadata_group(storage)?;
-        Ok(Some(storage))
+        Ok(storage)
     }
 
     pub(crate) fn attach_declared_metadata_group(
@@ -335,9 +359,186 @@ impl LoosePool {
     }
 }
 
+/// One bounded direct-ingest group. Overflow records can remain loose;
+/// the existing one-group reader and all native object IDs stay unchanged.
+pub(crate) struct MetadataIngest {
+    spool: NamedTempFile,
+    output: BufWriter<File>,
+    records: BTreeMap<ObjectId, Entry>,
+    next: u64,
+}
+
+impl MetadataIngest {
+    pub(crate) fn new(pool: &LoosePool) -> io::Result<Self> {
+        let spool = NamedTempFile::new_in(&pool.objects)?;
+        Ok(Self {
+            output: BufWriter::new(spool.reopen()?),
+            spool,
+            records: BTreeMap::new(),
+            next: 0,
+        })
+    }
+
+    pub(crate) fn store(&mut self, object: &MetadataObject) -> io::Result<Option<ObjectId>> {
+        let kind = object.kind();
+        // Annotated refs may inspect tags during translation, so leave tags
+        // immediately readable through the ordinary pool.
+        if !matches!(kind, Kind::Tree | Kind::Commit) {
+            return Ok(None);
+        }
+        let payload = object.canonical().map_err(format_error)?;
+        let id = payload_id(kind, &payload);
+        if self.records.contains_key(&id) {
+            return Ok(Some(id));
+        }
+        if self.records.len() == MAX_ROWS {
+            return Ok(None);
+        }
+        let (codec, stored) = metadata_payload_encoding(&payload)?;
+        let wire = HEADER as u64 + stored.len() as u64;
+        let after = self.next.checked_add(wire).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "metadata spool length overflow")
+        })?;
+        if !within_data_budget(self.records.len() + 1, after) {
+            return Ok(None);
+        }
+        self.output.write_all(&header(
+            kind as u8,
+            codec,
+            payload.len() as u64,
+            stored.len() as u64,
+        ))?;
+        self.output.write_all(&stored)?;
+        self.records.insert(
+            id,
+            Entry {
+                id,
+                offset: self.next,
+                wire: wire as u32,
+                kind,
+            },
+        );
+        self.next = after;
+        Ok(Some(id))
+    }
+
+    pub(crate) fn install(
+        mut self,
+        pool: &LoosePool,
+    ) -> io::Result<Option<GroupedMetadataStorage>> {
+        self.output.flush()?;
+        if self.output.get_ref().metadata()?.len() != self.next {
+            return invalid("metadata spool length disagrees with written records");
+        }
+        drop(self.output);
+        let mut input = BufReader::new(self.spool.reopen()?);
+        let mut read_wire = |id, kind| {
+            let record = self
+                .records
+                .get(&id)
+                .filter(|entry| entry.kind == kind)
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::NotFound,
+                        "metadata missing from import spool",
+                    )
+                })?;
+            input.seek(SeekFrom::Start(record.offset))?;
+            let mut wire = vec![0; record.wire as usize];
+            input.read_exact(&mut wire)?;
+            Ok::<_, io::Error>(wire)
+        };
+        if self.records.len() < 512 {
+            // The established metadata format is for substantial groups only.
+            // Small histories retain ordinary metadata objects.
+            pool.populate_provisional(|population| {
+                let mut decoder = MetadataWalkDecoder::default();
+                for (&id, entry) in &self.records {
+                    let wire = read_wire(id, entry.kind)?;
+                    let (metadata, _) = read_metadata_range(
+                        &mut Cursor::new(&wire),
+                        wire.len() as u64,
+                        id,
+                        entry.kind,
+                        Some(&mut decoder),
+                    )?;
+                    population.put_metadata(&metadata, id)?;
+                }
+                Ok(())
+            })?;
+            return Ok(None);
+        }
+        pool.write_sorted_metadata_group(
+            self.records.len(),
+            self.records.iter().map(|(&id, entry)| (id, entry.kind)),
+            read_wire,
+            |_| Ok(()),
+        )
+        .map(Some)
+    }
+}
+
 #[cfg(test)]
 mod budget_tests {
     use super::*;
+
+    #[test]
+    fn a_corrupt_metadata_spool_refuses_group_installation() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = LoosePool::open(dir.path()).unwrap();
+        let mut spool = MetadataIngest::new(&pool).unwrap();
+        for i in 0..512 {
+            let tree = MetadataObject::Tree(vec![crate::format::TreeEntry {
+                name: format!("leaf-{i}").into_bytes(),
+                mode: crate::format::Mode::File,
+                child: crate::object::blob_id(b"fixed content"),
+            }]);
+            assert!(spool.store(&tree).unwrap().is_some());
+        }
+        spool.output.flush().unwrap();
+        let mut file = spool.spool.reopen().unwrap();
+        file.write_all(b"invalid wire").unwrap();
+        assert!(spool.install(&pool).is_err());
+        assert!(!pool.objects.join("metadata-v1.pack").exists());
+    }
+
+    #[test]
+    fn direct_metadata_group_overflow_can_stay_readable_as_loose() {
+        fn tree(i: usize) -> MetadataObject {
+            MetadataObject::Tree(vec![crate::format::TreeEntry {
+                name: format!("tree-{i}").into_bytes(),
+                mode: crate::format::Mode::File,
+                child: crate::object::blob_id(b"shared body"),
+            }])
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let pool = LoosePool::open(dir.path()).unwrap();
+        let mut spool = MetadataIngest::new(&pool).unwrap();
+        let first = spool.store(&tree(0)).unwrap().unwrap();
+        for i in 1..MAX_ROWS {
+            assert!(spool.store(&tree(i)).unwrap().is_some());
+        }
+        assert_eq!(spool.store(&tree(0)).unwrap(), Some(first));
+        let extra = tree(MAX_ROWS);
+        assert!(spool.store(&extra).unwrap().is_none());
+        let extra_id = pool.put_metadata(&extra).unwrap();
+        let storage = spool.install(&pool).unwrap().unwrap();
+        assert_eq!(storage.records, MAX_ROWS);
+        assert_eq!(
+            pool.get_metadata(first, Kind::Tree)
+                .unwrap()
+                .canonical()
+                .unwrap(),
+            tree(0).canonical().unwrap(),
+        );
+        assert_eq!(
+            pool.get_metadata(extra_id, Kind::Tree)
+                .unwrap()
+                .canonical()
+                .unwrap(),
+            extra.canonical().unwrap(),
+        );
+    }
 
     #[test]
     fn metadata_pack_accepts_the_exact_native_wire_overhead_at_transfer_limit() {

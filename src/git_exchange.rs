@@ -59,6 +59,7 @@ struct ImportLimits {
     preserve_encoding: bool,
     preserve_device_names: bool,
     compact_blobs: bool,
+    group_metadata: bool,
 }
 const NORMAL_IMPORT: ImportLimits = ImportLimits {
     objects: MAX_OBJECTS,
@@ -70,6 +71,7 @@ const NORMAL_IMPORT: ImportLimits = ImportLimits {
     preserve_encoding: false,
     preserve_device_names: false,
     compact_blobs: false,
+    group_metadata: false,
 };
 const DISPOSABLE_CHECK: ImportLimits = ImportLimits {
     objects: 65_536,
@@ -81,6 +83,7 @@ const DISPOSABLE_CHECK: ImportLimits = ImportLimits {
     preserve_encoding: false,
     preserve_device_names: false,
     compact_blobs: false,
+    group_metadata: false,
 };
 
 /// Supported local Git repository object-name formats. Native IDs are independent.
@@ -159,6 +162,8 @@ pub struct GitImport {
     pub preserved_merge_tags: usize,
     pub preserved_device_names: usize,
     pub compact_packs: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub grouped_metadata: Option<crate::pool::GroupedMetadataStorage>,
     #[serde(skip_serializing_if = "is_zero")]
     pub locally_recovered_objects: usize,
 }
@@ -463,17 +468,23 @@ fn import_resolved(
     let mut preserved_merge_tags = 0;
     let mut preserved_device_names = 0;
     let mut compact_packs = 0;
+    let mut grouped_metadata = None;
     let mut locally_recovered_objects = 0;
     Repository::initialize_git_import(into, |local| {
         let mut ingest = limits
             .compact_blobs
             .then(|| crate::blob_pack::CompactIngest::new(local.pool()))
             .transpose()?;
+        let mut metadata_ingest = limits
+            .group_metadata
+            .then(|| crate::pool::MetadataIngest::new(local.pool()))
+            .transpose()?;
         let map = local.pool().populate_provisional(|pool| {
             let mut reader = ImportReader {
                 git: &source,
                 pool,
                 blob_ingest: ingest.as_mut(),
+                metadata_ingest: metadata_ingest.as_mut(),
                 partial_bodies,
                 locally_recovered_objects: 0,
                 map: HashMap::new(),
@@ -514,9 +525,14 @@ fn import_resolved(
             local.require_pending_git_import()?;
             compact_packs = ingest.install(local.pool())?;
             crate::bundle::restore_cut("git-compact-before-fence");
-            if compact_packs != 0 {
-                crate::bundle::fence_reader(local)?;
-            }
+        }
+        if let Some(ingest) = metadata_ingest {
+            local.require_pending_git_import()?;
+            grouped_metadata = ingest.install(local.pool())?;
+            crate::bundle::restore_cut("git-grouped-before-fence");
+        }
+        if compact_packs != 0 || grouped_metadata.is_some() {
+            crate::bundle::fence_reader_with(local, grouped_metadata)?;
         }
         if read_selection(&source)?.0 != refs {
             return Err(io::Error::new(
@@ -549,6 +565,7 @@ fn import_resolved(
         preserved_merge_tags,
         preserved_device_names,
         compact_packs,
+        grouped_metadata,
         locally_recovered_objects,
     };
     Ok((report, refs))
@@ -930,6 +947,7 @@ struct ImportReader<'a, 'pool> {
     git: &'a gix::Repository,
     pool: &'a mut crate::pool::RecordPopulation<'pool>,
     blob_ingest: Option<&'a mut crate::blob_pack::CompactIngest>,
+    metadata_ingest: Option<&'a mut crate::pool::MetadataIngest>,
     map: HashMap<GitId, Imported>,
     limits: ImportLimits,
     bytes: u64,
@@ -1255,6 +1273,11 @@ impl<'a> ImportReader<'a, '_> {
             }
             GitKind::Blob => return Err(invalid("unexpected Blob in metadata conversion")),
         };
+        if let Some(ingest) = self.metadata_ingest.as_deref_mut() {
+            if let Some(id) = ingest.store(&item)? {
+                return Ok(id);
+            }
+        }
         self.pool.store_imported_metadata(&item)
     }
 }
@@ -2494,6 +2517,90 @@ mod preflight_tests {
 mod unpublished_import_tests {
     use super::*;
     use std::process::Command;
+
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[test]
+    fn grouped_git_import_cut_child() {
+        let Some(source) = std::env::var_os("RAVEL_GROUPED_GIT_IMPORT_SOURCE") else {
+            return;
+        };
+        let into = std::env::var_os("RAVEL_GROUPED_GIT_IMPORT_DESTINATION").unwrap();
+        import_preserving_metadata(
+            Path::new(&source),
+            Path::new(&into),
+            None,
+            GitImportOptions {
+                compact_blobs: true,
+                group_metadata: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        panic!("grouped Git import did not reach its process cut");
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[test]
+    fn direct_grouped_git_import_never_publishes_before_its_verified_floor() {
+        let dir = tempfile::tempdir().unwrap();
+        let native = dir.path().join("native");
+        fs::create_dir(&native).unwrap();
+        let source = Repository::initialize(&native).unwrap();
+        let mut paths = Vec::new();
+        for i in 0..515 {
+            let directory = format!("part-{i:04}");
+            let file = format!("{directory}/item-{i:04}");
+            fs::create_dir(native.join(&directory)).unwrap();
+            fs::write(native.join(&file), b"shared test content").unwrap();
+            paths.push(file.parse().unwrap());
+        }
+        source.stage_files(paths).unwrap();
+        let main = "main".parse().unwrap();
+        let tip = source
+            .commit_staged(
+                &main,
+                Identity {
+                    name: b"Fixture".to_vec(),
+                    email: b"fixture@example.test".to_vec(),
+                    seconds: 100,
+                    offset_minutes: 0,
+                },
+                b"large exact group".to_vec(),
+            )
+            .unwrap();
+        let git = dir.path().join("bare.git");
+        export(&source, &git).unwrap();
+        let dest = dir.path().join("grouped");
+        for cut in ["git-grouped-before-fence", "before-directory"] {
+            let status = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "git_exchange::unpublished_import_tests::grouped_git_import_cut_child",
+                ])
+                .env("RAVEL_GROUPED_GIT_IMPORT_SOURCE", &git)
+                .env("RAVEL_GROUPED_GIT_IMPORT_DESTINATION", &dest)
+                .env("RAVEL_TEST_BUNDLE_CUT", cut)
+                .status()
+                .unwrap();
+            assert_eq!(status.code(), Some(81));
+            assert!(!dest.exists());
+        }
+        let report = import_preserving_metadata(
+            &git,
+            &dest,
+            None,
+            GitImportOptions {
+                compact_blobs: true,
+                group_metadata: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(report.grouped_metadata.unwrap().records >= 515);
+        let restored = Repository::open(&dest).unwrap();
+        assert_eq!(restored.read_branch(&main).unwrap(), Some(tip));
+        restored.verify(true).unwrap();
+    }
 
     #[test]
     fn import_ready_cut_child() {

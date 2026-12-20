@@ -118,6 +118,7 @@ pub(crate) fn translate_bound_tree(
             git: &git,
             pool,
             blob_ingest: None,
+            metadata_ingest: None,
             map: HashMap::new(),
             limits: ImportLimits {
                 total_bytes: Some(tree_budget),

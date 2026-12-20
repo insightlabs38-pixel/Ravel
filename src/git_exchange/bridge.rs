@@ -183,6 +183,7 @@ fn fetch_bridge_mode(
         git: &source,
         pool: &mut population,
         blob_ingest: None,
+        metadata_ingest: None,
         map: boundary
             .map(|(git, id)| {
                 (

@@ -177,7 +177,7 @@ pub(crate) fn fence_reader(repo: &Repository) -> io::Result<()> {
     fence_reader_with(repo, None).map(|_| ())
 }
 
-fn fence_reader_with(
+pub(crate) fn fence_reader_with(
     repo: &Repository,
     metadata_pack: Option<GroupedMetadataStorage>,
 ) -> io::Result<u32> {

@@ -612,3 +612,26 @@ and passed independent `git fsck --strict`, with the source offline.
 [Exact receipt](../../research/exchange/GIT_DENSE_TOOLCHAIN.json).
 Reproduce with `scripts/git-large-blob-holdout.sh`, passing the two pieces
 of the same toolchain tar used by the S3 holdout and the selected algorithm.
+
+### Direct grouped Git metadata
+
+Add `--group-metadata` to write Trees and Commits directly into the
+existing native metadata-group format. It works by itself or with
+`--compact-blobs`. The new repository stays private until the group
+index and full retained history verify. Small histories keep loose
+metadata. The established format allows one group per pool; if the
+group's record or byte budget fills, additional objects stay loose.
+Annotations, source Git IDs and native logical IDs are unchanged.
+A grouped destination needs a reader that understands schema 18.
+
+Reproduce the exact physical layout comparison with
+`RAVEL_INCLUDE_GROUPED=1 bash scripts/git-compact-import-holdout.sh RAVEL
+GIT_REPOSITORY REVISION SCRATCH`. The comparison checks actual allocated
+bytes, exact native tip, complete ordered Git ancestry and strict Git
+fsck.
+
+The [paired layouts](../../research/exchange/GIT_GROUPED_IMPORT_REAL.jsonl)
+reduced the compact-Blob baseline from 42.00 to 28.22 MB for Ravel
+(4,316 to 5 physical files) and from 3.74 to 1.40 MB for QOI.
+Both passed exact offline-capable reverse export checks. These are
+physical allocation comparisons, not an import throughput claim.

@@ -9,6 +9,7 @@ use crate::{
     pack_catalog::{self, Catalog},
 };
 pub use metadata_pack::GroupedMetadataStorage;
+pub(crate) use metadata_pack::MetadataIngest;
 use std::{
     fs::{self, File},
     io::{self, Read, Seek, Write},
@@ -518,15 +519,7 @@ impl LoosePool {
             pack.get(id, kind, None)?;
             return Ok(id);
         }
-        let compressed = if payload.len() >= 256 {
-            Some(zstd::bulk::compress(payload, 3)?)
-        } else {
-            None
-        };
-        let (codec, stored) = match compressed.as_deref() {
-            Some(encoded) if encoded.len() < payload.len() => (ZSTD, encoded),
-            _ => (RAW, payload),
-        };
+        let (codec, stored) = metadata_payload_encoding(payload)?;
         let mut staging = NamedTempFile::new_in(&self.objects)?;
         staging.write_all(&header(
             kind as u8,
@@ -534,7 +527,7 @@ impl LoosePool {
             payload.len() as u64,
             stored.len() as u64,
         ))?;
-        staging.write_all(stored)?;
+        staging.write_all(&stored)?;
         staging.as_file_mut().sync_all()?;
         staging.as_file_mut().rewind()?;
         read_metadata(staging.as_file_mut(), id, kind)?;
@@ -913,6 +906,16 @@ fn read_metadata_impl(
 ) -> io::Result<MetadataObject> {
     let wire = file.metadata()?.len();
     read_metadata_range(file, wire, id, kind, walk).map(|(object, _)| object)
+}
+
+fn metadata_payload_encoding(payload: &[u8]) -> io::Result<(u8, std::borrow::Cow<'_, [u8]>)> {
+    if payload.len() >= 256 {
+        let compressed = zstd::bulk::compress(payload, 3)?;
+        if compressed.len() < payload.len() {
+            return Ok((ZSTD, std::borrow::Cow::Owned(compressed)));
+        }
+    }
+    Ok((RAW, std::borrow::Cow::Borrowed(payload)))
 }
 
 fn read_metadata_range(

@@ -2287,6 +2287,81 @@ fn scoped_git_sources_preserve_gitlinks_without_opening_submodule_donors() {
 }
 
 #[test]
+fn direct_grouped_git_metadata_composes_with_blob_packs_and_falls_back_for_small_histories() {
+    if !external_git() {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let source = source(home, "source");
+    let tiny = home.join("tiny");
+    let receipt = cli(
+        home,
+        &[
+            "git",
+            "import",
+            source.to_str().unwrap(),
+            "--group-metadata",
+            "--into",
+            tiny.to_str().unwrap(),
+        ],
+    );
+    assert!(receipt["import"]["grouped_metadata"].is_null());
+    cli(&tiny, &["verify", "--deep"]);
+
+    for i in 0..530 {
+        let dir = source.join(format!("component-{i:04}"));
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("file.txt"), format!("independent content {i}\n")).unwrap();
+    }
+    git(&source, &["add", "."]);
+    git(&source, &["commit", "-m", "real unique trees"]);
+    let tip = git(&source, &["rev-parse", "HEAD"]);
+    let baseline = home.join("loose");
+    ravel::git_exchange::import(&source, &baseline).unwrap();
+    let grouped = home.join("grouped");
+    let receipt = cli(
+        home,
+        &[
+            "git",
+            "import",
+            source.to_str().unwrap(),
+            "--compact-blobs",
+            "--group-metadata",
+            "--into",
+            grouped.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(receipt["import"]["compact_packs"], 1);
+    assert!(
+        receipt["import"]["grouped_metadata"]["records"]
+            .as_u64()
+            .unwrap()
+            >= 530
+    );
+    assert_eq!(
+        cli(&grouped, &["git", "map", &tip]),
+        cli(&baseline, &["git", "map", &tip])
+    );
+    assert_eq!(
+        cli(&grouped, &["verify", "--deep"]),
+        cli(&baseline, &["verify", "--deep"])
+    );
+    let metadata = rusqlite::Connection::open(grouped.join(".ravel/state.sqlite")).unwrap();
+    let floor: u32 = metadata
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .unwrap();
+    assert_eq!(floor, 18);
+    let returned = home.join("returned.git");
+    cli(
+        &grouped,
+        &["git", "export", "--into", returned.to_str().unwrap()],
+    );
+    assert_eq!(git(&returned, &["rev-parse", "HEAD"]), tip);
+    git(&returned, &["fsck", "--strict"]);
+}
+
+#[test]
 fn compact_git_import_packs_history_directly_and_preserves_exact_native_and_git_ids() {
     if !external_git() {
         return;

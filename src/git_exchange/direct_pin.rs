@@ -10,13 +10,14 @@ pub struct GitImportOptions {
     pub preserve_encoding: bool,
     pub preserve_device_names: bool,
     pub compact_blobs: bool,
+    pub group_metadata: bool,
     pub large_blob_budget: Option<u64>,
 }
 
 /// Source-independent import policy; the donor/ref selection stays separate.
 impl GitImportOptions {
     pub(super) fn limits(&self) -> io::Result<ImportLimits> {
-        if self.compact_blobs {
+        if self.compact_blobs || self.group_metadata {
             large_stream::supported_platform()?;
         }
         if self.checkout && self.preserve_gitlinks {
@@ -35,6 +36,7 @@ impl GitImportOptions {
             preserve_encoding: self.preserve_encoding,
             preserve_device_names: self.preserve_device_names,
             compact_blobs: self.compact_blobs,
+            group_metadata: self.group_metadata,
             preserve_signed: self.preserve_signed,
             large_blob_budget: self.large_blob_budget,
             ..NORMAL_IMPORT
