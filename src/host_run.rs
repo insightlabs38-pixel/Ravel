@@ -682,7 +682,7 @@ impl Logs {
                 drain(stdout, &mut self.out, &mut self.captured_out)?;
             }
             drain(&mut stderr, &mut self.err, &mut self.captured_err)?;
-            if let Some(status) = child.try_wait()? {
+            if let Some(status) = finished_task_group(child)? {
                 break (status, None);
             }
             if Instant::now() >= deadline {
@@ -867,6 +867,96 @@ impl Drop for ChildGuard {
         }
     }
 }
+// On Linux, retain the exited leader until its owned process group has
+// stopped. Reaping it first could allow the PID/group number to be reused.
+#[cfg(target_os = "linux")]
+fn finished_task_group(
+    child: &mut std::process::Child,
+) -> io::Result<Option<std::process::ExitStatus>> {
+    use rustix::process::{Pid, Signal, WaitId, WaitIdOptions, kill_process_group, waitid};
+    let id = i32::try_from(child.id()).map_err(io::Error::other)?;
+    let group =
+        Pid::from_raw(id).ok_or_else(|| io::Error::other("task has no owned process group"))?;
+    match waitid(
+        WaitId::Pid(group),
+        WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT,
+    ) {
+        Ok(Some(_)) => {}
+        Ok(None) | Err(rustix::io::Errno::INTR) => return Ok(None),
+        Err(error) => return Err(error.into()),
+    }
+    let pgid = group.as_raw_nonzero().get();
+    let leader = std::fs::read(format!("/proc/{pgid}/stat"))?;
+    if task_group_stat(&leader).is_none_or(|(_, group)| group != pgid) {
+        return Err(io::Error::other(
+            "cannot verify the owned task process group",
+        ));
+    }
+    match kill_process_group(group, Signal::KILL) {
+        Ok(()) | Err(rustix::io::Errno::SRCH) => {}
+        Err(error) => return Err(error.into()),
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while live_task_group(pgid)? {
+        if Instant::now() >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "owned task processes did not stop after the leader exited",
+            ));
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    child.wait().map(Some)
+}
+
+#[cfg(target_os = "linux")]
+fn live_task_group(pgid: i32) -> io::Result<bool> {
+    for entry in std::fs::read_dir("/proc")? {
+        let entry = entry?;
+        if !entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| name.bytes().all(|byte| byte.is_ascii_digit()))
+        {
+            continue;
+        }
+        match std::fs::read(entry.path().join("stat")) {
+            Ok(stat) => {
+                if task_group_stat(&stat).is_some_and(|(state, group)| {
+                    group == pgid && !matches!(state, b'Z' | b'X' | b'x')
+                }) {
+                    return Ok(true);
+                }
+            }
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
+                ) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(false)
+}
+
+#[cfg(target_os = "linux")]
+fn task_group_stat(bytes: &[u8]) -> Option<(u8, i32)> {
+    let end = bytes.iter().rposition(|&byte| byte == b')')?;
+    let mut fields = bytes[end + 1..]
+        .split(u8::is_ascii_whitespace)
+        .filter(|field| !field.is_empty());
+    let state = *fields.next()?.first()?;
+    let group = std::str::from_utf8(fields.nth(1)?).ok()?.parse().ok()?;
+    Some((state, group))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn finished_task_group(
+    child: &mut std::process::Child,
+) -> io::Result<Option<std::process::ExitStatus>> {
+    child.try_wait()
+}
+
 fn stop(child: &mut std::process::Child) {
     if let Some(pid) = rustix::process::Pid::from_raw(child.id() as i32) {
         let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
@@ -877,6 +967,55 @@ fn stop(child: &mut std::process::Child) {
 #[cfg(test)]
 mod launch_tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn successful_task_stops_the_group_it_still_owns() {
+        let mut child = Command::new("/bin/sh")
+            .args([
+                "-c",
+                "sleep 10 </dev/null >/dev/null 2>&1 & printf '%s\n' $!",
+            ])
+            .stdout(Stdio::piped())
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let mut pid = String::new();
+        child
+            .stdout
+            .take()
+            .unwrap()
+            .read_to_string(&mut pid)
+            .unwrap();
+        let pid = pid.trim().parse::<i32>().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(4);
+        let status = loop {
+            if let Some(status) = finished_task_group(&mut child).unwrap() {
+                break status;
+            }
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(5));
+        };
+        assert!(status.success());
+        assert!(
+            !std::fs::read(format!("/proc/{pid}/stat"))
+                .ok()
+                .is_some_and(|stat| {
+                    task_group_stat(&stat)
+                        .is_some_and(|(state, _)| !matches!(state, b'Z' | b'X' | b'x'))
+                })
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn task_group_stat_parses_literal_process_names_without_utf8_assumptions() {
+        assert_eq!(
+            task_group_stat(b"12 (with ) and \xff) S 1 232 1 0"),
+            Some((b'S', 232))
+        );
+    }
+
     use crate::{object::ObjectId, pipeline::Pipeline};
 
     fn plan() -> PipelinePlan {

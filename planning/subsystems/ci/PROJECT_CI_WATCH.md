@@ -13,3 +13,10 @@ The process observes the current tip, then newer visible tips; it coalesces chan
 Combine it with `project rollout follow` and a running rollout supervisor using the same ref and pipeline. A genuinely full successful Run can advance serving. A broken build, rejected definition or stopped watcher does not replace the prior healthy generation. This watches published tips, not protected proposals; the separate exact proposal validation/attestation gate still controls protected publication.
 
 Tests cover the real publisher/watcher wake before the fallback interval, unrelated-ref and invalid-token isolation, and child exits immediately before and after Snapshot ref commit. The postcommit cut leaves the authoritative epoch present even though no notification was sent. Static rollout's current desired-state monitor is separate; these notifications do not turn ordinary VCS commands into a service.
+
+On Linux, a completed trusted-host command no longer leaves its owned
+process group running while Ravel captures outputs. Ravel holds the exited
+leader's identity until it has stopped and checked the group. A group that
+cannot be checked or stopped does not produce a successful capture. This
+covers the group Ravel created, not deliberately detached processes or
+recovery of groups after a killed Ravel process.
