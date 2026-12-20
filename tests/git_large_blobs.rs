@@ -155,4 +155,73 @@ fn packed_large_git_blob_round_trips_with_an_explicit_streaming_budget() {
     assert_eq!(git(&out, &["rev-parse", "HEAD:large.bin"]), object);
     assert_eq!(git(&out, &["cat-file", "-s", &object]), exact);
     git(&out, &["fsck", "--strict"]);
+
+    // The same packed real Git object must also be recoverable from a
+    // separately pinned child without losing either aggregate budget.
+    let parent = root.join("parent");
+    fs::create_dir(&parent).unwrap();
+    git(
+        &parent,
+        &["init", "--object-format=sha256", "--initial-branch=main"],
+    );
+    git(
+        &parent,
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("160000,{tip},deps/large"),
+        ],
+    );
+    git(&parent, &["commit", "-m", "pin oversized donor"]);
+    let native_parent = root.join("native-parent");
+    cli(
+        root,
+        &[
+            "git",
+            "import",
+            parent.to_str().unwrap(),
+            "--preserve-gitlinks",
+            "--into",
+            native_parent.to_str().unwrap(),
+        ],
+        true,
+    );
+    fs::rename(&parent, root.join("parent-offline")).unwrap();
+    let projection = root.join("projection");
+    let binding = format!("deps/large={}", git_dir.display());
+    let total = (size + 65536).to_string();
+    for (arguments, okay) in [
+        (vec![], false),
+        (
+            vec!["--large-blob-budget", &under, "--donor-budget", &total],
+            false,
+        ),
+        (
+            vec!["--large-blob-budget", &exact, "--donor-budget", &exact],
+            false,
+        ),
+        (
+            vec!["--large-blob-budget", &exact, "--donor-budget", &total],
+            true,
+        ),
+    ] {
+        let mut args = vec![
+            "git",
+            "materialize",
+            "--bind",
+            &binding,
+            "--into",
+            projection.to_str().unwrap(),
+        ];
+        args.extend(arguments);
+        cli(&native_parent, &args, okay);
+        assert_eq!(projection.exists(), okay);
+    }
+    let restored = projection.join("deps/large/large.bin");
+    assert_eq!(fs::metadata(&restored).unwrap().len(), size as u64);
+    assert_eq!(
+        git(&git_dir, &["hash-object", restored.to_str().unwrap()]),
+        object
+    );
 }

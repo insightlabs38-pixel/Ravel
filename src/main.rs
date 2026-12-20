@@ -459,6 +459,9 @@ enum GitCommand {
         /// Maximum decoded bytes examined across all independent donor snapshots.
         #[arg(long, default_value_t = 512 << 20)]
         donor_budget: u64,
+        /// Use trusted local Git to stream oversized donor Blobs up to this total.
+        #[arg(long)]
+        large_blob_budget: Option<u64>,
     },
     /// Inspect selected local Git history without creating a native repository.
     Inspect {
@@ -1864,12 +1867,14 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
             into,
             bindings,
             donor_budget,
+            large_blob_budget,
         } => {
-            let result = repository_at(cli)?.materialize_bound_gitlinks(
+            let result = repository_at(cli)?.materialize_bound_gitlinks_with_budgets(
                 revision,
                 bindings,
                 into,
                 *donor_budget,
+                *large_blob_budget,
             )?;
             if cli.json {
                 writeln!(out, "{}", json!({"schema":1, "materialized":result}))

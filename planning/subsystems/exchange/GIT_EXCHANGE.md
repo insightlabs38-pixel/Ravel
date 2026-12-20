@@ -517,8 +517,12 @@ example `--bind deps/tool/vendor/codec=/local/codec`. The order of flags
 does not matter. Missing, duplicate, and unused bindings refuse the
 entire output. Unlike [Git's recursive submodule workflow](https://git-scm.com/docs/gitsubmodules),
 the command never follows URLs or creates nested Git worktrees.
-Set `--donor-budget BYTES` to bound total decoded donor bytes.
-Ordinary Git object bounds still apply; donor symlinks remain unsupported.
+Set `--donor-budget BYTES` to bound total decoded donor bytes. To recover
+Blobs larger than 64 MiB, also supply `--large-blob-budget BYTES` to opt in
+to streaming through trusted local Git. Oversized bytes count against both
+budgets, across all bound snapshots. The dedicated SHA-256 test checks
+a packed 65 MiB donor and an exact Git object-ID match, with independent
+under-budget refusals for both controls. Donor symlinks remain unsupported.
 
 The QOI holdout exported ten exact files from the plain parent plus bound
 donor, with the parent's Git source offline. It decoded 53,843 donor

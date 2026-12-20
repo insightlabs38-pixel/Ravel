@@ -39,6 +39,8 @@ pub struct MaterializedGitlinks {
     pub tree: Materialized,
     pub bindings: Vec<MaterializedGitlink>,
     pub decoded_donor_bytes: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub streamed_donor_bytes: Option<u64>,
 }
 
 impl Repository {
@@ -51,6 +53,17 @@ impl Repository {
         bindings: &[GitlinkBinding],
         into: &Path,
         donor_budget: u64,
+    ) -> io::Result<MaterializedGitlinks> {
+        self.materialize_bound_gitlinks_with_budgets(revision, bindings, into, donor_budget, None)
+    }
+
+    pub fn materialize_bound_gitlinks_with_budgets(
+        &self,
+        revision: &Revision,
+        bindings: &[GitlinkBinding],
+        into: &Path,
+        donor_budget: u64,
+        large_blob_budget: Option<u64>,
     ) -> io::Result<MaterializedGitlinks> {
         let found = self.inspect_revision(revision)?;
         let mut manifest = Manifest::collect_policy(
@@ -115,6 +128,7 @@ impl Repository {
         let pool_scratch = tempfile::tempdir_in(&parent)?;
         let pool = LoosePool::open(pool_scratch.path())?;
         let mut remaining = donor_budget;
+        let mut remaining_large = large_blob_budget;
         let mut receipts = Vec::with_capacity(pending.len());
         let mut verified_trees = BTreeMap::new();
         while let Some((path, pin)) = pending.pop_first() {
@@ -134,7 +148,13 @@ impl Repository {
             let tree = match verified_trees.entry((source, pin)) {
                 std::collections::btree_map::Entry::Occupied(found) => *found.get(),
                 std::collections::btree_map::Entry::Vacant(slot) => {
-                    let tree = translate_bound_tree(&slot.key().0, pin, &pool, &mut remaining)?;
+                    let tree = translate_bound_tree(
+                        &slot.key().0,
+                        pin,
+                        &pool,
+                        &mut remaining,
+                        &mut remaining_large,
+                    )?;
                     *slot.insert(tree)
                 }
             };
@@ -212,6 +232,9 @@ impl Repository {
             tree,
             bindings: receipts,
             decoded_donor_bytes: donor_budget - remaining,
+            streamed_donor_bytes: large_blob_budget
+                .zip(remaining_large)
+                .map(|(total, left)| total - left),
         })
     }
 }

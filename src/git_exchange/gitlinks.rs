@@ -97,6 +97,7 @@ pub(crate) fn translate_bound_tree(
     id: GitId,
     pool: &crate::pool::LoosePool,
     remaining: &mut u64,
+    remaining_large: &mut Option<u64>,
 ) -> io::Result<ObjectId> {
     let mut git = open_local(source)?;
     if id.kind() != git.object_hash() || id.is_null() {
@@ -113,7 +114,7 @@ pub(crate) fn translate_bound_tree(
     let tree_budget = remaining
         .checked_sub(used_before_tree)
         .ok_or_else(|| invalid("bound Git tree exceeds decoded input budget"))?;
-    let (native, used) = pool.populate_provisional(|pool| {
+    let (native, used, large_left) = pool.populate_provisional(|pool| {
         let mut reader = ImportReader {
             git: &git,
             pool,
@@ -123,10 +124,11 @@ pub(crate) fn translate_bound_tree(
             limits: ImportLimits {
                 total_bytes: Some(tree_budget),
                 preserve_gitlinks: true,
+                large_blob_budget: *remaining_large,
                 ..NORMAL_IMPORT
             },
             bytes: 0,
-            large_bytes_left: None,
+            large_bytes_left: *remaining_large,
             preserved_signed_commits: 0,
             preserved_signed_tags: 0,
             preserved_encoded_commits: 0,
@@ -136,8 +138,9 @@ pub(crate) fn translate_bound_tree(
             locally_recovered_objects: 0,
         };
         let native = reader.translate(tree, GitKind::Tree)?;
-        Ok((native.id, reader.bytes))
+        Ok((native.id, reader.bytes, reader.large_bytes_left))
     })?;
     *remaining -= used_before_tree + used;
+    *remaining_large = large_left;
     Ok(native)
 }

@@ -1005,6 +1005,17 @@ impl<'a> ImportReader<'a, '_> {
         ))
     }
 
+    fn charge_decoded_input(&mut self, length: u64) -> io::Result<()> {
+        if let Some(limit) = self.limits.total_bytes {
+            self.bytes = self
+                .bytes
+                .checked_add(length)
+                .filter(|bytes| *bytes <= limit)
+                .ok_or_else(|| invalid("Git check exceeds its decoded input budget"))?;
+        }
+        Ok(())
+    }
+
     fn translate(&mut self, start: GitId, kind: GitKind) -> io::Result<Imported> {
         let mut pending = vec![(start, kind, false)];
         let mut active = HashSet::new();
@@ -1033,6 +1044,7 @@ impl<'a> ImportReader<'a, '_> {
                     *remaining = remaining.checked_sub(header.size()).ok_or_else(|| {
                         invalid("Git large-Blob import exceeds the approved byte budget")
                     })?;
+                    self.charge_decoded_input(header.size())?;
                     let native = large_stream::import_blob(git, self.pool, id, header.size())?;
                     self.locally_recovered_objects += usize::from(from_donor);
                     self.map.insert(
@@ -1047,12 +1059,8 @@ impl<'a> ImportReader<'a, '_> {
             }
             let raw = read_git_object_with_header(git, id, expected, header)?;
             self.locally_recovered_objects += usize::from(from_donor && !finalizing);
-            if let Some(limit) = self.limits.total_bytes.filter(|_| !finalizing) {
-                self.bytes = self
-                    .bytes
-                    .checked_add(raw.data.len() as u64)
-                    .filter(|bytes| *bytes <= limit)
-                    .ok_or_else(|| invalid("Git check exceeds its decoded input budget"))?;
+            if !finalizing {
+                self.charge_decoded_input(raw.data.len() as u64)?;
             }
             if expected == GitKind::Blob {
                 let native = if let Some(ingest) = self.blob_ingest.as_deref_mut() {
