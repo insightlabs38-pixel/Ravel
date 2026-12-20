@@ -1,0 +1,47 @@
+{
+  "initial": {
+    "action": "create",
+    "algorithm": "sha1",
+    "git_tip": "ffb2d2cb74a1de60819b21b939f7209aa53e91c1",
+    "native_tip": "ec81f6110c7ab58dcf2623bd37309051bf164463aedbe512ab5ff72a52e9212b",
+    "observed_objects": 934,
+    "preserved_signed_commits": 219,
+    "previous": null,
+    "published": true,
+    "tracking": "incoming",
+    "upstream": "linked-review"
+  },
+  "advanced": {
+    "action": "fast_forward",
+    "algorithm": "sha1",
+    "git_tip": "04a34e757541a1b0221b0e711c7cb938b8afa50f",
+    "native_tip": "0aa95ea1e80f7b40c9f482c7076d45c1b5c70f22305126bfb3886f551ee580f3",
+    "observed_objects": 12,
+    "preserved_signed_commits": 0,
+    "previous": "ec81f6110c7ab58dcf2623bd37309051bf164463aedbe512ab5ff72a52e9212b",
+    "published": true,
+    "reused_boundary": {
+      "git_commit": "ffb2d2cb74a1de60819b21b939f7209aa53e91c1",
+      "native_commit": "ec81f6110c7ab58dcf2623bd37309051bf164463aedbe512ab5ff72a52e9212b",
+      "translated_objects": 11
+    },
+    "tracking": "incoming",
+    "upstream": "linked-review"
+  },
+  "returned": {
+    "action": "create",
+    "algorithm": "sha1",
+    "branch": "review",
+    "git_tip": "04a34e757541a1b0221b0e711c7cb938b8afa50f",
+    "installed_objects": 937,
+    "installed_pack": "e3a4e037a39a893ce256dbad035053357fe7c33f",
+    "native_tip": "0aa95ea1e80f7b40c9f482c7076d45c1b5c70f22305126bfb3886f551ee580f3",
+    "previous": null,
+    "published": true,
+    "verified_objects": 937
+  },
+  "git_ref_storage": "reftable",
+  "strict_fsck": true,
+  "linked_control_unchanged": true,
+  "dirty_source_not_exported": true
+}

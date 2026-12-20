@@ -304,6 +304,37 @@ impl SelectedRefs {
         })
     }
 
+    pub(super) fn require_linked_head(
+        &self,
+        linked: &linked::LinkedControl,
+        worktree: &Path,
+        branch: &BranchName,
+    ) -> io::Result<()> {
+        if !linked.uses_reftable()
+            || !linked
+                .administrative
+                .starts_with(self.admin.join("worktrees"))
+        {
+            return Err(invalid(
+                "linked ref is not in the approved reftable registry",
+            ));
+        }
+        self.check_context()?;
+        linked.recheck(worktree, &self.admin)?;
+        // The file HEAD is only a discovery stub in this profile. Read
+        // the authoritative symbolic ref from the bounded administrative
+        // directory instead of treating the stub as a branch name.
+        let current = attached(&self.exe, &linked.administrative)?;
+        linked.recheck(worktree, &self.admin)?;
+        self.check_context()?;
+        if &current != branch {
+            return Err(changed(
+                "the linked Git reftable HEAD differs from the selected branch",
+            ));
+        }
+        Ok(())
+    }
+
     pub(super) fn observe(
         &self,
         algorithm: GitAlgorithm,

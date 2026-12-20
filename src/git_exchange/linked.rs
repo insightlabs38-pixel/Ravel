@@ -10,6 +10,8 @@ const MAX_CONTROL: u64 = 32 << 10;
 pub(super) struct LinkedControl {
     source: PathBuf,
     pub(super) administrative: PathBuf,
+    worktree_identity: same_file::Handle,
+    admin_identity: same_file::Handle,
     head: LinkedHead,
 }
 
@@ -17,6 +19,7 @@ pub(super) struct LinkedControl {
 enum LinkedHead {
     Attached(BranchName),
     Detached(GitId),
+    Reftable,
 }
 
 pub fn import_linked_worktree(
@@ -142,7 +145,19 @@ impl LinkedControl {
         Ok(control)
     }
 
+    pub(super) fn for_reftable(worktree: &Path, common: &Path) -> io::Result<Self> {
+        Self::capture_mode(worktree, common, true)
+    }
+
+    pub(super) fn uses_reftable(&self) -> bool {
+        self.head == LinkedHead::Reftable
+    }
+
     fn capture(worktree: &Path, common: &Path) -> io::Result<Self> {
+        Self::capture_mode(worktree, common, false)
+    }
+
+    fn capture_mode(worktree: &Path, common: &Path, reftable: bool) -> io::Result<Self> {
         if !fs::symlink_metadata(worktree)?.is_dir() {
             return Err(invalid("linked Git worktree must be an ordinary directory"));
         }
@@ -179,18 +194,39 @@ impl LinkedControl {
             ));
         }
         let text = read_line(&administrative.join("HEAD"))?;
-        let head = match text.strip_prefix("ref: refs/heads/") {
-            Some(name) => LinkedHead::Attached(name.parse().map_err(io::Error::other)?),
-            None => LinkedHead::Detached(GitId::from_hex(text.as_bytes()).map_err(git_err)?),
+        let head = if reftable {
+            if text != "ref: refs/heads/.invalid"
+                || !fs::symlink_metadata(administrative.join("reftable"))?.is_dir()
+            {
+                return Err(invalid("linked Git reftable controls are incomplete"));
+            }
+            match fs::symlink_metadata(administrative.join("config.worktree")) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+                Err(error) => return Err(error),
+                Ok(_) => {
+                    return Err(invalid(
+                        "linked reftable configuration overrides are unsupported",
+                    ));
+                }
+            }
+            check_git_nodes(administrative.join("reftable"), false)?;
+            LinkedHead::Reftable
+        } else {
+            match text.strip_prefix("ref: refs/heads/") {
+                Some(name) => LinkedHead::Attached(name.parse().map_err(io::Error::other)?),
+                None => LinkedHead::Detached(GitId::from_hex(text.as_bytes()).map_err(git_err)?),
+            }
         };
         Ok(Self {
+            worktree_identity: same_file::Handle::from_path(&source)?,
+            admin_identity: same_file::Handle::from_path(&administrative)?,
             source,
             administrative,
             head,
         })
     }
     pub(super) fn recheck(&self, source: &Path, common: &Path) -> io::Result<()> {
-        if Self::capture(source, common)? != *self {
+        if Self::capture_mode(source, common, self.uses_reftable())? != *self {
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
                 "Git worktree linkage changed during verification",

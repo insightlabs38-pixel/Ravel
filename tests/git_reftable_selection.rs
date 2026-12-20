@@ -324,3 +324,139 @@ fn roundtrip(algorithm: &str) {
     git(&result, &["fsck", "--strict"]);
     git(&result, &["refs", "verify", "--strict"]);
 }
+
+#[test]
+#[ignore = "requires local Git with reftable support"]
+fn linked_reftable_bridge_checks_the_logical_worktree_head_not_the_stub() {
+    let tmp = tempfile::tempdir().unwrap();
+    for algorithm in ["sha1", "sha256"] {
+        let at = tmp.path().join(algorithm);
+        let source = at.join("source");
+        let linked = at.join("linked");
+        let native = at.join("native");
+        fs::create_dir_all(&source).unwrap();
+        fs::create_dir(&native).unwrap();
+        git(
+            &source,
+            &[
+                "init",
+                "--ref-format=reftable",
+                &format!("--object-format={algorithm}"),
+                "-b",
+                "main",
+            ],
+        );
+        git(&source, &["commit", "--allow-empty", "-m", "common base"]);
+        let base = String::from_utf8(git(&source, &["rev-parse", "HEAD"])).unwrap();
+        git(
+            &source,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "linked-review",
+                linked.to_str().unwrap(),
+            ],
+        );
+        let admin = source.join(".git/worktrees/linked");
+        assert_eq!(
+            fs::read_to_string(admin.join("HEAD")).unwrap().trim(),
+            "ref: refs/heads/.invalid"
+        );
+        assert_eq!(
+            String::from_utf8(git(&linked, &["symbolic-ref", "HEAD"])).unwrap().trim(),
+            "refs/heads/linked-review"
+        );
+        fs::write(linked.join("pinned.txt"), b"exact linked reftable body").unwrap();
+        git(&linked, &["add", "pinned.txt"]);
+        git(&linked, &["commit", "-m", "independent linked tip"]);
+        let head = String::from_utf8(git(&linked, &["rev-parse", "HEAD"])).unwrap();
+        ok(ravel(&native, &["init"]));
+        let request = |branch: &str, tip: &str, previous: Option<&str>| {
+            let mut args = vec![
+                "--json",
+                "git",
+                "bridge-fetch",
+                linked.to_str().unwrap(),
+                "--linked-common",
+                source.to_str().unwrap(),
+                "--reftable",
+                "--branch",
+                branch,
+                "--expect-git",
+                tip,
+                "--into",
+                "incoming",
+            ];
+            if let Some(previous) = previous {
+                args.extend(["--expect-local", previous, "--reuse-boundary"]);
+            }
+            ravel(&native, &args)
+        };
+        assert!(!request("main", base.trim(), None).status.success());
+        let initial: Value =
+            serde_json::from_slice(&ok(request("linked-review", head.trim(), None))).unwrap();
+        assert_eq!(initial["bridge"]["git_tip"], head.trim());
+        let previous = initial["bridge"]["native_tip"].as_str().unwrap();
+        fs::write(linked.join("pinned.txt"), b"next exact body").unwrap();
+        git(&linked, &["add", "pinned.txt"]);
+        git(&linked, &["commit", "-m", "advance linked reftable"]);
+        let next = String::from_utf8(git(&linked, &["rev-parse", "HEAD"])).unwrap();
+        git(&linked, &["checkout", "--detach"]);
+        assert!(
+            !request("linked-review", next.trim(), Some(previous))
+                .status
+                .success()
+        );
+        git(&linked, &["checkout", "linked-review"]);
+        let controls = ["HEAD", "commondir", "gitdir", "index"]
+            .map(|name| fs::read(admin.join(name)).unwrap());
+        fs::write(linked.join("pinned.txt"), b"dirty worktree body").unwrap();
+        let updated: Value =
+            serde_json::from_slice(&ok(request("linked-review", next.trim(), Some(previous))))
+                .unwrap();
+        assert_eq!(updated["bridge"]["git_tip"], next.trim());
+        assert_eq!(
+            updated["bridge"]["reused_boundary"]["git_commit"],
+            head.trim()
+        );
+        assert_eq!(
+            controls,
+            ["HEAD", "commondir", "gitdir", "index"]
+                .map(|name| fs::read(admin.join(name)).unwrap())
+        );
+        assert_eq!(
+            fs::read(linked.join("pinned.txt")).unwrap(),
+            b"dirty worktree body"
+        );
+        assert_eq!(git(&source, &["rev-parse", "HEAD"]), base.as_bytes());
+        ok(ravel(&native, &["verify", "--deep"]));
+        let exported = at.join("returned.git");
+        ok(ravel(
+            &native,
+            &[
+                "git",
+                "export",
+                "--from",
+                "incoming",
+                "--branch",
+                "out",
+                "--algorithm",
+                algorithm,
+                "--reftable",
+                "--into",
+                exported.to_str().unwrap(),
+            ],
+        ));
+        assert_eq!(
+            git(&exported, &["rev-parse", "refs/heads/out"]),
+            next.as_bytes()
+        );
+        assert_eq!(
+            git(&exported, &["show", "out:pinned.txt"]),
+            b"next exact body"
+        );
+        git(&exported, &["refs", "verify", "--strict"]);
+        git(&exported, &["fsck", "--strict"]);
+    }
+}

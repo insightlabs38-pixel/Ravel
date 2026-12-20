@@ -201,7 +201,15 @@ pub fn fetch_bridge_with_options(
     )?;
     let linked_control = linked_common
         .map(|_| {
-            linked::LinkedControl::for_branch(request.source, &common_directory, request.upstream)
+            if approved_table {
+                linked::LinkedControl::for_reftable(request.source, &common_directory)
+            } else {
+                linked::LinkedControl::for_branch(
+                    request.source,
+                    &common_directory,
+                    request.upstream,
+                )
+            }
         })
         .transpose()?;
     let boundary_seal = shallow::optional_boundary_seal(source.git_dir(), source.object_hash())?;
@@ -257,8 +265,14 @@ pub fn fetch_bridge_with_options(
         }
         if let Some(observer) = &table {
             let algorithm = GitAlgorithm::from_hash(source.object_hash())?;
+            if let Some(control) = &linked_control {
+                observer.require_linked_head(control, request.source, request.upstream)?;
+            }
             let found =
                 observer.observe(algorithm, request.upstream, &selected, &BTreeSet::new())?;
+            if let Some(control) = &linked_control {
+                observer.require_linked_head(control, request.source, request.upstream)?;
+            }
             Ok(select_refs(found, Some(request.upstream))?.0)
         } else {
             Ok(read_selected_source_refs(&source, Some(request.upstream))?.0)

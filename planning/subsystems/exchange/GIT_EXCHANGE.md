@@ -1377,3 +1377,19 @@ returned 14,268 strict-checked Git objects. Separately, the
 [linked-submodule review trial](../../research/exchange/GIT_LINKED_REVIEW_GITLINK_RIPGREP_QOI.json)
 carried a real QOI Gitlink from a linked ripgrep worktree into a review
 ref in another working Git repository, with an exact 14,269-object return.
+
+### Linked Git worktrees backed by reftable
+
+`git bridge-fetch LINKED --linked-common COMMON --reftable` verifies both
+worktree pointers, then reads the attached branch from the linked
+administrative reftable. A physical HEAD stub is not a ref or source
+authority. Both the worktree binding and the logical HEAD are rechecked
+around selected common-ref capture; per-worktree config overrides
+are not implicitly loaded.
+
+The [real QOI round trip](../../research/exchange/GIT_LINKED_REFTABLE_QOI.json)
+fast-forwarded a linked source without touching its index, pointer
+or reftable records, and returned 937 verified objects to an
+independent bare reftable repository. Ordinary files-ref worktrees
+remain covered. SHA-1 and SHA-256 tests also refuse a detached
+logical HEAD, even though the physical stub is the same.
