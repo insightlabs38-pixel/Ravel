@@ -431,6 +431,22 @@ enum GitCommand {
         #[arg(long)]
         plan: bool,
     },
+    /// Preview or advance a local bare Git branch from an exact native revision.
+    BridgePush {
+        target: PathBuf,
+        #[arg(long)]
+        branch: ravel::refs::BranchName,
+        #[arg(long, default_value = "@")]
+        from: ravel::selector::Revision,
+        #[arg(long)]
+        expect_native: ravel::object::ObjectId,
+        #[arg(long, required_unless_present = "expect_absent")]
+        expect_git: Option<String>,
+        #[arg(long, conflicts_with = "expect_git")]
+        expect_absent: bool,
+        #[arg(long)]
+        plan: bool,
+    },
     /// Look up a full SHA-1 or SHA-256 Git object ID from import.
     Map { id: String },
 }
@@ -1646,6 +1662,45 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
                     result.action,
                     result.tracking,
                     result.native_tip,
+                    if *plan {
+                        "preview only"
+                    } else if result.published {
+                        "published"
+                    } else {
+                        "already current"
+                    }
+                )
+            }
+        }
+        GitCommand::BridgePush {
+            target,
+            branch,
+            from,
+            expect_native,
+            expect_git,
+            expect_absent: _,
+            plan,
+        } => {
+            let result = git_exchange::push_bridge(
+                &repository_at(cli)?,
+                &git_exchange::GitBridgePushRequest {
+                    target,
+                    branch,
+                    from,
+                    expected_native: *expect_native,
+                    expected_git: expect_git.as_deref(),
+                    preview: *plan,
+                },
+            )?;
+            if cli.json {
+                writeln!(out, "{}", json!({"schema":1,"bridge":result}))
+            } else {
+                writeln!(
+                    out,
+                    "{} {} at {} ({})",
+                    result.action,
+                    result.branch,
+                    result.git_tip,
                     if *plan {
                         "preview only"
                     } else if result.published {

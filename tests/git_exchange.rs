@@ -1146,6 +1146,10 @@ fn explicit_git_signature_preservation_keeps_exact_same_format_objects() {
     let temp = tempfile::tempdir().unwrap();
     for (algorithm, other) in [("sha1", "sha256"), ("sha256", "sha1")] {
         let from = source_with_algorithm(temp.path(), algorithm, algorithm);
+        // Retain the executable in history but select a portable file mode
+        // for the signed checkout exercised on every native platform.
+        git(&from, &["update-index", "--chmod=-x", "nested/core"]);
+        git(&from, &["commit", "-m", "select portable checkout mode"]);
         let parent = git(&from, &["rev-parse", "HEAD"]);
         let tree = git(&from, &["rev-parse", "HEAD^{tree}"]);
         let write = |extra: &str| {
@@ -1361,4 +1365,113 @@ fn pinned_git_bridge_previews_and_advances_only_its_inactive_native_ref() {
     );
     assert_eq!(fs::read(destination.join("local")).unwrap(), b"dirty local");
     native.verify(true).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn outbound_bridge_updates_only_a_pinned_local_bare_branch() {
+    use ravel::{
+        format::Identity,
+        git_exchange::{GitBridgePushRequest, push_bridge},
+        selector::Revision,
+    };
+    if !external_git() {
+        eprintln!("Git executable unavailable: outbound bridge was not exercised.");
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let main = "main".parse().unwrap();
+    for algorithm in ["sha1", "sha256"] {
+        let from = source_with_algorithm(tmp.path(), &format!("checkout-{algorithm}"), algorithm);
+        let base = git(&from, &["rev-parse", "HEAD"]);
+        let bare = tmp.path().join(format!("bare-{algorithm}"));
+        git(
+            tmp.path(),
+            &[
+                "clone",
+                "--bare",
+                from.to_str().unwrap(),
+                bare.to_str().unwrap(),
+            ],
+        );
+        git(&bare, &["pack-refs", "--all"]);
+        let into = tmp.path().join(format!("native-{algorithm}"));
+        ravel::git_exchange::import_checkout(&from, &into, None).unwrap();
+        let native = Repository::open(&into).unwrap();
+        let old_native = native.read_branch(&main).unwrap().unwrap();
+        fs::write(into.join("transferred"), b"outbound bridge content").unwrap();
+        native
+            .stage_files(vec!["transferred".parse().unwrap()])
+            .unwrap();
+        let change = native
+            .commit_staged(
+                &main,
+                Identity {
+                    name: b"Fixture".to_vec(),
+                    email: b"fixture@example.test".to_vec(),
+                    seconds: 1_760_000_000,
+                    offset_minutes: 0,
+                },
+                b"outbound native commit".to_vec(),
+            )
+            .unwrap();
+        let push = |to: &Path, local, expected, preview| {
+            push_bridge(
+                &native,
+                &GitBridgePushRequest {
+                    target: to,
+                    branch: &main,
+                    from: &Revision::Commit(local),
+                    expected_native: local,
+                    expected_git: expected,
+                    preview,
+                },
+            )
+        };
+        let physical_before = git(&bare, &["count-objects", "-v"]);
+        assert!(push(&from, change, Some(&base), false).is_err());
+        assert!(push(&bare, change, None, false).is_err());
+        let plan = push(&bare, change, Some(&base), true).unwrap();
+        assert!(!plan.published && plan.action == "fast_forward");
+        assert_eq!(git(&bare, &["count-objects", "-v"]), physical_before);
+        assert_eq!(git(&bare, &["rev-parse", "HEAD"]), base);
+        let success = push(&bare, change, Some(&base), false).unwrap();
+        assert!(success.published && success.installed_objects > 0);
+        assert_eq!(success.git_tip, plan.git_tip);
+        assert_eq!(git(&bare, &["rev-parse", "HEAD"]), success.git_tip);
+        assert_eq!(
+            git(&bare, &["show", "HEAD:transferred"]),
+            "outbound bridge content"
+        );
+        git(&bare, &["fsck", "--full"]);
+        assert!(push(&bare, change, Some(&base), false).is_err());
+        let retry = push(&bare, change, Some(&success.git_tip), false).unwrap();
+        assert!(!retry.published && retry.installed_objects == 0 && retry.action == "unchanged");
+        let unchanged = git(&bare, &["count-objects", "-v"]);
+        assert!(
+            push(&bare, old_native, Some(&success.git_tip), false)
+                .unwrap_err()
+                .to_string()
+                .contains("diverged")
+        );
+        assert_eq!(git(&bare, &["count-objects", "-v"]), unchanged);
+        assert_eq!(git(&from, &["rev-parse", "HEAD"]), base);
+        assert_eq!(native.read_branch(&main).unwrap(), Some(change));
+        let side = "side".parse().unwrap();
+        let separate = push_bridge(
+            &native,
+            &GitBridgePushRequest {
+                target: &bare,
+                branch: &side,
+                from: &Revision::Commit(old_native),
+                expected_native: old_native,
+                expected_git: None,
+                preview: false,
+            },
+        )
+        .unwrap();
+        assert!(separate.published && separate.action == "create");
+        assert_eq!(git(&bare, &["rev-parse", "refs/heads/side"]), base);
+        assert_eq!(git(&bare, &["rev-parse", "HEAD"]), success.git_tip);
+    }
 }

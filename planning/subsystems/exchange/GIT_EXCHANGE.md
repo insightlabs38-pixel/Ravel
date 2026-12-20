@@ -237,3 +237,29 @@ previewed and created an inactive branch from 14,194 Git objects, then
 advanced seven commits to 14,262 objects and 982 signed commits. A repeat
 did not move the ref; staged and dirty native work was unchanged. An
 offline Git export preserved the exact upstream tip and passed Git fsck.
+
+## Explicit outbound bridge to local bare Git
+
+```sh
+ravel --at NATIVE git bridge-push BARE_GIT --branch main --from branch:review \
+  --expect-native NATIVE_ID --expect-git CURRENT_GIT_ID --plan
+ravel --at NATIVE git bridge-push BARE_GIT --branch main --from branch:review \
+  --expect-native NATIVE_ID --expect-git CURRENT_GIT_ID
+```
+
+Use `--expect-absent` instead of `--expect-git` only when creating a new
+branch. The destination must be a local bare repository without registered
+worktrees. Writing is currently Unix-only; preview and ordinary fresh
+`git export` are available on supported Windows hosts. Divergence is
+refused before a destination object is installed. A matching fast-forward
+uses Git's checked ref transaction after validating the entire translated
+closure and syncing newly installed loose objects. Native refs do not move.
+
+In the real ripgrep fixture, preview left the destination unchanged, then
+only 68 absent Git objects were installed from the 14,262-object exact
+closure. The new Git tip matched the upstream object exactly, and independent
+Git fsck passed. A native process-cut test verified that the original Git
+ref remained intact after object writes; the retry needed no new objects.
+
+[Exact two-way evidence](../../research/vcs/GIT_BRIDGE_ROUNDTRIP.json) and
+[outbound reproducer](../../../scripts/git-bridge-outbound-real-holdout.sh).

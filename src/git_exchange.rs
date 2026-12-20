@@ -27,8 +27,10 @@ use std::{
 use uuid::Uuid;
 
 mod bridge;
+mod bridge_push;
 mod inspect;
 pub use bridge::{GitBridgeFetch, GitBridgeRequest, fetch_bridge};
+pub use bridge_push::{GitBridgePush, GitBridgePushRequest, push_bridge};
 pub use inspect::{
     GitBlockerCensus, GitBlockerCount, GitInspection, GitInspectionResult, GitSourceBlocker,
     InspectedGitRef, inspect_source, inspect_source_blockers,

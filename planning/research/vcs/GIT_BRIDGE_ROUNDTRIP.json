@@ -1,0 +1,79 @@
+{
+  "git_to_native": {
+    "exact_offline_git_export": true,
+    "first": {
+      "action": "create",
+      "algorithm": "sha1",
+      "git_tip": "574b20493bcf6f20c1aea43d4b3b9952fc3ee17f",
+      "native_tip": "f1662d8412120fe3ae4f5f5fabdc388c0248beae21675e917db2996a7f52d6b6",
+      "observed_objects": 14194,
+      "preserved_signed_commits": 978,
+      "previous": null,
+      "published": true,
+      "tracking": "upstream",
+      "upstream": "bridge"
+    },
+    "plan": {
+      "action": "create",
+      "algorithm": "sha1",
+      "git_tip": "574b20493bcf6f20c1aea43d4b3b9952fc3ee17f",
+      "native_tip": "f1662d8412120fe3ae4f5f5fabdc388c0248beae21675e917db2996a7f52d6b6",
+      "observed_objects": 14194,
+      "preserved_signed_commits": 978,
+      "previous": null,
+      "published": false,
+      "tracking": "upstream",
+      "upstream": "bridge"
+    },
+    "retry": {
+      "action": "unchanged",
+      "algorithm": "sha1",
+      "git_tip": "3e85c6c148fdce38a99ceeb9d2780dc7b03b4a4f",
+      "native_tip": "22e5c2c3dd205c22e9864e0b831193c3b687ffb75ead55239cacc4a21887834d",
+      "observed_objects": 14262,
+      "preserved_signed_commits": 982,
+      "previous": "22e5c2c3dd205c22e9864e0b831193c3b687ffb75ead55239cacc4a21887834d",
+      "published": false,
+      "tracking": "upstream",
+      "upstream": "bridge"
+    },
+    "second": {
+      "action": "fast_forward",
+      "algorithm": "sha1",
+      "git_tip": "3e85c6c148fdce38a99ceeb9d2780dc7b03b4a4f",
+      "native_tip": "22e5c2c3dd205c22e9864e0b831193c3b687ffb75ead55239cacc4a21887834d",
+      "observed_objects": 14262,
+      "preserved_signed_commits": 982,
+      "previous": "f1662d8412120fe3ae4f5f5fabdc388c0248beae21675e917db2996a7f52d6b6",
+      "published": true,
+      "tracking": "upstream",
+      "upstream": "bridge"
+    },
+    "working_and_staging_preserved": true
+  },
+  "native_to_bare_git": {
+    "applied": {
+      "action": "fast_forward",
+      "algorithm": "sha1",
+      "branch": "bridge",
+      "git_tip": "3e85c6c148fdce38a99ceeb9d2780dc7b03b4a4f",
+      "installed_objects": 68,
+      "native_tip": "22e5c2c3dd205c22e9864e0b831193c3b687ffb75ead55239cacc4a21887834d",
+      "previous": "574b20493bcf6f20c1aea43d4b3b9952fc3ee17f",
+      "published": true,
+      "verified_objects": 14262
+    },
+    "git_fsck": "passed",
+    "plan": {
+      "action": "fast_forward",
+      "algorithm": "sha1",
+      "branch": "bridge",
+      "git_tip": "3e85c6c148fdce38a99ceeb9d2780dc7b03b4a4f",
+      "installed_objects": 0,
+      "native_tip": "22e5c2c3dd205c22e9864e0b831193c3b687ffb75ead55239cacc4a21887834d",
+      "previous": "574b20493bcf6f20c1aea43d4b3b9952fc3ee17f",
+      "published": false,
+      "verified_objects": 14262
+    }
+  }
+}
