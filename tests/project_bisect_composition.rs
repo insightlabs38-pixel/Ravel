@@ -12,34 +12,34 @@ use std::{collections::BTreeMap, fs, process::Command};
 
 #[test]
 fn exact_composition_probes_isolate_an_interaction_without_publishing_anything() {
-    composition_fixture(None, false, false, false, false);
+    composition_fixture(None, false, false, false, false, false);
 }
 
 #[test]
 fn adaptive_bisect_proves_an_interaction_across_eight_native_repositories() {
-    composition_fixture(None, true, false, false, false);
+    composition_fixture(None, true, false, false, false, false);
 }
 
 #[test]
 fn exhaustive_experiment_handles_five_components_and_three_observations() {
-    composition_fixture(None, false, true, false, false);
+    composition_fixture(None, false, true, false, false, false);
 }
 
 #[test]
 #[ignore = "deliberate 510-Run native composition qualification"]
 fn exhaustive_experiment_records_every_intervention_across_nine_repositories() {
-    composition_fixture(None, false, true, true, false);
+    composition_fixture(None, false, true, true, false, false);
 }
 
 #[test]
 #[ignore = "deliberate 263-Run native adaptive resume qualification"]
 fn adaptive_resume_preserves_streamed_evidence_across_the_old_run_ceiling() {
-    composition_fixture(None, true, false, true, false);
+    composition_fixture(None, true, false, true, false, false);
 }
 
 #[test]
 fn task_verdict_diagnoses_the_selected_task_despite_a_failing_sibling() {
-    composition_fixture(None, false, false, false, true);
+    composition_fixture(None, false, false, false, true, false);
 }
 
 #[cfg(target_os = "linux")]
@@ -52,7 +52,13 @@ fn docker_composition_probes_retain_failure_evidence_without_publishing() {
         false,
         false,
         false,
+        false,
     );
+}
+
+#[test]
+fn recommendation_keeps_an_exact_older_commit_even_when_endpoint_trees_match() {
+    composition_fixture(None, false, false, false, false, true);
 }
 
 fn composition_fixture(
@@ -61,6 +67,7 @@ fn composition_fixture(
     wide: bool,
     large: bool,
     task_scope: bool,
+    same_tree: bool,
 ) {
     let provider = if image.is_some() {
         "docker"
@@ -90,6 +97,8 @@ fn composition_fixture(
         8
     } else if wide {
         5
+    } else if same_tree {
+        4
     } else {
         3
     }] {
@@ -145,6 +154,18 @@ needs=['check']
     let good = create(None, BTreeMap::new());
     let mut new_pins = BTreeMap::new();
     for (name, root, repo) in &components {
+        if same_tree && *name == "docs" {
+            let older = repo.inspect_revision(&Revision::Current).unwrap();
+            let mut metadata = older.commit;
+            metadata.parents = vec![older.id];
+            metadata.message = b"no tree change".to_vec();
+            let newer = repo
+                .pool()
+                .put_metadata(&ravel::format::MetadataObject::Commit(metadata))
+                .unwrap();
+            new_pins.insert((*name).into(), Revision::Commit(newer));
+            continue;
+        }
         fs::write(root.join("pin"), b"1").unwrap();
         repo.stage_files(vec!["pin".parse().unwrap()]).unwrap();
         let commit = repo
@@ -204,6 +225,7 @@ needs=['check']
                     budget,
                     "--repeats",
                     repeats,
+                    "--recommend",
                     "--into",
                 ])
                 .arg(into)
@@ -316,6 +338,69 @@ needs=['check']
     );
     assert_eq!(report["non_monotone"], wide);
     assert_eq!(report["unstable"], false);
+    let suggestion = &answer["observed_passing_candidate"];
+    let observed_rows = report["observations"].as_array().unwrap();
+    let count = observed_rows
+        .iter()
+        .filter(|row| row["status"] == "pass" && !row["selected"].as_array().unwrap().is_empty())
+        .map(|row| row["selected"].as_array().unwrap().len())
+        .max();
+    if let Some(count) = count {
+        assert_eq!(
+            suggestion["selected_newer"].as_array().unwrap().len(),
+            count
+        );
+        assert_eq!(suggestion["base"], bad.to_string());
+        assert_eq!(
+            suggestion["verdict_scope"],
+            if task_scope { "task" } else { "run" }
+        );
+        let candidate = observed_rows
+            .iter()
+            .find(|row| row["identity"] == suggestion["hypothesis"])
+            .unwrap();
+        assert_eq!(
+            candidate["effective_content"],
+            suggestion["effective_content"]
+        );
+        assert_eq!(candidate["passes"], suggestion["passing_runs"]);
+        let old = project.snapshot(good).unwrap().unwrap();
+        let new = project.snapshot(bad).unwrap().unwrap();
+        let pins = suggestion["exact_pins"].as_array().unwrap();
+        assert_eq!(pins.len(), components.len());
+        for (name, _, repo) in &components {
+            let pin = pins.iter().find(|pin| pin["component"] == *name).unwrap();
+            let before = old
+                .pins
+                .iter()
+                .find(|pin| pin.repository == repo.info().id)
+                .unwrap();
+            let after = new
+                .pins
+                .iter()
+                .find(|pin| pin.repository == repo.info().id)
+                .unwrap();
+            let selected = suggestion["selected_newer"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item == *name);
+            let expected = if selected { after } else { before };
+            assert_eq!(pin["commit"], expected.commit.to_string());
+            assert_eq!(pin["tree"], expected.tree.to_string());
+            if same_tree && *name == "docs" {
+                assert_ne!(before.commit, after.commit);
+                assert_eq!(before.tree, after.tree);
+                assert!(!selected);
+            }
+        }
+        assert_eq!(project.snapshot_ref(&main).unwrap(), Some(bad));
+    } else {
+        assert!(suggestion.is_null());
+    }
+    let persisted: serde_json::Value =
+        serde_json::from_slice(&fs::read(ledger.join("REPORT.json")).unwrap()).unwrap();
+    assert!(persisted.get("recommendation").is_none());
     if task_scope {
         assert_eq!(report["verdict"], "task");
         let noise = report["observations"]

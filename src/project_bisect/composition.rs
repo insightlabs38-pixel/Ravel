@@ -51,6 +51,29 @@ pub struct CompositionReport {
     pub unstable: bool,
     pub minimal_observed_failures: Vec<Vec<String>>,
     pub single_removal_witnesses: Vec<Vec<String>>,
+    // Keep persisted PLAN/REPORT bytes compatible with existing ledgers.
+    #[serde(skip)]
+    pub recommendation: Option<ObservedPassingComposition>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ObservedPassingComposition {
+    pub base: String,
+    pub manifest: String,
+    pub hypothesis: String,
+    pub effective_content: String,
+    pub verdict_scope: &'static str,
+    pub selected_newer: Vec<String>,
+    pub exact_pins: Vec<ObservedPassingPin>,
+    pub passing_runs: Vec<Uuid>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ObservedPassingPin {
+    pub component: String,
+    pub repository: Uuid,
+    pub commit: String,
+    pub tree: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -216,7 +239,7 @@ impl Project {
                 .collect::<Vec<_>>()
         };
         let all = u64::MAX >> (64 - changed.len());
-        let plan_one = |mask| {
+        let assemble = |mask| {
             let pins = good
                 .pins
                 .iter()
@@ -230,7 +253,10 @@ impl Project {
                     }
                 })
                 .collect();
-            let snapshot = Snapshot::assemble(&manifest, vec![good.id, bad.id], pins)?;
+            Snapshot::assemble(&manifest, vec![good.id, bad.id], pins)
+        };
+        let plan_one = |mask| {
+            let snapshot = assemble(mask)?;
             let mut pipeline = self.pipeline_from_snapshot(&snapshot, spec.component, spec.path)?;
             if pipeline.pipeline.to_string() != evidence.pipeline
                 || pipeline.config.to_string() != evidence.config
@@ -462,6 +488,55 @@ impl Project {
             })
             .map(|(&mask, _)| names(mask))
             .collect();
+        let recommendation = states
+            .iter()
+            .filter(|&(&mask, state)| mask != 0 && mask != all && *state == "pass")
+            .map(|(&mask, _)| mask)
+            .min_by_key(|&mask| (std::cmp::Reverse(mask.count_ones()), mask))
+            .map(|mask| -> io::Result<ObservedPassingComposition> {
+                let row = &rows[&mask].0;
+                let snapshot = assemble(mask)?;
+                if snapshot.content.to_string() != row.effective_content
+                    || hypothesis_id(good.id, bad.id, snapshot.id).to_string() != row.identity
+                {
+                    return invalid("passing observation differs from its reassembled exact pins");
+                }
+                let exact_pins = snapshot
+                    .pins
+                    .iter()
+                    .map(|pin| {
+                        let component = manifest
+                            .manifest
+                            .components
+                            .iter()
+                            .find(|component| component.id == pin.component)
+                            .ok_or_else(|| {
+                                io::Error::other("passing composition pin is unbound")
+                            })?;
+                        Ok(ObservedPassingPin {
+                            component: component.name.clone(),
+                            repository: pin.repository,
+                            commit: pin.commit.to_string(),
+                            tree: pin.tree.to_string(),
+                        })
+                    })
+                    .collect::<io::Result<Vec<_>>>()?;
+                Ok(ObservedPassingComposition {
+                    base: bad_key.clone(),
+                    manifest: manifest.id.to_string(),
+                    hypothesis: row.identity.clone(),
+                    effective_content: row.effective_content.clone(),
+                    verdict_scope: if spec.verdict == super::VerdictScope::Task {
+                        "task"
+                    } else {
+                        "run"
+                    },
+                    selected_newer: row.selected.clone(),
+                    exact_pins,
+                    passing_runs: row.passes.clone(),
+                })
+            })
+            .transpose()?;
         let report = CompositionReport {
             good: good_key,
             bad: bad_key,
@@ -478,6 +553,7 @@ impl Project {
             unstable,
             minimal_observed_failures,
             single_removal_witnesses,
+            recommendation,
         };
         if resume {
             ledger::prove_report(&into.join(format!("REPORT-{}.json", spec.budget)), &report)?;

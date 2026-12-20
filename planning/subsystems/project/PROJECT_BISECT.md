@@ -287,3 +287,11 @@ successful selected attempt with an observed zero exit; replayed, skipped,
 ambiguous and interrupted attempts are still not passing evidence. The
 mode is pinned in the experiment plan and resume checks. It never counts
 as full Run qualification. The default `--verdict run` is unchanged.
+
+`bisect-composition --recommend` prints the exact pins of the passing
+experimental composition that retained the most newer components among
+the ones actually observed. It uses the selected Run or task verdict and
+does not assume failures are monotone. It names the observed content and
+Runs, keeps exact Commit pins even when endpoint Trees match, and does not
+prepare, approve or publish a Snapshot. The saved ledger and its load
+protocol are unchanged.

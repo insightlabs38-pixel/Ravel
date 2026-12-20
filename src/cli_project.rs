@@ -91,6 +91,9 @@ pub(super) struct ProjectBisectCompositionArgs {
     /// Advisory verdict scope: run (default) or task.
     #[arg(long, default_value = "run")]
     verdict: ravel::project_bisect::VerdictScope,
+    /// Report the largest observed passing candidate as exact advisory pins.
+    #[arg(long)]
+    recommend: bool,
     /// Discard private checkouts after conclusive Runs; keep evidence and inconclusive checkouts.
     #[arg(long)]
     compact_ledger: bool,
@@ -1171,6 +1174,7 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
             repeats,
             verdict,
             compact_ledger,
+            recommend,
             into,
         }) => {
             let spec = ravel::project_bisect::CompositionExperiment {
@@ -1197,7 +1201,12 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
                 project.bisect_composition(spec)?
             };
             if cli.json {
-                writeln!(out, "{}", json!({"schema":1,"composition":report}))
+                let mut json = json!({"schema":1,"composition":report});
+                if *recommend {
+                    json["observed_passing_candidate"] =
+                        serde_json::to_value(&report.recommendation).map_err(io::Error::other)?;
+                }
+                writeln!(out, "{json}")
             } else {
                 writeln!(
                     out,
@@ -1225,6 +1234,21 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
                         "Observed minimal failing combination: {}",
                         failure.join(", ")
                     )?;
+                }
+                if *recommend {
+                    if let Some(candidate) = report.recommendation {
+                        writeln!(
+                            out,
+                            "Largest observed passing candidate: {} newer pins ({} verdict). No proposal created.",
+                            candidate.selected_newer.len(),
+                            candidate.verdict_scope
+                        )?;
+                        for pin in candidate.exact_pins {
+                            writeln!(out, "  {}=commit:{}", pin.component, pin.commit)?;
+                        }
+                    } else {
+                        writeln!(out, "No non-baseline composition was observed passing.")?;
+                    }
                 }
                 writeln!(
                     out,
