@@ -753,3 +753,21 @@ a three-object native component containing the real QOI header needed
 82,908 of 1,352,447 catalog bytes, with identical packed output. Selecting
 the complete 928-object real QOI history needed 1,309,150 bytes instead;
 widely spread object IDs can touch almost every page.
+
+### Read an immutable Project bank from a ref-free mirror
+
+`project-bank-pin --project UUID --expect-snapshot ID` captures the
+authenticated immutable bank named by a source ref. On a mirror,
+`project-clone` and `project-clone-component` accept that exact
+`--bank ID --expect-snapshot ID` pair with the Project UUID. They
+read no source ref, request no write probe, and verify the bank
+header and full chosen native closure before local publication.
+The pin grants no remote write or protected promotion authority.
+
+In the [independent Garage mirror](../../research/exchange/S3_REF_FREE_PROJECT_MIRROR_GARAGE.json),
+the operator fixture copied the immutable objects and remote marker
+from RustFS but **no Project refs**. Garage lacked required conditional
+writes. Ravel still restored the whole two-component Project (including
+an exact 72 MiB segmented file) and a separate packed QOI component.
+A wrong Snapshot or missing page left no destination. This is
+read-only recovery, not mutable replication or privileged mirror setup.

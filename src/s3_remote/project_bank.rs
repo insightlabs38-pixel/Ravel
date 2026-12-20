@@ -13,6 +13,23 @@ use crate::project_exchange::{
 };
 use std::{cell::Cell, collections::VecDeque, io::Read};
 
+/// Names an exact immutable bank, not authorization to update any remote ref.
+#[derive(Clone, Copy, Debug, Serialize)]
+pub struct S3PinnedProjectBank {
+    pub project: Uuid,
+    #[serde(serialize_with = "serialize_bank_object_id")]
+    pub snapshot: ObjectId,
+    #[serde(serialize_with = "serialize_bank_object_id")]
+    pub bank: ObjectId,
+}
+
+fn serialize_bank_object_id<S: serde::Serializer>(
+    value: &ObjectId,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.collect_str(value)
+}
+
 /// Physical installation policy for one selected exact Project component.
 #[derive(Clone, Copy, Default)]
 pub struct S3ComponentCloneOptions<'a> {
@@ -20,6 +37,8 @@ pub struct S3ComponentCloneOptions<'a> {
     pub packed: bool,
     pub resume_dir: Option<&'a Path>,
     pub sparse_catalog: bool,
+    /// Exact externally retained bank; must be paired with an exact Snapshot.
+    pub bank: Option<ObjectId>,
 }
 
 #[derive(Default)]
@@ -1160,6 +1179,43 @@ impl S3Remote {
         Ok((receipt, stats))
     }
 
+    /// Capture a named Project's exact immutable bank and authenticated
+    /// Snapshot header. This does not read payload bodies or grant push authority.
+    pub fn pin_project_bank(
+        &self,
+        project: Uuid,
+        branch: &BranchName,
+        expected: Option<ObjectId>,
+    ) -> io::Result<S3PinnedProjectBank> {
+        let (snapshot, bank) =
+            self.selected_bank_head(project, branch, expected, "Project bank pin")?;
+        self.load_path_export_catalog(bank, project, snapshot)?;
+        Ok(S3PinnedProjectBank {
+            project,
+            snapshot,
+            bank,
+        })
+    }
+
+    /// Restore retained Project objects from a bank even with no remote refs.
+    /// The immutable descriptor and every required body must verify exactly.
+    pub fn clone_pinned_project_bank(
+        &self,
+        pin: S3PinnedProjectBank,
+        into: &Path,
+        reference: &BranchName,
+        resume_dir: Option<&Path>,
+    ) -> io::Result<(ProjectExchangeReceipt, Option<ResumePartStats>)> {
+        self.restore_project_object_bank(
+            pin.bank,
+            pin.project,
+            pin.snapshot,
+            into,
+            reference,
+            resume_dir,
+        )
+    }
+
     /// Verify the exact Project head metadata without downloading component objects.
     pub fn describe_project(
         &self,
@@ -1412,6 +1468,7 @@ impl S3Remote {
                 packed,
                 resume_dir: None,
                 sparse_catalog: false,
+                bank: None,
             },
         )
         .map(|(projection, _)| projection)
@@ -1433,12 +1490,20 @@ impl S3Remote {
             }
             super::resume::require_independent_paths(into, stage)?;
         }
-        let (snapshot, bank) = self.selected_bank_head(
-            project,
-            reference,
-            options.expected_snapshot,
-            "component clone",
-        )?;
+        let (snapshot, bank) = match options.bank {
+            Some(bank) => (
+                options.expected_snapshot.ok_or_else(|| {
+                    invalid("an immutable component bank requires an exact expected Snapshot")
+                })?,
+                bank,
+            ),
+            None => self.selected_bank_head(
+                project,
+                reference,
+                options.expected_snapshot,
+                "component clone",
+            )?,
+        };
         let catalog = if options.sparse_catalog {
             self.load_path_export_catalog(bank, project, snapshot)?
         } else {
@@ -2719,6 +2784,7 @@ mod tests {
             packed: true,
             sparse_catalog: true,
             resume_dir: None,
+            bank: None,
         };
         let kept = t.path().join("kept");
         let (sparse, _) = remote

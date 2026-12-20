@@ -1218,6 +1218,7 @@ fn real_s3_component_projection_recovers_selected_small_or_segmented_repo() {
             packed,
             resume_dir: Some(&stage),
             sparse_catalog: true,
+            bank: None,
         };
         let first = temp.path().join("component-first");
         let (_, cold) = remote

@@ -928,6 +928,9 @@ struct S3ProjectCloneArgs {
     /// Explicitly admit this many decoded Project object bytes.
     #[arg(long)]
     byte_budget: Option<u64>,
+    /// Recover from this exact immutable bank without reading a remote ref.
+    #[arg(long, requires = "expect_snapshot", conflicts_with = "branch")]
+    bank: Option<ObjectId>,
 }
 
 #[cfg(feature = "s3")]
@@ -978,6 +981,9 @@ struct S3ProjectCloneComponentArgs {
     /// Read only paged catalog ranges needed by this component, not the whole bank.
     #[arg(long)]
     sparse_catalog: bool,
+    /// Recover from this exact immutable bank without reading a remote ref.
+    #[arg(long, requires = "expect_snapshot", conflicts_with = "branch")]
+    bank: Option<ObjectId>,
 }
 
 #[cfg(feature = "s3")]
@@ -999,6 +1005,16 @@ enum S3ProjectCommand {
         project: uuid::Uuid,
         #[arg(long, default_value = "main")]
         branch: BranchName,
+    },
+    /// Capture an exact immutable bank reference for independent read mirrors.
+    #[command(name = "project-bank-pin")]
+    BankPin {
+        #[arg(long)]
+        project: uuid::Uuid,
+        #[arg(long, default_value = "main")]
+        branch: BranchName,
+        #[arg(long)]
+        expect_snapshot: Option<ObjectId>,
     },
     /// Restore one exact Project component without fetching sibling objects.
     #[command(name = "project-clone-component")]
@@ -1201,9 +1217,32 @@ fn s3(cli: &crate::Cli, args: &S3Args) -> io::Result<serde_json::Value> {
             into,
             reference,
             resume_dir,
+            bank,
             ..
         })) => {
-            if let Some(cache) = resume_dir {
+            if let Some(bank) = bank {
+                let pin = ravel::s3_remote::S3PinnedProjectBank {
+                    project: *project,
+                    snapshot: (*expect_snapshot).ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "an immutable bank needs --expect-snapshot",
+                        )
+                    })?,
+                    bank: *bank,
+                };
+                let (receipt, stats) = remote.clone_pinned_project_bank(
+                    pin,
+                    into,
+                    reference,
+                    resume_dir.as_deref(),
+                )?;
+                if let Some(stats) = stats {
+                    json!({"schema":1,"project_transfer":receipt,"resume_parts":stats,"project_bank_pin":pin})
+                } else {
+                    json!({"schema":1,"project_transfer":receipt,"project_bank_pin":pin})
+                }
+            } else if let Some(cache) = resume_dir {
                 let (receipt, stats) = remote.clone_project_resuming_at(
                     *project,
                     branch,
@@ -1249,6 +1288,13 @@ fn s3(cli: &crate::Cli, args: &S3Args) -> io::Result<serde_json::Value> {
             json!({"schema":1,"branch":branch.as_str(),
                 "inventory":remote.describe_project(*project,branch)?})
         }
+        S3Command::Project(S3ProjectCommand::BankPin {
+            project,
+            branch,
+            expect_snapshot,
+        }) => {
+            json!({"schema":1,"project_bank_pin":remote.pin_project_bank(*project, branch, *expect_snapshot)?})
+        }
         S3Command::Project(S3ProjectCommand::CloneComponent(S3ProjectCloneComponentArgs {
             project,
             branch,
@@ -1258,6 +1304,7 @@ fn s3(cli: &crate::Cli, args: &S3Args) -> io::Result<serde_json::Value> {
             packed,
             resume_dir,
             sparse_catalog,
+            bank,
             ..
         })) => {
             let (projection, stats) = remote.clone_project_component_with_options(
@@ -1270,6 +1317,7 @@ fn s3(cli: &crate::Cli, args: &S3Args) -> io::Result<serde_json::Value> {
                     packed: *packed,
                     resume_dir: resume_dir.as_deref(),
                     sparse_catalog: *sparse_catalog,
+                    bank: *bank,
                 },
             )?;
             if let Some(stats) = stats {
