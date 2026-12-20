@@ -19,6 +19,35 @@ fn actual_endpoint_round_trips_and_proves_conditional_ref_updates() {
         region: "us-east-1",
         prefix: &prefix,
     };
+    let probe = std::process::Command::new(env!("CARGO_BIN_EXE_ravel"))
+        .args([
+            "--json",
+            "remote",
+            "s3",
+            "--endpoint",
+            &endpoint,
+            "--bucket",
+            &bucket,
+            "--prefix",
+            &prefix,
+            "probe-conditional-writes",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        probe.status.success(),
+        "{}",
+        String::from_utf8_lossy(&probe.stderr)
+    );
+    let observation: serde_json::Value = serde_json::from_slice(&probe.stdout).unwrap();
+    let observed = &observation["conditional_write_probe"];
+    assert_eq!(observed["conditional_writes_verified"], true);
+    assert_eq!(observed["duplicate_create_rejected"], true);
+    assert_eq!(observed["stale_update_rejected"], true);
+    assert!(
+        S3Remote::open(&config).is_err(),
+        "probing must not initialize the prefix"
+    );
     let initialized = S3Remote::initialize(&config).unwrap();
     let remote = S3Remote::open(&config).unwrap();
     assert_eq!(remote.id(), initialized.id());

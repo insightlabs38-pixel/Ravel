@@ -26,6 +26,7 @@ ulimit -s 1024
 "$binary" git compare --help >/dev/null
 "$binary" remote project-push --help >/dev/null
 if "$binary" remote --help | grep -qE '^  s3([[:space:]]|$)'; then
+    "$binary" remote s3 probe-conditional-writes --help >/dev/null
     "$binary" remote s3 project-fetch --help >/dev/null
     "$binary" remote s3 release-fetch --help >/dev/null
 fi

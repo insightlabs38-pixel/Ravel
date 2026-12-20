@@ -579,6 +579,8 @@ pub(super) struct S3Args {
 #[cfg(feature = "s3")]
 #[derive(Subcommand)]
 enum S3Command {
+    /// Use a disposable object to diagnose conditional write compatibility; publish nothing.
+    ProbeConditionalWrites,
     /// Exercise both conditional write guards, then initialize a new prefix.
     Init {
         /// Allow any single Blob within the existing total transfer budget; requires current Ravel readers.
@@ -880,6 +882,10 @@ fn s3(cli: &crate::Cli, args: &S3Args) -> io::Result<serde_json::Value> {
         bucket: &args.bucket,
         prefix: &args.prefix,
     };
+    if let S3Command::ProbeConditionalWrites = args.command {
+        let observation = S3Remote::probe_conditional_writes(&config)?;
+        return Ok(json!({"schema":1, "conditional_write_probe":observation}));
+    }
     if let S3Command::Init { wide_blobs } = args.command {
         return if wide_blobs {
             let remote = S3Remote::initialize_wide(&config)?;
@@ -899,7 +905,7 @@ fn s3(cli: &crate::Cli, args: &S3Args) -> io::Result<serde_json::Value> {
     }
     let remote = S3Remote::open(&config)?;
     Ok(match &args.command {
-        S3Command::Init { .. } => unreachable!(),
+        S3Command::Init { .. } | S3Command::ProbeConditionalWrites => unreachable!(),
         S3Command::ReleasePush {
             archive,
             expect,

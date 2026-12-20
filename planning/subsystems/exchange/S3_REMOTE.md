@@ -11,6 +11,22 @@ ravel remote s3 --endpoint https://s3.example.com --bucket repos --prefix exampl
 
 The repository profile also supports `list`, `fetch --into TRACKING [--base EXACT_OLD_HEAD]`, and Unix `pull`. Fetch moves only a new inactive ref; pull uses the same guarded native worktree transition as local transfer. Source Blob and metadata IDs are native, not S3 ETags. Remote objects are verified before ref publication, and remote ref writes use the observed ETag plus an explicit fast-forward expectation. The adapter proves both conditional operations on a fresh disposable probe key before ref writes. A non-qualifying endpoint is refused rather than receiving an unconditional ref overwrite. Use a dedicated prefix and endpoint, and do not mutate Ravel objects outside the protocol. The adapter needs read, list, and write permissions there; it attempts to delete its own probe key but does not delete repository objects. On ambiguous network failures, inspect the ref before retrying.
 
+Run `probe-conditional-writes` under the same endpoint, bucket and prefix
+to distinguish duplicate-create rejection from matched and stale update
+behavior. It writes only one fresh disposable probe object, checks its
+bytes independently, attempts cleanup, and leaves the remote uninitialized.
+The observation is not authority for a future write; the normal guard remains.
+
+[RustFS 1.1.0 and Garage 2.6.0 receipts](../../research/exchange/S3_PROVIDER_CONDITIONAL_PROBE.json)
+show a practical distinction: RustFS rejected both prohibited writes;
+this Garage fixture accepted both, and Ravel refused native initialization.
+Garage still served a separately copied, exact immutable 12.76 MB artifact
+without the sender; corrupting one fixture part produced no output directory.
+No mutable refs, release authority or native publication on Garage were tested
+successfully. To reproduce the pinned read, use `scripts/qualify-s3.sh
+--fixture-command bash scripts/s3-read-mirror-holdout.sh RAVEL PAYLOAD GARAGE
+scripts/qualify-garage.sh` with a verified loopback Garage binary.
+
 For an exact guard without a prefix listing, use the repository
 `head --branch NAME` subcommand (with global `--json` for automation).
 It validates the remote marker and the named ref, not the referenced

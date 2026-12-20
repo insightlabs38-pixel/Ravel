@@ -13,8 +13,8 @@ to repeat a prompt label; prioritize integrated gaps and their evidence.
 - **Known private Linux full build `714c9aa`:** the unpacked build passed the
   1 MiB stack check, protected two-component reconciliation, offline
   historical release recovery and preview, and foreground failed-update/restart
-  rehearsal. The preceding combined source gate at `0d513b1` passed 605 tests
-  with zero failures and 85 dedicated ignores; later patches have focused gates.
+  rehearsal. The latest isolated combined source gate at `5d2cb47` passed
+  608 tests with zero failures and 85 dedicated ignores.
   This is not a public release. Do not attribute later source capabilities
   to the installed build.
 - **Audit fixes:** archived branch roles must name actual archived refs.
