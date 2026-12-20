@@ -801,3 +801,28 @@ used 1.17 MB. With the source Project offline, the full QEMU component
 recovered all 327,462 native objects and matched its exact tip, all 13
 current Gitlink pins and the original VERSION file. This did not restore
 the entire two-component Project. [Reproducer](../../../scripts/s3-project-real-history-path-holdout.sh).
+
+### Direct packed recovery of an entire Project
+
+Use `project-clone --packed --expect-snapshot ID` from an object-bank ref
+or add `--bank ID` for an immutable mirror. Ravel streams directly into
+new packed repository pools, checks each exact owner closure and the union
+against the pinned bank, then publishes the Project once. Historical
+Snapshots, component identities and pins remain exact; no runtime Runs
+or authority are synthesized.
+
+This avoids the ordinary temporary loose donor pool. Owners remain
+independent: a body shared by two repositories still counts toward each
+owner's installation budget and can be read twice. A bank containing
+only metadata uses the ordinary storage when full packing is not needed.
+Older readers refuse repositories that need a newer physical layout.
+The ordinary restore and remote bank formats are unchanged.
+
+[Real Ravel and QOI holdouts](../../research/exchange/S3_PACKED_WHOLE_PROJECT.jsonl):
+on independent RustFS, both modes recovered the same 9,948 objects,
+two historical Snapshots and a 72 MiB segmented body with the sender
+offline. Allocated repository storage was 202.8 MB ordinary versus
+110.1 MB packed. The single loopback timing pair is a mechanism check,
+not a general speed claim. On an independent ref-free Garage mirror,
+packed whole recovery also verified 75,516,242 decoded bytes; a wrong
+pin and a missing page did not publish a destination.

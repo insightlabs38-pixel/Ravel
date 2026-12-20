@@ -81,6 +81,8 @@ request() { curl -fsS --max-time 30 --aws-sigv4 aws:amz:us-east-1:s3 --user "$AW
 s3() { "$bin" --json remote s3 --endpoint "$RAVEL_S3_TEST_ENDPOINT" --region us-east-1 --bucket "$RAVEL_S3_TEST_BUCKET" --prefix "$prefix" "$@"; }
 probe=$(s3 probe-conditional-writes)
 jq -e ".conditional_write_probe.conditional_writes_verified == false" <<<"$probe" >/dev/null
+options=()
+if [[ "${RAVEL_GARAGE_PROJECT_PACKED:-0}" == 1 ]]; then options+=(--packed); fi
 n=0
 page=""
 while IFS= read -r key; do
@@ -90,9 +92,9 @@ while IFS= read -r key; do
 done <"$root/keys"
 if s3 project-clone --project "$project" --into "$root/no-ref" >"$root/no-ref.log" 2>&1; then exit 1; fi
 test ! -e "$root/no-ref"
-if s3 project-clone --project "$project" --expect-snapshot "$bank" --bank "$bank" --into "$root/wrong-pin" >"$root/wrong-pin.log" 2>&1; then exit 1; fi
+if s3 project-clone "${options[@]}" --project "$project" --expect-snapshot "$bank" --bank "$bank" --into "$root/wrong-pin" >"$root/wrong-pin.log" 2>&1; then exit 1; fi
 test ! -e "$root/wrong-pin"
-s3 project-clone --project "$project" --expect-snapshot "$snapshot" --bank "$bank" --into "$root/restored" >"$root/whole.json"
+s3 project-clone "${options[@]}" --project "$project" --expect-snapshot "$snapshot" --bank "$bank" --into "$root/restored" >"$root/whole.json"
 "$bin" --at "$root/restored" project doctor "$snapshot" --deep >/dev/null
 "$bin" --at "$root/restored" project workspace create mirror --from "$snapshot" >/dev/null
 "$bin" --at "$root/restored" project workspace materialize mirror --into "$root/restored-files" >/dev/null
@@ -105,11 +107,12 @@ test "$(sha256sum "$root/qoi-files/qoi.h"|cut -d" " -f1)" = "$qoi_hash"
 test ! -e "$root/qoi-files/asset"
 test -n "$page"
 request -X DELETE "$RAVEL_S3_TEST_ENDPOINT/$RAVEL_S3_TEST_BUCKET/$page" >/dev/null
-if s3 project-clone --project "$project" --expect-snapshot "$snapshot" --bank "$bank" --into "$root/missing" >"$root/missing.log" 2>&1; then exit 1; fi
+if s3 project-clone "${options[@]}" --project "$project" --expect-snapshot "$snapshot" --bank "$bank" --into "$root/missing" >"$root/missing.log" 2>&1; then exit 1; fi
 test ! -e "$root/missing"
 jq -cn --arg bank "$bank" --arg snapshot "$snapshot" --argjson copied "$n" --arg catalog "$catalog" --slurpfile whole "$root/whole.json" --slurpfile selected "$root/selected.json" \
     "{provider:\"Garage\",bank:\$bank,snapshot:\$snapshot,catalog:\$catalog,mirrored_objects:\$copied,
       exact_whole_bytes:\$whole[0].project_transfer.object_bytes,
+      whole_storage:(\$whole[0].storage // \"ordinary\"),
       sparse_qoi_catalog_bytes:\$selected[0].projection.catalog_bytes,
       exact_whole_and_selected:true,sender_offline:true,no_ref_objects_on_mirror:true,
       conditional_writes_unsupported:true,wrong_pin_and_deleted_page_refused:true}"

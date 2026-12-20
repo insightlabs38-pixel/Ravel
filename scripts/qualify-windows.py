@@ -13,6 +13,8 @@ PORTABILITY = (
     (*CARGO, "test", "--locked", "--workspace"),
     (*CARGO, "run", "--locked", "--no-default-features", "--", "--version"),
     (*CARGO, "check", "--locked", "--features", "s3", "--bin", "ravel"),
+    (*CARGO, "test", "--locked", "--features", "s3", "--lib",
+     "sparse_component_clone_requires_selected_pages_but_not_unrelated_pages"),
     (*CARGO, "test", "--locked", "--test", "git_large_blobs", "--", "--ignored"),
     (*CARGO, "test", "--locked", "--test", "git_reftable_selection", "--", "--ignored"),
     (*CARGO, "test", "--locked", "--features", "signing", "--lib",

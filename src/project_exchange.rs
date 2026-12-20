@@ -1665,6 +1665,60 @@ pub(crate) fn restore_remote_project_bank(
     )
 }
 
+/// Stream each exact owner into its own compact pool. The destination is
+/// visible only after the union of all verified owner closures equals the bank.
+#[cfg(feature = "s3")]
+pub(crate) fn restore_packed_project_bank(
+    data: &[u8],
+    (project, snapshot): (Uuid, ObjectId),
+    (into, reference): (&Path, &BranchName),
+    expected: &BTreeMap<ObjectId, Kind>,
+    byte_budget: Option<u64>,
+    mut fill: impl FnMut(&Repository, &[ObjectId], u64) -> io::Result<(BTreeMap<ObjectId, Kind>, u64)>,
+) -> io::Result<ProjectExchangeReceipt> {
+    let selection = checked_bank_header(data, project, snapshot)?;
+    let groups = selection.roots()?;
+    let mut union = BTreeMap::new();
+    let limit = byte_budget.unwrap_or(bundle::MAX_BYTES);
+    restore_project_directory(into, |stage, final_root| {
+        let mut target = RestoreTarget::create(stage, &selection)?;
+        for (repository, group) in groups {
+            let location = target.area.join(repository.to_string());
+            fs::create_dir(&location)?;
+            let roots = group.trees.keys().copied().collect::<Vec<_>>();
+            let repo =
+                Repository::initialize_bundle_restore(&location, Some(repository), |repo| {
+                    let (records, bytes) = fill(repo, &roots, limit - target.bytes)?;
+                    charge_local_bank_bytes(&mut target.bytes, bytes, byte_budget)?;
+                    target.objects = budget(target.objects, records.len())?;
+                    if group.closure(repo)? != records {
+                        return Err(invalid(
+                            "packed Project restore differs from exact repository closure",
+                        ));
+                    }
+                    for (&id, &kind) in &records {
+                        if expected.get(&id) != Some(&kind) {
+                            return Err(invalid(
+                                "packed Project member differs from bank inventory",
+                            ));
+                        }
+                        union.insert(id, kind);
+                    }
+                    group.verify(repo)
+                })?;
+            target.repositories.insert(repository, repo);
+        }
+        if &union != expected {
+            return Err(invalid(
+                "packed Project bank contains records outside its exact closure",
+            ));
+        }
+        target.finish(final_root, &selection, Some(reference), || {
+            bundle::restore_cut("packed-project-before-ready");
+        })
+    })
+}
+
 pub(crate) fn restore_project_bank_checked(
     data: &[u8],
     bank: &crate::pool::LoosePool,

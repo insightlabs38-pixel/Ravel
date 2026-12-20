@@ -934,6 +934,9 @@ struct S3ProjectCloneArgs {
     /// Recover from this exact immutable bank without reading a remote ref.
     #[arg(long, requires = "expect_snapshot", conflicts_with = "branch")]
     bank: Option<ObjectId>,
+    /// Stream verified history into independent packed repository pools.
+    #[arg(long, requires = "expect_snapshot")]
+    packed: bool,
 }
 
 #[cfg(feature = "s3")]
@@ -1224,9 +1227,41 @@ fn s3(cli: &crate::Cli, args: &S3Args) -> io::Result<serde_json::Value> {
             reference,
             resume_dir,
             bank,
+            packed,
             ..
         })) => {
-            if let Some(bank) = bank {
+            if *packed {
+                let snapshot = (*expect_snapshot).ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "a packed Project clone needs --expect-snapshot",
+                    )
+                })?;
+                let (receipt, stats) = remote.clone_packed_project(
+                    (*project, snapshot),
+                    branch,
+                    *bank,
+                    (into, reference),
+                    resume_dir.as_deref(),
+                )?;
+                let mut result = json!({
+                    "schema": 1,
+                    "project_transfer": receipt,
+                    "storage": "packed_independent_repositories"
+                });
+                if let Some(stats) = stats {
+                    result["resume_parts"] = serde_json::to_value(stats)?;
+                }
+                if let Some(bank) = bank {
+                    result["project_bank_pin"] =
+                        serde_json::to_value(ravel::s3_remote::S3PinnedProjectBank {
+                            project: *project,
+                            snapshot,
+                            bank: *bank,
+                        })?;
+                }
+                result
+            } else if let Some(bank) = bank {
                 let pin = ravel::s3_remote::S3PinnedProjectBank {
                     project: *project,
                     snapshot: (*expect_snapshot).ok_or_else(|| {

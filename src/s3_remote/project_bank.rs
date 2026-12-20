@@ -8,8 +8,8 @@ use crate::project_exchange::{
     BankWorkspaceScope, ComponentPathExport, ComponentProjection, PackedComponentRecords,
     ProjectObjectTransfer, RemoteWorkspaceExport, RemoteWorkspaceSelection, SelectedComponent,
     export_banked_component, export_banked_workspace, restore_component_projection,
-    restore_remote_project_bank, restore_streamed_packed_component, select_banked_component,
-    select_banked_workspace, verify_project_bank_header,
+    restore_packed_project_bank, restore_remote_project_bank, restore_streamed_packed_component,
+    select_banked_component, select_banked_workspace, verify_project_bank_header,
 };
 use std::{cell::Cell, collections::VecDeque, io::Read};
 
@@ -1232,6 +1232,86 @@ impl S3Remote {
         )
     }
 
+    /// Restore a complete Project with independent, packed repository pools.
+    /// The caller must pin the Snapshot even when resolving a named ref.
+    pub fn clone_packed_project(
+        &self,
+        (project, snapshot): (Uuid, ObjectId),
+        branch: &BranchName,
+        bank: Option<ObjectId>,
+        (into, reference): (&Path, &BranchName),
+        resume_dir: Option<&Path>,
+    ) -> io::Result<(ProjectExchangeReceipt, Option<ResumePartStats>)> {
+        match fs::symlink_metadata(into) {
+            Ok(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "S3 Project destination already exists",
+                ));
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+            Err(error) => return Err(error),
+        }
+        let bank = match bank {
+            Some(bank) => bank,
+            None => {
+                self.selected_bank_head(project, branch, Some(snapshot), "packed Project clone")?
+                    .1
+            }
+        };
+        if let Some(path) = resume_dir {
+            super::resume::require_independent_paths(into, path)?;
+        }
+        let descriptor = self.read_bank_descriptor(bank, project, snapshot)?;
+        let (expected, _) = descriptor.inventory(project, snapshot, self.project_byte_budget)?;
+        let cache = resume_dir
+            .map(|path| PartStage::open(path, &ResumePin::new(self.id, project, snapshot, bank)))
+            .transpose()?;
+        let result = restore_packed_project_bank(
+            descriptor.header.as_bytes(),
+            (project, snapshot),
+            (into, reference),
+            &expected,
+            self.project_byte_budget,
+            |repo, roots, remaining| {
+                let mut metadata = crate::pool::MetadataIngest::new(repo.pool())?;
+                let (records, bytes) = repo.pool().populate_provisional(|population| {
+                    self.fetch_bank_metadata_into(
+                        |id, kind| Ok(descriptor.row(id, kind)?.bytes),
+                        roots,
+                        Some(remaining),
+                        |id, object| match metadata.store(object)? {
+                            Some(observed) if observed == id => Ok(()),
+                            Some(_) => Err(invalid("packed Project metadata identity differs")),
+                            None => install_component_metadata(population, id, object),
+                        },
+                    )
+                })?;
+                let metadata = metadata.install(repo.pool())?;
+                let blobs = records
+                    .iter()
+                    .filter(|(_, kind)| **kind == Kind::Blob)
+                    .map(|(&id, &kind)| descriptor.row(id, kind))
+                    .collect::<io::Result<Vec<_>>>()?;
+                let has_blobs = !blobs.is_empty();
+                if has_blobs {
+                    let mut builder = repo.pool().begin_private_restore_pack()?;
+                    self.install_bank_rows_into(
+                        BankInstall::Packed(&mut builder),
+                        blobs.into_iter(),
+                        cache.as_ref(),
+                    )?;
+                    builder.publish()?;
+                }
+                if metadata.is_some() || has_blobs {
+                    bundle::fence_reader_with_layout(repo, metadata.as_ref())?;
+                }
+                Ok((records, bytes))
+            },
+        )?;
+        Ok((result, cache.as_ref().map(PartStage::stats)))
+    }
+
     /// Verify the exact Project head metadata without downloading component objects.
     pub fn describe_project(
         &self,
@@ -1636,6 +1716,16 @@ impl S3Remote {
         &self,
         length: impl Fn(ObjectId, Kind) -> io::Result<u64>,
         root: ObjectId,
+        store: impl FnMut(ObjectId, &MetadataObject) -> io::Result<()>,
+    ) -> io::Result<(BTreeMap<ObjectId, Kind>, u64)> {
+        self.fetch_bank_metadata_into(length, &[root], self.project_byte_budget, store)
+    }
+
+    fn fetch_bank_metadata_into(
+        &self,
+        length: impl Fn(ObjectId, Kind) -> io::Result<u64>,
+        roots: &[ObjectId],
+        byte_budget: Option<u64>,
         mut store: impl FnMut(ObjectId, &MetadataObject) -> io::Result<()>,
     ) -> io::Result<(BTreeMap<ObjectId, Kind>, u64)> {
         let mut queue = VecDeque::new();
@@ -1658,7 +1748,7 @@ impl S3Remote {
                     // The typed catalog bounds the number of unique rows.
                     // Verified, admitted metadata bytes already pay for every
                     // encoded edge; repeated references do not add an I/O job.
-                    charge_project_transfer(&mut bytes, size, self.project_byte_budget)?;
+                    charge_project_transfer(&mut bytes, size, byte_budget)?;
                     entry.insert(kind);
                     if kind != Kind::Blob {
                         queue.push_back((id, kind));
@@ -1667,7 +1757,9 @@ impl S3Remote {
             }
             Ok(())
         };
-        include(root, Kind::Commit, &mut queue)?;
+        for &root in roots {
+            include(root, Kind::Commit, &mut queue)?;
+        }
         while !queue.is_empty() {
             let mut requests = Vec::new();
             let mut lengths = BTreeMap::new();
@@ -2561,6 +2653,52 @@ mod tests {
         let mixed = materialize("mixed", &["alpha", "gamma"]);
         assert_eq!(one + equivalent - both, size as u64);
         assert_eq!(one + distinct, mixed);
+
+        let project_id = project.info().id;
+        let (_, bank) = remote
+            .selected_bank_head(project_id, &branch, Some(snapshot.id), "test")
+            .unwrap();
+        let descriptor = remote
+            .read_bank_descriptor(bank, project_id, snapshot.id)
+            .unwrap();
+        let (_, distinct_bytes) = descriptor.inventory(project_id, snapshot.id, None).unwrap();
+        // The first two independent owners have the same bytes and graph;
+        // charge their shared canonical metadata as well as their Blob.
+        let alpha = Repository::open(&root.path().join("alpha")).unwrap();
+        let closure =
+            crate::bundle::closure_many(&alpha, &[alpha.read_branch(&branch).unwrap().unwrap()])
+                .unwrap();
+        let duplicate_bytes = closure
+            .into_iter()
+            .map(|(id, kind)| descriptor.row(id, kind).unwrap().bytes)
+            .sum::<u64>();
+        assert!(duplicate_bytes > size as u64);
+        let refused = root.path().join("exceeds-install-budget");
+        let remote = remote.with_project_byte_budget(Some(distinct_bytes));
+        let error = remote
+            .clone_packed_project(
+                (project_id, snapshot.id),
+                &branch,
+                Some(bank),
+                (&refused, &branch),
+                None,
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("decoded byte budget"), "{error}");
+        assert!(!refused.exists());
+        let remote = remote.with_project_byte_budget(Some(distinct_bytes + duplicate_bytes));
+        let after = root.path().join("within-install-budget");
+        let (whole, _) = remote
+            .clone_packed_project(
+                (project_id, snapshot.id),
+                &branch,
+                Some(bank),
+                (&after, &branch),
+                None,
+            )
+            .unwrap();
+        assert_eq!(whole.object_bytes, distinct_bytes + duplicate_bytes);
+        assert_eq!(whole.repositories, 3);
     }
 
     #[test]
@@ -2686,7 +2824,13 @@ mod tests {
     #[test]
     fn sparse_component_clone_requires_selected_pages_but_not_unrelated_pages() {
         use crate::{format::Identity, project::ComponentSpec};
-        let t = tempfile::tempdir().unwrap();
+        const CHILD_DESTINATION: &str = "RAVEL_TEST_PACKED_WHOLE_DESTINATION";
+        let child_destination = std::env::var_os(CHILD_DESTINATION);
+        let t = match child_destination.as_ref() {
+            Some(into) => tempfile::tempdir_in(Path::new(into).parent().unwrap()),
+            None => tempfile::tempdir(),
+        }
+        .unwrap();
         let branch: BranchName = "main".parse().unwrap();
         let repo = |name, revisions| {
             let path = t.path().join(name);
@@ -2755,6 +2899,82 @@ mod tests {
         let (_, bank) = remote
             .selected_bank_head(project_id, &branch, Some(snapshot.id), "test")
             .unwrap();
+        if let Some(destination) = child_destination {
+            remote
+                .clone_packed_project(
+                    (project_id, snapshot.id),
+                    &branch,
+                    Some(bank),
+                    (Path::new(&destination), &branch),
+                    None,
+                )
+                .unwrap();
+            panic!("packed Project process cut did not fire");
+        }
+        let packed = t.path().join("entire-packed-project");
+        for (key, value, code) in [
+            ("RAVEL_TEST_BUNDLE_CUT", "packed-project-before-ready", 81),
+            ("RAVEL_PROJECT_RESTORE_DIRECTORY_CUT", "1", 73),
+        ] {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "s3_remote::project_bank::tests::sparse_component_clone_requires_selected_pages_but_not_unrelated_pages",
+                ])
+                .env(CHILD_DESTINATION, &packed)
+                .env(key, value)
+                .output()
+                .unwrap();
+            assert_eq!(output.status.code(), Some(code), "{output:?}");
+            assert!(!packed.exists(), "interrupted whole Project became visible");
+        }
+        let ordinary = t.path().join("entire-ordinary-project");
+        let (whole, _) = remote
+            .clone_packed_project(
+                (project_id, snapshot.id),
+                &branch,
+                Some(bank),
+                (&packed, &branch),
+                None,
+            )
+            .unwrap();
+        let baseline = remote
+            .clone_project(project_id, &branch, &ordinary, &branch)
+            .unwrap();
+        assert_eq!(whole.snapshot, baseline.snapshot);
+        assert_eq!(whole.objects, baseline.objects);
+        assert_eq!(whole.object_bytes, baseline.object_bytes);
+        assert_eq!(whole.repositories, 2);
+        let restored = Project::open(&packed).unwrap();
+        assert_eq!(
+            restored
+                .resolve_snapshot(&SnapshotSelector::Id(snapshot.id))
+                .unwrap(),
+            snapshot
+        );
+        for (name, original) in [("tiny", &small), ("wide", &wide)] {
+            let location = packed
+                .join(".ravel-project/repositories")
+                .join(original.info().id.to_string());
+            let repo = Repository::open(&location).unwrap();
+            assert_eq!(repo.info().id, original.info().id);
+            let native = snapshot
+                .pins
+                .iter()
+                .find(|pin| pin.repository == original.info().id)
+                .unwrap();
+            let output = t.path().join(format!("whole-{name}"));
+            repo.materialize(&Revision::Commit(native.commit), &output)
+                .unwrap();
+            let suffix = if name == "tiny" { 0 } else { 39 };
+            assert_eq!(
+                fs::read(output.join("payload")).unwrap(),
+                format!("{name}-{suffix}").into_bytes()
+            );
+            let id = blob_id(format!("{name}-{suffix}").as_bytes());
+            repo.pool().verify_blob(id).unwrap();
+            assert!(!repo.pool().contains_loose_record(id).unwrap());
+        }
         let full = remote
             .clone_project_component_at(
                 project_id,
@@ -2795,6 +3015,20 @@ mod tests {
                 .unwrap();
         };
         remove(pages.iter().find(|page| !needed(page)).unwrap());
+        let no_whole = t.path().join("packed-missing-sibling-page");
+        assert!(
+            remote
+                .clone_packed_project(
+                    (project_id, snapshot.id),
+                    &branch,
+                    Some(bank),
+                    (&no_whole, &branch),
+                    None
+                )
+                .is_err()
+        );
+        assert!(!no_whole.exists());
+
         let options = S3ComponentCloneOptions {
             expected_snapshot: Some(snapshot.id),
             packed: true,
@@ -3266,6 +3500,21 @@ mod tests {
         assert!(
             error.to_string().contains("outside the exact closure"),
             "{error}"
+        );
+        assert!(!destination.exists());
+        let packed_error = remote
+            .clone_packed_project(
+                (project.info().id, snapshot.id),
+                &branch,
+                Some(id),
+                (&destination, &branch),
+                None,
+            )
+            .unwrap_err();
+        assert!(
+            packed_error
+                .to_string()
+                .contains("outside its exact closure")
         );
         assert!(!destination.exists());
     }
