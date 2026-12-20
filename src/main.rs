@@ -1319,7 +1319,7 @@ fn build_info(cli: &Cli) -> io::Result<()> {
             json!({
                 "schema":1, "version":version, "revision": REVISION,
                 "os": std::env::consts::OS, "arch": std::env::consts::ARCH,
-                "features":features,
+                "features":features, "sqlite":rusqlite::version(),
             })
         );
     }
@@ -1332,6 +1332,7 @@ fn build_info(cli: &Cli) -> io::Result<()> {
     if let Some(revision) = REVISION {
         writeln!(out, "Package source: {revision}")?;
     }
+    writeln!(out, "SQLite: {}", rusqlite::version())?;
     if !features.is_empty() {
         writeln!(out, "Optional features: {}", features.join(", "))?;
     }

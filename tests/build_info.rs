@@ -19,6 +19,12 @@ fn build_info_reports_only_compiled_identity_without_needing_a_repository() {
     );
     assert_eq!(info["os"], std::env::consts::OS);
     assert_eq!(info["arch"], std::env::consts::ARCH);
+    assert_eq!(info["sqlite"], rusqlite::version());
+    assert!(
+        rusqlite::version_number() >= 3_051_003,
+        "the linked SQLite must include the upstream WAL integrity fix: {}",
+        rusqlite::version()
+    );
     assert_eq!(
         info["features"]
             .as_array()
