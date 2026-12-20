@@ -28,3 +28,25 @@ A [real Ravel replay](../../research/vcs/SCOPED_NATIVE_PATCH_RAVEL.json)
 recovered all three selected Git changes from 15,650 compressed bytes
 instead of the full 74,013-byte patch. The recipient's independent commit
 and later dirty file were preserved, with the native sender offline.
+
+### Edit selected files without a registered working copy
+
+```sh
+ravel patch slice --from EXACT_REV --path examples/static --into edit-copy
+# Keep the reported slice ID, then edit only edit-copy/files/.
+ravel patch capture-slice edit-copy --expect-slice SLICE_ID --into edits.rvp --compact
+ravel --at recipient patch stage edits.rvp --expect EXACT_RECIPIENT_TIP --check
+ravel --at recipient patch stage edits.rvp --expect EXACT_RECIPIENT_TIP
+```
+
+The slice contains ordinary committed files, not a checkout or active branch.
+Capture needs the source repository's exact base revision but not its own
+working files. Deletions require `--include-removals`; new files must stay
+under a selected directory. The independently retained slice ID pins the source
+and literal selection. Staging still requires the recipient's expected active
+tip and exact selected preimages. Neither operation commits or overwrites work.
+
+The [real Ravel holdout](../../research/vcs/NATIVE_EDIT_SLICE_RAVEL.json)
+captured an addition, edit and deletion in 826 compressed bytes. The recipient
+replayed it offline with the source and slice unavailable, retaining an
+independent commit and dirty work outside the scope.

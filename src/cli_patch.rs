@@ -23,6 +23,29 @@ pub(super) enum PatchCommand {
         #[arg(long)]
         compact: bool,
     },
+    /// Create an unregistered, editable copy of selected paths from one exact revision.
+    Slice {
+        #[arg(long)]
+        from: Revision,
+        #[arg(long, required = true)]
+        path: Vec<ravel::path::RepoPath>,
+        #[arg(long)]
+        into: PathBuf,
+    },
+    /// Turn edits in a slice into an exact native patch without staging or publishing.
+    CaptureSlice {
+        slice: PathBuf,
+        /// The exact selection ID printed when the slice was created.
+        #[arg(long)]
+        expect_slice: ravel::object::ObjectId,
+        #[arg(long)]
+        into: PathBuf,
+        /// Intentionally include deleted files from the recorded selection.
+        #[arg(long)]
+        include_removals: bool,
+        #[arg(long)]
+        compact: bool,
+    },
     /// Verify and stage a patch against the exact active tip; leave files untouched.
     Stage {
         file: PathBuf,
@@ -60,6 +83,43 @@ pub(super) fn run(cli: &crate::Cli, command: &PatchCommand) -> io::Result<()> {
                     "Wrote {} exact file changes to {}.",
                     result.paths,
                     into.display()
+                )
+            }
+        }
+        PatchCommand::Slice { from, path, into } => {
+            let result = repo.create_edit_slice(from, path, into)?;
+            if cli.json {
+                writeln!(out, "{}", json!({"schema":1,"edit_slice":result}))
+            } else {
+                writeln!(
+                    out,
+                    "Materialized editable slice {} of {} in {}.",
+                    result.id,
+                    result.base,
+                    into.join("files").display()
+                )
+            }
+        }
+        PatchCommand::CaptureSlice {
+            slice,
+            expect_slice,
+            into,
+            include_removals,
+            compact,
+        } => {
+            let result =
+                repo.capture_edit_slice(slice, *expect_slice, into, *include_removals, *compact)?;
+            if cli.json {
+                writeln!(
+                    out,
+                    "{}",
+                    json!({"schema":1,"patch":result,"synthetic_target":true})
+                )
+            } else {
+                writeln!(
+                    out,
+                    "Captured {} exact edits. Nothing staged or published.",
+                    result.paths
                 )
             }
         }

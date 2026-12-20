@@ -457,30 +457,7 @@ impl Repository {
         let mut entries = Vec::with_capacity(paths.len());
         let root = Dir::open_ambient_dir(&self.info().root, ambient_authority())?;
         for path in paths {
-            let file = open_stage_file(&root, &path)?;
-            let before = file.metadata()?;
-            if !before.is_file() {
-                return invalid("only ordinary files can be staged in this version");
-            }
-            let handle = same_file::Handle::from_file(file.try_clone()?)?;
-            let id = self.pool().put_blob(&file, before.len())?;
-            let after = file.metadata()?;
-            let final_file = open_stage_file(&root, &path)?;
-            if same_file::Handle::from_file(final_file)? != handle
-                || before.len() != after.len()
-                || before.modified()? != after.modified()?
-                || mode(&before) != mode(&after)
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("{} changed while it was staged", path.as_str()),
-                ));
-            }
-            entries.push(StagedEntry {
-                path,
-                mode: mode(&before),
-                id,
-            });
+            entries.push(capture_file_from(&root, self.pool(), path)?);
         }
         Ok(entries)
     }
@@ -737,6 +714,37 @@ pub(crate) fn snapshot_under<'a>(
         }
     }
     Ok((staged_entries, removed_entries))
+}
+
+pub(crate) fn capture_file_from(
+    root: &Dir,
+    pool: &crate::pool::LoosePool,
+    path: RepoPath,
+) -> io::Result<StagedEntry> {
+    let file = open_stage_file(root, &path)?;
+    let before = file.metadata()?;
+    if !before.is_file() {
+        return invalid("only ordinary files can be staged in this version");
+    }
+    let handle = same_file::Handle::from_file(file.try_clone()?)?;
+    let id = pool.put_blob(&file, before.len())?;
+    let after = file.metadata()?;
+    let final_file = open_stage_file(root, &path)?;
+    if same_file::Handle::from_file(final_file)? != handle
+        || before.len() != after.len()
+        || before.modified()? != after.modified()?
+        || mode(&before) != mode(&after)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{} changed while it was staged", path.as_str()),
+        ));
+    }
+    Ok(StagedEntry {
+        path,
+        mode: mode(&before),
+        id,
+    })
 }
 
 fn open_stage_file(root: &Dir, path: &RepoPath) -> io::Result<File> {

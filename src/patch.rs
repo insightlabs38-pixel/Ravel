@@ -21,6 +21,9 @@ use std::{
     path::Path,
 };
 
+mod slice;
+pub use slice::EditSlice;
+
 const MAGIC: &[u8] = b"RAVEL-PATCH\x01";
 const MAX_HEADER: usize = 8 << 20;
 const MAX_PATHS: usize = 16_384;
@@ -172,16 +175,7 @@ impl Repository {
         compressed: bool,
         scope: Option<&PathScope>,
     ) -> io::Result<PatchReceipt> {
-        match std::fs::symlink_metadata(into) {
-            Ok(_) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::AlreadyExists,
-                    "patch destination exists",
-                ));
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => (),
-            Err(error) => return Err(error),
-        }
+        require_new_patch(into)?;
         let (base, target) = (
             self.inspect_revision(base)?.id,
             self.inspect_revision(target)?.id,
@@ -215,6 +209,16 @@ impl Repository {
             to: target.to_string(),
             rows,
         };
+        self.publish_patch_header(header, into, compressed)
+    }
+
+    fn publish_patch_header(
+        &self,
+        header: Header,
+        into: &Path,
+        compressed: bool,
+    ) -> io::Result<PatchReceipt> {
+        require_new_patch(into)?;
         let changes = header.changes()?;
         let bytes = serde_json::to_vec(&header).map_err(io::Error::other)?;
         if bytes.len() > MAX_HEADER {
@@ -341,6 +345,20 @@ impl Repository {
         tx.commit().map_err(sql_error)?;
         Ok(result)
     }
+}
+
+fn require_new_patch(into: &Path) -> io::Result<()> {
+    match std::fs::symlink_metadata(into) {
+        Ok(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "patch destination exists",
+            ));
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+        Err(error) => return Err(error),
+    }
+    Ok(())
 }
 
 fn write_stream(

@@ -161,6 +161,16 @@ impl Repository {
         entries: Vec<index::StagedEntry>,
         removed: Vec<crate::path::RepoPath>,
     ) -> io::Result<ObjectId> {
+        self.edit_tree_in(self.pool(), base, entries, removed)
+    }
+
+    pub(crate) fn edit_tree_in(
+        &self,
+        destination: &crate::pool::LoosePool,
+        base: Option<ObjectId>,
+        entries: Vec<index::StagedEntry>,
+        removed: Vec<crate::path::RepoPath>,
+    ) -> io::Result<ObjectId> {
         let mut edit = TreeEdit::default();
         for item in entries {
             edit.place(item.path.as_str(), Edit::File(item.mode, item.id))?;
@@ -169,9 +179,15 @@ impl Repository {
         for path in removed {
             deletions.place(path.as_str(), Edit::Delete)?;
         }
-        match merge_tree(self, base, edit.with_removals(deletions)?, false)? {
+        match merge_tree(
+            self,
+            destination,
+            base,
+            edit.with_removals(deletions)?,
+            false,
+        )? {
             Some(id) => Ok(id),
-            None => self.pool().put_metadata(&MetadataObject::Tree(Vec::new())),
+            None => destination.put_metadata(&MetadataObject::Tree(Vec::new())),
         }
     }
 
@@ -198,7 +214,7 @@ impl Repository {
         for (path, (mode, id)) in files {
             edit.place(path.as_str(), Edit::File(*mode, *id))?;
         }
-        match merge_tree(self, None, edit, reuse_verified)? {
+        match merge_tree(self, self.pool(), None, edit, reuse_verified)? {
             Some(root) => Ok(root),
             None => store_tree(self, Vec::new(), reuse_verified),
         }
@@ -222,6 +238,7 @@ pub(crate) fn load_commit(repo: &Repository, id: ObjectId) -> io::Result<Commit>
 
 fn merge_tree(
     repo: &Repository,
+    destination: &crate::pool::LoosePool,
     existing: Option<ObjectId>,
     edit: TreeEdit,
     reuse_verified: bool,
@@ -259,7 +276,7 @@ fn merge_tree(
                         "expanded directory requires the explicitly removed ordinary file",
                     );
                 }
-                let dir = merge_tree(repo, None, inner, reuse_verified)?
+                let dir = merge_tree(repo, destination, None, inner, reuse_verified)?
                     .ok_or_else(|| io::Error::other("expanded directory has no staged files"))?;
                 (Mode::Directory, dir)
             }
@@ -276,7 +293,7 @@ fn merge_tree(
                     Some(_) => return invalid("staged directory would replace an existing file"),
                     None => None,
                 };
-                match merge_tree(repo, old_dir, inner, reuse_verified)? {
+                match merge_tree(repo, destination, old_dir, inner, reuse_verified)? {
                     Some(id) => (Mode::Directory, id),
                     None => {
                         result.remove(&name);
@@ -290,15 +307,17 @@ fn merge_tree(
     if result.is_empty() {
         return Ok(None);
     }
-    store_tree(
-        repo,
-        result
-            .into_iter()
-            .map(|(name, (mode, child))| TreeEntry { name, mode, child })
-            .collect(),
-        reuse_verified,
-    )
-    .map(Some)
+    let entries = result
+        .into_iter()
+        .map(|(name, (mode, child))| TreeEntry { name, mode, child })
+        .collect();
+    if reuse_verified {
+        destination.put_replayed_tree(entries).map(Some)
+    } else {
+        destination
+            .put_metadata(&MetadataObject::Tree(entries))
+            .map(Some)
+    }
 }
 
 /// A new regular leaf may replace a directory only if every previously

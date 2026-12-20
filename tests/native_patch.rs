@@ -491,3 +491,140 @@ fn scoped_patch_stages_only_exact_literal_paths_on_an_independently_advanced_rec
         b"recipient's independent outside version"
     );
 }
+
+#[test]
+fn sparse_edit_slice_captures_exact_add_edit_and_opted_in_removal_without_touching_source() {
+    let scratch = tempfile::tempdir().unwrap();
+    let root = scratch.path();
+    let main = "main".parse().unwrap();
+    let setup = |name: &str| {
+        let dir = root.join(name);
+        fs::create_dir(&dir).unwrap();
+        let repo = Repository::initialize(&dir).unwrap();
+        fs::create_dir(dir.join("focus")).unwrap();
+        let baseline = ["focus/edit", "focus/remove", "elsewhere"];
+        for item in baseline {
+            fs::write(dir.join(item), item).unwrap();
+        }
+        repo.stage_files(baseline.into_iter().map(|s| s.parse().unwrap()).collect())
+            .unwrap();
+        let id = repo
+            .commit_staged(&main, who(), b"shared base".to_vec())
+            .unwrap();
+        (dir, repo, id)
+    };
+    let (original, repo, base) = setup("original");
+    let (receiver, replica, prior) = setup("receiver");
+    assert_eq!(prior, base);
+    let base_text = base.to_string();
+    fs::write(original.join("focus/edit"), b"outside the named revision").unwrap();
+    let slice = root.join("edit-slice");
+    let report = json(cli(
+        &original,
+        &[
+            "patch",
+            "slice",
+            "--from",
+            &base_text,
+            "--path",
+            "focus",
+            "--into",
+            slice.to_str().unwrap(),
+        ],
+    ));
+    assert_eq!(report["edit_slice"]["base"], base_text);
+    let receipt_id = report["edit_slice"]["id"].as_str().unwrap();
+    assert_ne!(
+        fs::read(slice.join("files/focus/edit")).unwrap(),
+        fs::read(original.join("focus/edit")).unwrap()
+    );
+    assert!(!slice.join("files/elsewhere").exists());
+    assert!(!slice.join("files/.ravel").exists());
+    fs::write(slice.join("files/focus/edit"), b"exact slice edit").unwrap();
+    fs::write(slice.join("files/focus/add"), b"exact slice new file").unwrap();
+    fs::remove_file(slice.join("files/focus/remove")).unwrap();
+    let patch = root.join("capture.patch");
+    let capture = |extra: &[&str]| {
+        let mut args = vec![
+            "patch",
+            "capture-slice",
+            slice.to_str().unwrap(),
+            "--expect-slice",
+            receipt_id,
+            "--into",
+            patch.to_str().unwrap(),
+            "--compact",
+        ];
+        args.extend_from_slice(extra);
+        cli(&original, &args)
+    };
+    let refused = capture(&[]);
+    assert!(!refused.status.success() && !patch.exists());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("--include-removals"));
+    fs::write(
+        slice.join("files/elsewhere"),
+        b"not in the authorized scope",
+    )
+    .unwrap();
+    assert!(!capture(&["--include-removals"]).status.success() && !patch.exists());
+    fs::remove_file(slice.join("files/elsewhere")).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        symlink("../elsewhere", slice.join("files/focus/not-a-file")).unwrap();
+        assert!(!capture(&["--include-removals"]).status.success() && !patch.exists());
+        fs::remove_file(slice.join("files/focus/not-a-file")).unwrap();
+    }
+    let selection = slice.join("selection.json");
+    let original_selection = fs::read(&selection).unwrap();
+    let mut changed_selection = original_selection.clone();
+    changed_selection.push(b' ');
+    fs::write(&selection, changed_selection).unwrap();
+    assert!(!capture(&["--include-removals"]).status.success() && !patch.exists());
+    fs::write(&selection, original_selection).unwrap();
+    let exported = json(capture(&["--include-removals"]));
+    assert_eq!(exported["patch"]["paths"], 3);
+    assert_eq!(exported["synthetic_target"], true);
+    assert_eq!(repo.read_branch(&main).unwrap(), Some(base));
+    assert!(repo.staged_entries().unwrap().is_empty());
+    assert!(
+        repo.pool()
+            .verify_blob(blob_id(b"exact slice edit"))
+            .is_err()
+    );
+    assert_eq!(
+        fs::read(original.join("focus/edit")).unwrap(),
+        b"outside the named revision"
+    );
+    fs::rename(&original, root.join("source-offline")).unwrap();
+    fs::rename(&slice, root.join("slice-offline")).unwrap();
+    fs::write(receiver.join("elsewhere"), b"independent recipient work").unwrap();
+    let staged = replica
+        .stage_patch(&patch, &Revision::Commit(base), false)
+        .unwrap();
+    assert_eq!(staged.patch.paths, 3);
+    assert_eq!(
+        fs::read(receiver.join("elsewhere")).unwrap(),
+        b"independent recipient work"
+    );
+    let result = replica
+        .commit_staged(&main, who(), b"adopt captured edits".to_vec())
+        .unwrap();
+    let materialized = root.join("received");
+    replica
+        .materialize(&Revision::Commit(result), &materialized)
+        .unwrap();
+    assert_eq!(
+        fs::read(materialized.join("focus/edit")).unwrap(),
+        b"exact slice edit"
+    );
+    assert_eq!(
+        fs::read(materialized.join("focus/add")).unwrap(),
+        b"exact slice new file"
+    );
+    assert!(!materialized.join("focus/remove").exists());
+    assert_eq!(
+        fs::read(materialized.join("elsewhere")).unwrap(),
+        b"elsewhere"
+    );
+}
