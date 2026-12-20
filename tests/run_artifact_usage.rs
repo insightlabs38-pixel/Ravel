@@ -122,3 +122,82 @@ outputs=['unique']
     assert!(fs::symlink_metadata(duplicate).unwrap().is_symlink());
     assert!(relocated.is_file());
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn wide_output_capture_retains_files_without_exhausting_directory_handles() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("repo");
+    fs::create_dir(&root).unwrap();
+    run(&root, &["init"]);
+
+    let paths: Vec<_> = (0..128).map(|i| format!("tree-{i:03}/file.txt")).collect();
+    let mut pipeline =
+        String::from("schema=1\nname='wide-output'\nisolated_jobs=2\n[[tasks]]\nname='produce'\n");
+    let body = concat!(
+        r#"i=0; while [ "$i" -lt 128 ]; do "#,
+        r#"d=$(printf tree-%03d "$i"); mkdir "$d"; "#,
+        r#"printf 'output-%03d' "$i" > "$d/file.txt"; i=$((i + 1)); done"#,
+    );
+    pipeline.push_str(&format!(
+        "argv={}\noutputs={}\n",
+        serde_json::to_string(&["/bin/sh", "-ec", body]).unwrap(),
+        serde_json::to_string(&paths).unwrap(),
+    ));
+    fs::write(root.join("wide.toml"), pipeline).unwrap();
+    run(&root, &["add", "wide.toml"]);
+    run(
+        &root,
+        &[
+            "commit",
+            "-m",
+            "wide output fixture",
+            "--author-name",
+            "Fixture",
+            "--author-email",
+            "fixture@example.test",
+        ],
+    );
+
+    let out = Command::new("/bin/sh")
+        .args(["-ec", r#"ulimit -n 192; exec "$@""#, "ravel-fd-test"])
+        .arg(env!("CARGO_BIN_EXE_ravel"))
+        .args(["--json", "--at"])
+        .arg(&root)
+        .args(["pipeline", "run", "wide.toml", "--trusted-host"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let receipt: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let id = receipt["run"]["id"].as_str().unwrap();
+    let report = run(&root, &["pipeline", "artifacts", id]);
+    let artifact = &report["artifacts"][0]["artifact"];
+    let entries = artifact["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), paths.len());
+    for (entry, path) in entries.iter().zip(&paths) {
+        assert_eq!(entry["path"], *path);
+    }
+
+    let into = temp.path().join("export");
+    run(
+        &root,
+        &[
+            "pipeline",
+            "export-artifact",
+            artifact["id"].as_str().unwrap(),
+            "--into",
+            into.to_str().unwrap(),
+        ],
+    );
+    for (i, path) in paths.iter().enumerate() {
+        assert_eq!(
+            fs::read_to_string(into.join(path)).unwrap(),
+            format!("output-{i:03}")
+        );
+    }
+}

@@ -177,3 +177,16 @@ The local boundary test captured and independently exported 520 MiB
 of logical output. The isolated S3 fixture published 528 MiB logical
 from 8.25 MiB of distinct payload and restored every output after the
 sender went offline. Default or short budgets did not publish a target.
+
+### Capture a full output set with fewer open files
+
+Capture admits the whole output byte budget before copying and retains
+each exact opened file. It no longer reserves a directory handle for
+every output. After copying, it reopens each parent from the captured
+task root and checks that the path still names the same ordinary file.
+
+A task with 128 outputs in separate directories failed after a successful
+process exit at a 192-descriptor limit on `0419d9f`. The updated Linux
+runner exported all 128 exact files at both 192 and 512 descriptors. Its
+artifact ID matched the old runner's successful 512-descriptor control.
+The ordinary Linux test suite reproduces the narrower limit.

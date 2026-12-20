@@ -93,6 +93,18 @@ impl Artifact {
     }
 }
 
+#[cfg(any(unix, all(windows, feature = "windows-host")))]
+fn artifact_output_location<'path>(base: &Dir, path: &'path str) -> io::Result<(Dir, &'path str)> {
+    let (parent, leaf) = path.rsplit_once('/').unwrap_or(("", path));
+    let base = base.try_clone()?;
+    let parent = if parent.is_empty() {
+        base
+    } else {
+        crate::restore::open_parent(base, parent)?
+    };
+    Ok((parent, leaf))
+}
+
 impl RunStore {
     #[cfg(any(unix, all(windows, feature = "windows-host")))]
     pub(crate) fn capture_outputs(
@@ -111,40 +123,37 @@ impl RunStore {
         };
         let mut opened = Vec::with_capacity(task.outputs.len());
         let mut remaining = self.artifact_byte_budget;
+        let mut options = OpenOptions::new();
+        options.read(true).follow(FollowSymlinks::No);
         for path in &task.outputs {
-            let (parent, leaf) = path.rsplit_once('/').unwrap_or(("", path));
-            let at = if parent.is_empty() {
-                base.try_clone()?
-            } else {
-                crate::restore::open_parent(base.try_clone()?, parent)?
-            };
-            if !at.symlink_metadata(leaf)?.is_file() {
+            let (parent, leaf) = artifact_output_location(&base, path)?;
+            if !parent.symlink_metadata(leaf)?.is_file() {
                 return Err(invalid("artifact output must be an ordinary file"));
             }
-            let mut options = OpenOptions::new();
-            options.read(true).follow(FollowSymlinks::No);
-            let f = at.open_with(leaf, &options)?.into_std();
-            let before = f.metadata()?;
+            let file = parent.open_with(leaf, &options)?.into_std();
+            let before = file.metadata()?;
             if !before.is_file() {
                 return Err(invalid("artifact output is not a file"));
             }
             remaining = remaining
                 .checked_sub(before.len())
                 .ok_or_else(|| invalid("artifact outputs exceed this Run's total byte budget"))?;
-            opened.push((path, at, leaf, f, before));
+            opened.push((path, file, before));
         }
-        // Refuse a whole task before touching the Blob pool, even when only
-        // the final path would put it over budget. Exact open handles survive
-        // the preflight; file identity and shape are checked again after copy.
+        // Admit all bytes before publishing any. Preserve exact open file
+        // handles, not one directory descriptor per output. Rewalk parents
+        // from the captured task root for the final binding check.
         let pool = self.writable_artifact_pool()?;
         let mut entries = Vec::with_capacity(opened.len());
-        let mut options = OpenOptions::new();
-        options.read(true).follow(FollowSymlinks::No);
-        for (path, at, leaf, mut f, before) in opened {
-            let observed = same_file::Handle::from_file(f.try_clone()?)?;
-            let blob = pool.put_blob(&mut f, before.len())?;
-            let after = f.metadata()?;
-            let current = at.open_with(leaf, &options)?.into_std();
+        for (path, mut file, before) in opened {
+            let observed = same_file::Handle::from_file(file.try_clone()?)?;
+            let blob = pool.put_blob(&mut file, before.len())?;
+            let after = file.metadata()?;
+            let (parent, leaf) = artifact_output_location(&base, path)?;
+            if !parent.symlink_metadata(leaf)?.is_file() {
+                return Err(invalid("artifact output changed during capture"));
+            }
+            let current = parent.open_with(leaf, &options)?.into_std();
             if same_file::Handle::from_file(current)? != observed
                 || before.len() != after.len()
                 || before.modified()? != after.modified()?
