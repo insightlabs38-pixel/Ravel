@@ -73,6 +73,11 @@ fn write_plan(repo: &Repository, root: &Path, task: &str) {
 }
 
 fn run(root: &Path, success: bool) -> Value {
+    run_with_budget(root, success, None)
+}
+
+fn run_with_budget(root: &Path, success: bool, budget: Option<u64>) -> Value {
+    let budget = budget.map(|n| ["--output-budget".to_owned(), n.to_string()]);
     let result = Command::new(env!("CARGO_BIN_EXE_ravel"))
         .arg("--at")
         .arg(root)
@@ -83,6 +88,7 @@ fn run(root: &Path, success: bool) -> Value {
             "pipeline.toml",
             "--trusted-host",
         ])
+        .args(budget.iter().flatten())
         .output()
         .unwrap();
     assert_eq!(
@@ -110,7 +116,10 @@ fn windows_serial_pipeline_captures_verified_outputs_and_leaves_source_untouched
     );
     // Use pinned bytes, never the working file that the user might edit.
     fs::write(root.path().join("pipeline.toml"), "not a valid pipeline").unwrap();
-    let receipt = run(root.path(), true);
+    let denied = run_with_budget(root.path(), false, Some(10));
+    assert_eq!(denied["state"], "failed");
+    assert!(!root.path().join(".ravel/runtime/artifact-pool").exists());
+    let receipt = run_with_budget(root.path(), true, Some(11));
     assert_eq!(receipt["state"], "succeeded");
     assert_eq!(receipt["full_coverage"], true);
     assert!(!root.path().join("result.txt").exists());

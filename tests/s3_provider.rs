@@ -2426,3 +2426,156 @@ fn actual_provider_preserves_ref_page_scope_and_cli_continuation() {
     );
     assert!(rest["next_after"].is_null());
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires real isolated S3 and 560 MiB of scratch for wide artifact validation"]
+fn actual_s3_wide_artifact_has_independent_push_fetch_and_projection_budgets() {
+    use std::{
+        io::{Read, Seek, SeekFrom},
+        process::Command,
+    };
+    let endpoint = std::env::var("RAVEL_S3_TEST_ENDPOINT").unwrap();
+    let bucket = std::env::var("RAVEL_S3_TEST_BUCKET").unwrap();
+    let prefix = format!("ravel-wide-artifact/{}", uuid::Uuid::new_v4());
+    let remote = S3Remote::initialize(&S3Config {
+        endpoint: &endpoint,
+        region: "us-east-1",
+        bucket: &bucket,
+        prefix: &prefix,
+    })
+    .unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let sender = temp.path().join("sender");
+    fs::create_dir(&sender).unwrap();
+    let repo = Repository::initialize(&sender).unwrap();
+    let size = (8u64 << 20) + (256 << 10);
+    let names: Vec<_> = (0..64).map(|i| format!("part{i:02}.bin")).collect();
+    let total = size * names.len() as u64;
+    let task = format!(
+        "printf 'ravel' > part00.bin; truncate -s {size} part00.bin;          printf 'end!' | dd of=part00.bin bs=1 seek={} conv=notrunc status=none; {}",
+        size - 4,
+        names[1..]
+            .iter()
+            .map(|name| format!("ln part00.bin {name}"))
+            .collect::<Vec<_>>()
+            .join("; "),
+    );
+    fs::write(
+        sender.join("pipeline.toml"),
+        format!(
+            "schema=1\nname='wide'\n[[tasks]]\nname='build'\nargv={}\noutputs={}\n",
+            serde_json::json!(["/bin/sh", "-ec", task]),
+            serde_json::json!(&names),
+        ),
+    )
+    .unwrap();
+    let pipeline = "pipeline.toml".parse().unwrap();
+    repo.stage_files(vec![pipeline]).unwrap();
+    let head = repo
+        .commit_staged(
+            &"main".parse().unwrap(),
+            Identity {
+                name: b"Fixture".to_vec(),
+                email: b"fixture@example.test".to_vec(),
+                seconds: 1,
+                offset_minutes: 0,
+            },
+            b"artifact source".to_vec(),
+        )
+        .unwrap();
+    let plan = repo
+        .pipeline_plan(&Revision::Commit(head), &"pipeline.toml".parse().unwrap())
+        .unwrap();
+    let store = ravel::run_store::RunStore::open(&sender.join(".ravel"), true)
+        .unwrap()
+        .with_artifact_byte_budget(Some(total));
+    let run = store
+        .run_trusted_host(&plan, |into| {
+            repo.materialize(&Revision::Commit(head), into).map(|_| ())
+        })
+        .unwrap();
+    assert_eq!(run.state, "succeeded");
+    let artifact = store.run_artifacts(run.id).unwrap().remove(0).1;
+    let id = artifact.id.parse().unwrap();
+    assert!(
+        remote
+            .push_artifact(&store, id)
+            .unwrap_err()
+            .to_string()
+            .contains("byte budget")
+    );
+    let total_text = total.to_string();
+    let receipt = Command::new(env!("CARGO_BIN_EXE_ravel"))
+        .arg("--at")
+        .arg(&sender)
+        .args([
+            "--json",
+            "remote",
+            "s3",
+            "--endpoint",
+            &endpoint,
+            "--bucket",
+            &bucket,
+            "--prefix",
+            &prefix,
+            "artifact-push",
+            &artifact.id,
+            "--artifact-budget",
+            &total_text,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        receipt.status.success(),
+        "{}",
+        String::from_utf8_lossy(&receipt.stderr)
+    );
+    let receipt: serde_json::Value = serde_json::from_slice(&receipt.stdout).unwrap();
+    assert_eq!(receipt["artifact_transfer"]["logical_bytes"], total);
+    assert_eq!(receipt["artifact_transfer"]["unique_body_bytes"], size);
+    assert_eq!(receipt["artifact_transfer"]["uploaded_body_bytes"], size);
+    fs::rename(&sender, temp.path().join("unavailable-sender")).unwrap();
+    let dest = temp.path().join("restored");
+    assert!(
+        remote
+            .fetch_artifact(id, &dest)
+            .unwrap_err()
+            .to_string()
+            .contains("byte budget")
+    );
+    assert!(!dest.exists());
+    assert!(
+        remote
+            .fetch_artifact_paths_with_budget(
+                id,
+                &dest,
+                &["part17.bin".parse().unwrap()],
+                Some(size - 1),
+            )
+            .is_err()
+    );
+    let selected = temp.path().join("selected");
+    let projection = remote
+        .fetch_artifact_paths(id, &selected, &["part17.bin".parse().unwrap()])
+        .unwrap();
+    assert_eq!(projection.selected_logical_bytes, size);
+    assert_eq!(fs::read_dir(selected).unwrap().count(), 1);
+    assert_eq!(
+        remote
+            .fetch_artifact_with_budget(id, &dest, Some(total))
+            .unwrap(),
+        artifact
+    );
+    for row in names {
+        let mut file = fs::File::open(dest.join(row)).unwrap();
+        assert_eq!(file.metadata().unwrap().len(), size);
+        let mut first = [0; 5];
+        file.read_exact(&mut first).unwrap();
+        assert_eq!(&first, b"ravel");
+        file.seek(SeekFrom::End(-4)).unwrap();
+        let mut last = [0; 4];
+        file.read_exact(&mut last).unwrap();
+        assert_eq!(&last, b"end!");
+    }
+}

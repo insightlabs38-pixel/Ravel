@@ -608,6 +608,9 @@ enum S3Command {
         id: ObjectId,
         #[arg(long)]
         project: bool,
+        /// Maximum logical artifact bytes to publish. Defaults to 512 MiB.
+        #[arg(long)]
+        artifact_budget: Option<u64>,
     },
     /// Restore one exact artifact to a fresh directory without importing provenance.
     ArtifactFetch {
@@ -617,6 +620,9 @@ enum S3Command {
         /// Recover only this exact file; repeat for several paths.
         #[arg(long = "select")]
         paths: Vec<ravel::path::RepoPath>,
+        /// Maximum logical bytes across selected paths. Defaults to 512 MiB.
+        #[arg(long)]
+        artifact_budget: Option<u64>,
     },
     #[command(flatten)]
     Project(S3ProjectCommand),
@@ -849,16 +855,25 @@ fn s3(cli: &crate::Cli, args: &S3Args) -> io::Result<serde_json::Value> {
         } => {
             json!({"schema":1,"release_archive":remote.fetch_static_release_with_artifact_budget(*id,into,*artifact_budget)?})
         }
-        S3Command::ArtifactPush { id, project } => {
+        S3Command::ArtifactPush {
+            id,
+            project,
+            artifact_budget,
+        } => {
             let context = crate::cli_pipeline::Source::context(cli, *project)?;
             let store = ravel::run_store::RunStore::open_read_only(&context.metadata())?;
-            json!({"schema":1,"artifact_transfer":remote.push_artifact(&store,*id)?})
+            json!({"schema":1,"artifact_transfer":remote.push_artifact_with_budget(&store,*id,*artifact_budget)?})
         }
-        S3Command::ArtifactFetch { id, into, paths } => {
+        S3Command::ArtifactFetch {
+            id,
+            into,
+            paths,
+            artifact_budget,
+        } => {
             if paths.is_empty() {
-                json!({"schema":1,"artifact":remote.fetch_artifact(*id,into)?})
+                json!({"schema":1,"artifact":remote.fetch_artifact_with_budget(*id,into,*artifact_budget)?})
             } else {
-                json!({"schema":1,"projection":remote.fetch_artifact_paths(*id,into,paths)?})
+                json!({"schema":1,"projection":remote.fetch_artifact_paths_with_budget(*id,into,paths,*artifact_budget)?})
             }
         }
         S3Command::Project(S3ProjectCommand::Push {

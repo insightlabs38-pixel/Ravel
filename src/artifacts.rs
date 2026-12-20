@@ -18,7 +18,7 @@ mod census;
 pub(crate) use census::CensusObservation;
 pub use census::{ArtifactCensus, ArtifactCensusIssue, ArtifactFootprint, ArtifactRoleCensus};
 
-const MAX_ARTIFACT_BYTES: u64 = 512 << 20;
+pub(crate) const DEFAULT_ARTIFACT_BYTES: u64 = 512 << 20;
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ArtifactEntry {
@@ -52,8 +52,24 @@ pub struct RunArtifactReport {
 }
 
 impl Artifact {
-    pub(crate) fn validate_manifest(&self) -> io::Result<()> {
+    /// Validate identity alone. Callers that consume bodies must separately
+    /// admit logical work against the budget for that operation.
+    pub(crate) fn validate_manifest_content(&self) -> io::Result<()> {
         self.checked_identity().map(|_| ())
+    }
+
+    pub(crate) fn validate_manifest(&self) -> io::Result<()> {
+        self.validate_manifest_content()?;
+        self.require_byte_budget(DEFAULT_ARTIFACT_BYTES)
+    }
+
+    pub(crate) fn require_byte_budget(&self, budget: u64) -> io::Result<()> {
+        self.entries.iter().try_fold(budget, |remaining, entry| {
+            remaining
+                .checked_sub(entry.bytes)
+                .ok_or_else(|| invalid("artifact payload exceeds this operation's byte budget"))
+        })?;
+        Ok(())
     }
 
     fn checked_identity(&self) -> io::Result<ObjectId> {
@@ -81,9 +97,8 @@ impl RunStore {
             Some(path) => crate::restore::open_parent(root, path)?,
             None => root,
         };
-        let pool = self.writable_artifact_pool()?;
-        let mut entries = Vec::new();
-        let mut total = 0u64;
+        let mut opened = Vec::with_capacity(task.outputs.len());
+        let mut remaining = self.artifact_byte_budget;
         for path in &task.outputs {
             let (parent, leaf) = path.rsplit_once('/').unwrap_or(("", path));
             let at = if parent.is_empty() {
@@ -96,17 +111,24 @@ impl RunStore {
             }
             let mut options = OpenOptions::new();
             options.read(true).follow(FollowSymlinks::No);
-            let mut f = at.open_with(leaf, &options)?.into_std();
+            let f = at.open_with(leaf, &options)?.into_std();
             let before = f.metadata()?;
             if !before.is_file() {
                 return Err(invalid("artifact output is not a file"));
             }
-            total = total
-                .checked_add(before.len())
-                .ok_or_else(|| invalid("artifact byte count overflow"))?;
-            if total > MAX_ARTIFACT_BYTES {
-                return Err(invalid("artifact outputs exceed their total byte budget"));
-            }
+            remaining = remaining
+                .checked_sub(before.len())
+                .ok_or_else(|| invalid("artifact outputs exceed this Run's total byte budget"))?;
+            opened.push((path, at, leaf, f, before));
+        }
+        // Refuse a whole task before touching the Blob pool, even when only
+        // the final path would put it over budget. Exact open handles survive
+        // the preflight; file identity and shape are checked again after copy.
+        let pool = self.writable_artifact_pool()?;
+        let mut entries = Vec::with_capacity(opened.len());
+        let mut options = OpenOptions::new();
+        options.read(true).follow(FollowSymlinks::No);
+        for (path, at, leaf, mut f, before) in opened {
             let observed = same_file::Handle::from_file(f.try_clone()?)?;
             let blob = pool.put_blob(&mut f, before.len())?;
             let after = f.metadata()?;
@@ -404,6 +426,7 @@ impl RunStore {
 
     pub fn verify_artifact(&self, id: ObjectId) -> io::Result<Artifact> {
         let artifact = self.artifact(id)?;
+        artifact.require_byte_budget(self.artifact_byte_budget)?;
         let pool = LoosePool::open_existing(&self.root().join("artifact-pool"))?;
         verify_payloads(&pool, &artifact)?;
         Ok(artifact)
@@ -429,6 +452,7 @@ impl RunStore {
         before_publish: impl FnOnce(),
     ) -> io::Result<Artifact> {
         let value = self.artifact(id)?;
+        value.require_byte_budget(self.artifact_byte_budget)?;
         let pool = LoosePool::open_existing(&self.root().join("artifact-pool"))?;
         materialize_from_pool(value, &pool, into, before_publish)
     }
@@ -455,6 +479,7 @@ impl RunStore {
     ) -> io::Result<Artifact> {
         use std::io::Write;
         let value = self.artifact(id)?;
+        value.require_byte_budget(self.artifact_byte_budget)?;
         let pool = LoosePool::open_existing(&self.root().join("artifact-pool"))?;
         if !private {
             verify_payloads(&pool, &value)?;
@@ -709,9 +734,6 @@ pub(crate) fn identity(entries: &[ArtifactEntry]) -> io::Result<ObjectId> {
         total = total
             .checked_add(entry.bytes)
             .ok_or_else(|| invalid("artifact byte count overflow"))?;
-        if total > MAX_ARTIFACT_BYTES {
-            return Err(invalid("artifact payload budget exceeded"));
-        }
         let blob: ObjectId = entry.blob.parse().map_err(io::Error::other)?;
         h.update(&(entry.path.len() as u32).to_le_bytes());
         h.update(entry.path.as_bytes());

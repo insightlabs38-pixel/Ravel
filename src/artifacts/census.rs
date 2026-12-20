@@ -239,6 +239,9 @@ impl CensusObservation {
                     .map_err(sql_error)?
                     .ok_or_else(|| invalid("artifact census manifest exceeds its byte limit"))?;
                 let artifact = decode_record(id, &text)?;
+                if deep {
+                    artifact.require_byte_budget(super::DEFAULT_ARTIFACT_BYTES)?;
+                }
                 let role = claims.remove(&id).unwrap_or(0);
                 observed.update(&id.0);
                 observed.update(&[role]);

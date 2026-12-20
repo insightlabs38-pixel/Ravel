@@ -195,7 +195,7 @@ fn validate_static_inventory(
 ) -> io::Result<u64> {
     let mut manifests = BTreeMap::new();
     for artifact in artifacts {
-        artifact.validate_manifest()?;
+        artifact.validate_manifest_content()?;
         if !body_bank {
             crate::artifacts::require_output_modes(artifact)?;
         }

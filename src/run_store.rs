@@ -35,6 +35,7 @@ pub(crate) fn projected_scope(id: ObjectId) -> serde_json::Value {
 pub struct RunStore {
     root: PathBuf,
     read_only_runtime: bool,
+    pub(crate) artifact_byte_budget: u64,
     #[cfg(unix)]
     pub(crate) observe_isolated_cache: bool,
     #[cfg(unix)]
@@ -163,6 +164,7 @@ impl RunStore {
         let store = Self {
             root,
             read_only_runtime: false,
+            artifact_byte_budget: crate::artifacts::DEFAULT_ARTIFACT_BYTES,
             #[cfg(unix)]
             observe_isolated_cache: false,
             #[cfg(unix)]
@@ -220,6 +222,7 @@ impl RunStore {
         let store = Self {
             root: metadata.join("runtime"),
             read_only_runtime: true,
+            artifact_byte_budget: crate::artifacts::DEFAULT_ARTIFACT_BYTES,
             #[cfg(unix)]
             observe_isolated_cache: false,
             #[cfg(unix)]
@@ -231,6 +234,16 @@ impl RunStore {
             return Err(invalid("read-only runtime schema is unsupported"));
         }
         Ok(store)
+    }
+
+    /// Set an independent operator budget for this RunStore handle's streamed
+    /// output capture, verification, and materialization. Metadata identity,
+    /// configured rollout budgets, and the Run's provider are unchanged.
+    pub fn with_artifact_byte_budget(mut self, bytes: Option<u64>) -> Self {
+        if let Some(bytes) = bytes {
+            self.artifact_byte_budget = bytes;
+        }
+        self
     }
 
     /// Collect best-effort diagnostics for isolated host cache Runs only.

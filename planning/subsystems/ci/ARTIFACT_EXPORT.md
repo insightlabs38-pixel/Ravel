@@ -136,3 +136,23 @@ Where a source was produced by a protected queue, reverse lineage also
 joins the local queue operation, its prepared/published/aborted phase and
 ordered immutable selections. A Run may already exist for a prepared
 queue although the corresponding Snapshot is not published.
+
+## Large outputs with independent budgets
+
+`pipeline run --output-budget BYTES` admits that many logical bytes per
+task, after checking all output lengths and before writing any Blob.
+The default remains 512 MiB. Outputs are streamed and the same immutable
+content and Run provenance rules apply. This flag does not authorize cache
+reuse or change deployment budgets.
+
+Use `pipeline export-artifact ID --artifact-budget BYTES --into NEW`
+to authorize a separate local copy. S3 artifact push and fetch each
+accept their own `--artifact-budget`. S3 selection charges only the
+requested output paths, even when the original artifact is larger.
+A single Blob still has to fit the chosen remote segment profile.
+Signed action capsules and deep census retain their previous bounds.
+
+The local boundary test captured and independently exported 520 MiB
+of logical output. The isolated S3 fixture published 528 MiB logical
+from 8.25 MiB of distinct payload and restored every output after the
+sender went offline. Default or short budgets did not publish a target.

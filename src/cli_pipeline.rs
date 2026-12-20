@@ -75,6 +75,9 @@ pub(super) enum PipelineCommand {
         trusted_host: bool,
         #[arg(long)]
         docker: bool,
+        /// Maximum logical bytes per captured task output. Defaults to 512 MiB.
+        #[arg(long, conflicts_with_all = ["reuse", "reuse_scoped", "host_cache_scope"])]
+        output_budget: Option<u64>,
         /// Run the conservative impact set only; never creates full validation evidence.
         #[arg(long, conflicts_with = "proposal")]
         focus_from: Option<String>,
@@ -196,6 +199,9 @@ pub(super) enum PipelineCommand {
         into: PathBuf,
         #[arg(long)]
         project: bool,
+        /// Maximum logical bytes to write. Defaults to 512 MiB.
+        #[arg(long)]
+        artifact_budget: Option<u64>,
     },
     /// Serve a verified static artifact on a loopback listener.
     Preview {
@@ -343,7 +349,7 @@ impl Source {
             &ravel::impact::Impact,
             &[ravel::impact::CompilerObservation],
         )>,
-        (reuse, observe_cache): (ReuseRequest<'_>, bool),
+        (reuse, observe_cache, output_budget): (ReuseRequest<'_>, bool, Option<u64>),
         retry_of: Option<Uuid>,
     ) -> io::Result<RunReceipt> {
         if docker != plan.definition.uses_oci() {
@@ -373,7 +379,8 @@ impl Source {
         if observe_cache && plan.definition.isolated_jobs.is_none() {
             return Err(bad("cache observations require a pinned isolated host DAG"));
         }
-        let store = RunStore::open(&self.metadata(), true)?;
+        let store =
+            RunStore::open(&self.metadata(), true)?.with_artifact_byte_budget(output_budget);
         let store = if observe_cache {
             store.with_isolated_cache_observations()
         } else {
@@ -688,6 +695,7 @@ pub(super) fn run(cli: &crate::Cli, c: &PipelineCommand) -> io::Result<()> {
             source,
             trusted_host,
             docker,
+            output_budget,
             focus_from,
             observed_from,
             depfile,
@@ -763,7 +771,7 @@ pub(super) fn run(cli: &crate::Cli, c: &PipelineCommand) -> io::Result<()> {
                     impact
                         .as_ref()
                         .map(|decision| (decision, observed.as_slice())),
-                    (reuse, *host_cache_observe),
+                    (reuse, *host_cache_observe, *output_budget),
                     *retry_of,
                 )?;
                 print(cli, &receipt)?;
@@ -802,14 +810,12 @@ pub(super) fn run(cli: &crate::Cli, c: &PipelineCommand) -> io::Result<()> {
                         "Windows trusted execution requires a standalone repository",
                     ));
                 };
-                let receipt = RunStore::open(&context.metadata(), true)?.run_windows_trusted(
-                    &plan,
-                    *retry_of,
-                    |at| {
+                let receipt = RunStore::open(&context.metadata(), true)?
+                    .with_artifact_byte_budget(*output_budget)
+                    .run_windows_trusted(&plan, *retry_of, |at| {
                         repo.materialize(&Revision::Commit(plan.history), at)
                             .map(|_| ())
-                    },
-                )?;
+                    })?;
                 print(cli, &receipt)?;
                 if receipt.state != "succeeded" {
                     return Err(io::Error::other(format!(
@@ -824,6 +830,7 @@ pub(super) fn run(cli: &crate::Cli, c: &PipelineCommand) -> io::Result<()> {
                 let _ = (
                     source,
                     docker,
+                    output_budget,
                     focus_from,
                     observed_from,
                     depfile,
@@ -1096,10 +1103,16 @@ pub(super) fn run(cli: &crate::Cli, c: &PipelineCommand) -> io::Result<()> {
                 Ok(())
             }
         }
-        PipelineCommand::ExportArtifact { id, into, project } => {
+        PipelineCommand::ExportArtifact {
+            id,
+            into,
+            project,
+            artifact_budget,
+        } => {
             let context = Source::context(cli, *project)?;
-            let artifact =
-                RunStore::open(&context.metadata(), false)?.materialize_artifact(*id, into)?;
+            let artifact = RunStore::open(&context.metadata(), false)?
+                .with_artifact_byte_budget(*artifact_budget)
+                .materialize_artifact(*id, into)?;
             if cli.json {
                 writeln!(
                     io::stdout().lock(),

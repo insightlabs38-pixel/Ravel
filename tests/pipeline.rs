@@ -969,3 +969,137 @@ fn typed_pipeline_merge_combines_independent_tasks_and_checks_the_resulting_dag(
         );
     }
 }
+
+#[cfg(target_os = "linux")]
+fn capture_with_explicit_budget(wide: bool) {
+    use std::{
+        io::{Read, Seek, SeekFrom},
+        path::Path,
+    };
+    let t = tempfile::tempdir().unwrap();
+    let source = t.path().join("repo");
+    fs::create_dir(&source).unwrap();
+    let repo = Repository::initialize(&source).unwrap();
+    let files: Vec<_> = (0..8).map(|i| format!("part{i}.bin")).collect();
+    let bytes = if wide { 65u64 << 20 } else { 16 };
+    let command = format!(
+        "printf 'ravel' > part0.bin; truncate -s {bytes} part0.bin;          printf 'last' | dd of=part0.bin bs=1 seek={} conv=notrunc status=none; {}",
+        bytes - 4,
+        files[1..]
+            .iter()
+            .map(|name| format!("ln part0.bin {name}"))
+            .collect::<Vec<_>>()
+            .join("; ")
+    );
+    // The source fixture can exceed the old logical ceiling without requiring
+    // eight independent inputs or reading a whole 65 MiB file into memory.
+    let input = format!(
+        "{HEADER}[[tasks]]\nname='build'\nargv={}\noutputs={}\n",
+        serde_json::json!(["/bin/sh", "-ec", &command]),
+        serde_json::json!(&files),
+    );
+    fs::write(source.join("pipeline.toml"), input).unwrap();
+    let path = "pipeline.toml".parse().unwrap();
+    repo.stage_files(vec![path]).unwrap();
+    repo.commit_staged(
+        &"main".parse().unwrap(),
+        Identity {
+            name: b"A".to_vec(),
+            email: b"a@example.test".to_vec(),
+            seconds: 1,
+            offset_minutes: 0,
+        },
+        b"artifact source".to_vec(),
+    )
+    .unwrap();
+    let invoke = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_ravel"))
+            .arg("--at")
+            .arg(&source)
+            .args(["--json", "pipeline"])
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let logical = bytes * files.len() as u64;
+    let smaller = (logical - 1).to_string();
+    let enough = logical.to_string();
+    let run_args = ["run", "pipeline.toml", "--trusted-host"];
+    let denied = if wide {
+        invoke(&run_args)
+    } else {
+        invoke(&[run_args.as_slice(), &["--output-budget", &smaller]].concat())
+    };
+    assert!(!denied.status.success());
+    let failed: serde_json::Value = serde_json::from_slice(&denied.stdout).unwrap();
+    assert_eq!(failed["run"]["state"], "failed");
+    assert!(
+        failed["run"]["attempts"][0]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("byte budget")
+    );
+    assert!(!source.join(".ravel/runtime/artifact-pool").exists());
+    let success = invoke(&[run_args.as_slice(), &["--output-budget", &enough]].concat());
+    assert!(
+        success.status.success(),
+        "{}",
+        String::from_utf8_lossy(&success.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&success.stdout).unwrap();
+    let run = report["run"]["id"].as_str().unwrap().parse().unwrap();
+    let store = ravel::run_store::RunStore::open(&source.join(".ravel"), false).unwrap();
+    let usage = store.run_artifacts_with_usage(run).unwrap();
+    assert_eq!(usage.usage.logical_output_bytes, logical);
+    assert_eq!(usage.usage.unique_payload_bytes, bytes);
+    assert_eq!(usage.usage.distinct_payloads, 1);
+    let artifact = &usage.outputs[0].1;
+    let dst = t.path().join("out");
+    let mut args = vec![
+        "export-artifact",
+        &artifact.id,
+        "--into",
+        dst.to_str().unwrap(),
+    ];
+    if !wide {
+        args.extend(["--artifact-budget", &smaller]);
+    }
+    let denied = invoke(&args);
+    assert!(!denied.status.success() && !dst.exists());
+    assert!(String::from_utf8_lossy(&denied.stderr).contains("byte budget"));
+    args.truncate(4);
+    args.extend(["--artifact-budget", &enough]);
+    let exported = invoke(&args);
+    assert!(
+        exported.status.success(),
+        "{}",
+        String::from_utf8_lossy(&exported.stderr)
+    );
+    let measure = |path: &Path| {
+        let mut file = fs::File::open(path).unwrap();
+        assert_eq!(file.metadata().unwrap().len(), bytes);
+        let mut front = [0u8; 5];
+        file.read_exact(&mut front).unwrap();
+        assert_eq!(&front, b"ravel");
+        file.seek(SeekFrom::End(-4)).unwrap();
+        let mut back = [0u8; 4];
+        file.read_exact(&mut back).unwrap();
+        assert_eq!(&back, b"last");
+    };
+    for path in files {
+        measure(&dst.join(path));
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn output_budget_is_required_before_any_blob_write() {
+    capture_with_explicit_budget(false);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "writes and verifies more than 512 MiB of exact build output"]
+fn artifact_capture_and_export_can_exceed_the_default_512_mib() {
+    capture_with_explicit_budget(true);
+}

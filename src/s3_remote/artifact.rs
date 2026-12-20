@@ -5,7 +5,9 @@ use super::{
     *,
 };
 use crate::{
-    artifacts::{Artifact, identity, materialize_from_pool, require_output_modes},
+    artifacts::{
+        Artifact, DEFAULT_ARTIFACT_BYTES, identity, materialize_from_pool, require_output_modes,
+    },
     path::RepoPath,
     run_store::RunStore,
 };
@@ -49,7 +51,7 @@ pub struct ArtifactProjection {
 }
 
 fn inventory(artifact: &Artifact, expected: ObjectId) -> io::Result<BTreeMap<ObjectId, u64>> {
-    artifact.validate_manifest()?;
+    artifact.validate_manifest_content()?;
     if artifact.id != expected.to_string() {
         return Err(invalid(
             "artifact manifest does not match the requested identity",
@@ -75,17 +77,62 @@ impl S3Remote {
     }
 
     pub fn push_artifact(&self, store: &RunStore, id: ObjectId) -> io::Result<ArtifactTransfer> {
-        self.push_artifact_with(store, id, || {})
+        self.push_artifact_with_budget(store, id, None)
+    }
+
+    pub fn push_artifact_with_budget(
+        &self,
+        store: &RunStore,
+        id: ObjectId,
+        budget: Option<u64>,
+    ) -> io::Result<ArtifactTransfer> {
+        self.push_artifact_with(store, id, budget, || {})
     }
 
     fn push_artifact_with(
         &self,
         store: &RunStore,
         id: ObjectId,
+        budget: Option<u64>,
         before_publish: impl FnOnce(),
     ) -> io::Result<ArtifactTransfer> {
         let artifact = store.artifact(id)?;
+        artifact.require_byte_budget(budget.unwrap_or(DEFAULT_ARTIFACT_BYTES))?;
         let blobs = inventory(&artifact, id)?;
+        let maximum = self.segmented_blob_budget();
+        if blobs.values().any(|&size| size > maximum) {
+            return Err(invalid(
+                "artifact Blob exceeds the configured remote segment profile",
+            ));
+        }
+        let mut descriptor = Descriptor {
+            schema: 1,
+            artifact,
+            blobs: blobs
+                .iter()
+                .map(|(id, &bytes)| Body {
+                    id: id.to_string(),
+                    bytes,
+                    parts: Vec::new(),
+                })
+                .collect(),
+        };
+        // The empty-array descriptor already accounts for path escaping,
+        // filenames and all lengths. Every part is a quoted 64-digit hex ID,
+        // with one comma except before the first entry.
+        let planned =
+            descriptor
+                .blobs
+                .iter()
+                .try_fold(encode(&descriptor)?.len() as u64, |size, body| {
+                    let parts = body.bytes.div_ceil(PART as u64);
+                    let len = parts
+                        .checked_mul(67)
+                        .ok_or_else(|| invalid("remote artifact part count overflow"))?;
+                    size.checked_add(len.saturating_sub(1))
+                        .filter(|&size| size <= DESCRIPTOR_LIMIT as u64)
+                        .ok_or_else(|| invalid("remote artifact descriptor exceeds its bound"))
+                })?;
         let pool = crate::pool::LoosePool::open_existing(&store.root().join("artifact-pool"))?;
         let key = self.artifact_key(id)?;
         let reconcile = self.transport.get(&key, DESCRIPTOR_LIMIT)?.is_some();
@@ -93,34 +140,24 @@ impl S3Remote {
             self.transport.require_conditional_puts()?;
         }
         let mut uploaded = 0;
-        let mut bodies = Vec::with_capacity(blobs.len());
-        for (blob, bytes) in &blobs {
-            let mut parts = Vec::new();
+        for ((blob, bytes), body) in blobs.iter().zip(&mut descriptor.blobs) {
             let mut writer = PartWriter::new(|data: Vec<u8>| {
                 let part = blob_id(&data);
                 let (_, written) = self
                     .transport
                     .confirm_batch(vec![(self.part_key(part)?, data)], reconcile)?;
                 uploaded += written;
-                parts.push(part.to_string());
+                body.parts.push(part.to_string());
                 Ok(())
             });
             pool.copy_blob_sized(*blob, *bytes, &mut writer)?;
             writer.finish()?;
-            bodies.push(Body {
-                id: blob.to_string(),
-                bytes: *bytes,
-                parts,
-            });
         }
-        let descriptor = Descriptor {
-            schema: 1,
-            artifact,
-            blobs: bodies,
-        };
         let raw = encode(&descriptor)?;
-        if raw.len() > DESCRIPTOR_LIMIT {
-            return Err(invalid("remote artifact descriptor exceeds its bound"));
+        if raw.len() as u64 != planned {
+            return Err(invalid(
+                "remote artifact descriptor length differs from the preflight",
+            ));
         }
         before_publish();
         let (published, _) = self.transport.confirm_batch(vec![(key, raw)], reconcile)?;
@@ -138,7 +175,16 @@ impl S3Remote {
     /// Restore into a new ordinary directory, without importing Run receipts,
     /// attestation, a cache entry, a release, or any reference.
     pub fn fetch_artifact(&self, id: ObjectId, into: &Path) -> io::Result<Artifact> {
-        Ok(self.fetch_artifact_parts(id, into, None)?.artifact)
+        self.fetch_artifact_with_budget(id, into, None)
+    }
+
+    pub fn fetch_artifact_with_budget(
+        &self,
+        id: ObjectId,
+        into: &Path,
+        budget: Option<u64>,
+    ) -> io::Result<Artifact> {
+        Ok(self.fetch_artifact_parts(id, into, None, budget)?.artifact)
     }
 
     /// Verify the complete descriptor but read only the Blobs for selected
@@ -148,6 +194,16 @@ impl S3Remote {
         id: ObjectId,
         into: &Path,
         paths: &[RepoPath],
+    ) -> io::Result<ArtifactProjection> {
+        self.fetch_artifact_paths_with_budget(id, into, paths, None)
+    }
+
+    pub fn fetch_artifact_paths_with_budget(
+        &self,
+        id: ObjectId,
+        into: &Path,
+        paths: &[RepoPath],
+        budget: Option<u64>,
     ) -> io::Result<ArtifactProjection> {
         let selected = paths
             .iter()
@@ -159,7 +215,7 @@ impl S3Remote {
                 "artifact selection requires distinct paths",
             ));
         }
-        self.fetch_artifact_parts(id, into, Some(&selected))
+        self.fetch_artifact_parts(id, into, Some(&selected), budget)
     }
 
     fn fetch_artifact_parts(
@@ -167,6 +223,7 @@ impl S3Remote {
         id: ObjectId,
         into: &Path,
         selected: Option<&std::collections::BTreeSet<&str>>,
+        budget: Option<u64>,
     ) -> io::Result<ArtifactProjection> {
         if !cfg!(any(target_os = "linux", target_os = "macos", windows)) {
             return Err(io::Error::new(
@@ -201,6 +258,7 @@ impl S3Remote {
             .map(|((&id, &bytes), row)| {
                 if row.id != id.to_string()
                     || row.bytes != bytes
+                    || bytes > self.segmented_blob_budget()
                     || row.parts.len() as u64 != bytes.div_ceil(PART as u64)
                 {
                     return Err(invalid("invalid remote artifact Blob inventory"));
@@ -231,6 +289,7 @@ impl S3Remote {
         } else {
             descriptor.artifact
         };
+        value.require_byte_budget(budget.unwrap_or(DEFAULT_ARTIFACT_BYTES))?;
         require_output_modes(&value)?;
         let selected = inventory(&value, value.id.parse().map_err(io::Error::other)?)?;
         let parent = into
@@ -316,8 +375,27 @@ mod tests {
             .import_cache_artifact_from_pool(&pool, &artifact)
             .unwrap();
         let key = remote.artifact_key(id).unwrap();
+        assert!(
+            remote
+                .push_artifact_with_budget(&store, id, Some(2 * body.len() as u64 - 1))
+                .is_err()
+        );
+        assert!(
+            remote
+                .transport
+                .get(&key, DESCRIPTOR_LIMIT)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            remote
+                .transport
+                .get(&remote.part_key(blob_id(&body[..PART])).unwrap(), PART)
+                .unwrap()
+                .is_none()
+        );
         let first = remote
-            .push_artifact_with(&store, id, || {
+            .push_artifact_with(&store, id, None, || {
                 assert!(
                     remote
                         .transport
@@ -343,6 +421,10 @@ mod tests {
 
         fs::rename(&runtime, local.path().join("sender-offline")).unwrap();
         let dest = local.path().join("output");
+        let too_small = remote
+            .fetch_artifact_with_budget(id, &dest, Some(2 * body.len() as u64 - 1))
+            .unwrap_err();
+        assert!(too_small.to_string().contains("byte budget") && !dest.exists());
         assert_eq!(remote.fetch_artifact(id, &dest).unwrap(), artifact);
         assert_eq!(fs::read(dest.join("a.bin")).unwrap(), body);
         assert_eq!(fs::read(dest.join("more/copy.bin")).unwrap(), body);
