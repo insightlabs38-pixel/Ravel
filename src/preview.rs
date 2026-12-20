@@ -114,7 +114,7 @@ impl StaticSite {
         self.files.contains_key("index.html")
     }
 
-    #[cfg(any(test, all(feature = "backend", unix)))]
+    #[cfg(all(unix, any(test, feature = "backend")))]
     pub(crate) fn response_body(&self, url: &str) -> Option<(&[u8], &'static str)> {
         let path = request_path(url)?;
         self.files

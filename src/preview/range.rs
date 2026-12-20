@@ -242,7 +242,7 @@ mod tests {
 #[cfg(test)]
 mod protocol {
     use super::*;
-    use std::{fs, thread};
+    use std::thread;
 
     fn exchange(mut serve: impl FnMut(&mut TcpStream) -> io::Result<()> + Send) {
         let listener = StaticSite::listen("127.0.0.1:0".parse().unwrap()).unwrap();
@@ -372,7 +372,7 @@ mod protocol {
                     .unwrap();
                 write!(
                     socket,
-                    "{method} /one.mp4 HTTP/1.1\r\nHost: {address}\r\n{fields}\r\n"
+                    "{method} /site/one.mp4 HTTP/1.1\r\nHost: {address}\r\n{fields}\r\n"
                 )
                 .unwrap();
                 let mut message = Vec::new();
@@ -405,39 +405,52 @@ mod protocol {
 
     #[test]
     fn memory_and_spool_serve_the_same_exact_conditional_http_ranges() {
-        let temp = tempfile::tempdir().unwrap();
-        let metadata = temp.path().join("runtime-owner");
-        fs::create_dir(&metadata).unwrap();
-        let store = RunStore::open(&metadata, true).unwrap();
-        let source = temp.path().join("source-pool");
-        fs::create_dir(&source).unwrap();
-        let pool = LoosePool::open(&source).unwrap();
-        let mut entries = Vec::new();
-        for (path, bytes) in [
+        let bodies = BTreeMap::from([
+            ("index.html", b"portable preview fixture".as_slice()),
             ("one.mp4", b"abcdefghij".as_slice()),
-            ("two.mp4", b"adjacent secret-free fixture".as_slice()),
-        ] {
-            let id = pool.put_blob(bytes, bytes.len() as u64).unwrap();
-            entries.push(crate::artifacts::ArtifactEntry {
+            ("two.mp4", b"adjacent fixture".as_slice()),
+        ]);
+        let entries = bodies
+            .iter()
+            .map(|(&path, &bytes)| crate::artifacts::ArtifactEntry {
                 path: path.to_owned(),
-                blob: id.to_string(),
+                blob: crate::object::blob_id(bytes).to_string(),
                 bytes: bytes.len() as u64,
                 mode: 1,
-            });
-        }
+            })
+            .collect::<Vec<_>>();
         let id = crate::artifacts::identity(&entries).unwrap();
-        store
-            .import_cache_artifact_from_pool(
-                &pool,
-                &Artifact {
-                    id: id.to_string(),
-                    entries,
-                },
-            )
-            .unwrap();
-        let memory = StaticSite::load(&store, id).unwrap();
+        let artifact = Artifact {
+            id: id.to_string(),
+            entries,
+        };
+        let memory = StaticSite {
+            artifact: id,
+            files: bodies
+                .iter()
+                .map(|(&path, &bytes)| {
+                    (
+                        format!("site/{path}"),
+                        StaticAsset {
+                            id: crate::object::blob_id(bytes),
+                            storage: StaticBody::Inline(bytes.to_vec()),
+                        },
+                    )
+                })
+                .collect(),
+        };
         exchange(|stream| memory.respond(stream));
-        let mut spool = SpooledStaticSite::load(&store, id, 128).unwrap();
+        let (mut spool, _, _) = SpooledStaticSite::compose_archived(
+            [("site".to_owned(), id)],
+            128,
+            |_| Ok(artifact.clone()),
+            |_, entry, writer| {
+                let bytes = bodies[entry.path.as_str()];
+                assert_eq!(crate::object::blob_id(bytes).to_string(), entry.blob);
+                writer.write_all(bytes)
+            },
+        )
+        .unwrap();
         exchange(|stream| spool.respond(stream));
     }
 }
