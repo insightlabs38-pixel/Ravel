@@ -382,6 +382,9 @@ enum GitCommand {
         /// Import the exact complete Git Commit ID as native main, independent of source refs.
         #[arg(long, conflicts_with_all = ["branch", "linked_common", "complete_donor", "reftable"])]
         from_commit: Option<String>,
+        /// Restore a manifest of exact local Git branch and tag object IDs.
+        #[arg(long, conflicts_with_all = ["branch", "from_commit", "local_partial", "linked_common", "complete_donor", "reftable"])]
+        ref_set: Option<PathBuf>,
         /// Also materialize the imported active branch before publishing the new repository.
         #[arg(long)]
         checkout: bool,
@@ -1726,6 +1729,7 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
             local_partial,
             missing_from,
             from_commit,
+            ref_set,
         } => {
             let options = git_exchange::GitImportOptions {
                 checkout: *checkout,
@@ -1750,6 +1754,8 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
                         .map(PathBuf::as_path)
                         .collect::<Vec<_>>(),
                 )?
+            } else if let Some(manifest) = ref_set {
+                git_exchange::import_pinned_ref_set(source, into, manifest, options)?
             } else if let Some(pin) = from_commit {
                 git_exchange::import_exact_commit(source, into, pin, options)?
             } else if *reftable {

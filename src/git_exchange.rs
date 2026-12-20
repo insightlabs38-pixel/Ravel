@@ -33,6 +33,8 @@ mod direct_pin;
 pub use direct_pin::{GitImportOptions, import_exact_commit};
 pub type GitPinImport = GitImportOptions;
 mod inspect;
+mod ref_set;
+pub use ref_set::import_pinned_ref_set;
 mod large_stream;
 pub use bridge::{
     GitBridgeBoundary, GitBridgeFetch, GitBridgeRequest, fetch_bridge, fetch_bridge_with_boundary,

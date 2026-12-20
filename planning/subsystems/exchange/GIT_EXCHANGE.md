@@ -251,6 +251,42 @@ point local `main` and HEAD at the latter's peeled Commit.
 Format references: [Git signature format](https://git-scm.com/docs/gitformat-signature)
 and [Git object-format transition](https://git-scm.com/docs/hash-function-transition).
 
+## Import a pinned set of branches and tags
+
+Use `ravel git import SOURCE --ref-set pins.json --into NEW` to import
+several exact branch histories and selected tags together. This is useful
+for an approved migration or an offline handoff after the source moved
+or deleted its refs. It uses the named local object store, not its
+advertised branches, tags, or HEAD. It does not fetch missing objects.
+
+```json
+{
+  "schema": 1,
+  "algorithm": "sha256",
+  "head": "release",
+  "branches": [
+    {"name": "release", "oid": "FULL_SHA256_COMMIT_ID"},
+    {"name": "review/topic", "oid": "FULL_SHA256_COMMIT_ID"}
+  ],
+  "tags": [{"name": "reviewed", "oid": "FULL_SHA256_TAG_OBJECT_ID"}]
+}
+```
+
+Use literal full lowercase IDs in the local object's algorithm.
+Branches must name Commits. For an annotated tag use the tag object,
+not the peeled target. `head` must be one of the selected branches.
+Ordinary explicit preservation, packing and checkout options still
+apply. No branch is published if any selected root or dependency fails
+verification. The manifest names the intended roots; it does not
+prove that they are trusted or that the sender previously advertised them.
+Ref names must be unambiguous on case-insensitive filesystems.
+
+The [real QOI receipt](../../research/exchange/GIT_PINNED_REF_SET_QOI.json)
+restored three independent branch tips and 383 Commits from a disposable
+object store after its refs were removed. The source was offline for
+reverse export. Exact refs, ordered parents, deep native validation
+and strict Git fsck matched. Reproduce with `scripts/git-ref-set-holdout.py`.
+
 ## Pinned inbound Git bridge
 
 Create an inactive branch with a preview, then repeat without `--plan`:

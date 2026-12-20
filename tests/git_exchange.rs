@@ -3678,3 +3678,111 @@ fn git_legacy_message_encoding_and_exact_bytes_survive_native_archive_roundtrip(
         git(&returned, &["fsck", "--strict"]);
     }
 }
+
+#[test]
+fn pinned_ref_set_preserves_selected_divergent_branches_and_release_tag_after_refs_move() {
+    if !external_git() {
+        return;
+    }
+    for algorithm in ["sha1", "sha256"] {
+        let temp = tempfile::tempdir().unwrap();
+        let from = source_with_algorithm(temp.path(), "source", algorithm);
+        let ancestor = git(&from, &["rev-parse", "HEAD"]);
+        git(&from, &["branch", "topic"]);
+        git(&from, &["commit", "--allow-empty", "-m", "release"]);
+        let stable = git(&from, &["rev-parse", "HEAD"]);
+        git(&from, &["tag", "-a", "release", "-m", "reviewed"]);
+        let tag = git(&from, &["rev-parse", "refs/tags/release"]);
+        git(&from, &["switch", "topic"]);
+        git(&from, &["commit", "--allow-empty", "-m", "topic"]);
+        let topic = git(&from, &["rev-parse", "HEAD"]);
+        git(&from, &["switch", "--detach", &ancestor]);
+        git(&from, &["branch", "-f", "main", &ancestor]);
+        git(&from, &["branch", "-D", "topic"]);
+        git(&from, &["tag", "-d", "release"]);
+        git(&from, &["repack", "-a", "-d"]);
+        let mut pins = serde_json::json!({
+            "schema": 1, "algorithm": algorithm, "head": "release/general",
+            "branches": [{"name": "release/general", "oid": stable},
+                         {"name": "review/topic", "oid": topic}],
+            "tags": [{"name": "release", "oid": tag}]
+        });
+        let manifest = temp.path().join("refs.json");
+        fs::write(&manifest, pins.to_string()).unwrap();
+        let native = temp.path().join("native");
+        let import = cli(
+            temp.path(),
+            &[
+                "git",
+                "import",
+                from.to_str().unwrap(),
+                "--ref-set",
+                manifest.to_str().unwrap(),
+                "--compact-blobs",
+                "--into",
+                native.to_str().unwrap(),
+            ],
+        );
+        assert_eq!(import["import"]["branches"], 2);
+        assert_eq!(import["import"]["tags"], 1);
+        assert_eq!(import["import"]["head"], "release/general");
+        Repository::open(&native).unwrap().verify(true).unwrap();
+        let target = temp.path().join("back.git");
+        cli(
+            &native,
+            &[
+                "git",
+                "export",
+                "--algorithm",
+                algorithm,
+                "--into",
+                target.to_str().unwrap(),
+            ],
+        );
+        assert_eq!(
+            git(&target, &["symbolic-ref", "HEAD"]),
+            "refs/heads/release/general"
+        );
+        assert_eq!(
+            git(&target, &["rev-parse", "refs/heads/release/general"]),
+            stable
+        );
+        assert_eq!(
+            git(&target, &["rev-parse", "refs/heads/review/topic"]),
+            topic
+        );
+        assert_eq!(git(&target, &["rev-parse", "refs/tags/release"]), tag);
+        git(&target, &["fsck", "--strict"]);
+
+        let original = pins.clone();
+        for bad in [
+            "missing-head",
+            "duplicate",
+            "prefix",
+            "case",
+            "absent-id",
+            "tag-as-branch",
+        ] {
+            pins = original.clone();
+            match bad {
+                "missing-head" => pins["head"] = "not-selected".into(),
+                "duplicate" => pins["branches"][1]["name"] = "release/general".into(),
+                "prefix" => pins["branches"][1]["name"] = "release".into(),
+                "case" => pins["branches"][1]["name"] = "Release/other".into(),
+                "absent-id" => pins["branches"][1]["oid"] = "1".repeat(topic.len()).into(),
+                "tag-as-branch" => pins["branches"][1]["oid"] = tag.clone().into(),
+                _ => unreachable!(),
+            }
+            fs::write(&manifest, pins.to_string()).unwrap();
+            let blocked = temp.path().join(format!("refused-{bad}"));
+            let result = ravel::git_exchange::import_pinned_ref_set(
+                &from,
+                &blocked,
+                &manifest,
+                Default::default(),
+            );
+            assert!(result.is_err(), "unexpected success for {bad}");
+            assert!(!blocked.exists(), "unexpected publication for {bad}");
+        }
+    }
+}
