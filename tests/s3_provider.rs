@@ -1210,6 +1210,98 @@ fn real_s3_component_projection_recovers_selected_small_or_segmented_repo() {
         fs::read(packed_files.join("info.txt")).unwrap(),
         b"small asset descriptor"
     );
+    #[cfg(unix)]
+    {
+        let stage = temp.path().join("selected-parts");
+        let mode = |packed| ravel::s3_remote::S3ComponentCloneOptions {
+            expected_snapshot: Some(snapshot.id),
+            packed,
+            resume_dir: Some(&stage),
+        };
+        let first = temp.path().join("component-first");
+        let (_, cold) = remote
+            .clone_project_component_with_options(
+                project.info().id,
+                &branch,
+                "assets",
+                &first,
+                mode(false),
+            )
+            .unwrap();
+        let cold = cold.unwrap();
+        assert_eq!(cold.fetched_parts, 9);
+        assert_eq!(cold.reused_parts, 0);
+        let refused = temp.path().join("component-no-pin");
+        assert!(
+            remote
+                .clone_project_component_with_options(
+                    project.info().id,
+                    &branch,
+                    "assets",
+                    &refused,
+                    ravel::s3_remote::S3ComponentCloneOptions {
+                        expected_snapshot: None,
+                        ..mode(true)
+                    },
+                )
+                .is_err()
+        );
+        assert!(!refused.exists());
+        let cache_file = fs::read_dir(&stage)
+            .unwrap()
+            .map(Result::unwrap)
+            .find(|e| e.file_name().to_string_lossy().starts_with("part-"))
+            .unwrap();
+        let broken = fs::OpenOptions::new()
+            .write(true)
+            .open(cache_file.path())
+            .unwrap();
+        broken.set_len(0).unwrap();
+        drop(broken);
+        let damaged = temp.path().join("component-damaged-part");
+        assert!(
+            remote
+                .clone_project_component_with_options(
+                    project.info().id,
+                    &branch,
+                    "assets",
+                    &damaged,
+                    mode(true),
+                )
+                .is_err()
+        );
+        assert!(!damaged.exists());
+        fs::remove_file(cache_file.path()).unwrap();
+        let receiver = temp.path().join("component-warm-packed");
+        let (projection, warm) = remote
+            .clone_project_component_with_options(
+                project.info().id,
+                &branch,
+                "assets",
+                &receiver,
+                mode(true),
+            )
+            .unwrap();
+        let warm = warm.unwrap();
+        assert_eq!(warm.fetched_parts, 1);
+        assert_eq!(warm.reused_parts, 8);
+        assert_eq!(warm.fetched_bytes + warm.reused_bytes, cold.fetched_bytes);
+        assert_eq!(projection.commit, projected_asset.commit);
+        assert!(projection.packed_storage.is_some());
+        assert_eq!(
+            Repository::open(&receiver)
+                .unwrap()
+                .verify(true)
+                .unwrap()
+                .objects
+                .commits,
+            1
+        );
+        println!(
+            "Selected S3 packed retry fetched {}, reused {}; damaged local part refused; missing part re-fetched",
+            warm.fetched_bytes, warm.reused_bytes
+        );
+    }
     println!(
         "S3 projected exact native closure: app {} bytes/{app_ms} ms, assets {} bytes/{assets_ms} ms, whole {} bytes",
         projected.object_bytes, projected_asset.object_bytes, whole.object_bytes

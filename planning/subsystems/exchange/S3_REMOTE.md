@@ -716,3 +716,16 @@ restored 8,152 exact objects and reduced allocated receiver bytes from
 matched with the originals offline. The other component remained
 independent. These are storage figures for one real history with a
 deliberately compressible large file, not a general latency result.
+
+An exact selected component can also reuse checked segmented parts:
+add `--expect-snapshot ID --resume-dir PRIVATE_DIRECTORY`. Either plain
+or packed output uses the same exact Project-bank binding; the stage
+must be independent of the destination. It rechecks saved lengths and
+identities and never grants authority to install an incorrect part.
+Metadata and ordinary objects are still fetched as needed. This resume
+directory currently requires Unix.
+
+In the actual RustFS integration, the cold restore fetched nine parts.
+A packed retry refused a damaged cached part without creating a
+destination. After the test removed that part from its own disposable
+stage, the retry reused 64 MiB and fetched the missing 20 bytes.

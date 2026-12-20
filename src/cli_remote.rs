@@ -972,6 +972,9 @@ struct S3ProjectCloneComponentArgs {
     /// Stream the selected component into a verified packed native repository.
     #[arg(long)]
     packed: bool,
+    /// Resume checked segmented parts in an independent private Unix directory.
+    #[arg(long, requires = "expect_snapshot")]
+    resume_dir: Option<PathBuf>,
 }
 
 #[cfg(feature = "s3")]
@@ -1250,9 +1253,25 @@ fn s3(cli: &crate::Cli, args: &S3Args) -> io::Result<serde_json::Value> {
             expect_snapshot,
             into,
             packed,
+            resume_dir,
             ..
         })) => {
-            json!({"schema":1,"projection":remote.clone_project_component_with_packed(*project,branch,component,*expect_snapshot,into,*packed)?})
+            let (projection, stats) = remote.clone_project_component_with_options(
+                *project,
+                branch,
+                component,
+                into,
+                ravel::s3_remote::S3ComponentCloneOptions {
+                    expected_snapshot: *expect_snapshot,
+                    packed: *packed,
+                    resume_dir: resume_dir.as_deref(),
+                },
+            )?;
+            if let Some(stats) = stats {
+                json!({"schema":1,"projection":projection,"resume_parts":stats})
+            } else {
+                json!({"schema":1,"projection":projection})
+            }
         }
         S3Command::Project(S3ProjectCommand::ExportPaths {
             project,

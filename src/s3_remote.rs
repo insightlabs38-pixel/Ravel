@@ -26,6 +26,7 @@ mod release;
 pub use artifact::{ArtifactProjection, ArtifactTransfer};
 pub use release::ReleaseTransfer;
 mod project_bank;
+pub use project_bank::S3ComponentCloneOptions;
 mod provider_probe;
 pub use project_bank::ProjectFetchOptions;
 pub use provider_probe::ConditionalWriteProbe;

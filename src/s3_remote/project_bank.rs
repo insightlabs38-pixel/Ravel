@@ -13,6 +13,14 @@ use crate::project_exchange::{
 };
 use std::{cell::Cell, collections::VecDeque, io::Read};
 
+/// Physical installation policy for one selected exact Project component.
+#[derive(Clone, Copy, Default)]
+pub struct S3ComponentCloneOptions<'a> {
+    pub expected_snapshot: Option<ObjectId>,
+    pub packed: bool,
+    pub resume_dir: Option<&'a Path>,
+}
+
 #[derive(Default)]
 struct SparseBudget {
     objects: Cell<usize>,
@@ -1393,8 +1401,42 @@ impl S3Remote {
         into: &Path,
         packed: bool,
     ) -> io::Result<ComponentProjection> {
-        let (snapshot, bank) =
-            self.selected_bank_head(project, reference, expected, "component clone")?;
+        self.clone_project_component_with_options(
+            project,
+            reference,
+            name,
+            into,
+            S3ComponentCloneOptions {
+                expected_snapshot: expected,
+                packed,
+                resume_dir: None,
+            },
+        )
+        .map(|(projection, _)| projection)
+    }
+
+    pub fn clone_project_component_with_options(
+        &self,
+        project: Uuid,
+        reference: &BranchName,
+        name: &str,
+        into: &Path,
+        options: S3ComponentCloneOptions<'_>,
+    ) -> io::Result<(ComponentProjection, Option<ResumePartStats>)> {
+        if let Some(stage) = options.resume_dir {
+            if options.expected_snapshot.is_none() {
+                return Err(invalid(
+                    "resumable component clone requires an exact expected Snapshot",
+                ));
+            }
+            super::resume::require_independent_paths(into, stage)?;
+        }
+        let (snapshot, bank) = self.selected_bank_head(
+            project,
+            reference,
+            options.expected_snapshot,
+            "component clone",
+        )?;
         let (descriptor, _) = self.decode_bank_descriptor(bank, project, snapshot)?;
         let mut rows = BTreeMap::new();
         descriptor.validate(project, snapshot, Some(u64::MAX), |id, _, row| {
@@ -1409,8 +1451,17 @@ impl S3Remote {
                 .map(|(&id, &kind)| find_row(&rows, id, kind))
                 .collect::<io::Result<Vec<_>>>()
         };
-        if packed {
-            return restore_streamed_packed_component(selected, into, |repo, commit| {
+        let mut cache = None;
+        let open_cache = || {
+            options
+                .resume_dir
+                .map(|path| {
+                    PartStage::open(path, &ResumePin::new(self.id, project, snapshot, bank))
+                })
+                .transpose()
+        };
+        let projection = if options.packed {
+            restore_streamed_packed_component(selected, into, |repo, commit| {
                 let mut metadata = crate::pool::MetadataIngest::new(repo.pool())?;
                 let (records, bytes) = repo.pool().populate_provisional(|population| {
                     self.fetch_component_metadata_into(&rows, commit, |id, object| {
@@ -1432,12 +1483,13 @@ impl S3Remote {
                         "packed component needs at least one Blob; use ordinary clone",
                     ));
                 }
+                cache = open_cache()?;
                 let metadata = metadata.install(repo.pool())?;
                 let mut builder = repo.pool().begin_private_restore_pack()?;
                 self.install_bank_rows_into(
                     BankInstall::Packed(&mut builder),
                     blobs.into_iter(),
-                    None,
+                    cache.as_ref(),
                 )?;
                 Ok(PackedComponentRecords {
                     records,
@@ -1445,22 +1497,30 @@ impl S3Remote {
                     blobs: builder.publish()?,
                     metadata,
                 })
-            });
-        }
-        restore_component_projection(selected, into, |repo, commit| {
-            repo.pool().populate_provisional(|population| {
-                let (admitted, bytes) = self.fetch_component_metadata(population, &rows, commit)?;
-                let inventory =
-                    crate::bundle::inventory_from_pool_for_emission(repo.pool(), &[commit])?;
-                if inventory != admitted {
-                    return Err(invalid(
-                        "remote component inventory differs from its verified closure",
-                    ));
-                }
-                self.install_bank_rows(population, blob_rows(&inventory)?.into_iter(), None)?;
-                Ok((inventory, bytes))
-            })
-        })
+            })?
+        } else {
+            restore_component_projection(selected, into, |repo, commit| {
+                repo.pool().populate_provisional(|population| {
+                    let (admitted, bytes) =
+                        self.fetch_component_metadata(population, &rows, commit)?;
+                    let inventory =
+                        crate::bundle::inventory_from_pool_for_emission(repo.pool(), &[commit])?;
+                    if inventory != admitted {
+                        return Err(invalid(
+                            "remote component inventory differs from its verified closure",
+                        ));
+                    }
+                    cache = open_cache()?;
+                    self.install_bank_rows(
+                        population,
+                        blob_rows(&inventory)?.into_iter(),
+                        cache.as_ref(),
+                    )?;
+                    Ok((inventory, bytes))
+                })
+            })?
+        };
+        Ok((projection, cache.as_ref().map(PartStage::stats)))
     }
 
     fn fetch_component_metadata(
@@ -1693,7 +1753,14 @@ enum BankInstall<'a, 'pool> {
 impl BankInstall<'_, '_> {
     fn put_blob(&mut self, mut input: impl Read, length: u64, id: ObjectId) -> io::Result<()> {
         match self {
-            Self::Packed(writer) => writer.push(&mut input, id, length),
+            Self::Packed(writer) => {
+                writer.push(&mut input, id, length)?;
+                if input.read(&mut [0])? != 0 {
+                    return Err(invalid("packed Project Blob has trailing response bytes"));
+                }
+                Ok(())
+            }
+
             Self::Loose(pool) => {
                 if pool.put_blob(input, length, id)? != id {
                     return Err(invalid(
@@ -1777,6 +1844,26 @@ impl<F: FnMut(Vec<u8>) -> io::Result<()>> io::Write for PartWriter<F> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn packed_project_body_requires_exact_eof_before_catalog_publication() {
+        let temp = tempfile::tempdir().unwrap();
+        let pool = crate::pool::LoosePool::open(temp.path()).unwrap();
+        {
+            let mut writer = pool.begin_private_restore_pack().unwrap();
+            assert!(
+                BankInstall::Packed(&mut writer)
+                    .put_blob(b"exact suffix".as_slice(), 5, blob_id(b"exact"))
+                    .is_err()
+            );
+        }
+        let mut writer = pool.begin_private_restore_pack().unwrap();
+        BankInstall::Packed(&mut writer)
+            .put_blob(b"exact".as_slice(), 5, blob_id(b"exact"))
+            .unwrap();
+        assert_eq!(writer.publish().unwrap().entries, 1);
+    }
+
     use object_store::memory::InMemory;
 
     fn selected_graph_fixture(budget: Option<u64>) -> S3Remote {
