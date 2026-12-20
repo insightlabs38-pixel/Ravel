@@ -3381,7 +3381,8 @@ dependencies = [
 [[package]]
 name = "win32job"
 version = "2.1.0"
-source = "git+https://github.com/ohadravid/win32job-rs?rev=9c980106cf7ac69cd471539300c21aca67c2e066#9c980106cf7ac69cd471539300c21aca67c2e066"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "21b25acac91041257d64f5625690b626133e0ca9e4e17814552b5803b1a82f7c"
 dependencies = [
  "thiserror 1.0.69",
  "windows",

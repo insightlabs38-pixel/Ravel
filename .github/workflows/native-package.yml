@@ -10,7 +10,6 @@ on:
 permissions:
   contents: read
 env:
-  GIT_DEFAULT_HASH: sha256
   CARGO_PROFILE_RELEASE_DEBUG: '0'
   CARGO_INCREMENTAL: '0'
 jobs:
@@ -51,6 +50,8 @@ jobs:
       RUSTUP_TOOLCHAIN: 1.85.1-${{ matrix.target }}
     steps:
       - uses: actions/checkout@v4
+        env:
+          GIT_DEFAULT_HASH: sha256
         with:
           fetch-depth: 0
           persist-credentials: false
