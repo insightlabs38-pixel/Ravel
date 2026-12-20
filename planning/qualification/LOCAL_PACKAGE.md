@@ -18,6 +18,17 @@ script from that revision rather than expect an unstamped binary to qualify.
 
 ## Current private full build
 
+Linux x86-64, exact source `32b881cf24f997e1744dfda659d6d4482e2cbbf0638415739297db5b2aff5f76`.
+The archive has 11,412,622 bytes and SHA-256
+`a2cc011a0917fe622eb5d49cc6310fe595fc7c34291b282557385f6f1d01bfee`.
+Exact source passed 634 tests, zero failures, 85 dedicated ignores and the
+1 MiB CLI gate. The unpacked executable independently checked exact QOI
+Git pack objects and parents, ran the protected reconciliation and restart
+workflows, and completed a two-member offline shared-pool restore and rebind.
+This is a private candidate, not a public release.
+
+## Earlier qualified private builds
+
 Exact Linux x86-64 source `37b65600d75b93f5ece348156eb3e23c708750e37aa738dc179232b02beffb92`:
 10,217,114 bytes, SHA-256 `e11e48b9470d132aa3464df019e585ad556cefac7826cad9621eed349c8a9f9e`.
 Full Linux qualification passed **534 tests, zero failures**, with

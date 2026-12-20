@@ -10,12 +10,16 @@ to repeat a prompt label; prioritize integrated gaps and their evidence.
 
 ## Qualified checkpoints and scope
 
-- **Known private Linux full build `1d02b1a`:** its exact isolated source
-  gate passed 627 tests, zero failures and 85 dedicated ignores. The
-  installed package passed the 1 MiB stack check, protected reconciliation,
-  and historical preview/restart. It reopened the schema 19 QEMU fixture
-  and seeded, cloned, and re-exported QOI with the original source offline.
-  It is not a public release.
+- **Known private Linux full build `32b881c`:** exact source passed 634
+  tests, zero failures, 85 dedicated ignores, and the 1 MiB CLI gate.
+  The unpacked build passed protected reconciliation, restart and offline
+  preview, a strict packed-Git QOI round-trip, and independent shared-pool
+  recovery and rebind. [Checksums](qualification/LOCAL_PACKAGE.md). No
+  public release has been made.
+- **Wide exchange:** native filesystem and shared-pool routes keep the
+  2 GiB decoded default and allow a caller's explicit budget. Direct
+  packed Git preserves the full QEMU v2.10 selected history in 18 files
+  at 113 MiB peak RSS; Git recompression remains the denser archive option.
 - **Audit fixes:** archived branch roles must name actual archived refs.
   Preview and static/mixed routes share the same loopback request guard.
   Release archive recipes admit the full logical serving workload against
