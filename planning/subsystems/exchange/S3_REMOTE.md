@@ -788,3 +788,8 @@ encoded catalog bytes instead of 1,351,678. The exact Snapshot upgrade
 uploaded no object bodies, and packed QOI recovery used 548,872 catalog
 bytes instead of 1,308,381. Whole restore verified all 9,123 objects
 with source offline. These are control-byte results, not latency claims.
+
+The same [ref-free Garage fixture with compact pages](../../research/exchange/S3_REF_FREE_COMPACT_PROJECT_GARAGE.json)
+also recovered the entire Project and the packed QOI component. This
+tiny bank's selected receipt used 3,618 catalog bytes rather than the
+plain layout's 3,557; compact framing is not a universal size win.

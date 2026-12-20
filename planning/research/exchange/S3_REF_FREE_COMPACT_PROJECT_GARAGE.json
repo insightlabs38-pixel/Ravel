@@ -1,0 +1,14 @@
+{
+  "provider": "Garage",
+  "bank": "81889c02f433dc6479c61cb4ca4a39313d2dc10e82d20114e6ee9561bd77f3a6",
+  "snapshot": "630f3fe2f8c1a322ab6eb1d679f62b8c82fa05c3a5936a00c5fcdc201584ef5e",
+  "catalog": "compact",
+  "mirrored_objects": 15,
+  "exact_whole_bytes": 75516242,
+  "sparse_qoi_catalog_bytes": 3618,
+  "exact_whole_and_selected": true,
+  "sender_offline": true,
+  "no_ref_objects_on_mirror": true,
+  "conditional_writes_unsupported": true,
+  "wrong_pin_and_deleted_page_refused": true
+}

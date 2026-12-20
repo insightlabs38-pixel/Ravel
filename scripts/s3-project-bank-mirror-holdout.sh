@@ -35,7 +35,13 @@ done
 project=$(r project project show |jq -er .project.id)
 snapshot=$(r project project snapshot create|jq -er .snapshot.id)
 s3 project init --wide-blobs >/dev/null
-s3 project project-push --from "$snapshot" --paged-bank >"$root/source.json"
+catalog="paged"
+flag=--paged-bank
+if [[ "${RAVEL_GARAGE_PROJECT_COMPACT:-0}" == 1 ]]; then
+    catalog="compact"
+    flag=--compact-catalog
+fi
+s3 project project-push --from "$snapshot" "$flag" >"$root/source.json"
 s3 . project-bank-pin --project "$project" --expect-snapshot "$snapshot" >"$root/pin.json"
 bank=$(jq -er .project_bank_pin.bank "$root/pin.json")
 test "$(jq -er .project_bank_pin.snapshot "$root/pin.json")" = "$snapshot"
@@ -69,7 +75,7 @@ done <"$root/keys"
 for owner in app lib project; do mv "$root/$owner" "$root/$owner-offline"; done
 bash "$wrapper" "$garage" bash -c '
 set -euo pipefail
-root=$1; bin=$2; prefix=$3; project=$4; snapshot=$5; bank=$6; payload_hash=$7; qoi_hash=$8
+root=$1; bin=$2; prefix=$3; project=$4; snapshot=$5; bank=$6; payload_hash=$7; qoi_hash=$8; catalog=$9
 case "$RAVEL_S3_TEST_ENDPOINT" in http://127.0.0.1:*) ;; *) exit 2;; esac
 request() { curl -fsS --max-time 30 --aws-sigv4 aws:amz:us-east-1:s3 --user "$AWS_ACCESS_KEY_ID:$AWS_SECRET_ACCESS_KEY" "$@"; }
 s3() { "$bin" --json remote s3 --endpoint "$RAVEL_S3_TEST_ENDPOINT" --region us-east-1 --bucket "$RAVEL_S3_TEST_BUCKET" --prefix "$prefix" "$@"; }
@@ -101,10 +107,10 @@ test -n "$page"
 request -X DELETE "$RAVEL_S3_TEST_ENDPOINT/$RAVEL_S3_TEST_BUCKET/$page" >/dev/null
 if s3 project-clone --project "$project" --expect-snapshot "$snapshot" --bank "$bank" --into "$root/missing" >"$root/missing.log" 2>&1; then exit 1; fi
 test ! -e "$root/missing"
-jq -cn --arg bank "$bank" --arg snapshot "$snapshot" --argjson copied "$n" --slurpfile whole "$root/whole.json" --slurpfile selected "$root/selected.json" \
-    "{provider:\"Garage\",bank:\$bank,snapshot:\$snapshot,mirrored_objects:\$copied,
+jq -cn --arg bank "$bank" --arg snapshot "$snapshot" --argjson copied "$n" --arg catalog "$catalog" --slurpfile whole "$root/whole.json" --slurpfile selected "$root/selected.json" \
+    "{provider:\"Garage\",bank:\$bank,snapshot:\$snapshot,catalog:\$catalog,mirrored_objects:\$copied,
       exact_whole_bytes:\$whole[0].project_transfer.object_bytes,
       sparse_qoi_catalog_bytes:\$selected[0].projection.catalog_bytes,
       exact_whole_and_selected:true,sender_offline:true,no_ref_objects_on_mirror:true,
       conditional_writes_unsupported:true,wrong_pin_and_deleted_page_refused:true}"
-' mirror "$root" "$bin" "$prefix" "$project" "$snapshot" "$bank" "$payload_hash" "$qoi_hash"
+' mirror "$root" "$bin" "$prefix" "$project" "$snapshot" "$bank" "$payload_hash" "$qoi_hash" "$catalog"
