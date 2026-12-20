@@ -75,6 +75,14 @@ pub(super) enum PatchCommand {
         #[arg(long)]
         compact: bool,
     },
+    /// Verify every pinned component patch against an exact recipient Project Snapshot.
+    CheckProjectSet {
+        directory: PathBuf,
+        #[arg(long)]
+        expect_set: ravel::object::ObjectId,
+        #[arg(long)]
+        snapshot: ravel::snapshots::SnapshotSelector,
+    },
     /// Verify and stage a patch against the exact active tip; leave files untouched.
     Stage {
         file: PathBuf,
@@ -86,6 +94,9 @@ pub(super) enum PatchCommand {
         /// Validate selected immutable paths without scanning all unrelated trees.
         #[arg(long)]
         selected_only: bool,
+        /// Require this independently received logical patch identity.
+        #[arg(long)]
+        expect_patch: Option<ravel::object::ObjectId>,
     },
 }
 
@@ -228,9 +239,33 @@ pub(super) fn run(cli: &crate::Cli, command: &PatchCommand) -> io::Result<()> {
             } else {
                 writeln!(
                     out,
-                    "Captured {} independent component patches in {}. Nothing staged or published.",
-                    result.patches.len(),
+                    "Captured Project patch set {} ({} component patches) in {}. Nothing staged or published.",
+                    result.id,
+                    result.receipt.patches.len(),
                     into.display()
+                )
+            }
+        }
+        PatchCommand::CheckProjectSet {
+            directory,
+            expect_set,
+            snapshot,
+        } => {
+            let at = cli.at.clone().map_or_else(std::env::current_dir, Ok)?;
+            let project = crate::cli_project::project_at(&at)?;
+            let checked = project.check_project_patch_set(directory, *expect_set, snapshot)?;
+            if cli.json {
+                writeln!(
+                    out,
+                    "{}",
+                    json!({"schema":1,"project_patch_preflight":checked})
+                )
+            } else {
+                writeln!(
+                    out,
+                    "Verified {} independent component patches at {}. Nothing staged or published.",
+                    checked.components.len(),
+                    checked.target_snapshot
                 )
             }
         }
@@ -239,9 +274,12 @@ pub(super) fn run(cli: &crate::Cli, command: &PatchCommand) -> io::Result<()> {
             expect,
             check,
             selected_only,
+            expect_patch,
         } => {
             let repo = crate::repository_at(cli)?;
-            let result = if *selected_only {
+            let result = if let Some(id) = expect_patch {
+                repo.stage_pinned_patch(file, expect, *check, *selected_only, *id)?
+            } else if *selected_only {
                 repo.stage_patch_selected(file, expect, *check)?
             } else {
                 repo.stage_patch(file, expect, *check)?

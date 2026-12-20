@@ -91,3 +91,16 @@ required validation. The [Ravel/QOI holdout](../../research/project/PORTABLE_EDI
 restored 10,865 objects to a separate recipient, captured both patches with
 the original owners and bank offline, matched the edited Git reference
 bytes, and prepared an independent workspace proposal without publication.
+
+The capture reports an independent set ID. Before opening a writable workspace,
+use `ravel --at recipient patch check-project-set component-patches --expect-set SET_ID --snapshot TARGET_SNAPSHOT`.
+This checks every component's exact patch bytes and selected preimages against
+its immutable recipient pin, even on a sealed restored Project. It changes no
+index, ref, or working file. When staging each component, pass its checked patch
+ID with `--expect-patch` and its independent active tip with `--expect`.
+Neither verified preflight nor stage authorizes protected publication.
+
+The [same two-owner restore](../../research/project/PINNED_EDIT_PREFLIGHT_RAVEL_QOI.json)
+passed offline preflight before the recipient created writable workspaces.
+The regression rejects a different valid patch for the same component and
+preimages, as well as a changed set manifest.

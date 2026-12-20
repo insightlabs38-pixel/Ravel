@@ -39,13 +39,17 @@ id=$(jq -er .project_edit_slice.id "$root/slices.json")
 r no-checkout patch capture-project-slice "$root/slices" --expect-slice "$id" --compact --into "$root/patches" >"$root/capture.json"
 jq -e '.project_patches.patches|length==2' "$root/capture.json" >/dev/null
 test -z "$(ls -A "$root/no-checkout")"
+set=$(jq -er .project_patches.id "$root/capture.json")
+r recipient patch check-project-set "$root/patches" --expect-set "$set" --snapshot "$snapshot" >"$root/preflight.json"
+jq -e '.project_patch_preflight.components|length==2' "$root/preflight.json" >/dev/null
 r recipient project workspace provision portable-adoption --from "$snapshot" --into "$root/independent" >/dev/null
 for label in ravel qoi; do
     owner="$root/independent/$label"
     file=$(jq -er --arg label "$label" '.project_patches.patches[]|select(.name==$label).file' "$root/capture.json")
+    expected=$(jq -er --arg label "$label" '.project_patches.patches[]|select(.name==$label).patch.id' "$root/capture.json")
     head=$("$bin" --json --at "$owner" show @ |j .id)
     if [[ $label == ravel ]]; then item=$ravel_edit; else item=qoi.h; fi
-    "$bin" --at "$owner" patch stage "$root/patches/$file" --expect "$head" --selected-only >/dev/null
+    "$bin" --at "$owner" patch stage "$root/patches/$file" --expect "$head" --expect-patch "$expected" --selected-only >/dev/null
     "$bin" --at "$owner" commit --author-name Fixture --author-email fixture@example.test -m 'Adopt independently captured detached Project edit' >/dev/null
     "$bin" --at "$owner" materialize @ --path "$item" --into "$root/result-$label" >/dev/null
     cmp "$root/result-$label/$item" "$root/expected-$label/$item"
@@ -60,4 +64,4 @@ jq -cn --arg ravel "$rp" --arg qoi "$qp" --arg snapshot "$snapshot" \
     --slurpfile result "$root/capture.json" --slurpfile restored "$root/clone.json" \
     '{ravel_git:$ravel,qoi_git:$qoi,snapshot:$snapshot,restored_native_objects:$restored[0].project_transfer.objects,
       patches:$result[0].project_patches.patches,original_owners_and_bank_offline:true,
-      independently_matched_git_files:true,isolated_workspace_prepared_proposal:true,published_snapshot_unchanged:true}'
+      independently_matched_git_files:true,whole_set_checked_at_exact_recipient_snapshot:true,each_application_pinned:true,isolated_workspace_prepared_proposal:true,published_snapshot_unchanged:true}'

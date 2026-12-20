@@ -9,8 +9,8 @@ H12 and H33 supplement v2.2. Work from evidence, not prompt labels.
 
 ## Qualified checkpoints
 
-- **Integrated Linux checkpoint** `66e7190`: 682 passed, no failures,
-  88 dedicated ignores; strict qualification, 1 MiB CLI, protected
+- **Integrated Linux checkpoint** `d8b34d0`: 689 passed, no failures,
+  90 dedicated ignores; strict qualification, 1 MiB CLI, protected
   Project, coherent rollout, exact thin restore and last-healthy recovery.
   Later features are tracked by their focused receipts, not this count.
 - **Wide Windows checkout**: [native Windows 2022 at `04ef6fd`](https://github.com/insightlabs38-pixel/Ravel/actions/runs/50656346723/job/156309030583)
@@ -50,6 +50,12 @@ H12 and H33 supplement v2.2. Work from evidence, not prompt labels.
   Git with strict fsck; real shallow/partial rehearsal checked exact
   reviewed refs after the live branch moved with no network.
   [Scope and receipts](subsystems/exchange/GIT_EXCHANGE.md).
+- **Scoped offline edits:** detached Project data preserves each selected
+  component's immutable pin. Real Ravel/QOI capture, sealed Project preflight,
+  and independent writable adoption left the Project Snapshot unchanged.
+  [Holdout](research/project/PINNED_EDIT_PREFLIGHT_RAVEL_QOI.json).
+  [Standalone selected staging](research/vcs/SELECTED_PATCH_MILLION_PATHS.json)
+  committed one 426-byte patch beside 1,048,576 unrelated paths.
 - **Model C and CI:** native self-hosting rebuilt Ravel exactly twice with
   an independent QOI companion. The companion-only Change reused the
   engine output and freshly compiled QOI. Protected publication still

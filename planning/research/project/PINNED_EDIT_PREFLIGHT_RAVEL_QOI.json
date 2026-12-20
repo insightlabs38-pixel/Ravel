@@ -1,0 +1,42 @@
+{
+  "ravel_git": "8f9351f43523a2488f304ee66bd23d594efbc5571e0e5b07075b5e63226efd99",
+  "qoi_git": "ffb2d2cb74a1de60819b21b939f7209aa53e91c1",
+  "snapshot": "0baad08a374e6929d214b363d325179115fe998aeaecc23069bd2d56848b9c4b",
+  "restored_native_objects": 10865,
+  "patches": [
+    {
+      "component": "6665a27d-cbb0-491e-9fdf-49099f4e89e4",
+      "file": "6665a27d-cbb0-491e-9fdf-49099f4e89e4.rvp",
+      "name": "ravel",
+      "patch": {
+        "bodies": 1,
+        "id": "99ab0597d2132f5c7307264e770f5901ded3bcc9075d43c2e76cb1afa176a570",
+        "paths": 1,
+        "payload_bytes": 257,
+        "source_from": "133476e6f4bb7cf74786ad84682ffd6e22d2bc15d52e8520019dfdcdff94d7f6",
+        "source_to": "663e2171f90ae7dc27e6b9ab7f5986d4e8c2a546bac055a243e67c8027d12465"
+      },
+      "repository": "9185beae-1339-484a-beb2-8e713e29dcd0"
+    },
+    {
+      "component": "cfdb57d5-b162-4add-9ebb-8d50194df26f",
+      "file": "cfdb57d5-b162-4add-9ebb-8d50194df26f.rvp",
+      "name": "qoi",
+      "patch": {
+        "bodies": 1,
+        "id": "2c454e263412c5d03eb0441eaa7ec3badf38ec7f99f66ba413520d4fd43944ab",
+        "paths": 1,
+        "payload_bytes": 18355,
+        "source_from": "ec81f6110c7ab58dcf2623bd37309051bf164463aedbe512ab5ff72a52e9212b",
+        "source_to": "bfd38a34b0210473ee755d4e60bcb8a934e313f426d619f27a0f0bf81f272102"
+      },
+      "repository": "e58515d9-cc08-45f6-95da-d69fa0931c47"
+    }
+  ],
+  "original_owners_and_bank_offline": true,
+  "independently_matched_git_files": true,
+  "whole_set_checked_at_exact_recipient_snapshot": true,
+  "each_application_pinned": true,
+  "isolated_workspace_prepared_proposal": true,
+  "published_snapshot_unchanged": true
+}

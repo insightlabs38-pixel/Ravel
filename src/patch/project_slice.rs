@@ -13,7 +13,6 @@ use cap_std::{
     ambient_authority,
     fs::{Dir, OpenOptions},
 };
-use serde::Deserialize;
 use std::{fs, path::PathBuf};
 use uuid::Uuid;
 
@@ -49,7 +48,16 @@ pub struct ProjectEditReceipt {
 }
 
 #[derive(Debug, Serialize)]
+pub struct SealedProjectPatches {
+    pub id: String,
+    #[serde(flatten)]
+    pub receipt: ProjectPatchReceipt,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ProjectPatchReceipt {
+    schema: u8,
     pub project: Uuid,
     pub snapshot: String,
     pub selection: String,
@@ -58,6 +66,23 @@ pub struct ProjectPatchReceipt {
 }
 
 #[derive(Debug, Serialize)]
+pub struct ProjectPatchPreflight {
+    pub set: String,
+    pub source_snapshot: String,
+    pub target_snapshot: String,
+    pub components: Vec<ProjectComponentPreflight>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ProjectComponentPreflight {
+    pub component: Uuid,
+    pub repository: Uuid,
+    pub source_patch: String,
+    pub checked_tip: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ComponentPatch {
     pub component: Uuid,
     pub repository: Uuid,
@@ -180,7 +205,7 @@ impl Project {
         into: &Path,
         include_removals: bool,
         compressed: bool,
-    ) -> io::Result<ProjectPatchReceipt> {
+    ) -> io::Result<SealedProjectPatches> {
         require_atomic_host()?;
         let slice = fs::canonicalize(slice)?;
         let into = private_destination(into)?;
@@ -233,6 +258,7 @@ impl Project {
             &into,
             |private| {
                 let mut receipt = ProjectPatchReceipt {
+                    schema: 1,
                     project: selection.project,
                     snapshot: selection.snapshot,
                     selection: expected.to_string(),
@@ -273,11 +299,102 @@ impl Project {
                 }
                 let raw = serde_json::to_vec(&receipt).map_err(io::Error::other)?;
                 crate::io::publish_new(&private.join("patches.json"), &raw)?;
-                Ok(receipt)
+                let id = blob_id(&raw).to_string();
+                Ok(SealedProjectPatches { id, receipt })
             },
             || {},
         )
     }
+
+    /// Read-only, path-local verification of a whole pinned patch set against
+    /// the recipient's exact immutable Snapshot pins. This observation
+    /// does not check a separate working index or approve publication.
+    pub fn check_project_patch_set(
+        &self,
+        directory: &Path,
+        expected_set: ObjectId,
+        target: &SnapshotSelector,
+    ) -> io::Result<ProjectPatchPreflight> {
+        let directory = fs::canonicalize(directory)?;
+        let root = Dir::open_ambient_dir(directory, ambient_authority())?;
+        let patchset = open_regular(&root, Path::new("patches.json"))?;
+        let raw = crate::io::read_bounded(patchset, INDEX_BYTES)?;
+        if blob_id(&raw) != expected_set {
+            return invalid("Project patch set differs from the independently expected ID");
+        }
+        let set: ProjectPatchReceipt = serde_json::from_slice(&raw).map_err(io::Error::other)?;
+        crate::io::require_canonical_json(&set, &raw, "Project patch set is not canonical")?;
+        if set.schema != 1
+            || set.project != self.info().id
+            || !(1..=MAX_COMPONENTS).contains(&set.patches.len())
+            || set.unchanged_components > MAX_COMPONENTS - set.patches.len()
+        {
+            return invalid("Project patch set does not match the recipient Project");
+        }
+        set.snapshot.parse::<ObjectId>().map_err(io::Error::other)?;
+        set.selection
+            .parse::<ObjectId>()
+            .map_err(io::Error::other)?;
+        let mut db = self.connection()?;
+        let read = db.transaction().map_err(sql_error)?;
+        let mut reader = SnapshotQueryReader::new(&read);
+        let id = reader.select(target)?;
+        let target = reader.row(id, 1024)?;
+        let bindings = crate::project::bindings(&read)?;
+        let mut previous = None;
+        let mut verified = Vec::with_capacity(set.patches.len());
+        for component in set.patches {
+            let required_file = PathBuf::from(format!("{}.rvp", component.component));
+            if component.file != required_file
+                || previous.is_some_and(|prev| prev >= component.component)
+            {
+                return invalid("Project patch set contains inconsistent component paths");
+            }
+            previous = Some(component.component);
+            let pin = target.pins.iter().find(|p| p.component == component.component)
+                .filter(|p| p.repository == component.repository)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "target Snapshot does not bind a patch component to its original repository"))?;
+            let repo = bound_repository(&bindings, pin.component, pin.repository)?;
+            if load_commit(&repo, pin.commit)?.root != pin.tree {
+                return invalid("target component differs from its Snapshot Tree");
+            }
+            let patch = open_regular(&root, &required_file)?;
+            let expected = component
+                .patch
+                .id
+                .parse::<ObjectId>()
+                .map_err(io::Error::other)?;
+            let checked = repo.check_project_patch(patch.into_std(), pin.commit, expected)?;
+            if checked.patch != component.patch {
+                return invalid("verified component patch differs from the checked set receipt");
+            }
+            verified.push(ProjectComponentPreflight {
+                component: pin.component,
+                repository: pin.repository,
+                source_patch: checked.patch.id,
+                checked_tip: checked.destination,
+            });
+        }
+        Ok(ProjectPatchPreflight {
+            set: expected_set.to_string(),
+            source_snapshot: set.snapshot,
+            target_snapshot: target.id.to_string(),
+            components: verified,
+        })
+    }
+}
+
+fn open_regular(root: &Dir, path: &Path) -> io::Result<cap_std::fs::File> {
+    let mut options = OpenOptions::new();
+    options.read(true).follow(FollowSymlinks::No);
+    if !root.symlink_metadata(path)?.is_file() {
+        return invalid("Project patch input is not an ordinary file");
+    }
+    let opened = root.open_with(path, &options)?;
+    if !opened.metadata()?.is_file() {
+        return invalid("Project patch input is not an ordinary file");
+    }
+    Ok(opened)
 }
 
 fn require_atomic_host() -> io::Result<()> {

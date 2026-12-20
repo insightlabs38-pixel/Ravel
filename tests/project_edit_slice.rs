@@ -188,7 +188,10 @@ fn pinned_project_edit_slice_captures_atomically_without_any_component_owners() 
     assert_eq!(done["patches"].as_array().unwrap().len(), 2);
     let receipt: Value =
         serde_json::from_slice(&fs::read(output.join("patches.json")).unwrap()).unwrap();
-    assert_eq!(receipt, done);
+    let mut payload = done.clone();
+    let set = payload.as_object_mut().unwrap().remove("id").unwrap();
+    let set = set.as_str().unwrap();
+    assert_eq!(receipt, payload);
     assert!(fs::read_dir(&absolute).unwrap().next().is_none());
     assert!(!capture(id, true).status.success());
     for (name, path, _, _, _) in &owners {
@@ -197,6 +200,72 @@ fn pinned_project_edit_slice_captures_atomically_without_any_component_owners() 
     fs::rename(root.join("off-project"), &project_dir).unwrap();
     let project = Project::open(&project_dir).unwrap();
     assert_eq!(project.snapshot_ref(&main).unwrap(), Some(newer.id));
+    let verify = |expected: &str| {
+        cli(
+            &project_dir,
+            &[
+                "patch",
+                "check-project-set",
+                output.to_str().unwrap(),
+                "--expect-set",
+                expected,
+                "--snapshot",
+                &newer.id.to_string(),
+            ],
+        )
+    };
+    let proof = json(verify(set));
+    assert_eq!(
+        proof["project_patch_preflight"]["source_snapshot"],
+        base.id.to_string()
+    );
+    assert_eq!(
+        proof["project_patch_preflight"]["target_snapshot"],
+        newer.id.to_string()
+    );
+    assert_eq!(
+        proof["project_patch_preflight"]["components"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert!(!verify(&"f".repeat(64)).status.success());
+    let disk = output.join("patches.json");
+    let bytes = fs::read(&disk).unwrap();
+    let mut changed = bytes.clone();
+    changed.push(b' ');
+    fs::write(&disk, changed).unwrap();
+    assert!(!verify(set).status.success());
+    fs::write(&disk, bytes).unwrap();
+    let alternate = root.join("alternate");
+    fs::write(
+        app_slice.join("files/src/selected"),
+        b"different exact edits",
+    )
+    .unwrap();
+    json(cli(
+        &absolute,
+        &[
+            "patch",
+            "capture-project-slice",
+            slice.to_str().unwrap(),
+            "--expect-slice",
+            id,
+            "--into",
+            alternate.to_str().unwrap(),
+            "--include-removals",
+            "--compact",
+        ],
+    ));
+    let replacement_name = format!("{}.rvp", owners[0].4);
+    let member = output.join(&replacement_name);
+    let original = fs::read(&member).unwrap();
+    fs::copy(alternate.join(replacement_name), &member).unwrap();
+    let failure = verify(set);
+    assert!(!failure.status.success());
+    assert!(String::from_utf8_lossy(&failure.stderr).contains("expected logical ID"));
+    fs::write(member, original).unwrap();
     for (ordinal, (name, location, owner, old, _)) in owners.iter().enumerate() {
         let head = if ordinal == 0 { advanced } else { *old };
         assert_eq!(owner.read_branch(&main).unwrap(), Some(head));

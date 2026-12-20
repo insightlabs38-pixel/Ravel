@@ -23,7 +23,10 @@ use std::{
 
 mod preimages;
 mod project_slice;
-pub use project_slice::{ComponentPatch, ProjectEditReceipt, ProjectPatchReceipt};
+pub use project_slice::{
+    ComponentPatch, ProjectComponentPreflight, ProjectEditReceipt, ProjectPatchPreflight,
+    ProjectPatchReceipt, SealedProjectPatches,
+};
 mod slice;
 pub use slice::EditSlice;
 
@@ -119,8 +122,10 @@ impl Header {
     }
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PatchReceipt {
+    pub id: String,
     pub source_from: String,
     pub source_to: String,
     pub paths: usize,
@@ -232,7 +237,7 @@ impl Repository {
             .filter(|path| !path.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
         let mut staged = tempfile::NamedTempFile::new_in(parent)?;
-        let total = if compressed {
+        let (total, checksum) = if compressed {
             let mut encoded = compact::start(staged.as_file_mut())?;
             let total = write_stream(self, &bytes, &changes, &mut encoded)?;
             encoded.finish()?;
@@ -246,7 +251,7 @@ impl Repository {
             .persist_noclobber(into)
             .map_err(|error| error.error)?;
         crate::pool::sync_dir(parent)?;
-        Ok(receipt(header, &changes, total))
+        Ok(receipt(header, &changes, total, checksum))
     }
 
     /// Verify or stage a patch against an explicit active tip. Deliberately
@@ -257,7 +262,13 @@ impl Repository {
         expect: &Revision,
         check_only: bool,
     ) -> io::Result<StagedPatch> {
-        self.stage_patch_inner(input, expect, check_only, false)
+        self.stage_patch_inner(
+            crate::io::open_regular_nofollow(input)?,
+            expect,
+            check_only,
+            false,
+            None,
+        )
     }
 
     /// Check only the immutable tree paths directly affected by this patch.
@@ -268,20 +279,79 @@ impl Repository {
         expect: &Revision,
         check_only: bool,
     ) -> io::Result<StagedPatch> {
-        self.stage_patch_inner(input, expect, check_only, true)
+        self.stage_patch_inner(
+            crate::io::open_regular_nofollow(input)?,
+            expect,
+            check_only,
+            true,
+            None,
+        )
     }
 
-    fn stage_patch_inner(
+    /// Verify the caller's independent patch identity before any objects or
+    /// index rows are published. The expected active tip remains separate.
+    pub fn stage_pinned_patch(
         &self,
         input: &Path,
         expect: &Revision,
         check_only: bool,
         selected: bool,
+        expected_patch: ObjectId,
     ) -> io::Result<StagedPatch> {
-        let mut reader = HashReader::new(BufReader::new(compact::Input::open(
+        self.stage_patch_inner(
             crate::io::open_regular_nofollow(input)?,
-            COMPACT_LIMITS,
-        )?));
+            expect,
+            check_only,
+            selected,
+            Some(expected_patch),
+        )
+    }
+
+    fn check_project_patch(
+        &self,
+        input: std::fs::File,
+        expect: ObjectId,
+        expected_patch: ObjectId,
+    ) -> io::Result<StagedPatch> {
+        let mut reader = native_input(input)?;
+        let header = read_header(&mut reader)?;
+        let changes = header.changes()?;
+        preimages::check(self, expect, &changes.edits)?;
+        self.verify_patch_preimage_bodies(&changes)?;
+        let private = tempfile::tempdir()?;
+        let temporary = LoosePool::open(private.path())?;
+        let (total, checksum) = read_patch_bodies(&temporary, &changes, &mut reader)?;
+        if expected_patch.0 != *checksum.as_bytes() {
+            return invalid("patch does not match the independently expected logical ID");
+        }
+        Ok(StagedPatch {
+            patch: receipt(header, &changes, total, checksum),
+            destination: expect.to_string(),
+            staged: false,
+        })
+    }
+
+    fn verify_patch_preimage_bodies(&self, changes: &Changes) -> io::Result<()> {
+        let mut previous = BTreeSet::new();
+        for (_, before, _) in &changes.edits {
+            if let Some((_, id)) = before {
+                if previous.insert(*id) {
+                    self.pool().verify_blob(*id)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn stage_patch_inner(
+        &self,
+        input: std::fs::File,
+        expect: &Revision,
+        check_only: bool,
+        selected: bool,
+        expected_patch: Option<ObjectId>,
+    ) -> io::Result<StagedPatch> {
+        let mut reader = native_input(input)?;
         let header = read_header(&mut reader)?;
         let changes = header.changes()?;
         let mut db = database(&self.info().root.join(".ravel"), false)?;
@@ -303,35 +373,15 @@ impl Repository {
             let files = self.tree_files(Some(head))?;
             validate_preimages(&files, &changes.edits)?;
         }
-        let mut previous = BTreeSet::new();
-        for (_, before, _) in &changes.edits {
-            if let Some((_, id)) = before {
-                if previous.insert(*id) {
-                    self.pool().verify_blob(*id)?;
-                }
-            }
-        }
-
+        self.verify_patch_preimage_bodies(&changes)?;
         let private = tempfile::tempdir()?;
         let temporary = LoosePool::open(private.path())?;
-        let mut total = 0;
-        if !changes.bodies.is_empty()
-            && bundle::read_private_records(
-                &temporary,
-                changes.bodies.len(),
-                &mut reader,
-                &mut total,
-            )? != changes.bodies
-        {
-            return invalid("native patch bodies differ from the exact selected replacement IDs");
-        }
-        let mut recorded = [0u8; 32];
-        reader.source.read_exact(&mut recorded)?;
-        if reader.hash.finalize().as_bytes() != &recorded || reader.source.read(&mut [0])? != 0 {
-            return invalid("native patch checksum differs or archive has trailing bytes");
+        let (total, checksum) = read_patch_bodies(&temporary, &changes, &mut reader)?;
+        if expected_patch.is_some_and(|expected| expected.0 != *checksum.as_bytes()) {
+            return invalid("patch does not match the independently expected logical ID");
         }
         let result = StagedPatch {
-            patch: receipt(header, &changes, total),
+            patch: receipt(header, &changes, total, checksum),
             destination: head.to_string(),
             staged: !check_only,
         };
@@ -394,7 +444,7 @@ fn write_stream(
     header: &[u8],
     changes: &Changes,
     output: &mut impl Write,
-) -> io::Result<u64> {
+) -> io::Result<(u64, blake3::Hash)> {
     let mut raw = BufWriter::new(output);
     let mut total = 0;
     let checksum = {
@@ -407,7 +457,37 @@ fn write_stream(
     };
     raw.write_all(checksum.as_bytes())?;
     raw.flush()?;
-    Ok(total)
+    Ok((total, checksum))
+}
+
+type NativePatchInput = HashReader<BufReader<compact::Input>>;
+
+fn native_input(file: std::fs::File) -> io::Result<NativePatchInput> {
+    Ok(HashReader::new(BufReader::new(compact::Input::open(
+        file,
+        COMPACT_LIMITS,
+    )?)))
+}
+
+fn read_patch_bodies(
+    scratch: &LoosePool,
+    changes: &Changes,
+    reader: &mut NativePatchInput,
+) -> io::Result<(u64, blake3::Hash)> {
+    let mut total = 0;
+    if !changes.bodies.is_empty()
+        && bundle::read_private_records(scratch, changes.bodies.len(), reader, &mut total)?
+            != changes.bodies
+    {
+        return invalid("native patch bodies differ from the exact selected replacement IDs");
+    }
+    let mut recorded = [0u8; 32];
+    reader.source.read_exact(&mut recorded)?;
+    let checksum = reader.hash.finalize();
+    if checksum.as_bytes() != &recorded || reader.source.read(&mut [0])? != 0 {
+        return invalid("native patch checksum differs or archive has trailing bytes");
+    }
+    Ok((total, checksum))
 }
 
 fn validate_destination(
@@ -472,8 +552,9 @@ fn read_header(input: &mut impl Read) -> io::Result<Header> {
     Ok(header)
 }
 
-fn receipt(header: Header, changes: &Changes, bytes: u64) -> PatchReceipt {
+fn receipt(header: Header, changes: &Changes, bytes: u64, checksum: blake3::Hash) -> PatchReceipt {
     PatchReceipt {
+        id: checksum.to_hex().to_string(),
         source_from: header.from,
         source_to: header.to,
         paths: changes.edits.len(),
