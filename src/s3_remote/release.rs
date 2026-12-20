@@ -6,9 +6,9 @@ use super::{
     *,
 };
 use crate::release_archive::{
-    OutputProof, ReleaseArchiveReceipt, ReleaseWireFile, WIRE_MANIFEST, copy_verified_wire_file,
-    open_wire_file, read_wire_manifest, release_wire_layout, release_wire_projection,
-    verify_static_generation_archive_with_artifact_budget,
+    OutputProof, ReleaseArchiveReceipt, ReleaseSourceBudget, ReleaseWireFile, WIRE_MANIFEST,
+    copy_verified_wire_file, open_wire_file, read_wire_manifest, release_wire_layout,
+    release_wire_projection, verify_static_generation_archive_with_budgets,
 };
 use cap_std::{ambient_authority, fs::Dir};
 use std::collections::BTreeSet;
@@ -209,15 +209,31 @@ impl S3Remote {
         id: ObjectId,
         artifact_budget: Option<u64>,
     ) -> io::Result<ReleaseTransfer> {
+        self.push_static_release_with_budgets(
+            root,
+            id,
+            artifact_budget,
+            ReleaseSourceBudget::default(),
+        )
+    }
+
+    pub fn push_static_release_with_budgets(
+        &self,
+        root: &Path,
+        id: ObjectId,
+        artifact_budget: Option<u64>,
+        source_budget: ReleaseSourceBudget,
+    ) -> io::Result<ReleaseTransfer> {
         let archive = Dir::open_ambient_dir(root, ambient_authority())?;
         let manifest = read_wire_manifest(&archive)?;
-        let layout = release_wire_layout(&manifest, id, artifact_budget)?;
+        let layout = release_wire_layout(&manifest, id, artifact_budget, source_budget)?;
         wire_budget(&layout)?;
-        let receipt = verify_static_generation_archive_with_artifact_budget(
+        let receipt = verify_static_generation_archive_with_budgets(
             root,
             Some(id),
             None,
             artifact_budget,
+            source_budget,
         )?;
         let key = self.release_archive_key(id)?;
         let reconcile = self.transport.get(&key, MAX_WIRE_DESCRIPTOR)?.is_some();
@@ -281,7 +297,13 @@ impl S3Remote {
         artifact_budget: Option<u64>,
     ) -> io::Result<ReleaseArchiveReceipt> {
         Ok(self
-            .fetch_release_archive_checked(id, into, artifact_budget, None)?
+            .fetch_static_release_with_budgets(
+                id,
+                into,
+                artifact_budget,
+                ReleaseSourceBudget::default(),
+                None,
+            )?
             .0)
     }
 
@@ -292,19 +314,25 @@ impl S3Remote {
         artifact_budget: Option<u64>,
         resume: &Path,
     ) -> io::Result<(ReleaseArchiveReceipt, ResumePartStats)> {
-        let (receipt, stats) =
-            self.fetch_release_archive_checked(id, into, artifact_budget, Some(resume))?;
+        let (receipt, stats) = self.fetch_static_release_with_budgets(
+            id,
+            into,
+            artifact_budget,
+            ReleaseSourceBudget::default(),
+            Some(resume),
+        )?;
         Ok((
             receipt,
             stats.ok_or_else(|| invalid("missing static release resume receipt"))?,
         ))
     }
 
-    fn fetch_release_archive_checked(
+    pub fn fetch_static_release_with_budgets(
         &self,
         id: ObjectId,
         into: &Path,
         artifact_budget: Option<u64>,
+        source_budget: ReleaseSourceBudget,
         resume: Option<&Path>,
     ) -> io::Result<(ReleaseArchiveReceipt, Option<ResumePartStats>)> {
         if !cfg!(any(target_os = "linux", target_os = "macos", windows)) {
@@ -315,7 +343,7 @@ impl S3Remote {
         }
         require_new_release_destination(into)?;
         let descriptor = self.read_release_descriptor(id)?;
-        let layout = release_wire_layout(&descriptor.manifest, id, artifact_budget)?;
+        let layout = release_wire_layout(&descriptor.manifest, id, artifact_budget, source_budget)?;
         wire_budget(&layout)?;
         let parts = checked_parts(&descriptor, &layout)?;
         let cache = self.release_resume(into, id, resume)?;
@@ -348,11 +376,12 @@ impl S3Remote {
                     &private.join(WIRE_MANIFEST),
                     descriptor.manifest.as_bytes(),
                 )?;
-                let verified = verify_static_generation_archive_with_artifact_budget(
+                let verified = verify_static_generation_archive_with_budgets(
                     private,
                     Some(id),
                     None,
                     artifact_budget,
+                    source_budget,
                 )?;
                 #[cfg(unix)]
                 sync_output_dirs(private)?;

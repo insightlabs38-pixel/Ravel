@@ -120,6 +120,25 @@ pub(super) struct ProjectPreviewReleaseArchiveArgs {
     artifact_budget: Option<u64>,
 }
 
+#[derive(Clone, Copy, clap::Args)]
+pub(super) struct ReleaseSourceAdmission {
+    /// Admit this many decoded historical source object bytes (default: 2 GiB).
+    #[arg(long)]
+    source_byte_budget: Option<u64>,
+    /// Admit this many encoded sealed source archive bytes (default: 3 GiB).
+    #[arg(long)]
+    source_wire_budget: Option<u64>,
+}
+
+impl From<ReleaseSourceAdmission> for ravel::release_archive::ReleaseSourceBudget {
+    fn from(value: ReleaseSourceAdmission) -> Self {
+        Self {
+            decoded: value.source_byte_budget,
+            wire: value.source_wire_budget,
+        }
+    }
+}
+
 #[cfg(any(unix, all(windows, feature = "windows-host")))]
 #[derive(clap::Args)]
 pub(super) struct ProjectRebuildReleaseArchiveArgs {
@@ -138,6 +157,8 @@ pub(super) struct ProjectRebuildReleaseArchiveArgs {
     artifact_budget: Option<u64>,
     #[arg(long)]
     output_budget: Option<u64>,
+    #[command(flatten)]
+    source_admission: ReleaseSourceAdmission,
 }
 
 #[cfg(any(unix, all(windows, feature = "windows-host")))]
@@ -269,6 +290,8 @@ pub(super) enum ProjectCommand {
         /// Explicit logical artifact admission for a large archive.
         #[arg(long)]
         artifact_budget: Option<u64>,
+        #[command(flatten)]
+        source_admission: ReleaseSourceAdmission,
     },
     /// Restore exact selected output files from a release content bank, without a Runtime.
     ExportReleaseOutputs(ProjectExportReleaseOutputsArgs),
@@ -622,15 +645,16 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
         expect,
         restore_project,
         artifact_budget,
+        source_admission,
     } = command
     {
-        let receipt =
-            ravel::release_archive::verify_static_generation_archive_with_artifact_budget(
-                archive,
-                *expect,
-                restore_project.as_deref(),
-                *artifact_budget,
-            )?;
+        let receipt = ravel::release_archive::verify_static_generation_archive_with_budgets(
+            archive,
+            *expect,
+            restore_project.as_deref(),
+            *artifact_budget,
+            (*source_admission).into(),
+        )?;
         return crate::cli_rollout::print_release_archive(cli, &mut out, &receipt);
     }
     #[cfg(any(unix, all(windows, feature = "windows-host")))]
@@ -643,6 +667,7 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
         docker,
         artifact_budget,
         output_budget,
+        source_admission,
     }) = command
     {
         let report = ravel::release_archive::rebuild_static_generation_archive(
@@ -654,6 +679,7 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
                 docker: *docker,
                 artifact_budget: *artifact_budget,
                 output_budget: *output_budget,
+                source_budget: (*source_admission).into(),
             },
         )?;
         if cli.json {

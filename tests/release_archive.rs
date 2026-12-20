@@ -1407,6 +1407,7 @@ fn spooled_project_policy_can_promote_and_recover_an_artifact_above_512_mib() {
             ReleaseArchiveOptions {
                 body_bank: true,
                 artifact_budget: Some(total),
+                source: Default::default(),
             },
         )
         .unwrap();

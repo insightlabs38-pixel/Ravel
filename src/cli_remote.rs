@@ -756,6 +756,8 @@ enum S3Command {
         /// Explicit logical artifact admission for a large archive.
         #[arg(long)]
         artifact_budget: Option<u64>,
+        #[command(flatten)]
+        source_admission: crate::cli_project::ReleaseSourceAdmission,
     },
     /// Recover a verified static release archive into a new directory.
     ReleaseFetch {
@@ -768,6 +770,8 @@ enum S3Command {
         /// Keep independently verified parts in this private Unix directory.
         #[arg(long)]
         resume_dir: Option<PathBuf>,
+        #[command(flatten)]
+        source_admission: crate::cli_project::ReleaseSourceAdmission,
     },
     /// Recover exact selected release outputs without downloading their source capsule.
     ReleaseFetchOutputs {
@@ -1086,21 +1090,30 @@ fn s3(cli: &crate::Cli, args: &S3Args) -> io::Result<serde_json::Value> {
             archive,
             expect,
             artifact_budget,
+            source_admission,
         } => {
-            json!({"schema":1,"release_transfer":remote.push_static_release_with_artifact_budget(archive,*expect,*artifact_budget)?})
+            json!({"schema":1,"release_transfer":remote.push_static_release_with_budgets(
+                archive, *expect, *artifact_budget, (*source_admission).into(),
+            )?})
         }
         S3Command::ReleaseFetch {
             id,
             into,
             artifact_budget,
             resume_dir,
+            source_admission,
         } => {
-            if let Some(stage) = resume_dir {
-                let (receipt, stats) =
-                    remote.fetch_static_release_resuming(*id, into, *artifact_budget, stage)?;
+            let (receipt, stats) = remote.fetch_static_release_with_budgets(
+                *id,
+                into,
+                *artifact_budget,
+                (*source_admission).into(),
+                resume_dir.as_deref(),
+            )?;
+            if let Some(stats) = stats {
                 json!({"schema":1,"release_archive":receipt,"resume_parts":stats})
             } else {
-                json!({"schema":1,"release_archive":remote.fetch_static_release_with_artifact_budget(*id,into,*artifact_budget)?})
+                json!({"schema":1,"release_archive":receipt})
             }
         }
         S3Command::ReleaseFetchOutputs {

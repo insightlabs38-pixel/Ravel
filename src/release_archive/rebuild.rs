@@ -8,6 +8,7 @@ pub struct ArchiveRebuild<'a> {
     pub docker: bool,
     pub artifact_budget: Option<u64>,
     pub output_budget: Option<u64>,
+    pub source_budget: ReleaseSourceBudget,
 }
 
 #[derive(Debug, Serialize)]
@@ -42,7 +43,12 @@ pub fn rebuild_static_generation_archive(
     }
     let root = fs::canonicalize(path)?;
     let cap = Dir::open_ambient_dir(&root, ambient_authority())?;
-    let (manifest, archive) = read_archive(&cap, Some(expected), spec.artifact_budget)?;
+    let (manifest, archive) = read_archive(
+        &cap,
+        Some(expected),
+        spec.artifact_budget,
+        spec.source_budget,
+    )?;
     if manifest.pipeline.uses_oci() != spec.docker {
         return invalid("the approved provider differs from the archived pipeline");
     }
@@ -55,7 +61,8 @@ pub fn rebuild_static_generation_archive(
         .prefix(".ravel-archive-rebuild-")
         .tempdir()?;
     let source = scratch.path().join("source");
-    let archive = verify_archive_source(&cap, &manifest, archive, Some(&source))?;
+    let archive =
+        verify_archive_source(&cap, &manifest, archive, Some(&source), spec.source_budget)?;
     let project = Project::open(&source)?;
     let anchor = SnapshotSelector::Id(archive.snapshot.parse().map_err(io::Error::other)?);
     let plan = project.pipeline_plan(&anchor, spec.component, spec.pipeline_path)?;

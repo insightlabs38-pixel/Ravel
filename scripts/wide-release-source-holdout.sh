@@ -1,0 +1,136 @@
+#!/usr/bin/env bash
+# Restore a source-sealed static release whose retained (not checked-out) history is wide.
+set -euo pipefail
+test "$#" -eq 6 || {
+    echo 'Usage: wide-release-source-holdout.sh RAVEL APP_GIT APP_PIN COMPANION_GIT COMPANION_PIN SCRATCH' >&2
+    exit 2
+}
+bin=$(realpath "$1")
+app=$(realpath "$2")
+app_pin=$(git -C "$app" rev-parse --verify "$3^{commit}")
+companion=$(realpath "$4")
+companion_pin=$(git -C "$companion" rev-parse --verify "$5^{commit}")
+scratch=$(realpath "$6")
+size=${RAVEL_WIDE_RELEASE_HISTORY_BYTES:-2164260864}
+[[ "$size" =~ ^[1-9][0-9]{6,9}$ ]]
+available=$(df -P -B1 "$scratch" | awk 'NR==2{print $4}')
+(( available >= 3 * size + (1 << 30) )) || { echo 'Insufficient disposable workspace for wide release source' >&2; exit 2; }
+d=$(mktemp -d "$scratch/ravel-wide-release-source.XXXXXX")
+trap 'rm -rf -- "$d"' EXIT
+export TMPDIR="$d/tmp"
+mkdir "$d"/{project,tmp}
+r() { local at=$1; shift; "$bin" --json --at "$d/$at" "$@"; }
+j() { jq -er "$1"; }
+deny() {
+    local message=$1; shift
+    if "$@" >"$d/refused.out" 2>"$d/refused.err"; then
+        echo "Unexpected release source admission: $*" >&2; exit 1
+    fi
+    grep -Ei "$message" "$d/refused.err"
+}
+for label in app companion; do
+    if [[ "$label" == app ]]; then source=$app; pin=$app_pin; else source=$companion; pin=$companion_pin; fi
+    r project git import "$source" --from-commit "$pin" --preserve-signed --preserve-encoding \
+        --compact-blobs --group-metadata --checkout --into "$d/$label" >/dev/null
+done
+cat >"$d/app/wide-release.toml" <<'TOML'
+schema=1
+name='retained-wide-source'
+[[tasks]]
+name='build'
+argv=['/bin/sh','-ec','test -f app/Cargo.toml && test ! -e app/old-input.bin && sha256sum companion/qoi.h > index.html']
+outputs=['index.html']
+TOML
+commit() { r app commit -m "$1" --author-name Fixture --author-email fixture@example.test >/dev/null; }
+truncate -s "$size" "$d/app/old-input.bin"
+printf 'exact old release source, removed from current checkout' |
+    dd of="$d/app/old-input.bin" seek=524287 bs=1 conv=notrunc status=none
+payload_hash=$(sha256sum "$d/app/old-input.bin" |cut -d' ' -f1)
+r app add old-input.bin wide-release.toml >/dev/null
+commit 'Retain a large historical input'
+old_commit=$(r app show @ |j .id)
+r project project init wide-source >/dev/null
+r project project component add app --repo "$d/app" --mount app >/dev/null
+r project project component add companion --repo "$d/companion" --mount companion >/dev/null
+old_snapshot=$(r project project snapshot create |j .snapshot.id)
+r app rm old-input.bin >/dev/null
+commit 'Remove the old input before the active release'
+snapshot=$(r project project snapshot create --expect "$old_snapshot" --pin app=@ |j .snapshot.id)
+run=$(r project pipeline run wide-release.toml --snapshot "$snapshot" --component app --trusted-host |j .run.id)
+cat >"$d/route.toml" <<'TOML'
+schema=1
+migration='none'
+[[services]]
+name='site'
+task='build'
+TOML
+port=$(python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1])')
+r project project rollout init local --port "$port" >/dev/null
+r project project rollout promote local "$d/route.toml" --snapshot "$snapshot" --run "$run" >/dev/null
+generation=$(r project project rollout status local |j .rollout.desired)
+exporter() { r project project rollout export-generation local --generation "$generation" --body-bank "$@"; }
+over='2 GiB|decoded byte|archive.*byte budget|payload.*budget'
+if (( size > 2 << 30 )); then
+    deny "$over" exporter --into "$d/default-archive" >"$d/export-denied"
+    test ! -e "$d/default-archive"
+fi
+budget=$((4 << 30))
+exporter --into "$d/archive" --source-byte-budget "$budget" >"$d/export.json"
+archive=$(j .release_archive.id <"$d/export.json")
+wire=$(j .release_archive.source_bytes <"$d/export.json")
+for item in app companion project; do mv "$d/$item" "$d/$item-offline"; done
+# These are disposable imported fixture copies. Reclaim their blocks before
+# retaining independent recovered source and re-materializing the old file.
+rm -rf -- "$d/app-offline" "$d/companion-offline" "$d/project-offline"
+s3=false
+if [[ "${RAVEL_WIDE_RELEASE_S3:-0}" == 1 ]]; then
+    case "${RAVEL_S3_TEST_ENDPOINT:?}" in
+        http://127.0.0.1:*|http://localhost:*) ;;
+        *) echo 'This holdout requires a disposable loopback S3 fixture' >&2; exit 2 ;;
+    esac
+    remote() {
+        r . remote s3 --endpoint "${RAVEL_S3_TEST_ENDPOINT:?}" --region us-east-1 \
+            --bucket "${RAVEL_S3_TEST_BUCKET:?}" --prefix wide-release-history "$@"
+    }
+    remote init >/dev/null
+    deny 'wire byte budget' remote release-push "$d/archive" --expect "$archive" \
+        --source-wire-budget 1 --source-byte-budget "$budget" >"$d/remote-export-denied"
+    remote release-push "$d/archive" --expect "$archive" \
+        --source-wire-budget "$wire" --source-byte-budget "$budget" >"$d/upload.json"
+    mv "$d/archive" "$d/archive-offline"
+    deny 'wire byte budget' remote release-fetch "$archive" --into "$d/wire-remote-refused" \
+        --source-wire-budget 1 --source-byte-budget "$budget" >"$d/remote-wire-denied"
+    test ! -e "$d/wire-remote-refused"
+    remote release-fetch "$archive" --resume-dir "$d/resume" --into "$d/archive" \
+        --source-wire-budget "$wire" --source-byte-budget "$budget" >"$d/received.json"
+    diff -qr "$d/archive-offline" "$d/archive"
+    s3=true
+fi
+verify() { r . project verify-release-archive "$d/archive" --expect "$archive" "$@"; }
+deny 'wire byte budget' verify --source-wire-budget 1 --source-byte-budget "$budget" \
+    --restore-project "$d/wire-refused" >"$d/wire-denied"
+test ! -e "$d/wire-refused"
+low_decoded=1
+if (( size > 2 << 30 )); then low_decoded=$((2 << 30)); fi
+deny "$over" verify --source-byte-budget "$low_decoded" --source-wire-budget "$wire" \
+    --restore-project "$d/decoded-refused" >"$d/decoded-denied"
+test ! -e "$d/decoded-refused"
+verify --source-byte-budget "$budget" --source-wire-budget "$wire" --restore-project "$d/recovered" >"$d/verify.json"
+cmp "$d/export.json" "$d/verify.json"
+test ! -e "$d/recovered/.ravel-project/runtime"
+r recovered project doctor "$snapshot" --deep >"$d/doctor.json"
+repo=''
+for item in "$d/recovered/.ravel-project/repositories"/*; do
+    if "$bin" --json --at "$item" show "$old_commit" >/dev/null 2>&1; then repo=$item; break; fi
+done
+test -n "$repo"
+"$bin" --at "$repo" materialize "$old_commit" --path old-input.bin --into "$d/recovered-old" >/dev/null
+test "$(stat -c %s "$d/recovered-old/old-input.bin")" -eq "$size"
+test "$(sha256sum "$d/recovered-old/old-input.bin" |cut -d' ' -f1)" = "$payload_hash"
+jq -cn --arg a "$app_pin" --arg b "$companion_pin" --arg id "$archive" \
+    --arg run "$run" --arg snapshot "$snapshot" --arg old "$old_snapshot" \
+    --arg payload_hash "$payload_hash" --argjson size "$size" --argjson wire "$wire" --argjson s3 "$s3" \
+    '{git_sources:[$a,$b],release:$id,run:$run,snapshot:$snapshot,old_snapshot:$old,
+      retained_blob_bytes:$size,retained_sha256:$payload_hash,sealed_source_wire_bytes:$wire,
+      budgets_independent:true,offline_exact_restore:true,history_materialization_exact:true,
+      active_checkout_excludes_old_blob:true,actual_s3_transfer:$s3}'

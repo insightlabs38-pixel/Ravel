@@ -50,6 +50,21 @@ fn is_false(value: &bool) -> bool {
 pub struct ReleaseArchiveOptions {
     pub artifact_budget: Option<u64>,
     pub body_bank: bool,
+    pub source: ReleaseSourceBudget,
+}
+
+/// Each receiver admits decoded Project content and sealed source wire bytes
+/// independently, before its respective check. The archive grants neither.
+#[derive(Clone, Copy, Default)]
+pub struct ReleaseSourceBudget {
+    pub decoded: Option<u64>,
+    pub wire: Option<u64>,
+}
+
+impl ReleaseSourceBudget {
+    fn wire_limit(self) -> u64 {
+        self.wire.unwrap_or(MAX_SOURCE)
+    }
 }
 const MAX_MANIFEST: u64 = 4 << 20;
 const MAX_SOURCE: u64 = 3 << 30;
@@ -91,7 +106,10 @@ pub struct ReleaseArchiveReceipt {
 }
 
 impl Archive {
-    fn validate(&self, artifact_budget: Option<u64>) -> io::Result<()> {
+    fn validate(&self, artifact_budget: Option<u64>, max_source_wire: u64) -> io::Result<()> {
+        if !(1..=max_source_wire).contains(&self.source_bytes) {
+            return invalid("release source archive exceeds its wire byte budget or is empty");
+        }
         let budget = match (self.schema, self.logical_artifact_bytes, self.body_bank) {
             (1, None, false) | (3, None, true) => artifact_budget
                 .map_or(crate::preview::MAX_SITE, |n| {
@@ -119,7 +137,6 @@ impl Archive {
             || self.evidence.schema != 1
             || self.evidence.identity()? != self.release
             || self.pipeline.identity()?.to_string() != self.evidence.pipeline
-            || !(1..=MAX_SOURCE).contains(&self.source_bytes)
             || !(1..=64).contains(&self.evidence.services.len())
             || !crate::project_manifest::valid_name(&self.rollout)
         {
@@ -249,6 +266,7 @@ impl Project {
             ReleaseArchiveOptions {
                 artifact_budget,
                 body_bank: false,
+                source: ReleaseSourceBudget::default(),
             },
         )
     }
@@ -264,6 +282,7 @@ impl Project {
         let ReleaseArchiveOptions {
             artifact_budget,
             body_bank,
+            source: source_budget,
         } = options;
         let metadata = self.info().root.join(METADATA);
         let store = RunStore::open_read_only(&metadata)?;
@@ -326,12 +345,18 @@ impl Project {
             into,
             |stage| {
                 let source_path = stage.join(SOURCE);
-                let source = self.write_snapshot_bundle_compact(&selected, &source_path)?;
+                let source = self.write_snapshot_bundle_with_budget(
+                    &selected,
+                    &source_path,
+                    true,
+                    source_budget.decoded,
+                )?;
                 if source.project != evidence.project || source.snapshot != evidence.snapshot {
                     return invalid("archived source differs from the recorded release");
                 }
                 let cap = Dir::open_ambient_dir(stage, ambient_authority())?;
-                let (source_bytes, source_digest) = hash_file(&cap, SOURCE)?;
+                let (source_bytes, source_digest) =
+                    hash_file(&cap, SOURCE, source_budget.wire_limit())?;
                 let manifest = Archive {
                     schema: if body_bank {
                         3
@@ -351,7 +376,7 @@ impl Project {
                     logical_artifact_bytes,
                     body_bank,
                 };
-                manifest.validate(artifact_budget)?;
+                manifest.validate(artifact_budget, source_budget.wire_limit())?;
                 let raw = serde_json::to_vec(&manifest).map_err(io::Error::other)?;
                 if raw.len() as u64 > MAX_MANIFEST {
                     return invalid("release archive manifest exceeds its limit");
@@ -397,6 +422,22 @@ pub fn verify_static_generation_archive_with_artifact_budget(
     restore: Option<&Path>,
     artifact_budget: Option<u64>,
 ) -> io::Result<ReleaseArchiveReceipt> {
+    verify_static_generation_archive_with_budgets(
+        path,
+        expected,
+        restore,
+        artifact_budget,
+        ReleaseSourceBudget::default(),
+    )
+}
+
+pub fn verify_static_generation_archive_with_budgets(
+    path: &Path,
+    expected: Option<ObjectId>,
+    restore: Option<&Path>,
+    artifact_budget: Option<u64>,
+    source_budget: ReleaseSourceBudget,
+) -> io::Result<ReleaseArchiveReceipt> {
     platform()?;
     let root = fs::canonicalize(path)?;
     if let Some(into) = restore {
@@ -423,13 +464,13 @@ pub fn verify_static_generation_archive_with_artifact_budget(
         }
     }
     let cap = Dir::open_ambient_dir(&root, ambient_authority())?;
-    let (manifest, receipt) = read_archive(&cap, expected, artifact_budget)?;
+    let (manifest, receipt) = read_archive(&cap, expected, artifact_budget, source_budget)?;
     if manifest.body_bank {
         bank::verify(&cap, &manifest.artifacts)?;
     } else {
         verify_artifacts(&cap, &manifest.artifacts)?;
     }
-    verify_archive_source(&cap, &manifest, receipt, restore)
+    verify_archive_source(&cap, &manifest, receipt, restore, source_budget)
 }
 
 fn read_archive_manifest(
@@ -437,10 +478,19 @@ fn read_archive_manifest(
     expected: Option<ObjectId>,
     artifact_budget: Option<u64>,
 ) -> io::Result<(Archive, ReleaseArchiveReceipt)> {
+    read_archive_manifest_bounded(cap, expected, artifact_budget, u64::MAX)
+}
+
+fn read_archive_manifest_bounded(
+    cap: &Dir,
+    expected: Option<ObjectId>,
+    artifact_budget: Option<u64>,
+    max_source_wire: u64,
+) -> io::Result<(Archive, ReleaseArchiveReceipt)> {
     let raw = read_bounded(ordinary_file(cap, MANIFEST)?, MAX_MANIFEST)?;
     let manifest: Archive = serde_json::from_slice(&raw).map_err(io::Error::other)?;
     require_canonical_json(&manifest, &raw, "release archive manifest is not canonical")?;
-    manifest.validate(artifact_budget)?;
+    manifest.validate(artifact_budget, max_source_wire)?;
     let receipt = manifest.receipt(&raw);
     if expected.is_some_and(|id| id.to_string() != receipt.id) {
         return invalid("release archive does not match the independently expected ID");
@@ -452,8 +502,10 @@ fn read_archive(
     cap: &Dir,
     expected: Option<ObjectId>,
     artifact_budget: Option<u64>,
+    source_budget: ReleaseSourceBudget,
 ) -> io::Result<(Archive, ReleaseArchiveReceipt)> {
-    let (manifest, receipt) = read_archive_manifest(cap, expected, artifact_budget)?;
+    let (manifest, receipt) =
+        read_archive_manifest_bounded(cap, expected, artifact_budget, source_budget.wire_limit())?;
     let body_dir = if manifest.body_bank {
         BODY_BANK
     } else {
@@ -485,6 +537,7 @@ fn verify_archive_source(
     manifest: &Archive,
     receipt: ReleaseArchiveReceipt,
     restore: Option<&Path>,
+    source_budget: ReleaseSourceBudget,
 ) -> io::Result<ReleaseArchiveReceipt> {
     let reference = "main".parse().map_err(io::Error::other)?;
     let ephemeral = if restore.is_none() {
@@ -518,6 +571,7 @@ fn verify_archive_source(
         &reference,
         receipt.project,
         id,
+        source_budget.decoded,
         |snapshot, repositories| {
             if snapshot.content.to_string() != receipt.content {
                 return invalid("release archive effective source identity differs");
@@ -626,24 +680,29 @@ fn ordinary_file(cap: &Dir, name: &str) -> io::Result<std::fs::File> {
     }
     Ok(file)
 }
-fn hash_file(cap: &Dir, name: &str) -> io::Result<(u64, String)> {
-    hash_stream(&mut ordinary_file(cap, name)?, &mut io::sink())
-}
-fn hash_stream(source: &mut impl Read, output: &mut impl io::Write) -> io::Result<(u64, String)> {
+fn hash_file(cap: &Dir, name: &str, max_source_wire: u64) -> io::Result<(u64, String)> {
+    let mut source = ordinary_file(cap, name)?;
+    if !(1..=max_source_wire).contains(&source.metadata()?.len()) {
+        return invalid("release source archive exceeds its wire byte budget or is empty");
+    }
     let mut hash = source_hasher();
     let mut buffer = [0; 64 << 10];
-    let mut size = 0;
+    let mut size = 0u64;
     loop {
         let n = source.read(&mut buffer)?;
         if n == 0 {
             break;
         }
-        size += n as u64;
-        if size > MAX_SOURCE {
-            return invalid("release source archive exceeds its byte limit");
-        }
+        size = size
+            .checked_add(n as u64)
+            .filter(|n| *n <= max_source_wire)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "release source archive exceeds its wire byte budget",
+                )
+            })?;
         hash.update(&buffer[..n]);
-        output.write_all(&buffer[..n])?;
     }
     Ok((size, hash.finalize().to_hex().to_string()))
 }
@@ -773,6 +832,7 @@ fn read_wire_archive(
     manifest: &str,
     expected: ObjectId,
     artifact_budget: Option<u64>,
+    max_source_wire: u64,
 ) -> io::Result<Archive> {
     if manifest.len() as u64 > MAX_MANIFEST {
         return invalid("release wire manifest exceeds its bound");
@@ -783,7 +843,7 @@ fn read_wire_archive(
         manifest.as_bytes(),
         "release wire manifest is not canonical",
     )?;
-    decoded.validate(artifact_budget)?;
+    decoded.validate(artifact_budget, max_source_wire)?;
     if decoded.receipt(manifest.as_bytes()).id != expected.to_string() {
         return invalid("release wire manifest differs from the exact requested ID");
     }
@@ -808,7 +868,7 @@ pub(crate) fn release_wire_projection(
 ) -> io::Result<ReleaseWireProjection> {
     // Bind the complete canonical metadata to the exact archive ID; only the
     // selected logical output budget below permits downloading body parts.
-    let decoded = read_wire_archive(manifest, expected, Some(u64::MAX))?;
+    let decoded = read_wire_archive(manifest, expected, Some(u64::MAX), u64::MAX)?;
     let projection =
         bank::select_outputs(&decoded, expected.to_string(), artifact, selected, budget)?;
     let mut bodies = BTreeMap::new();
@@ -841,8 +901,14 @@ pub(crate) fn release_wire_layout(
     manifest: &str,
     expected: ObjectId,
     artifact_budget: Option<u64>,
+    source_budget: ReleaseSourceBudget,
 ) -> io::Result<BTreeMap<String, ReleaseWireFile>> {
-    wire_layout_for(&read_wire_archive(manifest, expected, artifact_budget)?)
+    wire_layout_for(&read_wire_archive(
+        manifest,
+        expected,
+        artifact_budget,
+        source_budget.wire_limit(),
+    )?)
 }
 
 #[cfg(feature = "s3")]

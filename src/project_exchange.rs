@@ -1830,13 +1830,14 @@ pub(crate) fn restore_verified_snapshot_input(
     reference: &BranchName,
     project: Uuid,
     snapshot: ObjectId,
+    byte_budget: Option<u64>,
     check_members: impl FnOnce(&Snapshot, &BTreeMap<Uuid, Repository>) -> io::Result<()>,
 ) -> io::Result<ProjectExchangeReceipt> {
     restore_from(
-        bundle::compact::Input::from_stream(input, COMPACT_LIMITS)?,
+        bundle::compact::Input::from_stream(input, archive_compact_limits(byte_budget)?)?,
         into,
         Some(reference),
-        None,
+        byte_budget,
         |actual, head| {
             if (actual, head) != (project, snapshot) {
                 return Err(invalid(

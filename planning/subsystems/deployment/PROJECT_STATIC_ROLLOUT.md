@@ -297,3 +297,19 @@ build matched both service artifacts. A second archive deliberately
 captured its ephemeral build directory in one service. The rebuilt codec
 still matched and only that environment-dependent service differed.
 Reproduce with `scripts/release-rebuild-holdout.sh`.
+
+### Wide historical source in a release archive
+
+Full export, verification, rebuild, S3 upload and S3 fetch each accept
+`--source-byte-budget` for decoded native Project objects and
+`--source-wire-budget` for the sealed source file. Their defaults remain
+2 GiB and 3 GiB respectively. These flags do not change logical artifact
+budgets, output-only export or preview, or the S3 aggregate transport cap.
+
+A [real Ravel/QOI release](../../research/exchange/WIDE_RELEASE_SOURCE_RAVEL_QOI.json)
+recovered through RustFS after both imported source repositories, the
+original Project, and the sender archive path were unavailable. The
+recovered historical 2,164,260,864-byte Blob matched exactly, while the
+successful release's checkout did not contain it. The 8.85 MB source
+wire size reflects deliberately repeated test data, not a compression
+claim. Undersized wire and decoded budgets left no published destination.

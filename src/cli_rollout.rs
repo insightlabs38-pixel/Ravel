@@ -98,6 +98,8 @@ pub(super) enum RolloutWrite {
         /// Store each verified Blob once, separate from logical paths and modes.
         #[arg(long)]
         body_bank: bool,
+        #[command(flatten)]
+        source_admission: crate::cli_project::ReleaseSourceAdmission,
     },
     /// Recheck the exact failed desired generation without creating another generation.
     Retry {
@@ -378,6 +380,7 @@ fn run_write(cli: &crate::Cli, at: &Path, command: &RolloutWrite) -> io::Result<
             into,
             artifact_budget,
             body_bank,
+            source_admission,
         } => {
             let receipt = project.export_static_generation_profile(
                 name,
@@ -386,6 +389,7 @@ fn run_write(cli: &crate::Cli, at: &Path, command: &RolloutWrite) -> io::Result<
                 ravel::release_archive::ReleaseArchiveOptions {
                     artifact_budget: *artifact_budget,
                     body_bank: *body_bank,
+                    source: (*source_admission).into(),
                 },
             )?;
             print_release_archive(cli, &mut out, &receipt)
