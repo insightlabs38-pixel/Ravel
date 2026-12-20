@@ -29,6 +29,8 @@ impl From<ProbeProvider> for ravel::project_bisect::BisectProvider {
     }
 }
 
+// Clap debug builders keep temporaries for every command in a family.
+// Keep the wire names and registration order flat while splitting builders.
 #[derive(Subcommand)]
 pub(super) enum ProjectCommand {
     /// Initialize a Project without converting any repository.
@@ -200,6 +202,17 @@ pub(super) enum ProjectCommand {
         #[command(subcommand)]
         command: crate::cli_rollout::RolloutCommand,
     },
+    #[command(flatten)]
+    Archive(ArchiveCommand),
+    /// Manage Project-local membership and machine bindings.
+    Component {
+        #[command(subcommand)]
+        command: ComponentCommand,
+    },
+}
+
+#[derive(Subcommand)]
+pub(super) enum ArchiveCommand {
     /// Export a published Snapshot and its complete portable ancestor closure.
     Bundle {
         #[arg(default_value = "main")]
@@ -274,11 +287,6 @@ pub(super) enum ProjectCommand {
         #[arg(long, default_value = "main")]
         reference: ravel::refs::BranchName,
     },
-    /// Manage Project-local membership and machine bindings.
-    Component {
-        #[command(subcommand)]
-        command: ComponentCommand,
-    },
 }
 
 #[derive(Subcommand)]
@@ -323,31 +331,31 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
         }
         return writeln!(out, "Initialized Project {name} ({})", project.info().id);
     }
-    if let ProjectCommand::Restore {
+    if let ProjectCommand::Archive(ArchiveCommand::Restore {
         input,
         into,
         reference,
-    } = command
+    }) = command
     {
         let receipt = ravel::project_exchange::restore_snapshot_bundle(input, into, reference)?;
         return print_exchange(cli, &mut out, &receipt);
     }
-    if let ProjectCommand::VerifyBundle { input, scratch } = command {
+    if let ProjectCommand::Archive(ArchiveCommand::VerifyBundle { input, scratch }) = command {
         let receipt = ravel::backup_verify::verify_project_archive(input, scratch.as_deref())?;
         return print_exchange(cli, &mut out, &receipt);
     }
-    if let ProjectCommand::RestoreRefs { input, base, into } = command {
+    if let ProjectCommand::Archive(ArchiveCommand::RestoreRefs { input, base, into }) = command {
         let receipt = match base {
             Some(base) => ravel::project_exchange::restore_ref_delta(base, input, into)?,
             None => ravel::project_exchange::restore_ref_bundle(input, into)?,
         };
         return print_exchange(cli, &mut out, &receipt);
     }
-    if let ProjectCommand::VerifyBundleRefs {
+    if let ProjectCommand::Archive(ArchiveCommand::VerifyBundleRefs {
         input,
         base,
         scratch,
-    } = command
+    }) = command
     {
         let receipt = match base {
             Some(base) => {
@@ -359,11 +367,13 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
     }
     if let ProjectCommand::ChangeSet {
         command:
-            crate::cli_change_set::ChangeSetCommand::ReadReview {
-                input,
-                scratch,
-                patch,
-            },
+            crate::cli_change_set::ChangeSetCommand::Review(
+                crate::cli_change_set::ReviewCommand::ReadReview {
+                    input,
+                    scratch,
+                    patch,
+                },
+            ),
     } = command
     {
         return crate::cli_change_set::read_offline(
@@ -381,10 +391,10 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
     }
     use ravel::project_exchange::delta;
     let delta_receipt = match command {
-        ProjectCommand::BundleDelta { base, target, into } => {
+        ProjectCommand::Archive(ArchiveCommand::BundleDelta { base, target, into }) => {
             Some(delta::create(base, target, into)?)
         }
-        ProjectCommand::ExpandBundle { base, delta, into } => {
+        ProjectCommand::Archive(ArchiveCommand::ExpandBundle { base, delta, into }) => {
             Some(delta::expand(base, delta, into)?)
         }
         _ => None,
@@ -458,12 +468,12 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
     let project = project_at(&at)?;
     match command {
         ProjectCommand::Init { .. }
-        | ProjectCommand::Restore { .. }
-        | ProjectCommand::BundleDelta { .. }
-        | ProjectCommand::ExpandBundle { .. }
-        | ProjectCommand::RestoreRefs { .. }
-        | ProjectCommand::VerifyBundleRefs { .. }
-        | ProjectCommand::VerifyBundle { .. }
+        | ProjectCommand::Archive(ArchiveCommand::Restore { .. })
+        | ProjectCommand::Archive(ArchiveCommand::BundleDelta { .. })
+        | ProjectCommand::Archive(ArchiveCommand::ExpandBundle { .. })
+        | ProjectCommand::Archive(ArchiveCommand::RestoreRefs { .. })
+        | ProjectCommand::Archive(ArchiveCommand::VerifyBundleRefs { .. })
+        | ProjectCommand::Archive(ArchiveCommand::VerifyBundle { .. })
         | ProjectCommand::VerifyReleaseArchive { .. }
         | ProjectCommand::ArtifactLineage { .. } => Err(invalid("expected an existing Project")),
         #[cfg(unix)]
@@ -830,11 +840,11 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
         ProjectCommand::Rollout { .. } => {
             Err(invalid("rollout command did not reach its dispatcher"))
         }
-        ProjectCommand::Bundle {
+        ProjectCommand::Archive(ArchiveCommand::Bundle {
             snapshot,
             into,
             compact,
-        } => {
+        }) => {
             let receipt = if *compact {
                 project.write_snapshot_bundle_compact(snapshot, into)?
             } else {
@@ -842,19 +852,19 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
             };
             print_exchange(cli, &mut out, &receipt)
         }
-        ProjectCommand::BundleDeltaLive {
+        ProjectCommand::Archive(ArchiveCommand::BundleDeltaLive {
             base,
             primary,
             into,
-        } => {
+        }) => {
             let receipt = project.write_ref_delta(primary, base, into)?;
             print_delta(cli, &mut out, &receipt)
         }
-        ProjectCommand::BundleRefs {
+        ProjectCommand::Archive(ArchiveCommand::BundleRefs {
             primary,
             into,
             compact,
-        } => {
+        }) => {
             let receipt = if *compact {
                 project.write_ref_bundle_compact(primary, into)?
             } else {

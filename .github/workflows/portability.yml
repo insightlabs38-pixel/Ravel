@@ -81,9 +81,11 @@ on:
       - 'src/shared_pool.rs'
       - 'src/shared_pool/**'
       - 'src/cli_pool.rs'
+      - 'src/cli_project.rs'
+      - 'src/cli_change_set.rs'
+      - 'src/cli_remote.rs'
       - 'tests/shared_pool.rs'
       - 'tests/pool_root_set.rs'
-      - 'src/cli_pool.rs'
       - 'tests/merge_portable.rs'
       - 'src/pipeline/merge.rs'
       - 'src/run_store.rs'
@@ -122,6 +124,9 @@ jobs:
         run: python scripts/windows-anchored-rename-probe.py
       - run: rustup toolchain install 1.85.1 --profile minimal
       - run: cargo +1.85.1 test --locked --workspace
+      - name: Inspect native Windows debug CLI startup
+        if: matrix.platform == 'windows-2022'
+        run: cargo +1.85.1 run --locked --no-default-features -- --version
       - name: Verify native Windows offline signed output restore
         if: matrix.platform == 'windows-2022'
         run: cargo +1.85.1 test --locked --features signing --lib portable_signed_capsule_restores_without_runtime_store

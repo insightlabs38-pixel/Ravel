@@ -32,60 +32,8 @@ pub(super) enum ChangeSetCommand {
         #[arg(long, default_value_t = 20)]
         limit: usize,
     },
-    /// Inspect exact ordered Change Set prefixes and cross-component dependencies.
-    QueuePlan {
-        #[arg(long, default_value = "main")]
-        base: SnapshotSelector,
-        /// Change Set names in the intended order; repeat for every item.
-        #[arg(long = "set", required = true)]
-        sets: Vec<String>,
-        /// Rehearse one compatible prefix in a fresh plain directory.
-        #[arg(long, requires_all = ["through", "expect"])]
-        into: Option<std::path::PathBuf>,
-        #[arg(long, requires = "into")]
-        through: Option<usize>,
-        #[arg(long, requires = "into")]
-        expect: Option<ravel::object::ObjectId>,
-    },
-    /// Execute one exact queue prefix in an independent, non-authoritative ledger.
-    #[cfg(unix)]
-    QueueTest {
-        #[arg(long, default_value = "main")]
-        base: SnapshotSelector,
-        #[arg(long = "set", required = true)]
-        sets: Vec<String>,
-        #[arg(long)]
-        through: usize,
-        #[arg(long)]
-        expect: ravel::object::ObjectId,
-        #[arg(long)]
-        pipeline: RepoPath,
-        #[arg(long)]
-        component: String,
-        #[arg(long, conflicts_with = "docker", required_unless_present = "docker")]
-        trusted_host: bool,
-        #[arg(long)]
-        docker: bool,
-        #[arg(long)]
-        evidence: std::path::PathBuf,
-    },
-    /// Prepare one reviewed queue prefix for ordinary fresh protected CI.
-    QueuePrepare {
-        #[arg(long, default_value = "main")]
-        base: SnapshotSelector,
-        #[arg(long = "set", required = true)]
-        sets: Vec<String>,
-        #[arg(long)]
-        through: usize,
-        #[arg(long)]
-        expect: ravel::object::ObjectId,
-        #[arg(long = "ref", default_value = "main")]
-        reference: BranchName,
-    },
-    /// Read the fixed ordered selections retained with a prepared queue intent.
-    QueueStatus {
-        operation: uuid::Uuid,
-    },
+    #[command(flatten)]
+    Queue(QueueCommand),
     /// Validate structure, source pins and object closure; does not run CI.
     Validate {
         change_set: String,
@@ -97,42 +45,8 @@ pub(super) enum ChangeSetCommand {
         #[arg(long)]
         patch: bool,
     },
-    /// Export exact selected draft history for independent offline review.
-    ExportReview {
-        change_set: String,
-        #[arg(long)]
-        into: std::path::PathBuf,
-    },
-    /// Verify and review a portable draft without opening a user's Project.
-    ReadReview {
-        input: std::path::PathBuf,
-        #[arg(long)]
-        scratch: Option<std::path::PathBuf>,
-        #[arg(long)]
-        patch: bool,
-    },
-    /// Materialize exact proposed files from a verified review, without publishing.
-    MaterializeReview {
-        input: std::path::PathBuf,
-        #[arg(long)]
-        into: std::path::PathBuf,
-        #[arg(long)]
-        scratch: Option<std::path::PathBuf>,
-    },
-    /// Reuse byte-identical sections of an exact prior offline review.
-    ReviewDelta {
-        base: std::path::PathBuf,
-        target: std::path::PathBuf,
-        #[arg(long)]
-        into: std::path::PathBuf,
-    },
-    /// Reconstruct a complete offline review from its exact base and delta.
-    ExpandReview {
-        base: std::path::PathBuf,
-        delta: std::path::PathBuf,
-        #[arg(long)]
-        into: std::path::PathBuf,
-    },
+    #[command(flatten)]
+    Review(ReviewCommand),
     /// Explain task impact from the frozen Change Set without preparing it or running CI.
     Impact {
         change_set: String,
@@ -180,6 +94,106 @@ pub(super) enum ChangeSetCommand {
     },
 }
 
+#[derive(Subcommand)]
+pub(super) enum QueueCommand {
+    /// Inspect exact ordered Change Set prefixes and cross-component dependencies.
+    #[command(name = "queue-plan")]
+    Plan {
+        #[arg(long, default_value = "main")]
+        base: SnapshotSelector,
+        /// Change Set names in the intended order; repeat for every item.
+        #[arg(long = "set", required = true)]
+        sets: Vec<String>,
+        /// Rehearse one compatible prefix in a fresh plain directory.
+        #[arg(long, requires_all = ["through", "expect"])]
+        into: Option<std::path::PathBuf>,
+        #[arg(long, requires = "into")]
+        through: Option<usize>,
+        #[arg(long, requires = "into")]
+        expect: Option<ravel::object::ObjectId>,
+    },
+    /// Execute one exact queue prefix in an independent, non-authoritative ledger.
+    #[cfg(unix)]
+    #[command(name = "queue-test")]
+    Test {
+        #[arg(long, default_value = "main")]
+        base: SnapshotSelector,
+        #[arg(long = "set", required = true)]
+        sets: Vec<String>,
+        #[arg(long)]
+        through: usize,
+        #[arg(long)]
+        expect: ravel::object::ObjectId,
+        #[arg(long)]
+        pipeline: RepoPath,
+        #[arg(long)]
+        component: String,
+        #[arg(long, conflicts_with = "docker", required_unless_present = "docker")]
+        trusted_host: bool,
+        #[arg(long)]
+        docker: bool,
+        #[arg(long)]
+        evidence: std::path::PathBuf,
+    },
+    /// Prepare one reviewed queue prefix for ordinary fresh protected CI.
+    #[command(name = "queue-prepare")]
+    Prepare {
+        #[arg(long, default_value = "main")]
+        base: SnapshotSelector,
+        #[arg(long = "set", required = true)]
+        sets: Vec<String>,
+        #[arg(long)]
+        through: usize,
+        #[arg(long)]
+        expect: ravel::object::ObjectId,
+        #[arg(long = "ref", default_value = "main")]
+        reference: BranchName,
+    },
+    /// Read the fixed ordered selections retained with a prepared queue intent.
+    #[command(name = "queue-status")]
+    Status { operation: uuid::Uuid },
+}
+
+#[derive(Subcommand)]
+pub(super) enum ReviewCommand {
+    /// Export exact selected draft history for independent offline review.
+    ExportReview {
+        change_set: String,
+        #[arg(long)]
+        into: std::path::PathBuf,
+    },
+    /// Verify and review a portable draft without opening a user's Project.
+    ReadReview {
+        input: std::path::PathBuf,
+        #[arg(long)]
+        scratch: Option<std::path::PathBuf>,
+        #[arg(long)]
+        patch: bool,
+    },
+    /// Materialize exact proposed files from a verified review, without publishing.
+    MaterializeReview {
+        input: std::path::PathBuf,
+        #[arg(long)]
+        into: std::path::PathBuf,
+        #[arg(long)]
+        scratch: Option<std::path::PathBuf>,
+    },
+    /// Reuse byte-identical sections of an exact prior offline review.
+    ReviewDelta {
+        base: std::path::PathBuf,
+        target: std::path::PathBuf,
+        #[arg(long)]
+        into: std::path::PathBuf,
+    },
+    /// Reconstruct a complete offline review from its exact base and delta.
+    ExpandReview {
+        base: std::path::PathBuf,
+        delta: std::path::PathBuf,
+        #[arg(long)]
+        into: std::path::PathBuf,
+    },
+}
+
 pub(super) fn run(
     cli: &crate::Cli,
     p: &Project,
@@ -188,7 +202,7 @@ pub(super) fn run(
 ) -> io::Result<()> {
     match command {
         #[cfg(unix)]
-        ChangeSetCommand::QueueTest {
+        ChangeSetCommand::Queue(QueueCommand::Test {
             base,
             sets,
             through,
@@ -198,7 +212,7 @@ pub(super) fn run(
             trusted_host: _,
             docker,
             evidence,
-        } => {
+        }) => {
             let trial = p.test_change_queue(ravel::change_sets::QueueProbe {
                 base,
                 sets,
@@ -227,13 +241,13 @@ pub(super) fn run(
                 )))
             }
         }
-        ChangeSetCommand::QueuePlan {
+        ChangeSetCommand::Queue(QueueCommand::Plan {
             base,
             sets,
             into,
             through,
             expect,
-        } => {
+        }) => {
             let plan = if let Some(into) = into {
                 p.materialize_change_queue(
                     base,
@@ -269,13 +283,13 @@ pub(super) fn run(
                 Ok(())
             }
         }
-        ChangeSetCommand::QueuePrepare {
+        ChangeSetCommand::Queue(QueueCommand::Prepare {
             base,
             sets,
             through,
             expect,
             reference,
-        } => {
+        }) => {
             let intent = p.prepare_change_queue(base, sets, *through, *expect, reference)?;
             if cli.json {
                 writeln!(
@@ -294,7 +308,7 @@ pub(super) fn run(
                 )
             }
         }
-        ChangeSetCommand::QueueStatus { operation } => {
+        ChangeSetCommand::Queue(QueueCommand::Status { operation }) => {
             let proof = p
                 .change_queue_preparation(*operation)?
                 .ok_or_else(|| invalid("queue preparation proof is unavailable"))?;
@@ -374,7 +388,7 @@ pub(super) fn run(
             let review = p.diff_change_set(change_set, *patch)?;
             print_review(cli, out, review, None)
         }
-        ChangeSetCommand::ExportReview { change_set, into } => {
+        ChangeSetCommand::Review(ReviewCommand::ExportReview { change_set, into }) => {
             let receipt = p.write_review_capsule(change_set, into)?;
             if cli.json {
                 writeln!(out, "{}", json!({"schema":1,"review_capsule":receipt}))
@@ -386,14 +400,14 @@ pub(super) fn run(
                 )
             }
         }
-        ChangeSetCommand::ReadReview {
+        ChangeSetCommand::Review(ReviewCommand::ReadReview {
             input,
             scratch,
             patch,
-        } => read_offline(cli, out, input, scratch.as_deref(), *patch),
-        ChangeSetCommand::ReviewDelta { .. }
-        | ChangeSetCommand::ExpandReview { .. }
-        | ChangeSetCommand::MaterializeReview { .. } => Err(invalid(
+        }) => read_offline(cli, out, input, scratch.as_deref(), *patch),
+        ChangeSetCommand::Review(ReviewCommand::ReviewDelta { .. })
+        | ChangeSetCommand::Review(ReviewCommand::ExpandReview { .. })
+        | ChangeSetCommand::Review(ReviewCommand::MaterializeReview { .. }) => Err(invalid(
             "offline review transport must be handled without a Project",
         )),
         ChangeSetCommand::RestackPlan { change_set, onto } => {
@@ -591,11 +605,11 @@ pub(super) fn transport(
     out: &mut impl Write,
     command: &ChangeSetCommand,
 ) -> Option<io::Result<()>> {
-    if let ChangeSetCommand::MaterializeReview {
+    if let ChangeSetCommand::Review(ReviewCommand::MaterializeReview {
         input,
         into,
         scratch,
-    } = command
+    }) = command
     {
         return Some(
             ravel::change_sets::materialize_review_capsule(input, scratch.as_deref(), into)
@@ -619,10 +633,10 @@ pub(super) fn transport(
     }
     use ravel::change_sets::review_delta;
     let receipt = match command {
-        ChangeSetCommand::ReviewDelta { base, target, into } => {
+        ChangeSetCommand::Review(ReviewCommand::ReviewDelta { base, target, into }) => {
             review_delta::create(base, target, into)
         }
-        ChangeSetCommand::ExpandReview { base, delta, into } => {
+        ChangeSetCommand::Review(ReviewCommand::ExpandReview { base, delta, into }) => {
             review_delta::expand(base, delta, into)
         }
         _ => return None,

@@ -39,110 +39,8 @@ pub(super) enum RemoteCommand {
         #[arg(long, default_value = "main")]
         branch: BranchName,
     },
-    /// Publish an exact Project Snapshot to a filesystem remote ref.
-    ProjectPush {
-        path: PathBuf,
-        #[arg(long, default_value = "main")]
-        from: ravel::snapshots::SnapshotSelector,
-        #[arg(long, default_value = "main")]
-        branch: BranchName,
-        #[arg(long)]
-        expect: Option<ObjectId>,
-    },
-    /// Restore a filesystem remote Project into a new directory.
-    ProjectClone {
-        path: PathBuf,
-        #[arg(long)]
-        project: uuid::Uuid,
-        #[arg(long, default_value = "main")]
-        branch: BranchName,
-        /// Refuse before opening the archive or resume stage if the source moved.
-        #[arg(long)]
-        expect_snapshot: Option<ObjectId>,
-        #[arg(long)]
-        into: PathBuf,
-        #[arg(long, default_value = "main")]
-        reference: BranchName,
-    },
-    /// Bring verified Project history into a tracking name, not a published ref.
-    ProjectFetch {
-        path: PathBuf,
-        #[arg(long, default_value = "main")]
-        branch: BranchName,
-        #[arg(long = "into")]
-        tracking: BranchName,
-        /// Require the exact source Snapshot before copying any objects.
-        #[arg(long)]
-        expect_snapshot: ObjectId,
-        /// Require this current tracking Snapshot; otherwise the name must be new.
-        #[arg(long)]
-        expect_tracking: Option<ObjectId>,
-    },
-    /// Describe exact Project component pins without copying any object bodies.
-    ProjectDescribe {
-        path: PathBuf,
-        #[arg(long)]
-        project: uuid::Uuid,
-        #[arg(long, default_value = "main")]
-        branch: BranchName,
-    },
-    /// Restore one exact published component without transferring its siblings.
-    ProjectCloneComponent {
-        path: PathBuf,
-        #[arg(long)]
-        project: uuid::Uuid,
-        #[arg(long, default_value = "main")]
-        branch: BranchName,
-        #[arg(long)]
-        component: String,
-        /// Refuse before reading objects if the named Project ref has advanced.
-        #[arg(long)]
-        expect_snapshot: Option<ObjectId>,
-        #[arg(long)]
-        into: PathBuf,
-    },
-    /// Export selected paths from one exact published Project component.
-    ProjectExportPaths {
-        path: PathBuf,
-        #[arg(long)]
-        project: uuid::Uuid,
-        #[arg(long, default_value = "main")]
-        branch: BranchName,
-        #[arg(long)]
-        component: String,
-        #[arg(long = "select", required = true)]
-        paths: Vec<ravel::path::RepoPath>,
-        /// Refuse before reading objects if the named Project ref has advanced.
-        #[arg(long)]
-        expect_snapshot: Option<ObjectId>,
-        #[arg(long)]
-        into: PathBuf,
-    },
-    /// Export exact components or composed paths into one fresh plain workspace.
-    ProjectExportWorkspace {
-        path: PathBuf,
-        #[arg(long)]
-        project: uuid::Uuid,
-        #[arg(long, default_value = "main")]
-        branch: BranchName,
-        #[arg(long = "component", required_unless_present = "paths")]
-        components: Vec<String>,
-        /// Exact mount or path under a mount; repeat to select several paths.
-        #[arg(long = "select", conflicts_with = "components")]
-        paths: Vec<ravel::path::RepoPath>,
-        #[arg(long, requires = "components", conflicts_with = "paths")]
-        include_dependencies: bool,
-        #[arg(long)]
-        expect_snapshot: Option<ObjectId>,
-        #[arg(long)]
-        into: PathBuf,
-    },
-    /// List the named refs for one Project on a filesystem remote.
-    ProjectRefs {
-        path: PathBuf,
-        #[arg(long)]
-        project: uuid::Uuid,
-    },
+    #[command(flatten)]
+    Project(FileProjectCommand),
     /// Publish a fast-forward at the expected ref (omit --expect for a new ref).
     Push {
         path: PathBuf,
@@ -227,6 +125,122 @@ fn check_workspace_scope(
     Ok(())
 }
 
+#[derive(Subcommand)]
+pub(super) enum FileProjectCommand {
+    /// Publish an exact Project Snapshot to a filesystem remote ref.
+    #[command(name = "project-push")]
+    Push {
+        path: PathBuf,
+        #[arg(long, default_value = "main")]
+        from: ravel::snapshots::SnapshotSelector,
+        #[arg(long, default_value = "main")]
+        branch: BranchName,
+        #[arg(long)]
+        expect: Option<ObjectId>,
+    },
+    /// Restore a filesystem remote Project into a new directory.
+    #[command(name = "project-clone")]
+    Clone {
+        path: PathBuf,
+        #[arg(long)]
+        project: uuid::Uuid,
+        #[arg(long, default_value = "main")]
+        branch: BranchName,
+        /// Refuse before opening the archive or resume stage if the source moved.
+        #[arg(long)]
+        expect_snapshot: Option<ObjectId>,
+        #[arg(long)]
+        into: PathBuf,
+        #[arg(long, default_value = "main")]
+        reference: BranchName,
+    },
+    /// Bring verified Project history into a tracking name, not a published ref.
+    #[command(name = "project-fetch")]
+    Fetch {
+        path: PathBuf,
+        #[arg(long, default_value = "main")]
+        branch: BranchName,
+        #[arg(long = "into")]
+        tracking: BranchName,
+        /// Require the exact source Snapshot before copying any objects.
+        #[arg(long)]
+        expect_snapshot: ObjectId,
+        /// Require this current tracking Snapshot; otherwise the name must be new.
+        #[arg(long)]
+        expect_tracking: Option<ObjectId>,
+    },
+    /// Describe exact Project component pins without copying any object bodies.
+    #[command(name = "project-describe")]
+    Describe {
+        path: PathBuf,
+        #[arg(long)]
+        project: uuid::Uuid,
+        #[arg(long, default_value = "main")]
+        branch: BranchName,
+    },
+    /// Restore one exact published component without transferring its siblings.
+    #[command(name = "project-clone-component")]
+    CloneComponent {
+        path: PathBuf,
+        #[arg(long)]
+        project: uuid::Uuid,
+        #[arg(long, default_value = "main")]
+        branch: BranchName,
+        #[arg(long)]
+        component: String,
+        /// Refuse before reading objects if the named Project ref has advanced.
+        #[arg(long)]
+        expect_snapshot: Option<ObjectId>,
+        #[arg(long)]
+        into: PathBuf,
+    },
+    /// Export selected paths from one exact published Project component.
+    #[command(name = "project-export-paths")]
+    ExportPaths {
+        path: PathBuf,
+        #[arg(long)]
+        project: uuid::Uuid,
+        #[arg(long, default_value = "main")]
+        branch: BranchName,
+        #[arg(long)]
+        component: String,
+        #[arg(long = "select", required = true)]
+        paths: Vec<ravel::path::RepoPath>,
+        /// Refuse before reading objects if the named Project ref has advanced.
+        #[arg(long)]
+        expect_snapshot: Option<ObjectId>,
+        #[arg(long)]
+        into: PathBuf,
+    },
+    /// Export exact components or composed paths into one fresh plain workspace.
+    #[command(name = "project-export-workspace")]
+    ExportWorkspace {
+        path: PathBuf,
+        #[arg(long)]
+        project: uuid::Uuid,
+        #[arg(long, default_value = "main")]
+        branch: BranchName,
+        #[arg(long = "component", required_unless_present = "paths")]
+        components: Vec<String>,
+        /// Exact mount or path under a mount; repeat to select several paths.
+        #[arg(long = "select", conflicts_with = "components")]
+        paths: Vec<ravel::path::RepoPath>,
+        #[arg(long, requires = "components", conflicts_with = "paths")]
+        include_dependencies: bool,
+        #[arg(long)]
+        expect_snapshot: Option<ObjectId>,
+        #[arg(long)]
+        into: PathBuf,
+    },
+    /// List the named refs for one Project on a filesystem remote.
+    #[command(name = "project-refs")]
+    Refs {
+        path: PathBuf,
+        #[arg(long)]
+        project: uuid::Uuid,
+    },
+}
+
 pub(super) fn run(cli: &crate::Cli, c: &RemoteCommand) -> io::Result<()> {
     let result = match c {
         #[cfg(feature = "s3")]
@@ -255,12 +269,12 @@ pub(super) fn run(cli: &crate::Cli, c: &RemoteCommand) -> io::Result<()> {
             let repository = crate::repository_at(cli)?;
             json!({"schema":1,"comparison":LocalRemote::open(path)?.compare_history(&repository,from,branch)?})
         }
-        RemoteCommand::ProjectPush {
+        RemoteCommand::Project(FileProjectCommand::Push {
             path,
             from,
             branch,
             expect,
-        } => {
+        }) => {
             let at = cli
                 .at
                 .clone()
@@ -269,23 +283,23 @@ pub(super) fn run(cli: &crate::Cli, c: &RemoteCommand) -> io::Result<()> {
             let project = crate::cli_project::project_at(&at)?;
             json!({"schema":1,"project_transfer":LocalRemote::open(path)?.push_project(&project,from,branch,*expect)?})
         }
-        RemoteCommand::ProjectClone {
+        RemoteCommand::Project(FileProjectCommand::Clone {
             path,
             project,
             branch,
             expect_snapshot,
             into,
             reference,
-        } => {
+        }) => {
             json!({"schema":1,"project_transfer":LocalRemote::open(path)?.clone_project_at(*project,branch,into,reference,*expect_snapshot)?})
         }
-        RemoteCommand::ProjectFetch {
+        RemoteCommand::Project(FileProjectCommand::Fetch {
             path,
             branch,
             tracking,
             expect_snapshot,
             expect_tracking,
-        } => {
+        }) => {
             let at = cli.at.clone().map_or_else(std::env::current_dir, Ok)?;
             let project = crate::cli_project::project_at(&at)?;
             let receipt = LocalRemote::open(path)?.fetch_project(
@@ -297,25 +311,25 @@ pub(super) fn run(cli: &crate::Cli, c: &RemoteCommand) -> io::Result<()> {
             )?;
             json!({"schema":1,"project_fetch":receipt})
         }
-        RemoteCommand::ProjectDescribe {
+        RemoteCommand::Project(FileProjectCommand::Describe {
             path,
             project,
             branch,
-        } => {
+        }) => {
             json!({"schema":1,"branch":branch.as_str(),
                 "inventory":LocalRemote::open(path)?.describe_project(*project,branch)?})
         }
-        RemoteCommand::ProjectCloneComponent {
+        RemoteCommand::Project(FileProjectCommand::CloneComponent {
             path,
             project,
             branch,
             component,
             expect_snapshot,
             into,
-        } => {
+        }) => {
             json!({"schema":1,"projection":LocalRemote::open(path)?.clone_project_component_at(*project,branch,component,*expect_snapshot,into)?})
         }
-        RemoteCommand::ProjectExportPaths {
+        RemoteCommand::Project(FileProjectCommand::ExportPaths {
             path,
             project,
             branch,
@@ -323,10 +337,10 @@ pub(super) fn run(cli: &crate::Cli, c: &RemoteCommand) -> io::Result<()> {
             paths,
             expect_snapshot,
             into,
-        } => {
+        }) => {
             json!({"schema":1,"export":LocalRemote::open(path)?.export_project_paths_at(*project,branch,component,paths,*expect_snapshot,into)?})
         }
-        RemoteCommand::ProjectExportWorkspace {
+        RemoteCommand::Project(FileProjectCommand::ExportWorkspace {
             path,
             project,
             branch,
@@ -335,7 +349,7 @@ pub(super) fn run(cli: &crate::Cli, c: &RemoteCommand) -> io::Result<()> {
             include_dependencies,
             expect_snapshot,
             into,
-        } => {
+        }) => {
             check_workspace_scope(components, paths, *include_dependencies)?;
             let remote = LocalRemote::open(path)?;
             let export = if paths.is_empty() {
@@ -356,7 +370,7 @@ pub(super) fn run(cli: &crate::Cli, c: &RemoteCommand) -> io::Result<()> {
             };
             json!({"schema":1,"workspace_export":export})
         }
-        RemoteCommand::ProjectRefs { path, project } => {
+        RemoteCommand::Project(FileProjectCommand::Refs { path, project }) => {
             json!({"schema":1,"project_refs":LocalRemote::open(path)?.project_refs(*project)?})
         }
         RemoteCommand::Push {
@@ -591,104 +605,8 @@ enum S3Command {
         #[arg(long)]
         into: PathBuf,
     },
-    /// Publish an exact Project Snapshot history by conditional ref update.
-    ProjectPush {
-        #[arg(long, default_value = "main")]
-        from: ravel::snapshots::SnapshotSelector,
-        #[arg(long, default_value = "main")]
-        branch: BranchName,
-        #[arg(long)]
-        expect: Option<ObjectId>,
-    },
-    /// Restore a verified Project archive from a remote ref into a new directory.
-    ProjectClone {
-        #[arg(long)]
-        project: uuid::Uuid,
-        #[arg(long, default_value = "main")]
-        branch: BranchName,
-        /// Refuse before opening the archive or resume stage if the source moved.
-        #[arg(long)]
-        expect_snapshot: Option<ObjectId>,
-        #[arg(long)]
-        into: PathBuf,
-        #[arg(long, default_value = "main")]
-        reference: BranchName,
-        /// Save and reuse checked parts in this private, exact-pinned Unix directory.
-        #[arg(long)]
-        resume_dir: Option<PathBuf>,
-    },
-    /// Bring verified S3 Project history into a tracking name, not a published ref.
-    ProjectFetch {
-        #[arg(long, default_value = "main")]
-        branch: BranchName,
-        #[arg(long = "into")]
-        tracking: BranchName,
-        #[arg(long)]
-        expect_snapshot: ObjectId,
-        #[arg(long)]
-        expect_tracking: Option<ObjectId>,
-        /// Reuse verified parts in an independent, exact-pinned private directory.
-        #[arg(long)]
-        resume_dir: Option<PathBuf>,
-        /// Prefer using checked local metadata to downloading it from the provider.
-        #[arg(long)]
-        reuse_local_metadata: bool,
-    },
-    /// Describe exact Project component pins without downloading any object bodies.
-    ProjectDescribe {
-        #[arg(long)]
-        project: uuid::Uuid,
-        #[arg(long, default_value = "main")]
-        branch: BranchName,
-    },
-    /// Restore one exact Project component without fetching sibling objects.
-    ProjectCloneComponent {
-        #[arg(long)]
-        project: uuid::Uuid,
-        #[arg(long, default_value = "main")]
-        branch: BranchName,
-        #[arg(long)]
-        component: String,
-        /// Refuse before reading objects if the named Project ref has advanced.
-        #[arg(long)]
-        expect_snapshot: Option<ObjectId>,
-        #[arg(long)]
-        into: PathBuf,
-    },
-    /// Export selected paths from one exact published Project component.
-    ProjectExportPaths {
-        #[arg(long)]
-        project: uuid::Uuid,
-        #[arg(long, default_value = "main")]
-        branch: BranchName,
-        #[arg(long)]
-        component: String,
-        #[arg(long = "select", required = true)]
-        paths: Vec<ravel::path::RepoPath>,
-        /// Refuse before reading objects if the named Project ref has advanced.
-        #[arg(long)]
-        expect_snapshot: Option<ObjectId>,
-        #[arg(long)]
-        into: PathBuf,
-    },
-    /// Export exact components or composed paths into one fresh plain workspace.
-    ProjectExportWorkspace {
-        #[arg(long)]
-        project: uuid::Uuid,
-        #[arg(long, default_value = "main")]
-        branch: BranchName,
-        #[arg(long = "component", required_unless_present = "paths")]
-        components: Vec<String>,
-        /// Exact mount or path under a mount; repeat to select several paths.
-        #[arg(long = "select", conflicts_with = "components")]
-        paths: Vec<ravel::path::RepoPath>,
-        #[arg(long, requires = "components", conflicts_with = "paths")]
-        include_dependencies: bool,
-        #[arg(long)]
-        expect_snapshot: Option<ObjectId>,
-        #[arg(long)]
-        into: PathBuf,
-    },
+    #[command(flatten)]
+    Project(S3ProjectCommand),
     List {
         /// List Snapshot heads for this exact Project ID rather than repository branches.
         #[arg(long)]
@@ -757,6 +675,116 @@ enum S3Command {
 }
 
 #[cfg(feature = "s3")]
+#[derive(Subcommand)]
+enum S3ProjectCommand {
+    /// Publish an exact Project Snapshot history by conditional ref update.
+    #[command(name = "project-push")]
+    Push {
+        #[arg(long, default_value = "main")]
+        from: ravel::snapshots::SnapshotSelector,
+        #[arg(long, default_value = "main")]
+        branch: BranchName,
+        #[arg(long)]
+        expect: Option<ObjectId>,
+    },
+    /// Restore a verified Project archive from a remote ref into a new directory.
+    #[command(name = "project-clone")]
+    Clone {
+        #[arg(long)]
+        project: uuid::Uuid,
+        #[arg(long, default_value = "main")]
+        branch: BranchName,
+        /// Refuse before opening the archive or resume stage if the source moved.
+        #[arg(long)]
+        expect_snapshot: Option<ObjectId>,
+        #[arg(long)]
+        into: PathBuf,
+        #[arg(long, default_value = "main")]
+        reference: BranchName,
+        /// Save and reuse checked parts in this private, exact-pinned Unix directory.
+        #[arg(long)]
+        resume_dir: Option<PathBuf>,
+    },
+    /// Bring verified S3 Project history into a tracking name, not a published ref.
+    #[command(name = "project-fetch")]
+    Fetch {
+        #[arg(long, default_value = "main")]
+        branch: BranchName,
+        #[arg(long = "into")]
+        tracking: BranchName,
+        #[arg(long)]
+        expect_snapshot: ObjectId,
+        #[arg(long)]
+        expect_tracking: Option<ObjectId>,
+        /// Reuse verified parts in an independent, exact-pinned private directory.
+        #[arg(long)]
+        resume_dir: Option<PathBuf>,
+        /// Prefer using checked local metadata to downloading it from the provider.
+        #[arg(long)]
+        reuse_local_metadata: bool,
+    },
+    /// Describe exact Project component pins without downloading any object bodies.
+    #[command(name = "project-describe")]
+    Describe {
+        #[arg(long)]
+        project: uuid::Uuid,
+        #[arg(long, default_value = "main")]
+        branch: BranchName,
+    },
+    /// Restore one exact Project component without fetching sibling objects.
+    #[command(name = "project-clone-component")]
+    CloneComponent {
+        #[arg(long)]
+        project: uuid::Uuid,
+        #[arg(long, default_value = "main")]
+        branch: BranchName,
+        #[arg(long)]
+        component: String,
+        /// Refuse before reading objects if the named Project ref has advanced.
+        #[arg(long)]
+        expect_snapshot: Option<ObjectId>,
+        #[arg(long)]
+        into: PathBuf,
+    },
+    /// Export selected paths from one exact published Project component.
+    #[command(name = "project-export-paths")]
+    ExportPaths {
+        #[arg(long)]
+        project: uuid::Uuid,
+        #[arg(long, default_value = "main")]
+        branch: BranchName,
+        #[arg(long)]
+        component: String,
+        #[arg(long = "select", required = true)]
+        paths: Vec<ravel::path::RepoPath>,
+        /// Refuse before reading objects if the named Project ref has advanced.
+        #[arg(long)]
+        expect_snapshot: Option<ObjectId>,
+        #[arg(long)]
+        into: PathBuf,
+    },
+    /// Export exact components or composed paths into one fresh plain workspace.
+    #[command(name = "project-export-workspace")]
+    ExportWorkspace {
+        #[arg(long)]
+        project: uuid::Uuid,
+        #[arg(long, default_value = "main")]
+        branch: BranchName,
+        #[arg(long = "component", required_unless_present = "paths")]
+        components: Vec<String>,
+        /// Exact mount or path under a mount; repeat to select several paths.
+        #[arg(long = "select", conflicts_with = "components")]
+        paths: Vec<ravel::path::RepoPath>,
+        #[arg(long, requires = "components", conflicts_with = "paths")]
+        include_dependencies: bool,
+        #[arg(long)]
+        expect_snapshot: Option<ObjectId>,
+        #[arg(long)]
+        into: PathBuf,
+    },
+}
+
+#[cfg(feature = "s3")]
 fn s3(cli: &crate::Cli, args: &S3Args) -> io::Result<serde_json::Value> {
     use ravel::s3_remote::{S3Config, S3Remote};
     let config = S3Config {
@@ -768,12 +796,12 @@ fn s3(cli: &crate::Cli, args: &S3Args) -> io::Result<serde_json::Value> {
     if matches!(args.command, S3Command::Init) {
         return Ok(json!({"schema":1, "s3_remote": S3Remote::initialize(&config)?.id()}));
     }
-    if let S3Command::ProjectExportWorkspace {
+    if let S3Command::Project(S3ProjectCommand::ExportWorkspace {
         components,
         paths,
         include_dependencies,
         ..
-    } = &args.command
+    }) = &args.command
     {
         check_workspace_scope(components, paths, *include_dependencies)?;
     }
@@ -794,11 +822,11 @@ fn s3(cli: &crate::Cli, args: &S3Args) -> io::Result<serde_json::Value> {
         S3Command::ArtifactFetch { id, into } => {
             json!({"schema":1,"artifact":remote.fetch_artifact(*id,into)?})
         }
-        S3Command::ProjectPush {
+        S3Command::Project(S3ProjectCommand::Push {
             from,
             branch,
             expect,
-        } => {
+        }) => {
             let at = cli
                 .at
                 .clone()
@@ -807,14 +835,14 @@ fn s3(cli: &crate::Cli, args: &S3Args) -> io::Result<serde_json::Value> {
             let project = crate::cli_project::project_at(&at)?;
             json!({"schema":1,"project_transfer":remote.push_project(&project,from,branch,*expect)?})
         }
-        S3Command::ProjectClone {
+        S3Command::Project(S3ProjectCommand::Clone {
             project,
             branch,
             expect_snapshot,
             into,
             reference,
             resume_dir,
-        } => {
+        }) => {
             if let Some(cache) = resume_dir {
                 let (receipt, stats) = remote.clone_project_resuming_at(
                     *project,
@@ -829,14 +857,14 @@ fn s3(cli: &crate::Cli, args: &S3Args) -> io::Result<serde_json::Value> {
                 json!({"schema":1,"project_transfer":remote.clone_project_at(*project,branch,into,reference,*expect_snapshot)?})
             }
         }
-        S3Command::ProjectFetch {
+        S3Command::Project(S3ProjectCommand::Fetch {
             branch,
             tracking,
             expect_snapshot,
             expect_tracking,
             resume_dir,
             reuse_local_metadata,
-        } => {
+        }) => {
             let at = cli.at.clone().map_or_else(std::env::current_dir, Ok)?;
             let project = crate::cli_project::project_at(&at)?;
             let (receipt, stats) = remote.fetch_project_with_options(
@@ -856,27 +884,27 @@ fn s3(cli: &crate::Cli, args: &S3Args) -> io::Result<serde_json::Value> {
                 json!({"schema":1,"project_fetch":receipt})
             }
         }
-        S3Command::ProjectDescribe { project, branch } => {
+        S3Command::Project(S3ProjectCommand::Describe { project, branch }) => {
             json!({"schema":1,"branch":branch.as_str(),
                 "inventory":remote.describe_project(*project,branch)?})
         }
-        S3Command::ProjectCloneComponent {
+        S3Command::Project(S3ProjectCommand::CloneComponent {
             project,
             branch,
             component,
             expect_snapshot,
             into,
-        } => {
+        }) => {
             json!({"schema":1,"projection":remote.clone_project_component_at(*project,branch,component,*expect_snapshot,into)?})
         }
-        S3Command::ProjectExportPaths {
+        S3Command::Project(S3ProjectCommand::ExportPaths {
             project,
             branch,
             component,
             paths,
             expect_snapshot,
             into,
-        } => {
+        }) => {
             let (export, object_bytes, descriptor_bytes) = remote.export_project_paths_at(
                 *project,
                 branch,
@@ -889,7 +917,7 @@ fn s3(cli: &crate::Cli, args: &S3Args) -> io::Result<serde_json::Value> {
                 "transferred_object_bytes":object_bytes,
                 "transferred_descriptor_bytes":descriptor_bytes})
         }
-        S3Command::ProjectExportWorkspace {
+        S3Command::Project(S3ProjectCommand::ExportWorkspace {
             project,
             branch,
             components,
@@ -897,7 +925,7 @@ fn s3(cli: &crate::Cli, args: &S3Args) -> io::Result<serde_json::Value> {
             include_dependencies,
             expect_snapshot,
             into,
-        } => {
+        }) => {
             let (export, object_bytes, descriptor_bytes) = if paths.is_empty() {
                 let selection = ravel::project_exchange::RemoteWorkspaceSelection {
                     components,

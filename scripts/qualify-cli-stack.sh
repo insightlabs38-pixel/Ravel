@@ -12,6 +12,9 @@ ulimit -s 1024
 "$binary" change hunks --help >/dev/null
 "$binary" patch create --help >/dev/null
 "$binary" patch stage --help >/dev/null
+"$binary" project change-set queue-prepare --help >/dev/null
+"$binary" project change-set read-review --help >/dev/null
+"$binary" project verify-bundle-refs --help >/dev/null
 "$binary" project snapshot diff --help >/dev/null
 "$binary" project snapshot blame --help >/dev/null
 "$binary" project workspace materialize --help >/dev/null
@@ -20,6 +23,10 @@ ulimit -s 1024
 "$binary" git import --help >/dev/null
 "$binary" git compare --help >/dev/null
 "$binary" remote project-push --help >/dev/null
+if "$binary" remote --help | grep -qE '^  s3([[:space:]]|$)'; then
+    "$binary" remote s3 project-fetch --help >/dev/null
+    "$binary" remote s3 release-fetch --help >/dev/null
+fi
 root="$(mktemp -d)"
 trap 'rm -rf "$root"' EXIT
 mkdir "$root/repo"
