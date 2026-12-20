@@ -1400,3 +1400,95 @@ fn structural_patch_replays_both_shapes_and_refuses_an_independent_directory_cha
         b"stored ordinary parent"
     );
 }
+
+#[test]
+fn detached_slice_captures_a_verified_structural_expansion_without_a_repository() {
+    let family = tempfile::tempdir().unwrap();
+    let root = family.path();
+    let (source_dir, source, base) = ready(root, "source");
+    let (target_dir, target, same) = ready(root, "target");
+    assert_eq!(base, same);
+    let slice = root.join("portable-topology");
+    let data = json(cli(
+        &source_dir,
+        &[
+            "patch",
+            "slice",
+            "--from",
+            &base.to_string(),
+            "--path",
+            "replace",
+            "--portable",
+            "--into",
+            slice.to_str().unwrap(),
+        ],
+    ));
+    let id = data["edit_slice"]["id"].as_str().unwrap();
+    let expanded = slice.join("files/replace");
+    fs::remove_file(&expanded).unwrap();
+    fs::create_dir_all(expanded.join("nested/empty")).unwrap();
+    fs::write(expanded.join("nested/asset"), b"exact new body").unwrap();
+    drop(source);
+    fs::rename(&source_dir, root.join("not-present")).unwrap();
+    let isolated = root.join("no-repository");
+    fs::create_dir(&isolated).unwrap();
+    let output = root.join("structural.rvp");
+    let capture = |extra: &[&str]| {
+        let mut args = vec![
+            "patch",
+            "capture-slice",
+            slice.to_str().unwrap(),
+            "--expect-slice",
+            id,
+            "--into",
+            output.to_str().unwrap(),
+            "--offline",
+            "--compact",
+        ];
+        args.extend_from_slice(extra);
+        cli(&isolated, &args)
+    };
+    assert!(
+        !capture(&["--include-removals", "--topology"])
+            .status
+            .success()
+            && !output.exists()
+    );
+    fs::remove_dir(expanded.join("nested/empty")).unwrap();
+    assert!(!capture(&["--topology"]).status.success() && !output.exists());
+    assert!(!capture(&["--include-removals"]).status.success() && !output.exists());
+    let patched = json(capture(&["--include-removals", "--topology"]));
+    assert_eq!(patched["patch"]["topology"], true);
+    assert_eq!(patched["patch"]["paths"], 2);
+    let pinned = patched["patch"]["id"]
+        .as_str()
+        .unwrap()
+        .parse::<ObjectId>()
+        .unwrap();
+    target
+        .stage_pinned_patch(&output, &Revision::Commit(base), false, true, pinned)
+        .unwrap();
+    let after = target
+        .commit_staged(
+            &"main".parse().unwrap(),
+            who(),
+            b"adopt checked topology".to_vec(),
+        )
+        .unwrap();
+    let extracted = root.join("received");
+    target
+        .materialize_paths(
+            &Revision::Commit(after),
+            &extracted,
+            &["replace".parse().unwrap()],
+        )
+        .unwrap();
+    assert_eq!(
+        fs::read(extracted.join("replace/nested/asset")).unwrap(),
+        b"exact new body"
+    );
+    assert_eq!(
+        fs::read(target_dir.join("replace")).unwrap(),
+        b"older exact bytes"
+    );
+}

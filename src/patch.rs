@@ -10,7 +10,7 @@ use crate::{
     refs::read_branch,
     repository::{Repository, database, sql_error},
     selector::{Revision, resolve},
-    transition::{Files, Transition, between, patch_between},
+    transition::{Files, Transition, patch_between},
     workspace::active_branch,
 };
 use rusqlite::{TransactionBehavior, params};
@@ -29,7 +29,7 @@ pub use project_slice::{
 };
 mod slice;
 mod topology;
-pub use slice::EditSlice;
+pub use slice::{EditCaptureOptions, EditSlice};
 
 const MAGIC: &[u8] = b"RAVEL-PATCH\x01";
 const MAX_HEADER: usize = 8 << 20;

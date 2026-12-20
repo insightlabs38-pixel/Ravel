@@ -55,6 +55,9 @@ pub(super) enum PatchCommand {
         include_removals: bool,
         #[arg(long)]
         compact: bool,
+        /// Explicitly capture file/directory changes as exact structural edits.
+        #[arg(long)]
+        topology: bool,
         /// Use the retained base witness without opening any source repository.
         #[arg(long)]
         offline: bool,
@@ -80,6 +83,9 @@ pub(super) enum PatchCommand {
         include_removals: bool,
         #[arg(long)]
         compact: bool,
+        /// Explicitly capture file/directory changes in the selected components.
+        #[arg(long)]
+        topology: bool,
     },
     /// Verify every pinned component patch against an exact recipient Project Snapshot.
     CheckProjectSet {
@@ -184,24 +190,20 @@ pub(super) fn run(cli: &crate::Cli, command: &PatchCommand) -> io::Result<()> {
             include_removals,
             compact,
             offline,
+            topology,
         } => {
-            let result = if *offline {
-                ravel::repository::Repository::capture_portable_slice(
-                    slice,
-                    *expect_slice,
-                    into,
-                    *include_removals,
-                    *compact,
-                )?
-            } else {
-                crate::repository_at(cli)?.capture_edit_slice(
-                    slice,
-                    *expect_slice,
-                    into,
-                    *include_removals,
-                    *compact,
-                )?
-            };
+            let repo = (!*offline).then(|| crate::repository_at(cli)).transpose()?;
+            let result = ravel::repository::Repository::capture_slice_with_options(
+                repo.as_ref(),
+                slice,
+                *expect_slice,
+                into,
+                ravel::patch::EditCaptureOptions {
+                    include_removals: *include_removals,
+                    compact: *compact,
+                    topology: *topology,
+                },
+            )?;
             if cli.json {
                 writeln!(
                     out,
@@ -241,13 +243,17 @@ pub(super) fn run(cli: &crate::Cli, command: &PatchCommand) -> io::Result<()> {
             into,
             include_removals,
             compact,
+            topology,
         } => {
-            let result = ravel::project::Project::capture_project_edit_slice(
+            let result = ravel::project::Project::capture_project_edit_slice_with_options(
                 slice,
                 *expect_slice,
                 into,
-                *include_removals,
-                *compact,
+                ravel::patch::EditCaptureOptions {
+                    include_removals: *include_removals,
+                    compact: *compact,
+                    topology: *topology,
+                },
             )?;
             if cli.json {
                 writeln!(out, "{}", json!({"schema":1,"project_patches":result}))

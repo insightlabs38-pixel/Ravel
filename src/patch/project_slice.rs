@@ -206,6 +206,24 @@ impl Project {
         include_removals: bool,
         compressed: bool,
     ) -> io::Result<SealedProjectPatches> {
+        Self::capture_project_edit_slice_with_options(
+            slice,
+            expected,
+            into,
+            EditCaptureOptions {
+                include_removals,
+                compact: compressed,
+                topology: false,
+            },
+        )
+    }
+
+    pub fn capture_project_edit_slice_with_options(
+        slice: &Path,
+        expected: ObjectId,
+        into: &Path,
+        options: EditCaptureOptions,
+    ) -> io::Result<SealedProjectPatches> {
         require_atomic_host()?;
         let slice = fs::canonicalize(slice)?;
         let into = private_destination(into)?;
@@ -213,15 +231,7 @@ impl Project {
             return invalid("captured Project patches must be outside the edit slice");
         }
         let root = Dir::open_ambient_dir(&slice, ambient_authority())?;
-        let mut options = OpenOptions::new();
-        options.read(true).follow(FollowSymlinks::No);
-        if !root.symlink_metadata(INDEX)?.is_file() {
-            return invalid("Project edit selection must be an ordinary file");
-        }
-        let file = root.open_with(INDEX, &options)?;
-        if !file.metadata()?.is_file() {
-            return invalid("Project edit selection must be an ordinary file");
-        }
+        let file = open_regular(&root, Path::new(INDEX))?;
         let raw = crate::io::read_bounded(file, INDEX_BYTES)?;
         if blob_id(&raw) != expected {
             return invalid("Project edit selection does not match its independently expected ID");
@@ -274,8 +284,7 @@ impl Project {
                         &child,
                         expected,
                         &private.join(&name),
-                        include_removals,
-                        compressed,
+                        options,
                     )?;
                     if let Some(patch) = captured {
                         if patch.source_from != row.base {

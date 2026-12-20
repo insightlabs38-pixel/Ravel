@@ -41,6 +41,13 @@ struct Selection {
     paths: Vec<String>,
 }
 
+#[derive(Clone, Copy, Default)]
+pub struct EditCaptureOptions {
+    pub include_removals: bool,
+    pub compact: bool,
+    pub topology: bool,
+}
+
 impl Repository {
     /// Materialize just the admitted files into a new, unregistered slice.
     pub fn create_edit_slice(
@@ -112,8 +119,11 @@ impl Repository {
             slice,
             expected_slice,
             into,
-            include_removals,
-            compressed,
+            EditCaptureOptions {
+                include_removals,
+                compact: compressed,
+                topology: false,
+            },
         )
     }
 
@@ -131,9 +141,23 @@ impl Repository {
             slice,
             expected_slice,
             into,
-            include_removals,
-            compressed,
+            EditCaptureOptions {
+                include_removals,
+                compact: compressed,
+                topology: false,
+            },
         )
+    }
+
+    /// Capture a pinned slice with an explicit immutable topology policy.
+    pub fn capture_slice_with_options(
+        source: Option<&Self>,
+        slice: &Path,
+        expected_slice: ObjectId,
+        into: &Path,
+        options: EditCaptureOptions,
+    ) -> io::Result<PatchReceipt> {
+        Self::capture_slice(source, slice, expected_slice, into, options)
     }
 
     fn capture_slice(
@@ -141,8 +165,7 @@ impl Repository {
         slice: &Path,
         expected_slice: ObjectId,
         into: &Path,
-        include_removals: bool,
-        compressed: bool,
+        options: EditCaptureOptions,
     ) -> io::Result<PatchReceipt> {
         let capsule = fs::canonicalize(slice)?;
         if source.is_some_and(|repo| capsule.starts_with(&repo.info().root)) {
@@ -156,15 +179,8 @@ impl Repository {
         }
         require_new_patch(&destination)?;
         let root = Dir::open_ambient_dir(&capsule, ambient_authority())?;
-        Self::capture_from_dir(
-            source,
-            &root,
-            expected_slice,
-            &destination,
-            include_removals,
-            compressed,
-        )?
-        .ok_or_else(|| invalid_error("edit slice contains no changes"))
+        Self::capture_from_dir(source, &root, expected_slice, &destination, options)?
+            .ok_or_else(|| invalid_error("edit slice contains no changes"))
     }
 
     pub(super) fn capture_from_dir(
@@ -172,8 +188,7 @@ impl Repository {
         root: &Dir,
         expected_slice: ObjectId,
         destination: &Path,
-        include_removals: bool,
-        compressed: bool,
+        options: EditCaptureOptions,
     ) -> io::Result<Option<PatchReceipt>> {
         let mut flags = OpenOptions::new();
         flags.read(true).follow(FollowSymlinks::No);
@@ -221,14 +236,28 @@ impl Repository {
             return invalid("edit slice requires a nonempty selection of ordinary committed files");
         }
         let work = root.open_dir_nofollow(WORK)?;
-        let mut selection = BTreeSet::new();
-        scan(&work, "", &scope, &mut selection, &mut 0, &mut 0, 0)?;
+        let mut inventory = Inventory {
+            track_empty: options.topology,
+            ..Inventory::default()
+        };
+        scan(&work, "", &scope, &mut inventory, 0)?;
+        if options.topology
+            && inventory.empty_directories.iter().any(|empty| {
+                before.contains_key(empty.as_str())
+                    || empty
+                        .match_indices('/')
+                        .any(|(cut, _)| before.contains_key(&empty[..cut]))
+            })
+        {
+            return invalid("topology capture cannot expand a file into empty directories");
+        }
+        let selection = inventory.paths;
         let removed = before
             .keys()
             .filter(|path| !selection.contains(*path))
             .cloned()
             .collect::<Vec<_>>();
-        if !include_removals && !removed.is_empty() {
+        if !options.include_removals && !removed.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!(
@@ -289,7 +318,7 @@ impl Repository {
             message: b"Synthetic edit slice result; not a published revision".to_vec(),
         }))?;
         let mut rows = Vec::new();
-        for (path, delta) in between(&before, &after)? {
+        for (path, delta) in patch_between(&before, &after, options.topology)? {
             let (previous, next) = match delta {
                 Transition::Add { new } => (None, Some(new)),
                 Transition::Remove { old } => (Some(old), None),
@@ -304,16 +333,32 @@ impl Repository {
                 after: next.map(NodeRecord::new),
             });
         }
+        let mut tree_preimages = Vec::new();
+        if options.topology {
+            let mut checked = BTreeSet::new();
+            for row in rows.iter().filter(|row| row.before.is_none()) {
+                let path = row.path.parse::<RepoPath>().map_err(io::Error::other)?;
+                if let Some((Mode::Directory, tree)) =
+                    crate::restore::tree_entry(baseline_repo, baseline.root, &path)?
+                {
+                    verify_representable_tree(baseline_repo, tree, &mut checked)?;
+                    tree_preimages.push(TreeBefore {
+                        path: row.path.clone(),
+                        tree: tree.to_string(),
+                    });
+                }
+            }
+        }
         let patch = stage.publish_patch_header(
             Header {
                 from: base.to_string(),
                 to: target.to_string(),
-                topology: false,
-                tree_preimages: vec![],
+                topology: options.topology,
+                tree_preimages,
                 rows,
             },
             destination,
-            compressed,
+            options.compact,
             None,
         )?;
         drop(stage);
@@ -338,18 +383,26 @@ fn invalid_error(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message)
 }
 
+#[derive(Default)]
+struct Inventory {
+    track_empty: bool,
+    paths: BTreeSet<RepoPath>,
+    empty_directories: BTreeSet<String>,
+    entries: usize,
+    bytes: usize,
+}
+
 fn scan(
     dir: &Dir,
     prefix: &str,
     scope: &PathScope,
-    paths: &mut BTreeSet<RepoPath>,
-    entries: &mut usize,
-    bytes: &mut usize,
+    inventory: &mut Inventory,
     depth: usize,
 ) -> io::Result<()> {
     if depth >= 256 {
         return invalid("edit slice exceeds its path depth budget");
     }
+    let initial = inventory.paths.len();
     for entry in dir.entries()? {
         let entry = entry?;
         let name = entry.file_name();
@@ -361,21 +414,24 @@ fn scan(
         } else {
             format!("{prefix}/{name}")
         };
-        *entries += 1;
-        *bytes += path.len() + 64;
-        if *entries > MAX_SCANNED || *bytes > SCAN_PATH_BYTES {
+        inventory.entries += 1;
+        inventory.bytes += path.len() + 64;
+        if inventory.entries > MAX_SCANNED || inventory.bytes > SCAN_PATH_BYTES {
             return invalid("edit slice traversal exceeds its inventory budget");
         }
         let file: RepoPath = path.parse().map_err(io::Error::other)?;
         let kind = entry.file_type()?;
         if kind.is_dir() && (scope.contains(&path) || scope.may_contain(&path)) {
             let child = dir.open_dir_nofollow(name)?;
-            scan(&child, &path, scope, paths, entries, bytes, depth + 1)?;
+            scan(&child, &path, scope, inventory, depth + 1)?;
         } else if kind.is_file() && scope.contains(&path) {
-            paths.insert(file);
+            inventory.paths.insert(file);
         } else {
             return invalid("edit slice contains an out-of-scope or nonordinary path");
         }
+    }
+    if inventory.track_empty && !prefix.is_empty() && inventory.paths.len() == initial {
+        inventory.empty_directories.insert(prefix.to_owned());
     }
     Ok(())
 }

@@ -149,6 +149,13 @@ fn pinned_project_edit_slice_captures_atomically_without_any_component_owners() 
     .unwrap();
     fs::write(lib_slice.join("files/src/new"), b"library addition").unwrap();
     fs::remove_file(lib_slice.join("files/src/obsolete")).unwrap();
+    fs::create_dir(lib_slice.join("files/src/obsolete")).unwrap();
+    fs::write(
+        lib_slice.join("files/src/obsolete/replacement"),
+        b"expanded formerly ordinary path",
+    )
+    .unwrap();
+
     for (name, location, _, _, _) in &owners {
         fs::rename(location, root.join(format!("off-{name}"))).unwrap();
     }
@@ -166,6 +173,7 @@ fn pinned_project_edit_slice_captures_atomically_without_any_component_owners() 
             "--into",
             output.to_str().unwrap(),
             "--compact",
+            "--topology",
         ];
         if removals {
             flags.push("--include-removals");
@@ -256,6 +264,7 @@ fn pinned_project_edit_slice_captures_atomically_without_any_component_owners() 
             alternate.to_str().unwrap(),
             "--include-removals",
             "--compact",
+            "--topology",
         ],
     ));
     let replacement_name = format!("{}.rvp", owners[0].4);
@@ -307,7 +316,10 @@ fn pinned_project_edit_slice_captures_atomically_without_any_component_owners() 
             assert!(into.join("src/obsolete").exists());
         } else {
             assert_eq!(fs::read(into.join("src/new")).unwrap(), b"library addition");
-            assert!(!into.join("src/obsolete").exists());
+            assert_eq!(
+                fs::read(into.join("src/obsolete/replacement")).unwrap(),
+                b"expanded formerly ordinary path"
+            );
         }
         assert_eq!(
             fs::read(location.join("untouched")).unwrap(),

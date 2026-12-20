@@ -1,0 +1,16 @@
+{
+  "git_revision": "8f9351f43523a2488f304ee66bd23d594efbc5571e0e5b07075b5e63226efd99",
+  "patch": {
+    "bodies": 2,
+    "id": "15ffe01732aac41447030fc77cbcc2fa7878b18db39e9ff78ed490089bba03fc",
+    "paths": 4,
+    "payload_bytes": 73,
+    "source_from": "133476e6f4bb7cf74786ad84682ffd6e22d2bc15d52e8520019dfdcdff94d7f6",
+    "source_to": "35b75139cc52411fd1871d67a1e71290e554596084f3699bb22bc9ef07323ae2",
+    "topology": true
+  },
+  "online_offline_identical": true,
+  "original_owner_offline": true,
+  "exact_independent_shape_match": true,
+  "working_shape_unchanged": true
+}

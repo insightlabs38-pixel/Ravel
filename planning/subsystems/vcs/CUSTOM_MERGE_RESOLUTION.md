@@ -141,3 +141,10 @@ file/directory topology in place.
 The [selected-only Ravel replay](../../research/vcs/SELECTED_TOPOLOGY_RAVEL.json)
 also matched both paths with its sender offline and the recipient's
 independent changes untouched.
+
+The same opt-in `--topology` applies to `patch capture-slice` and
+`patch capture-project-slice`. Keep `--include-removals` explicit for replaced
+paths. A portable slice can capture both file/directory directions without
+the original repository. The [real offline replay](../../research/vcs/PORTABLE_STRUCTURAL_SLICE_RAVEL.json)
+matched the online patch bytes, then applied the exact shapes using
+selected-only verification without changing the working checkout.
