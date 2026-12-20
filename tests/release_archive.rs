@@ -4,7 +4,9 @@ use ravel::{
     object::ObjectId,
     project::{ComponentSpec, Project},
     project_release::ReleaseSpec,
-    release_archive::verify_static_generation_archive,
+    release_archive::{
+        verify_static_generation_archive, verify_static_generation_archive_with_artifact_budget,
+    },
     repository::Repository,
     run_store::RunStore,
     selector::Revision,
@@ -14,15 +16,28 @@ use std::{collections::BTreeMap, fs, process::Command};
 
 #[test]
 fn historical_release_recovers_without_sender_and_refuses_modified_material() {
-    archive_fixture(false);
+    archive_fixture(false, false);
 }
 #[cfg(feature = "s3")]
 #[test]
 #[ignore = "requires an actual isolated S3 provider"]
 fn real_s3_release_receives_the_exact_archive_without_original_repositories() {
-    archive_fixture(true);
+    archive_fixture(true, false);
 }
-fn archive_fixture(use_s3: bool) {
+
+#[test]
+fn large_release_requires_caller_admission_but_preserves_its_exact_archive() {
+    archive_fixture(false, true);
+}
+
+#[cfg(feature = "s3")]
+#[test]
+#[ignore = "requires an actual isolated S3 provider"]
+fn real_s3_large_release_preserves_exact_archive_under_explicit_budgets() {
+    archive_fixture(true, true);
+}
+
+fn archive_fixture(use_s3: bool, wide: bool) {
     let d = tempfile::tempdir().unwrap();
     let root = d.path().join("project");
     fs::create_dir(&root).unwrap();
@@ -33,8 +48,10 @@ fn archive_fixture(use_s3: bool) {
     // while both static services keep their original memory bounds.
     // Duplicate the small output at distinct modes to test deduplication.
     const LARGE_BYTES: usize = (8 << 20) + 137;
-    const OUTPUT_BYTES: usize = 137;
-    let payload = use_s3.then(|| {
+    let output_bytes = if wide { LARGE_BYTES } else { 137 };
+    let logical = 2 * (2 * output_bytes + b"old app\nold lib\n".len()) as u64;
+    let budget = wide.then_some(logical);
+    let payload = (use_s3 || wide).then(|| {
         let mut bytes = Vec::with_capacity(LARGE_BYTES + 7);
         let mut state = 0x29b1_d342_6bc5_c721u64;
         while bytes.len() < LARGE_BYTES {
@@ -57,12 +74,12 @@ fn archive_fixture(use_s3: bool) {
                 fs::write(dir.join("large-source"), bytes).unwrap();
                 paths.push("large-source".parse().unwrap());
                 format!(
-                    "cat app/text lib/text > index.html && tail -c {OUTPUT_BYTES} app/large-source > first.bin && cp first.bin same.bin && chmod 755 same.bin && touch empty"
+                    "cat app/text lib/text > index.html && tail -c {output_bytes} app/large-source > first.bin && cp first.bin same.bin && chmod 755 same.bin && touch empty"
                 )
             } else {
                 "cat app/text lib/text > index.html".to_owned()
             };
-            let outputs = if use_s3 {
+            let outputs = if use_s3 || wide {
                 "'index.html','first.bin','same.bin','empty'"
             } else {
                 "'index.html'"
@@ -108,7 +125,12 @@ fn archive_fixture(use_s3: bool) {
             .id
     };
     let spec = ReleaseSpec::parse("schema=1\nmigration='none'\n[[services]]\nname='main'\ntask='compile'\n[[services]]\nname='mirror'\ntask='compile'\n").unwrap();
-    project.rollout_init("site", 27199).unwrap(); // register only; no listener
+    if let Some(bytes) = budget {
+        project.rollout_init_spooled("site", 27199, bytes).unwrap();
+    } else {
+        project.rollout_init("site", 27199).unwrap();
+    }
+    // Registration does not open a listener.
     let first_run = fresh(initial);
     let historical = project
         .rollout_promote(
@@ -146,7 +168,27 @@ fn archive_fixture(use_s3: bool) {
         c.arg("--at").arg(root).arg("--json");
         c
     };
-    let exported = call(&root)
+    if wide {
+        assert!(
+            project
+                .export_static_generation("site", historical.id, &archive)
+                .is_err()
+        );
+        assert!(!archive.exists());
+        assert!(
+            project
+                .export_static_generation_with_artifact_budget(
+                    "site",
+                    historical.id,
+                    &archive,
+                    Some(logical - 1),
+                )
+                .is_err()
+        );
+        assert!(!archive.exists());
+    }
+    let mut export = call(&root);
+    export
         .args([
             "project",
             "rollout",
@@ -156,9 +198,11 @@ fn archive_fixture(use_s3: bool) {
             &historical.id.to_string(),
             "--into",
         ])
-        .arg(&archive)
-        .output()
-        .unwrap();
+        .arg(&archive);
+    if let Some(bytes) = budget {
+        export.args(["--artifact-budget", &bytes.to_string()]);
+    }
+    let exported = export.output().unwrap();
     assert!(
         exported.status.success(),
         "{}",
@@ -168,7 +212,32 @@ fn archive_fixture(use_s3: bool) {
     let receipt = &archive_receipt["release_archive"];
     assert_eq!(receipt["snapshot"], initial.to_string());
     assert_eq!(receipt["artifacts"], 1);
-    assert_eq!(receipt["files"], if use_s3 { 4 } else { 1 });
+    assert_eq!(receipt["files"], if use_s3 || wide { 4 } else { 1 });
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&fs::read(archive.join("REPRODUCTION.json")).unwrap()).unwrap();
+    if wide {
+        assert_eq!(receipt["logical_artifact_bytes"], logical);
+        assert_eq!(manifest["schema"], 2);
+        assert_eq!(manifest["logical_artifact_bytes"], logical);
+    } else {
+        assert_eq!(manifest["schema"], 1);
+        assert!(manifest.get("logical_artifact_bytes").is_none());
+        assert!(receipt.get("logical_artifact_bytes").is_none());
+        let compat = d.path().join("compat-v1");
+        let ordinary = project
+            .export_static_generation_with_artifact_budget(
+                "site",
+                historical.id,
+                &compat,
+                Some(64 << 20),
+            )
+            .unwrap();
+        assert_eq!(ordinary.id, receipt["id"].as_str().unwrap());
+        assert_eq!(
+            fs::read(compat.join("REPRODUCTION.json")).unwrap(),
+            fs::read(archive.join("REPRODUCTION.json")).unwrap(),
+        );
+    }
     assert_eq!(receipt["run"], first_run.to_string());
     assert_eq!(
         project.rollout_status("site").unwrap().desired,
@@ -206,12 +275,24 @@ fn archive_fixture(use_s3: bool) {
         };
         let remote = ravel::s3_remote::S3Remote::initialize(&config).unwrap();
         let id = receipt["id"].as_str().unwrap().parse().unwrap();
-        let first = remote.push_static_release(&archive, id).unwrap();
+        if wide {
+            assert!(remote.push_static_release(&archive, id).is_err());
+            assert!(
+                remote
+                    .push_static_release_with_artifact_budget(&archive, id, Some(logical - 1))
+                    .is_err()
+            );
+        }
+        let first = remote
+            .push_static_release_with_artifact_budget(&archive, id, budget)
+            .unwrap();
         assert!(first.descriptor_new && first.archive.source_bytes > (8 << 20));
         assert!(first.uploaded_bytes >= first.archive.source_bytes);
-        assert!(first.uploaded_bytes < first.archive.source_bytes + 2 * OUTPUT_BYTES as u64);
+        assert!(first.uploaded_bytes < first.archive.source_bytes + 2 * output_bytes as u64);
         assert_eq!(first.archive.snapshot, initial.to_string());
-        let retry = remote.push_static_release(&archive, id).unwrap();
+        let retry = remote
+            .push_static_release_with_artifact_budget(&archive, id, budget)
+            .unwrap();
         assert!(!retry.descriptor_new);
         assert_eq!(retry.uploaded_bytes, 0);
         assert!(remote.branches().unwrap().is_empty());
@@ -220,16 +301,39 @@ fn archive_fixture(use_s3: bool) {
     #[cfg(not(feature = "s3"))]
     let _ = use_s3;
 
-    fs::rename(&root, d.path().join("sender-offline")).unwrap();
+    let sender_offline = d.path().join("sender-offline");
+    fs::rename(&root, &sender_offline).unwrap();
     for (name, path, _) in &sources {
-        fs::rename(path, d.path().join(format!("{name}-offline"))).unwrap();
+        let offline = d.path().join(format!("{name}-offline"));
+        fs::rename(path, &offline).unwrap();
+        if wide {
+            fs::remove_dir_all(offline).unwrap();
+        }
+    }
+    if wide {
+        // The wide fixture needs only the archive or wire descriptor now.
+        // Discard its own sender before recovery, which rules out fallbacks
+        // and keeps its duplicated independent histories off the test disk.
+        fs::remove_dir_all(sender_offline).unwrap();
     }
     #[cfg(feature = "s3")]
     if let Some((remote, id, endpoint, bucket, prefix)) = transferred {
         let held = d.path().join("archive-offline");
         fs::rename(&archive, &held).unwrap();
         let downloaded = d.path().join("downloaded");
-        let received = remote.fetch_static_release(id, &downloaded).unwrap();
+        if wide {
+            assert!(remote.fetch_static_release(id, &downloaded).is_err());
+            assert!(!downloaded.exists());
+            assert!(
+                remote
+                    .fetch_static_release_with_artifact_budget(id, &downloaded, Some(logical - 1))
+                    .is_err()
+            );
+            assert!(!downloaded.exists());
+        }
+        let received = remote
+            .fetch_static_release_with_artifact_budget(id, &downloaded, budget)
+            .unwrap();
         assert_eq!(received.id, id.to_string());
         assert_eq!(received.snapshot, initial.to_string());
         for item in ["REPRODUCTION.json", "source.rvp"] {
@@ -238,7 +342,13 @@ fn archive_fixture(use_s3: bool) {
                 fs::read(downloaded.join(item)).unwrap()
             );
         }
-        let independent = verify_static_generation_archive(&downloaded, Some(id), None).unwrap();
+        let independent = verify_static_generation_archive_with_artifact_budget(
+            &downloaded,
+            Some(id),
+            None,
+            budget,
+        )
+        .unwrap();
         assert_eq!(independent.content, received.content);
         assert!(remote.fetch_static_release(id, &downloaded).is_err());
         let missing = d.path().join("remote-missing");
@@ -257,7 +367,7 @@ fn archive_fixture(use_s3: bool) {
         for name in ["first.bin", "same.bin"] {
             assert_eq!(
                 fs::read(copied.join(name)).unwrap(),
-                payload.as_ref().unwrap()[LARGE_BYTES - OUTPUT_BYTES..]
+                payload.as_ref().unwrap()[LARGE_BYTES - output_bytes..]
             );
         }
         assert_eq!(fs::metadata(copied.join("empty")).unwrap().len(), 0);
@@ -283,7 +393,11 @@ fn archive_fixture(use_s3: bool) {
         let source = fs::read(held.join("source.rvp")).unwrap();
         overwrite_fixture_part(&endpoint, &bucket, &prefix, &source[..(8 << 20)]);
         let damaged = d.path().join("damaged-remote");
-        assert!(remote.fetch_static_release(id, &damaged).is_err());
+        assert!(
+            remote
+                .fetch_static_release_with_artifact_budget(id, &damaged, budget)
+                .is_err()
+        );
         assert!(!damaged.exists());
         assert!(remote.fetch_static_release(id, &downloaded).is_err());
 
@@ -291,7 +405,8 @@ fn archive_fixture(use_s3: bool) {
     }
     let revived = d.path().join("revived");
     // Verification is deliberately run without a repository or Project context.
-    let out = call(d.path())
+    let mut verify = call(d.path());
+    verify
         .args(["project", "verify-release-archive"])
         .arg(&archive)
         .args([
@@ -299,9 +414,11 @@ fn archive_fixture(use_s3: bool) {
             receipt["id"].as_str().unwrap(),
             "--restore-project",
         ])
-        .arg(&revived)
-        .output()
-        .unwrap();
+        .arg(&revived);
+    if let Some(bytes) = budget {
+        verify.args(["--artifact-budget", &bytes.to_string()]);
+    }
+    let out = verify.output().unwrap();
     assert!(
         out.status.success(),
         "{}",
@@ -328,24 +445,68 @@ fn archive_fixture(use_s3: bool) {
         .path();
     let body = artifact.join("index.html");
     assert_eq!(fs::read(&body).unwrap(), b"old app\nold lib\n");
+    if wide {
+        let offline = artifact.join("index.offline");
+        fs::rename(&body, &offline).unwrap();
+        let denied = verify_static_generation_archive(&archive, Some(expected), None).unwrap_err();
+        assert!(denied.to_string().contains("explicit artifact byte budget"));
+        let denied = verify_static_generation_archive_with_artifact_budget(
+            &archive,
+            Some(expected),
+            None,
+            Some(logical - 1),
+        )
+        .unwrap_err();
+        assert!(denied.to_string().contains("supplied artifact byte budget"));
+        fs::rename(offline, &body).unwrap();
+    }
     fs::write(artifact.join("unlisted"), "surprise").unwrap();
-    assert!(verify_static_generation_archive(&archive, Some(expected), None).is_err());
+    assert!(
+        verify_static_generation_archive_with_artifact_budget(
+            &archive,
+            Some(expected),
+            None,
+            budget
+        )
+        .is_err()
+    );
     fs::remove_file(artifact.join("unlisted")).unwrap();
     fs::write(&body, b"bad app\nold lib\n").unwrap();
     let absent = d.path().join("must-not-exist");
-    assert!(verify_static_generation_archive(&archive, Some(expected), Some(&absent)).is_err());
+    assert!(
+        verify_static_generation_archive_with_artifact_budget(
+            &archive,
+            Some(expected),
+            Some(&absent),
+            budget
+        )
+        .is_err()
+    );
     assert!(!absent.exists());
     fs::write(&body, b"old app\nold lib\n").unwrap();
     assert!(
-        verify_static_generation_archive(&archive, Some("0".repeat(64).parse().unwrap()), None)
-            .is_err()
+        verify_static_generation_archive_with_artifact_budget(
+            &archive,
+            Some("0".repeat(64).parse().unwrap()),
+            None,
+            budget
+        )
+        .is_err()
     );
     let native = archive.join("source.rvp");
     let mut damaged = fs::read(&native).unwrap();
     let end = damaged.len() - 1;
     damaged[end] ^= 1;
     fs::write(native, damaged).unwrap();
-    assert!(verify_static_generation_archive(&archive, Some(expected), Some(&absent)).is_err());
+    assert!(
+        verify_static_generation_archive_with_artifact_budget(
+            &archive,
+            Some(expected),
+            Some(&absent),
+            budget
+        )
+        .is_err()
+    );
     assert!(!absent.exists());
 }
 fn identity() -> Identity {

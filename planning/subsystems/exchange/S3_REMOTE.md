@@ -483,6 +483,13 @@ has the ordinary 2 GiB aggregate S3 budget and does not move refs, publish a
 Run record, grant release authority, or start a route. No credentials or
 backend environment settings are added to a static release archive.
 
+For a wide archive, explicitly pass `--artifact-budget BYTES` on both
+`release-push` and `release-fetch`. The receiver admits the exact logical
+inventory before requesting output parts. This does not raise the separate
+S3 operation budget. A 33,555,012-byte logical release passed recovery and
+tamper refusal against the isolated stock ZeroS3 fixture with the sender
+removed. Default readers and a budget one byte short refused it.
+
 ### Explicit wide-Blob prefixes
 
 `remote s3 ... init --wide-blobs` reserves a new prefix with a newer reader

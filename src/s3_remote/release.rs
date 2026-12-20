@@ -6,7 +6,7 @@ use super::{
 };
 use crate::release_archive::{
     ReleaseArchiveReceipt, ReleaseWireFile, WIRE_MANIFEST, copy_verified_wire_file, open_wire_file,
-    read_wire_manifest, release_wire_layout, verify_static_generation_archive,
+    read_wire_manifest, release_wire_layout, verify_static_generation_archive_with_artifact_budget,
 };
 use cap_std::{ambient_authority, fs::Dir};
 use std::{collections::BTreeSet, io::Write};
@@ -47,11 +47,25 @@ impl S3Remote {
     }
 
     pub fn push_static_release(&self, root: &Path, id: ObjectId) -> io::Result<ReleaseTransfer> {
-        let receipt = verify_static_generation_archive(root, Some(id), None)?;
+        self.push_static_release_with_artifact_budget(root, id, None)
+    }
+
+    pub fn push_static_release_with_artifact_budget(
+        &self,
+        root: &Path,
+        id: ObjectId,
+        artifact_budget: Option<u64>,
+    ) -> io::Result<ReleaseTransfer> {
         let archive = Dir::open_ambient_dir(root, ambient_authority())?;
         let manifest = read_wire_manifest(&archive)?;
-        let layout = release_wire_layout(&manifest, id)?;
+        let layout = release_wire_layout(&manifest, id, artifact_budget)?;
         wire_budget(&layout)?;
+        let receipt = verify_static_generation_archive_with_artifact_budget(
+            root,
+            Some(id),
+            None,
+            artifact_budget,
+        )?;
         let key = self.release_archive_key(id)?;
         let reconcile = self.transport.get(&key, MAX_WIRE_DESCRIPTOR)?.is_some();
         if !reconcile {
@@ -104,6 +118,15 @@ impl S3Remote {
         id: ObjectId,
         into: &Path,
     ) -> io::Result<ReleaseArchiveReceipt> {
+        self.fetch_static_release_with_artifact_budget(id, into, None)
+    }
+
+    pub fn fetch_static_release_with_artifact_budget(
+        &self,
+        id: ObjectId,
+        into: &Path,
+        artifact_budget: Option<u64>,
+    ) -> io::Result<ReleaseArchiveReceipt> {
         if !cfg!(any(target_os = "linux", target_os = "macos", windows)) {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
@@ -115,7 +138,7 @@ impl S3Remote {
             .get(&self.release_archive_key(id)?, MAX_WIRE_DESCRIPTOR)?
             .ok_or_else(|| missing("remote release archive is unavailable"))?;
         let descriptor: WireRelease = decode(&remote.bytes)?;
-        let layout = release_wire_layout(&descriptor.manifest, id)?;
+        let layout = release_wire_layout(&descriptor.manifest, id, artifact_budget)?;
         wire_budget(&layout)?;
         if descriptor.schema != 1 || descriptor.files.len() != layout.len() {
             return Err(invalid("remote release file membership is invalid"));
@@ -161,7 +184,12 @@ impl S3Remote {
                     &private.join(WIRE_MANIFEST),
                     descriptor.manifest.as_bytes(),
                 )?;
-                let verified = verify_static_generation_archive(private, Some(id), None)?;
+                let verified = verify_static_generation_archive_with_artifact_budget(
+                    private,
+                    Some(id),
+                    None,
+                    artifact_budget,
+                )?;
                 #[cfg(unix)]
                 sync_output_dirs(private)?;
                 Ok(verified)

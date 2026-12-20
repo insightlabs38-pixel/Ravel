@@ -182,3 +182,11 @@ response. Allow disk space for both generations during a switch. A restart
 rebuilds a private spool from the retained verified outputs rather than
 trusting a stale temporary file. This profile is for static-only rollouts;
 it does not change backend proxy limits or archive admission.
+
+For a large recorded generation, pass `--artifact-budget BYTES` on
+`export-generation` and independently on `verify-release-archive`.
+Larger archives record their exact logical bytes in a versioned manifest;
+each route still counts, including routes that share payloads. The archive
+cannot choose the reader's budget. By default the original limit and archive
+format remain unchanged. An explicit larger budget does not change small
+archives. Older readers refuse the wide format.

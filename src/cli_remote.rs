@@ -590,12 +590,18 @@ enum S3Command {
         archive: PathBuf,
         #[arg(long)]
         expect: ObjectId,
+        /// Explicit logical artifact admission for a large archive.
+        #[arg(long)]
+        artifact_budget: Option<u64>,
     },
     /// Recover a verified static release archive into a new directory.
     ReleaseFetch {
         id: ObjectId,
         #[arg(long)]
         into: PathBuf,
+        /// Explicit logical artifact admission before requesting any payload.
+        #[arg(long)]
+        artifact_budget: Option<u64>,
     },
     /// Upload one verified artifact by its complete content ID, not its Run.
     ArtifactPush {
@@ -829,11 +835,19 @@ fn s3(cli: &crate::Cli, args: &S3Args) -> io::Result<serde_json::Value> {
     let remote = S3Remote::open(&config)?;
     Ok(match &args.command {
         S3Command::Init { .. } => unreachable!(),
-        S3Command::ReleasePush { archive, expect } => {
-            json!({"schema":1,"release_transfer":remote.push_static_release(archive,*expect)?})
+        S3Command::ReleasePush {
+            archive,
+            expect,
+            artifact_budget,
+        } => {
+            json!({"schema":1,"release_transfer":remote.push_static_release_with_artifact_budget(archive,*expect,*artifact_budget)?})
         }
-        S3Command::ReleaseFetch { id, into } => {
-            json!({"schema":1,"release_archive":remote.fetch_static_release(*id,into)?})
+        S3Command::ReleaseFetch {
+            id,
+            into,
+            artifact_budget,
+        } => {
+            json!({"schema":1,"release_archive":remote.fetch_static_release_with_artifact_budget(*id,into,*artifact_budget)?})
         }
         S3Command::ArtifactPush { id, project } => {
             let context = crate::cli_pipeline::Source::context(cli, *project)?;

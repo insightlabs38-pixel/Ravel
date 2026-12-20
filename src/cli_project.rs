@@ -133,6 +133,9 @@ pub(super) enum ProjectCommand {
         expect: Option<ObjectId>,
         #[arg(long)]
         restore_project: Option<PathBuf>,
+        /// Explicit logical artifact admission for a large archive.
+        #[arg(long)]
+        artifact_budget: Option<u64>,
     },
     /// Build and serve a private preview of an exact prepared proposal.
     #[cfg(unix)]
@@ -410,13 +413,16 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
         archive,
         expect,
         restore_project,
+        artifact_budget,
     } = command
     {
-        let receipt = ravel::release_archive::verify_static_generation_archive(
-            archive,
-            *expect,
-            restore_project.as_deref(),
-        )?;
+        let receipt =
+            ravel::release_archive::verify_static_generation_archive_with_artifact_budget(
+                archive,
+                *expect,
+                restore_project.as_deref(),
+                *artifact_budget,
+            )?;
         return crate::cli_rollout::print_release_archive(cli, &mut out, &receipt);
     }
     if let ProjectCommand::ArtifactLineage { id, limit, history } = command {

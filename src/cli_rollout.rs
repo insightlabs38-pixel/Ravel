@@ -35,6 +35,9 @@ pub(super) enum RolloutCommand {
         generation: uuid::Uuid,
         #[arg(long)]
         into: PathBuf,
+        /// Explicit logical artifact bytes for this archive (independent of serving storage).
+        #[arg(long)]
+        artifact_budget: Option<u64>,
     },
     /// Explain the exact source pins and task outputs of recorded generations.
     Trace {
@@ -212,8 +215,14 @@ pub(super) fn run(cli: &crate::Cli, at: &Path, command: &RolloutCommand) -> io::
             name,
             generation,
             into,
+            artifact_budget,
         } => {
-            let receipt = project.export_static_generation(name, *generation, into)?;
+            let receipt = project.export_static_generation_with_artifact_budget(
+                name,
+                *generation,
+                into,
+                *artifact_budget,
+            )?;
             print_release_archive(cli, &mut out, &receipt)
         }
         RolloutCommand::Trace { .. } => Err(invalid("expected a readable rollout trace")),
