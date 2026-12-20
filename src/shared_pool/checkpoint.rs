@@ -48,6 +48,8 @@ pub struct PoolCheckpoint {
     pub grouped_metadata_records: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub installed_pool_format: Option<u8>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub reused_image_blob_pack: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -113,6 +115,7 @@ impl DiskCheckpoint {
                 |g| g.records,
             ),
             installed_pool_format: None,
+            reused_image_blob_pack: false,
         }
     }
 
@@ -390,7 +393,10 @@ impl SharedPool {
                         &mut written,
                         Some(payload_bytes),
                         group_metadata,
-                    )? {
+                        false,
+                    )?
+                    .0
+                    {
                         Some(MetadataGroupLayout::Single(group)) => {
                             manifest.grouped = Some(group.into())
                         }
@@ -573,6 +579,18 @@ impl SharedPool {
         expect: ObjectId,
         options: PoolRecoveryOptions,
     ) -> io::Result<PoolCheckpoint> {
+        Self::recover_retained_checkpoint_reusing_image_pack(path, into, expect, options, false)
+    }
+
+    /// Reuse an exact independently copied compact image pack when requested.
+    /// The no-clobber publication, source-offline and deep closure checks stay in force.
+    pub fn recover_retained_checkpoint_reusing_image_pack(
+        path: &Path,
+        into: &Path,
+        expect: ObjectId,
+        options: PoolRecoveryOptions,
+        reuse_image_blob_pack: bool,
+    ) -> io::Result<PoolCheckpoint> {
         let PoolRecoveryOptions {
             packed_live,
             group_metadata,
@@ -580,6 +598,9 @@ impl SharedPool {
         } = options;
         if group_metadata && !packed_live {
             return Err(invalid("grouped shared metadata requires packed recovery"));
+        }
+        if reuse_image_blob_pack && !packed_live {
+            return Err(invalid("image Blob pack reuse requires packed recovery"));
         }
         let image_path = fs::canonicalize(path)?;
         if !cfg!(any(target_os = "linux", target_os = "macos", windows)) {
@@ -608,15 +629,17 @@ impl SharedPool {
             |staged| {
                 let target = LoosePool::open(staged)?;
                 let mut written = 0;
-                let layout = if packed_live {
-                    match pack_image(
+                let (layout, reused) = if packed_live {
+                    let (grouped, reused) = pack_image(
                         &image,
                         &target,
                         &objects,
                         &mut written,
                         Some(manifest.payload_bytes),
                         group_metadata,
-                    )? {
+                        reuse_image_blob_pack,
+                    )?;
+                    let layout = match grouped {
                         Some(MetadataGroupLayout::Multiple(groups)) => {
                             SharedStorage::CompactGroups(groups)
                         }
@@ -624,7 +647,8 @@ impl SharedPool {
                             SharedStorage::Compact(Some(group))
                         }
                         None => SharedStorage::Compact(None),
-                    }
+                    };
+                    (layout, reused)
                 } else {
                     copy_checkpoint_records(
                         &image,
@@ -633,7 +657,7 @@ impl SharedPool {
                         &mut written,
                         manifest.payload_bytes,
                     )?;
-                    SharedStorage::Ordinary
+                    (SharedStorage::Ordinary, false)
                 };
                 if inventory(&target, &roots, true, Some(manifest.payload_bytes))?
                     != (objects, manifest.payload_bytes)
@@ -654,6 +678,7 @@ impl SharedPool {
                 File::open(staged)?.sync_all()?;
                 require_source_offline(&manifest.source)?;
                 receipt.installed_pool_format = installed_format;
+                receipt.reused_image_blob_pack = reused;
                 if packed_live {
                     crate::bundle::restore_cut("compact-pool-recovery-before-publication");
                 }
@@ -681,7 +706,8 @@ fn pack_image(
     bytes: &mut u64,
     budget: Option<u64>,
     group_metadata: bool,
-) -> io::Result<Option<MetadataGroupLayout>> {
+    reuse_image_blob_pack: bool,
+) -> io::Result<(Option<MetadataGroupLayout>, bool)> {
     let grouped = target.group_fresh_clone_metadata(source, records, group_metadata, |n| {
         charge_checkpoint(bytes, n, budget)
     })?;
@@ -695,6 +721,25 @@ fn pack_image(
             )
         })?;
     }
+    if reuse_image_blob_pack {
+        let blobs = || {
+            records
+                .iter()
+                .filter_map(|(&id, &kind)| (kind == Kind::Blob).then_some(id))
+        };
+        let count = blobs().count();
+        if count != 0 {
+            if let Some(pack) =
+                crate::pack_catalog::exact_clone_pack(source.root(), blobs(), count)?
+            {
+                for id in blobs() {
+                    charge_checkpoint(bytes, source.blob_length(id)?, budget)?;
+                }
+                pack.install(target.root())?;
+                return Ok((grouped, true));
+            }
+        }
+    }
     if records.values().any(|&kind| kind == Kind::Blob) {
         let mut writer = target.begin_private_restore_pack()?;
         for (&id, &kind) in records {
@@ -707,7 +752,7 @@ fn pack_image(
         }
         writer.publish()?;
     }
-    Ok(grouped)
+    Ok((grouped, false))
 }
 
 fn require_source_offline(source: &Path) -> io::Result<()> {
@@ -766,6 +811,74 @@ mod tests {
             filename.as_bytes().to_vec(),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn exact_image_blob_pack_reuses_an_independent_copy_and_plain_image_falls_back() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let source = root.join("pool");
+        let member = root.join("member");
+        let packed = root.join("image");
+        let ordinary = root.join("ordinary-image");
+        let into = root.join("reused");
+        let fallback = root.join("fallback");
+        fs::create_dir(&member).unwrap();
+        let pool = SharedPool::initialize(&source).unwrap();
+        let repo = Repository::initialize_shared(&member, &pool).unwrap();
+        let data = vec![63; 1 << 20];
+        let tip = commit(&repo, "data", &data);
+        let frozen: ObjectId = pool
+            .audit_frozen_roots(true)
+            .unwrap()
+            .frozen_root_capture
+            .unwrap()
+            .root_set
+            .parse()
+            .unwrap();
+        let exact = pool.checkpoint_retained_packed(&packed, frozen).unwrap();
+        let plain = pool.checkpoint_retained(&ordinary, frozen).unwrap();
+        drop(repo);
+        fs::rename(&source, root.join("source-offline")).unwrap();
+        let options = PoolRecoveryOptions {
+            packed_live: true,
+            group_metadata: true,
+            byte_budget: None,
+        };
+        let rebuilt = SharedPool::recover_retained_checkpoint_reusing_image_pack(
+            &packed,
+            &into,
+            exact.checkpoint.parse().unwrap(),
+            options,
+            true,
+        )
+        .unwrap();
+        assert!(rebuilt.reused_image_blob_pack);
+        assert_eq!(rebuilt.installed_pool_format, Some(2));
+        assert_eq!(rebuilt.payload_bytes, exact.payload_bytes);
+        let ordinary = SharedPool::recover_retained_checkpoint_reusing_image_pack(
+            &ordinary,
+            &fallback,
+            plain.checkpoint.parse().unwrap(),
+            options,
+            true,
+        )
+        .unwrap();
+        assert!(!ordinary.reused_image_blob_pack);
+        fs::rename(&packed, root.join("packed-input-offline")).unwrap();
+        let target = SharedPool::open(&into).unwrap();
+        let blob = crate::object::blob_id(&data);
+        assert_eq!(
+            target.objects().unwrap().blob_length(blob).unwrap(),
+            data.len() as u64
+        );
+        target.objects().unwrap().verify_blob(blob).unwrap();
+        Repository::rebind_shared_pool(&member, &into, target.id()).unwrap();
+        let repo = Repository::open(&member).unwrap();
+        assert_eq!(
+            repo.read_branch(&"main".parse().unwrap()).unwrap(),
+            Some(tip)
+        );
     }
 
     #[test]

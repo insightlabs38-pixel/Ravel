@@ -301,3 +301,17 @@ not the isolated savings of grouping or a general timing claim.
 The [65,537-Commit control](../../research/storage/GROUPED_POOL_IMAGE_BOUNDARY.json)
 also installed a new live group layout, then made a normal successor
 Commit and verified that the previous retained tip stayed exact.
+
+An optional `--reuse-image-blob-pack` on packed live recovery copies one
+exact compact image Blob pack into the new independent pool. It never
+hard-links the old file or skips physical and logical verification.
+If the image does not have an exact reusable pack, ordinary encoding
+still runs. The receipt records actual reuse, not just the requested mode.
+
+On two real Ravel/QOI histories with a 2.16 GB repetitive holdout file,
+four balanced ordinary/reuse invocations preserved identical pack IDs.
+Median recovery was 16.69→11.28 seconds wall and 16.33→10.96 seconds CPU.
+A separate 72 MiB deterministic random control also benefited, with
+6.53→3.00 seconds median wall. Both recovered the named roots and exact
+payload. These are [measured fixture outcomes](../../research/storage/SHARED_IMAGE_BLOB_PACK_REUSE.json),
+not universal timings; ordinary recovery remains the default.

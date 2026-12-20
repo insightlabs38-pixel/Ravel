@@ -1,0 +1,163 @@
+{
+  "wide_repetitive": {
+    "samples": [
+      {
+        "mode": "ordinary",
+        "wall_s": 15.631453879999754,
+        "user_s": 9.10696,
+        "system_s": 6.4332139999999995,
+        "maxrss_kib": 34228
+      },
+      {
+        "mode": "reuse",
+        "wall_s": 12.121678272997087,
+        "user_s": 6.748673,
+        "system_s": 5.159948,
+        "maxrss_kib": 33876
+      },
+      {
+        "mode": "reuse",
+        "wall_s": 10.43749841799945,
+        "user_s": 5.456619,
+        "system_s": 4.561934,
+        "maxrss_kib": 33548
+      },
+      {
+        "mode": "ordinary",
+        "wall_s": 17.745499887001642,
+        "user_s": 8.781902,
+        "system_s": 8.33229,
+        "maxrss_kib": 34444
+      }
+    ],
+    "medians": {
+      "ordinary": {
+        "wall_s": 16.688476883500698,
+        "cpu_s": 16.327183
+      },
+      "reuse": {
+        "wall_s": 11.279588345498269,
+        "cpu_s": 10.963587
+      }
+    },
+    "proof": {
+      "source_git_pins": [
+        "566b71e04048276e7ce87585a100bfcaa4a74cedc05d2a8f38a15f9cc11387a6",
+        "97bacc86a9c4abf5a2d452102dc26546c4c670b9"
+      ],
+      "root_set": "932e76004ea0b2c3efae1dd24a33a610102ee9dd3a2f1c9b6f300f32a7c37932",
+      "selected_bytes": 2155872256,
+      "image": {
+        "checkpoint": "14fd9a138fdb5f6d85890d8aa344d1c430abb6451d1dc0db7cf60b4c9073d671",
+        "grouped_metadata_records": 4966,
+        "objects": 9080,
+        "packed": true,
+        "payload_bytes": 2240388748,
+        "pool": "46cee002-3952-4189-bd36-51ba4b73a7b8",
+        "repositories": 2,
+        "root_set": "932e76004ea0b2c3efae1dd24a33a610102ee9dd3a2f1c9b6f300f32a7c37932",
+        "roots": 3
+      },
+      "installed": {
+        "checkpoint": "14fd9a138fdb5f6d85890d8aa344d1c430abb6451d1dc0db7cf60b4c9073d671",
+        "grouped_metadata_records": 4966,
+        "installed_pool_format": 2,
+        "objects": 9080,
+        "packed": true,
+        "payload_bytes": 2240388748,
+        "pool": "46cee002-3952-4189-bd36-51ba4b73a7b8",
+        "repositories": 2,
+        "reused_image_blob_pack": true,
+        "root_set": "932e76004ea0b2c3efae1dd24a33a610102ee9dd3a2f1c9b6f300f32a7c37932",
+        "roots": 3
+      },
+      "independent_deep_checks": true,
+      "exact_materialized_payload": true,
+      "dependents_explicitly_rebound": true,
+      "under_budget_left_no_publication": true,
+      "original_pool_offline": true
+    },
+    "exact_physical_pack_identity_compared": true
+  },
+  "smaller_deterministic_random": {
+    "samples": [
+      {
+        "mode": "ordinary",
+        "wall_s": 6.280117405000055,
+        "user_s": 5.616918,
+        "system_s": 0.6383139999999999,
+        "maxrss_kib": 34272
+      },
+      {
+        "mode": "reuse",
+        "wall_s": 3.1893209830013802,
+        "user_s": 2.57848,
+        "system_s": 0.564879,
+        "maxrss_kib": 34088
+      },
+      {
+        "mode": "reuse",
+        "wall_s": 2.8151155300001847,
+        "user_s": 2.3232,
+        "system_s": 0.44393299999999997,
+        "maxrss_kib": 34432
+      },
+      {
+        "mode": "ordinary",
+        "wall_s": 6.777178565000213,
+        "user_s": 5.424383,
+        "system_s": 1.035372,
+        "maxrss_kib": 34584
+      }
+    ],
+    "medians": {
+      "ordinary": {
+        "wall_s": 6.528647985000134,
+        "cpu_s": 6.3574935
+      },
+      "reuse": {
+        "wall_s": 3.0022182565007824,
+        "cpu_s": 2.955246
+      }
+    },
+    "proof": {
+      "source_git_pins": [
+        "566b71e04048276e7ce87585a100bfcaa4a74cedc05d2a8f38a15f9cc11387a6",
+        "97bacc86a9c4abf5a2d452102dc26546c4c670b9"
+      ],
+      "root_set": "1d402f860f8ecc9d7e63192ccc094fc808acff0f4ed625235ce50924a4960a2d",
+      "selected_bytes": 75497472,
+      "image": {
+        "checkpoint": "3629f4da65c98479f4e2ae5342092a11982359a6426dc320f9361367ffb52c09",
+        "grouped_metadata_records": 4966,
+        "objects": 9080,
+        "packed": true,
+        "payload_bytes": 160013964,
+        "pool": "7813cf7c-502a-4944-a846-c2bd2ef5fa58",
+        "repositories": 2,
+        "root_set": "1d402f860f8ecc9d7e63192ccc094fc808acff0f4ed625235ce50924a4960a2d",
+        "roots": 3
+      },
+      "installed": {
+        "checkpoint": "3629f4da65c98479f4e2ae5342092a11982359a6426dc320f9361367ffb52c09",
+        "grouped_metadata_records": 4966,
+        "installed_pool_format": 2,
+        "objects": 9080,
+        "packed": true,
+        "payload_bytes": 160013964,
+        "pool": "7813cf7c-502a-4944-a846-c2bd2ef5fa58",
+        "repositories": 2,
+        "reused_image_blob_pack": true,
+        "root_set": "1d402f860f8ecc9d7e63192ccc094fc808acff0f4ed625235ce50924a4960a2d",
+        "roots": 3
+      },
+      "independent_deep_checks": true,
+      "exact_materialized_payload": true,
+      "dependents_explicitly_rebound": true,
+      "under_budget_left_no_publication": true,
+      "original_pool_offline": true
+    },
+    "exact_physical_pack_identity_compared": true
+  },
+  "scope": "ABBA on one private Linux host while independent qualification ran; not an isolated saturation benchmark"
+}

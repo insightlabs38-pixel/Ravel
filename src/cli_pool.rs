@@ -65,6 +65,9 @@ pub(super) enum PoolCommand {
         /// Use disjoint metadata groups when the retained history needs them.
         #[arg(long, requires = "packed_live")]
         group_metadata: bool,
+        /// Copy a checked identical compact Blob pack instead of re-encoding it.
+        #[arg(long, requires = "packed_live")]
+        reuse_image_blob_pack: bool,
         /// Independently admit this many decoded bytes before opening the image.
         #[arg(long)]
         byte_budget: Option<u64>,
@@ -137,8 +140,9 @@ pub(super) fn run(cli: &crate::Cli, command: &PoolCommand) -> io::Result<()> {
             expect_checkpoint,
             packed_live,
             group_metadata,
+            reuse_image_blob_pack,
             byte_budget,
-        } => Some(SharedPool::recover_retained_checkpoint_with_options(
+        } => Some(SharedPool::recover_retained_checkpoint_reusing_image_pack(
             path,
             into,
             *expect_checkpoint,
@@ -147,6 +151,7 @@ pub(super) fn run(cli: &crate::Cli, command: &PoolCommand) -> io::Result<()> {
                 group_metadata: *group_metadata,
                 byte_budget: *byte_budget,
             },
+            *reuse_image_blob_pack,
         )?),
         _ => None,
     };
