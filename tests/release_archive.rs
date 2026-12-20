@@ -498,6 +498,49 @@ fn archive_fixture(use_s3: bool, wide: bool, body_bank: bool) {
         .is_err()
     );
     assert_eq!(fs::read_dir(&inspection).unwrap().count(), 1);
+    if !wide {
+        fs::hard_link(archive.join("source.rvp"), inspection.join("source.rvp")).unwrap();
+        let only_source = d.path().join("only-source-restored");
+        let source = |into: &std::path::Path| {
+            call(d.path())
+                .args(["project", "restore-release-source"])
+                .arg(&inspection)
+                .args(["--expect", expected_id, "--packed-source", "--into"])
+                .arg(into)
+                .output()
+                .unwrap()
+        };
+        let nested = inspection.join("must-not-expose");
+        assert!(!source(&nested).status.success());
+        assert!(!nested.exists());
+        let restored = source(&only_source);
+        assert!(restored.status.success(), "{restored:?}");
+        let proof: serde_json::Value = serde_json::from_slice(&restored.stdout).unwrap();
+        let proof = &proof["release_source"];
+        assert_eq!(proof["archive"], expected_id);
+        assert_eq!(proof["source"]["snapshot"], initial.to_string());
+        assert_eq!(
+            proof["source"]["packed_repositories"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(proof["publication_eligible"], false);
+        assert_eq!(proof["artifact_bodies_verified"], false);
+        assert!(!only_source.join(".ravel-project/runtime").exists());
+        assert_eq!(
+            Project::open(&only_source)
+                .unwrap()
+                .snapshot_ref(&branch)
+                .unwrap(),
+            Some(initial)
+        );
+        assert!(
+            verify_static_generation_archive(&inspection, Some(expected_id.parse().unwrap()), None)
+                .is_err()
+        );
+    }
 
     assert_eq!(receipt["snapshot"], initial.to_string());
     assert_eq!(receipt["artifacts"], 1);

@@ -7,8 +7,9 @@ use super::{
 };
 use crate::release_archive::{
     OutputProof, ReleaseArchiveAdmissionReport, ReleaseArchiveReceipt, ReleaseArchiveVerification,
-    ReleaseSourceBudget, ReleaseWireFile, WIRE_MANIFEST, copy_verified_wire_file, open_wire_file,
-    read_wire_manifest, release_wire_admission, release_wire_layout, release_wire_projection,
+    ReleaseSourceBudget, ReleaseSourceRecovery, ReleaseWireFile, WIRE_MANIFEST, WIRE_SOURCE,
+    copy_verified_wire_file, open_wire_file, read_wire_manifest, release_wire_admission,
+    release_wire_layout, release_wire_projection, release_wire_source,
     verify_static_generation_archive_profile,
 };
 use cap_std::{ambient_authority, fs::Dir};
@@ -359,6 +360,38 @@ impl S3Remote {
             uploaded_bytes: uploaded,
             descriptor_new: written == 1,
         })
+    }
+
+    /// Restore the exact native Project without downloading any archived outputs.
+    /// This independently verifies the source seal and config, not the full release.
+    pub fn fetch_release_source(
+        &self,
+        id: ObjectId,
+        into: &Path,
+        source_budget: ReleaseSourceBudget,
+        packed: bool,
+        resume: Option<&Path>,
+    ) -> io::Result<(ReleaseSourceRecovery, Option<ResumePartStats>)> {
+        if !cfg!(any(target_os = "linux", target_os = "macos", windows)) {
+            return Err(invalid(
+                "release source transfer requires atomic new-directory publication",
+            ));
+        }
+        require_new_release_destination(into)?;
+        let descriptor = self.read_release_descriptor(id)?;
+        let (source, layout) = release_wire_source(&descriptor.manifest, id, source_budget)?;
+        let all_parts = checked_parts(&descriptor, &layout)?;
+        let ((_, spec), parts) = layout
+            .iter()
+            .zip(all_parts)
+            .find(|((path, _), _)| path.as_str() == WIRE_SOURCE)
+            .ok_or_else(|| invalid("release source is absent from its exact descriptor"))?;
+        self.admit_release_transfer([spec.bytes])?;
+        let cache = self.release_resume(into, id, resume)?;
+        let body = SegmentReader::new(self, parts, spec.bytes, SegmentOwner::Release)?
+            .with_resume(cache.as_ref());
+        let proof = source.install(body, into, packed)?;
+        Ok((proof, cache.as_ref().map(PartStage::stats)))
     }
 
     /// Restore and verify an entire capsule before making its directory visible.

@@ -489,27 +489,7 @@ pub fn verify_static_generation_archive_profile(
     platform()?;
     let root = fs::canonicalize(path)?;
     if let Some(into) = restore {
-        let leaf = into
-            .file_name()
-            .ok_or_else(|| io::Error::other("restore requires a directory name"))?;
-        let parent = into
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        let dest = fs::canonicalize(parent)?.join(leaf);
-        if dest.starts_with(&root) || root.starts_with(&dest) {
-            return invalid("restored Project must be separate from the release archive");
-        }
-        match fs::symlink_metadata(&dest) {
-            Ok(_) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::AlreadyExists,
-                    "restore destination is occupied",
-                ));
-            }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
-        }
+        require_source_destination(&root, into)?;
     }
     let cap = Dir::open_ambient_dir(&root, ambient_authority())?;
     let (manifest, receipt) = read_archive(&cap, expected, artifact_budget, source_budget)?;
@@ -526,6 +506,82 @@ pub fn verify_static_generation_archive_profile(
         source_budget,
         packed_source,
     )
+}
+
+fn require_source_destination(root: &Path, into: &Path) -> io::Result<()> {
+    let leaf = into
+        .file_name()
+        .ok_or_else(|| io::Error::other("restore requires a directory name"))?;
+    let parent = into
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let dest = fs::canonicalize(parent)?.join(leaf);
+    if dest.starts_with(root) || root.starts_with(&dest) {
+        return invalid("restored Project must be separate from the release archive");
+    }
+    match fs::symlink_metadata(&dest) {
+        Ok(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "restore destination is occupied",
+            ));
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    Ok(())
+}
+
+#[derive(Debug, Serialize)]
+pub struct ReleaseSourceRecovery {
+    pub archive: String,
+    pub source_wire_bytes: u64,
+    pub source: crate::project_exchange::ProjectExchangeReceipt,
+    pub artifact_bodies_verified: bool,
+    pub publication_eligible: bool,
+}
+
+fn release_source_recovery(
+    source: impl Read,
+    manifest: &Archive,
+    receipt: &ReleaseArchiveReceipt,
+    into: &Path,
+    admission: ReleaseSourceBudget,
+    packed: bool,
+) -> io::Result<ReleaseSourceRecovery> {
+    let restored =
+        restore_verified_release_source_body(source, manifest, receipt, into, admission, packed)?;
+    Ok(ReleaseSourceRecovery {
+        archive: receipt.id.clone(),
+        source_wire_bytes: manifest.source_bytes,
+        source: restored,
+        artifact_bodies_verified: false,
+        publication_eligible: false,
+    })
+}
+
+/// Restore only the independently pinned source. Output files are neither
+/// required nor read, and the resulting Project has no runtime authority.
+pub fn restore_release_source(
+    path: &Path,
+    expected: ObjectId,
+    into: &Path,
+    admission: ReleaseSourceBudget,
+    packed: bool,
+) -> io::Result<ReleaseSourceRecovery> {
+    platform()?;
+    let root = fs::canonicalize(path)?;
+    require_source_destination(&root, into)?;
+    let cap = Dir::open_ambient_dir(&root, ambient_authority())?;
+    let (manifest, receipt) = read_archive_manifest_bounded(
+        &cap,
+        Some(expected),
+        Some(u64::MAX),
+        admission.wire_limit(),
+    )?;
+    let stream = open_sealed_source(&cap, manifest.source_bytes)?;
+    release_source_recovery(stream, &manifest, &receipt, into, admission, packed)
 }
 
 /// A bounded manifest-only admission estimate. Neither the source archive
@@ -664,7 +720,6 @@ fn verify_archive_source(
     source_budget: ReleaseSourceBudget,
     packed_source: bool,
 ) -> io::Result<ReleaseArchiveReceipt> {
-    let reference = "main".parse().map_err(io::Error::other)?;
     let ephemeral = if restore.is_none() {
         Some(
             tempfile::Builder::new()
@@ -678,10 +733,39 @@ fn verify_archive_source(
     let destination = restore
         .or(destination.as_deref())
         .ok_or_else(|| io::Error::other("missing private release verification directory"))?;
+    let source = open_sealed_source(cap, manifest.source_bytes)?;
+    let restored = restore_verified_release_source_body(
+        source,
+        manifest,
+        &receipt,
+        destination,
+        source_budget,
+        packed_source,
+    )?;
+    receipt.packed_source_repositories = restored.packed_repositories;
+    if let Some(scratch) = ephemeral {
+        scratch.close()?;
+    }
+    Ok(receipt)
+}
+
+fn open_sealed_source(cap: &Dir, expected_len: u64) -> io::Result<fs::File> {
     let source = ordinary_file(cap, SOURCE)?;
-    if source.metadata()?.len() != manifest.source_bytes {
+    if source.metadata()?.len() != expected_len {
         return invalid("release archive source file length differs");
     }
+    Ok(source)
+}
+
+fn restore_verified_release_source_body(
+    source: impl Read,
+    manifest: &Archive,
+    receipt: &ReleaseArchiveReceipt,
+    destination: &Path,
+    source_budget: ReleaseSourceBudget,
+    packed_source: bool,
+) -> io::Result<crate::project_exchange::ProjectExchangeReceipt> {
+    let reference = "main".parse().map_err(io::Error::other)?;
     let mut source = SealedReleaseSource {
         reader: source,
         remaining: manifest.source_bytes,
@@ -690,7 +774,7 @@ fn verify_archive_source(
     };
     let id = receipt.snapshot.parse().map_err(io::Error::other)?;
     let config = manifest.evidence.config.parse().map_err(io::Error::other)?;
-    let restored = restore_verified_snapshot_input(
+    restore_verified_snapshot_input(
         &mut source,
         destination,
         &reference,
@@ -719,12 +803,7 @@ fn verify_archive_source(
             }
             invalid("release archive does not retain the recorded pipeline configuration")
         },
-    )?;
-    receipt.packed_source_repositories = restored.packed_repositories;
-    if let Some(scratch) = ephemeral {
-        scratch.close()?;
-    }
-    Ok(receipt)
+    )
 }
 
 fn source_hasher() -> blake3::Hasher {
@@ -949,6 +1028,35 @@ fn invalid<T>(message: &str) -> io::Result<T> {
 pub(crate) const WIRE_MANIFEST: &str = MANIFEST;
 
 #[cfg(feature = "s3")]
+pub(crate) const WIRE_SOURCE: &str = SOURCE;
+
+#[cfg(feature = "s3")]
+pub(crate) struct SealedReleaseSourcePlan {
+    manifest: Archive,
+    receipt: ReleaseArchiveReceipt,
+    admission: ReleaseSourceBudget,
+}
+
+#[cfg(feature = "s3")]
+impl SealedReleaseSourcePlan {
+    pub(crate) fn install(
+        self,
+        source: impl Read,
+        into: &Path,
+        packed: bool,
+    ) -> io::Result<ReleaseSourceRecovery> {
+        release_source_recovery(
+            source,
+            &self.manifest,
+            &self.receipt,
+            into,
+            self.admission,
+            packed,
+        )
+    }
+}
+
+#[cfg(feature = "s3")]
 pub(crate) struct ReleaseWireFile {
     pub(crate) bytes: u64,
     pub(crate) executable: bool,
@@ -1055,6 +1163,29 @@ pub(crate) fn release_wire_admission(
     let layout = wire_layout_for(&decoded)?;
     Ok((
         release_admission_report(&decoded, receipt, logical, true),
+        layout,
+    ))
+}
+
+#[cfg(feature = "s3")]
+pub(crate) fn release_wire_source(
+    manifest: &str,
+    expected: ObjectId,
+    source_budget: ReleaseSourceBudget,
+) -> io::Result<(SealedReleaseSourcePlan, BTreeMap<String, ReleaseWireFile>)> {
+    let (decoded, receipt, _) = read_wire_archive(
+        manifest,
+        expected,
+        Some(u64::MAX),
+        source_budget.wire_limit(),
+    )?;
+    let layout = wire_layout_for(&decoded)?;
+    Ok((
+        SealedReleaseSourcePlan {
+            manifest: decoded,
+            receipt,
+            admission: source_budget,
+        },
         layout,
     ))
 }

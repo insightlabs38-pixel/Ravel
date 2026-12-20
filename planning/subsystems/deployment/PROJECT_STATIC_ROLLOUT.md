@@ -128,6 +128,14 @@ and flags when the default budgets need explicit overrides. It works from
 the manifest alone, but does not verify payloads, estimate decoded source
 objects, or authorize publication. [Real admission receipt](../../research/deployment/RELEASE_ADMISSION_RAVEL_QOI.json).
 
+When only source is needed, `ravel project restore-release-source ARCHIVE
+--expect ARCHIVE_ID --into NEW_PROJECT` requires the exact manifest and
+sealed source file, but not the output bodies. It independently verifies the
+source hash, Snapshot, recorded pipeline configuration and every retained
+native object before exposing the Project. Add `--packed-source` to write
+fresh independent packed pools. This is source recovery, not full release
+verification or rollout approval.
+
 Full source recovery reads the encoded capsule once and stages a single
 native Project beside the destination. The encoded seal, original Project
 and Snapshot, configuration, and every native object's identity are checked

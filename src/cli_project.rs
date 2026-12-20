@@ -317,6 +317,18 @@ pub(super) enum ProjectCommand {
         #[arg(long)]
         expect: Option<ObjectId>,
     },
+    /// Recover pinned native source without requiring or verifying archived outputs.
+    RestoreReleaseSource {
+        archive: PathBuf,
+        #[arg(long)]
+        expect: ObjectId,
+        #[arg(long)]
+        into: PathBuf,
+        #[arg(long)]
+        packed_source: bool,
+        #[command(flatten)]
+        source_admission: ReleaseSourceAdmission,
+    },
     /// Verify a static release archive offline and optionally restore only its native source.
     VerifyReleaseArchive {
         archive: PathBuf,
@@ -803,6 +815,30 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
             "Manifest only. No payload, decoded source size, or source object count was verified."
         );
     }
+    if let ProjectCommand::RestoreReleaseSource {
+        archive,
+        expect,
+        into,
+        packed_source,
+        source_admission,
+    } = command
+    {
+        let proof = ravel::release_archive::restore_release_source(
+            archive,
+            *expect,
+            into,
+            (*source_admission).into(),
+            *packed_source,
+        )?;
+        if cli.json {
+            return writeln!(out, "{}", json!({"schema":1,"release_source":proof}));
+        }
+        return writeln!(
+            out,
+            "Restored exact source Snapshot {}. Archived outputs were not verified.",
+            proof.source.snapshot
+        );
+    }
     if let ProjectCommand::VerifyReleaseArchive {
         archive,
         expect,
@@ -1109,6 +1145,7 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
         | ProjectCommand::Archive(ArchiveCommand::VerifyBundle { .. })
         | ProjectCommand::VerifyReleaseArchive { .. }
         | ProjectCommand::InspectReleaseArchive { .. }
+        | ProjectCommand::RestoreReleaseSource { .. }
         | ProjectCommand::ExportReleaseOutputs(ProjectExportReleaseOutputsArgs { .. })
         | ProjectCommand::PreviewReleaseArchive(ProjectPreviewReleaseArchiveArgs { .. })
         | ProjectCommand::ArtifactLineage { .. } => Err(invalid("expected an existing Project")),

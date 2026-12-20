@@ -801,6 +801,23 @@ enum S3Command {
         #[arg(long)]
         packed_source: bool,
     },
+    /// Restore only the native Project source of an exact release, without fetching outputs.
+    ReleaseFetchSource {
+        id: ObjectId,
+        #[arg(long)]
+        into: PathBuf,
+        /// Restore native source using independent packed repositories.
+        #[arg(long)]
+        packed_source: bool,
+        #[arg(long)]
+        resume_dir: Option<PathBuf>,
+        #[arg(long, requires = "resume_dir")]
+        resume_byte_budget: Option<u64>,
+        #[arg(long)]
+        transfer_byte_budget: Option<u64>,
+        #[command(flatten)]
+        source_admission: crate::cli_project::ReleaseSourceAdmission,
+    },
     /// Recover exact selected release outputs without downloading their source capsule.
     ReleaseFetchOutputs {
         id: ObjectId,
@@ -1174,6 +1191,9 @@ fn s3(cli: &crate::Cli, args: &S3Args) -> io::Result<serde_json::Value> {
         | S3Command::ReleaseFetch {
             resume_byte_budget, ..
         }
+        | S3Command::ReleaseFetchSource {
+            resume_byte_budget, ..
+        }
         | S3Command::ReleaseFetchOutputs {
             resume_byte_budget, ..
         }
@@ -1204,6 +1224,10 @@ fn s3(cli: &crate::Cli, args: &S3Args) -> io::Result<serde_json::Value> {
             ..
         }
         | S3Command::ReleaseFetch {
+            transfer_byte_budget,
+            ..
+        }
+        | S3Command::ReleaseFetchSource {
             transfer_byte_budget,
             ..
         }
@@ -1263,6 +1287,27 @@ fn s3(cli: &crate::Cli, args: &S3Args) -> io::Result<serde_json::Value> {
                 json!({"schema":1,"release_archive":receipt,"resume_parts":stats})
             } else {
                 json!({"schema":1,"release_archive":receipt})
+            }
+        }
+        S3Command::ReleaseFetchSource {
+            id,
+            into,
+            packed_source,
+            resume_dir,
+            source_admission,
+            ..
+        } => {
+            let (proof, stats) = remote.fetch_release_source(
+                *id,
+                into,
+                (*source_admission).into(),
+                *packed_source,
+                resume_dir.as_deref(),
+            )?;
+            if let Some(stats) = stats {
+                json!({"schema":1,"release_source":proof,"resume_parts":stats})
+            } else {
+                json!({"schema":1,"release_source":proof})
             }
         }
         S3Command::ReleaseFetchOutputs {

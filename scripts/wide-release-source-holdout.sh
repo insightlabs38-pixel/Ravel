@@ -105,6 +105,7 @@ rm -rf -- "$d/app-offline" "$d/companion-offline" "$d/project-offline"
 s3=false
 remote_admission=null
 packed_remote_source=false
+source_only_receipt=null
 if [[ "${RAVEL_WIDE_RELEASE_S3:-0}" == 1 ]]; then
     case "${RAVEL_S3_TEST_ENDPOINT:?}" in
         http://127.0.0.1:*|http://localhost:*) ;;
@@ -146,6 +147,45 @@ if [[ "${RAVEL_WIDE_RELEASE_S3:-0}" == 1 ]]; then
         --source-wire-budget "$wire" --source-byte-budget "$budget" --transfer-byte-budget "$selected_bytes" >"$d/transport-fetch-denied"
     test ! -e "$d/transport-remote-refused"
     remote_admission=$(jq -c .release_admission "$d/remote-admission.json")
+    if [[ "${RAVEL_S3_SOURCE_ONLY_VERIFICATION:-0}" == 1 ]]; then
+        # Only this isolated loopback fixture is allowed to remove the one output part.
+        output_key="$RAVEL_S3_TEST_ENDPOINT/$RAVEL_S3_TEST_BUCKET/wide-release-history/project-object-parts/v1/$body"
+        signed() { curl -fsS --max-time 30 --aws-sigv4 'aws:amz:us-east-1:s3' \
+            --user "$AWS_ACCESS_KEY_ID:$AWS_SECRET_ACCESS_KEY" "$@"; }
+        signed -X DELETE "$output_key" >/dev/null
+        if remote release-fetch "$archive" --into "$d/no-output-full" --source-wire-budget "$wire" \
+            --source-byte-budget "$budget" --transfer-byte-budget "$payload" >"$d/no-output-full.log" 2>&1; then
+            echo "A complete release unexpectedly verified without its output" >&2; exit 1
+        fi
+        test ! -e "$d/no-output-full"
+        deny 'release transfer.*byte budget' remote release-fetch-source "$archive" --into "$d/source-narrow" \
+            --source-wire-budget "$wire" --source-byte-budget "$budget" --transfer-byte-budget "$((wire - 1))" >/dev/null
+        test ! -e "$d/source-narrow"
+        for mode in first retry; do
+            remote release-fetch-source "$archive" --into "$d/source-$mode" --packed-source \
+                --source-wire-budget "$wire" --source-byte-budget "$budget" --transfer-byte-budget "$wire" \
+                --resume-dir "$d/source-resume" >"$d/source-$mode.json"
+            test ! -e "$d/source-$mode/.ravel-project/runtime"
+            test ! -e "$d/source-$mode/source.rvp"
+        done
+        jq -e --arg id "$archive" --arg snap "$snapshot" --argjson wire "$wire" \
+            '.release_source | .archive == $id and .source.snapshot == $snap and .source_wire_bytes == $wire
+            and (.source.packed_repositories | length) == 2 and (.artifact_bodies_verified | not)
+            and (.publication_eligible | not)' "$d/source-first.json" >/dev/null
+        jq -e '.resume_parts | .fetched_parts > 0 and .reused_parts == 0' "$d/source-first.json" >/dev/null
+        jq -e '.resume_parts | .fetched_parts == 0 and .reused_parts > 0' "$d/source-retry.json" >/dev/null
+        r source-first project doctor "$snapshot" --deep >/dev/null
+        repo=''
+        for item in "$d/source-first/.ravel-project/repositories"/*; do
+            if "$bin" --json --at "$item" show "$old_commit" >/dev/null 2>&1; then repo=$item; break; fi
+        done
+        test -n "$repo"
+        "$bin" --at "$repo" materialize "$old_commit" --path old-input.bin --into "$d/source-history" >/dev/null
+        test "$(sha256sum "$d/source-history/old-input.bin" |cut -d' ' -f1)" = "$payload_hash"
+        source_only_receipt=$(jq -cn --slurpfile first "$d/source-first.json" --slurpfile retry "$d/source-retry.json" \
+            '{full_fetch_refused_missing_output:true,exact_history:true,initial:$first[0],retry:$retry[0]}')
+        signed -X PUT --data-binary @"$d/archive-offline/blobs/$body" "$output_key" >/dev/null
+    fi
     deny 'wire byte budget' remote release-fetch "$archive" --into "$d/wire-remote-refused" \
         --source-wire-budget 1 --source-byte-budget "$budget" >"$d/remote-wire-denied"
     test ! -e "$d/wire-remote-refused"
@@ -225,10 +265,10 @@ fi
 jq -cn --arg a "$app_pin" --arg b "$companion_pin" --arg id "$archive" \
     --arg run "$run" --arg snapshot "$snapshot" --arg old "$old_snapshot" \
     --arg payload_hash "$payload_hash" --argjson size "$size" --argjson wire "$wire" --argjson source_objects "$source_objects" --argjson s3 "$s3" \
-    --argjson packed "$packed_details" --argjson rebuilt "$packed_rebuild" --argjson admission "$admission" --argjson remote "$remote_admission" --argjson remote_packed "$packed_remote_source" \
+    --argjson packed "$packed_details" --argjson rebuilt "$packed_rebuild" --argjson admission "$admission" --argjson remote "$remote_admission" --argjson remote_packed "$packed_remote_source" --argjson source_only "$source_only_receipt" \
     '{git_sources:[$a,$b],release:$id,run:$run,snapshot:$snapshot,old_snapshot:$old,
       retained_blob_bytes:$size,retained_sha256:$payload_hash,sealed_source_wire_bytes:$wire,
       admitted_source_objects:(if $source_objects == 0 then null else $source_objects end),
       checked_independent_object_budget:($source_objects > 0),
       budgets_independent:true,offline_exact_restore:true,history_materialization_exact:true,
-      active_checkout_excludes_old_blob:true,actual_s3_transfer:$s3,packed_source_repositories:$packed,packed_rebuild_matches:$rebuilt,manifest_admission:$admission,remote_release_admission:$remote,wire_verified_with_packed_source:$remote_packed}'
+      active_checkout_excludes_old_blob:true,actual_s3_transfer:$s3,packed_source_repositories:$packed,packed_rebuild_matches:$rebuilt,manifest_admission:$admission,remote_release_admission:$remote,wire_verified_with_packed_source:$remote_packed,source_only_recovery:$source_only}'

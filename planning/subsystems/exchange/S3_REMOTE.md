@@ -883,6 +883,21 @@ matched the original archive byte-for-byte and verified the historical
 72 MiB source file offline. Geometry beyond 2 GiB was checked without
 transferring a multi-gigabyte release.
 
+### Restore source independently of release outputs
+
+`remote s3 release-fetch-source EXACT_ID --into NEW_PROJECT --packed-source`
+streams only the sealed source into a fresh Project. It verifies the source
+seal, native closure and recorded pipeline before publication, without
+creating a local release archive or retrieving artifact bodies. It does not
+validate the full release or grant deployment authority. Omit `--packed-source`
+for ordinary storage. Source and transfer admissions still apply; an optional
+private resume directory can reuse previously checked source parts.
+
+On the [RustFS source-only holdout](../../research/deployment/S3_RELEASE_SOURCE_ONLY_RUSTFS.json)
+the full fetch refused a missing output while source-only recovery verified
+both owners and the retained 72 MiB input exactly. The first receive fetched
+two source parts; its retry reused both and did not fetch a body part.
+
 ### Size the verified retry cache for large restores
 
 Set `--resume-byte-budget BYTES` alongside `--resume-dir` on resumable
