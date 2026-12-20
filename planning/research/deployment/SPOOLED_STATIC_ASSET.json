@@ -1,0 +1,9 @@
+{
+    "artifact": "22b3a7c6fe3201f929ad43934b232223438b2c42c0c3208588fc8a3969d1b44c",
+    "asset_bytes": 26814736,
+    "exact_sample_sha256": "9e9f0c4218459bc27ad81daf966fccbb84f21f3713e062ff6a906f71167963a2",
+    "logical_bytes": 53629472,
+    "resident_bytes_at_listener_ready": 26841088,
+    "unbudgeted_refused": true,
+    "under_budget_refused": true
+}

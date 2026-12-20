@@ -56,9 +56,11 @@ fn archive_fixture(use_s3: bool) {
             let body = if let Some(bytes) = &payload {
                 fs::write(dir.join("large-source"), bytes).unwrap();
                 paths.push("large-source".parse().unwrap());
-                "cat app/text lib/text > index.html && tail -c 137 app/large-source > first.bin && cp first.bin same.bin && chmod 755 same.bin && touch empty"
+                format!(
+                    "cat app/text lib/text > index.html && tail -c {OUTPUT_BYTES} app/large-source > first.bin && cp first.bin same.bin && chmod 755 same.bin && touch empty"
+                )
             } else {
-                "cat app/text lib/text > index.html"
+                "cat app/text lib/text > index.html".to_owned()
             };
             let outputs = if use_s3 {
                 "'index.html','first.bin','same.bin','empty'"

@@ -136,3 +136,23 @@ a ref. Its Runtime is disposable on normal exit; use `--evidence NEW_DIR`
 for an independent retained preview ledger or `--requests N` for a finite
 rehearsal. Abrupt process exits can leave private scratch. Leave public or
 protected promotion to the separate exact fresh validation workflow.
+
+### Bounded standalone previews of larger artifacts
+
+`ravel pipeline preview ARTIFACT --spool-budget BYTES` checks the logical
+size of the entire artifact before opening its payloads, then verifies them
+into one private temporary file. It serves exact ranges from that spool;
+duplicate paths share the same physical bytes and keep independent logical
+charges. GET streams and HEAD returns the exact length without reading a
+body. Local Host validation is identical to the in-memory preview.
+This explicit mode does not raise the default runtime or release archive
+budget, publish a rollout, or serve from mutable original output paths.
+
+The real holdout used a 26,814,736-byte Ravel executable as inert
+payload at two paths (53,629,472 declared bytes). Default preview and a
+budget one byte too small both refused. With the exact budget, GET
+returned independently matched bytes and HEAD reported the exact length.
+Linux reported 26,841,088 resident bytes when the listener was ready;
+that is an observation at readiness, not a peak memory result.
+[Receipt](../../research/deployment/SPOOLED_STATIC_ASSET.json)
+and [reproducer](../../../scripts/spooled-preview-holdout.py).

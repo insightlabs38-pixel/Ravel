@@ -14,6 +14,9 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
+mod spool;
+pub use spool::SpooledStaticSite;
+
 pub(crate) const MAX_SITE: u64 = 32 << 20;
 const MAX_REQUEST: usize = 8192;
 const SHARE_STATIC_BODY: u64 = 64 << 10;
@@ -159,84 +162,99 @@ impl StaticSite {
     }
 
     pub fn serve(&self, listener: TcpListener, limit: Option<usize>) -> io::Result<()> {
-        if !listener.local_addr()?.ip().is_loopback() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "listener must be loopback",
-            ));
-        }
-        if limit == Some(0) {
-            return Ok(());
-        }
-        let mut served = 0;
-        for connection in listener.incoming() {
-            match connection {
-                Ok(mut stream) => {
-                    let _ = self.respond(&mut stream);
-                    served += 1;
-                }
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(e) => return Err(e),
-            }
-            if limit.is_some_and(|max| served >= max) {
-                break;
-            }
-        }
-        Ok(())
+        serve_connections(listener, limit, |stream| self.respond(stream))
     }
 
     pub(crate) fn respond(&self, stream: &mut TcpStream) -> io::Result<()> {
-        stream.set_write_timeout(Some(Duration::from_secs(2)))?;
-        let deadline = Instant::now() + Duration::from_secs(2);
         let mut raw = [0; MAX_REQUEST];
-        let (len, total) = match read_header(&mut raw, |chunk| {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return Err(io::ErrorKind::TimedOut.into());
-            }
-            stream.set_read_timeout(Some(remaining))?;
-            stream.read(chunk)
-        })? {
-            Header::Complete(len, total) => (len, total),
-            Header::Closed => return Ok(()),
-            Header::Limit => {
-                return reply(
-                    stream,
-                    431,
-                    "Request Header Fields Too Large",
-                    "text/plain",
-                    b"request too long\n",
-                    false,
-                );
-            }
+        let Some((url, head)) = read_request(stream, &mut raw)? else {
+            return Ok(());
         };
-        let parsed = parse_read_headers(&raw[..len], stream.local_addr()?.port());
-        let Some((method, url)) = parsed.filter(|_| len == total) else {
-            return reply(
-                stream,
-                400,
-                "Bad Request",
-                "text/plain",
-                b"bad request\n",
-                false,
-            );
-        };
-        let head = method == "HEAD";
-        if method != "GET" && !head {
-            return reply(
-                stream,
-                405,
-                "Method Not Allowed",
-                "text/plain",
-                b"only GET and HEAD\n",
-                false,
-            );
-        }
         match self.response_body(url) {
             Some((bytes, content_type)) => reply(stream, 200, "OK", content_type, bytes, head),
             None => reply(stream, 404, "Not Found", "text/plain", b"not found\n", head),
         }
     }
+}
+
+fn serve_connections(
+    listener: TcpListener,
+    limit: Option<usize>,
+    mut respond: impl FnMut(&mut TcpStream) -> io::Result<()>,
+) -> io::Result<()> {
+    if !listener.local_addr()?.ip().is_loopback() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "listener must be loopback",
+        ));
+    }
+    let mut served = 0;
+    while limit.is_none_or(|max| served < max) {
+        match listener.accept() {
+            Ok((mut stream, _)) => {
+                let _ = respond(&mut stream);
+                served += 1;
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
+fn read_request<'a>(
+    stream: &mut TcpStream,
+    raw: &'a mut [u8; MAX_REQUEST],
+) -> io::Result<Option<(&'a str, bool)>> {
+    stream.set_write_timeout(Some(Duration::from_secs(2)))?;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let (len, total) = match read_header(raw, |chunk| {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        stream.set_read_timeout(Some(remaining))?;
+        stream.read(chunk)
+    })? {
+        Header::Complete(len, total) => (len, total),
+        Header::Closed => return Ok(None),
+        Header::Limit => {
+            reply(
+                stream,
+                431,
+                "Request Header Fields Too Large",
+                "text/plain",
+                b"request too long\n",
+                false,
+            )?;
+            return Ok(None);
+        }
+    };
+    let parsed = parse_read_headers(&raw[..len], stream.local_addr()?.port());
+    let Some((method, url)) = parsed.filter(|_| len == total) else {
+        reply(
+            stream,
+            400,
+            "Bad Request",
+            "text/plain",
+            b"bad request\n",
+            false,
+        )?;
+        return Ok(None);
+    };
+    let head = method == "HEAD";
+    if method != "GET" && !head {
+        reply(
+            stream,
+            405,
+            "Method Not Allowed",
+            "text/plain",
+            b"only GET and HEAD\n",
+            false,
+        )?;
+        return Ok(None);
+    }
+    Ok(Some((url, head)))
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -406,16 +424,25 @@ fn reply(
     data: &[u8],
     head: bool,
 ) -> io::Result<()> {
-    write!(
-        stream,
-        "HTTP/1.1 {code} {label}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
-        data.len()
-    )?;
+    reply_header(stream, code, label, kind, data.len() as u64)?;
     if !head {
         stream.write_all(data)?;
     }
     stream.flush()
 }
+fn reply_header(
+    stream: &mut TcpStream,
+    code: u16,
+    label: &str,
+    kind: &str,
+    bytes: u64,
+) -> io::Result<()> {
+    write!(
+        stream,
+        "HTTP/1.1 {code} {label}\r\nContent-Type: {kind}\r\nContent-Length: {bytes}\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
+    )
+}
+
 fn mime(path: &str) -> &'static str {
     match path.rsplit_once('.').map(|(_, suffix)| suffix) {
         Some("html") => "text/html; charset=utf-8",

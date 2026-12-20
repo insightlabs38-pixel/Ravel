@@ -206,6 +206,9 @@ pub(super) enum PipelineCommand {
         project: bool,
         #[arg(long)]
         requests: Option<usize>,
+        /// Verify large assets into private scratch and stream them, within this byte budget.
+        #[arg(long)]
+        spool_budget: Option<u64>,
     },
     /// Mark a stopped runner interrupted; does not replay commands.
     Recover {
@@ -1054,12 +1057,20 @@ pub(super) fn run(cli: &crate::Cli, c: &PipelineCommand) -> io::Result<()> {
             port,
             project,
             requests,
+            spool_budget,
         } => {
             let context = Source::context(cli, *project)?;
-            let site = ravel::preview::StaticSite::load(
-                &RunStore::open(&context.metadata(), false)?,
-                *id,
-            )?;
+            let store = RunStore::open(&context.metadata(), false)?;
+            let serve: Box<dyn FnOnce(std::net::TcpListener) -> io::Result<()>> =
+                if let Some(bytes) = spool_budget {
+                    let mut site = ravel::preview::SpooledStaticSite::load(&store, *id, *bytes)?;
+                    let limit = *requests;
+                    Box::new(move |listener| site.serve(listener, limit))
+                } else {
+                    let site = ravel::preview::StaticSite::load(&store, *id)?;
+                    let limit = *requests;
+                    Box::new(move |listener| site.serve(listener, limit))
+                };
             let listener = ravel::preview::StaticSite::listen(std::net::SocketAddr::from((
                 [127, 0, 0, 1],
                 *port,
@@ -1077,7 +1088,7 @@ pub(super) fn run(cli: &crate::Cli, c: &PipelineCommand) -> io::Result<()> {
                 }
                 out.flush()?;
             }
-            site.serve(listener, *requests)
+            serve(listener)
         }
         PipelineCommand::Recover { id, project } => {
             #[cfg(unix)]
