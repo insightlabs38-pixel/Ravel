@@ -77,7 +77,7 @@ pub(super) enum PoolCommand {
         #[arg(long)]
         expect_plan: Option<ravel::object::ObjectId>,
     },
-    /// Retire one wholly unretained pack against an independent backup (Unix).
+    /// Retire a guarded pack against an independent backup and optional survivor subset (Unix).
     #[cfg(unix)]
     ReleaseUnseenPack {
         path: PathBuf,
@@ -89,6 +89,9 @@ pub(super) enum PoolCommand {
         pack: ravel::object::ObjectId,
         #[arg(long)]
         backup: PathBuf,
+        /// Explicit backup-compatible subset that should stay in the live pool.
+        #[arg(long)]
+        survivor_pack: Option<PathBuf>,
         /// Authorize this exact release; omit to preview without changing storage.
         #[arg(long)]
         expect_plan: Option<ravel::object::ObjectId>,
@@ -385,15 +388,17 @@ pub(super) fn run(cli: &crate::Cli, command: &PoolCommand) -> io::Result<()> {
         expect_root_set,
         pack,
         backup,
+        survivor_pack,
         expect_plan,
     } = command
     {
-        let receipt = SharedPool::release_unseen_pack(
+        let receipt = SharedPool::release_unseen_pack_with_survivors(
             path,
             *expect_pool,
             *expect_root_set,
             *pack,
             backup,
+            survivor_pack.as_deref(),
             *expect_plan,
         )?;
         let mut out = io::stdout().lock();

@@ -435,6 +435,28 @@ impl SharedPool {
         backup: &Path,
         expect_plan: Option<ObjectId>,
     ) -> io::Result<UnseenPackRelease> {
+        Self::release_unseen_pack_with_survivors(
+            path,
+            expected_pool,
+            expected_roots,
+            pack,
+            backup,
+            None,
+            expect_plan,
+        )
+    }
+
+    /// Keep only a separately verified, explicitly named survivor subset.
+    #[cfg(unix)]
+    pub fn release_unseen_pack_with_survivors(
+        path: &Path,
+        expected_pool: Uuid,
+        expected_roots: ObjectId,
+        pack: ObjectId,
+        backup: &Path,
+        survivors: Option<&Path>,
+        expect_plan: Option<ObjectId>,
+    ) -> io::Result<UnseenPackRelease> {
         let lease = maintenance::exclusive(path, expected_pool)?;
         let pool = Self::open_with_lease(path, Some(lease.clone()))?;
         if pool.id != expected_pool || !pool.is_maintenance_owner() {
@@ -446,6 +468,9 @@ impl SharedPool {
         }
         let physical = same_file::Handle::from_file(root.try_clone()?.into_std_file())?;
         let backup = loose_quarantine::independent_path(&pool, backup)?;
+        let survivors = survivors
+            .map(|path| loose_quarantine::independent_path(&pool, path))
+            .transpose()?;
         let verify_roots = |ids: &[ObjectId]| {
             if !lease.covers(&pool.root)? {
                 return Err(invalid("guarded pool moved during packed release"));
@@ -485,6 +510,7 @@ impl SharedPool {
                 expected: expect_plan,
             },
             &backup,
+            survivors.as_deref(),
             verify_roots,
         )
     }

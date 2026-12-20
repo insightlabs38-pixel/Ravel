@@ -1,0 +1,24 @@
+{
+  "source_git": {
+    "ravel": "9783725750e4cd01ec65b090b9398d1b580dcafb152cf6fec1b7183ba699beb3",
+    "qoi": "ffb2d2cb74a1de60819b21b939f7209aa53e91c1"
+  },
+  "snapshot": "cf91917df048e1398b8bab3452ef966e56e85bcb96ea00976ecc779e1f2a4378",
+  "live_pack_allocated_before": 1286144,
+  "live_pack_allocated_after": 16384,
+  "independent_backup_verified": true,
+  "old_readers_verified": true,
+  "staged_blob_refused": true,
+  "offline_snapshot_verified": true,
+  "release": {
+    "bytes": 1283832,
+    "live_name_removed": true,
+    "pack": "3bbef8277eef378580312edb834c28f91e1b70cf38d3e35f5e4c92968595ecc0",
+    "plan": "4aecdb96010e5ad7e4d81c56bf45b79f5bc73922a5ca4a8ec801ce6c697d53e6",
+    "records": 205,
+    "registered_before": true,
+    "released": true,
+    "survivor_pack": "4b7d30e3f0b8ccec71f59324a382ace19e87e7ac39d80d12adff1114f16fe2e6",
+    "survivor_records": 4
+  }
+}

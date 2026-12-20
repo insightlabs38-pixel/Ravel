@@ -581,7 +581,7 @@ through local unlink. SQLite commits the route retirement and recovery
 intent together, before unlinking the exact old packed name. A
 reappearing pack is not removed by its previous release plan. Reattach
 the external pack to recover its contents; the operation never deletes
-that backup. This does not compact mixed packs or authorize Runtime GC.
+that backup. Neither this operation nor its survivor mode authorizes Runtime GC.
 
 The [Ravel + QOI holdout](../../research/storage/GUARDED_UNSEEN_PACK_RAVEL_QOI.json)
 retired a 201-record pack (1,273,856 allocated bytes in the pool) after
@@ -591,3 +591,28 @@ all 201 records, the previous reader still verified retained roots, and
 the Project restored offline. Four process interruption sites, a
 duplicate pack, and an unrelated catalog route are covered by native tests. Reproduce with
 `RAVEL_TEST_RELEASE_UNSEEN_PACK=1`.
+
+### Rewrite a mixed pack with an explicit survivor subset
+
+Supply `--survivor-pack PATH` to the same release operation to keep a
+nonempty proper subset of the old pack's verified Blobs. Build the subset
+with `pack create --compact` and explicitly selected content IDs. The
+full external backup remains mandatory. The plan pins both physical
+identities. Nothing selects unrooted objects automatically: an omitted
+Blob that belongs to any enrolled root causes refusal. Overlap with a
+third registered pack still refuses this narrowly scoped operation.
+
+The replacement is installed from the verified file handle before its
+routes change. One catalog transaction moves every surviving legacy and
+active route, removes only the omitted routes, and records the release.
+A crash after replacement attachment can resume without removing the
+old route or reinstalling the survivor. Later cuts preserve exact roots
+and the independent full backup. Ordinary packs are not rewritten
+implicitly.
+
+On the [real Ravel + QOI holdout](../../research/storage/GUARDED_MIXED_PACK_RAVEL_QOI.json),
+the live pack fell from 1,286,144 to 16,384 allocated bytes, preserving
+four retained records and retaining the 205-record independent backup.
+The staged-data control refused removal; the old reader and an offline
+Project Snapshot verified. This compares live pool footprint, not total
+capacity including the separate backup. Native tests cover five cuts.
