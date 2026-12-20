@@ -123,6 +123,28 @@ pub(super) enum ProjectCommand {
         #[arg(long)]
         restore_project: Option<PathBuf>,
     },
+    /// Build and serve a private preview of an exact prepared proposal.
+    #[cfg(unix)]
+    PreviewProposal {
+        operation: uuid::Uuid,
+        #[arg(long)]
+        pipeline: ravel::path::RepoPath,
+        #[arg(long)]
+        component: String,
+        #[arg(long)]
+        task: String,
+        #[arg(long, conflicts_with = "docker", required_unless_present = "docker")]
+        trusted_host: bool,
+        #[arg(long)]
+        docker: bool,
+        #[arg(long, default_value_t = 0)]
+        port: u16,
+        #[arg(long)]
+        requests: Option<usize>,
+        /// Keep the non-authoritative preview ledger in a new independent directory.
+        #[arg(long)]
+        evidence: Option<PathBuf>,
+    },
     /// Verify one published Snapshot ancestry, its bindings and exact native retention.
     Doctor {
         snapshot: Option<ravel::snapshots::SnapshotSelector>,
@@ -610,6 +632,45 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
                     into.display()
                 )
             }
+        }
+        #[cfg(unix)]
+        ProjectCommand::PreviewProposal {
+            operation,
+            pipeline,
+            component,
+            task,
+            trusted_host: _,
+            docker,
+            port,
+            requests,
+            evidence,
+        } => {
+            drop(out);
+            project.preview_proposal(
+                ravel::project_preview::ProposalPreview {
+                    operation: *operation,
+                    path: pipeline,
+                    component,
+                    task,
+                    docker: *docker,
+                    port: *port,
+                    requests: *requests,
+                    evidence: evidence.as_deref(),
+                },
+                |ready| {
+                    let mut out = io::stdout().lock();
+                    if cli.json {
+                        writeln!(out, "{}", json!({"schema":1,"proposal_preview":ready}))?;
+                    } else {
+                        writeln!(
+                            out,
+                            "Preview of unpublished Snapshot {} at {}. No refs changed.",
+                            ready.snapshot, ready.url
+                        )?;
+                    }
+                    out.flush()
+                },
+            )
         }
         ProjectCommand::Bisect {
             good,

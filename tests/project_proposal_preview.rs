@@ -1,0 +1,275 @@
+#![cfg(unix)]
+use ravel::{
+    change_sets::ChangeSelection,
+    changes::RevisionCapture,
+    format::Identity,
+    project::{ComponentSpec, Project},
+    repository::Repository,
+    run_store::RunStore,
+    selector::Revision,
+    snapshots::SnapshotPhase,
+};
+use std::{
+    collections::BTreeMap,
+    fs,
+    io::{BufRead, BufReader, Read, Write},
+    net::TcpStream,
+    process::{Child, Command, Stdio},
+    sync::mpsc,
+    thread,
+    time::Duration,
+};
+
+#[test]
+fn prepared_change_set_previews_exact_pins_without_giving_qualification() {
+    preview_fixture(None);
+}
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires real Docker and the preloaded pinned fixture image"]
+fn docker_previews_exact_prepared_change_set_on_loopback() {
+    preview_fixture(Some(
+        std::env::var("RAVEL_OCI_TEST_IMAGE").expect("preload pinned image"),
+    ));
+}
+fn preview_fixture(image: Option<String>) {
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path().join("project");
+    fs::create_dir(&root).unwrap();
+    let project = Project::initialize(&root, "proposal-preview").unwrap();
+    let main = "main".parse().unwrap();
+    let pipeline_path: ravel::path::RepoPath = "pipeline.toml".parse().unwrap();
+    let mut sources = Vec::new();
+    for name in ["app", "lib"] {
+        let path = d.path().join(name);
+        fs::create_dir(&path).unwrap();
+        let repo = Repository::initialize(&path).unwrap();
+        fs::write(path.join("text"), format!("base {name}\n")).unwrap();
+        let mut paths = vec!["text".parse().unwrap()];
+        if name == "app" {
+            let mut pipeline = String::from(
+                r#"schema=1
+name='preview'
+[[tasks]]
+name='compose'
+argv=['/bin/sh','-c','cat app/text lib/text > index.html']
+outputs=['index.html']
+"#,
+            );
+            if let Some(image) = &image {
+                pipeline.push_str(&format!("image='{image}'\n"));
+            }
+            fs::write(path.join("pipeline.toml"), pipeline).unwrap();
+            paths.push(pipeline_path.clone());
+        }
+        repo.stage_files(paths).unwrap();
+        let base = repo
+            .commit_staged(&main, identity(), b"base".to_vec())
+            .unwrap();
+        project
+            .add_component(
+                &repo,
+                ComponentSpec {
+                    name: name.into(),
+                    mount: name.into(),
+                    role: "source".into(),
+                    requires: vec![],
+                },
+            )
+            .unwrap();
+        sources.push((name, path, repo, base));
+    }
+    let pipeline = sources[0]
+        .2
+        .pipeline_plan(&Revision::Current, &pipeline_path)
+        .unwrap()
+        .pipeline;
+    let saved = project.manifest().unwrap();
+    let mut model = saved.manifest;
+    model.required_pipeline = Some(pipeline.to_string());
+    project.apply_manifest(saved.id, model).unwrap();
+    let initial = project
+        .prepare_snapshot(&main, None, &BTreeMap::new())
+        .unwrap();
+    let plan = project
+        .proposal_pipeline_plan(initial.operation, "app", &pipeline_path)
+        .unwrap();
+    let store = RunStore::open(&root.join(".ravel-project"), true).unwrap();
+    let materialize = |into: &std::path::Path| {
+        project
+            .materialize_proposal(initial.operation, into)
+            .map(|_| ())
+    };
+    let receipt = if image.is_some() {
+        store.run_local_docker(&plan, materialize)
+    } else {
+        store.run_trusted_host(&plan, materialize)
+    }
+    .unwrap();
+    project
+        .attest_snapshot(initial.operation, receipt.id)
+        .unwrap();
+    let published = project.resume_snapshot(initial.operation).unwrap().id;
+
+    let mut selected = BTreeMap::new();
+    for (name, dir, repo, base) in &sources {
+        let change = repo
+            .create_change("candidate", "change with preview", &Revision::Commit(*base))
+            .unwrap();
+        fs::write(dir.join("text"), format!("candidate {name}\n")).unwrap();
+        let revision = repo
+            .revise_change(
+                "candidate",
+                RevisionCapture {
+                    include: vec!["text".parse().unwrap()],
+                    remove: vec![],
+                    author: identity(),
+                    message: "capture only the candidate bytes".into(),
+                    expected: change.current.id,
+                },
+            )
+            .unwrap();
+        fs::write(dir.join("text"), format!("uncommitted {name}\n")).unwrap();
+        selected.insert(
+            (*name).to_owned(),
+            ChangeSelection {
+                change: "candidate".into(),
+                revision: Some(revision.id),
+            },
+        );
+    }
+    project
+        .create_change_set(
+            "review",
+            "preview both repositories",
+            &ravel::snapshots::SnapshotSelector::Id(published),
+            &selected,
+        )
+        .unwrap();
+    let proposal = project.prepare_change_set("review", &main).unwrap();
+    let ledger = d.path().join("preview-evidence");
+    let command = || {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_ravel"));
+        cmd.args(["--json", "--at"]).arg(&root).args([
+            "project",
+            "preview-proposal",
+            &proposal.operation.to_string(),
+            "--pipeline",
+            "pipeline.toml",
+            "--component",
+            "app",
+            "--task",
+            "compose",
+            if image.is_some() {
+                "--docker"
+            } else {
+                "--trusted-host"
+            },
+            "--requests",
+            "1",
+        ]);
+        cmd
+    };
+    assert!(
+        !command()
+            .arg("--evidence")
+            .arg(root.join("unapproved"))
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    assert!(!root.join("unapproved").exists());
+    struct Guard(Child);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let mut child = Guard(
+        command()
+            .arg("--evidence")
+            .arg(&ledger)
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut stdout = BufReader::new(child.0.stdout.take().unwrap());
+    let (tx, rx) = mpsc::channel();
+    let reader = thread::spawn(move || {
+        let mut line = String::new();
+        stdout.read_line(&mut line).unwrap();
+        tx.send(line).unwrap();
+    });
+    let line = rx.recv_timeout(Duration::from_secs(45)).unwrap();
+    reader.join().unwrap();
+    let ready: serde_json::Value = serde_json::from_str(&line).unwrap();
+    let ready = &ready["proposal_preview"];
+    let addr = ready["url"]
+        .as_str()
+        .unwrap()
+        .strip_prefix("http://")
+        .unwrap();
+    assert!(addr.starts_with("127.0.0.1:"));
+    let mut conn = TcpStream::connect(addr).unwrap();
+    conn.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
+    write!(
+        conn,
+        "GET /index.html HTTP/1.0\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
+    )
+    .unwrap();
+    let mut reply = String::new();
+    conn.read_to_string(&mut reply).unwrap();
+    assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+    assert_eq!(
+        reply.split_once("\r\n\r\n").unwrap().1,
+        "candidate app\ncandidate lib\n"
+    );
+    assert!(child.0.wait().unwrap().success());
+    assert_eq!(ready["base"], published.to_string());
+    assert_eq!(ready["snapshot"], proposal.snapshot.id.to_string());
+    assert_eq!(ready["full_coverage"], false);
+    let preview_run = ready["run"].as_str().unwrap().parse().unwrap();
+    let retained = RunStore::open_read_only(&ledger)
+        .unwrap()
+        .receipt(preview_run)
+        .unwrap();
+    assert_eq!(
+        retained.impact.unwrap()["proposal_preview"],
+        proposal.operation.to_string()
+    );
+    assert!(!retained.full_coverage);
+    assert!(ledger.join("PREVIEW.json").is_file());
+    assert!(
+        project
+            .attest_snapshot(proposal.operation, preview_run)
+            .is_err()
+    );
+    assert!(project.resume_snapshot(proposal.operation).is_err());
+    assert_eq!(project.snapshot_ref(&main).unwrap(), Some(published));
+    assert_eq!(
+        project
+            .snapshot_intent(proposal.operation)
+            .unwrap()
+            .unwrap()
+            .phase,
+        SnapshotPhase::Prepared
+    );
+    for (name, dir, repo, base) in sources {
+        assert_eq!(repo.inspect_revision(&Revision::Current).unwrap().id, base);
+        assert_eq!(
+            fs::read_to_string(dir.join("text")).unwrap(),
+            format!("uncommitted {name}\n")
+        );
+    }
+    assert_eq!(store.recent(10).unwrap().len(), 1);
+}
+fn identity() -> Identity {
+    Identity {
+        name: b"Fixture".to_vec(),
+        email: b"fixture@example.test".to_vec(),
+        seconds: 1,
+        offset_minutes: 0,
+    }
+}

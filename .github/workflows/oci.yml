@@ -33,6 +33,8 @@ on:
       - 'src/deployment_events.rs'
       - 'src/project_release.rs'
       - 'src/project_rollout.rs'
+      - 'src/project_preview.rs'
+      - 'tests/project_proposal_preview.rs'
       - 'src/preview.rs'
       - 'src/cli_project.rs'
   workflow_dispatch:
@@ -55,6 +57,7 @@ jobs:
       - run: docker pull "$RAVEL_OCI_TEST_IMAGE"
       - run: cargo +1.85.1 test --locked --features signing --test oci_runtime -- --ignored
       - run: cargo +1.85.1 test --locked --test project_bisect_composition -- --ignored
+      - run: cargo +1.85.1 test --locked --test project_proposal_preview -- --ignored
       - run: docker compose version
       - run: cargo +1.85.1 test --locked --test dev_environment -- --ignored
       - run: >-

@@ -25,6 +25,7 @@ pub(crate) enum RunScope<'a> {
     Focused(&'a Impact, &'a [CompilerObservation]),
     Projected(ObjectId),
     Composition(ObjectId),
+    ProposalPreview(Uuid),
 }
 
 pub(crate) fn projected_scope(id: ObjectId) -> serde_json::Value {
@@ -313,6 +314,9 @@ impl RunStore {
             RunScope::Projected(id) => Some(projected_scope(id).to_string()),
             RunScope::Composition(id) => {
                 Some(serde_json::json!({"composition_experiment":id.to_string()}).to_string())
+            }
+            RunScope::ProposalPreview(operation) => {
+                Some(serde_json::json!({"proposal_preview": operation.to_string()}).to_string())
             }
         };
         if let Some(prior) = retry_of {

@@ -116,3 +116,19 @@ membership, every output's bytes and mode, and the native source history.
 The optional restore creates a separately owned source Project with no CI
 or deployment authority. This restores neither the external machine state
 nor a serving route. The output files are already available in the archive.
+
+## Private Changeset preview
+
+Prepare the Change Set to obtain its immutable proposal ID. Run
+`ravel project preview-proposal OP --pipeline pipeline.toml --component APP
+--task BUILD --trusted-host` (or explicitly select the matching `--docker`
+provider). It builds the exact proposed pins and announces a loopback URL
+only after verifying the selected static artifact. The candidate is fixed
+for that session; neither dirty worktrees nor later ref changes supply
+inputs. A failed Run opens no site.
+
+The preview never provides protected CI evidence or moves/project-publishes
+a ref. Its Runtime is disposable on normal exit; use `--evidence NEW_DIR`
+for an independent retained preview ledger or `--requests N` for a finite
+rehearsal. Abrupt process exits can leave private scratch. Leave public or
+protected promotion to the separate exact fresh validation workflow.

@@ -70,6 +70,8 @@ pub mod project_manifest;
 pub mod project_manifest_delta;
 mod project_pin;
 #[cfg(unix)]
+pub mod project_preview;
+#[cfg(unix)]
 mod project_projection;
 pub mod project_release;
 pub mod project_rollout;

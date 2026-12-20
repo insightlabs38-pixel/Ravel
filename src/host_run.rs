@@ -154,6 +154,22 @@ impl RunStore {
         )
     }
 
+    pub(crate) fn run_proposal_preview(
+        &self,
+        plan: &PipelinePlan,
+        operation: Uuid,
+        materialize: impl FnOnce(&Path) -> io::Result<()>,
+    ) -> io::Result<RunReceipt> {
+        self.run_tasks(
+            plan,
+            RunScope::ProposalPreview(operation),
+            None,
+            None,
+            None,
+            materialize,
+        )
+    }
+
     pub(crate) fn run_composition(
         &self,
         plan: &PipelinePlan,
