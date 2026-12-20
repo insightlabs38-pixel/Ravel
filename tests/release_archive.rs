@@ -151,6 +151,16 @@ fn archive_fixture(use_s3: bool, wide: bool, body_bank: bool) {
     };
     let before = project.rollout_pin_evidence(&pin_query).unwrap();
     assert!(!before.runtime_present && before.matches.is_empty());
+    let no_runtime = project
+        .rollout_artifact_evidence(&ravel::project_history::RolloutArtifactQuery {
+            artifact: "01".repeat(32).parse().unwrap(),
+            after: None,
+            scan: 1,
+            limit: 1,
+            retained: false,
+        })
+        .unwrap();
+    assert!(!no_runtime.runtime_present && no_runtime.matches.is_empty());
     assert!(!root.join(".ravel-project/runtime").exists());
     let store = RunStore::open(&root.join(".ravel-project"), true).unwrap();
     let fresh = |id| {
@@ -280,6 +290,39 @@ fn archive_fixture(use_s3: bool, wide: bool, body_bank: bool) {
     assert_ne!(recent.runs[0].id, first_run);
     let hidden = d.path().join("first-repo-offline-for-reverse-trace");
     fs::rename(&sources[0].1, &hidden).unwrap();
+    let artifact = &active.runs[0].outputs[0].artifact;
+    let artifact_trace = |extra: &[&str]| {
+        let output = call(&root)
+            .args(["project", "rollout", "trace-artifact", artifact])
+            .args(extra)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        result["rollout_artifact_evidence"].clone()
+    };
+    assert_eq!(artifact_trace(&[])["matches"], serde_json::json!([]));
+    let prior_artifact = artifact_trace(&["--retained", "--limit", "1"]);
+    assert_eq!(
+        prior_artifact["matches"][0]["id"],
+        historical.id.to_string()
+    );
+    assert_eq!(
+        prior_artifact["matches"][0]["snapshot"],
+        initial.to_string()
+    );
+    assert_eq!(prior_artifact["matches"][0]["desired"], false);
+    assert_eq!(
+        prior_artifact["matches"][0]["services"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
     let ordinary = call(&root)
         .args([
             "project",
@@ -363,6 +406,24 @@ fn archive_fixture(use_s3: bool, wide: bool, body_bank: bool) {
         }
         assert_eq!(scanned, 4202);
         assert_eq!(matching.len(), 1);
+        let mut artifact_query = ravel::project_history::RolloutArtifactQuery {
+            artifact: recent.runs[0].outputs[0].artifact.parse().unwrap(),
+            after: None,
+            scan: 4096,
+            limit: 256,
+            retained: true,
+        };
+        let empty = project.rollout_artifact_evidence(&artifact_query).unwrap();
+        assert_eq!(empty.scanned, 4096);
+        assert!(empty.matches.is_empty());
+        artifact_query.after = empty.next;
+        assert!(artifact_query.after.is_some());
+        let later = project.rollout_artifact_evidence(&artifact_query).unwrap();
+        assert_eq!(later.scanned, 106);
+        assert!(later.next.is_none());
+        assert_eq!(later.matches.len(), 1);
+        assert_eq!(later.matches[0].generation.id, latest.id);
+        assert_eq!(later.matches[0].generation.services.len(), 2);
         assert_eq!(matching[0].generation.id, latest.id);
         assert!(matching[0].generation.desired);
     }

@@ -10,6 +10,63 @@ use std::{
 
 #[derive(Subcommand)]
 pub(super) enum RolloutCommand {
+    #[command(flatten)]
+    Read(RolloutRead),
+    #[command(flatten)]
+    Write(RolloutWrite),
+}
+
+// Separate debug Clap-builder frames without introducing a CLI nesting level.
+#[derive(Subcommand)]
+pub(super) enum RolloutRead {
+    /// Explain the exact source pins and task outputs of recorded generations.
+    Trace {
+        name: String,
+        #[arg(long)]
+        generation: Option<uuid::Uuid>,
+        /// Read and verify retained artifact payload bytes.
+        #[arg(long)]
+        deep: bool,
+    },
+    /// Find recorded deployments containing one exact independent repository Commit.
+    TracePin {
+        #[arg(long)]
+        repository: uuid::Uuid,
+        #[arg(long)]
+        commit: ObjectId,
+        /// Also inspect inactive retained generations.
+        #[arg(long)]
+        retained: bool,
+        /// Continue after the generation ID returned by the preceding page.
+        #[arg(long)]
+        after: Option<uuid::Uuid>,
+        /// Maximum generation records to inspect on this page.
+        #[arg(long, default_value_t = 128)]
+        scan: usize,
+        /// Maximum matches to return on this page.
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
+    /// Page through recorded deployment generations that use an exact artifact ID.
+    TraceArtifact {
+        artifact: ObjectId,
+        /// Include inactive retained generations.
+        #[arg(long)]
+        retained: bool,
+        /// Continue after the generation ID returned by the preceding page.
+        #[arg(long)]
+        after: Option<uuid::Uuid>,
+        /// Maximum generation records to inspect.
+        #[arg(long, default_value_t = 128)]
+        scan: usize,
+        /// Maximum matching generations to return, with all matching services.
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
+}
+
+#[derive(Subcommand)]
+pub(super) enum RolloutWrite {
     Init {
         name: String,
         #[arg(long)]
@@ -41,34 +98,6 @@ pub(super) enum RolloutCommand {
         /// Store each verified Blob once, separate from logical paths and modes.
         #[arg(long)]
         body_bank: bool,
-    },
-    /// Explain the exact source pins and task outputs of recorded generations.
-    Trace {
-        name: String,
-        #[arg(long)]
-        generation: Option<uuid::Uuid>,
-        /// Read and verify retained artifact payload bytes.
-        #[arg(long)]
-        deep: bool,
-    },
-    /// Find recorded deployments containing one exact independent repository Commit.
-    TracePin {
-        #[arg(long)]
-        repository: uuid::Uuid,
-        #[arg(long)]
-        commit: ObjectId,
-        /// Also inspect inactive retained generations.
-        #[arg(long)]
-        retained: bool,
-        /// Continue after the generation ID returned by the preceding page.
-        #[arg(long)]
-        after: Option<uuid::Uuid>,
-        /// Maximum generation records to inspect on this page.
-        #[arg(long, default_value_t = 128)]
-        scan: usize,
-        /// Maximum matches to return on this page.
-        #[arg(long, default_value_t = 20)]
-        limit: usize,
     },
     /// Recheck the exact failed desired generation without creating another generation.
     Retry {
@@ -174,9 +203,9 @@ pub(super) enum RolloutCommand {
     },
 }
 
-pub(super) fn run(cli: &crate::Cli, at: &Path, command: &RolloutCommand) -> io::Result<()> {
+fn run_read(cli: &crate::Cli, at: &Path, command: &RolloutRead) -> io::Result<()> {
     let mut out = io::stdout().lock();
-    if let RolloutCommand::Trace {
+    if let RolloutRead::Trace {
         name,
         generation,
         deep,
@@ -211,7 +240,56 @@ pub(super) fn run(cli: &crate::Cli, at: &Path, command: &RolloutCommand) -> io::
         }
         return Ok(());
     }
-    if let RolloutCommand::TracePin {
+    if let RolloutRead::TraceArtifact {
+        artifact,
+        retained,
+        after,
+        scan,
+        limit,
+    } = command
+    {
+        let root = Roots::discover_project(at)?
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no enclosing Ravel Project"))?;
+        let page = Project::open_read_only(&root)?.rollout_artifact_evidence(
+            &ravel::project_history::RolloutArtifactQuery {
+                artifact: *artifact,
+                retained: *retained,
+                after: *after,
+                scan: *scan,
+                limit: *limit,
+            },
+        )?;
+        if cli.json {
+            return writeln!(
+                out,
+                "{}",
+                json!({"schema":1,"rollout_artifact_evidence":page})
+            );
+        }
+        writeln!(
+            out,
+            "{} matching generations ({} inspected) for artifact {}",
+            page.matches.len(),
+            page.scanned,
+            page.artifact
+        )?;
+        for row in page.matches {
+            let g = row.generation;
+            writeln!(
+                out,
+                "{} {}: Snapshot {} / Run {} (desired: {}, recorded serving: {})",
+                g.rollout, g.id, row.snapshot, g.run, g.desired, g.recorded_serving
+            )?;
+            for service in g.services {
+                writeln!(out, "  {} ← {}", service.name, service.task)?;
+            }
+        }
+        if let Some(next) = page.next {
+            writeln!(out, "Continue with --after {next}.")?;
+        }
+        return Ok(());
+    }
+    if let RolloutRead::TracePin {
         repository,
         commit,
         retained,
@@ -260,9 +338,21 @@ pub(super) fn run(cli: &crate::Cli, at: &Path, command: &RolloutCommand) -> io::
         }
         return Ok(());
     }
+    unreachable!()
+}
+
+pub(super) fn run(cli: &crate::Cli, at: &Path, command: &RolloutCommand) -> io::Result<()> {
+    match command {
+        RolloutCommand::Read(read) => run_read(cli, at, read),
+        RolloutCommand::Write(write) => run_write(cli, at, write),
+    }
+}
+
+fn run_write(cli: &crate::Cli, at: &Path, command: &RolloutWrite) -> io::Result<()> {
+    let mut out = io::stdout().lock();
     let project = crate::cli_project::project_at(at)?;
     match command {
-        RolloutCommand::Init {
+        RolloutWrite::Init {
             name,
             port,
             spool_budget,
@@ -274,15 +364,15 @@ pub(super) fn run(cli: &crate::Cli, at: &Path, command: &RolloutCommand) -> io::
             print_rollout(cli, &mut out, &status)
         }
         #[cfg(all(feature = "backend", unix))]
-        RolloutCommand::InitBackend { name, port } => {
+        RolloutWrite::InitBackend { name, port } => {
             let status = project.rollout_init_backend(name, *port)?;
             print_rollout(cli, &mut out, &status)
         }
-        RolloutCommand::Status { name } => {
+        RolloutWrite::Status { name } => {
             let status = project.rollout_status(name)?;
             print_rollout(cli, &mut out, &status)
         }
-        RolloutCommand::ExportGeneration {
+        RolloutWrite::ExportGeneration {
             name,
             generation,
             into,
@@ -300,14 +390,11 @@ pub(super) fn run(cli: &crate::Cli, at: &Path, command: &RolloutCommand) -> io::
             )?;
             print_release_archive(cli, &mut out, &receipt)
         }
-        RolloutCommand::Trace { .. } | RolloutCommand::TracePin { .. } => {
-            Err(invalid("expected readable rollout evidence"))
-        }
-        RolloutCommand::Retry { name, expect } => {
+        RolloutWrite::Retry { name, expect } => {
             let status = project.rollout_retry(name, *expect)?;
             print_rollout(cli, &mut out, &status)
         }
-        RolloutCommand::Promote {
+        RolloutWrite::Promote {
             name,
             input,
             snapshot,
@@ -320,7 +407,7 @@ pub(super) fn run(cli: &crate::Cli, at: &Path, command: &RolloutCommand) -> io::
             let generation = project.rollout_promote(name, *expect, snapshot, *run, &spec)?;
             print_generation(cli, &mut out, &generation)
         }
-        RolloutCommand::PromoteLatest {
+        RolloutWrite::PromoteLatest {
             name,
             input,
             snapshot,
@@ -344,7 +431,7 @@ pub(super) fn run(cli: &crate::Cli, at: &Path, command: &RolloutCommand) -> io::
                 writeln!(out, "Verified full Run {run}")
             }
         }
-        RolloutCommand::Follow {
+        RolloutWrite::Follow {
             name,
             input,
             reference,
@@ -356,10 +443,10 @@ pub(super) fn run(cli: &crate::Cli, at: &Path, command: &RolloutCommand) -> io::
             let configured = project.follow_rollout(name, reference, *pipeline, source, *expect)?;
             print_project_follow(cli, &mut out, Some(configured))
         }
-        RolloutCommand::FollowStatus { name } => {
+        RolloutWrite::FollowStatus { name } => {
             print_project_follow(cli, &mut out, project.rollout_follow_status(name)?)
         }
-        RolloutCommand::Unfollow { name } => {
+        RolloutWrite::Unfollow { name } => {
             let removed = project.unfollow_rollout(name)?;
             if cli.json {
                 writeln!(out, "{}", json!({"schema":1,"removed":removed}))
@@ -373,7 +460,7 @@ pub(super) fn run(cli: &crate::Cli, at: &Path, command: &RolloutCommand) -> io::
             }
         }
         #[cfg(feature = "signing")]
-        RolloutCommand::PromoteSigned {
+        RolloutWrite::PromoteSigned {
             name,
             input,
             snapshot,
@@ -388,12 +475,12 @@ pub(super) fn run(cli: &crate::Cli, at: &Path, command: &RolloutCommand) -> io::
             let generation = project.rollout_promote_verified(name, *expect, verified)?;
             print_generation(cli, &mut out, &generation)
         }
-        RolloutCommand::Rollback { name, expect, to } => {
+        RolloutWrite::Rollback { name, expect, to } => {
             let generation = project.rollout_rollback(name, *expect, *to)?;
             print_generation(cli, &mut out, &generation)
         }
         #[cfg(unix)]
-        RolloutCommand::Supervise {
+        RolloutWrite::Supervise {
             name,
             path,
             component,
@@ -422,12 +509,12 @@ pub(super) fn run(cli: &crate::Cli, at: &Path, command: &RolloutCommand) -> io::
             }
             project.supervise_static_project_with_input(spec, input, emit)
         }
-        RolloutCommand::Serve { name, requests } => {
+        RolloutWrite::Serve { name, requests } => {
             drop(out);
             project.rollout_serve(name, *requests)
         }
         #[cfg(all(feature = "backend", unix))]
-        RolloutCommand::ServeBackend {
+        RolloutWrite::ServeBackend {
             name,
             trusted_docker,
             requests,

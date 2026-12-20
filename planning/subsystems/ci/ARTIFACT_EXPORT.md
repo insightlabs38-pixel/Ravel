@@ -137,6 +137,15 @@ This checks provenance metadata, not a live route or fresh validation.
 For a named rollout, `project rollout trace NAME --deep` separately
 checks its retained artifact payloads.
 
+For a complete traversal, run `project rollout trace-artifact ARTIFACT_ID
+--retained` and continue with the returned `--after` generation ID.
+A page can continue even if it contains no matches. The match limit counts
+generations, so two services using the same output are returned together.
+The query verifies local release metadata and the matching Snapshot,
+without opening the original worktrees or reading artifact payloads.
+Each page observes current desired and serving pointers independently;
+it is not a live traffic check or a lease across pages.
+
 Where a source was produced by a protected queue, reverse lineage also
 joins the local queue operation, its prepared/published/aborted phase and
 ordered immutable selections. A Run may already exist for a prepared
