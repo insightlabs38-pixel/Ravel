@@ -9,7 +9,11 @@ from that Project. Ravel verifies and materializes the exact composition,
 even when either independent worktree has uncommitted changes. The Project
 Run is scoped to development and cannot authorize protected validation
 or release promotion; its outputs are available with `pipeline artifacts
-RUN_ID --project`. Proposal execution and Project retries are not enabled.
+RUN_ID --project`. Use --retry-of RUN_ID with the same exact Snapshot,
+configuration and pipeline to start a fresh retry of a failed, cancelled
+or interrupted Windows Project development Run. The original Run is unchanged
+and the retry remains ineligible for protected validation or release.
+Proposal execution is not enabled.
 
 Both profiles support serial native tasks, not Docker, Project watches,
 cache reuse, isolated jobs, or sandboxed execution.

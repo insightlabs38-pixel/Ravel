@@ -819,11 +819,6 @@ pub(super) fn run(cli: &crate::Cli, c: &PipelineCommand) -> io::Result<()> {
                             })?
                     }
                     Source::Project(project) => {
-                        if retry_of.is_some() {
-                            return Err(bad(
-                                "start a new explicitly pinned Windows Project Run instead of --retry-of",
-                            ));
-                        }
                         let selector = source
                             .snapshot
                             .as_ref()
@@ -832,12 +827,13 @@ pub(super) fn run(cli: &crate::Cli, c: &PipelineCommand) -> io::Result<()> {
                             .component
                             .as_deref()
                             .ok_or_else(|| bad("a Windows Project Run requires --component"))?;
-                        RunStore::run_windows_project_snapshot(
+                        RunStore::run_windows_project_snapshot_with_retry(
                             project,
                             selector,
                             component,
                             &source.path,
                             *output_budget,
+                            *retry_of,
                         )?
                     }
                 };

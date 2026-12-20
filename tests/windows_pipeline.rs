@@ -210,16 +210,30 @@ fn windows_project_run_checks_exact_two_component_snapshot_without_release_autho
             .output()
             .unwrap()
     };
-    let output = call(&[
+    let snapshot = frozen.id.to_string();
+    let base = [
         "pipeline",
         "run",
         "pipeline.toml",
         "--trusted-host",
         "--snapshot",
-        &frozen.id.to_string(),
+        &snapshot,
         "--component",
         "app",
-    ]);
+    ];
+    let from = |extra: &[&str]| {
+        let mut args = base.to_vec();
+        args.extend_from_slice(extra);
+        call(&args)
+    };
+    let failed = from(&["--output-budget", "1"]);
+    assert!(!failed.status.success());
+    let failed_json: Value = serde_json::from_slice(&failed.stdout).unwrap();
+    let failed_run = &failed_json["run"];
+    assert_eq!(failed_run["state"], "failed");
+    assert_eq!(failed_run["full_coverage"], false);
+    let prior = failed_run["id"].as_str().unwrap();
+    let output = from(&["--retry-of", prior]);
     assert!(
         output.status.success(),
         "{}",
@@ -229,12 +243,16 @@ fn windows_project_run_checks_exact_two_component_snapshot_without_release_autho
     let run = &receipt["run"];
     assert_eq!(run["history"], frozen.id.to_string());
     assert_eq!(run["state"], "succeeded");
+    assert_eq!(run["retry_of"], prior);
+    assert_ne!(run["id"], prior);
     assert_eq!(run["full_coverage"], false);
     assert_eq!(
         run["impact"]["windows_project_snapshot"],
         frozen.id.to_string()
     );
     let run_id = run["id"].as_str().unwrap();
+    let refused = from(&["--retry-of", run_id]);
+    assert!(!refused.status.success() && refused.stdout.is_empty());
     let id = run_id.parse().unwrap();
     let recovered = call(&["pipeline", "recover", run_id, "--project"]);
     assert!(
@@ -255,6 +273,12 @@ fn windows_project_run_checks_exact_two_component_snapshot_without_release_autho
     let store =
         ravel::run_store::RunStore::open_read_only(&project_dir.join(".ravel-project")).unwrap();
     let outputs = store.run_artifacts(id).unwrap();
+    assert!(
+        store
+            .run_artifacts(prior.parse().unwrap())
+            .unwrap()
+            .is_empty()
+    );
     assert_eq!(outputs.len(), 1);
     let artifact = &outputs[0].1;
     let result = root.path().join("result");

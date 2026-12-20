@@ -88,6 +88,26 @@ impl RunStore {
         pipeline: &crate::path::RepoPath,
         output_budget: Option<u64>,
     ) -> io::Result<RunReceipt> {
+        Self::run_windows_project_snapshot_with_retry(
+            project,
+            selector,
+            component,
+            pipeline,
+            output_budget,
+            None,
+        )
+    }
+
+    /// Run a pinned Project Snapshot with an optional exact same-scope retry.
+    /// The new Run has fresh tasks and remains development-only.
+    pub fn run_windows_project_snapshot_with_retry(
+        project: &crate::project::Project,
+        selector: &crate::snapshots::SnapshotSelector,
+        component: &str,
+        pipeline: &crate::path::RepoPath,
+        output_budget: Option<u64>,
+        retry_of: Option<Uuid>,
+    ) -> io::Result<RunReceipt> {
         let plan = project.pipeline_plan(selector, component, pipeline)?;
         if plan.definition.uses_oci() || plan.definition.isolated_jobs.is_some() {
             return Err(bad(
@@ -100,7 +120,7 @@ impl RunStore {
         store.run_windows_scoped(
             &plan,
             RunScope::WindowsProjectSnapshot(plan.history),
-            None,
+            retry_of,
             |into| project.materialize_snapshot(&exact, into).map(|_| ()),
         )
     }

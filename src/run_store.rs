@@ -26,7 +26,7 @@ pub(crate) enum RunScope<'a> {
     Projected(ObjectId),
     Composition(ObjectId),
     ProposalPreview(Uuid),
-    #[cfg(all(windows, feature = "windows-host"))]
+    #[cfg(any(test, all(windows, feature = "windows-host")))]
     WindowsProjectSnapshot(ObjectId),
 }
 
@@ -335,34 +335,40 @@ impl RunStore {
             RunScope::ProposalPreview(operation) => {
                 Some(serde_json::json!({"proposal_preview": operation.to_string()}).to_string())
             }
-            #[cfg(all(windows, feature = "windows-host"))]
+            #[cfg(any(test, all(windows, feature = "windows-host")))]
             RunScope::WindowsProjectSnapshot(snapshot) => Some(
                 serde_json::json!({"windows_project_snapshot": snapshot.to_string()}).to_string(),
             ),
         };
         if let Some(prior) = retry_of {
-            if impact.is_some() {
-                return Err(invalid("cannot combine retry and focused coverage"));
-            }
+            let retry_error = match scope {
+                RunScope::Full => {
+                    "retry requires an unsuccessful terminal full Run with exact pinned inputs"
+                }
+                #[cfg(any(test, all(windows, feature = "windows-host")))]
+                RunScope::WindowsProjectSnapshot(_) => {
+                    "retry requires an unsuccessful Windows Project development Run with exact pinned inputs"
+                }
+                _ => return Err(invalid("cannot combine retry and this scoped coverage")),
+            };
             let eligible: bool = tx
                 .query_row(
                     "SELECT EXISTS(SELECT 1 FROM runs WHERE id=?1
                     AND history=?2 AND content=?3 AND pipeline=?4 AND config=?5
-                    AND state IN ('failed','interrupted','cancelled') AND impact IS NULL)",
+                    AND state IN ('failed','interrupted','cancelled') AND impact IS ?6)",
                     params![
                         prior.to_string(),
                         &plan.history.0[..],
                         &plan.content.0[..],
                         &plan.pipeline.0[..],
-                        &plan.config.0[..]
+                        &plan.config.0[..],
+                        impact.as_deref(),
                     ],
                     |r| r.get(0),
                 )
                 .map_err(sql_error)?;
             if !eligible {
-                return Err(invalid(
-                    "retry requires an unsuccessful terminal full Run with exact pinned inputs",
-                ));
+                return Err(invalid(retry_error));
             }
         }
         tx.execute(
@@ -863,6 +869,57 @@ fn invalid(s: &'static str) -> io::Error {
 #[cfg(test)]
 mod recent_snapshot_tests {
     use super::*;
+
+    #[test]
+    fn windows_project_retries_require_the_same_scope_and_all_exact_pins() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = RunStore::open(temp.path(), true).unwrap();
+        let definition =
+            Pipeline::parse("schema=1\nname='retry'\n[[tasks]]\nname='build'\nargv=['build']\n")
+                .unwrap();
+        let mut plan = PipelinePlan {
+            pipeline: definition.identity().unwrap(),
+            order: definition.order().unwrap(),
+            definition,
+            history: ObjectId([1; 32]),
+            content: ObjectId([2; 32]),
+            config: ObjectId([3; 32]),
+        };
+        let project = Uuid::new_v4();
+        let full = store.record(&plan).unwrap();
+        let mut db = store.connection().unwrap();
+        let tx = db.transaction().unwrap();
+        let scope = RunScope::WindowsProjectSnapshot(plan.history);
+        RunStore::insert_execution(&tx, project, &plan, scope, None).unwrap();
+        tx.execute("UPDATE runs SET state='failed'", []).unwrap();
+        let next = Uuid::new_v4();
+        let try_retry = |plan: &PipelinePlan, scope, id| {
+            RunStore::insert_execution(&tx, next, plan, scope, Some(id))
+        };
+        assert!(try_retry(&plan, RunScope::Full, project).is_err());
+        assert!(try_retry(&plan, scope, full).is_err());
+        assert!(
+            try_retry(
+                &plan,
+                RunScope::WindowsProjectSnapshot(ObjectId([4; 32])),
+                project
+            )
+            .is_err()
+        );
+        plan.config = ObjectId([4; 32]);
+        assert!(try_retry(&plan, scope, project).is_err());
+        plan.config = ObjectId([3; 32]);
+        try_retry(&plan, scope, project).unwrap();
+        tx.commit().unwrap();
+        let original = store.receipt(project).unwrap();
+        let retried = store.receipt(next).unwrap();
+        assert_eq!(original.state, "failed");
+        assert_eq!(retried.state, "planned");
+        assert_eq!(retried.retry_of, Some(project));
+        assert_eq!(original.impact, retried.impact);
+        assert!(!retried.full_coverage);
+        assert_eq!(retried.attempts[0].state, "queued");
+    }
 
     #[test]
     fn recent_run_set_and_attempts_use_the_same_database_snapshot() {
