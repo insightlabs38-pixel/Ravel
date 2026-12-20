@@ -28,6 +28,8 @@ pub struct GitBridgeFetchOptions<'a> {
     pub object_budget: Option<usize>,
     /// Stage small incoming Blobs in additive verified packs on a fenced receiver.
     pub packed: bool,
+    /// Stored bytes allowed to copy into an isolated shared-clone view.
+    pub borrowed_primary_budget: Option<u64>,
     /// The only approved local fallback stores for a shallow/partial source.
     pub donor_paths: &'a [&'a Path],
     /// Approve the common Git store backing the selected linked worktree.
@@ -49,6 +51,8 @@ pub struct GitBridgeFetch {
     pub packed_batches: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub locally_recovered_objects: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub borrowed_primary_copy_bytes: Option<u64>,
     pub preserved_signed_commits: usize,
     pub action: &'static str,
     pub published: bool,
@@ -110,6 +114,7 @@ pub fn fetch_bridge_with_options(
         object_budget,
         packed,
         donor_paths,
+        borrowed_primary_budget,
         linked_common,
         reftable: approved_table,
     } = options;
@@ -156,12 +161,44 @@ pub fn fetch_bridge_with_options(
         local_expectation(&tx, request)?
     };
     let store_path = linked_common.unwrap_or(request.source);
-    let mut source = if donor_paths.is_empty() {
+    if borrowed_primary_budget.is_some() && (donor_paths.is_empty() || approved_table) {
+        return Err(invalid(
+            "borrowed Git bridge needs explicit donors and a files-ref source",
+        ));
+    }
+    if borrowed_primary_budget.is_some()
+        && linked_common.is_some()
+        && repo
+            .info()
+            .root
+            .canonicalize()?
+            .starts_with(request.source.canonicalize()?)
+    {
+        return Err(invalid(
+            "borrowed bridge receiver must be outside the linked source worktree",
+        ));
+    }
+    let borrowed = borrowed_primary_budget
+        .map(|budget| {
+            borrowed::BridgeView::create(
+                store_path,
+                &repo.info().root,
+                GitAlgorithm::from_hash(expected.kind())?,
+                budget,
+            )
+        })
+        .transpose()?;
+    let mut source = if let Some(view) = &borrowed {
+        view.open()?
+    } else if donor_paths.is_empty() {
         open_local(store_path)?
     } else {
         open_local_layout(store_path, shallow::Layout::Optional, true)?
     };
-    let common_directory = fs::canonicalize(source.git_dir())?;
+    let common_directory = borrowed.as_ref().map_or_else(
+        || fs::canonicalize(source.git_dir()),
+        |view| Ok(view.location().to_owned()),
+    )?;
     let linked_control = linked_common
         .map(|_| {
             linked::LinkedControl::for_branch(request.source, &common_directory, request.upstream)
@@ -209,6 +246,9 @@ pub fn fetch_bridge_with_options(
         if let Some(control) = &linked_control {
             control.recheck(request.source, &common_directory)?;
         }
+        if let Some(view) = &borrowed {
+            return view.observe(store_path, request.upstream);
+        }
         if shallow::optional_boundary_seal(source.git_dir(), source.object_hash())? != boundary_seal
         {
             return Err(stale(
@@ -253,6 +293,7 @@ pub fn fetch_bridge_with_options(
                 observed_objects: old.objects,
                 packed_batches: packed.then_some(0),
                 locally_recovered_objects: partial_bodies.map(|_| 0),
+                borrowed_primary_copy_bytes: borrowed.as_ref().map(|view| view.primary_bytes),
                 preserved_signed_commits: old.signed_commits,
                 action: "unchanged",
                 published: false,
@@ -421,6 +462,7 @@ pub fn fetch_bridge_with_options(
         observed_objects: map.len(),
         packed_batches,
         locally_recovered_objects,
+        borrowed_primary_copy_bytes: borrowed.as_ref().map(|view| view.primary_bytes),
         preserved_signed_commits,
         action,
         published: !request.preview,

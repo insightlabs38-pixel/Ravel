@@ -83,13 +83,10 @@ Keep storage representation research separate from logical identity. Compare imm
   Similarity-based moves, case-folding and in-place Windows file/directory
   transitions remain outside the qualified path.
 
-- **Incremental bridge for borrowed Git stores.** Exact pinned import of
-  shared clones already projects ordinary primary records into a private
-  view and consults explicit donors. Extend that projection to a named
-  bridge only after proving the source ref can be observed independently
-  and rechecked without handing its config or alternates to the decoder.
-  Locked Gitoxide resolves alternate paths itself during store discovery
-  and refresh, so a one-time alternate-path check is not a fence.
-  Compare projection disk cost and ref pinning against a Git dissociated
-  clone. See [Git clone](https://git-scm.com/docs/git-clone) and
-  [Gitoxide store options](https://docs.rs/gix-odb/0.82.0/gix_odb/store/init/struct.Options.html).
+- **Large shared-clone primary projections.** The incremental bridge now
+  safely copies only primary records into a private object view and uses
+  explicit donors, never the configured alternates. The real shared
+  ripgrep case copies just 2,299 stored bytes. For a clone with many
+  large local-only packs, measure a capability-bound immutable
+  projection against this copy and a Git dissociated clone. Do not
+  reopen path-named alternates while resolving an active object.

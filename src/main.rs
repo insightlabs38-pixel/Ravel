@@ -739,6 +739,9 @@ enum GitCommand {
         /// Approve a local fallback object store for a shallow or partial source.
         #[arg(long)]
         missing_from: Vec<PathBuf>,
+        /// Copy at most this many primary stored bytes from a shared Git clone.
+        #[arg(long, requires = "missing_from", conflicts_with = "reftable")]
+        borrowed_primary_budget: Option<u64>,
         /// Approve the common Git object store of this linked source worktree.
         #[arg(long)]
         linked_common: Option<PathBuf>,
@@ -2632,6 +2635,7 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
             packed,
             object_budget,
             missing_from,
+            borrowed_primary_budget,
             linked_common,
             reftable,
         } => {
@@ -2660,6 +2664,7 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
                     packed: *packed,
                     object_budget: *object_budget,
                     donor_paths: &donors,
+                    borrowed_primary_budget: *borrowed_primary_budget,
                     linked_common: linked_common.as_deref(),
                     reftable: *reftable,
                 },

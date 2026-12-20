@@ -1,0 +1,37 @@
+{
+  "original_git_tip": "3e85c6c148fdce38a99ceeb9d2780dc7b03b4a4f",
+  "exact_gitlink_commit": "ffb2d2cb74a1de60819b21b939f7209aa53e91c1",
+  "incoming": {
+    "action": "fast_forward",
+    "algorithm": "sha1",
+    "git_tip": "34f7c6074dd372cb7da7f86f71acd2c9d1fde922",
+    "native_tip": "f5613e0474c805ca3015f7cfe577884397acaba3f4ccea2fda1bc057dcd7dd6e",
+    "observed_objects": 275,
+    "preserved_signed_commits": 0,
+    "previous": "34d067cc3c827ca69c9570eea520bba089d562b85148672de9fa6f16b75c0f6b",
+    "published": true,
+    "reused_boundary": {
+      "git_commit": "802eaa5c766682d8d7091a55817f9ee2320e28be",
+      "native_commit": "34d067cc3c827ca69c9570eea520bba089d562b85148672de9fa6f16b75c0f6b",
+      "translated_objects": 274
+    },
+    "tracking": "incoming",
+    "upstream": "proposed"
+  },
+  "outgoing": {
+    "action": "create",
+    "algorithm": "sha1",
+    "branch": "refs-evidence/qoi",
+    "git_tip": "34f7c6074dd372cb7da7f86f71acd2c9d1fde922",
+    "installed_objects": 7,
+    "installed_pack": "7d213eaed3203e2f47711098be95450193a66be0",
+    "native_tip": "f5613e0474c805ca3015f7cfe577884397acaba3f4ccea2fda1bc057dcd7dd6e",
+    "previous": null,
+    "published": true,
+    "review_ref": "refs/ravel/review/refs-evidence/qoi",
+    "verified_objects": 14269
+  },
+  "strict_fsck": true,
+  "four_worktrees_unmodified_by_bridge": true,
+  "succeeded_with_unavailable_submodule_source": true
+}

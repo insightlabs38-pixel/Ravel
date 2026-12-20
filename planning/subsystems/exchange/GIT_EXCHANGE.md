@@ -1357,3 +1357,23 @@ returned 14,265 Git objects under strict fsck. The
 [QOI working-repository holdout](../../research/exchange/GIT_WORKING_REVIEW_QOI.json)
 published exactly three new packed objects on its fast-forward, while both
 Git checkouts kept their HEAD, index and local bytes unchanged.
+
+### Incremental bridge from a shared Git clone
+
+A Git clone created with `--shared` or `--reference` can advance an
+existing bridge with `--borrowed-primary-budget BYTES --missing-from
+APPROVED_GIT_REPO`. The budget counts the source's stored primary
+record bytes copied into a private object store. The bridge observes
+one exact original files ref independently, supports both ordinary
+and explicitly linked source worktrees, and uses only the approved
+donors for absent objects. A pull can't choose a different source
+branch through a donor or follow the repository's alternate hint.
+
+The [ripgrep trial](../../research/exchange/GIT_BORROWED_BRIDGE_RIPGREP.jsonl)
+copied 2,299 stored primary bytes per initial source, recovered 14,262
+donor objects, then fast-forwarded an exact native boundary with the
+configured alternate unavailable. Both ordinary and linked sources
+returned 14,268 strict-checked Git objects. Separately, the
+[linked-submodule review trial](../../research/exchange/GIT_LINKED_REVIEW_GITLINK_RIPGREP_QOI.json)
+carried a real QOI Gitlink from a linked ripgrep worktree into a review
+ref in another working Git repository, with an exact 14,269-object return.

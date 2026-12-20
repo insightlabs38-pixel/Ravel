@@ -8,6 +8,15 @@ The owner controls the video merge, public releases and submission.
 H12 and H33 supplement v2.2. Work from evidence, not prompt labels.
 
 ## Qualified checkpoints
+- **Integrated Linux** `9d6097b`: 786 passed, zero failures, 94
+  dedicated ignores. All integrated workflows and 1 MiB stack passed.
+  The real linked ripgrep/QOI review carried an exact Gitlink through
+  14,269 strict-checked Git objects with both working repositories intact.
+  [Receipt](research/exchange/GIT_LINKED_REVIEW_GITLINK_RIPGREP_QOI.json).
+- **Guarded packed release** `241438e`: exact back-up and root proofs
+  retired 201 packed-only records, verified by an independent receiver,
+  an older reader, offline Snapshot recovery and four interruption cuts.
+  [Receipt](research/storage/GUARDED_UNSEEN_PACK_RAVEL_QOI.json).
 - **Integrated Linux** `26c1b1f`: 783 passed, zero failures, 94
   dedicated ignores. Includes offline Git donors and verified loose
   backup release; 1 MiB and three integrated dogfoods passed. The
@@ -165,8 +174,8 @@ H12 and H33 supplement v2.2. Work from evidence, not prompt labels.
   concise judging docs, checksummed builds and the one-command gate ready.
   Preserve time for owner review, and stop judged work at 18:00 UTC.
 - No public release, submission, main promotion or filming without owner
-  authorization. Do not enable implicit remote reads, unreachable-object reclamation,
-  unqualified isolation, or in-place Windows topology.
+  authorization. Do not enable implicit remote reads, unguarded object
+  reclamation, unqualified isolation, or in-place Windows topology.
 
 Run `bash scripts/qualify-local.sh --full` or the
 [native Windows gate](qualification/QUALIFICATION_MAP.md).

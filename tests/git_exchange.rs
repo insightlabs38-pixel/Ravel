@@ -6905,3 +6905,148 @@ fn outbound_review_ref_updates_working_git_without_changing_any_checkout() {
     assert_eq!(raw(&linked.join("nested/core")), b"dirty linked");
     git(&target, &["fsck", "--strict", "--no-dangling"]);
 }
+
+#[cfg(unix)]
+#[test]
+fn borrowed_bridge_uses_only_an_isolated_primary_and_explicit_offline_git_stores() {
+    if !external_git() {
+        eprintln!("Git not installed: borrowed bridge qualification was not exercised.");
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let at = temp.path();
+    for algorithm in ["sha1", "sha256"] {
+        let root = at.join(algorithm);
+        fs::create_dir(&root).unwrap();
+        let donor = source_with_algorithm(&root, "donor", algorithm);
+        let wrong = source_with_algorithm(&root, "wrong", algorithm);
+        fs::write(donor.join("original"), b"independent approved history").unwrap();
+        git(&donor, &["add", "original"]);
+        git(&donor, &["commit", "-m", "approved-only ancestry"]);
+        let primary = root.join("primary");
+        git(
+            &root,
+            &[
+                "clone",
+                "--shared",
+                donor.to_str().unwrap(),
+                primary.to_str().unwrap(),
+            ],
+        );
+        fs::write(primary.join("local"), b"unique shared-clone data").unwrap();
+        git(&primary, &["add", "local"]);
+        git(&primary, &["commit", "-m", "local primary only"]);
+        git(&primary, &["pack-refs", "--all"]);
+        assert!(!primary.join(".git/refs/heads/main").exists());
+        let first = git(&primary, &["rev-parse", "main"]);
+        let marker = primary.join(".git/objects/info/alternates");
+        let real = fs::read(&marker).unwrap();
+        let inaccessible = root.join("missing-approved-repository");
+        let unused = format!("{}\n", inaccessible.display());
+        fs::write(&marker, &unused).unwrap();
+        let config = fs::read(primary.join(".git/config")).unwrap();
+        let native = root.join("native");
+        fs::create_dir(&native).unwrap();
+        let repo = ravel::repository::Repository::initialize(&native).unwrap();
+        let incoming = "inside".parse().unwrap();
+        let invoke = |source: &Path, tip: &str, budget: &str, previous: Option<&str>| {
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_ravel"));
+            cmd.current_dir(&native)
+                .args(["--json", "git", "bridge-fetch"])
+                .arg(&primary)
+                .args([
+                    "--branch",
+                    "main",
+                    "--into",
+                    "inside",
+                    "--expect-git",
+                    tip,
+                    "--borrowed-primary-budget",
+                    budget,
+                    "--missing-from",
+                ])
+                .arg(source);
+            if let Some(expected) = previous {
+                cmd.args(["--expect-local", expected, "--reuse-boundary"]);
+            }
+            cmd.output().unwrap()
+        };
+        assert!(!invoke(&donor, &first, "1", None).status.success());
+        assert!(!invoke(&wrong, &first, "1048576", None).status.success());
+        assert_eq!(repo.read_branch(&incoming).unwrap(), None);
+        let accepted = invoke(&donor, &first, "1048576", None);
+        assert!(accepted.status.success(), "{accepted:?}");
+        let accepted: serde_json::Value = serde_json::from_slice(&accepted.stdout).unwrap();
+        assert!(
+            accepted["bridge"]["borrowed_primary_copy_bytes"]
+                .as_u64()
+                .unwrap()
+                > 0
+        );
+        assert!(
+            accepted["bridge"]["locally_recovered_objects"]
+                .as_u64()
+                .unwrap()
+                > 0
+        );
+        let prior = accepted["bridge"]["native_tip"].as_str().unwrap();
+        fs::write(&marker, &real).unwrap();
+        fs::write(primary.join("next"), b"fast-forward from this source only").unwrap();
+        git(&primary, &["add", "next"]);
+        git(&primary, &["commit", "-m", "local successor"]);
+        let next = git(&primary, &["rev-parse", "main"]);
+        fs::write(&marker, &unused).unwrap();
+        assert!(
+            !invoke(&donor, &first, "1048576", Some(prior))
+                .status
+                .success()
+        );
+        let updated = invoke(&donor, &next, "1048576", Some(prior));
+        assert!(updated.status.success(), "{updated:?}");
+        let updated: serde_json::Value = serde_json::from_slice(&updated.stdout).unwrap();
+        assert_eq!(updated["bridge"]["git_tip"], next);
+        assert_eq!(updated["bridge"]["reused_boundary"]["git_commit"], first);
+        assert_eq!(fs::read_to_string(&marker).unwrap(), unused);
+        assert_eq!(fs::read(primary.join(".git/config")).unwrap(), config);
+        fs::write(&marker, real).unwrap();
+        let linked = root.join("linked");
+        git(
+            &primary,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "borrowed-link",
+                linked.to_str().unwrap(),
+            ],
+        );
+        fs::write(&marker, &unused).unwrap();
+        let composed = cli(
+            &native,
+            &[
+                "git",
+                "bridge-fetch",
+                linked.to_str().unwrap(),
+                "--linked-common",
+                primary.to_str().unwrap(),
+                "--branch",
+                "borrowed-link",
+                "--into",
+                "linked",
+                "--expect-git",
+                &next,
+                "--borrowed-primary-budget",
+                "1048576",
+                "--missing-from",
+                donor.to_str().unwrap(),
+            ],
+        );
+        assert_eq!(
+            composed["bridge"]["native_tip"],
+            updated["bridge"]["native_tip"]
+        );
+        assert_eq!(fs::read_to_string(&marker).unwrap(), unused);
+        assert!(!inaccessible.exists());
+        repo.verify(true).unwrap();
+    }
+}
