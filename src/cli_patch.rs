@@ -61,6 +61,9 @@ pub(super) enum PatchCommand {
         /// Verify the patch and preimages without changing the index or object pool.
         #[arg(long)]
         check: bool,
+        /// Validate selected immutable paths without scanning all unrelated trees.
+        #[arg(long)]
+        selected_only: bool,
     },
 }
 
@@ -156,8 +159,14 @@ pub(super) fn run(cli: &crate::Cli, command: &PatchCommand) -> io::Result<()> {
             file,
             expect,
             check,
+            selected_only,
         } => {
-            let result = crate::repository_at(cli)?.stage_patch(file, expect, *check)?;
+            let repo = crate::repository_at(cli)?;
+            let result = if *selected_only {
+                repo.stage_patch_selected(file, expect, *check)?
+            } else {
+                repo.stage_patch(file, expect, *check)?
+            };
             if cli.json {
                 writeln!(out, "{}", json!({"schema":1,"result":result}))
             } else if *check {

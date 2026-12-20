@@ -21,6 +21,7 @@ use std::{
     path::Path,
 };
 
+mod preimages;
 mod slice;
 pub use slice::EditSlice;
 
@@ -254,6 +255,27 @@ impl Repository {
         expect: &Revision,
         check_only: bool,
     ) -> io::Result<StagedPatch> {
+        self.stage_patch_inner(input, expect, check_only, false)
+    }
+
+    /// Check only the immutable tree paths directly affected by this patch.
+    /// Unrelated pre-existing names and trees are not a worktree verification.
+    pub fn stage_patch_selected(
+        &self,
+        input: &Path,
+        expect: &Revision,
+        check_only: bool,
+    ) -> io::Result<StagedPatch> {
+        self.stage_patch_inner(input, expect, check_only, true)
+    }
+
+    fn stage_patch_inner(
+        &self,
+        input: &Path,
+        expect: &Revision,
+        check_only: bool,
+        selected: bool,
+    ) -> io::Result<StagedPatch> {
         let mut reader = HashReader::new(BufReader::new(compact::Input::open(
             crate::io::open_regular_nofollow(input)?,
             COMPACT_LIMITS,
@@ -273,8 +295,12 @@ impl Repository {
             return invalid("commit or unstage existing changes before staging a patch");
         }
         read.commit().map_err(sql_error)?;
-        let files = self.tree_files(Some(head))?;
-        validate_preimages(&files, &changes.edits)?;
+        if selected {
+            preimages::check(self, head, &changes.edits)?;
+        } else {
+            let files = self.tree_files(Some(head))?;
+            validate_preimages(&files, &changes.edits)?;
+        }
         let mut previous = BTreeSet::new();
         for (_, before, _) in &changes.edits {
             if let Some((_, id)) = before {

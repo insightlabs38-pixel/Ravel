@@ -63,3 +63,19 @@ On [Ravel and QOI](../../research/vcs/PORTABLE_EDIT_SLICE_REAL.json), offline
 capture produced byte-identical patches to capture with the original
 repository available. Both replays matched independent Git fixture bytes and
 retained unrelated dirty work.
+
+### Stage a scoped patch without enumerating the complete recipient tree
+
+For a large recipient, pass `patch stage --selected-only`. This checks
+every affected file's exact preimage, its ancestor directory types, and
+case/Unicode aliases of selected path components before reading
+replacement bodies. It retains the active-tip/index guards and never
+writes the working files. It does not verify unrelated subtrees or replace
+the default whole-tree admission. Local file/directory transitions still
+refuse rather than completing a change the patch did not describe.
+
+A [million-path holdout](../../research/vcs/SELECTED_PATCH_MILLION_PATHS.json)
+staged one 426-byte patch with 1,048,576 unrelated paths. The normal check
+hit its complete-inventory bound; selected staging succeeded, committed
+the exact selected bytes, and retained a separately verified distant file.
+Reproduce with `cargo test --locked --test native_patch -- --ignored --nocapture`.

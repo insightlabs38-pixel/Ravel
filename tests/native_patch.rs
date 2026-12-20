@@ -741,3 +741,255 @@ fn portable_edit_slice_captures_without_original_and_matches_online_patch() {
     assert_eq!(fs::read(result).unwrap(), fs::read(online).unwrap());
     assert_eq!(fs::read_dir(disconnected).unwrap().count(), 0);
 }
+
+#[test]
+fn selected_patch_admission_checks_local_aliases_and_file_directory_boundaries() {
+    use ravel::format::{Commit, MetadataObject, Mode, TreeEntry};
+    let family = tempfile::tempdir().unwrap();
+    let root = family.path();
+    let (sender, source, base) = ready(root, "sender");
+    let main = "main".parse().unwrap();
+    let edited = b"selected replacement";
+    fs::write(sender.join("replace"), edited).unwrap();
+    fs::create_dir(sender.join("new")).unwrap();
+    fs::write(sender.join("new/under"), edited).unwrap();
+    source
+        .stage_files(
+            ["replace", "new/under"]
+                .iter()
+                .map(|s| s.parse().unwrap())
+                .collect(),
+        )
+        .unwrap();
+    let after = source
+        .commit_staged(&main, who(), b"refresh selected paths".to_vec())
+        .unwrap();
+    let patch = root.join("selected.rvp");
+    source
+        .write_compact_patch(&Revision::Commit(base), &Revision::Commit(after), &patch)
+        .unwrap();
+    for (case, extras, accept) in [
+        ("control", vec![], true),
+        ("local-alias", vec![("Replace", Mode::File)], false),
+        ("directory-alias", vec![("NEW", Mode::Directory)], false),
+        ("blocking-file", vec![("new", Mode::File)], false),
+        (
+            "off-scope-alias",
+            vec![("Unrelated", Mode::File), ("unrelated", Mode::File)],
+            true,
+        ),
+    ] {
+        let (working, repo, old) = ready(root, case);
+        let fid = blob_id(b"older exact bytes");
+        let directory = repo
+            .pool()
+            .put_metadata(&MetadataObject::Tree(Vec::new()))
+            .unwrap();
+        let mut entries = vec![
+            TreeEntry {
+                name: b"remove".to_vec(),
+                mode: Mode::File,
+                child: blob_id(b"retain this working file"),
+            },
+            TreeEntry {
+                name: b"replace".to_vec(),
+                mode: Mode::File,
+                child: fid,
+            },
+        ];
+        entries.extend(extras.into_iter().map(|(name, mode)| TreeEntry {
+            name: name.as_bytes().to_vec(),
+            mode,
+            child: if mode == Mode::Directory {
+                directory
+            } else {
+                fid
+            },
+        }));
+        entries.sort_by(|a, b| a.name.cmp(&b.name));
+        let tree = repo
+            .pool()
+            .put_metadata(&MetadataObject::Tree(entries))
+            .unwrap();
+        let tip = repo
+            .pool()
+            .put_metadata(&MetadataObject::Commit(Commit {
+                git_witness: None,
+                root: tree,
+                parents: vec![old],
+                author: who(),
+                committer: who(),
+                message: case.as_bytes().to_vec(),
+            }))
+            .unwrap();
+        repo.compare_and_set_branch(&main, Some(old), tip).unwrap();
+        assert_eq!(repo.read_branch(&main).unwrap(), Some(tip));
+        let marked = cli(
+            &working,
+            &[
+                "patch",
+                "stage",
+                patch.to_str().unwrap(),
+                "--expect",
+                &tip.to_string(),
+                "--selected-only",
+                "--check",
+            ],
+        );
+        assert_eq!(marked.status.success(), accept, "{case}: {marked:?}");
+        assert!(repo.staged_entries().unwrap().is_empty());
+        assert!(repo.pool().verify_blob(blob_id(edited)).is_err());
+        if accept {
+            if case == "off-scope-alias" {
+                assert!(
+                    repo.stage_patch(&patch, &Revision::Commit(tip), true)
+                        .is_err()
+                );
+            } else {
+                let both = repo
+                    .stage_patch(&patch, &Revision::Commit(tip), true)
+                    .unwrap();
+                assert_eq!(json(marked)["result"], serde_json::to_value(both).unwrap());
+            }
+            repo.stage_patch_selected(&patch, &Revision::Commit(tip), false)
+                .unwrap();
+            let committed = repo
+                .commit_staged(&main, who(), b"selected applied".to_vec())
+                .unwrap();
+            assert_ne!(committed, tip);
+        } else {
+            assert!(
+                repo.stage_patch_selected(&patch, &Revision::Commit(tip), false)
+                    .is_err()
+            );
+            assert!(repo.staged_entries().unwrap().is_empty());
+            assert!(repo.pool().verify_blob(blob_id(edited)).is_err());
+        }
+        assert_eq!(
+            fs::read(working.join("replace")).unwrap(),
+            b"older exact bytes"
+        );
+    }
+}
+
+#[test]
+#[ignore = "million-path patch admission holdout"]
+fn selected_patch_stages_above_the_complete_worktree_inventory_budget() {
+    use ravel::format::{Commit, MetadataObject, Mode, TreeEntry};
+    let start = std::time::Instant::now();
+    let family = tempfile::tempdir().unwrap();
+    let root = family.path();
+    let (sender, source, base) = ready(root, "donor");
+    let main = "main".parse().unwrap();
+    fs::write(sender.join("replace"), b"independent large recipient work").unwrap();
+    source
+        .stage_files(vec!["replace".parse().unwrap()])
+        .unwrap();
+    let new = source
+        .commit_staged(&main, who(), b"change one exact path".to_vec())
+        .unwrap();
+    let patch = root.join("tiny.rvp");
+    source
+        .write_compact_patch(&Revision::Commit(base), &Revision::Commit(new), &patch)
+        .unwrap();
+
+    let (working, receiver, _) = ready(root, "receiver");
+    let file = |name: String, mode, child| TreeEntry {
+        name: name.into_bytes(),
+        mode,
+        child,
+    };
+    let old_body = blob_id(b"older exact bytes");
+    let leaf = receiver
+        .pool()
+        .put_metadata(&MetadataObject::Tree(
+            (0..1024)
+                .map(|n| file(format!("file-{n:04}"), Mode::File, old_body))
+                .collect(),
+        ))
+        .unwrap();
+    let huge = receiver
+        .pool()
+        .put_metadata(&MetadataObject::Tree(
+            (0..1024)
+                .map(|n| file(format!("group-{n:04}"), Mode::Directory, leaf))
+                .collect(),
+        ))
+        .unwrap();
+    let tree = receiver
+        .pool()
+        .put_metadata(&MetadataObject::Tree(vec![
+            file("huge".into(), Mode::Directory, huge),
+            file("replace".into(), Mode::File, old_body),
+        ]))
+        .unwrap();
+    let tip = receiver
+        .pool()
+        .put_metadata(&MetadataObject::Commit(Commit {
+            git_witness: None,
+            root: tree,
+            parents: vec![],
+            author: who(),
+            committer: who(),
+            message: b"over one million retained worktree paths".to_vec(),
+        }))
+        .unwrap();
+    receiver
+        .compare_and_set_branch(&main, Some(base), tip)
+        .unwrap();
+    assert_eq!(receiver.read_branch(&main).unwrap(), Some(tip));
+    let legacy_start = std::time::Instant::now();
+    let legacy = receiver
+        .stage_patch(&patch, &Revision::Commit(tip), true)
+        .unwrap_err();
+    let legacy_us = legacy_start.elapsed().as_micros();
+    assert!(
+        legacy.to_string().contains("too many") || legacy.to_string().contains("budget"),
+        "{legacy}"
+    );
+    let selected_start = std::time::Instant::now();
+    receiver
+        .stage_patch_selected(&patch, &Revision::Commit(tip), false)
+        .unwrap();
+    let selected_us = selected_start.elapsed().as_micros();
+    let commit = receiver
+        .commit_staged(&main, who(), b"adopt selected path".to_vec())
+        .unwrap();
+    let selected = root.join("selected");
+    receiver
+        .materialize_paths(
+            &Revision::Commit(commit),
+            &selected,
+            &["replace".parse().unwrap()],
+        )
+        .unwrap();
+    assert_eq!(
+        fs::read(selected.join("replace")).unwrap(),
+        b"independent large recipient work"
+    );
+    assert_eq!(
+        fs::read(working.join("replace")).unwrap(),
+        b"older exact bytes"
+    );
+    let distant = root.join("distant");
+    receiver
+        .materialize_paths(
+            &Revision::Commit(commit),
+            &distant,
+            &["huge/group-1023/file-1023".parse().unwrap()],
+        )
+        .unwrap();
+    assert_eq!(
+        fs::read(distant.join("huge/group-1023/file-1023")).unwrap(),
+        b"older exact bytes"
+    );
+    println!(
+        "{}",
+        serde_json::json!({
+            "other_paths": 1_048_576, "staged_paths": 1, "legacy_refusal": legacy.to_string(),
+            "legacy_check_refusal_micros": legacy_us, "selected_stage_micros": selected_us,
+            "fixture_work_and_checks_micros": start.elapsed().as_micros(),
+            "patch_bytes": fs::metadata(patch).unwrap().len(), "exact_commit_and_distant_path": true
+        })
+    );
+}
