@@ -67,7 +67,7 @@ impl S3Remote {
         let mut confirmed = std::collections::BTreeSet::new();
         let mut writer = PartWriter::new(|data: Vec<u8>| {
             let part = blob_id(&data);
-            if confirmed.insert(part) {
+            if self.profile == SegmentProfile::Standard || confirmed.insert(part) {
                 let (_, uploaded) = self
                     .transport
                     .confirm_batch(vec![(self.part_key(part)?, data)], reconcile)?;
@@ -268,7 +268,13 @@ impl io::Read for SegmentReader<'_> {
             .first()
             .ok_or_else(|| invalid("incomplete S3 Blob part inventory"))?;
         let bytes = self.remaining.min(PART as u64) as usize;
-        if self.current_id == Some(id) && self.current.get_ref().len() == bytes {
+        // Preserve durable resume accounting per logical part, including
+        // repeated references. Do not change the behavior of v1 prefixes or
+        // of the independent Project, artifact and release readers.
+        let can_repeat = self.remote.profile == SegmentProfile::Wide
+            && matches!(self.owner, SegmentOwner::Repository)
+            && self.cache.is_none();
+        if can_repeat && self.current_id == Some(id) && self.current.get_ref().len() == bytes {
             self.current.set_position(0);
         } else {
             // Do not retain the previous part while allocating a different one.
