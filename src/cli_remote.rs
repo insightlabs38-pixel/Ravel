@@ -25,6 +25,14 @@ pub(super) enum RemoteCommand {
     List {
         path: PathBuf,
     },
+    /// Compare exact local and filesystem-remote Commit histories without fetching.
+    Compare {
+        path: PathBuf,
+        #[arg(long, default_value = "@")]
+        from: Revision,
+        #[arg(long, default_value = "main")]
+        branch: BranchName,
+    },
     /// Publish an exact Project Snapshot to a filesystem remote ref.
     ProjectPush {
         path: PathBuf,
@@ -213,6 +221,10 @@ pub(super) fn run(cli: &crate::Cli, c: &RemoteCommand) -> io::Result<()> {
                 .collect();
             json!({"schema":1,"branches":rows})
         }
+        RemoteCommand::Compare { path, from, branch } => {
+            let repository = crate::repository_at(cli)?;
+            json!({"schema":1,"comparison":LocalRemote::open(path)?.compare_history(&repository,from,branch)?})
+        }
         RemoteCommand::ProjectPush {
             path,
             from,
@@ -369,6 +381,29 @@ pub(super) fn run(cli: &crate::Cli, c: &RemoteCommand) -> io::Result<()> {
             "Transferred Project {} through Snapshot {}",
             receipt["project"], receipt["snapshot"]
         )
+    } else if let Some(comparison) = result.get("comparison") {
+        writeln!(
+            out,
+            "Local {} vs {}: {}",
+            comparison["local"].as_str().unwrap_or_default(),
+            comparison["remote"]
+                .as_str()
+                .unwrap_or("(no remote branch)"),
+            comparison["relation"].as_str().unwrap_or_default()
+        )?;
+        if let (Some(local), Some(remote)) = (
+            comparison["local_only"].as_u64(),
+            comparison["remote_only"].as_u64(),
+        ) {
+            writeln!(
+                out,
+                "{local} local-only commits, {remote} remote-only commits; verified commit ancestry, not payloads."
+            )?;
+            for base in comparison["merge_bases"].as_array().into_iter().flatten() {
+                writeln!(out, "  common base: {}", base.as_str().unwrap_or_default())?;
+            }
+        }
+        Ok(())
     } else if let Some(transfer) = result.get("transfer") {
         if let Some(pack) = result.get("pack") {
             writeln!(

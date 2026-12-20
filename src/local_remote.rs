@@ -13,6 +13,7 @@ use crate::{
     selector::Revision,
     snapshots::SnapshotSelector,
 };
+use serde::Serialize;
 use std::{
     fs, io,
     path::{Path, PathBuf},
@@ -21,6 +22,29 @@ use std::{
 pub use crate::local_project_remote::LocalProjectRef;
 
 const READY: &[u8] = b"RAVEL-LOCAL-REMOTE 1\n";
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RemoteRelation {
+    MissingRemoteBranch,
+    Equal,
+    Ahead,
+    Behind,
+    Diverged,
+    Unrelated,
+}
+
+#[derive(Debug, Serialize)]
+pub struct RemoteHistoryComparison {
+    pub branch: String,
+    pub local: String,
+    pub remote: Option<String>,
+    pub relation: RemoteRelation,
+    pub local_only: Option<usize>,
+    pub remote_only: Option<usize>,
+    pub merge_bases: Vec<String>,
+    pub scope: &'static str,
+}
 
 pub struct LocalRemote {
     root: PathBuf,
@@ -63,6 +87,48 @@ impl LocalRemote {
     pub fn branches(&self) -> io::Result<Vec<(BranchName, ObjectId)>> {
         self.store.branches()
     }
+    /// Compare bounded exact Commit histories without fetching objects or
+    /// reading Tree and Blob payloads. No ref is created or updated.
+    pub fn compare_history(
+        &self,
+        source: &Repository,
+        revision: &Revision,
+        branch: &BranchName,
+    ) -> io::Result<RemoteHistoryComparison> {
+        let local = source.inspect_revision(revision)?.id;
+        let remote = self.store.read_branch(branch)?;
+        let Some(head) = remote else {
+            return Ok(RemoteHistoryComparison {
+                branch: branch.as_str().to_owned(),
+                local: local.to_string(),
+                remote: None,
+                relation: RemoteRelation::MissingRemoteBranch,
+                local_only: None,
+                remote_only: None,
+                merge_bases: Vec::new(),
+                scope: "captured_endpoints",
+            });
+        };
+        let graph = crate::graph::compare_independent_histories(source, local, &self.store, head)?;
+        let relation = match (graph.left_only, graph.right_only, graph.bases.is_empty()) {
+            (0, 0, _) => RemoteRelation::Equal,
+            (_, 0, _) => RemoteRelation::Ahead,
+            (0, _, _) => RemoteRelation::Behind,
+            (_, _, true) => RemoteRelation::Unrelated,
+            _ => RemoteRelation::Diverged,
+        };
+        Ok(RemoteHistoryComparison {
+            branch: branch.as_str().to_owned(),
+            local: local.to_string(),
+            remote: Some(head.to_string()),
+            relation,
+            local_only: Some(graph.left_only),
+            remote_only: Some(graph.right_only),
+            merge_bases: graph.bases.into_iter().map(|id| id.to_string()).collect(),
+            scope: "verified_commit_ancestry",
+        })
+    }
+
     pub fn push(
         &self,
         source: &Repository,

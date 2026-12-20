@@ -1,0 +1,30 @@
+{
+    "behind": {
+        "branch": "main",
+        "local": "b121b9abfff8579a7f95ad11d78c6353f98e87e3719987279bea22228c9f941b",
+        "local_only": 0,
+        "merge_bases": [
+            "b121b9abfff8579a7f95ad11d78c6353f98e87e3719987279bea22228c9f941b"
+        ],
+        "relation": "behind",
+        "remote": "f222deccc3b5eac7504863fe7c8bbcf6e98becfa5b025bede79fa08843dc9367",
+        "remote_only": 1,
+        "scope": "verified_commit_ancestry"
+    },
+    "diverged": {
+        "branch": "main",
+        "local": "e2d54fed03231cfebf83b8df01b081336eb61182cb433010abfc29c529947cea",
+        "local_only": 1,
+        "merge_bases": [
+            "b121b9abfff8579a7f95ad11d78c6353f98e87e3719987279bea22228c9f941b"
+        ],
+        "relation": "diverged",
+        "remote": "f222deccc3b5eac7504863fe7c8bbcf6e98becfa5b025bede79fa08843dc9367",
+        "remote_only": 1,
+        "scope": "verified_commit_ancestry"
+    },
+    "git_pin": "b2e5797f6ebdac9998c35459681d4671c3276e8465bbc37a7386a55e833a7428",
+    "remote_commit_not_adopted": true,
+    "source_commits": 242,
+    "working_bytes_and_remote_refs_preserved": true
+}

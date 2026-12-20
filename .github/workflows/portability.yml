@@ -9,6 +9,7 @@ on:
       - 'Cargo.lock'
       - 'src/local_project_remote.rs'
       - 'src/local_remote.rs'
+      - 'tests/local_remote_compare.rs'
       - 'src/bundle.rs'
       - 'src/io.rs'
       - 'src/project_exchange.rs'

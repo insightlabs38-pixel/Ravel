@@ -145,3 +145,24 @@ temporarily unavailable, an older expectation refused ordinary,
 packed and sparse reads without a destination or stage. Restoring
 the same payload let all three exact-head requests verify independently
 across 356 native commits.
+
+### Compare histories before transferring
+
+`ravel remote compare REMOTE [--from REV] [--branch NAME]` reports
+ahead, behind, divergence, equality, unrelated histories, or an
+absent remote branch. Counts are unique Commit identities on each
+side, and the report lists all maximal common bases. Both owners'
+Commit metadata is verified independently within the ancestry budget.
+An absent remote branch reports just the selected local endpoint,
+rather than inventing ancestry counts. Each named endpoint is
+captured once; the report is not a continuing lease on either ref.
+
+This is a local-filesystem operation. It reads no Tree or Blob
+payloads, transfers no objects, and does not edit refs, staging,
+or working files. A later push still needs its own expected remote
+head. In a real 242-commit Ravel history, the command reported a
+one-commit deficit, then exactly one independent Commit on either side.
+The common base, remote and local refs, and a dirty local file matched;
+the client did not acquire the remote Commit during comparison.
+[Exact receipt](../../qualification/LOCAL_REMOTE_COMPARE_PROOF.json).
+Reproduce with `python3 scripts/local-remote-compare-dogfood.py RAVEL RAVEL_GIT EXT4_SCRATCH`.
