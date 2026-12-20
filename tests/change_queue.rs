@@ -208,6 +208,8 @@ outputs=['index.html']
                         budget,
                         "--requests",
                         "1",
+                        "--serve-for",
+                        "30",
                         "--evidence",
                     ])
                     .arg(d.path().join(ledger));
@@ -250,6 +252,7 @@ outputs=['index.html']
             .unwrap();
         let announced: serde_json::Value = serde_json::from_str(&line).unwrap();
         let ready = &announced["queue_preview"];
+        assert_eq!(ready["serve_for_seconds"], 30);
         assert_eq!(ready["snapshot"], full_trial.snapshot);
         assert_eq!(ready["run"], full_trial.run.id.to_string());
         assert_eq!(ready["full_coverage"], false);

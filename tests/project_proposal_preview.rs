@@ -293,8 +293,13 @@ fn preview_fixture(image: Option<String>, focused: bool) {
             let _ = self.0.wait();
         }
     }
+    let timed = focused && image.is_none();
+    let mut launch = command(proposal.operation, if timed { "2" } else { "1" }, "256");
+    if timed {
+        launch.args(["--serve-for", "2"]);
+    }
     let mut child = Guard(
-        command(proposal.operation, "1", "256")
+        launch
             .arg("--evidence")
             .arg(&ledger)
             .stdout(Stdio::piped())
@@ -333,6 +338,12 @@ fn preview_fixture(image: Option<String>, focused: bool) {
         "candidate app\ncandidate lib\n"
     );
     assert!(child.0.wait().unwrap().success());
+    if timed {
+        assert_eq!(ready["serve_for_seconds"], 2);
+        assert!(TcpStream::connect(addr).is_err());
+    } else {
+        assert!(ready.get("serve_for_seconds").is_none());
+    }
     assert_eq!(ready["base"], published.to_string());
     assert_eq!(ready["snapshot"], proposal.snapshot.id.to_string());
     assert_eq!(ready["full_coverage"], false);

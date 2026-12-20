@@ -401,3 +401,11 @@ two-route spool. Two partial responses delivered exactly 12,288 bytes;
 a stale validator fell back to the exact full binary, HEAD stayed
 bodyless, and 304/416 returned no payload. The body-bank archive test
 also checks conditional partial reads with the original source offline.
+
+
+Prepared and previously tested queue previews accept `--serve-for SECONDS`.
+The lease starts after the verified site is ready, not during the build.
+The process stops admitting requests at expiry; a request already admitted
+uses the ordinary HTTP timeouts. An earlier `--requests` limit wins.
+Temporary previews retire with the process. An explicit evidence directory
+retains its original non-authoritative Run and artifact receipts.

@@ -209,7 +209,16 @@ impl SpooledStaticSite {
     }
 
     pub fn serve(&mut self, listener: TcpListener, limit: Option<usize>) -> io::Result<()> {
-        serve_connections(listener, limit, |stream| self.respond(stream))
+        self.serve_with_lease(listener, limit, None)
+    }
+
+    pub(crate) fn serve_with_lease(
+        &mut self,
+        listener: TcpListener,
+        limit: Option<usize>,
+        duration: Option<std::time::Duration>,
+    ) -> io::Result<()> {
+        serve_connections(listener, limit, duration, |stream| self.respond(stream))
     }
 
     pub(crate) fn respond(&mut self, stream: &mut TcpStream) -> io::Result<()> {

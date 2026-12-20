@@ -133,7 +133,16 @@ impl StaticSite {
     }
 
     pub fn serve(&self, listener: TcpListener, limit: Option<usize>) -> io::Result<()> {
-        serve_connections(listener, limit, |stream| self.respond(stream))
+        self.serve_with_lease(listener, limit, None)
+    }
+
+    pub(crate) fn serve_with_lease(
+        &self,
+        listener: TcpListener,
+        limit: Option<usize>,
+        duration: Option<Duration>,
+    ) -> io::Result<()> {
+        serve_connections(listener, limit, duration, |stream| self.respond(stream))
     }
 
     pub(crate) fn respond(&self, stream: &mut TcpStream) -> io::Result<()> {
@@ -167,21 +176,84 @@ impl StaticSite {
     }
 }
 
+/// Validate before building a proposed site. The actual lease starts only
+/// when the independent preview is ready to accept its first request.
+pub(crate) fn validate_preview_lease(
+    serve_for_seconds: Option<u64>,
+) -> io::Result<Option<Duration>> {
+    serve_for_seconds
+        .map(|seconds| {
+            let duration = Duration::from_secs(seconds);
+            if duration.is_zero() || Instant::now().checked_add(duration).is_none() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "preview lease must be positive and representable",
+                ));
+            }
+            Ok(duration)
+        })
+        .transpose()
+}
+
 fn serve_connections(
     listener: TcpListener,
     limit: Option<usize>,
-    mut respond: impl FnMut(&mut TcpStream) -> io::Result<()>,
+    duration: Option<Duration>,
+    respond: impl FnMut(&mut TcpStream) -> io::Result<()>,
 ) -> io::Result<()> {
-    if !listener.local_addr()?.ip().is_loopback() {
+    let address = listener.local_addr()?;
+    if !address.ip().is_loopback() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "listener must be loopback",
         ));
     }
+    if limit == Some(0) {
+        return Ok(());
+    }
+    let Some(duration) = duration else {
+        return accept_connections(listener, limit, None, respond);
+    };
+    let deadline = Instant::now().checked_add(duration).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "preview lease is not representable",
+        )
+    })?;
+    // Leave idle accept blocking on every platform. At expiration one
+    // loopback connection wakes it; when the request limit wins, dropping the
+    // sender ends the scoped timer immediately. The wake never reaches HTTP.
+    std::thread::scope(|scope| {
+        let (cancel, timer) = std::sync::mpsc::channel::<()>();
+        std::thread::Builder::new()
+            .name("ravel-preview-lease".into())
+            .spawn_scoped(scope, move || {
+                if timer.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                    == Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                {
+                    let _ = TcpStream::connect_timeout(&address, Duration::from_millis(100));
+                }
+            })?;
+        let result = accept_connections(listener, limit, Some(deadline), respond);
+        drop(cancel);
+        result
+    })
+}
+
+fn accept_connections(
+    listener: TcpListener,
+    limit: Option<usize>,
+    deadline: Option<Instant>,
+    mut respond: impl FnMut(&mut TcpStream) -> io::Result<()>,
+) -> io::Result<()> {
+    let expired = || deadline.is_some_and(|end| Instant::now() >= end);
     let mut served = 0;
-    while limit.is_none_or(|max| served < max) {
+    while limit.is_none_or(|max| served < max) && !expired() {
         match listener.accept() {
             Ok((mut stream, _)) => {
+                if expired() {
+                    break;
+                }
                 let _ = respond(&mut stream);
                 served += 1;
             }
@@ -1081,5 +1153,60 @@ mod limits {
             read_header(&mut buffer, |chunk| Cursor::new([]).read(chunk)).unwrap(),
             Header::Closed
         );
+    }
+}
+
+#[cfg(test)]
+mod lease_tests {
+    use super::*;
+    use std::sync::mpsc::channel;
+
+    #[test]
+    fn idle_preview_lease_expires_without_calling_the_http_handler() {
+        let listener = StaticSite::listen(([127, 0, 0, 1], 0).into()).unwrap();
+        let address = listener.local_addr().unwrap();
+        let duration = Duration::from_millis(30);
+        let start = Instant::now();
+        let (done, completion) = channel();
+        let worker = std::thread::spawn(move || {
+            let mut requests = 0;
+            let result = serve_connections(listener, None, Some(duration), |_| {
+                requests += 1;
+                Ok(())
+            });
+            done.send((result, requests)).unwrap();
+        });
+        let (result, requests) = completion.recv_timeout(Duration::from_secs(3)).unwrap();
+        result.unwrap();
+        worker.join().unwrap();
+        assert!(start.elapsed() >= duration);
+        assert_eq!(requests, 0);
+        assert!(TcpStream::connect_timeout(&address, Duration::from_secs(1)).is_err());
+    }
+
+    #[test]
+    fn request_limit_cancels_a_long_preview_lease() {
+        let listener = StaticSite::listen(([127, 0, 0, 1], 0).into()).unwrap();
+        let address = listener.local_addr().unwrap();
+        let (done, completion) = channel();
+        let worker = std::thread::spawn(move || {
+            let result =
+                serve_connections(listener, Some(1), Some(Duration::from_secs(60)), |socket| {
+                    socket.write_all(b"fixture")
+                });
+            done.send(result).unwrap();
+        });
+        let mut connection = TcpStream::connect_timeout(&address, Duration::from_secs(1)).unwrap();
+        connection
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let mut response = Vec::new();
+        connection.read_to_end(&mut response).unwrap();
+        assert_eq!(response, b"fixture");
+        completion
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap()
+            .unwrap();
+        worker.join().unwrap();
     }
 }

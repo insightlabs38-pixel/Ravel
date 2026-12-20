@@ -91,6 +91,7 @@ pub struct QueuePreview<'a> {
     pub budget: u64,
     pub port: u16,
     pub requests: Option<usize>,
+    pub serve_for_seconds: Option<u64>,
 }
 
 #[cfg(unix)]
@@ -104,6 +105,8 @@ pub struct QueuePreviewReady {
     pub artifact: String,
     pub url: String,
     pub full_coverage: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub serve_for_seconds: Option<u64>,
 }
 
 /// Retained selection evidence; it carries no CI authority by itself.
@@ -263,6 +266,7 @@ impl Project {
     ) -> io::Result<()> {
         use crate::preview::{SpooledStaticSite, StaticSite};
         use crate::run_store::RunStore;
+        let lease = crate::preview::validate_preview_lease(spec.serve_for_seconds)?;
         let frozen = self.freeze_change_queue(spec.base, spec.sets)?;
         if frozen.report.id != spec.expected.to_string() {
             return Err(io::Error::new(
@@ -332,8 +336,9 @@ impl Project {
             artifact: artifact.id.clone(),
             url: format!("http://{address}"),
             full_coverage: false,
+            serve_for_seconds: spec.serve_for_seconds,
         })?;
-        site.serve(listener, spec.requests)
+        site.serve_with_lease(listener, spec.requests, lease)
     }
 
     /// Prepare a normal protected Snapshot intent for a reviewed queue prefix.

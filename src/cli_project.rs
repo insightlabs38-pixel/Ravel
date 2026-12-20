@@ -207,6 +207,9 @@ pub(super) struct ProjectPreviewProposalArgs {
     port: u16,
     #[arg(long)]
     requests: Option<usize>,
+    /// Stop admitting requests this many seconds after the preview is ready.
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+    serve_for: Option<u64>,
     /// Keep the non-authoritative preview ledger in a new independent directory.
     #[arg(long)]
     evidence: Option<PathBuf>,
@@ -1236,6 +1239,7 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
             docker,
             port,
             requests,
+            serve_for,
             evidence,
             output_budget,
             spool_budget,
@@ -1251,6 +1255,7 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
                     docker: *docker,
                     port: *port,
                     requests: *requests,
+                    serve_for_seconds: *serve_for,
                     evidence: evidence.as_deref(),
                     output_budget: *output_budget,
                     spool_budget: *spool_budget,

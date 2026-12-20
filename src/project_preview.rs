@@ -24,6 +24,7 @@ pub struct ProposalPreview<'a> {
     pub docker: bool,
     pub port: u16,
     pub requests: Option<usize>,
+    pub serve_for_seconds: Option<u64>,
     pub evidence: Option<&'a Path>,
     pub output_budget: Option<u64>,
     pub spool_budget: Option<u64>,
@@ -43,6 +44,8 @@ pub struct ProposalPreviewReady {
     pub artifact: String,
     pub url: String,
     pub full_coverage: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub serve_for_seconds: Option<u64>,
     pub evidence: Option<PathBuf>,
 }
 
@@ -54,6 +57,7 @@ impl Project {
         spec: ProposalPreview<'_>,
         announce: impl FnOnce(ProposalPreviewReady) -> io::Result<()>,
     ) -> io::Result<()> {
+        let lease = crate::preview::validate_preview_lease(spec.serve_for_seconds)?;
         let proposal = self
             .snapshot_intent(spec.operation)?
             .filter(|proposal| proposal.phase == SnapshotPhase::Prepared)
@@ -188,6 +192,7 @@ impl Project {
             artifact: id.to_string(),
             url: format!("http://{address}"),
             full_coverage: false,
+            serve_for_seconds: spec.serve_for_seconds,
             evidence: evidence.clone(),
         };
         // A named ledger survives the process with its explicit scope.
@@ -199,8 +204,10 @@ impl Project {
         }
         announce(ready)?;
         match site {
-            ProposalSite::Resident(site) => site.serve(listener, spec.requests),
-            ProposalSite::Spooled(mut site) => site.serve(listener, spec.requests),
+            ProposalSite::Resident(site) => site.serve_with_lease(listener, spec.requests, lease),
+            ProposalSite::Spooled(mut site) => {
+                site.serve_with_lease(listener, spec.requests, lease)
+            }
         }
     }
 

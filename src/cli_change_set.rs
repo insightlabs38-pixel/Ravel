@@ -168,6 +168,9 @@ pub(super) enum QueueCommand {
         port: u16,
         #[arg(long)]
         requests: Option<usize>,
+        /// Stop admitting requests this many seconds after the preview is ready.
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+        serve_for: Option<u64>,
     },
     /// Prepare one reviewed queue prefix for ordinary fresh protected CI.
     #[command(name = "queue-prepare")]
@@ -287,6 +290,7 @@ pub(super) fn run(
             spool_budget,
             port,
             requests,
+            serve_for,
         }) => p.preview_tested_queue(
             ravel::change_sets::QueuePreview {
                 base,
@@ -299,6 +303,7 @@ pub(super) fn run(
                 budget: *spool_budget,
                 port: *port,
                 requests: *requests,
+                serve_for_seconds: *serve_for,
             },
             |ready| {
                 if cli.json {
