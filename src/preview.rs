@@ -75,60 +75,18 @@ impl StaticSite {
         services: impl IntoIterator<Item = (String, ObjectId)>,
     ) -> io::Result<Self> {
         let mut files = BTreeMap::new();
-        let mut prefixes = std::collections::BTreeSet::new();
-        let mut remaining = MAX_SITE;
-        let mut mounts = Vec::new();
-        let mut manifests = BTreeMap::new();
-        for (name, artifact) in services {
-            if !crate::project_manifest::valid_name(&name)
-                || !prefixes.insert(name.to_ascii_lowercase())
-            {
-                return Err(io::Error::other(
-                    "invalid or duplicate static service route",
-                ));
-            }
-            match manifests.entry(artifact) {
-                std::collections::btree_map::Entry::Vacant(slot) => {
-                    let manifest = store.artifact(artifact)?;
-                    let before = remaining;
-                    charge(
-                        &mut remaining,
-                        &manifest,
-                        "combined static release exceeds memory budget",
-                    )?;
-                    if !manifest
-                        .entries
-                        .iter()
-                        .any(|entry| entry.path == "index.html")
-                    {
-                        return Err(io::Error::other(
-                            "static service artifact has no index.html",
-                        ));
-                    }
-                    slot.insert((manifest, before - remaining));
-                }
-                std::collections::btree_map::Entry::Occupied(slot) => {
-                    // A duplicate immutable manifest still incurs its route's
-                    // full logical byte charge.
-                    remaining = remaining.checked_sub(slot.get().1).ok_or_else(|| {
-                        io::Error::new(
-                            io::ErrorKind::InvalidInput,
-                            "combined static release exceeds memory budget",
-                        )
-                    })?;
-                }
-            }
-            mounts.push((name, artifact));
-        }
-        if mounts.is_empty() {
-            return Err(io::Error::other("static release has no verified routes"));
-        }
+        let plan = prepare_static_mounts(
+            store,
+            services,
+            MAX_SITE,
+            "combined static release exceeds memory budget",
+        )?;
         let pool = LoosePool::open_existing(&store.root().join("artifact-pool"))?;
         let mut verified = BTreeMap::new();
-        for (name, artifact) in mounts {
+        for (name, artifact) in plan.mounts {
             mount_files(
                 &pool,
-                &manifests[&artifact].0,
+                &plan.manifests[&artifact].0,
                 &name,
                 &mut files,
                 if SHARE { Some(&mut verified) } else { None },
@@ -325,6 +283,61 @@ fn read_header(
         }
     }
     Ok(Header::Limit)
+}
+
+struct StaticMountPlan {
+    mounts: Vec<(String, ObjectId)>,
+    manifests: BTreeMap<ObjectId, (Artifact, u64)>,
+}
+
+fn prepare_static_mounts(
+    store: &RunStore,
+    services: impl IntoIterator<Item = (String, ObjectId)>,
+    byte_budget: u64,
+    budget_error: &'static str,
+) -> io::Result<StaticMountPlan> {
+    let mut prefixes = std::collections::BTreeSet::new();
+    let mut remaining = byte_budget;
+    let mut mounts = Vec::new();
+    let mut manifests = BTreeMap::new();
+    for (name, artifact) in services {
+        if !crate::project_manifest::valid_name(&name)
+            || !prefixes.insert(name.to_ascii_lowercase())
+        {
+            return Err(io::Error::other(
+                "invalid or duplicate static service route",
+            ));
+        }
+        match manifests.entry(artifact) {
+            std::collections::btree_map::Entry::Vacant(slot) => {
+                let manifest = store.artifact(artifact)?;
+                let before = remaining;
+                charge(&mut remaining, &manifest, budget_error)?;
+                if !manifest
+                    .entries
+                    .iter()
+                    .any(|entry| entry.path == "index.html")
+                {
+                    return Err(io::Error::other(
+                        "static service artifact has no index.html",
+                    ));
+                }
+                slot.insert((manifest, before - remaining));
+            }
+            std::collections::btree_map::Entry::Occupied(slot) => {
+                // A duplicate immutable manifest still incurs its route's
+                // full logical byte charge.
+                remaining = remaining
+                    .checked_sub(slot.get().1)
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, budget_error))?;
+            }
+        }
+        mounts.push((name, artifact));
+    }
+    if mounts.is_empty() {
+        return Err(io::Error::other("static release has no verified routes"));
+    }
+    Ok(StaticMountPlan { mounts, manifests })
 }
 
 pub(crate) fn charge(

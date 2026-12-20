@@ -8,6 +8,7 @@ use std::{
 pub struct SpooledStaticSite {
     file: File,
     files: BTreeMap<String, (u64, u64)>,
+    mounted: bool,
 }
 
 impl SpooledStaticSite {
@@ -19,6 +20,44 @@ impl SpooledStaticSite {
             &artifact,
             "artifact exceeds the requested preview byte budget",
         )?;
+        Self::seal(
+            store,
+            false,
+            artifact
+                .entries
+                .iter()
+                .map(|entry| (entry.path.clone(), entry)),
+        )
+    }
+
+    /// Mount multiple checked artifact trees without keeping their bodies in
+    /// process memory. Each route pays its logical budget even when data repeats.
+    pub fn compose(
+        store: &RunStore,
+        routes: impl IntoIterator<Item = (String, ObjectId)>,
+        byte_budget: u64,
+    ) -> io::Result<Self> {
+        let plan = prepare_static_mounts(
+            store,
+            routes,
+            byte_budget,
+            "combined static preview exceeds the requested disk budget",
+        )?;
+        let entries = plan.mounts.iter().flat_map(|(mount, id)| {
+            plan.manifests[id]
+                .0
+                .entries
+                .iter()
+                .map(move |item| (format!("{mount}/{}", item.path), item))
+        });
+        Self::seal(store, true, entries)
+    }
+
+    fn seal<'a>(
+        store: &RunStore,
+        mounted: bool,
+        entries: impl IntoIterator<Item = (String, &'a crate::artifacts::ArtifactEntry)>,
+    ) -> io::Result<Self> {
         let pool = LoosePool::open_existing(&store.root().join("artifact-pool"))?;
         // Anonymous temporary storage belongs to this preview, not the Run
         // store. No user-owned file can be replaced or exposed by a later open.
@@ -26,7 +65,8 @@ impl SpooledStaticSite {
         let mut files = BTreeMap::new();
         let mut sealed = BTreeMap::<ObjectId, (u64, u64)>::new();
         let mut offset = 0u64;
-        for entry in artifact.entries {
+        for (path, entry) in entries {
+            let _: RepoPath = path.parse().map_err(io::Error::other)?;
             let id = entry.blob.parse().map_err(io::Error::other)?;
             let part = match sealed.entry(id) {
                 std::collections::btree_map::Entry::Occupied(row) => {
@@ -49,7 +89,12 @@ impl SpooledStaticSite {
                     part
                 }
             };
-            files.insert(entry.path, part);
+            if files.insert(path, part).is_some() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "duplicate spooled preview path",
+                ));
+            }
         }
         if file.metadata()?.len() != offset {
             return Err(io::Error::new(
@@ -57,7 +102,21 @@ impl SpooledStaticSite {
                 "verified preview spool length differs",
             ));
         }
-        Ok(Self { file, files })
+        Ok(Self {
+            file,
+            files,
+            mounted,
+        })
+    }
+
+    fn asset_path(&self, url: &str) -> Option<String> {
+        if self.mounted {
+            let route = url.split('?').next()?;
+            if route.len() > 1 && route.ends_with('/') {
+                return request_path(&format!("{route}index.html"));
+            }
+        }
+        request_path(url)
     }
 
     pub fn serve(&mut self, listener: TcpListener, limit: Option<usize>) -> io::Result<()> {
@@ -69,7 +128,7 @@ impl SpooledStaticSite {
         let Some((url, head)) = read_request(stream, &mut header)? else {
             return Ok(());
         };
-        let Some((offset, length, content)) = request_path(url).and_then(|path| {
+        let Some((offset, length, content)) = self.asset_path(url).and_then(|path| {
             self.files
                 .get(&path)
                 .map(|&(offset, length)| (offset, length, mime(&path)))
@@ -181,6 +240,90 @@ mod tests {
                 assert_eq!(get.read(&mut [0]).unwrap(), 0);
             }
             worker.join().unwrap();
+        });
+    }
+}
+
+#[cfg(all(test, unix))]
+mod composed_tests {
+    use super::*;
+    use crate::artifacts::{ArtifactEntry, identity};
+
+    #[test]
+    fn composed_disk_preview_charges_all_routes_but_seals_repeated_payload_once() {
+        let work = tempfile::tempdir().unwrap();
+        std::fs::create_dir(work.path().join("source")).unwrap();
+        let pool = LoosePool::open(&work.path().join("source")).unwrap();
+        std::fs::create_dir(work.path().join("runtime")).unwrap();
+        let store = RunStore::open(&work.path().join("runtime"), true).unwrap();
+        let bytes = (17 << 20) + 43;
+        let common = pool.put_blob(io::repeat(b'X').take(bytes), bytes).unwrap();
+        let control = |page: &[u8]| {
+            let index = pool.put_blob(page, page.len() as u64).unwrap();
+            let entries = vec![
+                ArtifactEntry {
+                    path: "asset.bin".into(),
+                    mode: 1,
+                    bytes,
+                    blob: common.to_string(),
+                },
+                ArtifactEntry {
+                    path: "index.html".into(),
+                    mode: 1,
+                    bytes: page.len() as u64,
+                    blob: index.to_string(),
+                },
+            ];
+            let artifact = identity(&entries).unwrap();
+            store
+                .import_cache_artifact_from_pool(
+                    &pool,
+                    &Artifact {
+                        id: artifact.to_string(),
+                        entries,
+                    },
+                )
+                .unwrap();
+            artifact
+        };
+        let a = control(b"alpha");
+        let b = control(b"beta");
+        let routes = || [("app".to_string(), a), ("docs".to_string(), b)];
+        let logical = bytes * 2 + 9;
+        assert!(StaticSite::compose(&store, a, routes()).is_err());
+        assert!(SpooledStaticSite::compose(&store, routes(), logical - 1).is_err());
+        assert!(
+            SpooledStaticSite::compose(&store, [("App".into(), a), ("app".into(), b)], logical)
+                .is_err()
+        );
+        let mut site = SpooledStaticSite::compose(&store, routes(), logical).unwrap();
+        assert_eq!(site.files["app/asset.bin"], site.files["docs/asset.bin"]);
+        assert_eq!(site.file.metadata().unwrap().len(), bytes + 9);
+        let listener = StaticSite::listen(([127, 0, 0, 1], 0).into()).unwrap();
+        let address = listener.local_addr().unwrap();
+        std::thread::scope(|scope| {
+            let serving = scope.spawn(|| site.serve(listener, Some(4)).unwrap());
+            let request = |method: &str, path: &str| {
+                let mut stream = TcpStream::connect(address).unwrap();
+                write!(
+                    stream,
+                    "{method} {path} HTTP/1.1\r\nHost: {address}\r\n\r\n"
+                )
+                .unwrap();
+                let mut data = String::new();
+                stream.read_to_string(&mut data).unwrap();
+                data
+            };
+            let app = request("GET", "/app/");
+            let docs = request("GET", "/docs/");
+            let head = request("HEAD", "/docs/asset.bin");
+            let absent = request("GET", "/unknown/");
+            serving.join().unwrap();
+            assert!(app.ends_with("\r\n\r\nalpha"), "{app}");
+            assert!(docs.ends_with("\r\n\r\nbeta"), "{docs}");
+            assert!(head.contains(&format!("Content-Length: {bytes}\r\n")));
+            assert!(head.ends_with("\r\n\r\n"));
+            assert!(absent.contains("404 Not Found"), "{absent}");
         });
     }
 }

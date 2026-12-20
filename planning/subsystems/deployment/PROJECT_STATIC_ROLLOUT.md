@@ -156,3 +156,12 @@ Linux reported 26,841,088 resident bytes when the listener was ready;
 that is an observation at readiness, not a peak memory result.
 [Receipt](../../research/deployment/SPOOLED_STATIC_ASSET.json)
 and [reproducer](../../../scripts/spooled-preview-holdout.py).
+
+For a private multi-site rehearsal, use `ravel pipeline preview-composed
+--mount app=APP_ARTIFACT --mount docs=DOCS_ARTIFACT --spool-budget BYTES`.
+The verified artifacts are mounted at disjoint `/app/` and `/docs/`
+routes. The caller's aggregate logical budget charges each route; shared
+verified payloads occupy one physical spool range. This does not publish
+a release, change the persistent serving budget, or confer Run authority.
+[Receipt](../../research/deployment/COMPOSED_STATIC_PREVIEW.json) and
+[reproducer](../../../scripts/composed-preview-holdout.py).

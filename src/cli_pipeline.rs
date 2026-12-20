@@ -210,6 +210,20 @@ pub(super) enum PipelineCommand {
         #[arg(long)]
         spool_budget: Option<u64>,
     },
+    /// Preview disjoint verified artifacts on loopback with one private disk spool.
+    PreviewComposed {
+        /// One route prefix and verified artifact ID: NAME=ARTIFACT_ID.
+        #[arg(long = "mount", required = true)]
+        mounts: Vec<String>,
+        #[arg(long)]
+        spool_budget: u64,
+        #[arg(long, default_value_t = 0)]
+        port: u16,
+        #[arg(long)]
+        project: bool,
+        #[arg(long)]
+        requests: Option<usize>,
+    },
     /// Mark a stopped runner interrupted; does not replay commands.
     Recover {
         id: Uuid,
@@ -1089,6 +1103,44 @@ pub(super) fn run(cli: &crate::Cli, c: &PipelineCommand) -> io::Result<()> {
                 out.flush()?;
             }
             serve(listener)
+        }
+        PipelineCommand::PreviewComposed {
+            mounts,
+            spool_budget,
+            port,
+            project,
+            requests,
+        } => {
+            let routes = mounts
+                .iter()
+                .map(|item| {
+                    let (name, id) = item
+                        .split_once('=')
+                        .ok_or_else(|| bad("preview mount requires NAME=ARTIFACT_ID"))?;
+                    Ok((name.to_owned(), id.parse().map_err(io::Error::other)?))
+                })
+                .collect::<io::Result<Vec<_>>>()?;
+            let context = Source::context(cli, *project)?;
+            let store = RunStore::open_read_only(&context.metadata())?;
+            let count = routes.len();
+            let mut site =
+                ravel::preview::SpooledStaticSite::compose(&store, routes, *spool_budget)?;
+            let listener = ravel::preview::StaticSite::listen(([127, 0, 0, 1], *port).into())?;
+            {
+                let mut out = io::stdout().lock();
+                let address = listener.local_addr()?;
+                if cli.json {
+                    writeln!(
+                        out,
+                        "{}",
+                        json!({"schema":1,"url":format!("http://{address}"),"routes":count,"spooled":true})
+                    )?;
+                } else {
+                    writeln!(out, "Composed preview at http://{address} ({count} routes)")?;
+                }
+                out.flush()?;
+            }
+            site.serve(listener, *requests)
         }
         PipelineCommand::Recover { id, project } => {
             #[cfg(unix)]
