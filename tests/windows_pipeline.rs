@@ -147,7 +147,10 @@ fn windows_serial_pipeline_captures_verified_outputs_and_leaves_source_untouched
 
 #[test]
 fn windows_project_run_checks_exact_two_component_snapshot_without_release_authority() {
-    use ravel::{project::Project, project_manifest::ComponentSpec, snapshots::SnapshotSelector};
+    use ravel::{
+        project::{ComponentSpec, Project},
+        snapshots::SnapshotSelector,
+    };
     use std::collections::BTreeMap;
     let root = tempfile::tempdir().unwrap();
     let exe = fixture(root.path());
