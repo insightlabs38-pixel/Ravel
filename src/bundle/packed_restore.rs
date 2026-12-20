@@ -291,6 +291,71 @@ pub(crate) fn read_private_packed_records(
     Ok((records, builder))
 }
 
+pub(crate) struct PackedArchiveRead<'a> {
+    pub byte_budget: Option<u64>,
+    pub object_limit: usize,
+    pub rows_per_pack: usize,
+    pub between_packs: &'a str,
+}
+
+pub(crate) type ArchivePackedRecords = (
+    BTreeMap<ObjectId, Kind>,
+    Vec<PackAttachment>,
+    Option<RestorePack>,
+);
+
+/// Set each verified physical pack live within one unpublished archive restore.
+pub(crate) fn read_multi_packed_records(
+    repo: &Repository,
+    count: usize,
+    input: &mut impl Read,
+    total: &mut u64,
+    limits: PackedArchiveRead<'_>,
+) -> io::Result<ArchivePackedRecords> {
+    use crate::blob_pack::MAX_BYTES as PACK_BYTES;
+    let mut attachments = Vec::new();
+    let mut pack: Option<crate::pack_catalog::RestorePack> = None;
+    let mut rows = 0;
+    let mut bytes = 0u64;
+    let inventory = repo.pool().populate_provisional(|population| {
+        super::read_record_inventory_with_admission(
+            count,
+            input,
+            total,
+            limits.byte_budget,
+            limits.object_limit,
+            |source, id, kind, len| {
+                if kind != Kind::Blob {
+                    return write_bundle_record(population, source, id, kind, len);
+                }
+                if len > PACK_BYTES {
+                    return Err(invalid("archive Blob exceeds its physical pack budget"));
+                }
+                if rows == limits.rows_per_pack || bytes > PACK_BYTES - len {
+                    attachments.push(
+                        pack.take()
+                            .ok_or_else(|| invalid("archive lost a staged pack"))?
+                            .publish()?,
+                    );
+                    restore_cut(limits.between_packs);
+                    rows = 0;
+                    bytes = 0;
+                }
+                if pack.is_none() {
+                    pack = Some(repo.pool().begin_private_restore_pack()?);
+                }
+                pack.as_mut()
+                    .ok_or_else(|| invalid("archive lost its staged pack"))?
+                    .push(source, id, len)?;
+                rows += 1;
+                bytes += len;
+                Ok(())
+            },
+        )
+    })?;
+    Ok((inventory, attachments, pack))
+}
+
 pub(crate) fn fence_reader(repo: &Repository) -> io::Result<()> {
     fence_reader_with_layout(repo, None).map(|_| ())
 }

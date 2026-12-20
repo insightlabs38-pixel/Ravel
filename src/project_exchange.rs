@@ -76,6 +76,13 @@ fn archive_compact_limits(budget: Option<u64>) -> io::Result<bundle::compact::Li
 }
 
 #[derive(Debug, Serialize)]
+pub struct PackedArchiveRepository {
+    pub repository: Uuid,
+    pub packs: Vec<crate::pool::PackAttachment>,
+    pub minimum_repository_schema: u32,
+}
+
+#[derive(Debug, Serialize)]
 pub struct ProjectExchangeReceipt {
     pub project: Uuid,
     pub snapshot: String,
@@ -83,6 +90,8 @@ pub struct ProjectExchangeReceipt {
     pub repositories: usize,
     pub objects: usize,
     pub object_bytes: u64,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub packed_repositories: Vec<PackedArchiveRepository>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub primary_ref: Option<String>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
@@ -603,6 +612,27 @@ pub fn restore_ref_bundle_with_budget(
     restore_with(input, into, None, None, byte_budget, || {})
 }
 
+/// Restore existing full Project archive bytes directly into independent
+/// per-repository Blob packs. No loose Blob staging and no remote reads.
+pub fn restore_packed_archive(
+    input: &Path,
+    into: &Path,
+    reference: Option<&BranchName>,
+    byte_budget: Option<u64>,
+) -> io::Result<ProjectExchangeReceipt> {
+    restore_with_layout(
+        input,
+        into,
+        reference,
+        None,
+        FullArchiveRestore {
+            byte_budget,
+            packed: true,
+        },
+        || {},
+    )
+}
+
 /// Restore published refs from an exact base and increment without writing
 /// a reconstructed archive. The Project is not ready until both verify.
 pub fn restore_ref_delta(
@@ -639,7 +669,7 @@ fn restore_delta_with(
         BufReader::new(source),
         into,
         None,
-        admission.target,
+        admission.target.into(),
         |actual, _| {
             if actual != project {
                 return Err(invalid("Project increment does not match its base Project"));
@@ -1946,7 +1976,7 @@ pub(crate) fn restore_bound_snapshot_file(
         BufReader::new(input),
         into,
         Some(reference),
-        None,
+        None.into(),
         |actual, head| {
             if (actual, head) != (project, snapshot) {
                 return Err(invalid(
@@ -1975,7 +2005,7 @@ pub(crate) fn restore_verified_snapshot_input(
         bundle::compact::Input::from_stream(input, archive_compact_limits(byte_budget)?)?,
         into,
         Some(reference),
-        byte_budget,
+        byte_budget.into(),
         |actual, head| {
             if (actual, head) != (project, snapshot) {
                 return Err(invalid(
@@ -1989,6 +2019,21 @@ pub(crate) fn restore_verified_snapshot_input(
     )
 }
 
+#[derive(Clone, Copy)]
+struct FullArchiveRestore {
+    byte_budget: Option<u64>,
+    packed: bool,
+}
+
+impl From<Option<u64>> for FullArchiveRestore {
+    fn from(byte_budget: Option<u64>) -> Self {
+        Self {
+            byte_budget,
+            packed: false,
+        }
+    }
+}
+
 fn restore_with(
     input: &Path,
     into: &Path,
@@ -1997,12 +2042,30 @@ fn restore_with(
     byte_budget: Option<u64>,
     before_ready: impl FnOnce(),
 ) -> io::Result<ProjectExchangeReceipt> {
-    let file = crate::io::open_regular_nofollow(input)?;
-    restore_from(
-        bundle::compact::Input::open(file, archive_compact_limits(byte_budget)?)?,
+    restore_with_layout(
+        input,
         into,
         reference,
-        byte_budget,
+        expected_identity,
+        byte_budget.into(),
+        before_ready,
+    )
+}
+
+fn restore_with_layout(
+    input: &Path,
+    into: &Path,
+    reference: Option<&BranchName>,
+    expected_identity: Option<(Uuid, ObjectId)>,
+    layout: FullArchiveRestore,
+    before_ready: impl FnOnce(),
+) -> io::Result<ProjectExchangeReceipt> {
+    let file = crate::io::open_regular_nofollow(input)?;
+    restore_from(
+        bundle::compact::Input::open(file, archive_compact_limits(layout.byte_budget)?)?,
+        into,
+        reference,
+        layout,
         |project, snapshot| {
             if expected_identity.is_some_and(|expected| expected != (project, snapshot)) {
                 return Err(invalid(
@@ -2020,7 +2083,7 @@ fn restore_from(
     source: impl Read,
     into: &Path,
     reference: Option<&BranchName>,
-    byte_budget: Option<u64>,
+    layout: FullArchiveRestore,
     check_identity: impl FnOnce(Uuid, ObjectId) -> io::Result<()>,
     check_members: impl FnOnce(&Snapshot, &BTreeMap<Uuid, Repository>) -> io::Result<()>,
     before_ready: impl FnOnce(),
@@ -2055,6 +2118,7 @@ fn restore_from(
     check_identity(input.project, head.id)?;
     restore_project_directory(into, |stage, final_root| {
         let mut target = RestoreTarget::create(stage, &input)?;
+        let mut packed_repositories = Vec::new();
         for (repository, group) in expected {
             let checkpoint = Uuid::from_bytes(read(&mut reader)?);
             if checkpoint != repository {
@@ -2067,13 +2131,41 @@ fn restore_from(
             let location = target.area.join(repository.to_string());
             fs::create_dir(&location)?;
             let repo = Repository::initialize_restored(&location, repository, |repo| {
-                let actual = bundle::read_private_records_with_budget(
-                    repo.pool(),
-                    count,
-                    &mut reader,
-                    &mut target.bytes,
-                    byte_budget,
-                )?;
+                let actual = if layout.packed {
+                    let (actual, mut packs, finish) = bundle::read_multi_packed_records(
+                        repo,
+                        count,
+                        &mut reader,
+                        &mut target.bytes,
+                        bundle::PackedArchiveRead {
+                            byte_budget: layout.byte_budget,
+                            object_limit: MAX_OBJECTS,
+                            rows_per_pack: crate::blob_pack::MAX_ROWS,
+                            between_packs: "packed-project-archive-between-packs",
+                        },
+                    )?;
+                    if let Some(tail) = finish {
+                        packs.push(tail.publish()?);
+                    }
+                    if !packs.is_empty() {
+                        bundle::fence_reader(repo)?;
+                        packed_repositories.push(PackedArchiveRepository {
+                            repository,
+                            packs,
+                            minimum_repository_schema: bundle::PACKED_RESTORE_SCHEMA,
+                        });
+                    }
+                    bundle::restore_cut("packed-project-archive-before-closure");
+                    actual
+                } else {
+                    bundle::read_private_records_with_budget(
+                        repo.pool(),
+                        count,
+                        &mut reader,
+                        &mut target.bytes,
+                        layout.byte_budget,
+                    )?
+                };
                 if actual != group.closure(repo)? {
                     return Err(invalid(
                         "Project bundle members differ from the exact repository closure",
@@ -2092,7 +2184,9 @@ fn restore_from(
             ));
         }
         check_members(head, &target.repositories)?;
-        target.finish(final_root, &input, reference, before_ready)
+        let mut receipt = target.finish(final_root, &input, reference, before_ready)?;
+        receipt.packed_repositories = packed_repositories;
+        Ok(receipt)
     })
 }
 
@@ -2378,6 +2472,7 @@ impl Selection {
             objects,
             object_bytes,
             object_transfer: None,
+            packed_repositories: Vec::new(),
             primary_ref: self.refs.as_ref().map(|r| r.primary.as_str().to_owned()),
             refs: self.refs.as_ref().map_or_else(BTreeMap::new, |r| {
                 r.heads
@@ -2492,7 +2587,7 @@ mod tests {
             panic!("increment restore did not reach the cut point");
         }
         let reference = "main".parse().unwrap();
-        restore_with(
+        restore_with_layout(
             Path::new(&bundle),
             Path::new(&into),
             if std::env::var_os("RAVEL_RESTORE_CUT_REFS").is_some() {
@@ -2501,7 +2596,10 @@ mod tests {
                 Some(&reference)
             },
             None,
-            None,
+            FullArchiveRestore {
+                byte_budget: None,
+                packed: std::env::var_os("RAVEL_TEST_PROJECT_ARCHIVE_PACKED").is_some(),
+            },
             || {
                 if std::env::var_os("RAVEL_PROJECT_RESTORE_DIRECTORY_CUT").is_none() {
                     std::process::exit(71);
@@ -2971,6 +3069,14 @@ mod project_publication_directory_tests {
         let exact = project.resume_snapshot(token.operation).unwrap();
         let archive = t.path().join("archive");
         project.write_ref_bundle(&main, &archive).unwrap();
+        let compact_named = t.path().join("compact-named");
+        project
+            .write_ref_bundle_compact(&main, &compact_named)
+            .unwrap();
+        let snapshot_archive = t.path().join("compact-snapshot");
+        project
+            .write_snapshot_bundle_compact(&SnapshotSelector::Id(exact.id), &snapshot_archive)
+            .unwrap();
         for owner in owners {
             fs::rename(&owner, owner.with_extension("offline")).unwrap();
         }
@@ -3011,6 +3117,60 @@ mod project_publication_directory_tests {
                 assert_eq!(fs::read_dir(&output).unwrap().count(), 0);
             }
             fs::remove_dir(&output).unwrap();
+        }
+        let packed_cut = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "project_exchange::tests::project_restore_cut_child",
+            ])
+            .env("RAVEL_RESTORE_CUT_BUNDLE", &archive)
+            .env("RAVEL_RESTORE_CUT_INTO", &output)
+            .env("RAVEL_RESTORE_CUT_REFS", "1")
+            .env("RAVEL_TEST_PROJECT_ARCHIVE_PACKED", "1")
+            .env(
+                "RAVEL_TEST_BUNDLE_CUT",
+                "packed-project-archive-before-closure",
+            )
+            .status()
+            .unwrap();
+        assert_eq!(packed_cut.code(), Some(81));
+        assert!(!output.exists());
+        let corrupted = t.path().join("corrupt-footer");
+        let mut wire = fs::read(&archive).unwrap();
+        *wire.last_mut().unwrap() ^= 1;
+        fs::write(&corrupted, wire).unwrap();
+        assert!(
+            restore_packed_archive(&corrupted, &output, None, None)
+                .unwrap_err()
+                .to_string()
+                .contains("checksum")
+        );
+        assert!(!output.exists());
+        assert!(restore_packed_archive(&archive, &output, None, Some(1)).is_err());
+        assert!(!output.exists());
+        for (input, reference) in [
+            (&archive, None),
+            (&compact_named, None),
+            (&snapshot_archive, Some(&main)),
+        ] {
+            let test = tempfile::tempdir_in(t.path()).unwrap();
+            let packed = test.path().join("packed");
+            let proof = restore_packed_archive(input, &packed, reference, None).unwrap();
+            assert_eq!(proof.snapshot, exact.id.to_string());
+            assert_eq!(proof.packed_repositories.len(), 2);
+            assert!(proof.packed_repositories.iter().all(|row| {
+                row.packs.len() == 1
+                    && row.packs[0].entries == 1
+                    && row.minimum_repository_schema == bundle::PACKED_RESTORE_SCHEMA
+            }));
+            let project = Project::open(&packed).unwrap();
+            assert_eq!(project.snapshot_ref(&main).unwrap(), Some(exact.id));
+            let materialized = test.path().join("materialized");
+            project
+                .materialize_snapshot(&SnapshotSelector::Id(exact.id), &materialized)
+                .unwrap();
+            assert_eq!(fs::read(materialized.join("app/payload")).unwrap(), b"app");
+            assert_eq!(fs::read(materialized.join("dep/payload")).unwrap(), b"dep");
         }
         restore_ref_bundle(&archive, &output).unwrap();
         let restored = Project::open(&output).unwrap();

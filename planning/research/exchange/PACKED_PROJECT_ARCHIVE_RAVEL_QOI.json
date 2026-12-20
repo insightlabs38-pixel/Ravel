@@ -1,0 +1,22 @@
+{
+  "source_git_pins": [
+    "8e84d382c52f5c51e728d262a9cc000898a55c63a0665519c6527c57ebd43718",
+    "ffb2d2cb74a1de60819b21b939f7209aa53e91c1"
+  ],
+  "exact_refs": {
+    "baseline": "8fba443b7075293d3f7cc8bc888a12a9dd2fc5ef208b988694f5a29cec3066a4",
+    "main": "f0104f49e9186923468039bcb36a996e83f84f10c2c8d18359642fb7def4f456"
+  },
+  "object_count": 10525,
+  "decoded_bytes": 126340370,
+  "loose_allocated_bytes": 155828224,
+  "packed_allocated_bytes": 58699776,
+  "verified_pack_rows": [
+    4442,
+    279
+  ],
+  "offline": true,
+  "decoded_budget_refused": true,
+  "exact_component_bytes": true,
+  "standalone_and_named_packed_rehearsals": true
+}

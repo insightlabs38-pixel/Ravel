@@ -3,8 +3,8 @@ use crate::{
     bundle::{BundleReceipt, restore},
     project::Project,
     project_exchange::{
-        ProjectExchangeReceipt, restore_ref_bundle_with_budget, restore_ref_delta_with_budgets,
-        restore_snapshot_bundle_with_budget,
+        ProjectExchangeReceipt, restore_packed_archive, restore_ref_bundle_with_budget,
+        restore_ref_delta_with_budgets, restore_snapshot_bundle_with_budget,
     },
     repository::Repository,
 };
@@ -96,11 +96,36 @@ pub fn verify_project_archive_with_budget(
     parent: Option<&Path>,
     byte_budget: Option<u64>,
 ) -> io::Result<ProjectExchangeReceipt> {
+    verify_project_snapshot(parent, |destination, reference| {
+        restore_snapshot_bundle_with_budget(input, destination, reference, byte_budget)
+    })
+}
+
+pub fn verify_packed_project_archive(
+    input: &Path,
+    parent: Option<&Path>,
+    named_refs: bool,
+    byte_budget: Option<u64>,
+) -> io::Result<ProjectExchangeReceipt> {
+    if named_refs {
+        verify_project_refs(parent, |destination| {
+            restore_packed_archive(input, destination, None, byte_budget)
+        })
+    } else {
+        verify_project_snapshot(parent, |destination, reference| {
+            restore_packed_archive(input, destination, Some(reference), byte_budget)
+        })
+    }
+}
+
+fn verify_project_snapshot(
+    parent: Option<&Path>,
+    restore: impl FnOnce(&Path, &crate::refs::BranchName) -> io::Result<ProjectExchangeReceipt>,
+) -> io::Result<ProjectExchangeReceipt> {
     let temp = scratch(parent)?;
     let destination = temp.path().join("project");
     let reference = "recovered".parse().map_err(io::Error::other)?;
-    let receipt =
-        restore_snapshot_bundle_with_budget(input, &destination, &reference, byte_budget)?;
+    let receipt = restore(&destination, &reference)?;
     let project = Project::open(&destination)?;
     let checked = project.verify_snapshot(&receipt.snapshot.parse()?, true)?;
     if checked.snapshot != receipt.snapshot

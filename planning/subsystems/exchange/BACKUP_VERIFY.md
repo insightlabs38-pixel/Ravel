@@ -157,6 +157,21 @@ restored and independently verified 1,002,915 objects in two packs
 sender offline; default admission refused before creating a destination.
 A process cut after sealing the first pack left no visible repository.
 
+### Pack a full Project archive directly on restore
+
+Add `--packed` to `project restore`, `restore-refs`, `verify-bundle` or
+`verify-bundle-refs` for a full archive. Existing raw and compact archive
+bytes work unchanged. Each independent repository owns its verified
+Blob packs; metadata and ref visibility still require the exact complete
+archive. A checksum failure or interruption cannot publish half a Project.
+Incremental backups retain their separate restore path.
+
+A [two-history holdout](../../research/exchange/PACKED_PROJECT_ARCHIVE_RAVEL_QOI.json)
+restored 10,525 objects from real Ravel and QOI histories. The allocated
+component stores went from 155.8 MB loose to 58.7 MB packed, with both exact
+named refs, exact source files and large test assets. The sender was
+offline, and both named and single-Snapshot packed rehearsals verified.
+
 ### Wide portable Project archives
 
 Supply `--byte-budget BYTES` independently to a full Project archive writer,

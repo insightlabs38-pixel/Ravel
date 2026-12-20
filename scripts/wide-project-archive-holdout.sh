@@ -77,6 +77,36 @@ r restored project workspace materialize recovered --into "$root/files" >/dev/nu
 for label in app lib; do
     sha256sum "$root/files/$label/archive-wide.bin" | cut -d' ' -f1 | cmp - "$root/$label.hash"
 done
+if [[ "${RAVEL_ARCHIVE_COMPARE_PACKED:-0}" == 1 ]]; then
+    reject r . project restore-refs "$root/refs" --into "$root/refused-packed" --packed --byte-budget "$each"
+    test ! -e "$root/refused-packed"
+    r . project verify-bundle "$root/snapshot" --scratch "$root" --packed --byte-budget "$cap" >"$root/snapshot-packed.json"
+    r . project verify-bundle-refs "$root/refs" --scratch "$root" --packed --byte-budget "$cap" >"$root/refs-packed-verified.json"
+    r . project restore-refs "$root/refs" --into "$root/packed" --packed --byte-budget "$cap" >"$root/refs-packed.json"
+    cmp <(jq -cS .exchange "$root/snapshot.json") <(jq -cS '.exchange | del(.packed_repositories)' "$root/snapshot-packed.json")
+    cmp <(jq -cS .exchange "$root/refs.json") <(jq -cS '.exchange | del(.packed_repositories)' "$root/refs-packed-verified.json")
+    cmp <(jq -cS .exchange "$root/refs.json") <(jq -cS '.exchange | del(.packed_repositories)' "$root/refs-packed.json")
+    r packed project doctor --all-refs --deep >"$root/packed-deep.json"
+    cmp <(jq -cS .verification "$root/deep.json") <(jq -cS .verification "$root/packed-deep.json")
+    r packed project workspace create recovered --from "$tip" >/dev/null
+    r packed project workspace materialize recovered --into "$root/packed-files" >/dev/null
+    cmp "$root/files/app/Cargo.toml" "$root/packed-files/app/Cargo.toml"
+    cmp "$root/files/lib/qoi.h" "$root/packed-files/lib/qoi.h"
+    for label in app lib; do
+        sha256sum "$root/packed-files/$label/archive-wide.bin" | cut -d' ' -f1 | cmp - "$root/$label.hash"
+    done
+    loose_bytes=$(du -s -B1 "$root/restored/.ravel-project/repositories" | cut -f1)
+    packed_bytes=$(du -s -B1 "$root/packed/.ravel-project/repositories" | cut -f1)
+    jq -ecn --arg app "$ap" --arg lib "$lp" --argjson loose "$loose_bytes" \
+      --argjson packed "$packed_bytes" --slurpfile proof "$root/refs-packed.json" '
+      $proof[0].exchange as $e
+      | select(($e.packed_repositories | length) == 2)
+      | {source_git_pins:[$app,$lib],exact_refs:$e.refs,object_count:$e.objects,decoded_bytes:$e.object_bytes,
+         loose_allocated_bytes:$loose,packed_allocated_bytes:$packed,
+         verified_pack_rows:[$e.packed_repositories[].packs[].entries],
+         offline:true,decoded_budget_refused:true,exact_component_bytes:true,
+         standalone_and_named_packed_rehearsals:true}'
+fi
 jq -cn --arg app "$ap" --arg lib "$lp" --arg baseline "$base" --arg tip "$tip" \
    --argjson each "$each" --argjson wire "$(stat -c %s "$root/refs")" --slurpfile refs "$root/refs.json" \
    '{source_git_pins:[$app,$lib],baseline:$baseline,tip:$tip,large_bytes_per_component:$each,encoded_archive_bytes:$wire,

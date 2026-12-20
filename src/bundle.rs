@@ -23,10 +23,10 @@ use std::fs::File;
 pub(crate) mod compact;
 mod packed_restore;
 pub(crate) use packed_restore::{
-    PACKED_RESTORE_SCHEMA, copy_and_publish_private_packed_clone,
-    copy_and_publish_private_packed_clone_with_budget,
+    ArchivePackedRecords, PACKED_RESTORE_SCHEMA, PackedArchiveRead,
+    copy_and_publish_private_packed_clone, copy_and_publish_private_packed_clone_with_budget,
     copy_and_publish_private_packed_clone_with_policy, copy_and_publish_private_packed_inventory,
-    fence_reader, fence_reader_with_layout,
+    fence_reader, fence_reader_with_layout, read_multi_packed_records,
 };
 pub use packed_restore::{PackedRestoreReceipt, restore_packed};
 
@@ -750,7 +750,7 @@ fn read_record_inventory<R: Read>(
     read_record_inventory_with_admission(count, reader, total, budget, MAX_COUNT, store)
 }
 
-pub(crate) fn read_record_inventory_with_admission<R: Read>(
+fn read_record_inventory_with_admission<R: Read>(
     count: usize,
     reader: &mut R,
     total: &mut u64,
@@ -778,7 +778,7 @@ pub(crate) fn read_record_inventory_with_admission<R: Read>(
     Ok(received)
 }
 
-pub(crate) fn write_bundle_record(
+fn write_bundle_record(
     into: &mut RecordPopulation<'_>,
     reader: &mut impl Read,
     id: ObjectId,

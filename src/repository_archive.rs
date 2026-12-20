@@ -755,14 +755,6 @@ fn restore_refs_layout_with_pack_rows(
     )
 }
 
-type NamedPackedRecords = (
-    BTreeMap<ObjectId, Kind>,
-    Vec<crate::pool::PackAttachment>,
-    Option<crate::pack_catalog::RestorePack>,
-);
-
-/// Large named closures can span independently verified native packs. All
-/// pack publication here is inside the unpublished destination repository.
 fn read_named_packed_records(
     repo: &Repository,
     count: usize,
@@ -771,49 +763,19 @@ fn read_named_packed_records(
     byte_budget: Option<u64>,
     object_limit: usize,
     rows_per_pack: usize,
-) -> io::Result<NamedPackedRecords> {
-    use crate::blob_pack::MAX_BYTES as PACK_BYTES;
-    let mut attachments = Vec::new();
-    let mut pack: Option<crate::pack_catalog::RestorePack> = None;
-    let mut rows = 0;
-    let mut bytes = 0u64;
-    let inventory = repo.pool().populate_provisional(|population| {
-        bundle::read_record_inventory_with_admission(
-            count,
-            input,
-            total,
+) -> io::Result<bundle::ArchivePackedRecords> {
+    bundle::read_multi_packed_records(
+        repo,
+        count,
+        input,
+        total,
+        bundle::PackedArchiveRead {
             byte_budget,
             object_limit,
-            |source, id, kind, len| {
-                if kind != Kind::Blob {
-                    return bundle::write_bundle_record(population, source, id, kind, len);
-                }
-                if len > PACK_BYTES {
-                    return Err(invalid("named-ref Blob exceeds its physical pack budget"));
-                }
-                if rows == rows_per_pack || bytes > PACK_BYTES - len {
-                    attachments.push(
-                        pack.take()
-                            .ok_or_else(|| invalid("named-ref archive lost a staged pack"))?
-                            .publish()?,
-                    );
-                    bundle::restore_cut("packed-refs-between-packs");
-                    rows = 0;
-                    bytes = 0;
-                }
-                if pack.is_none() {
-                    pack = Some(repo.pool().begin_private_restore_pack()?);
-                }
-                pack.as_mut()
-                    .ok_or_else(|| invalid("named-ref archive lost its staged pack"))?
-                    .push(source, id, len)?;
-                rows += 1;
-                bytes += len;
-                Ok(())
-            },
-        )
-    })?;
-    Ok((inventory, attachments, pack))
+            rows_per_pack,
+            between_packs: "packed-refs-between-packs",
+        },
+    )
 }
 
 fn install_refs(repo: &Repository, header: &Header) -> io::Result<()> {

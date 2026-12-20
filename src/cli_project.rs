@@ -426,6 +426,9 @@ pub(super) enum ArchiveCommand {
         /// Independently admit this many decoded native object bytes.
         #[arg(long, conflicts_with = "base")]
         byte_budget: Option<u64>,
+        /// Use independent verified Blob packs instead of loose restores.
+        #[arg(long, conflicts_with = "base")]
+        packed: bool,
         #[command(flatten)]
         admission: DeltaBudgetArgs,
     },
@@ -440,6 +443,9 @@ pub(super) enum ArchiveCommand {
         /// Independently admit this many decoded native object bytes.
         #[arg(long, conflicts_with = "base")]
         byte_budget: Option<u64>,
+        /// Use independent verified Blob packs instead of loose restores.
+        #[arg(long, conflicts_with = "base")]
+        packed: bool,
         #[command(flatten)]
         admission: DeltaBudgetArgs,
     },
@@ -482,6 +488,9 @@ pub(super) enum ArchiveCommand {
         /// Independently admit this many decoded native object bytes.
         #[arg(long)]
         byte_budget: Option<u64>,
+        /// Use independent verified Blob packs instead of loose restores.
+        #[arg(long)]
+        packed: bool,
     },
     /// Verify a Project bundle and restore it into a new directory.
     Restore {
@@ -493,6 +502,9 @@ pub(super) enum ArchiveCommand {
         /// Independently admit this many decoded native object bytes.
         #[arg(long)]
         byte_budget: Option<u64>,
+        /// Use independent verified Blob packs instead of loose restores.
+        #[arg(long)]
+        packed: bool,
     },
 }
 
@@ -543,27 +555,47 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
         into,
         reference,
         byte_budget,
+        packed,
     }) = command
     {
-        let receipt = ravel::project_exchange::restore_snapshot_bundle_with_budget(
-            input,
-            into,
-            reference,
-            *byte_budget,
-        )?;
+        let receipt = if *packed {
+            ravel::project_exchange::restore_packed_archive(
+                input,
+                into,
+                Some(reference),
+                *byte_budget,
+            )?
+        } else {
+            ravel::project_exchange::restore_snapshot_bundle_with_budget(
+                input,
+                into,
+                reference,
+                *byte_budget,
+            )?
+        };
         return print_exchange(cli, &mut out, &receipt);
     }
     if let ProjectCommand::Archive(ArchiveCommand::VerifyBundle {
         input,
         scratch,
         byte_budget,
+        packed,
     }) = command
     {
-        let receipt = ravel::backup_verify::verify_project_archive_with_budget(
-            input,
-            scratch.as_deref(),
-            *byte_budget,
-        )?;
+        let receipt = if *packed {
+            ravel::backup_verify::verify_packed_project_archive(
+                input,
+                scratch.as_deref(),
+                false,
+                *byte_budget,
+            )?
+        } else {
+            ravel::backup_verify::verify_project_archive_with_budget(
+                input,
+                scratch.as_deref(),
+                *byte_budget,
+            )?
+        };
         return print_exchange(cli, &mut out, &receipt);
     }
     if let ProjectCommand::Archive(ArchiveCommand::RestoreRefs {
@@ -571,6 +603,7 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
         base,
         into,
         byte_budget,
+        packed,
         admission,
     }) = command
     {
@@ -581,6 +614,9 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
                 into,
                 (*admission).into(),
             )?,
+            None if *packed => {
+                ravel::project_exchange::restore_packed_archive(input, into, None, *byte_budget)?
+            }
             None => {
                 ravel::project_exchange::restore_ref_bundle_with_budget(input, into, *byte_budget)?
             }
@@ -592,6 +628,7 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
         base,
         scratch,
         byte_budget,
+        packed,
         admission,
     }) = command
     {
@@ -601,6 +638,12 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
                 input,
                 scratch.as_deref(),
                 (*admission).into(),
+            )?,
+            None if *packed => ravel::backup_verify::verify_packed_project_archive(
+                input,
+                scratch.as_deref(),
+                true,
+                *byte_budget,
             )?,
             None => ravel::backup_verify::verify_project_ref_archive_with_budget(
                 input,
