@@ -94,6 +94,7 @@ pub fn push_bridge(
     .map_err(git_err)?;
     let staging = open_local(scratch.path())?;
     let mut exporter = ExportWriter {
+        preserve_device_names: false,
         git: &staging,
         local: source,
         map: HashMap::new(),

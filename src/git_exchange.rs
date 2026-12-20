@@ -55,6 +55,7 @@ struct ImportLimits {
     preserve_gitlinks: bool,
     preserve_object_tags: bool,
     preserve_encoding: bool,
+    preserve_device_names: bool,
 }
 const NORMAL_IMPORT: ImportLimits = ImportLimits {
     objects: MAX_OBJECTS,
@@ -64,6 +65,7 @@ const NORMAL_IMPORT: ImportLimits = ImportLimits {
     preserve_gitlinks: false,
     preserve_object_tags: false,
     preserve_encoding: false,
+    preserve_device_names: false,
 };
 const DISPOSABLE_CHECK: ImportLimits = ImportLimits {
     objects: 65_536,
@@ -73,6 +75,7 @@ const DISPOSABLE_CHECK: ImportLimits = ImportLimits {
     preserve_gitlinks: false,
     preserve_object_tags: false,
     preserve_encoding: false,
+    preserve_device_names: false,
 };
 
 /// Supported local Git repository object-name formats. Native IDs are independent.
@@ -149,6 +152,7 @@ pub struct GitImport {
     #[serde(skip_serializing_if = "is_zero")]
     pub preserved_encoded_commits: usize,
     pub preserved_merge_tags: usize,
+    pub preserved_device_names: usize,
     #[serde(skip_serializing_if = "is_zero")]
     pub locally_recovered_objects: usize,
 }
@@ -451,6 +455,7 @@ fn import_resolved(
     let mut preserved_signed_tags = 0;
     let mut preserved_encoded_commits = 0;
     let mut preserved_merge_tags = 0;
+    let mut preserved_device_names = 0;
     let mut locally_recovered_objects = 0;
     Repository::initialize_git_import(into, |local| {
         let map = local.pool().populate_provisional(|pool| {
@@ -467,6 +472,7 @@ fn import_resolved(
                 preserved_signed_tags: 0,
                 preserved_encoded_commits: 0,
                 preserved_merge_tags: 0,
+                preserved_device_names: 0,
             };
             for &commit in refs.branch.values() {
                 reader.translate(commit, GitKind::Commit)?;
@@ -488,6 +494,7 @@ fn import_resolved(
             preserved_signed_tags = reader.preserved_signed_tags;
             preserved_encoded_commits = reader.preserved_encoded_commits;
             preserved_merge_tags = reader.preserved_merge_tags;
+            preserved_device_names = reader.preserved_device_names;
             locally_recovered_objects = reader.locally_recovered_objects;
             Ok(reader.map)
         })?;
@@ -520,6 +527,7 @@ fn import_resolved(
         preserved_signed_tags,
         preserved_encoded_commits,
         preserved_merge_tags,
+        preserved_device_names,
         locally_recovered_objects,
     };
     Ok((report, refs))
@@ -860,6 +868,28 @@ fn read_source_refs_for(
     Ok(result)
 }
 
+// Only Git object encoding may retain this one class of nonportable name.
+fn git_history_component(component: &str, allow_devices: bool) -> io::Result<bool> {
+    if component.parse::<RepoPath>().is_ok() {
+        return Ok(false);
+    }
+    if crate::path::retained_git_device_component(component) {
+        if allow_devices {
+            return Ok(true);
+        }
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!(
+                "Git tree has Windows device component {component:?}; --preserve-device-names retains it only in history"
+            ),
+        ));
+    }
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        format!("Git tree has nonportable component {component:?}"),
+    ))
+}
+
 fn insert_ref(
     map: &mut BTreeMap<String, GitId>,
     name: &str,
@@ -888,6 +918,7 @@ struct ImportReader<'a, 'pool> {
     preserved_signed_tags: usize,
     preserved_encoded_commits: usize,
     preserved_merge_tags: usize,
+    preserved_device_names: usize,
 }
 
 impl<'a> ImportReader<'a, '_> {
@@ -1120,7 +1151,10 @@ impl<'a> ImportReader<'a, '_> {
                             "Git tree has a non-component or a case-colliding name",
                         ));
                     }
-                    filename.parse::<RepoPath>().map_err(io::Error::other)?;
+                    self.preserved_device_names += usize::from(git_history_component(
+                        filename,
+                        self.limits.preserve_device_names,
+                    )?);
                     let id = entry.oid.to_owned();
                     let child = if mode == Mode::Gitlink {
                         let digest = id.as_bytes();
@@ -1691,6 +1725,8 @@ struct NativeRef {
 pub struct GitExportOptions {
     /// Also flush exported Git payload files and directory entries before publication.
     pub durable: bool,
+    /// Preserve Windows device basenames in bare tree objects, never worktree paths.
+    pub preserve_device_names: bool,
     /// Matching Git object format; default remains SHA-1 for compatibility.
     pub algorithm: GitAlgorithm,
 }
@@ -1926,6 +1962,7 @@ fn export_refs_budgeted(
         b"Ravel Git export has not published all objects and refs.\n",
     )?;
     let mut writer = ExportWriter {
+        preserve_device_names: options.preserve_device_names,
         git: &git,
         local: source,
         map: HashMap::new(),
@@ -2161,6 +2198,7 @@ fn read_native_refs(source: &Repository) -> io::Result<(BranchName, Vec<NativeRe
 }
 
 struct ExportWriter<'a> {
+    preserve_device_names: bool,
     git: &'a gix::Repository,
     local: &'a Repository,
     map: HashMap<ObjectId, (GitId, Kind)>,
@@ -2271,7 +2309,7 @@ impl ExportWriter<'_> {
                             "native tree has a non-component or case-aliased name",
                         ));
                     }
-                    name.parse::<RepoPath>().map_err(io::Error::other)?;
+                    git_history_component(name, self.preserve_device_names)?;
                     let oid = if item.mode == Mode::Gitlink {
                         let pin = gitlinks::read_gitlink(self.local, item.child)?;
                         if pin.kind() != self.git.object_hash() {

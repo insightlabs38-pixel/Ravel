@@ -8,6 +8,7 @@ pub struct GitImportOptions {
     pub preserve_gitlinks: bool,
     pub preserve_object_tags: bool,
     pub preserve_encoding: bool,
+    pub preserve_device_names: bool,
     pub large_blob_budget: Option<u64>,
 }
 
@@ -19,10 +20,16 @@ impl GitImportOptions {
                 "checkout does not materialize independent Git submodule pins",
             ));
         }
+        if self.checkout && self.preserve_device_names {
+            return Err(invalid(
+                "preserved Windows device names cannot be checked out",
+            ));
+        }
         Ok(ImportLimits {
             preserve_gitlinks: self.preserve_gitlinks,
             preserve_object_tags: self.preserve_object_tags,
             preserve_encoding: self.preserve_encoding,
+            preserve_device_names: self.preserve_device_names,
             preserve_signed: self.preserve_signed,
             large_blob_budget: self.large_blob_budget,
             ..NORMAL_IMPORT

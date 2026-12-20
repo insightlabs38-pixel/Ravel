@@ -2199,6 +2199,125 @@ fn scoped_git_sources_preserve_gitlinks_without_opening_submodule_donors() {
 }
 
 #[test]
+fn reserved_windows_devices_can_roundtrip_only_as_bare_git_history() {
+    use std::{io::Write, process::Stdio};
+    if !external_git() {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    for algorithm in ["sha1", "sha256"] {
+        let home = temp.path().join(algorithm);
+        fs::create_dir(&home).unwrap();
+        let source = source_with_algorithm(&home, "source", algorithm);
+        let old = git(&source, &["rev-parse", "HEAD"]);
+        let blob = git(&source, &["rev-parse", "HEAD:blob"]);
+        // Feed ordinary Git's tree writer. No filesystem device is accessed,
+        // including when this fixture is executed on Windows.
+        let mut command = Command::new("git")
+            .current_dir(&source)
+            .arg("mktree")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        write!(
+            command.stdin.take().unwrap(),
+            "100644 blob {blob}\taux.c\n100644 blob {blob}\tplain.txt\n"
+        )
+        .unwrap();
+        let tree = command.wait_with_output().unwrap();
+        assert!(tree.status.success());
+        let tree = String::from_utf8(tree.stdout).unwrap();
+        let tip = git(
+            &source,
+            &[
+                "commit-tree",
+                tree.trim(),
+                "-p",
+                &old,
+                "-m",
+                "retained names",
+            ],
+        );
+        git(&source, &["update-ref", "refs/heads/main", &tip, &old]);
+        let strict = home.join("strict");
+        let refused = ravel::git_exchange::import(&source, &strict).unwrap_err();
+        assert!(refused.to_string().contains("Windows device component"));
+        assert!(Repository::open(&strict).is_err());
+        let native = home.join("native");
+        let report = cli(
+            &home,
+            &[
+                "git",
+                "import",
+                source.to_str().unwrap(),
+                "--preserve-device-names",
+                "--into",
+                native.to_str().unwrap(),
+            ],
+        );
+        assert_eq!(report["import"]["preserved_device_names"], 1);
+        cli(&native, &["verify", "--deep"]);
+        let call = |args: &[&str]| {
+            Command::new(env!("CARGO_BIN_EXE_ravel"))
+                .arg("--at")
+                .arg(&native)
+                .args(args)
+                .output()
+                .unwrap()
+        };
+        let refused_tree = home.join("full-worktree");
+        let failure = call(&["materialize", "--into", refused_tree.to_str().unwrap()]);
+        assert!(!failure.status.success() && !refused_tree.exists());
+        let allowed = home.join("selected-worktree");
+        cli(
+            &native,
+            &[
+                "materialize",
+                "--path",
+                "plain.txt",
+                "--into",
+                allowed.to_str().unwrap(),
+            ],
+        );
+        assert_eq!(
+            fs::read(allowed.join("plain.txt")).unwrap(),
+            b"\0binary\r\n"
+        );
+        assert_eq!(fs::read_dir(&allowed).unwrap().count(), 1);
+        let refused_export = home.join("strict-export.git");
+        let failure = call(&[
+            "git",
+            "export",
+            "--algorithm",
+            algorithm,
+            "--into",
+            refused_export.to_str().unwrap(),
+        ]);
+        assert!(!failure.status.success() && !refused_export.exists());
+        let returned = home.join("returned.git");
+        cli(
+            &native,
+            &[
+                "git",
+                "export",
+                "--preserve-device-names",
+                "--algorithm",
+                algorithm,
+                "--into",
+                returned.to_str().unwrap(),
+            ],
+        );
+        assert_eq!(git(&returned, &["rev-parse", "HEAD"]), tip);
+        assert_eq!(
+            git(&returned, &["ls-tree", "HEAD"]),
+            git(&source, &["ls-tree", "HEAD"])
+        );
+        git(&returned, &["fsck", "--strict"]);
+    }
+}
+
+#[test]
 fn embedded_git_release_tag_keeps_exact_merge_ancestry_and_survives_native_backup() {
     if !external_git() {
         return;

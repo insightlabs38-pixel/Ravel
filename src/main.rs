@@ -409,6 +409,9 @@ enum GitCommand {
         /// Retain an exact legacy message encoding declaration and original bytes.
         #[arg(long)]
         preserve_encoding: bool,
+        /// Preserve Windows device basenames as history only, never working files.
+        #[arg(long, conflicts_with = "checkout")]
+        preserve_device_names: bool,
         /// Read shallow or partial local history offline. Missing objects are never fetched.
         #[arg(long, conflicts_with_all = ["linked_common", "complete_donor", "from_commit"])]
         local_partial: bool,
@@ -484,6 +487,9 @@ enum GitCommand {
         /// Use trusted local Git to publish a bare repository with reftable refs.
         #[arg(long)]
         reftable: bool,
+        /// Export retained Windows device names into bare Git tree objects only.
+        #[arg(long)]
+        preserve_device_names: bool,
         /// Write oversized Blobs with bounded native streaming, up to this total byte budget.
         #[arg(long)]
         large_blob_budget: Option<u64>,
@@ -1705,6 +1711,7 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
             preserve_gitlinks,
             preserve_object_tags,
             preserve_encoding,
+            preserve_device_names,
             local_partial,
             missing_from,
             from_commit,
@@ -1715,6 +1722,7 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
                 preserve_gitlinks: *preserve_gitlinks,
                 preserve_object_tags: *preserve_object_tags,
                 preserve_encoding: *preserve_encoding,
+                preserve_device_names: *preserve_device_names,
                 large_blob_budget: *large_blob_budget,
             };
             let report = if *local_partial {
@@ -1749,7 +1757,7 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
                     branch.as_ref(),
                     options,
                 )?
-            } else if *preserve_object_tags || *preserve_encoding {
+            } else if *preserve_object_tags || *preserve_encoding || *preserve_device_names {
                 git_exchange::import_preserving_metadata(source, into, branch.as_ref(), options)?
             } else if *preserve_gitlinks {
                 git_exchange::import_preserving_gitlinks(
@@ -1958,12 +1966,14 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
             algorithm,
             durable,
             reftable,
+            preserve_device_names,
             large_blob_budget,
         } => {
             let repo = repository_at(cli)?;
             let options = git_exchange::GitExportOptions {
                 durable: *durable,
                 algorithm: *algorithm,
+                preserve_device_names: *preserve_device_names,
             };
             let report = if *reftable {
                 let default = "main".parse().map_err(io::Error::other)?;

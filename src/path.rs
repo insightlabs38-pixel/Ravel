@@ -30,8 +30,18 @@ impl FromStr for RepoPath {
 }
 
 fn valid_part(part: &str) -> bool {
+    safe_component_shape(part) && !windows_device_basename(part)
+}
+
+/// Admit only the device-name difference at the Git object boundary.
+pub(crate) fn retained_git_device_component(part: &str) -> bool {
+    safe_component_shape(part) && windows_device_basename(part)
+}
+
+fn safe_component_shape(part: &str) -> bool {
     if part.is_empty()
         || part.len() > 255
+        || part.contains('/')
         || part.ends_with(['.', ' '])
         || [".ravel", ".ravel-project", ".git"]
             .iter()
@@ -42,7 +52,11 @@ fn valid_part(part: &str) -> bool {
     {
         return false;
     }
-    // Reserve Windows device names on every platform to keep object trees portable.
+    true
+}
+
+// Reserve Windows devices on every native filesystem path, regardless of OS.
+fn windows_device_basename(part: &str) -> bool {
     let stem = part
         .split('.')
         .next()
@@ -52,7 +66,7 @@ fn valid_part(part: &str) -> bool {
         .iter()
         .any(|name| stem.eq_ignore_ascii_case(name))
     {
-        return false;
+        return true;
     }
     for prefix in ["com", "lpt"] {
         if let Some(head) = stem.get(..prefix.len()) {
@@ -64,11 +78,11 @@ fn valid_part(part: &str) -> bool {
                     )
                 )
             {
-                return false;
+                return true;
             }
         }
     }
-    true
+    false
 }
 
 impl std::borrow::Borrow<str> for RepoPath {
@@ -147,6 +161,26 @@ fn unicode_spelling(value: &str) -> String {
 mod spelling_tests {
     use super::*;
     use std::{hint::black_box, time::Instant};
+
+    #[test]
+    fn git_history_device_exception_never_admits_a_worktree_path_or_other_nonportable_name() {
+        for name in ["aux.c", "CON.txt", "lpt¹.rs", "com2", "PRN"] {
+            assert!(retained_git_device_component(name));
+            assert!(name.parse::<RepoPath>().is_err());
+        }
+        for name in [
+            "aux-dir",
+            "aux/note",
+            "aux.",
+            "aux:extra",
+            "AUX\\file",
+            ".git",
+            ".ravel",
+            "..",
+        ] {
+            assert!(!retained_git_device_component(name));
+        }
+    }
 
     #[test]
     fn ascii_shortcut_agrees_with_unicode_policy_for_every_byte_and_path_shape() {

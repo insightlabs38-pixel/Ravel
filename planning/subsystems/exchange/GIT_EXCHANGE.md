@@ -213,6 +213,16 @@ QEMU v2.10.0 trial (55,397 Commits) hit a separate portability boundary:
 history contains `hw/misc/aux.c` and `include/hw/misc/aux.h`, which native
 worktrees reserve as Windows device basenames.
 
+### Retain Windows device basenames as Git objects
+
+Use `--preserve-device-names` explicitly on import and bare export for
+histories that contain otherwise ordinary names such as `aux.c`.
+These names are still refused by native worktree operations on every
+platform, and the import option cannot be combined with `--checkout`.
+It does not admit control characters, internal names, traversal, streams,
+trailing dots or spaces, or case-colliding components. An explicitly
+selected portable path can still be materialized from the same commit.
+
 Independent Git verified real SSH-signed commits after offline reverse
 export in both Git object formats. A full ripgrep branch (2,381 commits,
 14,262 total objects) preserved all 982 signed commits and the exact Git
