@@ -729,3 +729,10 @@ In the actual RustFS integration, the cold restore fetched nine parts.
 A packed retry refused a damaged cached part without creating a
 destination. After the test removed that part from its own disposable
 stage, the retry reused 64 MiB and fetched the missing 20 bytes.
+
+A full component's historical Gitlinks are exact independent pins.
+The ordinary S3 receiver compares the provisional metadata inventory
+before downloading bodies, then checks Gitlink length and identity in
+the complete private repository, before publishing. It never opens
+the referenced Git repository. A fixture with a Gitlink removed at
+the current tip verified both ordinary and packed restore offline.

@@ -1503,8 +1503,14 @@ impl S3Remote {
                 repo.pool().populate_provisional(|population| {
                     let (admitted, bytes) =
                         self.fetch_component_metadata(population, &rows, commit)?;
-                    let inventory =
-                        crate::bundle::inventory_from_pool_for_emission(repo.pool(), &[commit])?;
+                    // The provisional pool has metadata but no Blob bodies yet.
+                    // A Gitlink is a typed pointer stored in a Blob; verify
+                    // its shape with every other body after streaming them.
+                    let mut decoder = crate::pool::MetadataWalkDecoder::default();
+                    let inventory = crate::bundle::inventory_from_metadata_for_emission(
+                        &[commit],
+                        |id, kind| repo.pool().get_walk_metadata(id, kind, &mut decoder),
+                    )?;
                     if inventory != admitted {
                         return Err(invalid(
                             "remote component inventory differs from its verified closure",
@@ -1865,6 +1871,124 @@ mod tests {
     }
 
     use object_store::memory::InMemory;
+
+    #[test]
+    fn selected_component_keeps_exact_historical_gitlink_pins() {
+        use crate::{
+            format::{Commit, Identity, TreeEntry},
+            project::ComponentSpec,
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let owner = tmp.path().join("original");
+        let home = tmp.path().join("project");
+        fs::create_dir(&owner).unwrap();
+        fs::create_dir(&home).unwrap();
+        let repo = Repository::initialize(&owner).unwrap();
+        let identity = Identity {
+            name: b"Fixture".to_vec(),
+            email: b"fixture@example.test".to_vec(),
+            seconds: 1,
+            offset_minutes: 0,
+        };
+        let pin = [7u8; 20];
+        let id = repo
+            .pool()
+            .put_blob(pin.as_slice(), pin.len() as u64)
+            .unwrap();
+        let root = repo
+            .pool()
+            .put_metadata(&MetadataObject::Tree(vec![TreeEntry {
+                name: b"external".to_vec(),
+                mode: Mode::Gitlink,
+                child: id,
+            }]))
+            .unwrap();
+        let create = |tree, parents| {
+            repo.pool()
+                .put_metadata(&MetadataObject::Commit(Commit {
+                    root: tree,
+                    parents,
+                    author: identity.clone(),
+                    committer: identity.clone(),
+                    message: b"native Gitlink closure".to_vec(),
+                    git_witness: None,
+                }))
+                .unwrap()
+        };
+        let previous = create(root, vec![]);
+        let plain = repo.pool().put_blob(b"regular".as_slice(), 7).unwrap();
+        let current = repo
+            .pool()
+            .put_metadata(&MetadataObject::Tree(vec![TreeEntry {
+                name: b"file".to_vec(),
+                mode: Mode::File,
+                child: plain,
+            }]))
+            .unwrap();
+        let tip = create(current, vec![previous]);
+        let branch: BranchName = "main".parse().unwrap();
+        assert_eq!(
+            repo.compare_and_set_branch(&branch, None, tip).unwrap(),
+            crate::refs::RefUpdate::Applied
+        );
+        let project = Project::initialize(&home, "historical-pins").unwrap();
+        project
+            .add_component(
+                &repo,
+                ComponentSpec {
+                    name: "app".into(),
+                    mount: "app".into(),
+                    role: "source".into(),
+                    requires: vec![],
+                },
+            )
+            .unwrap();
+        let prepared = project
+            .prepare_snapshot(&branch, None, &BTreeMap::new())
+            .unwrap();
+        let snapshot = project.resume_snapshot(prepared.operation).unwrap();
+        let remote = S3Remote::create(Transport {
+            store: Box::new(InMemory::new()),
+            runtime: tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap(),
+            prefix: Key::parse("fixtures/component-gitlink").unwrap(),
+        })
+        .unwrap();
+        remote
+            .push_project_with_paged_bank(
+                &project,
+                &SnapshotSelector::Id(snapshot.id),
+                &branch,
+                None,
+            )
+            .unwrap();
+        fs::rename(&owner, tmp.path().join("owner-offline")).unwrap();
+        for packed in [false, true] {
+            let received = tmp.path().join(if packed { "packed" } else { "plain" });
+            let projected = remote
+                .clone_project_component_with_packed(
+                    project.info().id,
+                    &branch,
+                    "app",
+                    Some(snapshot.id),
+                    &received,
+                    packed,
+                )
+                .unwrap();
+            assert_eq!(projected.commit, tip.to_string());
+            let received = Repository::open(&received).unwrap();
+            assert_eq!(received.verify(true).unwrap().objects.commits, 2);
+            let (_, pins) =
+                crate::git_exchange::gitlink_pins(&received, &Revision::Commit(previous)).unwrap();
+            assert_eq!(pins.len(), 1);
+            assert_eq!(
+                (&*pins[0].path, &*pins[0].commit),
+                ("external", "0707070707070707070707070707070707070707")
+            );
+        }
+    }
 
     fn selected_graph_fixture(budget: Option<u64>) -> S3Remote {
         S3Remote {
