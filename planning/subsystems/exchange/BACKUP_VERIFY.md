@@ -171,3 +171,17 @@ reconstructed the exact 2,249,154,206-byte raw archive from a 3,575-byte
 increment and compact base. Both 1,082,130,432-byte materialized files and
 both refs were checked with the source paths offline. This is a small-edit,
 large-retained-history result, not a general compression ratio.
+
+### Wide native ref inventories
+
+Named-ref write, verify and restore accept a separate `--ref-budget`.
+The default stays 8,192. A larger admitted count also admits enough
+header bytes for those portable names. The decoded object budget,
+canonical role membership, and wire formats are unchanged.
+
+The [QOI ref holdout](../../research/exchange/WIDE_NATIVE_REF_ARCHIVE_QOI.json)
+verified a 7.30 MB header with 32,769 refs, then restored ordinary raw
+and packed compact archives offline. Exact archive receipts matched.
+The active checkout matched the source, and a fresh Git reftable
+preserved every ref and passed strict verification. The large set of
+synthetic aliases deliberately makes the header very compressible.

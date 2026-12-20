@@ -18,12 +18,47 @@ use uuid::Uuid;
 const MAGIC: &[u8] = b"RAVEL-REPOSITORY-REFS\x01";
 const MAX_REFS: usize = 8_192;
 const MAX_HEADER: usize = 4 << 20;
-const COMPACT_LIMITS: compact::Limits = compact::Limits::with_header(MAX_HEADER);
+const MAX_APPROVED_REFS: usize = 131_072;
+// Portable ref names are at most 255 ASCII bytes and need no JSON escaping.
+const HEADER_BYTES_PER_REF: usize = 384;
 
-fn compact_limits(budget: Option<u64>) -> io::Result<compact::Limits> {
-    budget.map_or(Ok(COMPACT_LIMITS), |limit| {
-        compact::Limits::with_header_budget(MAX_HEADER, limit)
-    })
+#[derive(Clone, Copy, Default)]
+pub struct RepositoryArchiveBudget {
+    pub payload_bytes: Option<u64>,
+    pub refs: Option<usize>,
+}
+
+impl From<Option<u64>> for RepositoryArchiveBudget {
+    fn from(payload_bytes: Option<u64>) -> Self {
+        Self {
+            payload_bytes,
+            refs: None,
+        }
+    }
+}
+
+impl RepositoryArchiveBudget {
+    fn ref_limit(self) -> io::Result<usize> {
+        let refs = self.refs.unwrap_or(MAX_REFS);
+        if (1..=MAX_APPROVED_REFS).contains(&refs) {
+            Ok(refs)
+        } else {
+            Err(invalid(
+                "repository archive ref budget must be within 1..=131,072",
+            ))
+        }
+    }
+
+    fn header_limit(self, refs: usize) -> usize {
+        MAX_HEADER.max(refs * HEADER_BYTES_PER_REF + 1024)
+    }
+
+    fn compact_limits(self, header: usize) -> io::Result<compact::Limits> {
+        self.payload_bytes
+            .map_or(Ok(compact::Limits::with_header(header)), |limit| {
+                compact::Limits::with_header_budget(header, limit)
+            })
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
@@ -102,7 +137,16 @@ impl RefKind {
 }
 
 impl Header {
+    #[cfg(test)]
     fn capture(repo: &Repository, selection: Option<&ArchiveRefSelection<'_>>) -> io::Result<Self> {
+        Self::capture_bounded(repo, selection, MAX_REFS)
+    }
+
+    fn capture_bounded(
+        repo: &Repository,
+        selection: Option<&ArchiveRefSelection<'_>>,
+        ref_limit: usize,
+    ) -> io::Result<Self> {
         let mut db = database(&repo.info().root.join(".ravel"), false)?;
         let tx = db.transaction().map_err(sql_error)?;
         let active_branch = crate::workspace::active_branch(&tx)?.as_str().to_owned();
@@ -131,7 +175,7 @@ impl Header {
             if branches.is_empty()
                 || branches.len() != selection.branches.len()
                 || tags.len() != selection.tags.len()
-                || branches.len() + tags.len() > MAX_REFS
+                || branches.len() + tags.len() > ref_limit
             {
                 return Err(invalid(
                     "select distinct branch and tag names within archive ref budget",
@@ -169,10 +213,10 @@ impl Header {
                     "SELECT namespace,name,object_id FROM refs ORDER BY namespace,name LIMIT ?1",
                 )
                 .map_err(sql_error)?;
-            let mut rows = statement.query([MAX_REFS + 1]).map_err(sql_error)?;
+            let mut rows = statement.query([ref_limit + 1]).map_err(sql_error)?;
             let mut refs = Vec::new();
             while let Some(row) = rows.next().map_err(sql_error)? {
-                if refs.len() == MAX_REFS {
+                if refs.len() == ref_limit {
                     return Err(invalid("repository archive exceeds its ref count limit"));
                 }
                 let namespace: String = row.get(0).map_err(sql_error)?;
@@ -215,10 +259,10 @@ impl Header {
             (self.schema, self.selected_refs_only),
             (1, false) | (2, true)
         ) || self.repository.is_nil()
-            || !(1..=MAX_REFS).contains(&self.refs.len())
+            || !(1..=MAX_APPROVED_REFS).contains(&self.refs.len())
         {
             return Err(invalid(
-                "repository archive needs an identity and 1–8192 named refs",
+                "repository archive identity or ref count is invalid",
             ));
         }
         self.default_branch
@@ -355,18 +399,31 @@ impl Repository {
         selection: Option<ArchiveRefSelection<'_>>,
         byte_budget: Option<u64>,
     ) -> io::Result<RepositoryArchive> {
+        self.archive_refs_with_admission(into, compressed, selection, byte_budget.into())
+    }
+
+    pub fn archive_refs_with_admission(
+        &self,
+        into: &Path,
+        compressed: bool,
+        selection: Option<ArchiveRefSelection<'_>>,
+        budget: RepositoryArchiveBudget,
+    ) -> io::Result<RepositoryArchive> {
+        let refs = budget.ref_limit()?;
+        let header_limit = budget.header_limit(refs);
         let limits = compressed
-            .then(|| compact_limits(byte_budget))
+            .then(|| budget.compact_limits(header_limit))
             .transpose()?;
-        let header = Header::capture(self, selection.as_ref())?;
-        let objects = header.closure(self)?;
+        let header = Header::capture_bounded(self, selection.as_ref(), refs)?;
         let encoded = serde_json::to_vec(&header).map_err(io::Error::other)?;
+        if encoded.len() > header_limit {
+            return Err(invalid("repository archive header exceeds its byte limit"));
+        }
+        let objects = header.closure(self)?;
         if !(1..=bundle::MAX_COUNT).contains(&objects.len()) {
             return Err(invalid("bundle object count exceeds bounds"));
         }
-        if encoded.len() > MAX_HEADER {
-            return Err(invalid("repository archive header exceeds its byte limit"));
-        }
+        let byte_budget = budget.payload_bytes;
         let parent = into
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
@@ -419,7 +476,15 @@ pub fn restore_refs_with_budget(
     into: &Path,
     byte_budget: Option<u64>,
 ) -> io::Result<RepositoryArchive> {
-    restore_refs_layout(input, into, false, false, byte_budget).map(|result| result.archive)
+    restore_refs_with_admission(input, into, byte_budget.into())
+}
+
+pub fn restore_refs_with_admission(
+    input: &Path,
+    into: &Path,
+    budget: RepositoryArchiveBudget,
+) -> io::Result<RepositoryArchive> {
+    restore_refs_layout(input, into, false, false, budget).map(|result| result.archive)
 }
 
 #[derive(Debug, Serialize)]
@@ -446,13 +511,22 @@ pub fn restore_refs_checkout_with_budget(
     packed: bool,
     byte_budget: Option<u64>,
 ) -> io::Result<CheckedOutRepositoryArchive> {
+    restore_refs_checkout_with_admission(input, into, packed, byte_budget.into())
+}
+
+pub fn restore_refs_checkout_with_admission(
+    input: &Path,
+    into: &Path,
+    packed: bool,
+    budget: RepositoryArchiveBudget,
+) -> io::Result<CheckedOutRepositoryArchive> {
     if !cfg!(any(target_os = "linux", target_os = "macos", windows)) {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "archive checkout requires atomic new-directory publication",
         ));
     }
-    let result = restore_refs_layout(input, into, packed, true, byte_budget)?;
+    let result = restore_refs_layout(input, into, packed, true, budget)?;
     Ok(CheckedOutRepositoryArchive {
         archive: result.archive,
         checkout: result
@@ -472,13 +546,21 @@ pub fn restore_refs_packed_with_budget(
     into: &Path,
     byte_budget: Option<u64>,
 ) -> io::Result<PackedRepositoryArchive> {
+    restore_refs_packed_with_admission(input, into, byte_budget.into())
+}
+
+pub fn restore_refs_packed_with_admission(
+    input: &Path,
+    into: &Path,
+    budget: RepositoryArchiveBudget,
+) -> io::Result<PackedRepositoryArchive> {
     if !cfg!(any(target_os = "linux", target_os = "macos", windows)) {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "packed restore requires atomic new-directory publication",
         ));
     }
-    let result = restore_refs_layout(input, into, true, false, byte_budget)?;
+    let result = restore_refs_layout(input, into, true, false, budget)?;
     Ok(PackedRepositoryArchive {
         archive: result.archive,
         pack: result
@@ -499,11 +581,15 @@ fn restore_refs_layout(
     into: &Path,
     packed: bool,
     with_checkout: bool,
-    byte_budget: Option<u64>,
+    budget: impl Into<RepositoryArchiveBudget>,
 ) -> io::Result<RestoreLayout> {
+    let budget = budget.into();
+    let refs = budget.ref_limit()?;
+    let byte_budget = budget.payload_bytes;
+    let header_limit = budget.header_limit(refs);
     let mut reader = HashReader::new(compact::Input::open(
         crate::io::open_regular_nofollow(input)?,
-        compact_limits(byte_budget)?,
+        budget.compact_limits(header_limit)?,
     )?);
     let mut magic = [0; MAGIC.len()];
     reader.read_exact(&mut magic)?;
@@ -511,12 +597,15 @@ fn restore_refs_layout(
         return Err(invalid("unsupported repository named-ref archive version"));
     }
     let length = u32::from_le_bytes(read(&mut reader)?) as usize;
-    if !(1..=MAX_HEADER).contains(&length) {
+    if !(1..=header_limit).contains(&length) {
         return Err(invalid("repository archive header exceeds its byte limit"));
     }
     let mut encoded = vec![0; length];
     reader.read_exact(&mut encoded)?;
     let header: Header = serde_json::from_slice(&encoded).map_err(io::Error::other)?;
+    if header.refs.len() > refs {
+        return Err(invalid("repository archive exceeds its ref count budget"));
+    }
     if serde_json::to_vec(&header).map_err(io::Error::other)? != encoded {
         return Err(invalid("repository archive header is not canonical"));
     }
@@ -662,14 +751,22 @@ pub fn verify_refs_with_budget(
     scratch: Option<&Path>,
     byte_budget: Option<u64>,
 ) -> io::Result<RepositoryArchive> {
+    verify_refs_with_admission(input, scratch, byte_budget.into())
+}
+
+pub fn verify_refs_with_admission(
+    input: &Path,
+    scratch: Option<&Path>,
+    budget: RepositoryArchiveBudget,
+) -> io::Result<RepositoryArchive> {
     let temp = match scratch {
         Some(path) => tempfile::tempdir_in(path)?,
         None => tempfile::tempdir()?,
     };
     let location = temp.path().join("repository");
-    let receipt = restore_refs_with_budget(input, &location, byte_budget)?;
+    let receipt = restore_refs_with_admission(input, &location, budget)?;
     let repo = Repository::open(&location)?;
-    let actual = Header::capture(&repo, None)?;
+    let actual = Header::capture_bounded(&repo, None, budget.ref_limit()?)?;
     let deep = repo.verify(true)?;
     let count = deep.objects.commits + deep.objects.trees + deep.objects.blobs + deep.objects.tags;
     if actual.repository != receipt.repository
@@ -772,7 +869,11 @@ mod packed_tests {
                 before.refs
             );
         }
-        assert!(compact_limits(Some(u64::MAX)).is_err());
+        assert!(
+            RepositoryArchiveBudget::from(Some(u64::MAX))
+                .compact_limits(MAX_HEADER)
+                .is_err()
+        );
     }
 
     #[test]

@@ -1,0 +1,12 @@
+{
+  "git_source_pin": "97bacc86a9c4abf5a2d452102dc26546c4c670b9",
+  "exact_refs": 32769,
+  "raw_header_bytes": 7300938,
+  "raw_bytes": 10304588,
+  "compact_bytes": 280673,
+  "same_receipts": true,
+  "under_ref_budget_no_publication": true,
+  "offline_raw_and_packed_restore": true,
+  "exact_materialized_source": true,
+  "independent_git_strict_checks": true
+}
