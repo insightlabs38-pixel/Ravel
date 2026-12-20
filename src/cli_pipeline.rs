@@ -194,6 +194,9 @@ pub(super) enum PipelineCommand {
     /// Explain recorded isolated host cache replays and misses for a Run.
     CacheReport {
         id: Uuid,
+        /// Explain observed action changes relative to this exact Run.
+        #[arg(long)]
+        against: Option<Uuid>,
         #[arg(long)]
         project: bool,
     },
@@ -1143,10 +1146,14 @@ pub(super) fn run(cli: &crate::Cli, c: &PipelineCommand) -> io::Result<()> {
                 io::stdout().lock().write_all(&bytes)
             }
         }
-        PipelineCommand::CacheReport { id, project } => {
+        PipelineCommand::CacheReport {
+            id,
+            project,
+            against,
+        } => {
             let context = Source::context(cli, *project)?;
-            let report =
-                RunStore::open_read_only(&context.metadata())?.isolated_cache_report(*id)?;
+            let report = RunStore::open_read_only(&context.metadata())?
+                .isolated_cache_report_against(*id, *against)?;
             let mut out = io::stdout().lock();
             if cli.json {
                 writeln!(out, "{}", json!({"schema":1,"isolated_cache":report}))
@@ -1161,6 +1168,16 @@ pub(super) fn run(cli: &crate::Cli, c: &PipelineCommand) -> io::Result<()> {
                 }
                 for miss in report.misses {
                     writeln!(out, "{}: {}", miss.task, miss.reason)?;
+                    if let Some(changed) = miss.changed_basis {
+                        let basis = if changed.is_empty() {
+                            "unchanged".to_owned()
+                        } else {
+                            changed.join(", ")
+                        };
+                        writeln!(out, "  Recorded action inputs: {basis}.")?;
+                    } else if against.is_some() {
+                        writeln!(out, "  No paired stable action observation.")?;
+                    }
                 }
                 Ok(())
             }

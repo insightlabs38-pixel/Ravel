@@ -227,3 +227,11 @@ overlapped heavier work in every weighted Run. All four content IDs
 matched, including the GNU ar join. Median wall time rose from roughly
 3.30 s to 5.80 s on this unconstrained machine. This is explicit
 admission control, not an unconditional speedup or OS resource limit.
+
+`--host-cache-observe` can retain best-effort action input groups for an
+exact stable miss. Compare two explicitly selected Runs with
+`ravel pipeline cache-report RUN --against EARLIER_RUN`. It distinguishes
+declared inputs, pipeline policy, executable, task definition, dependency
+outputs and host scope. Missing observations are not differences. The
+action key, artifact verification and fresh protected-validation rules
+are unchanged; [an older producer still replays](../../qualification/ISOLATED_ACTION_BASIS_OLDER_REPLAY.json).

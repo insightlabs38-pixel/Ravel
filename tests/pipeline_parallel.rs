@@ -715,3 +715,87 @@ inputs=["gate.txt"]
     assert_eq!(second.task_replays[0].producer, first.id);
     assert_eq!(f.store.run_artifacts(second.id).unwrap(), first_output);
 }
+
+#[test]
+fn recorded_cache_basis_distinguishes_inputs_from_an_exact_executable_change() {
+    use std::os::unix::fs::PermissionsExt;
+    let tools = tempfile::tempdir().unwrap();
+    let executable = tools.path().join("produce");
+    fs::write(&executable, "#!/bin/sh\ncat source > result\n").unwrap();
+    fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+    let f = Fixture::new(&format!(
+        "schema=1\nname='basis'\nisolated_jobs=2\n[[tasks]]\nname='build'\nargv=[{:?}]\ninputs=['source']\noutputs=['result']\ndeterministic_host_cache=true\n",
+        executable.to_str().unwrap(),
+    ));
+    let repo = &f.repo;
+    let root = &repo.info().root;
+    let store = RunStore::open(&root.join(".ravel"), false)
+        .unwrap()
+        .with_isolated_cache_observations();
+    let run = |plan: &PipelinePlan| {
+        store
+            .run_cached_host(plan, "cache-basis-test", |path| {
+                repo.materialize(&Revision::Commit(plan.history), path)
+                    .map(|_| ())
+            })
+            .unwrap()
+    };
+    let first = run(&f.plan);
+    assert!(first.full_coverage);
+    fs::write(root.join("source"), b"new pinned input").unwrap();
+    repo.stage_files(vec!["source".parse().unwrap()]).unwrap();
+    let id = repo
+        .commit_staged(
+            &"main".parse().unwrap(),
+            Identity {
+                name: b"Fixture".to_vec(),
+                email: b"fixture@example.test".to_vec(),
+                seconds: 9235,
+                offset_minutes: 0,
+            },
+            b"change only source".to_vec(),
+        )
+        .unwrap();
+    let plan = repo
+        .pipeline_plan(&Revision::Commit(id), &"pipeline.toml".parse().unwrap())
+        .unwrap();
+    let second = run(&plan);
+    assert!(second.full_coverage);
+    let compared = |previous: &RunReceipt, current: &RunReceipt| {
+        let out = f
+            .command()
+            .args([
+                "pipeline",
+                "cache-report",
+                &current.id.to_string(),
+                "--against",
+                &previous.id.to_string(),
+            ])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(
+            json["isolated_cache"]["compared_to"],
+            previous.id.to_string()
+        );
+        let miss = &json["isolated_cache"]["misses"][0];
+        assert_eq!(miss["reason"], "no_matching_evidence");
+        miss["changed_basis"].clone()
+    };
+    assert_eq!(compared(&first, &second), serde_json::json!(["inputs"]));
+    fs::write(
+        &executable,
+        "#!/bin/sh\n# only the executable bytes changed\ncat source > result\n",
+    )
+    .unwrap();
+    let third = run(&plan);
+    assert!(third.full_coverage);
+    assert_eq!(compared(&second, &third), serde_json::json!(["executable"]));
+    let before = store.run_artifacts(second.id).unwrap()[0].1.id.clone();
+    let after = store.run_artifacts(third.id).unwrap()[0].1.id.clone();
+    assert_eq!(before, after);
+    let replay = run(&plan);
+    assert!(!replay.full_coverage);
+    assert_eq!(replay.task_replays[0].producer, third.id);
+}

@@ -157,11 +157,15 @@ impl std::fmt::Display for IsolatedCacheMiss {
 pub struct IsolatedCacheMissReceipt {
     pub task: String,
     pub reason: IsolatedCacheMiss,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub changed_basis: Option<Vec<&'static str>>,
 }
 
 #[derive(Debug, Serialize)]
 pub struct IsolatedCacheReport {
     pub run: Uuid,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub compared_to: Option<Uuid>,
     pub state: String,
     pub replays: Vec<TaskReplay>,
     pub misses: Vec<IsolatedCacheMissReceipt>,
@@ -175,6 +179,44 @@ pub struct AttemptReceipt {
     pub exit_code: Option<i32>,
     pub reason: Option<String>,
 }
+fn compare_action_basis(
+    db: &Connection,
+    task: &str,
+    a: Uuid,
+    b: Uuid,
+) -> io::Result<Option<Vec<&'static str>>> {
+    let mut query = db
+        .prepare_cached("SELECT basis FROM isolated_cache_basis_v1 WHERE run=?1 AND task=?2")
+        .map_err(sql_error)?;
+    let mut read = |run: Uuid| -> io::Result<Option<Vec<u8>>> {
+        let data: Option<Vec<u8>> = query
+            .query_row(params![run.to_string(), task], |row| row.get(0))
+            .optional()
+            .map_err(sql_error)?;
+        if data.as_ref().is_some_and(|data| data.len() != 6 * 32) {
+            return Err(invalid("recorded isolated action basis has invalid width"));
+        }
+        Ok(data)
+    };
+    let (Some(a), Some(b)) = (read(a)?, read(b)?) else {
+        return Ok(None);
+    };
+    Ok(Some(
+        [
+            "inputs",
+            "pipeline_policy",
+            "executable",
+            "task_definition",
+            "dependency_outputs",
+            "runtime_scope",
+        ]
+        .into_iter()
+        .zip(a.chunks_exact(32).zip(b.chunks_exact(32)))
+        .filter_map(|(name, (a, b))| (a != b).then_some(name))
+        .collect(),
+    ))
+}
+
 impl RunStore {
     pub fn open(metadata: &Path, create: bool) -> io::Result<Self> {
         let root = metadata.join("runtime");
@@ -644,8 +686,32 @@ impl RunStore {
     /// Read optional isolated host cache observations. This side table is
     /// deliberately outside the Run receipt used for validation authority.
     pub fn isolated_cache_report(&self, id: Uuid) -> io::Result<IsolatedCacheReport> {
-        let run = self.receipt(id)?;
-        let db = self.connection()?;
+        self.isolated_cache_report_against(id, None)
+    }
+
+    /// Explain observed action differences between two exact Runs. This
+    /// optional evidence never decides reuse or qualifies a release.
+    pub fn isolated_cache_report_against(
+        &self,
+        id: Uuid,
+        baseline: Option<Uuid>,
+    ) -> io::Result<IsolatedCacheReport> {
+        let mut connection = self.connection()?;
+        let db = connection.transaction().map_err(sql_error)?;
+        let schema = version(&db)?;
+        let run = Self::receipt_in(&db, schema, id)?;
+        if let Some(baseline) = baseline {
+            Self::receipt_in(&db, schema, baseline)?;
+        }
+        let has_basis = baseline.is_some()
+            && db
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_schema
+              WHERE type='table' AND name='isolated_cache_basis_v1')",
+                    [],
+                    |row| row.get::<_, bool>(0),
+                )
+                .map_err(sql_error)?;
         let exists = db
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM sqlite_schema
@@ -675,11 +741,20 @@ impl RunStore {
                     .into_iter()
                     .find(|item| item.code() == code)
                     .ok_or_else(|| invalid("unrecognized isolated cache observation reason"))?;
-                misses.push(IsolatedCacheMissReceipt { task, reason });
+                let changed_basis = match baseline.filter(|_| has_basis) {
+                    Some(baseline) => compare_action_basis(&db, &task, baseline, id)?,
+                    None => None,
+                };
+                misses.push(IsolatedCacheMissReceipt {
+                    task,
+                    reason,
+                    changed_basis,
+                });
             }
         }
         Ok(IsolatedCacheReport {
             run: id,
+            compared_to: baseline,
             state: run.state,
             replays: run.task_replays,
             misses,

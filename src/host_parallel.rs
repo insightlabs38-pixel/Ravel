@@ -41,8 +41,10 @@ pub(crate) struct Options<'a> {
     pub(crate) focus: Option<&'a Impact>,
 }
 
+type MissTrace = (Miss, Option<Box<task_cache::Basis>>);
+
 enum WorkerReceipt {
-    Executed(Execution, TempDir, Option<ObjectId>, Option<Miss>),
+    Executed(Execution, TempDir, Option<ObjectId>, Option<MissTrace>),
     Reusable {
         key: ObjectId,
         hit: CacheHit,
@@ -367,7 +369,7 @@ pub(crate) fn schedule(
                                         outcome,
                                         checkout,
                                         None,
-                                        Some(Miss::EvidenceChanged),
+                                        Some((Miss::EvidenceChanged, None)),
                                     )
                                 })
                         }
@@ -377,8 +379,8 @@ pub(crate) fn schedule(
                 result => result,
             };
             if store.observe_isolated_cache {
-                if let Ok(WorkerReceipt::Executed(_, _, _, Some(reason))) = &result {
-                    misses.push((task.name.as_str(), *reason));
+                if let Ok(WorkerReceipt::Executed(_, _, _, Some((reason, basis)))) = &result {
+                    misses.push((task.name.as_str(), *reason, basis.clone()));
                 }
             }
             match result {
@@ -537,12 +539,14 @@ impl WorkerContext<'_> {
         }
         let (checkout, projection) =
             isolated_tasks::prepare(self.store, self.source, self.run, outputs, task, &cancelled)?;
-        let key_for = || {
+        let evaluate = |observe| {
             self.cache.zip(projection).and_then(|(scope, input)| {
-                task_cache::action_key(task, input, outputs, self.policy, scope).ok()
+                task_cache::evaluate_action(task, input, outputs, self.policy, scope, observe).ok()
             })
         };
-        let key = key_for();
+        let key_for = || evaluate(false).map(|(id, _)| id);
+        let (key, basis) = evaluate(self.store.observe_isolated_cache)
+            .map_or((None, None), |(key, basis)| (Some(key), basis));
         let mut miss = self.cache.map(|_| {
             if task.deterministic_host_cache {
                 Miss::ActionUnavailable
@@ -568,7 +572,10 @@ impl WorkerContext<'_> {
         }
         let (execution, checkout) = self.execute_prepared(task, index, checkout)?;
         let stable = key.filter(|key| key_for() == Some(*key));
-        Ok(WorkerReceipt::Executed(execution, checkout, stable, miss))
+        let observed = miss.map(|reason| (reason, basis.filter(|_| stable.is_some())));
+        Ok(WorkerReceipt::Executed(
+            execution, checkout, stable, observed,
+        ))
     }
 
     fn execute_prepared(

@@ -82,6 +82,20 @@ pub(crate) fn action_key(
     policy: ObjectId,
     scope: &str,
 ) -> io::Result<ObjectId> {
+    evaluate_action(task, input, outputs, policy, scope, false).map(|(id, _)| id)
+}
+
+pub(crate) type Basis = [u8; 6 * 32];
+pub(crate) type MissObservation<'a> = (&'a str, Miss, Option<Box<Basis>>);
+
+pub(crate) fn evaluate_action(
+    task: &Task,
+    input: ObjectId,
+    outputs: &[DependencyOutput],
+    policy: ObjectId,
+    scope: &str,
+    observe: bool,
+) -> io::Result<(ObjectId, Option<Box<Basis>>)> {
     let executable = fingerprint(Path::new(&task.argv[0]))?;
     let definition = serde_json::to_vec(task).map_err(io::Error::other)?;
     let mut hash = blake3::Hasher::new();
@@ -89,8 +103,10 @@ pub(crate) fn action_key(
     hash.update(&input.0);
     hash.update(&policy.0);
     hash.update(&executable.0);
-    hash.update(&rustix::process::geteuid().as_raw().to_le_bytes());
-    hash.update(&rustix::process::getegid().as_raw().to_le_bytes());
+    let uid = rustix::process::geteuid().as_raw().to_le_bytes();
+    let gid = rustix::process::getegid().as_raw().to_le_bytes();
+    hash.update(&uid);
+    hash.update(&gid);
     for value in [
         std::env::consts::OS.as_bytes(),
         std::env::consts::ARCH.as_bytes(),
@@ -99,16 +115,43 @@ pub(crate) fn action_key(
     ] {
         field(&mut hash, value);
     }
-    hash.update(&(outputs.len() as u32).to_le_bytes());
+    let mut deps = observe.then(blake3::Hasher::new);
+    let count = (outputs.len() as u32).to_le_bytes();
+    hash.update(&count);
+    if let Some(dd) = &mut deps {
+        dd.update(&count);
+    }
     for item in outputs {
-        field(
-            &mut hash,
-            item.directory.as_deref().unwrap_or("").as_bytes(),
-        );
+        let directory = item.directory.as_deref().unwrap_or("").as_bytes();
+        field(&mut hash, directory);
         let id: ObjectId = item.artifact.id.parse().map_err(io::Error::other)?;
         hash.update(&id.0);
+        if let Some(dd) = &mut deps {
+            field(dd, directory);
+            dd.update(&id.0);
+        }
     }
-    Ok(ObjectId(*hash.finalize().as_bytes()))
+    let basis = deps.map(|dd| {
+        let mut host = blake3::Hasher::new();
+        host.update(&uid);
+        host.update(&gid);
+        for value in [std::env::consts::OS, std::env::consts::ARCH, scope] {
+            field(&mut host, value.as_bytes());
+        }
+        let mut basis = Box::new([0u8; 6 * 32]);
+        for (chunk, digest) in basis.chunks_exact_mut(32).zip([
+            input.0,
+            policy.0,
+            executable.0,
+            *blake3::hash(&definition).as_bytes(),
+            *dd.finalize().as_bytes(),
+            *host.finalize().as_bytes(),
+        ]) {
+            chunk.copy_from_slice(&digest);
+        }
+        basis
+    });
+    Ok((ObjectId(*hash.finalize().as_bytes()), basis))
 }
 
 fn field(hash: &mut blake3::Hasher, value: &[u8]) {
@@ -223,7 +266,7 @@ pub(crate) fn lookup(store: &RunStore, key: ObjectId, task: &str) -> io::Result<
 pub(crate) fn record_misses(
     db: &mut Connection,
     id: Uuid,
-    observations: &[(&str, Miss)],
+    observations: &[MissObservation<'_>],
 ) -> io::Result<()> {
     if observations.is_empty() {
         return Ok(());
@@ -247,10 +290,32 @@ pub(crate) fn record_misses(
             .prepare("INSERT INTO isolated_cache_misses(run,task,reason) VALUES(?1,?2,?3)")
             .map_err(sql_error)?;
         let run = id.to_string();
-        for &(task, reason) in observations {
+        for (task, reason, _) in observations {
             insert
                 .execute(params![&run, task, reason.code()])
                 .map_err(sql_error)?;
+        }
+    }
+    if observations.iter().any(|(_, _, basis)| basis.is_some()) {
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS isolated_cache_basis_v1(
+                run TEXT NOT NULL, task TEXT NOT NULL,
+                basis BLOB NOT NULL CHECK(length(basis)=192),
+                PRIMARY KEY(run,task),
+                FOREIGN KEY(run,task) REFERENCES isolated_cache_misses(run,task)
+             ) WITHOUT ROWID, STRICT;",
+        )
+        .map_err(sql_error)?;
+        let mut insert = tx
+            .prepare("INSERT INTO isolated_cache_basis_v1(run,task,basis) VALUES(?1,?2,?3)")
+            .map_err(sql_error)?;
+        let run = id.to_string();
+        for (task, _, basis) in observations {
+            if let Some(basis) = basis {
+                insert
+                    .execute(params![&run, task, &basis[..]])
+                    .map_err(sql_error)?;
+            }
         }
     }
     tx.commit().map_err(sql_error)
@@ -550,10 +615,22 @@ mod diagnostic_tests {
         main.busy_timeout(std::time::Duration::from_secs(25))
             .unwrap();
         let start = std::time::Instant::now();
-        assert!(record_misses(&mut main, id, &[("compile", Miss::NoMatchingEvidence)]).is_err());
+        assert!(
+            record_misses(
+                &mut main,
+                id,
+                &[("compile", Miss::NoMatchingEvidence, None)]
+            )
+            .is_err()
+        );
         assert!(start.elapsed() < std::time::Duration::from_secs(2));
         drop(held);
-        record_misses(&mut main, id, &[("compile", Miss::NoMatchingEvidence)]).unwrap();
+        record_misses(
+            &mut main,
+            id,
+            &[("compile", Miss::NoMatchingEvidence, None)],
+        )
+        .unwrap();
         let saved: String = main
             .query_row(
                 "SELECT reason FROM isolated_cache_misses WHERE task='compile'",
