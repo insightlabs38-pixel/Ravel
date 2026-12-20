@@ -2281,6 +2281,92 @@ fn independent_git_donor_resolves_an_exact_detached_commit_not_the_donor_tip() {
 }
 
 #[test]
+fn checkout_keeps_historical_gitlinks_but_never_materializes_live_submodules() {
+    if !external_git() {
+        eprintln!("Git executable unavailable: historical Gitlink checkout was not exercised.");
+        return;
+    }
+    for algorithm in ["sha1", "sha256"] {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        let origin = source_with_algorithm(home, "checkout-history", algorithm);
+        let pin = "ab".repeat(if algorithm == "sha1" { 20 } else { 32 });
+        git(
+            &origin,
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("160000,{pin},dep"),
+            ],
+        );
+        git(&origin, &["commit", "-m", "historical independent pin"]);
+        let historical = git(&origin, &["rev-parse", "HEAD"]);
+        let native = home.join("historical-only");
+        let import = || {
+            Command::new(env!("CARGO_BIN_EXE_ravel"))
+                .args(["--json", "git", "import"])
+                .arg(&origin)
+                .args(["--preserve-gitlinks", "--checkout", "--into"])
+                .arg(&native)
+                .output()
+                .unwrap()
+        };
+        let refused = import();
+        assert!(!refused.status.success());
+        assert!(
+            String::from_utf8_lossy(&refused.stderr)
+                .contains("unbound independent Git submodule pins")
+        );
+        assert!(!native.exists());
+        git(&origin, &["update-index", "--force-remove", "dep"]);
+        fs::write(
+            origin.join("ordinary"),
+            b"regular file at the supported tip",
+        )
+        .unwrap();
+        git(&origin, &["add", "ordinary"]);
+        git(&origin, &["commit", "-m", "tip without submodules"]);
+        let tip = git(&origin, &["rev-parse", "HEAD"]);
+        let out = import();
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(
+            fs::read(native.join("ordinary")).unwrap(),
+            b"regular file at the supported tip"
+        );
+        assert!(!native.join("dep").exists());
+        fs::rename(&origin, home.join("origin-offline")).unwrap();
+        cli(&native, &["verify", "--deep"]);
+        let mapped = cli(&native, &["git", "map", &historical]);
+        let commit = mapped["native"].as_str().unwrap();
+        let pins = cli(&native, &["git", "gitlinks", &format!("commit:{commit}")]);
+        assert_eq!(pins["gitlinks"][0]["commit"], pin);
+        assert_eq!(pins["gitlinks"][0]["path"], "dep");
+        assert!(
+            cli(&native, &["git", "gitlinks"])["gitlinks"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+        let export = home.join("reverse");
+        cli(
+            &native,
+            &[
+                "git",
+                "export",
+                "--algorithm",
+                algorithm,
+                "--into",
+                export.to_str().unwrap(),
+            ],
+        );
+        assert_eq!(git(&export, &["rev-parse", "HEAD"]), tip);
+        assert_eq!(git(&export, &["rev-parse", "HEAD^"]), historical);
+        git(&export, &["fsck", "--full", "--strict"]);
+    }
+}
+
+#[test]
 fn scoped_git_sources_preserve_gitlinks_without_opening_submodule_donors() {
     if !external_git() {
         return;

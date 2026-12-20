@@ -2,7 +2,24 @@
 
 Use `ravel git import SOURCE --into NEW_DIRECTORY`, then `ravel --at NEW_DIRECTORY verify --deep`. Import stores complete selected local branch and tag histories and their exact Git-to-native object map; `git map FULL_GIT_ID` displays a mapping in either supported format. By default it does not populate the working tree; add `--checkout` to prepare the selected checkout as part of import. Use `ravel --at NATIVE git export --into NEW_BARE_DIRECTORY` for the reverse direction. New exports still default to SHA-1; use `--algorithm sha256` to create a SHA-256 Git repository. Both destination paths must be new. To export only one Commit and its reachable ancestry as a new branch, use `git export --from REV --branch handoff --into NEW_DIRECTORY`. The default branch for this mode is `main`. It omits other branches, tag refs and dirty working bytes; an invalid revision refuses before creating a destination.
 
-The Rust Gitoxide adapter operates on objects and refs locally and does not run Git, checkout, hooks, filters, fetches, or submodules. It handles canonical trees, ordinary and executable files, symlink objects (not automatic checkout), binary blobs, branch refs, unsigned annotated/lightweight tags of Commits, ordered merge parents, exact identity fields, and canonical timezone/date encodings. Nonlocal refs are counted as ignored. The adapter accepts complete local SHA-1 and SHA-256 histories, up to 64 MiB per decoded object and bounded ref/graph counts. Linked worktrees, detached/unborn HEAD, shallow/partial or mixed-format repositories, alternates, history replacement refs, Git links, signed or unrepresentable metadata, and nonportable entry names are rejected. This is not a remote bridge. The adapter does not claim byte-reproducing Git pack compression or persistent Git reflogs.
+The local adapter reads Git objects and refs without hooks, filters, remote
+fetching, or opening submodule URLs. Its ordinary path handles complete
+SHA-1 and SHA-256 histories, canonical trees, regular/executable files,
+symlink objects, ordered merge parents, dates, and ordinary annotated or
+lightweight tags. Most paths use Gitoxide; use of trusted Git for reftable
+is explicit. The default decoded object limit is 64 MiB.
+
+Use the matching section below for [large Blobs](#bounded-oversized-blobs),
+[linked worktrees](#attached-linked-git-branches),
+[local partial/shallow recovery](#offline-migration-from-partial-clones),
+[reftable](#explicit-git-reftable-import),
+[Gitlink pins](#retain-exact-independent-submodule-pins),
+[metadata preservation](#opt-in-lossless-git-signature-migration), or
+[non-Commit annotations](#annotated-tags-of-files-and-trees). These options
+do not enable remote Git, arbitrary alternates, replacement refs,
+automatic submodule checkout, or signature trust evaluation. Import and
+export preserve selected Git object IDs where qualified, not original
+reflogs or physical pack-compression bytes.
 
 Import verifies and syncs every object, then commits refs and mappings together before it marks the repository ready. The new repository is not openable before that marker. If translation fails or the process is interrupted, any files left in the destination are incomplete; ordinary `ravel init` will not promote them. Inspect the failure and retry into a new destination. On Linux, macOS and Windows, export stages the bare repository privately, checks loose object names and reads back the exact refs, then publishes with a same-filesystem no-replace rename. A process interruption before publication leaves no final directory; a hidden staging directory may remain. On other platforms, an interrupted result can remain at the requested path with an incomplete marker; Ravel refuses it as an import source. Existing destinations are never replaced. The default does not flush every Git payload file. Use `git export --durable` to flush those files before publication (also the directories on Unix); this is slower and does not claim protection against every power-loss or filesystem failure.
 
@@ -490,16 +507,20 @@ their original commit IDs without reading any submodule repository.
 `git gitlinks [REV]` lists paths, source object formats, and exact pins.
 A same-format Git export reconstructs the original tree entry and commit
 without needing the independently owned submodule content. Default
-import and checkouts stay strict. Ravel neither executes `.gitmodules`
-nor fetches or materializes any referenced repository. Older readers that
+import stays strict. With explicit preservation and `--checkout`, a
+compatible tip with only historical Gitlinks can be materialized. Any
+Gitlink in the selected tip still refuses checkout before publication.
+Ravel neither executes `.gitmodules` nor fetches a referenced repository. Older readers that
 do not know the new native Tree mode reject the affected graphs. For the
 meaning of the original pointer, see
 [Git's submodule specification](https://git-scm.com/docs/gitsubmodules).
 
 The same explicit switch works with `--linked-common` and
 `--complete-donor`. These bounded import profiles still use only their
-selected branch and approved Git store. Neither opens submodule donors,
-and the switch remains incompatible with `--checkout`.
+selected branch and approved Git store. Neither opens submodule donors.
+The checkout rule depends on the selected tip, not older commits; the
+SHA-1 and SHA-256 regressions preserved the exact older submodule pin
+and independently matched the offline reverse exports.
 
 A real Espressif components migration preserved 1,473 Commits and all
 26 Gitlinks at the selected tip across an offline reverse export. Git

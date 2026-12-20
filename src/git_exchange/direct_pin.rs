@@ -21,11 +21,8 @@ impl GitImportOptions {
         if self.compact_blobs || self.group_metadata {
             large_stream::supported_platform()?;
         }
-        if self.checkout && self.preserve_gitlinks {
-            return Err(invalid(
-                "checkout does not materialize independent Git submodule pins",
-            ));
-        }
+        // Gitlinks are native historical objects. Checkout still rejects
+        // any Gitlink in the selected tip before publishing the new tree.
         if self.checkout && self.preserve_device_names {
             return Err(invalid(
                 "preserved Windows device names cannot be checked out",

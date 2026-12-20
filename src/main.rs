@@ -406,8 +406,8 @@ enum GitCommand {
         /// Stream oversized Blobs through trusted local Git, up to this total byte budget.
         #[arg(long)]
         large_blob_budget: Option<u64>,
-        /// Preserve exact independent Git submodule pins without fetching or checking them out.
-        #[arg(long, conflicts_with = "checkout")]
+        /// Preserve exact submodule pins. Checkout still refuses a tip containing a Gitlink.
+        #[arg(long)]
         preserve_gitlinks: bool,
         /// Preserve annotated Git tags of Blobs, Trees and other Tags.
         #[arg(long)]
@@ -1830,6 +1830,7 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
                 || *compact_blobs
                 || *group_metadata
                 || ref_budget.is_some()
+                || (*checkout && *preserve_gitlinks)
             {
                 git_exchange::import_preserving_metadata(source, into, branch.as_ref(), options)?
             } else if *preserve_gitlinks {
