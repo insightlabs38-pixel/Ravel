@@ -567,9 +567,7 @@ pub(crate) fn charge_local_bank_bytes(
         .checked_add(bytes)
         .ok_or_else(|| invalid("Project bank decoded byte count overflow"))?;
     if after > limit {
-        return Err(invalid(
-            "filesystem Project bank exceeds the decoded byte budget",
-        ));
+        return Err(invalid("Project bank exceeds the decoded byte budget"));
     }
     *total = after;
     Ok(())
@@ -1411,7 +1409,7 @@ pub(crate) fn restore_remote_project_bank(
     data: &[u8],
     (project, snapshot): (Uuid, ObjectId),
     (into, reference): (&Path, &BranchName),
-    (expected, transferred): (&BTreeMap<ObjectId, Kind>, u64),
+    (expected, transferred, byte_budget): (&BTreeMap<ObjectId, Kind>, u64, Option<u64>),
     #[cfg(target_os = "linux")] large: &BTreeSet<ObjectId>,
     fill: impl FnOnce(&crate::pool::LoosePool) -> io::Result<()>,
 ) -> io::Result<ProjectExchangeReceipt> {
@@ -1420,7 +1418,7 @@ pub(crate) fn restore_remote_project_bank(
     if groups.len() == 1 {
         let (repository, group) = groups.into_iter().next().expect("one native repository");
         let objects = budget(0, expected.len())?;
-        if transferred > bundle::MAX_BYTES {
+        if transferred > byte_budget.unwrap_or(bundle::MAX_BYTES) {
             return Err(invalid("Project bank exceeds the native transfer budget"));
         }
         return restore_project_directory(into, |stage, final_root| {
@@ -1479,18 +1477,30 @@ pub(crate) fn restore_remote_project_bank(
             reference,
             |repository, pool, records, bytes| {
                 let Some(moving) = movers.remove(&repository) else {
-                    return bundle::copy_private_pool_records(bank.pool(), pool, records, bytes);
+                    return bundle::copy_private_pool_records_with_budget(
+                        bank.pool(),
+                        pool,
+                        records,
+                        bytes,
+                        byte_budget,
+                    );
                 };
                 let copy = records
                     .iter()
                     .filter(|(id, _)| !moving.contains(id))
                     .map(|(&id, &kind)| (id, kind))
                     .collect();
-                bundle::copy_private_pool_records(bank.pool(), pool, &copy, bytes)?;
+                bundle::copy_private_pool_records_with_budget(
+                    bank.pool(),
+                    pool,
+                    &copy,
+                    bytes,
+                    byte_budget,
+                )?;
                 pool.populate_provisional(|writer| {
                     for id in moving {
                         writer.take_temporary_blob(&bank, id, |length| {
-                            bundle::add_budget(bytes, length)
+                            charge_local_bank_bytes(bytes, length, byte_budget)
                         })?;
                     }
                     Ok(())
@@ -1501,7 +1511,15 @@ pub(crate) fn restore_remote_project_bank(
     let temporary = tempfile::tempdir_in(parent)?;
     let bank = crate::pool::LoosePool::open(temporary.path())?;
     fill(&bank)?;
-    restore_project_selection_from_bank(selection, groups, &bank, into, reference, Some(expected))
+    restore_project_selection_from_bank(
+        selection,
+        groups,
+        &bank,
+        into,
+        reference,
+        Some(expected),
+        byte_budget,
+    )
 }
 
 pub(crate) fn restore_project_bank_checked(
@@ -1515,7 +1533,15 @@ pub(crate) fn restore_project_bank_checked(
 ) -> io::Result<ProjectExchangeReceipt> {
     let selection = checked_bank_header(data, project, snapshot)?;
     let groups = selection.roots()?;
-    restore_project_selection_from_bank(selection, groups, bank, into, reference, expected_records)
+    restore_project_selection_from_bank(
+        selection,
+        groups,
+        bank,
+        into,
+        reference,
+        expected_records,
+        None,
+    )
 }
 
 fn restore_project_selection_from_bank(
@@ -1525,6 +1551,7 @@ fn restore_project_selection_from_bank(
     into: &Path,
     reference: &BranchName,
     expected_records: Option<&BTreeMap<ObjectId, Kind>>,
+    byte_budget: Option<u64>,
 ) -> io::Result<ProjectExchangeReceipt> {
     let planned = if let Some(expected) = expected_records {
         plan_project_bank_groups(bank, &groups, expected)?
@@ -1538,7 +1565,9 @@ fn restore_project_selection_from_bank(
         bank,
         into,
         reference,
-        |_, pool, records, bytes| bundle::copy_private_pool_records(bank, pool, records, bytes),
+        |_, pool, records, bytes| {
+            bundle::copy_private_pool_records_with_budget(bank, pool, records, bytes, byte_budget)
+        },
     )
 }
 

@@ -502,6 +502,7 @@ mod tests {
         S3Remote {
             profile: crate::s3_remote::SegmentProfile::Standard,
             repository_byte_budget: None,
+            project_byte_budget: None,
             transport: Transport {
                 store: Box::new(object_store::memory::InMemory::new()),
                 runtime: tokio::runtime::Builder::new_current_thread()

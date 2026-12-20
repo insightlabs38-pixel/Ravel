@@ -127,6 +127,21 @@ struct Pending {
     previous: Option<BankRecord>,
 }
 
+fn charge_project_transfer(
+    total: &mut u64,
+    bytes: u64,
+    budget_limit: Option<u64>,
+) -> io::Result<()> {
+    let Some(cap) = budget_limit else {
+        return budget(total, bytes);
+    };
+    *total = total
+        .checked_add(bytes)
+        .filter(|n| *n <= cap)
+        .ok_or_else(|| invalid("S3 Project bank exceeds its decoded byte budget"))?;
+    Ok(())
+}
+
 impl Descriptor {
     fn row(&self, id: ObjectId, kind: Kind) -> io::Result<&BankRecord> {
         // Descriptor validation has established sorted, canonical hex identities.
@@ -143,9 +158,10 @@ impl Descriptor {
         &self,
         project: Uuid,
         snapshot: ObjectId,
+        budget_limit: Option<u64>,
     ) -> io::Result<(BTreeMap<ObjectId, Kind>, u64)> {
         let mut records = BTreeMap::new();
-        let budget = self.validate(project, snapshot, |id, kind, _| {
+        let budget = self.validate(project, snapshot, budget_limit, |id, kind, _| {
             records.insert(id, kind);
         })?;
         Ok((records, budget))
@@ -155,6 +171,7 @@ impl Descriptor {
         &'a self,
         project: Uuid,
         snapshot: ObjectId,
+        budget_limit: Option<u64>,
         mut visit: impl FnMut(ObjectId, Kind, &'a BankRecord),
     ) -> io::Result<u64> {
         if !matches!(self.schema, 1 | 2)
@@ -216,7 +233,7 @@ impl Descriptor {
                     }
                 }
             }
-            budget(&mut bytes, row.bytes)?;
+            charge_project_transfer(&mut bytes, row.bytes, budget_limit)?;
             visit(id, kind, row);
             previous = Some(id);
         }
@@ -331,7 +348,11 @@ impl S3Remote {
                     if prior_kind != kind {
                         return Err(invalid("Project bank uses one ID as multiple kinds"));
                     }
-                    budget(&mut receipt.object_bytes, len as u64)?;
+                    charge_project_transfer(
+                        &mut receipt.object_bytes,
+                        len as u64,
+                        self.project_byte_budget,
+                    )?;
                     continue;
                 }
                 if seen.len() == MAX_BANK_OBJECTS {
@@ -358,7 +379,11 @@ impl S3Remote {
                         ));
                     }
                     let len = blob_length as usize;
-                    budget(&mut receipt.object_bytes, len as u64)?;
+                    charge_project_transfer(
+                        &mut receipt.object_bytes,
+                        len as u64,
+                        self.project_byte_budget,
+                    )?;
                     self.confirm_project_records(
                         std::mem::take(&mut pending),
                         &mut admitted,
@@ -387,7 +412,11 @@ impl S3Remote {
                     encode_object(&group.source, id, kind)?
                 };
                 let len = data.len();
-                budget(&mut receipt.object_bytes, len as u64)?;
+                charge_project_transfer(
+                    &mut receipt.object_bytes,
+                    len as u64,
+                    self.project_byte_budget,
+                )?;
                 if !pending.is_empty()
                     && (pending.len() == TRANSFER_BATCH_OBJECTS
                         || pending_bytes + len > TRANSFER_BATCH_BYTES)
@@ -722,7 +751,8 @@ impl S3Remote {
         project: Uuid,
         snapshot: ObjectId,
     ) -> io::Result<Descriptor> {
-        let (descriptor, _) = self.load_bank_descriptor(bank, project, snapshot)?;
+        let (descriptor, _) = self.decode_bank_descriptor(bank)?;
+        descriptor.validate(project, snapshot, self.project_byte_budget, |_, _, _| {})?;
         verify_project_bank_header(descriptor.header.as_bytes(), project, snapshot)?;
         Ok(descriptor)
     }
@@ -734,7 +764,9 @@ impl S3Remote {
         snapshot: ObjectId,
     ) -> io::Result<(Descriptor, usize)> {
         let (descriptor, bytes) = self.decode_bank_descriptor(bank)?;
-        descriptor.validate(project, snapshot, |_, _, _| {})?;
+        // Description and sparse reads use their own bounded control and
+        // selected-body budgets. Sibling payload totals grant no authority.
+        descriptor.validate(project, snapshot, Some(u64::MAX), |_, _, _| {})?;
         Ok((descriptor, bytes))
     }
 
@@ -859,7 +891,7 @@ impl S3Remote {
         let (snapshot, bank) =
             self.selected_bank_head(id, branch, Some(expected_snapshot), "Project fetch")?;
         let (descriptor, descriptor_bytes) = self.decode_bank_descriptor(bank)?;
-        let (expected, _) = descriptor.inventory(id, snapshot)?;
+        let (expected, _) = descriptor.inventory(id, snapshot, self.project_byte_budget)?;
         let plan =
             ProjectReceivePlan::new(project, &request, descriptor.header.as_bytes(), snapshot)?;
 
@@ -940,15 +972,16 @@ impl S3Remote {
         } else {
             plan.inventory_from_sources(&expected, read_metadata)?
         };
-        let mut receipt = plan.receive(
+        let mut receipt = plan.receive_with_budget(
             inventory,
-            |target, missing| {
+            self.project_byte_budget,
+            |target, missing, remaining| {
                 let mut population = target.record_population();
                 let mut bytes = 0;
                 let mut blobs = Vec::new();
                 for &(id, kind) in missing {
                     let row = descriptor.row(id, kind)?;
-                    budget(&mut bytes, row.bytes)?;
+                    charge_project_transfer(&mut bytes, row.bytes, remaining)?;
                     if kind == Kind::Blob {
                         provider.blob_objects += 1;
                         if cache.is_none() || row.parts.is_empty() {
@@ -1193,7 +1226,7 @@ impl S3Remote {
             self.selected_bank_head(project, reference, expected, "component clone")?;
         let (descriptor, _) = self.decode_bank_descriptor(bank)?;
         let mut rows = BTreeMap::new();
-        descriptor.validate(project, snapshot, |id, _, row| {
+        descriptor.validate(project, snapshot, Some(u64::MAX), |id, _, row| {
             rows.insert(id, row);
         })?;
         let selected =
@@ -1207,7 +1240,7 @@ impl S3Remote {
                 let mut bytes = 0;
                 for (&id, &kind) in &inventory {
                     let row = find_row(&rows, id, kind)?;
-                    budget(&mut bytes, row.bytes)?;
+                    charge_project_transfer(&mut bytes, row.bytes, self.project_byte_budget)?;
                     if kind == Kind::Blob {
                         blobs.push(row);
                     }
@@ -1398,7 +1431,8 @@ impl S3Remote {
             super::resume::require_independent_paths(into, path)?;
         }
         let descriptor = self.read_bank_descriptor(bank, project, snapshot)?;
-        let (expected, transferred) = descriptor.inventory(project, snapshot)?;
+        let (expected, transferred) =
+            descriptor.inventory(project, snapshot, self.project_byte_budget)?;
         #[cfg(target_os = "linux")]
         let large = descriptor
             .records
@@ -1413,7 +1447,7 @@ impl S3Remote {
             descriptor.header.as_bytes(),
             (project, snapshot),
             (into, reference),
-            (&expected, transferred),
+            (&expected, transferred, self.project_byte_budget),
             #[cfg(target_os = "linux")]
             &large,
             |pool| {
@@ -1494,6 +1528,7 @@ mod tests {
         let remote = S3Remote {
             profile: SegmentProfile::Standard,
             repository_byte_budget: None,
+            project_byte_budget: None,
             transport: Transport {
                 store: Box::new(InMemory::new()),
                 runtime: tokio::runtime::Builder::new_current_thread()
@@ -1614,6 +1649,7 @@ mod tests {
         let remote = S3Remote {
             profile: SegmentProfile::Standard,
             repository_byte_budget: None,
+            project_byte_budget: None,
             transport: Transport {
                 store: Box::new(InMemory::new()),
                 runtime: tokio::runtime::Builder::new_current_thread()
@@ -1833,6 +1869,7 @@ mod tests {
         let remote = S3Remote {
             profile: SegmentProfile::Standard,
             repository_byte_budget: None,
+            project_byte_budget: None,
             transport: Transport {
                 store: Box::new(InMemory::new()),
                 runtime: tokio::runtime::Builder::new_current_thread()
@@ -1926,7 +1963,7 @@ mod tests {
         let snapshot = first.snapshot.parse().unwrap();
         let mut verified = 0;
         first
-            .validate(first.project, snapshot, |_, _, _| verified += 1)
+            .validate(first.project, snapshot, None, |_, _, _| verified += 1)
             .unwrap();
         assert_eq!(verified, count);
         println!(
@@ -2065,6 +2102,62 @@ mod tests {
     }
 
     #[test]
+    fn bank_admission_is_independent_of_the_segmented_blob_profile() {
+        let blob = blob_id(b"wide body");
+        let tree = blob_id(b"selected metadata");
+        let project = Uuid::new_v4();
+        let part = PartRecord {
+            id: blob.to_string(),
+            etag: None,
+            version: None,
+        };
+        let mut rows = vec![
+            BankRecord {
+                id: blob.to_string(),
+                kind: Kind::Blob as u8,
+                bytes: MAX_TOTAL,
+                etag: None,
+                version: None,
+                parts: vec![part; (MAX_TOTAL / PART as u64) as usize],
+            },
+            BankRecord {
+                id: tree.to_string(),
+                kind: Kind::Tree as u8,
+                bytes: 81,
+                etag: None,
+                version: None,
+                parts: Vec::new(),
+            },
+        ];
+        rows.sort_unstable_by(|x, y| x.id.cmp(&y.id));
+        let mut descriptor = Descriptor {
+            schema: 2,
+            project,
+            snapshot: tree.to_string(),
+            header: "{}".into(),
+            records: rows,
+        };
+        assert!(descriptor.inventory(project, tree, None).is_err());
+        assert!(
+            descriptor
+                .inventory(project, tree, Some(MAX_TOTAL + 80))
+                .is_err()
+        );
+        let (records, total) = descriptor
+            .inventory(project, tree, Some(MAX_TOTAL + 81))
+            .unwrap();
+        assert_eq!(records.len(), 2);
+        assert_eq!(total, MAX_TOTAL + 81);
+        descriptor
+            .records
+            .iter_mut()
+            .find(|row| row.kind == Kind::Blob as u8)
+            .unwrap()
+            .bytes += 1;
+        assert!(descriptor.inventory(project, tree, Some(u64::MAX)).is_err());
+    }
+
+    #[test]
     fn segmented_descriptor_refuses_wrong_shapes_and_reads_refuse_different_bytes() {
         let transport = Transport {
             store: Box::new(InMemory::new()),
@@ -2096,12 +2189,12 @@ mod tests {
                 parts: vec![part; 9],
             }],
         };
-        assert!(descriptor.inventory(project, id).is_ok());
+        assert!(descriptor.inventory(project, id, None).is_ok());
         descriptor.schema = 1;
-        assert!(descriptor.inventory(project, id).is_err());
+        assert!(descriptor.inventory(project, id, None).is_err());
         descriptor.schema = 2;
         descriptor.records[0].parts.pop();
-        assert!(descriptor.inventory(project, id).is_err());
+        assert!(descriptor.inventory(project, id, None).is_err());
         let mut row = descriptor.records.pop().unwrap();
         row.parts.truncate(1);
         row.bytes = 4;

@@ -427,15 +427,6 @@ pub(crate) fn copy_local_records<'a>(
 /// Copy a checked inventory into an unpublished pool only. All workers
 /// join and flush their distinct physical shards before the caller verifies
 /// the destination closure and makes it visible.
-pub(crate) fn copy_private_pool_records(
-    source: &LoosePool,
-    into: &LoosePool,
-    records: &BTreeMap<ObjectId, Kind>,
-    total: &mut u64,
-) -> io::Result<()> {
-    copy_private_pool_records_with_budget(source, into, records, total, None)
-}
-
 pub(crate) fn copy_private_pool_records_with_budget(
     source: &LoosePool,
     into: &LoosePool,
@@ -1515,11 +1506,21 @@ mod parallel_clone_tests {
             .unwrap();
         let records = BTreeMap::from([(id, Kind::Blob)]);
         let mut total = MAX_BYTES - (payload.len() as u64 - 1);
-        assert!(copy_private_pool_records(&source, &destination, &records, &mut total).is_err());
+        assert!(
+            copy_private_pool_records_with_budget(
+                &source,
+                &destination,
+                &records,
+                &mut total,
+                None
+            )
+            .is_err()
+        );
         assert!(!destination.contains_record(id).unwrap());
         assert_eq!(total, MAX_BYTES - (payload.len() as u64 - 1));
         total -= 1;
-        copy_private_pool_records(&source, &destination, &records, &mut total).unwrap();
+        copy_private_pool_records_with_budget(&source, &destination, &records, &mut total, None)
+            .unwrap();
         assert_eq!(total, MAX_BYTES);
         assert_eq!(
             destination.verified_blob_length(id).unwrap(),

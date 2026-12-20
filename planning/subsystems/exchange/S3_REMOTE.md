@@ -645,3 +645,22 @@ source offline. Default and undersized budgets left the checked refs
 and fresh destination unchanged. Reproduce with
 `scripts/s3-repository-wide-budget-holdout.sh` on a disposable loopback
 provider.
+
+### Independent Project exchange budgets
+
+`project-push`, `project-fetch`, `project-clone` and
+`project-clone-component` accept `--byte-budget BYTES` for decoded native
+objects. The ordinary 2 GiB default and the remote's individual Blob
+profile are unchanged. Full receivers admit the whole bank; a selected
+component admits only its verified closure after bounded descriptor
+validation. The legacy Project archive path does not silently accept an
+unsupported budget override. Fetch still changes only its tracking ref.
+
+On disposable RustFS 1.1.0, exact two-owner Ravel and QOI history plus a
+2 GiB app Blob produced a 2,232,000,607-byte Project. Push, whole restore,
+tracking-only incremental fetch and selected restore passed with explicit
+budgets, and the app bytes matched with both sources offline. QOI-only
+restore and its single-header export still worked at defaults. Smaller
+scopes refused without publishing; the large Blob fixture repeats bytes
+and is not a network throughput benchmark.
+[Exact receipt](../../research/exchange/S3_PROJECT_WIDE_BUDGET_RUSTFS.json).

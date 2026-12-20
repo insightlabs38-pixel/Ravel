@@ -188,21 +188,6 @@ impl<'p, 'r> ProjectReceivePlan<'p, 'r> {
         })
     }
 
-    #[cfg(feature = "s3")]
-    pub(crate) fn receive(
-        &self,
-        records: ProjectBankPlan,
-        mut copy_missing: impl FnMut(&LoosePool, &[(ObjectId, Kind)]) -> io::Result<u64>,
-        before_publish: impl FnOnce(),
-    ) -> io::Result<ProjectFetchReceipt> {
-        self.receive_with_budget(
-            records,
-            None,
-            |pool, records, _| copy_missing(pool, records),
-            before_publish,
-        )
-    }
-
     pub(crate) fn receive_with_budget(
         &self,
         mut records: ProjectBankPlan,

@@ -61,6 +61,7 @@ pub struct S3Remote {
     id: Uuid,
     profile: SegmentProfile,
     repository_byte_budget: Option<u64>,
+    project_byte_budget: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -723,6 +724,7 @@ impl S3Remote {
             id,
             profile,
             repository_byte_budget: None,
+            project_byte_budget: None,
         })
     }
     fn connect(transport: Transport) -> io::Result<Self> {
@@ -744,6 +746,7 @@ impl S3Remote {
             id: marker.remote,
             profile,
             repository_byte_budget: None,
+            project_byte_budget: None,
         })
     }
     /// Override only the standalone repository transfer budget. Project,
@@ -762,6 +765,13 @@ impl S3Remote {
             .filter(|n| *n <= cap)
             .ok_or_else(|| invalid("S3 repository transfer exceeds its byte budget"))?;
         Ok(())
+    }
+
+    /// Admit a larger exact S3 Project bank without changing any per-object
+    /// wire rules or authorizing repository and release transfers.
+    pub fn with_project_byte_budget(mut self, budget: Option<u64>) -> Self {
+        self.project_byte_budget = budget;
+        self
     }
 
     pub fn segment_profile(&self) -> SegmentProfile {
@@ -1066,6 +1076,12 @@ impl S3Remote {
         }
         if resume_dir.is_some() {
             return Err(invalid("Project S3 resume requires an object-bank ref"));
+        }
+        if self.project_byte_budget.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "an explicit S3 Project byte budget requires an object-bank ref",
+            ));
         }
         let bundle: ObjectId = row
             .bundle

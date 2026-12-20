@@ -888,54 +888,94 @@ enum S3Command {
 }
 
 #[cfg(feature = "s3")]
+#[derive(clap::Args)]
+struct S3ProjectPushArgs {
+    #[arg(long, default_value = "main")]
+    from: ravel::snapshots::SnapshotSelector,
+    #[arg(long, default_value = "main")]
+    branch: BranchName,
+    #[arg(long)]
+    expect: Option<ObjectId>,
+    /// Explicitly admit this many decoded Project object bytes.
+    #[arg(long)]
+    byte_budget: Option<u64>,
+}
+
+#[cfg(feature = "s3")]
+#[derive(clap::Args)]
+struct S3ProjectCloneArgs {
+    #[arg(long)]
+    project: uuid::Uuid,
+    #[arg(long, default_value = "main")]
+    branch: BranchName,
+    /// Refuse before opening the archive or resume stage if the source moved.
+    #[arg(long)]
+    expect_snapshot: Option<ObjectId>,
+    #[arg(long)]
+    into: PathBuf,
+    #[arg(long, default_value = "main")]
+    reference: BranchName,
+    /// Save and reuse checked parts in this private, exact-pinned Unix directory.
+    #[arg(long)]
+    resume_dir: Option<PathBuf>,
+    /// Explicitly admit this many decoded Project object bytes.
+    #[arg(long)]
+    byte_budget: Option<u64>,
+}
+
+#[cfg(feature = "s3")]
+#[derive(clap::Args)]
+struct S3ProjectFetchArgs {
+    #[arg(long, default_value = "main")]
+    branch: BranchName,
+    #[arg(long = "into")]
+    tracking: BranchName,
+    #[arg(long)]
+    expect_snapshot: ObjectId,
+    #[arg(long)]
+    expect_tracking: Option<ObjectId>,
+    /// Reuse verified parts in an independent, exact-pinned private directory.
+    #[arg(long)]
+    resume_dir: Option<PathBuf>,
+    /// Prefer using checked local metadata to downloading it from the provider.
+    #[arg(long)]
+    reuse_local_metadata: bool,
+    /// Explicitly admit this many decoded Project object bytes.
+    #[arg(long)]
+    byte_budget: Option<u64>,
+}
+
+#[cfg(feature = "s3")]
+#[derive(clap::Args)]
+struct S3ProjectCloneComponentArgs {
+    #[arg(long)]
+    project: uuid::Uuid,
+    #[arg(long, default_value = "main")]
+    branch: BranchName,
+    #[arg(long)]
+    component: String,
+    /// Refuse before reading objects if the named Project ref has advanced.
+    #[arg(long)]
+    expect_snapshot: Option<ObjectId>,
+    #[arg(long)]
+    into: PathBuf,
+    /// Explicitly admit this many decoded Project object bytes.
+    #[arg(long)]
+    byte_budget: Option<u64>,
+}
+
+#[cfg(feature = "s3")]
 #[derive(Subcommand)]
 enum S3ProjectCommand {
     /// Publish an exact Project Snapshot history by conditional ref update.
     #[command(name = "project-push")]
-    Push {
-        #[arg(long, default_value = "main")]
-        from: ravel::snapshots::SnapshotSelector,
-        #[arg(long, default_value = "main")]
-        branch: BranchName,
-        #[arg(long)]
-        expect: Option<ObjectId>,
-    },
+    Push(S3ProjectPushArgs),
     /// Restore a verified Project archive from a remote ref into a new directory.
     #[command(name = "project-clone")]
-    Clone {
-        #[arg(long)]
-        project: uuid::Uuid,
-        #[arg(long, default_value = "main")]
-        branch: BranchName,
-        /// Refuse before opening the archive or resume stage if the source moved.
-        #[arg(long)]
-        expect_snapshot: Option<ObjectId>,
-        #[arg(long)]
-        into: PathBuf,
-        #[arg(long, default_value = "main")]
-        reference: BranchName,
-        /// Save and reuse checked parts in this private, exact-pinned Unix directory.
-        #[arg(long)]
-        resume_dir: Option<PathBuf>,
-    },
+    Clone(S3ProjectCloneArgs),
     /// Bring verified S3 Project history into a tracking name, not a published ref.
     #[command(name = "project-fetch")]
-    Fetch {
-        #[arg(long, default_value = "main")]
-        branch: BranchName,
-        #[arg(long = "into")]
-        tracking: BranchName,
-        #[arg(long)]
-        expect_snapshot: ObjectId,
-        #[arg(long)]
-        expect_tracking: Option<ObjectId>,
-        /// Reuse verified parts in an independent, exact-pinned private directory.
-        #[arg(long)]
-        resume_dir: Option<PathBuf>,
-        /// Prefer using checked local metadata to downloading it from the provider.
-        #[arg(long)]
-        reuse_local_metadata: bool,
-    },
+    Fetch(S3ProjectFetchArgs),
     /// Describe exact Project component pins without downloading any object bodies.
     #[command(name = "project-describe")]
     Describe {
@@ -946,19 +986,7 @@ enum S3ProjectCommand {
     },
     /// Restore one exact Project component without fetching sibling objects.
     #[command(name = "project-clone-component")]
-    CloneComponent {
-        #[arg(long)]
-        project: uuid::Uuid,
-        #[arg(long, default_value = "main")]
-        branch: BranchName,
-        #[arg(long)]
-        component: String,
-        /// Refuse before reading objects if the named Project ref has advanced.
-        #[arg(long)]
-        expect_snapshot: Option<ObjectId>,
-        #[arg(long)]
-        into: PathBuf,
-    },
+    CloneComponent(S3ProjectCloneComponentArgs),
     /// Export selected paths from one exact published Project component.
     #[command(name = "project-export-paths")]
     ExportPaths {
@@ -1034,7 +1062,18 @@ fn s3(cli: &crate::Cli, args: &S3Args) -> io::Result<serde_json::Value> {
         | S3Command::Pull(S3RepositoryPullArgs { byte_budget, .. }) => *byte_budget,
         _ => None,
     };
-    let remote = S3Remote::open(&config)?.with_repository_byte_budget(transfer_budget);
+    let project_budget = match &args.command {
+        S3Command::Project(
+            S3ProjectCommand::Push(S3ProjectPushArgs { byte_budget, .. })
+            | S3ProjectCommand::Clone(S3ProjectCloneArgs { byte_budget, .. })
+            | S3ProjectCommand::Fetch(S3ProjectFetchArgs { byte_budget, .. })
+            | S3ProjectCommand::CloneComponent(S3ProjectCloneComponentArgs { byte_budget, .. }),
+        ) => *byte_budget,
+        _ => None,
+    };
+    let remote = S3Remote::open(&config)?
+        .with_repository_byte_budget(transfer_budget)
+        .with_project_byte_budget(project_budget);
     Ok(match &args.command {
         S3Command::Init { .. } | S3Command::ProbeConditionalWrites => unreachable!(),
         S3Command::ReleasePush {
@@ -1110,11 +1149,12 @@ fn s3(cli: &crate::Cli, args: &S3Args) -> io::Result<serde_json::Value> {
                 json!({"schema":1,"projection":remote.fetch_artifact_paths_with_budget(*id,into,paths,*artifact_budget)?})
             }
         }
-        S3Command::Project(S3ProjectCommand::Push {
+        S3Command::Project(S3ProjectCommand::Push(S3ProjectPushArgs {
             from,
             branch,
             expect,
-        }) => {
+            ..
+        })) => {
             let at = cli
                 .at
                 .clone()
@@ -1123,14 +1163,15 @@ fn s3(cli: &crate::Cli, args: &S3Args) -> io::Result<serde_json::Value> {
             let project = crate::cli_project::project_at(&at)?;
             json!({"schema":1,"project_transfer":remote.push_project(&project,from,branch,*expect)?})
         }
-        S3Command::Project(S3ProjectCommand::Clone {
+        S3Command::Project(S3ProjectCommand::Clone(S3ProjectCloneArgs {
             project,
             branch,
             expect_snapshot,
             into,
             reference,
             resume_dir,
-        }) => {
+            ..
+        })) => {
             if let Some(cache) = resume_dir {
                 let (receipt, stats) = remote.clone_project_resuming_at(
                     *project,
@@ -1145,14 +1186,15 @@ fn s3(cli: &crate::Cli, args: &S3Args) -> io::Result<serde_json::Value> {
                 json!({"schema":1,"project_transfer":remote.clone_project_at(*project,branch,into,reference,*expect_snapshot)?})
             }
         }
-        S3Command::Project(S3ProjectCommand::Fetch {
+        S3Command::Project(S3ProjectCommand::Fetch(S3ProjectFetchArgs {
             branch,
             tracking,
             expect_snapshot,
             expect_tracking,
             resume_dir,
             reuse_local_metadata,
-        }) => {
+            ..
+        })) => {
             let at = cli.at.clone().map_or_else(std::env::current_dir, Ok)?;
             let project = crate::cli_project::project_at(&at)?;
             let (receipt, stats) = remote.fetch_project_with_options(
@@ -1176,13 +1218,14 @@ fn s3(cli: &crate::Cli, args: &S3Args) -> io::Result<serde_json::Value> {
             json!({"schema":1,"branch":branch.as_str(),
                 "inventory":remote.describe_project(*project,branch)?})
         }
-        S3Command::Project(S3ProjectCommand::CloneComponent {
+        S3Command::Project(S3ProjectCommand::CloneComponent(S3ProjectCloneComponentArgs {
             project,
             branch,
             component,
             expect_snapshot,
             into,
-        }) => {
+            ..
+        })) => {
             json!({"schema":1,"projection":remote.clone_project_component_at(*project,branch,component,*expect_snapshot,into)?})
         }
         S3Command::Project(S3ProjectCommand::ExportPaths {
