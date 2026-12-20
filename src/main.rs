@@ -506,6 +506,9 @@ enum GitCommand {
         /// Git object format of the new repository (sha1 or sha256).
         #[arg(long, default_value = "sha1")]
         algorithm: ravel::git_exchange::GitAlgorithm,
+        /// Stream objects into an indexed Git pack in the new repository.
+        #[arg(long)]
+        packed: bool,
         /// Also flush all exported payload files before publishing (slower).
         #[arg(long)]
         durable: bool,
@@ -2032,6 +2035,7 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
             branch,
             algorithm,
             durable,
+            packed,
             reftable,
             preserve_device_names,
             large_blob_budget,
@@ -2039,6 +2043,7 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
             let repo = repository_at(cli)?;
             let options = git_exchange::GitExportOptions {
                 durable: *durable,
+                packed: *packed,
                 algorithm: *algorithm,
                 preserve_device_names: *preserve_device_names,
             };

@@ -36,6 +36,7 @@ mod inspect;
 mod ref_set;
 pub use ref_set::{RefSet, capture_ref_set, import_pinned_ref_set};
 mod large_stream;
+mod packed_export;
 pub use bridge::{
     GitBridgeBoundary, GitBridgeFetch, GitBridgeRequest, fetch_bridge, fetch_bridge_with_boundary,
 };
@@ -1788,6 +1789,8 @@ pub struct GitExport {
     pub source_revision: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ref_storage: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub object_storage: Option<&'static str>,
 }
 
 #[derive(Clone)]
@@ -1803,6 +1806,8 @@ pub struct GitExportOptions {
     pub durable: bool,
     /// Preserve Windows device basenames in bare tree objects, never worktree paths.
     pub preserve_device_names: bool,
+    /// Publish one streaming, no-delta Git pack instead of loose objects.
+    pub packed: bool,
     /// Matching Git object format; default remains SHA-1 for compatibility.
     pub algorithm: GitAlgorithm,
 }
@@ -1962,6 +1967,9 @@ fn export_refs_budgeted(
         large_blob_budget,
         reftable,
     } = profile;
+    if options.packed {
+        large_stream::supported_platform()?;
+    }
     let roots = refs.iter().map(|row| (row.kind, row.id)).collect();
     if let Some(mut remaining) = large_blob_budget {
         crate::verify::walk_with_blob_check(
@@ -2037,7 +2045,12 @@ fn export_refs_budgeted(
         &marker,
         b"Ravel Git export has not published all objects and refs.\n",
     )?;
+    let packed = options
+        .packed
+        .then(|| packed_export::PackedExport::create(&bare, git.object_hash()))
+        .transpose()?;
     let mut writer = ExportWriter {
+        packed,
         preserve_device_names: options.preserve_device_names,
         git: &git,
         local: source,
@@ -2086,17 +2099,29 @@ fn export_refs_budgeted(
             ));
         }
     }
-    // A successful ref readback does not show whether the translated loose
-    // objects exist; validate all expected names before advertising output.
-    let objects = bare.join("objects");
-    for (id, _) in writer.map.values() {
-        let hex = id.to_string();
-        let path = objects.join(&hex[..2]).join(&hex[2..]);
-        if !fs::symlink_metadata(path)?.is_file() {
-            return Err(invalid("Git export loose object is not an ordinary file"));
+    let count = writer.map.len();
+    if let Some(packed) = writer.packed.take() {
+        packed.finish()?;
+        // Do not use the handle that opened the empty object directory.
+        let check = gix::open_opts(&bare, gix::open::Options::isolated().open_path_as_is(true))
+            .map_err(git_err)?;
+        use objs::Exists as _;
+        for &(id, _) in writer.map.values() {
+            if !check.objects.exists(id.as_ref()) {
+                return Err(invalid("Git pack index omitted an exported object"));
+            }
+        }
+    } else {
+        // Ref readback alone does not prove that the loose objects exist.
+        let objects = bare.join("objects");
+        for (id, _) in writer.map.values() {
+            let hex = id.to_string();
+            let path = objects.join(&hex[..2]).join(&hex[2..]);
+            if !fs::symlink_metadata(path)?.is_file() {
+                return Err(invalid("Git export loose object is not an ordinary file"));
+            }
         }
     }
-    let count = writer.map.len();
     drop(writer);
     drop(git);
     if reftable {
@@ -2127,6 +2152,7 @@ fn export_refs_budgeted(
         objects: count,
         source_revision: source_revision.map(|id| id.to_string()),
         ref_storage: reftable.then_some("reftable"),
+        object_storage: options.packed.then_some("pack"),
     })
 }
 
@@ -2274,6 +2300,7 @@ fn read_native_refs(source: &Repository) -> io::Result<(BranchName, Vec<NativeRe
 }
 
 struct ExportWriter<'a> {
+    packed: Option<packed_export::PackedExport>,
     preserve_device_names: bool,
     git: &'a gix::Repository,
     local: &'a Repository,
@@ -2297,7 +2324,7 @@ impl ExportWriter<'_> {
             }
             if kind == Kind::Blob {
                 let size = self.local.pool().blob_length(id)?;
-                let exported = if size > MAX_OBJECT_BYTES {
+                if size > MAX_OBJECT_BYTES {
                     let remaining = self
                         .large_bytes_left
                         .as_mut()
@@ -2305,6 +2332,12 @@ impl ExportWriter<'_> {
                     *remaining = remaining.checked_sub(size).ok_or_else(|| {
                         invalid("Git large-Blob export exceeds the approved byte budget")
                     })?;
+                }
+                let exported = if let Some(packed) = self.packed.as_mut() {
+                    packed.write_body(GitKind::Blob, size, |dst| {
+                        self.local.pool().copy_blob_sized(id, size, dst)
+                    })?
+                } else if size > MAX_OBJECT_BYTES {
                     large_stream::export_blob(self.git, self.local, id, size)?
                 } else {
                     let mut data = Vec::with_capacity(size as usize);
@@ -2342,7 +2375,18 @@ impl ExportWriter<'_> {
             .ok_or_else(|| invalid("missing translated native dependency"))
     }
 
-    fn finalize(&self, metadata: MetadataObject) -> io::Result<GitId> {
+    fn write_metadata(&mut self, object: impl WriteTo) -> io::Result<GitId> {
+        match self.packed.as_mut() {
+            Some(packed) => {
+                let mut raw = Vec::new();
+                object.write_to(&mut raw)?;
+                packed.write_body(object.kind(), raw.len() as u64, |dst| dst.write_all(&raw))
+            }
+            None => Ok(self.git.write_object(object).map_err(git_err)?.detach()),
+        }
+    }
+
+    fn finalize(&mut self, metadata: MetadataObject) -> io::Result<GitId> {
         match metadata {
             MetadataObject::Commit(commit) => {
                 let tree = self.mapped(commit.root, Kind::Tree)?;
@@ -2359,11 +2403,7 @@ impl ExportWriter<'_> {
                         ));
                     }
                 }
-                let written = self
-                    .git
-                    .write_object(git_commit(&commit, tree, parents)?)
-                    .map_err(git_err)?
-                    .detach();
+                let written = self.write_metadata(git_commit(&commit, tree, parents)?)?;
                 if commit
                     .git_witness
                     .as_ref()
@@ -2411,11 +2451,7 @@ impl ExportWriter<'_> {
                     });
                 }
                 entries.sort();
-                Ok(self
-                    .git
-                    .write_object(objs::Tree { entries })
-                    .map_err(git_err)?
-                    .detach())
+                self.write_metadata(objs::Tree { entries })
             }
             MetadataObject::Tag(tag) => {
                 let target = self.mapped(tag.target, tag.target_kind)?;
@@ -2429,11 +2465,7 @@ impl ExportWriter<'_> {
                         "signed Git tag requires export using its original Git object format",
                     ));
                 }
-                let written = self
-                    .git
-                    .write_object(git_tag(&tag, target))
-                    .map_err(git_err)?
-                    .detach();
+                let written = self.write_metadata(git_tag(&tag, target))?;
                 if tag
                     .git_signature
                     .as_ref()
@@ -2834,6 +2866,7 @@ mod export_publication_tests {
             None,
             GitExportOptions {
                 durable: true,
+                packed: std::env::var_os("RAVEL_GIT_EXPORT_CUT_PACKED").is_some(),
                 ..GitExportOptions::default()
             },
             || {
@@ -2842,6 +2875,98 @@ mod export_publication_tests {
         )
         .unwrap();
         panic!("export publication boundary not reached");
+    }
+
+    #[test]
+    fn packed_export_matches_loose_without_a_git_executable() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (native, _) = fixture(&tmp.path().join("native"));
+        for algorithm in [GitAlgorithm::Sha1, GitAlgorithm::Sha256] {
+            let loose = tmp.path().join(format!("loose-{}", algorithm.name()));
+            let packed = tmp.path().join(format!("pack-{}", algorithm.name()));
+            let restore = tmp.path().join(format!("restore-{}", algorithm.name()));
+            let ordinary = GitExportOptions {
+                algorithm,
+                ..GitExportOptions::default()
+            };
+            export_with_options(&native, &loose, ordinary).unwrap();
+            let report = export_with_options(
+                &native,
+                &packed,
+                GitExportOptions {
+                    packed: true,
+                    durable: true,
+                    ..ordinary
+                },
+            )
+            .unwrap();
+            assert_eq!(report.object_storage, Some("pack"));
+            let a = open_local(&loose).unwrap();
+            let b = open_local(&packed).unwrap();
+            assert!(read_source_refs(&a).unwrap() == read_source_refs(&b).unwrap());
+            let mut files = fs::read_dir(packed.join("objects/pack"))
+                .unwrap()
+                .map(|entry| entry.unwrap().path().extension().unwrap().to_owned())
+                .collect::<Vec<_>>();
+            files.sort();
+            assert_eq!(files, ["idx", "pack"]);
+            assert_eq!(fs::read_dir(packed.join("objects")).unwrap().count(), 2);
+            let receipt = import_checkout(&packed, &restore, None).unwrap();
+            let returned = Repository::open(&restore).unwrap();
+            assert_eq!(receipt.mapped_objects, 3);
+            returned.verify(true).unwrap();
+            assert_eq!(
+                fs::read(restore.join("tracked")).unwrap(),
+                fs::read(native.info().root.join("tracked")).unwrap()
+            );
+            if Command::new("git")
+                .arg("--version")
+                .output()
+                .is_ok_and(|r| r.status.success())
+            {
+                let strict = Command::new("git")
+                    .arg("--git-dir")
+                    .arg(&packed)
+                    .args(["fsck", "--strict", "--full"])
+                    .output()
+                    .unwrap();
+                assert!(
+                    strict.status.success(),
+                    "{}",
+                    String::from_utf8_lossy(&strict.stderr)
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    fn packed_export_process_cut_is_private_and_retries_exactly() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("source");
+        let (repo, _) = fixture(&root);
+        let output = tmp.path().join("packed.git");
+        let cut = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "git_exchange::export_publication_tests::export_publish_cut_child",
+            ])
+            .env("RAVEL_GIT_EXPORT_CUT_SOURCE", &root)
+            .env("RAVEL_GIT_EXPORT_CUT_DESTINATION", &output)
+            .env("RAVEL_GIT_EXPORT_CUT_PACKED", "1")
+            .status()
+            .unwrap();
+        assert_eq!(cut.code(), Some(83));
+        assert!(!output.exists());
+        let options = GitExportOptions {
+            packed: true,
+            ..GitExportOptions::default()
+        };
+        export_with_options(&repo, &output, options).unwrap();
+        assert!(output.is_dir() && !output.join(EXPORT_INCOMPLETE).exists());
+        let restored = tmp.path().join("restored");
+        import(&output, &restored).unwrap();
+        Repository::open(&restored).unwrap().verify(true).unwrap();
     }
 
     #[test]

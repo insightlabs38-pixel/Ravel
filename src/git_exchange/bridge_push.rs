@@ -121,6 +121,7 @@ pub fn push_bridge_with_large_blob_budget(
     .map_err(git_err)?;
     let staging = open_local(scratch.path())?;
     let mut exporter = ExportWriter {
+        packed: None,
         preserve_device_names: false,
         git: &staging,
         local: source,

@@ -757,3 +757,38 @@ The [nested recovery fixture](../../research/exchange/GIT_BOUND_NESTED_HOLDOUT.j
 composed pinned QOI and zlib snapshots offline. Independent Git checks
 matched all 270 donor files and executable bits. The incomplete donor
 map left no destination. Reproduce with `scripts/git-nested-bound-holdout.sh`.
+
+### Stream a fresh bare Git pack
+
+For wide histories use `ravel git export --packed --into NEW.git`, with
+`--algorithm sha256` when preserving a SHA-256 history. This creates a
+[standard indexed Git pack](https://git-scm.com/docs/gitformat-pack), not
+a new Ravel format. It streams complete entries without deltas or a
+loose-object staging tree. Every generated entry's header and CRC are
+rechecked sequentially before the pack checksum and index are written.
+A fresh object database checks that every translated ID is indexed before
+publishing the exact refs. The pack body need not be memory-mapped for
+that check. Existing Blob admission, output durability, and ref rules remain.
+
+Ordinary export is unchanged. Direct packs avoid staging one file per Git
+object. Git's [delta repack](https://git-scm.com/docs/git-pack-objects)
+can still use less retained disk, at the cost of a second pass. Independent
+Git comparisons check exact ordered parent rows, counts, and strict fsck;
+run `scripts/git-packed-export-holdout.py` for matched local comparisons.
+
+On [real SHA-256 Ravel and SHA-1 QOI histories](../../research/exchange/GIT_PACKED_EXPORT_MEDIUM.jsonl),
+every representation retained the exact tip, ordered parent rows, and
+object count. On Ravel, direct packing used 18 files instead of 8,165
+and 34.6 MB instead of 57.9 MB. Git's delta repack retained only
+3.7 MB on the same inputs, but still started from the loose tree.
+The [durable reftable fixture](../../research/exchange/GIT_PACKED_REFTABLE_REAL.json)
+also reimported to the identical native tip.
+
+The [QEMU v2.10 holdout](../../research/exchange/GIT_PACKED_EXPORT_QEMU.jsonl)
+kept all 327,331 Git objects and identical parent order, and passed
+independent strict Git verification. The bounded pack used 18 files and
+2.31 GB allocated, versus 327,347 files and 3.23 GB for loose export.
+Replacing the first packed prototype's mapped readback reduced peak
+export RSS from 2.17 GiB to 113 MiB in these single-run observations;
+the ordinary loose control used 100 MiB. The runs shared a development
+machine, so wall times are not a general throughput claim.

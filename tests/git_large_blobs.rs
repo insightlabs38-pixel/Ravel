@@ -156,6 +156,30 @@ fn packed_large_git_blob_round_trips_with_an_explicit_streaming_budget() {
     assert_eq!(git(&out, &["cat-file", "-s", &object]), exact);
     git(&out, &["fsck", "--strict"]);
 
+    let packed = root.join("returned packed");
+    for (budget, okay) in [(&under, false), (&exact, true)] {
+        cli(
+            &native,
+            &[
+                "git",
+                "export",
+                "--packed",
+                "--algorithm",
+                "sha256",
+                "--into",
+                packed.to_str().unwrap(),
+                "--large-blob-budget",
+                budget,
+            ],
+            okay,
+        );
+        assert_eq!(packed.exists(), okay);
+    }
+    assert_eq!(git(&packed, &["rev-parse", "HEAD"]), tip);
+    assert_eq!(git(&packed, &["rev-parse", "HEAD:large.bin"]), object);
+    assert_eq!(git(&packed, &["cat-file", "-s", &object]), exact);
+    git(&packed, &["fsck", "--strict", "--full"]);
+
     // The same packed real Git object must also be recoverable from a
     // separately pinned child without losing either aggregate budget.
     let parent = root.join("parent");
