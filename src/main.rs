@@ -536,6 +536,24 @@ enum GitCommand {
         /// Verify exact reverse export with preserved Git commit signatures.
         #[arg(long)]
         preserve_signed: bool,
+        #[arg(long)]
+        preserve_gitlinks: bool,
+        #[arg(long)]
+        preserve_object_tags: bool,
+        #[arg(long)]
+        preserve_encoding: bool,
+        /// Keep verified Blob bodies packed in both disposable repositories.
+        #[arg(long)]
+        packed: bool,
+        /// Maximum decoded source bytes (default: 512 MiB).
+        #[arg(long)]
+        decoded_byte_budget: Option<u64>,
+        /// Maximum typed objects and pending graph work (default: 65,536).
+        #[arg(long)]
+        object_budget: Option<usize>,
+        /// Allow verified streaming of large ordinary Blobs up to this total.
+        #[arg(long)]
+        large_blob_budget: Option<u64>,
     },
     /// Compare a local Git branch to one native revision without moving either ref.
     Compare {
@@ -2146,16 +2164,29 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
             branch,
             scratch,
             preserve_signed,
+            preserve_gitlinks,
+            preserve_object_tags,
+            preserve_encoding,
+            packed,
+            decoded_byte_budget,
+            object_budget,
+            large_blob_budget,
         } => {
-            let report = if *preserve_signed {
-                git_exchange::check_preserving_signatures(
-                    source,
-                    branch.as_ref(),
-                    scratch.as_deref(),
-                )?
-            } else {
-                git_exchange::check_roundtrip(source, branch.as_ref(), scratch.as_deref())?
-            };
+            let report = git_exchange::check_with_options(
+                source,
+                branch.as_ref(),
+                scratch.as_deref(),
+                git_exchange::GitCheckOptions {
+                    preserve_signed: *preserve_signed,
+                    preserve_gitlinks: *preserve_gitlinks,
+                    preserve_object_tags: *preserve_object_tags,
+                    preserve_encoding: *preserve_encoding,
+                    packed: *packed,
+                    decoded_byte_budget: *decoded_byte_budget,
+                    object_budget: *object_budget,
+                    large_blob_budget: *large_blob_budget,
+                },
+            )?;
             if cli.json {
                 writeln!(out, "{}", json!({"schema":1,"check":report}))
             } else {

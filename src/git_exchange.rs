@@ -644,6 +644,49 @@ fn import_resolved(
     Ok((report, refs))
 }
 
+#[derive(Default)]
+pub struct GitCheckOptions {
+    pub preserve_signed: bool,
+    pub preserve_gitlinks: bool,
+    pub preserve_object_tags: bool,
+    pub preserve_encoding: bool,
+    pub packed: bool,
+    pub decoded_byte_budget: Option<u64>,
+    pub object_budget: Option<usize>,
+    pub large_blob_budget: Option<u64>,
+}
+
+/// Run a disposable exact migration test with explicit typed and byte
+/// admission. A packed check never needs to spill every Blob as loose data.
+pub fn check_with_options(
+    source: &Path,
+    branch: Option<&BranchName>,
+    scratch: Option<&Path>,
+    options: GitCheckOptions,
+) -> io::Result<GitCheck> {
+    if options.packed || options.large_blob_budget.is_some() {
+        large_stream::supported_platform()?;
+    }
+    if options.decoded_byte_budget == Some(0) {
+        return Err(invalid("decoded Git check byte budget must be positive"));
+    }
+    let limits = ImportLimits {
+        objects: crate::verify::graph_budget(
+            options.object_budget.or(Some(DISPOSABLE_CHECK.objects)),
+        )?,
+        total_bytes: options.decoded_byte_budget.or(DISPOSABLE_CHECK.total_bytes),
+        large_blob_budget: options.large_blob_budget,
+        preserve_signed: options.preserve_signed,
+        preserve_gitlinks: options.preserve_gitlinks,
+        preserve_object_tags: options.preserve_object_tags,
+        preserve_encoding: options.preserve_encoding,
+        compact_blobs: options.packed,
+        group_metadata: options.packed,
+        ..DISPOSABLE_CHECK
+    };
+    check_limited(source, branch, scratch, limits)
+}
+
 /// Perform real import, native verification and reverse export without retaining a destination.
 pub fn check_roundtrip(
     source: &Path,
@@ -733,16 +776,21 @@ fn check_limited(
     let restored = temp.path().join("native");
     let (selection, refs) = import_selection(source, &restored, branch, limits)?;
     let repo = Repository::open(&restored)?;
-    let verified_native_objects = repo.verify(true)?.objects;
+    let verified_native_objects = repo
+        .verify_with_object_budget(true, Some(limits.objects))?
+        .objects;
     let exported = temp.path().join("git");
-    export_with_options(
-        &repo,
-        &exported,
-        GitExportOptions {
-            algorithm: refs.algorithm,
-            ..GitExportOptions::default()
-        },
-    )?;
+    let options = GitExportOptions {
+        algorithm: refs.algorithm,
+        packed: limits.compact_blobs,
+        object_budget: Some(limits.objects),
+        ..GitExportOptions::default()
+    };
+    if let Some(bytes) = limits.large_blob_budget {
+        export_with_large_blob_budget(&repo, None, &exported, options, bytes)?;
+    } else {
+        export_with_options(&repo, &exported, options)?;
+    }
     let observed = read_source_refs(&open_local(&exported)?)?;
     if observed.algorithm != refs.algorithm
         || observed.head != refs.head

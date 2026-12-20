@@ -4836,3 +4836,74 @@ fn git_migration_progress_keeps_receipt_separate_and_reports_publication_only_wh
         git(&src, &["rev-parse", "HEAD"])
     );
 }
+
+#[test]
+fn disposable_packed_git_check_keeps_budgets_and_extended_git_semantics_independent() {
+    if !external_git() {
+        return;
+    }
+    for algorithm in ["sha1", "sha256"] {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        let source = source_with_algorithm(home, "portable-source", algorithm);
+        let donor = source_with_algorithm(home, "independent", algorithm);
+        let external = git(&donor, &["rev-parse", "HEAD"]);
+        git(
+            &source,
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("160000,{external},deps/library"),
+            ],
+        );
+        git(
+            &source,
+            &["commit", "-m", "archive independent native dependency"],
+        );
+        let blob = git(&source, &["rev-parse", "HEAD:blob"]);
+        git(
+            &source,
+            &["tag", "-a", "blob-witness", "-m", "exact object", &blob],
+        );
+        let prior = git(&source, &["rev-parse", "HEAD"]);
+        fs::rename(&donor, home.join("offline-independent")).unwrap();
+        let scratch = home.join("approved-scratch");
+        fs::create_dir(&scratch).unwrap();
+        let invoke = |extended: bool, byte_budget: &str| {
+            let mut command = Command::new(env!("CARGO_BIN_EXE_ravel"));
+            command
+                .args(["--json", "git", "check"])
+                .arg(&source)
+                .arg("--scratch")
+                .arg(&scratch)
+                .args([
+                    "--packed",
+                    "--object-budget",
+                    "64",
+                    "--decoded-byte-budget",
+                    byte_budget,
+                ]);
+            if extended {
+                command.args(["--preserve-gitlinks", "--preserve-object-tags"]);
+            }
+            let output = command.output().unwrap();
+            assert!(fs::read_dir(&scratch).unwrap().next().is_none());
+            output
+        };
+        assert!(!invoke(false, "65536").status.success());
+        assert!(!invoke(true, "1").status.success());
+        let checked = invoke(true, "65536");
+        assert!(
+            checked.status.success(),
+            "{}",
+            String::from_utf8_lossy(&checked.stderr)
+        );
+        let result: serde_json::Value = serde_json::from_slice(&checked.stdout).unwrap();
+        assert_eq!(result["check"]["exact_ref_roundtrip"], true);
+        assert_eq!(result["check"]["selection"]["algorithm"], algorithm);
+        assert_eq!(result["check"]["selection"]["compact_packs"], 1);
+        assert_eq!(result["check"]["verified_native_objects"]["tags"], 1);
+        assert_eq!(git(&source, &["rev-parse", "HEAD"]), prior);
+    }
+}

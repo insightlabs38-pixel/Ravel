@@ -979,3 +979,25 @@ objects; independent verification, sealing, materialization (when
 requested) and publication have distinct phases. The ordinary stdout
 report is unchanged. A denied or interrupted operation does not emit a
 published event.
+
+### Check a wide migration without keeping either repository
+
+```sh
+ravel git check SOURCE --branch main --scratch DIRECTORY --packed \
+  --object-budget 120000 --decoded-byte-budget 1073741824 \
+  --preserve-signed --preserve-gitlinks
+```
+
+The disposable check translates into a native repository, deeply verifies
+it, then reverse-exports and compares exact Git refs. Packed mode uses
+verified native packs and one indexed Git pack in scratch. The check
+still deletes only its own scratch workspace and leaves the input refs
+alone. Defaults remain 65,536 objects and 512 MiB of decoded source.
+The explicit compatibility flags do not acquire donors or evaluate
+signature trust. Oversized Blobs still need their separate streaming
+budget.
+
+On actual Ravel SHA-256 and QOI SHA-1 histories, the disposable packed
+check preserved all selected refs across 9,488 and 934 objects,
+respectively. Scratch was empty afterward. Independent fixtures also
+covered typed Gitlinks and annotated non-Commit targets without a donor.
