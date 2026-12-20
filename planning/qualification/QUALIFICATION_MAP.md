@@ -7,6 +7,8 @@ checkpoint does not substitute for an exact later build.
 
 | Current evidence | Supported scope |
 | --- | --- |
+| Exact `05c4845` private full Linux build | 532 tests passed, no failures, 66 dedicated ignores; 1 MiB stack, protected Project workflow, independent exact filesystem ancestry, offline shared-pool move and stale-root refusal. [Archive and installed proofs](LOCAL_PACKAGE.md). |
+| Exact `0f58cf7` [native package checks](https://github.com/insightlabs38-pixel/Ravel/actions/runs/50568914035) | All six checked profiles restored the offline two-owner Project from independently unpacked ZIPs. Windows x64 and Apple silicon core each matched a second build byte-for-byte. Windows ARM64 and Intel macOS qualified core; Windows x64 and Apple silicon also qualified full. [Exact targets and digests](NATIVE_PACKAGE_TARGET_MATRIX.json). Compiled optional features do not prove installed providers. No public artifacts. |
 | Exact `a4e31e9` private full Linux build | 511 tests passed, no failures, 65 dedicated ignores; 1 MiB, protected Project dogfood and installed exact packed clone and read-only native storage observation. [Archive digest](LOCAL_PACKAGE.md#current-private-full-build). |
 | Exact `a4e31e9` [hosted RustFS](https://github.com/insightlabs38-pixel/Ravel/actions/runs/50554922048/job/155992090089) | 8 actual-provider tests passed, separately from the installed local storage test. |
 | Exact `46eb0b9` private full Linux build | 509 tests passed, no failures, 65 dedicated ignores, strict 1 MiB and protected Project dogfood. Installed grouped clone and independent exact 571-file Project restore. [Archive digest](LOCAL_PACKAGE.md#earlier-private-full-build-46eb0b9). |

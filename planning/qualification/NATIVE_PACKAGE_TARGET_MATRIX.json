@@ -1,0 +1,62 @@
+{
+  "schema": 1,
+  "revision": "0f58cf7038e7089ae999cdfce5140abb9ab656c5cbda4c2497759e9ba0d9f9a0",
+  "run": 50568914035,
+  "published_artifacts": false,
+  "results": [
+    {
+      "job_id": 156036012982,
+      "target": "aarch64-pc-windows-msvc",
+      "profile": "core",
+      "bytes": 5090704,
+      "sha256": "e10b076b943d52dea06b6d2d50744e3ee2031817c8252239b0b6c3d03fb0e164",
+      "exact_zip_repeat": false,
+      "offline_two_owner_proofs": 1
+    },
+    {
+      "job_id": 156036013210,
+      "target": "aarch64-apple-darwin",
+      "profile": "core",
+      "bytes": 5818132,
+      "sha256": "7a123fb6b32371a93f03a45fcfab1760d12f54ce632d583e96c079e7324788b3",
+      "exact_zip_repeat": true,
+      "offline_two_owner_proofs": 2
+    },
+    {
+      "job_id": 156036013229,
+      "target": "x86_64-apple-darwin",
+      "profile": "core",
+      "bytes": 6294000,
+      "sha256": "79537028439c7d4e7b6b4b96f0afe081f4a3d9d5f1ab16d362d24bccac310b32",
+      "exact_zip_repeat": false,
+      "offline_two_owner_proofs": 1
+    },
+    {
+      "job_id": 156036013753,
+      "target": "aarch64-apple-darwin",
+      "profile": "full",
+      "bytes": 9000973,
+      "sha256": "4869739282ad17f199ecf994fb1d45491e4053e1e0dc899570d85af3628cade3",
+      "exact_zip_repeat": false,
+      "offline_two_owner_proofs": 1
+    },
+    {
+      "job_id": 156036013192,
+      "target": "x86_64-pc-windows-msvc",
+      "profile": "core",
+      "bytes": 5387296,
+      "sha256": "9fc912c9e8ea8d16151de9c231935ed9a4afe80c17ed0f04198166ab35a475cc",
+      "exact_zip_repeat": true,
+      "offline_two_owner_proofs": 2
+    },
+    {
+      "job_id": 156036013199,
+      "target": "x86_64-pc-windows-msvc",
+      "profile": "full",
+      "bytes": 8142788,
+      "sha256": "34cc4c772d2e01a0138489af37b4f759238fa31c7a3798de54a038ecaaed1100",
+      "exact_zip_repeat": false,
+      "offline_two_owner_proofs": 1
+    }
+  ]
+}
