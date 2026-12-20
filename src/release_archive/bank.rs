@@ -54,14 +54,23 @@ pub(super) fn verify(cap: &Dir, artifacts: &[Artifact]) -> io::Result<()> {
     Ok(())
 }
 
-fn copy(bank: &Dir, id: ObjectId, bytes: u64, mut target: impl io::Write) -> io::Result<()> {
+pub(super) fn copy(bank: &Dir, id: ObjectId, bytes: u64, target: impl io::Write) -> io::Result<()> {
     let file = ordinary_file(bank, &id.to_string())?;
+    copy_verified_body(file, id, bytes, target)
+}
+
+pub(super) fn copy_verified_body(
+    file: fs::File,
+    id: ObjectId,
+    bytes: u64,
+    mut target: impl io::Write,
+) -> io::Result<()> {
     if file.metadata()?.len() != bytes {
         return invalid("release body length differs");
     }
     let mut digest = blob_hasher(bytes);
     let mut buffer = [0; 64 << 10];
-    let mut bounded = file.take(bytes + 1);
+    let mut bounded = file.take(bytes.saturating_add(1));
     let mut offset = 0;
     loop {
         let got = bounded.read(&mut buffer)?;

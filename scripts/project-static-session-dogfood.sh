@@ -225,3 +225,46 @@ finally:
         proc.wait()
     proc.stdin.close()
 PY
+
+old_generation="$(j snapshot_evidence.generations.0.id <<<"$old_proof")"
+archive="$(r project project rollout export-generation local --generation "$old_generation" --body-bank --into "$d/offline-output" | j release_archive.id)"
+mv "$d/offline-output/source.rvp" "$d/source-unavailable"
+mv "$d/project" "$d/project-offline"
+mv "$d/app" "$d/app-offline"
+python3 - "$ravel" "$d" "$archive" <<'PY'
+import http.client, json, select, subprocess, sys, urllib.parse
+from pathlib import Path
+
+binary, directory, archive_id = sys.argv[1:]
+path = Path(directory)
+assert not (path / "project").exists() and not (path / "app").exists()
+assert not (path / "offline-output" / "source.rvp").exists()
+child = subprocess.Popen([
+    binary, "--json", "project", "preview-release-archive", "offline-output",
+    "--expect", archive_id, "--service", "site", "--requests", "1",
+], cwd=directory, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+try:
+    ready, _, _ = select.select([child.stdout], [], [], 5)
+    assert ready, "historical preview did not announce a listener"
+    line = child.stdout.readline()
+    assert line, child.communicate(timeout=2)[1]
+    result = json.loads(line)
+    proof = result["archive_preview"]
+    assert proof["archive"] == archive_id and proof["services"] == ["site"], proof
+    assert not proof["source_verified"], proof
+    url = urllib.parse.urlsplit(result["url"])
+    assert url.hostname == "127.0.0.1"
+    client = http.client.HTTPConnection(url.hostname, url.port, timeout=2)
+    try:
+        client.request("GET", "/site/index.html", headers={"Connection": "close"})
+        response = client.getresponse()
+        assert (response.status, response.read()) == (200, b"first\n")
+    finally:
+        client.close()
+    assert child.wait(timeout=3) == 0
+    print("Offline historical preview served the first generation without source, Project, or Runtime.")
+finally:
+    if child.poll() is None:
+        child.kill()
+        child.wait()
+PY

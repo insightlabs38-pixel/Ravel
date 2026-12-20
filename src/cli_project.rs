@@ -153,6 +153,20 @@ pub(super) enum ProjectCommand {
         #[arg(long)]
         artifact_budget: Option<u64>,
     },
+    /// Serve verified outputs from an exact offline release, without loading its source.
+    PreviewReleaseArchive {
+        archive: PathBuf,
+        #[arg(long)]
+        expect: ObjectId,
+        #[arg(long = "service")]
+        services: Vec<String>,
+        #[arg(long, default_value_t = 0)]
+        port: u16,
+        #[arg(long)]
+        requests: Option<usize>,
+        #[arg(long)]
+        artifact_budget: Option<u64>,
+    },
     /// Build and serve a private preview of an exact prepared proposal.
     #[cfg(unix)]
     PreviewProposal {
@@ -444,6 +458,40 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
             )?;
         return crate::cli_rollout::print_release_archive(cli, &mut out, &receipt);
     }
+    if let ProjectCommand::PreviewReleaseArchive {
+        archive,
+        expect,
+        services,
+        port,
+        requests,
+        artifact_budget,
+    } = command
+    {
+        let mut preview = ravel::release_archive::preview_static_generation_archive(
+            archive,
+            *expect,
+            services,
+            *artifact_budget,
+        )?;
+        let listener = ravel::preview::StaticSite::listen(([127, 0, 0, 1], *port).into())?;
+        let address = listener.local_addr()?;
+        let mut out = io::stdout().lock();
+        if cli.json {
+            writeln!(
+                out,
+                "{}",
+                json!({"schema":1,"url":format!("http://{address}"),"archive_preview":preview.proof})
+            )?;
+        } else {
+            writeln!(
+                out,
+                "Verified archive outputs at http://{address}. Source was not verified."
+            )?;
+        }
+        out.flush()?;
+        drop(out);
+        return preview.serve(listener, *requests);
+    }
     if let ProjectCommand::ExportReleaseOutputs {
         archive,
         expect,
@@ -528,6 +576,7 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
         | ProjectCommand::Archive(ArchiveCommand::VerifyBundle { .. })
         | ProjectCommand::VerifyReleaseArchive { .. }
         | ProjectCommand::ExportReleaseOutputs { .. }
+        | ProjectCommand::PreviewReleaseArchive { .. }
         | ProjectCommand::ArtifactLineage { .. } => Err(invalid("expected an existing Project")),
         #[cfg(unix)]
         ProjectCommand::BisectComposition {

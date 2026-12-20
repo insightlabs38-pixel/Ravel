@@ -80,15 +80,49 @@ impl SpooledStaticSite {
         Self::seal(store, preview_aliases, mounted_entries(&plan))
     }
 
+    /// Serve only the verified bytes supplied by an independently pinned
+    /// archive. Reuse the ordinary aggregate route and request policies.
+    pub(crate) fn compose_archived(
+        routes: impl IntoIterator<Item = (String, ObjectId)>,
+        byte_budget: u64,
+        load: impl FnMut(ObjectId) -> io::Result<Artifact>,
+        copy: impl FnMut(&str, &crate::artifacts::ArtifactEntry, &mut dyn Write) -> io::Result<()>,
+    ) -> io::Result<(Self, u64, u64)> {
+        let plan = prepare_static_mounts_with(
+            routes,
+            byte_budget,
+            "archive preview exceeds the selected logical byte budget",
+            load,
+        )?;
+        let site = Self::seal_with(true, mounted_entries(&plan), copy)?;
+        let spool_bytes = site.file.metadata()?.len();
+        Ok((site, plan.logical_bytes, spool_bytes))
+    }
+
     fn seal<'a>(
         store: &RunStore,
         mounted: bool,
         entries: impl IntoIterator<Item = (String, &'a crate::artifacts::ArtifactEntry)>,
     ) -> io::Result<Self> {
+        let pool = LoosePool::open_existing(&store.root().join("artifact-pool"))?;
+        Self::seal_with(mounted, entries, |_, entry, output| {
+            pool.copy_blob_sized(
+                entry.blob.parse().map_err(io::Error::other)?,
+                entry.bytes,
+                output,
+            )
+        })
+    }
+
+    fn seal_with<'a>(
+        mounted: bool,
+        entries: impl IntoIterator<Item = (String, &'a crate::artifacts::ArtifactEntry)>,
+        copy: impl FnMut(&str, &crate::artifacts::ArtifactEntry, &mut dyn Write) -> io::Result<()>,
+    ) -> io::Result<Self> {
         // Anonymous temporary storage belongs to this serving generation,
         // not the Run store. A replaced generation survives in-flight reads.
         let mut file = tempfile::tempfile()?;
-        let (files, offset) = Self::write_verified(store, entries, &mut file)?;
+        let (files, offset) = Self::write_verified_with(entries, &mut file, copy)?;
         if file.metadata()?.len() != offset {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -108,6 +142,20 @@ impl SpooledStaticSite {
         target: &mut impl Write,
     ) -> io::Result<(SpoolPaths, u64)> {
         let pool = LoosePool::open_existing(&store.root().join("artifact-pool"))?;
+        Self::write_verified_with(entries, target, |_, entry, output| {
+            pool.copy_blob_sized(
+                entry.blob.parse().map_err(io::Error::other)?,
+                entry.bytes,
+                output,
+            )
+        })
+    }
+
+    fn write_verified_with<'a>(
+        entries: impl IntoIterator<Item = (String, &'a crate::artifacts::ArtifactEntry)>,
+        target: &mut impl Write,
+        mut copy: impl FnMut(&str, &crate::artifacts::ArtifactEntry, &mut dyn Write) -> io::Result<()>,
+    ) -> io::Result<(SpoolPaths, u64)> {
         let mut files = BTreeMap::new();
         let mut sealed = BTreeMap::<ObjectId, (u64, u64)>::new();
         let mut offset = 0u64;
@@ -126,7 +174,7 @@ impl SpooledStaticSite {
                     part
                 }
                 std::collections::btree_map::Entry::Vacant(row) => {
-                    pool.copy_blob_sized(id, entry.bytes, &mut *target)?;
+                    copy(&path, entry, target)?;
                     let part = (offset, entry.bytes);
                     offset = offset
                         .checked_add(entry.bytes)

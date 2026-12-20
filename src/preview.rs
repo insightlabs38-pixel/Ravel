@@ -288,6 +288,7 @@ fn read_header(
 struct StaticMountPlan {
     mounts: Vec<(String, ObjectId)>,
     manifests: BTreeMap<ObjectId, (Artifact, u64)>,
+    logical_bytes: u64,
 }
 
 fn prepare_static_mounts(
@@ -295,6 +296,15 @@ fn prepare_static_mounts(
     services: impl IntoIterator<Item = (String, ObjectId)>,
     byte_budget: u64,
     budget_error: &'static str,
+) -> io::Result<StaticMountPlan> {
+    prepare_static_mounts_with(services, byte_budget, budget_error, |id| store.artifact(id))
+}
+
+fn prepare_static_mounts_with(
+    services: impl IntoIterator<Item = (String, ObjectId)>,
+    byte_budget: u64,
+    budget_error: &'static str,
+    mut load: impl FnMut(ObjectId) -> io::Result<Artifact>,
 ) -> io::Result<StaticMountPlan> {
     let mut prefixes = std::collections::BTreeSet::new();
     let mut remaining = byte_budget;
@@ -310,7 +320,7 @@ fn prepare_static_mounts(
         }
         match manifests.entry(artifact) {
             std::collections::btree_map::Entry::Vacant(slot) => {
-                let manifest = store.artifact(artifact)?;
+                let manifest = load(artifact)?;
                 let before = remaining;
                 charge(&mut remaining, &manifest, budget_error)?;
                 if !manifest
@@ -337,7 +347,11 @@ fn prepare_static_mounts(
     if mounts.is_empty() {
         return Err(io::Error::other("static release has no verified routes"));
     }
-    Ok(StaticMountPlan { mounts, manifests })
+    Ok(StaticMountPlan {
+        mounts,
+        manifests,
+        logical_bytes: byte_budget - remaining,
+    })
 }
 
 pub(crate) fn charge(

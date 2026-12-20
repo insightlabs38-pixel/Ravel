@@ -312,6 +312,14 @@ fn archive_fixture(use_s3: bool, wide: bool, body_bank: bool) {
             .sum();
         assert_eq!(plain_bytes - bank_bytes, payload_size as u64);
         assert_eq!(receipt["body_bank"], true);
+        let flat_id: ObjectId =
+            verify_static_generation_archive_with_artifact_budget(&same, None, None, budget)
+                .unwrap()
+                .id
+                .parse()
+                .unwrap();
+        fs::remove_file(same.join("source.rvp")).unwrap();
+        verify_historical_preview(&same, flat_id);
         fs::remove_dir_all(same).unwrap();
         #[cfg(feature = "s3")]
         let transport = use_s3.then(|| {
@@ -452,6 +460,10 @@ fn archive_fixture(use_s3: bool, wide: bool, body_bank: bool) {
         let manifest: serde_json::Value =
             serde_json::from_slice(&fs::read(archive.join("REPRODUCTION.json")).unwrap()).unwrap();
         assert_eq!(manifest["schema"], 3);
+        let saved_source = d.path().join("source-temporarily-unavailable");
+        fs::rename(archive.join("source.rvp"), &saved_source).unwrap();
+        verify_historical_preview(&archive, expected);
+        fs::rename(&saved_source, archive.join("source.rvp")).unwrap();
         let selected = manifest["artifacts"][0]["id"].as_str().unwrap();
         let target = d.path().join("selected-files");
         let projection = call(d.path())
@@ -509,6 +521,15 @@ fn archive_fixture(use_s3: bool, wide: bool, body_bank: bool) {
             .is_err()
         );
         fs::remove_file(archive.join("source.rvp")).unwrap();
+        assert!(
+            ravel::release_archive::preview_static_generation_archive(
+                &archive,
+                expected,
+                &["main".to_owned()],
+                None,
+            )
+            .is_err()
+        );
         let absent = d.path().join("refused-index");
         assert!(
             ravel::release_archive::export_outputs(
@@ -876,6 +897,49 @@ fn archive_fixture(use_s3: bool, wide: bool, body_bank: bool) {
     );
     assert!(!absent.exists());
 }
+fn verify_historical_preview(archive: &std::path::Path, exact: ObjectId) {
+    use std::{
+        io::{Read, Write},
+        net::TcpStream,
+        time::Duration,
+    };
+    let wanted = ["main".to_owned()];
+    let refused =
+        ravel::release_archive::preview_static_generation_archive(archive, exact, &wanted, Some(1));
+    assert!(refused.err().unwrap().to_string().contains("byte budget"));
+    let mut preview =
+        ravel::release_archive::preview_static_generation_archive(archive, exact, &wanted, None)
+            .unwrap();
+    assert!(!preview.proof.source_verified);
+    assert_eq!(preview.proof.services, wanted);
+    assert!(preview.proof.distinct_spool_bytes < preview.proof.logical_bytes);
+    let listener = ravel::preview::StaticSite::listen(([127, 0, 0, 1], 0).into()).unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || preview.serve(listener, Some(2)));
+    let request = |path: &str| {
+        let mut socket = TcpStream::connect(address).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        write!(
+            socket,
+            "GET {path} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        let mut reply = String::new();
+        socket.read_to_string(&mut reply).unwrap();
+        reply
+    };
+    let selected = request("/main/index.html");
+    let excluded = request("/mirror/index.html");
+    server.join().unwrap().unwrap();
+    assert!(
+        selected.starts_with("HTTP/1.1 200") && selected.ends_with("old app\nold lib\n"),
+        "{selected}"
+    );
+    assert!(excluded.starts_with("HTTP/1.1 404"), "{excluded}");
+}
+
 fn identity() -> Identity {
     Identity {
         name: b"Fixture".to_vec(),

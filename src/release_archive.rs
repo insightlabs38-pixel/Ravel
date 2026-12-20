@@ -28,6 +28,8 @@ use uuid::Uuid;
 
 mod bank;
 pub use bank::{OutputProof, export_outputs};
+mod preview;
+pub use preview::{ArchivePreview, ArchivePreviewProof, preview_static_generation_archive};
 
 const MANIFEST: &str = "REPRODUCTION.json";
 const SOURCE: &str = "source.rvp";

@@ -121,6 +121,20 @@ The optional restore creates a separately owned source Project with no CI
 or deployment authority. This restores neither the external machine state
 nor a serving route. The output files are already available in the archive.
 
+## Preview an exact historical release offline
+
+`ravel project preview-release-archive ARCHIVE --expect ARCHIVE_ID
+[--service SERVICE] [--artifact-budget BYTES]` serves archived files on
+loopback, mounted under their service names. Repeat `--service` to select
+several routes; omit it to preview all archived routes. For a finite
+rehearsal use `--requests N`. It works for ordinary and compact archives.
+
+Ravel checks the exact manifest and budgets the selected logical output
+before verifying and sealing the bytes into an anonymous local spool.
+Selected output can be previewed without the source capsule, original
+Project or CI Runtime. This is a historical output view, not a recovered
+source proof, a rerun, or an active deployment.
+
 ## Private Changeset preview
 
 Prepare the Change Set to obtain its immutable proposal ID. Run
