@@ -20,7 +20,7 @@ pub enum Transition {
 }
 
 pub fn between(old: &Files, new: &Files) -> io::Result<Vec<(RepoPath, Transition)>> {
-    between_inner(old, new, false)
+    between_inner(old, new, false, false)
 }
 
 /// An immutable stage/commit transition has no platform-specific working
@@ -30,7 +30,7 @@ pub(crate) fn patch_between(
     new: &Files,
     topology: bool,
 ) -> io::Result<Vec<(RepoPath, Transition)>> {
-    between_inner(old, new, topology)
+    between_inner(old, new, topology, false)
 }
 
 pub(crate) fn checkout_between(
@@ -41,6 +41,7 @@ pub(crate) fn checkout_between(
         old,
         new,
         cfg!(any(target_os = "linux", target_os = "macos")),
+        cfg!(target_os = "linux"),
     )
 }
 
@@ -48,8 +49,15 @@ fn between_inner(
     old: &Files,
     new: &Files,
     topologies: bool,
+    independent_leaf_aliases: bool,
 ) -> io::Result<Vec<(RepoPath, Transition)>> {
-    let mut folded = BTreeMap::new();
+    // A case-only leaf move can be two independent journal endpoints, but
+    // never permit two aliases in either immutable tree. The checkout still
+    // verifies every actual endpoint before applying; a case-folding mount
+    // sees the destination present and refuses the whole operation.
+    let parent = |name: &str| name.rsplit_once('/').map_or("", |(parent, _)| parent).len();
+    let mut aliases = std::collections::BTreeSet::new();
+    let mut folded: BTreeMap<String, &str> = BTreeMap::new();
     let mut folded_bytes = 0usize;
     let mut previous = "";
     for (path, before, after) in ordered_files(old, new) {
@@ -72,7 +80,33 @@ fn between_inner(
             let key = crate::path::portable_spelling(spelling);
             match folded.entry(key) {
                 std::collections::btree_map::Entry::Occupied(entry) if *entry.get() != spelling => {
-                    return invalid("case-aliased worktree paths require explicit handling");
+                    let first = *entry.get();
+                    let independent = independent_leaf_aliases
+                        && end == full.len()
+                        && before.is_some() != after.is_some()
+                        && old.contains_key(first) == after.is_some()
+                        && new.contains_key(first) == before.is_some()
+                        && first[..parent(first)] == spelling[..parent(spelling)]
+                        && [first, spelling].iter().all(|leaf| {
+                            let prefix = format!("{leaf}/");
+                            [old, new].iter().all(|files| {
+                                files
+                                    .range::<str, _>((
+                                        std::ops::Bound::Included(prefix.as_str()),
+                                        std::ops::Bound::Unbounded,
+                                    ))
+                                    .next()
+                                    .is_none_or(|(next, _)| !next.as_str().starts_with(&prefix))
+                            })
+                        })
+                        && aliases.insert(entry.key().clone());
+                    if !independent {
+                        return invalid("case-aliased worktree paths require explicit handling");
+                    }
+                    folded_bytes += entry.key().len() + 64;
+                    if folded_bytes > 64 << 20 {
+                        return invalid("worktree plan exceeds its path budget");
+                    }
                 }
                 std::collections::btree_map::Entry::Vacant(entry) => {
                     folded_bytes += entry.key().len() + 64;

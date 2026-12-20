@@ -864,6 +864,72 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn independent_case_leaf_switch_recovers_on_both_sides_of_backup_and_install() {
+        use crate::format::{Commit, MetadataObject, TreeEntry};
+        for (from, to) in [("Readme", "readme"), ("readme", "Readme")] {
+            let backup = usize::from(from > to);
+            let install = 1 - backup;
+            for (event, pos) in [
+                ("applying", 0),
+                ("backup", backup),
+                ("install", install),
+                ("before-commit", 0),
+                ("after-commit", 0),
+            ] {
+                let temp = tempfile::tempdir().unwrap();
+                let root = temp.path();
+                let repo = Repository::initialize(root).unwrap();
+                let main = "main".parse().unwrap();
+                let target = "target".parse().unwrap();
+                let who = Identity {
+                    name: b"A".to_vec(),
+                    email: b"a@example.test".to_vec(),
+                    seconds: 1,
+                    offset_minutes: 0,
+                };
+                fs::write(root.join(from), b"old bytes").unwrap();
+                fs::write(root.join("private-note"), b"keep").unwrap();
+                repo.stage_files(vec![from.parse().unwrap()]).unwrap();
+                let previous = repo
+                    .commit_staged(&main, who.clone(), b"before".to_vec())
+                    .unwrap();
+                let pool = repo.pool();
+                let bytes: &[u8] = b"new bytes";
+                let node = pool.put_blob(bytes, bytes.len() as u64).unwrap();
+                let tree = pool
+                    .put_metadata(&MetadataObject::Tree(vec![TreeEntry {
+                        name: to.as_bytes().to_vec(),
+                        mode: Mode::File,
+                        child: node,
+                    }]))
+                    .unwrap();
+                let future = pool
+                    .put_metadata(&MetadataObject::Commit(Commit {
+                        git_witness: None,
+                        root: tree,
+                        parents: vec![previous],
+                        message: b"after".to_vec(),
+                        author: who.clone(),
+                        committer: who,
+                    }))
+                    .unwrap();
+                repo.compare_and_set_branch(&target, None, future).unwrap();
+                let operation = repo.record_switch_intent(&target).unwrap();
+                cut(root, operation, event, pos);
+                let reopened = Repository::open(root).unwrap();
+                reopened.apply_pending_switch(operation).unwrap();
+                assert_eq!(reopened.current_branch().unwrap(), target);
+                assert_eq!(reopened.read_branch(&target).unwrap(), Some(future));
+                assert_eq!(reopened.read_branch(&main).unwrap(), Some(previous));
+                assert!(!root.join(from).exists(), "{from} after {event}");
+                assert_eq!(fs::read(root.join(to)).unwrap(), bytes);
+                assert_eq!(fs::read(root.join("private-note")).unwrap(), b"keep");
+            }
+        }
+    }
+
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn expansion_fixture(root: &Path) -> (Repository, crate::refs::BranchName, ObjectId, ObjectId) {
         use crate::format::{Commit, MetadataObject, TreeEntry};
