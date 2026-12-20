@@ -1001,3 +1001,30 @@ On actual Ravel SHA-256 and QOI SHA-1 histories, the disposable packed
 check preserved all selected refs across 9,488 and 934 objects,
 respectively. Scratch was empty afterward. Independent fixtures also
 covered typed Gitlinks and annotated non-Commit targets without a donor.
+
+### Rehearse the reviewed selection even when the original remote is gone
+
+```sh
+ravel git check PARTIAL --ref-set reviewed.json --missing-from LOCAL_DONOR \
+  --packed --scratch DIRECTORY --preserve-signed --preserve-gitlinks
+ravel git check TABLE --reftable --packed --scratch DIRECTORY
+```
+
+A captured ref set selects exact IDs even if the source branch has moved.
+Supply local donors explicitly; `--local-partial` uses the source's currently
+advertised refs when no manifest is given. No promisor fetch is attempted.
+The graph, decoded bytes and reference counts remain separately bounded
+across the selected source and donors; the reverse archive preserves
+logical refs, not the input's physical ref layout. No destination remains.
+`--preserve-device-names` is history-only and does not materialize files.
+
+The [Git partial-clone design](https://git-scm.com/docs/partial-clone)
+normally permits a promisor fetch. Ravel intentionally retains its offline
+contract, including when a shallow boundary also omits Commit ancestors.
+
+On [QOI SHA-1](../../research/exchange/GIT_OFFLINE_REHEARSAL_QOI.json)
+and [Ravel SHA-256](../../research/exchange/GIT_OFFLINE_REHEARSAL_RAVEL.json),
+pinned rehearsals recovered 887 of 935 and 9,407 of 9,550 objects from local
+donors after the configured origins were moved offline. Both preserved the
+captured heads and tags after the active branches had moved. Rehearsals of
+the same histories through Git reftable preserved all logical refs.

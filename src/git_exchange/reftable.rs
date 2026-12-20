@@ -20,7 +20,20 @@ pub fn import_reftable(
     options: GitImportOptions,
 ) -> io::Result<GitImport> {
     let git = open_local(directory)?;
-    import_reftable_with(directory, git, into, branch, options, None, || Ok(()))
+    import_reftable_with(
+        directory,
+        git,
+        into,
+        branch,
+        ImportSettings {
+            limits: options.limits()?,
+            checkout: options.checkout,
+            precreated: true,
+            partial_bodies: None,
+        },
+        || Ok(()),
+    )
+    .map(|result| result.0)
 }
 
 pub(super) fn import_reftable_with(
@@ -28,12 +41,11 @@ pub(super) fn import_reftable_with(
     git: gix::Repository,
     into: &Path,
     branch: Option<&BranchName>,
-    options: GitImportOptions,
-    partial_bodies: Option<PartialBodies<'_>>,
+    settings: ImportSettings<'_>,
     verify_context: impl FnOnce() -> io::Result<()>,
-) -> io::Result<GitImport> {
+) -> io::Result<(GitImport, SourceRefs)> {
     large_stream::supported_platform()?;
-    let limits = options.limits()?;
+    let limits = settings.limits;
     let admin = git_directory(directory)?;
     let config = check_admin(&admin)?;
     if git.git_dir() != admin || !uses_reftable(&git) {
@@ -52,15 +64,10 @@ pub(super) fn import_reftable_with(
     crate::bundle::restore_new(
         into,
         |target| {
-            Ok(import_resolved(
+            import_resolved(
                 git,
                 target,
-                ImportSettings {
-                    limits,
-                    checkout: options.checkout,
-                    precreated: true,
-                    partial_bodies,
-                },
+                settings,
                 |_| {
                     // The explicit repository and config must be stable before
                     // reading refs, including for the pre-publication reread.
@@ -79,8 +86,7 @@ pub(super) fn import_reftable_with(
                     verify_context()
                 },
                 || {},
-            )?
-            .0)
+            )
         },
         || {},
     )

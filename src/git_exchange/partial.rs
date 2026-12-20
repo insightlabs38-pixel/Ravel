@@ -40,9 +40,11 @@ pub fn import_local_partial_with_donors(
         directory,
         into,
         PartialRoots::Advertised { branch, reftable },
-        options,
+        options.limits()?,
+        options.checkout,
         donor_paths,
     )
+    .map(|result| result.0)
 }
 
 /// Restore exactly the roots of a reviewed ref set using only the approved
@@ -58,12 +60,14 @@ pub fn import_pinned_ref_set_with_donors(
         directory,
         into,
         PartialRoots::Pinned(manifest),
-        options,
+        options.limits()?,
+        options.checkout,
         donor_paths,
     )
+    .map(|result| result.0)
 }
 
-enum PartialRoots<'a> {
+pub(super) enum PartialRoots<'a> {
     Advertised {
         branch: Option<&'a BranchName>,
         reftable: bool,
@@ -71,13 +75,14 @@ enum PartialRoots<'a> {
     Pinned(&'a Path),
 }
 
-fn import_local_partial_roots(
+pub(super) fn import_local_partial_roots(
     directory: &Path,
     into: &Path,
     roots: PartialRoots<'_>,
-    options: GitImportOptions,
+    limits: ImportLimits,
+    checkout: bool,
     donor_paths: &[&Path],
-) -> io::Result<GitImport> {
+) -> io::Result<(GitImport, SourceRefs)> {
     large_stream::supported_platform()?;
     if donor_paths.len() > 64 {
         return Err(invalid(
@@ -85,7 +90,6 @@ fn import_local_partial_roots(
         ));
     }
     let git = open_local_layout(directory, shallow::Layout::Optional, true)?;
-    let limits = options.limits()?;
     let git_dir = git.git_dir().to_owned();
     let format = git.object_hash();
     let pinned = match roots {
@@ -137,8 +141,12 @@ fn import_local_partial_roots(
             git,
             into,
             branch,
-            options,
-            partial_bodies,
+            ImportSettings {
+                limits,
+                checkout,
+                precreated: true,
+                partial_bodies,
+            },
             check_boundary,
         );
     }
@@ -149,12 +157,12 @@ fn import_local_partial_roots(
     crate::bundle::restore_new(
         into,
         |target| {
-            Ok(import_resolved(
+            import_resolved(
                 git,
                 target,
                 ImportSettings {
                     limits,
-                    checkout: options.checkout,
+                    checkout,
                     precreated: true,
                     partial_bodies,
                 },
@@ -167,8 +175,7 @@ fn import_local_partial_roots(
                 },
                 check_boundary,
                 || {},
-            )?
-            .0)
+            )
         },
         || {},
     )

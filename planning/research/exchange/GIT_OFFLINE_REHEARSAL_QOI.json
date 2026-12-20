@@ -1,0 +1,76 @@
+{
+  "captured_refs": {
+    "schema": 1,
+    "algorithm": "sha1",
+    "head": "holdout",
+    "branches": [
+      {
+        "name": "holdout",
+        "oid": "ffb2d2cb74a1de60819b21b939f7209aa53e91c1"
+      }
+    ],
+    "tags": [
+      {
+        "name": "ravel-holdout-review",
+        "oid": "d4f1de07c1f5e4931b0671f3b21fdd88bda823b1"
+      }
+    ]
+  },
+  "partial": {
+    "exact_ref_roundtrip": true,
+    "selection": {
+      "algorithm": "sha1",
+      "branches": 1,
+      "compact_packs": 1,
+      "grouped_metadata": {
+        "bytes": 330772,
+        "records": 656
+      },
+      "head": "holdout",
+      "ignored_refs": 0,
+      "locally_recovered_objects": 887,
+      "mapped_objects": 935,
+      "preserved_device_names": 0,
+      "preserved_merge_tags": 0,
+      "preserved_signed_commits": 219,
+      "tags": 1,
+      "worktree_materialized": false
+    },
+    "verified_native_objects": {
+      "blobs": 278,
+      "commits": 381,
+      "tags": 1,
+      "trees": 275
+    }
+  },
+  "reftable": {
+    "exact_ref_roundtrip": true,
+    "selection": {
+      "algorithm": "sha1",
+      "branches": 4,
+      "compact_packs": 1,
+      "grouped_metadata": {
+        "bytes": 332045,
+        "records": 660
+      },
+      "head": "master",
+      "ignored_refs": 0,
+      "mapped_objects": 941,
+      "preserved_device_names": 0,
+      "preserved_merge_tags": 0,
+      "preserved_signed_commits": 219,
+      "tags": 1,
+      "worktree_materialized": false
+    },
+    "verified_native_objects": {
+      "blobs": 280,
+      "commits": 383,
+      "tags": 1,
+      "trees": 277
+    }
+  },
+  "live_branch_moved_to": "7565b12c93815761fcfff88a5e9975b305572979",
+  "original_configured_origin_offline": true,
+  "missing_donor_refused": true,
+  "scratch_empty_after_all_attempts": true
+}

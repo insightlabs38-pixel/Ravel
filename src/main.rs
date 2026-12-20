@@ -533,6 +533,18 @@ enum GitCommand {
         branch: Option<ravel::refs::BranchName>,
         #[arg(long)]
         scratch: Option<PathBuf>,
+        /// Rehearse the exact heads and tags captured in a reviewed ref manifest.
+        #[arg(long, conflicts_with_all = ["branch", "reftable", "local_partial"])]
+        ref_set: Option<PathBuf>,
+        /// Read exact heads and tags from an approved local reftable.
+        #[arg(long)]
+        reftable: bool,
+        /// Check an explicitly approved partial or shallow source offline.
+        #[arg(long)]
+        local_partial: bool,
+        /// Supply exact missing objects from local donors, never from a remote.
+        #[arg(long)]
+        missing_from: Vec<PathBuf>,
         /// Verify exact reverse export with preserved Git commit signatures.
         #[arg(long)]
         preserve_signed: bool,
@@ -542,6 +554,9 @@ enum GitCommand {
         preserve_object_tags: bool,
         #[arg(long)]
         preserve_encoding: bool,
+        /// Retain Windows device names only in exact Git history.
+        #[arg(long)]
+        preserve_device_names: bool,
         /// Keep verified Blob bodies packed in both disposable repositories.
         #[arg(long)]
         packed: bool,
@@ -551,6 +566,9 @@ enum GitCommand {
         /// Maximum typed objects and pending graph work (default: 65,536).
         #[arg(long)]
         object_budget: Option<usize>,
+        /// Maximum scanned ref rows (default: 10,000).
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..=1_000_000))]
+        ref_budget: Option<u32>,
         /// Allow verified streaming of large ordinary Blobs up to this total.
         #[arg(long)]
         large_blob_budget: Option<u64>,
@@ -2163,16 +2181,46 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
             source,
             branch,
             scratch,
+            ref_set,
+            reftable,
+            local_partial,
+            missing_from,
             preserve_signed,
             preserve_gitlinks,
             preserve_object_tags,
             preserve_encoding,
+            preserve_device_names,
             packed,
             decoded_byte_budget,
             object_budget,
+            ref_budget,
             large_blob_budget,
         } => {
-            let report = git_exchange::check_with_options(
+            let donors: Vec<_> = missing_from.iter().map(PathBuf::as_path).collect();
+            let input = if let Some(manifest) = ref_set {
+                git_exchange::GitCheckInput::Pinned {
+                    manifest,
+                    donors: &donors,
+                }
+            } else if *local_partial {
+                git_exchange::GitCheckInput::Offline {
+                    reftable: *reftable,
+                    donors: &donors,
+                }
+            } else {
+                if !donors.is_empty() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "Git check --missing-from requires --local-partial or --ref-set",
+                    ));
+                }
+                if *reftable {
+                    git_exchange::GitCheckInput::Reftable
+                } else {
+                    git_exchange::GitCheckInput::Files
+                }
+            };
+            let report = git_exchange::check_input(
                 source,
                 branch.as_ref(),
                 scratch.as_deref(),
@@ -2181,11 +2229,14 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
                     preserve_gitlinks: *preserve_gitlinks,
                     preserve_object_tags: *preserve_object_tags,
                     preserve_encoding: *preserve_encoding,
+                    preserve_device_names: *preserve_device_names,
                     packed: *packed,
                     decoded_byte_budget: *decoded_byte_budget,
                     object_budget: *object_budget,
+                    ref_budget: ref_budget.map(|value| value as usize),
                     large_blob_budget: *large_blob_budget,
                 },
+                input,
             )?;
             if cli.json {
                 writeln!(out, "{}", json!({"schema":1,"check":report}))

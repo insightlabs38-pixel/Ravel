@@ -1,0 +1,74 @@
+{
+  "captured_refs": {
+    "schema": 1,
+    "algorithm": "sha256",
+    "head": "holdout",
+    "branches": [
+      {
+        "name": "holdout",
+        "oid": "f744968c4202fe8f59e5630e71f3fc44634db9d9a55aebe008876eb3bcd4a8e2"
+      }
+    ],
+    "tags": [
+      {
+        "name": "ravel-holdout-review",
+        "oid": "c49bbb060673bdfb8e332a1ddf21e6900b3bd91750e9a4f7fb534b851906cdf3"
+      }
+    ]
+  },
+  "partial": {
+    "exact_ref_roundtrip": true,
+    "selection": {
+      "algorithm": "sha256",
+      "branches": 1,
+      "compact_packs": 1,
+      "grouped_metadata": {
+        "bytes": 7481465,
+        "records": 5124
+      },
+      "head": "holdout",
+      "ignored_refs": 0,
+      "locally_recovered_objects": 9407,
+      "mapped_objects": 9550,
+      "preserved_device_names": 0,
+      "preserved_merge_tags": 0,
+      "tags": 1,
+      "worktree_materialized": false
+    },
+    "verified_native_objects": {
+      "blobs": 4425,
+      "commits": 689,
+      "tags": 1,
+      "trees": 4435
+    }
+  },
+  "reftable": {
+    "exact_ref_roundtrip": true,
+    "selection": {
+      "algorithm": "sha256",
+      "branches": 2,
+      "compact_packs": 1,
+      "grouped_metadata": {
+        "bytes": 7481465,
+        "records": 5124
+      },
+      "head": "develop",
+      "ignored_refs": 0,
+      "mapped_objects": 9550,
+      "preserved_device_names": 0,
+      "preserved_merge_tags": 0,
+      "tags": 1,
+      "worktree_materialized": false
+    },
+    "verified_native_objects": {
+      "blobs": 4425,
+      "commits": 689,
+      "tags": 1,
+      "trees": 4435
+    }
+  },
+  "live_branch_moved_to": "5f49de09db19d1e739a174e7330c3e3a37caa4a6566f79a9ef6f93c4f47c4d84",
+  "original_configured_origin_offline": true,
+  "missing_donor_refused": true,
+  "scratch_empty_after_all_attempts": true
+}

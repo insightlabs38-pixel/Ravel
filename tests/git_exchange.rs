@@ -3255,6 +3255,27 @@ fn reftable_import_uses_exact_local_refs_without_rewriting_the_git_store() {
             String::from_utf8_lossy(&result.stderr).into_owned()
         };
         assert!(assert_denied(&ordinary, &["--branch", "trunk"]).contains("reftable"));
+        let scratch = tempfile::tempdir_in(home).unwrap();
+        let check = cli(
+            home,
+            &[
+                "git",
+                "check",
+                source.to_str().unwrap(),
+                "--reftable",
+                "--packed",
+                "--scratch",
+                scratch.path().to_str().unwrap(),
+                "--ref-budget",
+                "3",
+            ],
+        );
+        assert_eq!(check["check"]["exact_ref_roundtrip"], true);
+        assert_eq!(check["check"]["selection"]["algorithm"], algorithm);
+        assert_eq!(check["check"]["selection"]["head"], "trunk");
+        assert_eq!(check["check"]["selection"]["branches"], 2);
+        assert_eq!(check["check"]["selection"]["tags"], 1);
+        assert!(fs::read_dir(scratch.path()).unwrap().next().is_none());
         let imported = home.join(format!("imported-{algorithm}"));
         let input = [
             "git",
@@ -3900,6 +3921,45 @@ fn literal_partial_git_clones_import_offline_and_recover_only_exact_missing_obje
             .success()
         );
         assert!(!stitched.exists());
+        let scratch = tempfile::tempdir_in(&home).unwrap();
+        let rehearsal = |donors: &[&str], budget: &str| {
+            let mut command = Command::new(env!("CARGO_BIN_EXE_ravel"));
+            command
+                .args(["--json", "git", "check"])
+                .arg(&partial)
+                .arg("--scratch")
+                .arg(scratch.path())
+                .args([
+                    "--local-partial",
+                    "--packed",
+                    "--decoded-byte-budget",
+                    budget,
+                ]);
+            for donor in donors {
+                command.args(["--missing-from", donor]);
+            }
+            let output = command.output().unwrap();
+            assert!(fs::read_dir(scratch.path()).unwrap().next().is_none());
+            output
+        };
+        let denied = rehearsal(&[first], "65536");
+        assert!(!denied.status.success());
+        assert!(String::from_utf8_lossy(&denied.stderr).contains("no promisor remote"));
+        let denied = rehearsal(&[first, second], "1");
+        assert!(!denied.status.success());
+        assert!(String::from_utf8_lossy(&denied.stderr).contains("decoded input budget"));
+        let exact = rehearsal(&[first, second], "65536");
+        assert!(
+            exact.status.success(),
+            "{}",
+            String::from_utf8_lossy(&exact.stderr)
+        );
+        let exact: serde_json::Value = serde_json::from_slice(&exact.stdout).unwrap();
+        assert_eq!(exact["check"]["exact_ref_roundtrip"], true);
+        assert_eq!(exact["check"]["selection"]["locally_recovered_objects"], 2);
+        assert_eq!(exact["check"]["selection"]["branches"], 2);
+        assert_eq!(exact["check"]["selection"]["tags"], 1);
+
         let combined = attempted(
             &stitched,
             &[
@@ -4142,6 +4202,35 @@ fn pinned_ref_set_preserves_selected_divergent_branches_and_release_tag_after_re
         pins["branches"][1]["name"] = "review/topic".into();
         let manifest = temp.path().join("refs.json");
         fs::write(&manifest, pins.to_string()).unwrap();
+        let scratch = tempfile::tempdir_in(temp.path()).unwrap();
+        let check = |budget: &str| {
+            let output = Command::new(env!("CARGO_BIN_EXE_ravel"))
+                .args(["--json", "git", "check"])
+                .arg(&from)
+                .arg("--ref-set")
+                .arg(&manifest)
+                .arg("--scratch")
+                .arg(scratch.path())
+                .args(["--packed", "--ref-budget", budget])
+                .output()
+                .unwrap();
+            assert!(fs::read_dir(scratch.path()).unwrap().next().is_none());
+            output
+        };
+        let denied = check("2");
+        assert!(!denied.status.success());
+        assert!(String::from_utf8_lossy(&denied.stderr).contains("ref"));
+        let checked = check("3");
+        assert!(
+            checked.status.success(),
+            "{}",
+            String::from_utf8_lossy(&checked.stderr)
+        );
+        let checked: serde_json::Value = serde_json::from_slice(&checked.stdout).unwrap();
+        assert_eq!(checked["check"]["exact_ref_roundtrip"], true);
+        assert_eq!(checked["check"]["selection"]["head"], "release/general");
+        assert_eq!(checked["check"]["selection"]["branches"], 2);
+        assert_eq!(checked["check"]["selection"]["tags"], 1);
         let native = temp.path().join("native");
         let import = cli(
             temp.path(),

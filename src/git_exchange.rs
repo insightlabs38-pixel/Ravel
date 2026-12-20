@@ -650,10 +650,29 @@ pub struct GitCheckOptions {
     pub preserve_gitlinks: bool,
     pub preserve_object_tags: bool,
     pub preserve_encoding: bool,
+    pub preserve_device_names: bool,
     pub packed: bool,
     pub decoded_byte_budget: Option<u64>,
     pub object_budget: Option<usize>,
+    pub ref_budget: Option<usize>,
     pub large_blob_budget: Option<u64>,
+}
+
+/// A bound local input for a disposable round trip. Explicit donors may
+/// fill missing objects, never change the selected branch and tag roots.
+#[derive(Default)]
+pub enum GitCheckInput<'a> {
+    #[default]
+    Files,
+    Reftable,
+    Offline {
+        reftable: bool,
+        donors: &'a [&'a Path],
+    },
+    Pinned {
+        manifest: &'a Path,
+        donors: &'a [&'a Path],
+    },
 }
 
 /// Run a disposable exact migration test with explicit typed and byte
@@ -664,6 +683,16 @@ pub fn check_with_options(
     scratch: Option<&Path>,
     options: GitCheckOptions,
 ) -> io::Result<GitCheck> {
+    check_input(source, branch, scratch, options, GitCheckInput::Files)
+}
+
+pub fn check_input(
+    source: &Path,
+    branch: Option<&BranchName>,
+    scratch: Option<&Path>,
+    options: GitCheckOptions,
+    input: GitCheckInput<'_>,
+) -> io::Result<GitCheck> {
     if options.packed || options.large_blob_budget.is_some() {
         large_stream::supported_platform()?;
     }
@@ -671,6 +700,7 @@ pub fn check_with_options(
         return Err(invalid("decoded Git check byte budget must be positive"));
     }
     let limits = ImportLimits {
+        refs: ref_budget(options.ref_budget)?,
         objects: crate::verify::graph_budget(
             options.object_budget.or(Some(DISPOSABLE_CHECK.objects)),
         )?,
@@ -680,11 +710,48 @@ pub fn check_with_options(
         preserve_gitlinks: options.preserve_gitlinks,
         preserve_object_tags: options.preserve_object_tags,
         preserve_encoding: options.preserve_encoding,
+        preserve_device_names: options.preserve_device_names,
         compact_blobs: options.packed,
         group_metadata: options.packed,
         ..DISPOSABLE_CHECK
     };
-    check_limited(source, branch, scratch, limits)
+    if branch.is_some() && matches!(input, GitCheckInput::Pinned { .. }) {
+        return Err(invalid(
+            "Git check cannot select a branch within a pinned ref set",
+        ));
+    }
+    check_limited_via(scratch, limits, |into| match input {
+        GitCheckInput::Files => import_selection(source, into, branch, limits),
+        GitCheckInput::Reftable => reftable::import_reftable_with(
+            source,
+            open_local(source)?,
+            into,
+            branch,
+            ImportSettings {
+                limits,
+                checkout: false,
+                precreated: true,
+                partial_bodies: None,
+            },
+            || Ok(()),
+        ),
+        GitCheckInput::Offline { reftable, donors } => partial::import_local_partial_roots(
+            source,
+            into,
+            partial::PartialRoots::Advertised { branch, reftable },
+            limits,
+            false,
+            donors,
+        ),
+        GitCheckInput::Pinned { manifest, donors } => partial::import_local_partial_roots(
+            source,
+            into,
+            partial::PartialRoots::Pinned(manifest),
+            limits,
+            false,
+            donors,
+        ),
+    })
 }
 
 /// Perform real import, native verification and reverse export without retaining a destination.
@@ -769,12 +836,22 @@ fn check_limited(
     scratch: Option<&Path>,
     limits: ImportLimits,
 ) -> io::Result<GitCheck> {
+    check_limited_via(scratch, limits, |into| {
+        import_selection(source, into, branch, limits)
+    })
+}
+
+fn check_limited_via(
+    scratch: Option<&Path>,
+    limits: ImportLimits,
+    import: impl FnOnce(&Path) -> io::Result<(GitImport, SourceRefs)>,
+) -> io::Result<GitCheck> {
     let temp = match scratch {
         Some(path) => tempfile::tempdir_in(path)?,
         None => tempfile::tempdir()?,
     };
     let restored = temp.path().join("native");
-    let (selection, refs) = import_selection(source, &restored, branch, limits)?;
+    let (selection, refs) = import(&restored)?;
     let repo = Repository::open(&restored)?;
     let verified_native_objects = repo
         .verify_with_object_budget(true, Some(limits.objects))?
@@ -783,6 +860,8 @@ fn check_limited(
     let options = GitExportOptions {
         algorithm: refs.algorithm,
         packed: limits.compact_blobs,
+        preserve_device_names: limits.preserve_device_names,
+        ref_budget: Some(limits.refs),
         object_budget: Some(limits.objects),
         ..GitExportOptions::default()
     };
@@ -791,7 +870,8 @@ fn check_limited(
     } else {
         export_with_options(&repo, &exported, options)?;
     }
-    let observed = read_source_refs(&open_local(&exported)?)?;
+    let (observed, _) =
+        read_selected_source_refs_with_budget(&open_local(&exported)?, None, limits.refs)?;
     if observed.algorithm != refs.algorithm
         || observed.head != refs.head
         || observed.branch != refs.branch
@@ -956,6 +1036,7 @@ fn check_git_nodes(root: PathBuf, allow_promisor: bool) -> io::Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
 fn read_source_refs(repo: &gix::Repository) -> io::Result<SourceRefs> {
     read_source_refs_for(repo, None, MAX_REFS)
 }
