@@ -34,6 +34,7 @@ const ZSTD: u8 = 1;
 pub struct LoosePool {
     objects: PathBuf,
     catalog: Catalog,
+    _maintenance: Option<std::sync::Arc<crate::shared_pool::maintenance::SharedLease>>,
     metadata_pack: std::sync::OnceLock<metadata_pack::MetadataPacks>,
 }
 
@@ -236,17 +237,35 @@ impl RecordPopulation<'_> {
 impl LoosePool {
     pub fn open(root: &Path) -> io::Result<Self> {
         let root = fs::canonicalize(root)?;
+        if crate::shared_pool::maintenance::requires_lease(&root)? {
+            return invalid("guarded shared pools must open through their registry");
+        }
         let objects = root.join("objects");
         ensure_directory(&objects)?;
         sync_dir(&root)?;
         Ok(Self {
             objects,
             catalog: Catalog::default(),
+            _maintenance: None,
             metadata_pack: std::sync::OnceLock::new(),
         })
     }
 
     pub(crate) fn open_existing(root: &Path) -> io::Result<Self> {
+        Self::open_existing_with_lease(root, None)
+    }
+
+    pub(crate) fn open_existing_with_lease(
+        root: &Path,
+        lease: Option<std::sync::Arc<crate::shared_pool::maintenance::SharedLease>>,
+    ) -> io::Result<Self> {
+        if let Some(lease) = &lease {
+            if !lease.covers(root)? {
+                return invalid("maintenance lease refers to another physical pool");
+            }
+        } else if crate::shared_pool::maintenance::requires_lease(root)? {
+            return invalid("guarded shared pools must open through their registry");
+        }
         let objects = root.join("objects");
         if !fs::symlink_metadata(&objects)?.is_dir() {
             return invalid("pool objects path is not an ordinary directory");
@@ -254,6 +273,7 @@ impl LoosePool {
         Ok(Self {
             objects,
             catalog: Catalog::default(),
+            _maintenance: lease,
             metadata_pack: std::sync::OnceLock::new(),
         })
     }

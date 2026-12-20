@@ -591,6 +591,45 @@ impl SharedPool {
         options: PoolRecoveryOptions,
         reuse_image_blob_pack: bool,
     ) -> io::Result<PoolCheckpoint> {
+        Self::recover_retained_checkpoint_layout(
+            path,
+            into,
+            expect,
+            options,
+            reuse_image_blob_pack,
+            false,
+        )
+    }
+
+    /// Recover the exact retained checkpoint into the guarded loose profile.
+    pub fn recover_retained_checkpoint_guarded(
+        path: &Path,
+        into: &Path,
+        expect: ObjectId,
+        byte_budget: Option<u64>,
+    ) -> io::Result<PoolCheckpoint> {
+        Self::recover_retained_checkpoint_layout(
+            path,
+            into,
+            expect,
+            PoolRecoveryOptions {
+                packed_live: false,
+                group_metadata: false,
+                byte_budget,
+            },
+            false,
+            true,
+        )
+    }
+
+    fn recover_retained_checkpoint_layout(
+        path: &Path,
+        into: &Path,
+        expect: ObjectId,
+        options: PoolRecoveryOptions,
+        reuse_image_blob_pack: bool,
+        guarded: bool,
+    ) -> io::Result<PoolCheckpoint> {
         let PoolRecoveryOptions {
             packed_live,
             group_metadata,
@@ -657,7 +696,12 @@ impl SharedPool {
                         &mut written,
                         manifest.payload_bytes,
                     )?;
-                    (SharedStorage::Ordinary, false)
+                    let layout = if guarded {
+                        SharedStorage::GuardedLoose
+                    } else {
+                        SharedStorage::Ordinary
+                    };
+                    (layout, false)
                 };
                 if inventory(&target, &roots, true, Some(manifest.payload_bytes))?
                     != (objects, manifest.payload_bytes)
@@ -667,6 +711,7 @@ impl SharedPool {
                 }
                 let installed_format = match &layout {
                     SharedStorage::Ordinary => None,
+                    SharedStorage::GuardedLoose => Some(4),
                     SharedStorage::Compact(_) => Some(2),
                     SharedStorage::CompactGroups(_) => Some(3),
                 };

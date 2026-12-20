@@ -9,7 +9,18 @@ use std::{
 #[derive(Subcommand)]
 pub(super) enum PoolCommand {
     /// Create an independent shared pool with a durable enrollment ledger.
-    Init { path: PathBuf },
+    Init {
+        path: PathBuf,
+        /// Use a new reader-format fence for cooperating maintenance checks.
+        #[arg(long)]
+        guarded: bool,
+    },
+    /// Observe a guarded pool's exclusive availability without mutating it.
+    MaintenanceCheck {
+        path: PathBuf,
+        #[arg(long)]
+        expect: uuid::Uuid,
+    },
     /// List repository enrollments without changing any objects or refs.
     Status { path: PathBuf },
     /// Rebind the selected repository to its same relocated shared pool; never removes storage.
@@ -62,6 +73,9 @@ pub(super) enum PoolCommand {
         /// Install a writable compact pool with a newer-format reader boundary.
         #[arg(long)]
         packed_live: bool,
+        /// Install the opt-in guarded loose format, preserving exact content.
+        #[arg(long, conflicts_with = "packed_live")]
+        guarded_live: bool,
         /// Use disjoint metadata groups when the retained history needs them.
         #[arg(long, requires = "packed_live")]
         group_metadata: bool,
@@ -95,6 +109,22 @@ pub(super) enum PoolCommand {
     },
 }
 pub(super) fn run(cli: &crate::Cli, command: &PoolCommand) -> io::Result<()> {
+    if let PoolCommand::MaintenanceCheck { path, expect } = command {
+        SharedPool::check_maintenance_idle(path, *expect)?;
+        let mut out = io::stdout().lock();
+        return if cli.json {
+            writeln!(
+                out,
+                "{}",
+                json!({"schema":1,"pool":expect,"idle_observed":true,"lease_retained":false})
+            )
+        } else {
+            writeln!(
+                out,
+                "Guarded pool {expect} was idle at observation. No lease remains held."
+            )
+        };
+    }
     if let PoolCommand::LooseStaging { cleanup } = command {
         let repo = crate::repository_at(cli)?;
         let report = repo.pool().inspect_loose_staging(*cleanup)?;
@@ -163,20 +193,30 @@ pub(super) fn run(cli: &crate::Cli, command: &PoolCommand) -> io::Result<()> {
             into,
             expect_checkpoint,
             packed_live,
+            guarded_live,
             group_metadata,
             reuse_image_blob_pack,
             byte_budget,
-        } => Some(SharedPool::recover_retained_checkpoint_reusing_image_pack(
-            path,
-            into,
-            *expect_checkpoint,
-            ravel::shared_pool::PoolRecoveryOptions {
-                packed_live: *packed_live,
-                group_metadata: *group_metadata,
-                byte_budget: *byte_budget,
-            },
-            *reuse_image_blob_pack,
-        )?),
+        } => Some(if *guarded_live {
+            SharedPool::recover_retained_checkpoint_guarded(
+                path,
+                into,
+                *expect_checkpoint,
+                *byte_budget,
+            )?
+        } else {
+            SharedPool::recover_retained_checkpoint_reusing_image_pack(
+                path,
+                into,
+                *expect_checkpoint,
+                ravel::shared_pool::PoolRecoveryOptions {
+                    packed_live: *packed_live,
+                    group_metadata: *group_metadata,
+                    byte_budget: *byte_budget,
+                },
+                *reuse_image_blob_pack,
+            )?
+        }),
         _ => None,
     };
     if let Some(checkpoint) = checkpoint {
@@ -187,7 +227,7 @@ pub(super) fn run(cli: &crate::Cli, command: &PoolCommand) -> io::Result<()> {
             if let Some(format) = checkpoint.installed_pool_format {
                 writeln!(
                     out,
-                    "Installed compact shared-pool format {format}; rebind each repository explicitly."
+                    "Installed shared-pool format {format}; rebind each repository explicitly."
                 )?;
             }
             writeln!(
@@ -363,7 +403,13 @@ pub(super) fn run(cli: &crate::Cli, command: &PoolCommand) -> io::Result<()> {
         return writeln!(out, "Advisory only. No objects were removed.");
     }
     let pool = match command {
-        PoolCommand::Init { path } => SharedPool::initialize(path)?,
+        PoolCommand::Init { path, guarded } => {
+            if *guarded {
+                SharedPool::initialize_guarded(path)?
+            } else {
+                SharedPool::initialize(path)?
+            }
+        }
         PoolCommand::Status { path } => SharedPool::open(path)?,
         PoolCommand::Audit { .. }
         | PoolCommand::Rebind { .. }
@@ -371,7 +417,8 @@ pub(super) fn run(cli: &crate::Cli, command: &PoolCommand) -> io::Result<()> {
         | PoolCommand::VerifyCheckpoint { .. }
         | PoolCommand::CheckRecovery { .. }
         | PoolCommand::RecoverCheckpoint { .. }
-        | PoolCommand::LooseStaging { .. } => unreachable!(),
+        | PoolCommand::LooseStaging { .. }
+        | PoolCommand::MaintenanceCheck { .. } => unreachable!(),
     };
     let members = pool.members()?;
     let mut out = io::stdout().lock();

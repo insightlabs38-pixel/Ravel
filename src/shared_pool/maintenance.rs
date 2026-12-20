@@ -1,0 +1,135 @@
+//! A format-fenced compatibility lease. This neither enumerates roots nor
+//! grants permission to delete anything from a pool.
+use super::{READY_GUARDED, invalid, read_pool_id};
+use crate::io::{publish_new, read_bounded};
+use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt};
+use cap_std::{
+    ambient_authority,
+    fs::{Dir, OpenOptions},
+};
+use std::{fs::File, io, path::Path, sync::Arc};
+use uuid::Uuid;
+
+const LEASE: &str = "maintenance-v1.lock";
+
+pub(crate) struct SharedLease {
+    file: File,
+    root: same_file::Handle,
+}
+impl SharedLease {
+    pub(crate) fn covers(&self, root: &Path) -> io::Result<bool> {
+        Ok(self.root == same_file::Handle::from_path(root)?)
+    }
+}
+impl Drop for SharedLease {
+    fn drop(&mut self) {
+        let _ = fs2::FileExt::unlock(&self.file);
+    }
+}
+
+pub(super) fn create(root: &Path) -> io::Result<()> {
+    publish_new(&root.join(LEASE), b"RAVEL-SHARED-MAINTENANCE 1\n")
+}
+
+fn open(root: &Path) -> io::Result<File> {
+    let directory = Dir::open_ambient_dir(root, ambient_authority())?;
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).follow(FollowSymlinks::No);
+    #[cfg(unix)]
+    {
+        use cap_std::fs::OpenOptionsExt;
+        options.custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32);
+    }
+    let file = directory.open_with(LEASE, &options)?.into_std();
+    if !file.metadata()?.is_file() {
+        return Err(invalid(
+            "shared-pool maintenance lease is not an ordinary file",
+        ));
+    }
+    Ok(file)
+}
+
+fn busy(err: io::Error) -> io::Error {
+    if err.kind() == io::ErrorKind::WouldBlock
+        || err
+            .raw_os_error()
+            .is_some_and(|code| Some(code) == fs2::lock_contended_error().raw_os_error())
+    {
+        io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "shared pool has a conflicting compatible handle",
+        )
+    } else {
+        err
+    }
+}
+
+pub(super) fn shared(root: &Path) -> io::Result<Arc<SharedLease>> {
+    let physical_root = same_file::Handle::from_path(root)?;
+    let file = open(root)?;
+    fs2::FileExt::try_lock_shared(&file).map_err(busy)?;
+    let lease = SharedLease {
+        file,
+        root: physical_root,
+    };
+    if !lease.covers(root)? {
+        return Err(invalid("guarded pool moved during lease acquisition"));
+    }
+    Ok(Arc::new(lease))
+}
+
+pub(crate) fn requires_lease(root: &Path) -> io::Result<bool> {
+    let path = root.join("READY");
+    let entry = match std::fs::symlink_metadata(&path) {
+        Ok(entry) => entry,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(err),
+    };
+    // Private repositories do not use a shared pool's marker. Leave all
+    // non-v4 behavior alone; the declared marker is exact fixed bytes.
+    if !entry.is_file() || entry.len() != READY_GUARDED.len() as u64 {
+        return Ok(false);
+    }
+    Ok(read_bounded(File::open(path)?, READY_GUARDED.len() as u64)? == READY_GUARDED)
+}
+
+fn identity(root: &Path, expected: Uuid) -> io::Result<()> {
+    if !requires_lease(root)? {
+        return Err(invalid(
+            "maintenance checks require a format-4 guarded shared pool",
+        ));
+    }
+    let observed = read_pool_id(root)?;
+    if observed != expected {
+        return Err(invalid(
+            "guarded shared pool identity differs from the expected pool",
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn check(root: &Path, expected: Uuid) -> io::Result<()> {
+    let root = std::fs::canonicalize(root)?;
+    identity(&root, expected)?;
+    let physical_root = same_file::Handle::from_path(&root)?;
+    let file = open(&root)?;
+    fs2::FileExt::try_lock_exclusive(&file).map_err(busy)?;
+    let guard = SharedLease {
+        file,
+        root: physical_root,
+    };
+    identity(&root, expected)?;
+    let db = crate::repository::database_read_only(&root)?;
+    let version: u32 = db
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .map_err(crate::repository::sql_error)?;
+    let uid: String = db
+        .query_row("SELECT uid FROM shared_pool WHERE singleton=1", [], |row| {
+            row.get(0)
+        })
+        .map_err(crate::repository::sql_error)?;
+    if version != 4 || uid != expected.to_string() || !guard.covers(&root)? {
+        return Err(invalid("guarded shared pool registry and marker disagree"));
+    }
+    Ok(())
+}

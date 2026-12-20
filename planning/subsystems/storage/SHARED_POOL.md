@@ -334,3 +334,20 @@ In six alternating fresh-repo Linux debug pairs, 64 MiB add median was
 121.2 ms before and 126.1 ms with staging; medium controls were flat.
 [Raw pairs](../../research/storage/LOOSE_STAGING_PAIRS.jsonl).
 This is not a collector for unreferenced published objects.
+
+### Opt-in guarded shared pool
+
+`ravel pool init PATH --guarded` creates a loose shared pool with a format-4
+reader fence. A compatible repository holds a shared maintenance lease
+until its pool handle closes. `ravel pool maintenance-check PATH --expect UUID`
+tries the opposite lease without waiting, checks the exact registry, then
+releases it. Success reports only the instant observed. It does not grant
+permission to retire live objects.
+
+`pool recover-checkpoint --guarded-live` restores a separate loose pool
+with the same verified identity, enrollment and retained closure.
+It does not convert an existing pool in place. In the disposable proof,
+a native repository blocked the check across processes, hard exit released
+it, and an offline guarded replacement preserved the exact tip after rebind.
+An older executable [refused to open or enroll](../../qualification/GUARDED_POOL_OLDER_READER.json)
+without changing the pool or member. The ordinary format remains the default.

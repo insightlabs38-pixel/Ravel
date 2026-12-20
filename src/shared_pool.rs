@@ -32,6 +32,7 @@ use uuid::Uuid;
 
 pub use crate::pack_catalog::PackedInventory;
 mod checkpoint;
+pub(crate) mod maintenance;
 pub use checkpoint::{
     PoolCheckpoint, PoolCheckpointOptions, PoolRecoveryCheck, PoolRecoveryOptions,
 };
@@ -39,12 +40,14 @@ pub use checkpoint::{
 const READY: &[u8] = b"RAVEL-SHARED-POOL 1\n";
 const READY_COMPACT: &[u8] = b"RAVEL-SHARED-POOL 2\n";
 const READY_GROUPS: &[u8] = b"RAVEL-SHARED-POOL 3\n";
+const READY_GUARDED: &[u8] = b"RAVEL-SHARED-POOL 4\n";
 const BINDING: &str = "POOL_BINDING";
 
 pub struct SharedPool {
     root: PathBuf,
     id: Uuid,
     layout: SharedStorage,
+    lease: Option<std::sync::Arc<maintenance::SharedLease>>,
 }
 
 // The independent pool, not any attached repository database, declares
@@ -52,6 +55,7 @@ pub struct SharedPool {
 #[derive(Debug, Eq, PartialEq)]
 enum SharedStorage {
     Ordinary,
+    GuardedLoose,
     Compact(Option<GroupedMetadataStorage>),
     CompactGroups(Vec<GroupedMetadataStorage>),
 }
@@ -60,6 +64,7 @@ impl SharedStorage {
     fn ready(&self) -> &'static [u8] {
         match self {
             Self::Ordinary => READY,
+            Self::GuardedLoose => READY_GUARDED,
             Self::Compact(_) => READY_COMPACT,
             Self::CompactGroups(_) => READY_GROUPS,
         }
@@ -172,6 +177,18 @@ impl SharedPool {
         Self::initialize_at(into, Uuid::new_v4(), SharedStorage::Ordinary)
     }
 
+    /// Create a fresh version-fenced shared pool. No existing pool is changed.
+    pub fn initialize_guarded(into: &Path) -> io::Result<Self> {
+        fs::create_dir(into)?;
+        Self::initialize_at(into, Uuid::new_v4(), SharedStorage::GuardedLoose)
+    }
+
+    /// Observe whether compatible handles exclude maintenance at this instant.
+    /// Does not grant a reusable lease, enumerate roots or modify anything.
+    pub fn check_maintenance_idle(path: &Path, expected: Uuid) -> io::Result<()> {
+        maintenance::check(path, expected)
+    }
+
     fn initialize_at(into: &Path, id: Uuid, layout: SharedStorage) -> io::Result<Self> {
         let root = fs::canonicalize(into)?;
         publish_new(&root.join("ID"), id.to_string().as_bytes())?;
@@ -196,6 +213,11 @@ impl SharedPool {
             .map_err(sql_error)?;
         match &layout {
             SharedStorage::Ordinary => {}
+            SharedStorage::GuardedLoose => {
+                maintenance::create(&root)?;
+                tx.execute_batch("PRAGMA user_version=4;")
+                    .map_err(sql_error)?;
+            }
             SharedStorage::Compact(grouped) => {
                 tx.execute_batch(
                 "CREATE TABLE compact_storage(
@@ -234,10 +256,19 @@ impl SharedPool {
             }
         }
         tx.commit().map_err(sql_error)?;
+        let lease = match layout {
+            SharedStorage::GuardedLoose => Some(maintenance::shared(&root)?),
+            _ => None,
+        };
         publish_new(&root.join("READY"), layout.ready())?;
         #[cfg(unix)]
         File::open(nonempty_parent(into))?.sync_all()?;
-        Ok(Self { root, id, layout })
+        Ok(Self {
+            root,
+            id,
+            layout,
+            lease,
+        })
     }
     pub fn open(path: &Path) -> io::Result<Self> {
         let root = fs::canonicalize(path)?;
@@ -246,17 +277,27 @@ impl SharedPool {
             return Err(invalid("not a ready Ravel shared pool"));
         }
         let ready = read_bounded(File::open(ready)?, READY.len() as u64)?;
-        if ready != READY && ready != READY_COMPACT && ready != READY_GROUPS {
+        if ready != READY
+            && ready != READY_COMPACT
+            && ready != READY_GROUPS
+            && ready != READY_GUARDED
+        {
             return Err(invalid("not a ready Ravel shared pool"));
         }
+        let lease = if ready == READY_GUARDED {
+            Some(maintenance::shared(&root)?)
+        } else {
+            None
+        };
         let id = read_pool_id(&root)?;
-        LoosePool::open_existing(&root)?;
+        LoosePool::open_existing_with_lease(&root, lease.clone())?;
         let c = database(&root, false)?;
         let version: u32 = c
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .map_err(sql_error)?;
         let layout = match (version, ready.as_slice()) {
             (1, READY) => SharedStorage::Ordinary,
+            (4, READY_GUARDED) => SharedStorage::GuardedLoose,
             (2, READY_COMPACT) => {
                 let (records, bytes) = c
                     .query_row(
@@ -314,7 +355,12 @@ impl SharedPool {
         if recorded != id.to_string() {
             return Err(invalid("shared pool registry does not match its identity"));
         }
-        Ok(Self { root, id, layout })
+        Ok(Self {
+            root,
+            id,
+            layout,
+            lease,
+        })
     }
     pub fn root(&self) -> &Path {
         &self.root
@@ -323,7 +369,10 @@ impl SharedPool {
         self.id
     }
     pub(crate) fn compact_layout(&self) -> bool {
-        !matches!(self.layout, SharedStorage::Ordinary)
+        !matches!(
+            self.layout,
+            SharedStorage::Ordinary | SharedStorage::GuardedLoose
+        )
     }
     pub(crate) fn same_storage_layout(&self, other: &Self) -> bool {
         self.layout == other.layout
@@ -815,9 +864,11 @@ impl SharedPool {
     }
 
     pub(crate) fn objects(&self) -> io::Result<LoosePool> {
-        let pool = LoosePool::open_existing(&self.root)?;
+        let pool = LoosePool::open_existing_with_lease(&self.root, self.lease.clone())?;
         match &self.layout {
-            SharedStorage::Ordinary | SharedStorage::Compact(None) => {}
+            SharedStorage::Ordinary
+            | SharedStorage::GuardedLoose
+            | SharedStorage::Compact(None) => {}
             SharedStorage::Compact(Some(group)) => pool.attach_declared_metadata_group(*group)?,
             SharedStorage::CompactGroups(groups) => pool.attach_declared_metadata_groups(groups)?,
         }
