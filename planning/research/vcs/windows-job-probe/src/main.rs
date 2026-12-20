@@ -29,7 +29,10 @@ mod windows {
         fs::write(scratch.join("ready"), b"grandchild holds the lock")?;
         // Exceeds every qualification window. An unsuccessful probe still
         // cannot leave an indefinitely sleeping test fixture.
-        thread::sleep(Duration::from_secs(24));
+        let timeout = Instant::now() + Duration::from_secs(24);
+        while !scratch.join("allow-normal-end").is_file() && Instant::now() < timeout {
+            thread::sleep(Duration::from_millis(10));
+        }
         fs::write(
             scratch.join("normal-end"),
             b"holder completed without cancellation",
@@ -140,6 +143,36 @@ mod windows {
             return Err(io::Error::other("a task ran before its gate was released"));
         }
         println!("Owner cut before assignment: no task started.");
+
+        let normal = scratch.path().join("normal");
+        fs::create_dir(&normal)?;
+        let (job, mut child) = spawn_owned(binary, &normal)?;
+        let handle = wait_ready(&normal)?;
+        let accounting = || {
+            job.query_basic_and_io_accounting_info()
+                .map_err(io::Error::other)
+        };
+        if accounting()?.active_processes < 2 {
+            return Err(io::Error::other(
+                "the assigned job did not count both live processes",
+            ));
+        }
+        fs::write(normal.join("allow-normal-end"), b"complete permitted")?;
+        until("finished child did not report success", || {
+            match child.try_wait()? {
+                None => Ok(false),
+                Some(status) if status.success() => Ok(true),
+                Some(_) => Err(io::Error::other("normal child did not succeed")),
+            }
+        })?;
+        until("the Job never became quiescent", || {
+            Ok(accounting()?.active_processes == 0)
+        })?;
+        released("normal completion did not release descendant", &handle)?;
+        if !normal.join("normal-end").is_file() {
+            return Err(io::Error::other("normal holder did not write completion"));
+        }
+        println!("Normal completion verified zero active processes and a released lock.");
 
         let cancel = scratch.path().join("cancel");
         fs::create_dir(&cancel)?;

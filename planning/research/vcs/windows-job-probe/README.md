@@ -8,7 +8,7 @@ rejected the original `process-wrap` v8.2.2 configuration. That exact build
 does not configure the requested Job lifetime from its companion wrapper.
 It is not a production dependency.
 
-The replacement pins [win32job 2.0.3](https://github.com/ohadravid/win32job-rs/tree/29913d5f6acd47a491f73819ff6d54b63fb851b2).
+The replacement pins [win32job 2.1.0](https://github.com/ohadravid/win32job-rs/tree/9c980106cf7ac69cd471539300c21aca67c2e066).
 The launcher creates an anonymous Job with kill-on-close before spawning a
 trusted copy of itself. The helper waits on a private inherited pipe. The
 launcher assigns only the returned child handle and releases the helper
@@ -22,7 +22,9 @@ completion marker. It does not interpret the kernel's exit code as a task
 result. A separate early-cut test requires that the
 unassigned helper receives EOF and never starts the task. Test children
 only access disposable fixture paths. The launcher does not select a
-process by name or PID.
+process by name or PID. A normal-completion control requires the kernel
+to count both active processes at the start and zero before accepting the
+completed task. It does not enumerate or act on process IDs.
 
 Run on native Windows:
 

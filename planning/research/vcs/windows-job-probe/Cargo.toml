@@ -10,7 +10,7 @@ publish = false
 [target.'cfg(windows)'.dependencies]
 fs2 = "=0.4.3"
 tempfile = "=3.26.0"
-win32job = { git = "https://github.com/ohadravid/win32job-rs", rev = "29913d5f6acd47a491f73819ff6d54b63fb851b2" }
+win32job = { git = "https://github.com/ohadravid/win32job-rs", rev = "9c980106cf7ac69cd471539300c21aca67c2e066" }
 
 [lints.rust]
 unsafe_code = "forbid"
