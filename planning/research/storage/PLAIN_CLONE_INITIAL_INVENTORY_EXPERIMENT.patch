@@ -1,0 +1,176 @@
+--- a/src/bundle.rs
++++ b/src/bundle.rs
+@@ -299,25 +299,6 @@
+     root: ObjectId,
+     base: Option<ObjectId>,
+ ) -> io::Result<BundleReceipt> {
+-    copy_local_objects_with(source, into, root, base, false)
+-}
+-
+-/// Only while initializing an independently provisioned private clone pool.
+-pub(crate) fn copy_provisional_clone_objects(
+-    source: &Repository,
+-    into: &Repository,
+-    root: ObjectId,
+-) -> io::Result<BundleReceipt> {
+-    copy_local_objects_with(source, into, root, None, true)
+-}
+-
+-fn copy_local_objects_with(
+-    source: &Repository,
+-    into: &Repository,
+-    root: ObjectId,
+-    base: Option<ObjectId>,
+-    provisional_clone: bool,
+-) -> io::Result<BundleReceipt> {
+     let mut needed = if base.is_none() {
+         closure_for_full_emission(source, &[root])?
+     } else {
+@@ -343,16 +324,12 @@
+         return Err(invalid("local transfer object count exceeds bounds"));
+     }
+     let mut total = 0;
+-    if provisional_clone {
+-        copy_private_pool_records(source.pool(), into.pool(), &needed, &mut total)?;
+-    } else {
+-        copy_local_records(
+-            source.pool(),
+-            &mut into.pool().record_population(),
+-            needed.iter(),
+-            |n| add_budget(&mut total, n),
+-        )?;
+-    }
++    copy_local_records(
++        source.pool(),
++        &mut into.pool().record_population(),
++        needed.iter(),
++        |n| add_budget(&mut total, n),
++    )?;
+     let mut received = closure(into, root)?;
+     received.retain(|id, _| !previous.contains_key(id));
+     if received != needed {
+@@ -369,6 +346,44 @@
+     })
+ }
+ 
++/// Only while initializing an independently provisioned private clone pool.
++pub(crate) fn copy_provisional_clone_objects(
++    source: &Repository,
++    into: &Repository,
++    root: ObjectId,
++) -> io::Result<BundleReceipt> {
++    let (receipt, expected) = copy_provisional_clone_inventory(source, into, root)?;
++    if closure(into, root)? != expected {
++        return Err(invalid(
++            "installed local transfer inventory differs from exact closure",
++        ));
++    }
++    Ok(receipt)
++}
++
++// Callers that already deeply verify the initial ref may match this inventory
++// during that walk instead of first reading all destination metadata again.
++pub(crate) fn copy_provisional_clone_inventory(
++    source: &Repository,
++    into: &Repository,
++    root: ObjectId,
++) -> io::Result<(BundleReceipt, BTreeMap<ObjectId, Kind>)> {
++    let needed = closure_for_full_emission(source, &[root])?;
++    if needed.is_empty() || needed.len() > MAX_COUNT {
++        return Err(invalid("local transfer object count exceeds bounds"));
++    }
++    let mut total = 0;
++    copy_private_pool_records(source.pool(), into.pool(), &needed, &mut total)?;
++    let receipt = BundleReceipt {
++        commit: root.to_string(),
++        source_repository: source.info().id,
++        objects: needed.len(),
++        base: None,
++        payload_bytes: total,
++    };
++    Ok((receipt, needed))
++}
++
+ fn copy_local_records<'a>(
+     source: &LoosePool,
+     population: &mut RecordPopulation<'_>,
+--- a/src/local_remote.rs
++++ b/src/local_remote.rs
+@@ -321,13 +321,17 @@
+         fs::create_dir(&native)?;
+         let mut receipt = None;
+         let repo = Repository::initialize_restored(&native, uuid::Uuid::new_v4(), |repo| {
+-            receipt = Some(bundle::copy_provisional_clone_objects(
+-                &self.store,
+-                repo,
+-                tip,
+-            )?);
++            let (copied, inventory) =
++                bundle::copy_provisional_clone_inventory(&self.store, repo, tip)?;
+             before_ref();
+-            bundle::publish(repo, &"main".parse().map_err(io::Error::other)?, None, tip)
++            let main = "main".parse().map_err(io::Error::other)?;
++            if repo.publish_exact_initial_inventory(&main, tip, &inventory)?
++                != crate::refs::RefUpdate::Applied
++            {
++                return Err(stale("destination ref changed before verified publication"));
++            }
++            receipt = Some(copied);
++            Ok(())
+         })?;
+         publish_complete_clone(repo, tip, &scratch, into, before_visible)?;
+         receipt.ok_or_else(|| invalid("clone completed without a transfer receipt"))
+@@ -1080,6 +1084,53 @@
+     }
+ 
+     #[test]
++    fn fresh_loose_clone_refuses_missing_destination_object_after_copy() {
++        let tmp = tempfile::tempdir().unwrap();
++        let source = tmp.path().join("source");
++        fs::create_dir(&source).unwrap();
++        let repo = Repository::initialize(&source).unwrap();
++        let head = commit(&repo, "source", b"complete exact clone source");
++        let remote = LocalRemote::initialize(&tmp.path().join("remote")).unwrap();
++        let main = "main".parse().unwrap();
++        remote
++            .push(&repo, &Revision::Commit(head), &main, None)
++            .unwrap();
++        let destination = tmp.path().join("cloned");
++        let id = head.to_string();
++        let error = remote.clone_with(
++            &main,
++            Some(head),
++            &destination,
++            || {
++                let stage = fs::read_dir(tmp.path())
++                    .unwrap()
++                    .map(|e| e.unwrap())
++                    .find(|e| e.file_name().to_string_lossy().starts_with(".ravel-clone-"))
++                    .unwrap();
++                let path = stage
++                    .path()
++                    .join("native/.ravel/pool/objects")
++                    .join(&id[..2])
++                    .join(&id[2..]);
++                fs::remove_file(path).unwrap();
++            },
++            || panic!("bad private copy must not reach final publication"),
++        );
++        assert!(error.is_err());
++        assert!(!destination.exists());
++        assert_eq!(remote.head(&main).unwrap(), Some(head));
++        remote.clone_to(&main, &destination).unwrap();
++        assert_eq!(
++            fs::read(destination.join("source")).unwrap(),
++            b"complete exact clone source"
++        );
++        Repository::open(&destination)
++            .unwrap()
++            .verify(true)
++            .unwrap();
++    }
++
++    #[test]
+     fn interrupted_grouped_clone_never_exposes_unready_native_data() {
+         let tmp = tempfile::tempdir().unwrap();
+         let source = tmp.path().join("source");

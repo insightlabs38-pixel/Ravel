@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Compare matched packed clones with independent versus coalesced exact publication."""
+"""Compare matched packed or ordinary clones with exact publication."""
 import csv
 import hashlib
 import json
 import os
 from pathlib import Path
 import shutil
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -17,7 +18,10 @@ stock, trial, source, ripgrep, scratch, meter = (
 )
 pairs = int(sys.argv[7])
 controls = "--settled" in sys.argv[8:]
-selected = {arg for arg in sys.argv[8:] if arg != "--settled"} or {"ravel", "ripgrep", "large", "tiny"}
+ordinary = "--ordinary" in sys.argv[8:]
+reverse = "--reverse-first" in sys.argv[8:]
+flags = () if ordinary else ("--packed",)
+selected = {arg for arg in sys.argv[8:] if arg not in ("--settled", "--ordinary", "--reverse-first")} or {"ravel", "ripgrep", "large", "tiny"}
 
 
 def digest(path):
@@ -65,6 +69,23 @@ def working(root):
 
 def allocated(root):
     return sum(p.lstat().st_blocks * 512 for p in root.rglob("*"))
+
+
+def storage_profile(receipt, location, label, expected):
+    if ordinary:
+        assert "metadata_pack" not in receipt and "pack" not in receipt
+        with sqlite3.connect((location / ".ravel/state.sqlite").as_uri() + "?mode=ro", uri=True) as db:
+            [floor] = db.execute("PRAGMA user_version").fetchone()
+        return floor, 0
+    grouped = label in ("ravel", "ripgrep")
+    floor = 18 if grouped else 17
+    assert receipt["minimum_repository_schema"] == floor
+    meta = receipt.get("metadata_pack")
+    assert (meta is not None) == grouped
+    if grouped:
+        assert meta["records"] == expected["commits"] + expected["trees"] + expected["tags"]
+        assert meta["bytes"] == (location / ".ravel/pool/objects/metadata-v1.pack").stat().st_size
+    return floor, meta["bytes"] if meta else 0
 
 
 def commit(tool, at, name, payload):
@@ -144,16 +165,17 @@ for label, origin, branch, pin in (
         shutil.rmtree(imported)
         if controls:
             receiver = top / "same-receiver"
-            full = call(stock, top, "remote", "clone", remote, "--expect-head", tip, "--packed",
+            full = call(stock, top, "remote", "clone", remote, "--expect-head", tip, *flags,
                         "--into", receiver)
             assert working(receiver) == expected
             assert call(stock, receiver, "verify", "--deep")["verification"]["objects"] == expected_inventory
+            floor, packed_bytes = storage_profile(full, receiver, label, expected_inventory)
             for action, arguments in (("point", ("show", "@")), ("deep", ("verify", "--deep"))):
                 previous = call(stock, receiver, *arguments)
                 assert call(trial, receiver, *arguments) == previous
                 for pair in range(1, pairs + 1):
                     arms = (("existing", stock), ("folded", trial))
-                    if pair % 2 == 0:
+                    if (pair % 2 == 0) ^ reverse:
                         arms = arms[::-1]
                     for order, (arm, tool) in enumerate(arms, 1):
                         got, wall, cpu, rss = call(tool, receiver, *arguments, metered=True)
@@ -161,19 +183,18 @@ for label, origin, branch, pin in (
                         out.writerow((label, pair, order, arm, f"settled-{action}", wall,
                                       f"{cpu:.6f}", rss, allocated(receiver / ".ravel/pool/objects"),
                                       allocated(receiver / ".ravel"), full["transfer"]["payload_bytes"],
-                                      tip, (full.get("metadata_pack") or {}).get("bytes", 0),
-                                      full["transfer"]["objects"], full["minimum_repository_schema"]))
+                                      tip, packed_bytes, full["transfer"]["objects"], floor))
                         sys.stdout.flush()
             continue
         for pair in range(1, pairs + 1):
             arms = (("existing", stock), ("folded", trial))
-            if pair % 2 == 0:
+            if (pair % 2 == 0) ^ reverse:
                 arms = arms[::-1]
             reference = None
             for order, (arm, tool) in enumerate(arms, 1):
                 target = top / f"clone-{pair}-{arm}"
                 receipt, elapsed, cpu, rss = call(
-                    tool, top, "remote", "clone", remote, "--expect-head", tip, "--packed",
+                    tool, top, "remote", "clone", remote, "--expect-head", tip, *flags,
                     "--into", target, metered=True,
                 )
                 transfer = receipt["transfer"]
@@ -182,21 +203,12 @@ for label, origin, branch, pin in (
                 assert transfer["payload_bytes"] == pushed["payload_bytes"]
                 assert reference in (None, transfer)
                 reference = transfer
-                grouped = label in ("ravel", "ripgrep")
-                floor = 18 if grouped else 17
-                assert receipt["minimum_repository_schema"] == floor
-                meta = receipt.get("metadata_pack")
-                assert (meta is not None) == grouped
+                floor, packed_bytes = storage_profile(receipt, target, label, expected_inventory)
                 pool_location = target / ".ravel/pool/objects"
                 pool = allocated(pool_location)
                 all_metadata = allocated(target / ".ravel")
-                if grouped:
-                    assert meta["records"] == (expected_inventory["commits"] +
-                                               expected_inventory["trees"] +
-                                               expected_inventory["tags"])
-                    assert meta["bytes"] == (pool_location / "metadata-v1.pack").stat().st_size
                 tail = (pool, all_metadata, transfer["payload_bytes"], tip,
-                        meta["bytes"] if meta else 0, transfer["objects"], floor)
+                        packed_bytes, transfer["objects"], floor)
                 out.writerow((label, pair, order, arm, "clone", elapsed, f"{cpu:.6f}", rss, *tail))
                 point, elapsed, cpu, rss = call(tool, target, "show", "@", metered=True)
                 assert point["id"] == tip
