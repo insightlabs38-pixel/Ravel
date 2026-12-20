@@ -119,3 +119,19 @@ repeat without `--late-window` for the full-history control.
 Stock exact `889a041` binary SHA-256
 `34a557919d7aa90d3183409c08b12e7bcfebbb17521071cb6e7f68ab8fc3aac6`;
 trial `3e0568c712d930ed83150a9980b90c9b0d6f9efb8028c31a46e069d8a6c2f35b`.
+
+### Distinguish layout changes from native pin changes
+
+At an adjacent observed boundary with different manifests, the report
+also lists exact before/after manifest IDs and changed Project fields
+or component definitions. Added and removed members are identified
+separately; a changed mount includes both paths. `changed_components`
+continues to represent changes to native repository pins only.
+The report uses the verified manifests in the frozen bracket, not
+the current unpublished layout. Neither kind of change proves cause.
+
+[Two real full Runs](../../research/project/BISECT_MANIFEST_DOGFOOD.json)
+used identical repository pins and pipeline bytes. Moving a dependency
+from `support` to `support-v2` caused the exact test failure; the report
+named that move even after the live unpublished manifest changed again.
+Reproduce with `python3 scripts/project-bisect-manifest-dogfood.py RAVEL SCRATCH --expect-manifest-change`.

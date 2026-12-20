@@ -36,7 +36,8 @@ README, install/command guides and demo belong to the release phase.
 ## Next
 
 The R45 Project bisect freezes named endpoints, verifies only the exact
-inclusive bracket and verifies each Run.
+inclusive bracket and verifies each Run. Adjacent boundaries now also
+report exact published manifest changes separately from changed native pins.
 Project queries now select exact published Change Set endpoints. Continue
 original storage lifecycle, portability and backup work before stretches.
 Atomic CI artifact export and memory-bounded selected S3 downloads are qualified. The optional ZeroS3 path passed exact Project restore across a normal restart.

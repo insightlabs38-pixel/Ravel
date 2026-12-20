@@ -1465,6 +1465,7 @@ fn project_bisect_selects_exact_multirepo_probe_and_preserves_flaky_evidence() {
         result["changed_components"],
         serde_json::json!([app_component])
     );
+    assert!(result.get("manifest_change").is_none());
     // A different committed config at the midpoint must not start a Run even
     // when the original config is restored and used at both endpoints.
     cli(

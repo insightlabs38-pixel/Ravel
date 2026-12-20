@@ -1,7 +1,8 @@
 //! Regression search over exact local Run evidence, with explicitly authorized probes.
 use crate::{
-    project::{METADATA, Project},
-    project_manifest::valid_name,
+    object::ObjectId,
+    project::{METADATA, ManifestVersion, Project},
+    project_manifest::{Component, valid_name},
     run_store::{RunStore, VERIFIED_OCI_FAILURE},
     snapshots::SnapshotSelector,
 };
@@ -25,6 +26,25 @@ pub struct BisectReport {
     pub next: Option<String>,
     pub observations: Vec<BisectObservation>,
     pub changed_components: Vec<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub manifest_change: Option<BisectManifestChange>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct BisectManifestChange {
+    pub before: String,
+    pub after: String,
+    pub project_fields: Vec<&'static str>,
+    pub components: Vec<BisectComponentChange>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct BisectComponentChange {
+    pub component: Uuid,
+    pub kind: &'static str,
+    pub fields: Vec<&'static str>,
+    pub before_mount: Option<String>,
+    pub after_mount: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -38,6 +58,7 @@ pub struct BisectObservation {
 struct ProjectBisectRange {
     snapshots: Vec<crate::snapshot_identity::Snapshot>,
     positions: BTreeMap<String, usize>,
+    manifests: BTreeMap<ObjectId, ManifestVersion>,
 }
 
 impl Project {
@@ -46,7 +67,7 @@ impl Project {
         good: &SnapshotSelector,
         bad: &SnapshotSelector,
     ) -> io::Result<ProjectBisectRange> {
-        let snapshots = self.bisect_exchange_history(good, bad)?;
+        let (snapshots, manifests) = self.bisect_exchange_history(good, bad)?;
         if snapshots.len() < 2 {
             return invalid("Project bisect needs distinct good and bad bounds");
         }
@@ -58,6 +79,7 @@ impl Project {
         Ok(ProjectBisectRange {
             snapshots,
             positions,
+            manifests,
         })
     }
 
@@ -103,6 +125,7 @@ impl Project {
             next,
         } = boundary(range.len(), &ordered);
         let mut changed_components = Vec::new();
+        let mut manifest_change = None;
         if status == "adjacent_observed_boundary" {
             if let (Some(g), Some(b)) = (latest_good, earliest_bad) {
                 let before: BTreeMap<_, _> =
@@ -112,6 +135,18 @@ impl Project {
                 let all: BTreeSet<_> = before.keys().chain(after.keys()).copied().collect();
                 changed_components
                     .extend(all.into_iter().filter(|id| before.get(id) != after.get(id)));
+                let (before_id, after_id) = (range[g].manifest, range[b].manifest);
+                if before_id != after_id {
+                    let verified = |id| {
+                        frozen.manifests.get(&id).ok_or_else(|| {
+                            io::Error::other("Project bisect boundary lacks a verified manifest")
+                        })
+                    };
+                    manifest_change = Some(describe_manifest_change(
+                        verified(before_id)?,
+                        verified(after_id)?,
+                    ));
+                }
             }
         }
         Ok(BisectReport {
@@ -125,8 +160,129 @@ impl Project {
             earliest_bad: earliest_bad.map(|i| range[i].id.to_string()),
             next: next.map(|i| range[i].id.to_string()),
             changed_components,
+            manifest_change,
             observations: ordered.into_values().collect(),
         })
+    }
+}
+
+fn describe_manifest_change(
+    before: &ManifestVersion,
+    after: &ManifestVersion,
+) -> BisectManifestChange {
+    let mut project_fields = Vec::new();
+    if before.manifest.name != after.manifest.name {
+        project_fields.push("name");
+    }
+    if before.manifest.required_pipeline != after.manifest.required_pipeline {
+        project_fields.push("required_pipeline");
+    }
+    fn by_id(input: &[Component]) -> BTreeMap<Uuid, &Component> {
+        input.iter().map(|row| (row.id, row)).collect()
+    }
+    let old = by_id(&before.manifest.components);
+    let new = by_id(&after.manifest.components);
+    let keys: BTreeSet<_> = old.keys().chain(new.keys()).copied().collect();
+    let components = keys
+        .into_iter()
+        .filter_map(|component| {
+            let (a, b) = (old.get(&component).copied(), new.get(&component).copied());
+            let (kind, fields) = match (a, b) {
+                (Some(a), Some(b)) if a == b => return None,
+                (Some(a), Some(b)) => {
+                    let pairs = [
+                        ("repository", a.repository != b.repository),
+                        ("name", a.name != b.name),
+                        ("mount", a.mount != b.mount),
+                        ("role", a.role != b.role),
+                        ("requires", a.requires != b.requires),
+                        ("pipeline", a.pipeline != b.pipeline),
+                        ("deployment", a.deployment != b.deployment),
+                    ];
+                    (
+                        "modified",
+                        pairs
+                            .into_iter()
+                            .filter_map(|(key, diff)| diff.then_some(key))
+                            .collect(),
+                    )
+                }
+                (Some(_), None) => ("removed", Vec::new()),
+                (None, Some(_)) => ("added", Vec::new()),
+                (None, None) => return None,
+            };
+            Some(BisectComponentChange {
+                component,
+                kind,
+                fields,
+                before_mount: a.map(|row| row.mount.clone()),
+                after_mount: b.map(|row| row.mount.clone()),
+            })
+        })
+        .collect();
+    BisectManifestChange {
+        before: before.id.to_string(),
+        after: after.id.to_string(),
+        project_fields,
+        components,
+    }
+}
+
+#[cfg(test)]
+mod manifest_change_tests {
+    use super::*;
+    use crate::project_manifest::Manifest;
+
+    #[test]
+    fn reports_exact_membership_and_definition_fields_in_component_order() {
+        let component = |number, name: &str| Component {
+            id: Uuid::from_u128(number),
+            repository: Uuid::from_u128(number + 10),
+            name: name.into(),
+            mount: name.into(),
+            role: "source".into(),
+            requires: Vec::new(),
+            pipeline: None,
+            deployment: None,
+        };
+        let old = Manifest {
+            schema: 1,
+            id: Uuid::from_u128(100),
+            name: "old".into(),
+            required_pipeline: None,
+            components: vec![
+                component(1, "app"),
+                component(2, "old-dep"),
+                component(4, "unaffected"),
+            ],
+        };
+        let mut new = old.clone();
+        new.name = "new".into();
+        new.components[0].mount = "nested/app".into();
+        new.components[0].requires = vec![Uuid::from_u128(3)];
+        new.components[1] = component(3, "new-dep");
+        let before = ManifestVersion {
+            id: old.identity().unwrap(),
+            manifest: old,
+        };
+        let after = ManifestVersion {
+            id: new.identity().unwrap(),
+            manifest: new,
+        };
+        let compared = describe_manifest_change(&before, &after);
+        assert_eq!(compared.before, before.id.to_string());
+        assert_eq!(compared.after, after.id.to_string());
+        assert_eq!(compared.project_fields, ["name"]);
+        let rows = compared.components;
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].component, Uuid::from_u128(1));
+        assert_eq!(rows[0].kind, "modified");
+        assert_eq!(rows[0].fields, ["mount", "requires"]);
+        assert_eq!(rows[0].after_mount.as_deref(), Some("nested/app"));
+        assert_eq!(rows[1].kind, "removed");
+        assert_eq!(rows[1].after_mount, None);
+        assert_eq!(rows[2].kind, "added");
+        assert_eq!(rows[2].before_mount, None);
     }
 }
 

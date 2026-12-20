@@ -1,0 +1,92 @@
+{
+  "case": "actual trusted-host task fails only after a published support mount moves",
+  "baseline_source": "889a041cdbb2624fbc9f0c684b7f6ea727670066f3ac00508649acb0ca514bd0",
+  "baseline": {
+    "report": {
+      "changed_components": [],
+      "config": "f34dd5fe0ffab7310b3c85c48db0fbe5358e5b8c4712bd3313db394b1655c76c",
+      "earliest_bad": "ac9fbdf5ef87efb8deed931107a1a8d150d294eb06135aa35c880c276f6fb042",
+      "latest_good": "7b403c3d2e5a725c0ae6eb3cbb66648832af399d0c451667d18cb7ad473d5be9",
+      "next": null,
+      "observations": [
+        {
+          "failed": [],
+          "inconclusive": [],
+          "passed": [
+            "6d39f6a2-9985-4026-a395-1224ebe193f0"
+          ],
+          "snapshot": "7b403c3d2e5a725c0ae6eb3cbb66648832af399d0c451667d18cb7ad473d5be9"
+        },
+        {
+          "failed": [
+            "d476b32f-a457-456b-91af-b893ddddce1d"
+          ],
+          "inconclusive": [],
+          "passed": [],
+          "snapshot": "ac9fbdf5ef87efb8deed931107a1a8d150d294eb06135aa35c880c276f6fb042"
+        }
+      ],
+      "pipeline": "1eef6b52e0d7f2dd7031947c10d4474a4a73c7114d5abd29f21b9b6e91d899e2",
+      "provider": "trusted_host",
+      "snapshots": 2,
+      "status": "adjacent_observed_boundary",
+      "task": "check"
+    },
+    "old_manifest": "fffa85cf12cfb286b1f6e513604d0b3516a0b4a1447cf7ed3b295808c097c12d",
+    "new_manifest": "b742440d4cafd2cea1b0fd44621fe955e4bf2bd78ee12e908ca31db6bd66a7f2",
+    "current_manifest": "e64229bf0e395bbb416de4610d3cbc500390071658bd802e066a3921f73b6841",
+    "moved_component": "6a8cc9c2-a6c0-4344-ae11-da07a52a2fea"
+  },
+  "candidate": {
+    "report": {
+      "changed_components": [],
+      "config": "f34dd5fe0ffab7310b3c85c48db0fbe5358e5b8c4712bd3313db394b1655c76c",
+      "earliest_bad": "558fa9c10c6584399b710fd0ef0133780bcf3cc0123cc395fab39844babb65d4",
+      "latest_good": "5e2adab027647676467b8bc9805fc0e494eb68fa38cfdc282e5f0f4879ddb46d",
+      "manifest_change": {
+        "after": "4eea3566fba7aea444bc1d7512dca1b28842a6d1556eb7d144d92b8a21f64fcc",
+        "before": "2ba9dd49ac068af602e1129db9ba8cd0e9849c21a3ebbfd4c9b5e9557d9b8872",
+        "components": [
+          {
+            "after_mount": "support-v2",
+            "before_mount": "support",
+            "component": "99149192-b2a6-4832-bd23-c514d19a14ee",
+            "fields": [
+              "mount"
+            ],
+            "kind": "modified"
+          }
+        ],
+        "project_fields": []
+      },
+      "next": null,
+      "observations": [
+        {
+          "failed": [],
+          "inconclusive": [],
+          "passed": [
+            "09d6e525-9bc3-41d2-b989-055de4b41df8"
+          ],
+          "snapshot": "5e2adab027647676467b8bc9805fc0e494eb68fa38cfdc282e5f0f4879ddb46d"
+        },
+        {
+          "failed": [
+            "2df92ead-79f9-4d2a-93de-9e556fd6e4f5"
+          ],
+          "inconclusive": [],
+          "passed": [],
+          "snapshot": "558fa9c10c6584399b710fd0ef0133780bcf3cc0123cc395fab39844babb65d4"
+        }
+      ],
+      "pipeline": "1eef6b52e0d7f2dd7031947c10d4474a4a73c7114d5abd29f21b9b6e91d899e2",
+      "provider": "trusted_host",
+      "snapshots": 2,
+      "status": "adjacent_observed_boundary",
+      "task": "check"
+    },
+    "old_manifest": "2ba9dd49ac068af602e1129db9ba8cd0e9849c21a3ebbfd4c9b5e9557d9b8872",
+    "new_manifest": "4eea3566fba7aea444bc1d7512dca1b28842a6d1556eb7d144d92b8a21f64fcc",
+    "current_manifest": "b34a6e5901e916415b8f27217f2dc4309497b6709a0748cefeaa0a42c6297896",
+    "moved_component": "99149192-b2a6-4832-bd23-c514d19a14ee"
+  }
+}

@@ -289,13 +289,13 @@ impl Project {
         &self,
         good: &SnapshotSelector,
         bad: &SnapshotSelector,
-    ) -> io::Result<Vec<Snapshot>> {
+    ) -> io::Result<(Vec<Snapshot>, BTreeMap<ObjectId, ManifestVersion>)> {
         let mut c = self.connection()?;
         let tx = c.transaction().map_err(sql_error)?;
         let target = snapshot_selection_id(&tx, bad)?;
         let from = snapshot_selection_id(&tx, good)?;
-        let (history, _, _) = collect_exchange_through::<true>(&tx, [target], Some(from))?;
-        Ok(history)
+        let (history, manifests, _) = collect_exchange_through::<true>(&tx, [target], Some(from))?;
+        Ok((history, manifests))
     }
 
     pub(crate) fn exchange_ref_selection(&self) -> io::Result<(ExchangeRefs, ExchangeSelection)> {
@@ -1724,7 +1724,11 @@ mod tests {
         commit(&app, b"unrelated root");
         let other = publish(&"other".parse().unwrap(), None);
         let named_tip = SnapshotSelector::Ref(main);
-        let check = |from| project.bisect_exchange_history(&SnapshotSelector::Id(from), &named_tip);
+        let check = |from| {
+            project
+                .bisect_exchange_history(&SnapshotSelector::Id(from), &named_tip)
+                .map(|(history, _)| history)
+        };
         let exact = || {
             assert_eq!(
                 check(good.id)

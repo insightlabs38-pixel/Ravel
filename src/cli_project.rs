@@ -476,6 +476,41 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
                         "Latest observed pass: {good}; earliest observed failure: {bad}"
                     )?;
                 }
+                if let Some(change) = report.manifest_change {
+                    writeln!(
+                        out,
+                        "Project manifest: {} -> {}",
+                        change.before, change.after
+                    )?;
+                    if !change.project_fields.is_empty() {
+                        writeln!(
+                            out,
+                            "  Project fields: {}",
+                            change.project_fields.join(", ")
+                        )?;
+                    }
+                    for row in change.components {
+                        let suffix = if row.fields.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" ({})", row.fields.join(", "))
+                        };
+                        writeln!(
+                            out,
+                            "  {} component {}: {} -> {}{suffix}",
+                            row.kind,
+                            row.component,
+                            row.before_mount
+                                .as_deref()
+                                .unwrap_or("(absent)")
+                                .escape_debug(),
+                            row.after_mount
+                                .as_deref()
+                                .unwrap_or("(absent)")
+                                .escape_debug(),
+                        )?;
+                    }
+                }
                 if let Some((runs, stop)) = fresh {
                     writeln!(out, "Probe stop: {stop}")?;
                     for id in runs {
