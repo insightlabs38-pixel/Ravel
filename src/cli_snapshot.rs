@@ -98,6 +98,24 @@ pub(super) enum SnapshotCommand {
         #[arg(long, default_value_t = 50)]
         limit: usize,
     },
+    /// Page over exact first-parent ancestry without scanning the whole history.
+    HistoryPage {
+        /// Begin at this ref or exact retained Snapshot. Resume using the returned exact ID.
+        #[arg(default_value = "main")]
+        anchor: SnapshotSelector,
+        #[arg(long, conflicts_with = "path")]
+        component: Option<String>,
+        #[arg(long, conflicts_with = "content")]
+        path: Option<ravel::path::RepoPath>,
+        #[arg(long)]
+        content: bool,
+        /// Maximum matching rows to display.
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+        /// Maximum history rows to examine before returning an exact continuation.
+        #[arg(long, default_value_t = 512)]
+        scan: usize,
+    },
     /// Query exact published Snapshot sets across independent Project refs.
     Query {
         expression: String,
@@ -146,6 +164,32 @@ pub(super) fn run(
     out: &mut impl Write,
 ) -> io::Result<()> {
     match command {
+        SnapshotCommand::HistoryPage {
+            anchor,
+            component,
+            path,
+            content,
+            limit,
+            scan,
+        } => {
+            let page = project.query_snapshot_history_page(
+                anchor,
+                history_filter(component.as_deref(), path.as_ref(), *content),
+                *limit,
+                *scan,
+            )?;
+            if cli.json {
+                writeln!(out, "{}", json!({"schema":1, "history_page":page}))
+            } else {
+                for row in &page.rows {
+                    writeln!(out, "{}  {}", row.snapshot, row.reason)?;
+                }
+                if let Some(next) = page.next_anchor {
+                    writeln!(out, "Continue at {next} ({} examined).", page.examined)?;
+                }
+                Ok(())
+            }
+        }
         SnapshotCommand::Query { expression, limit } => {
             let result = project.query_snapshot_set(expression, *limit)?;
             if cli.json {
@@ -173,16 +217,7 @@ pub(super) fn run(
             content,
             limit,
         } => {
-            use ravel::project_history::ProjectHistoryFilter;
-            let filter = match (component, path, content) {
-                (Some(selector), _, _) => ProjectHistoryFilter::Component {
-                    selector,
-                    content_only: *content,
-                },
-                (_, Some(path), _) => ProjectHistoryFilter::Path(path),
-                (_, _, true) => ProjectHistoryFilter::EffectiveContent,
-                _ => ProjectHistoryFilter::All,
-            };
+            let filter = history_filter(component.as_deref(), path.as_ref(), *content);
             let result = project.query_snapshot_history(target, since.as_ref(), filter, *limit)?;
             if cli.json {
                 writeln!(out, "{}", json!({"schema":1,"history":result}))
@@ -595,4 +630,21 @@ fn snapshot_json(value: &Snapshot) -> Value {
 }
 fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message)
+}
+
+fn history_filter<'a>(
+    component: Option<&'a str>,
+    path: Option<&'a ravel::path::RepoPath>,
+    content: bool,
+) -> ravel::project_history::ProjectHistoryFilter<'a> {
+    use ravel::project_history::ProjectHistoryFilter;
+    match (component, path, content) {
+        (Some(selector), _, content_only) => ProjectHistoryFilter::Component {
+            selector,
+            content_only,
+        },
+        (_, Some(path), _) => ProjectHistoryFilter::Path(path),
+        (_, _, true) => ProjectHistoryFilter::EffectiveContent,
+        _ => ProjectHistoryFilter::All,
+    }
 }

@@ -7,9 +7,9 @@ use crate::{
     object::ObjectId,
     path::RepoPath,
     project::{ManifestVersion, Project},
-    repository::Repository,
+    repository::{Repository, sql_error},
     snapshot_identity::Snapshot,
-    snapshots::{SnapshotSelector, bound_repository},
+    snapshots::{SnapshotQueryReader, SnapshotSelector, bound_repository},
 };
 use serde::Serialize;
 use std::{
@@ -36,6 +36,16 @@ pub struct ProjectHistory {
     pub total: usize,
     pub rows: Vec<ProjectHistoryRow>,
 }
+/// An exact first-parent page. The continuation is itself a retained
+/// Snapshot ID, never a cursor relative to a mutable ref.
+#[derive(Debug, Serialize)]
+pub struct ProjectHistoryPage {
+    pub anchor: String,
+    pub examined: usize,
+    pub next_anchor: Option<String>,
+    pub rows: Vec<ProjectHistoryRow>,
+}
+
 #[derive(Debug, Serialize)]
 pub struct ProjectHistoryRow {
     pub snapshot: String,
@@ -45,6 +55,92 @@ pub struct ProjectHistoryRow {
 }
 
 impl Project {
+    pub fn query_snapshot_history_page(
+        &self,
+        target: &SnapshotSelector,
+        filter: ProjectHistoryFilter<'_>,
+        limit: usize,
+        scan: usize,
+    ) -> io::Result<ProjectHistoryPage> {
+        if !(1..=1000).contains(&limit) || !(1..=4096).contains(&scan) {
+            return Err(invalid(
+                "history page needs 1–1000 results and a 1–4096 Snapshot scan window",
+            ));
+        }
+        let mut db = self.connection()?;
+        let read = db.transaction().map_err(sql_error)?;
+        let mut reader = SnapshotQueryReader::new(&read);
+        let bindings = if matches!(filter, ProjectHistoryFilter::Path(_)) {
+            crate::project::bindings(&read)?
+        } else {
+            BTreeMap::new()
+        };
+        let mut sources = SourceProjection {
+            bindings: &bindings,
+            repositories: BTreeMap::new(),
+            entries: BTreeMap::new(),
+        };
+        let anchor = reader.select(target)?;
+        let mut next = Some(anchor);
+        let mut lookahead = None;
+        let mut rows = Vec::new();
+        let mut seen = std::collections::BTreeSet::new();
+        let mut next_path = None;
+        let mut examined = 0;
+        while let Some(id) = next.filter(|_| examined < scan && rows.len() < limit) {
+            if !seen.insert(id) {
+                return Err(invalid(
+                    "Project Snapshot page contains a first-parent cycle",
+                ));
+            }
+            let current = match lookahead.take() {
+                Some(row) => row,
+                None => reader.row(id, 1024)?,
+            };
+            next = current.parents.first().copied();
+            if next.is_some_and(|candidate| seen.contains(&candidate)) {
+                return Err(invalid(
+                    "Project Snapshot page contains a first-parent cycle",
+                ));
+            }
+            let reason = if matches!(filter, ProjectHistoryFilter::All) {
+                Some("retained Snapshot")
+            } else {
+                lookahead = next.map(|id| reader.row(id, 1024)).transpose()?;
+                let previous = lookahead
+                    .as_ref()
+                    .map(|row| {
+                        reader
+                            .manifest(row.manifest)
+                            .map(|definition| (row, definition))
+                    })
+                    .transpose()?;
+                history_reason(
+                    filter,
+                    (&current, reader.manifest(current.manifest)?),
+                    previous,
+                    &mut sources,
+                    &mut next_path,
+                )?
+            };
+            examined += 1;
+            if let Some(reason) = reason {
+                rows.push(ProjectHistoryRow {
+                    snapshot: id.to_string(),
+                    previous: next.map(|id| id.to_string()),
+                    content: current.content.to_string(),
+                    reason,
+                });
+            }
+        }
+        Ok(ProjectHistoryPage {
+            anchor: anchor.to_string(),
+            examined,
+            next_anchor: next.map(|id| id.to_string()),
+            rows,
+        })
+    }
+
     pub fn query_snapshot_history(
         &self,
         target: &SnapshotSelector,
@@ -83,45 +179,13 @@ impl Project {
             let before = previous
                 .map(|s| pinned_manifest(&manifests, s))
                 .transpose()?;
-            let found = match filter {
-                ProjectHistoryFilter::All => Some("published Snapshot"),
-                ProjectHistoryFilter::EffectiveContent => (previous
-                    .is_none_or(|p| p.content != snapshot.content))
-                .then_some("effective Project content changed"),
-                ProjectHistoryFilter::Component {
-                    selector,
-                    content_only,
-                } => {
-                    let old = previous
-                        .zip(before)
-                        .and_then(|(s, m)| component(s, m, selector));
-                    let new = component(snapshot, current_manifest, selector);
-                    let changed = if content_only {
-                        old.map(|(loc, _, tree)| (loc, tree))
-                            != new.map(|(loc, _, tree)| (loc, tree))
-                    } else {
-                        old != new
-                    };
-                    changed.then_some(if content_only {
-                        "component mount or tree changed"
-                    } else {
-                        "component mount or exact pin changed"
-                    })
-                }
-                ProjectHistoryFilter::Path(path) => {
-                    let current = match next_path.take() {
-                        Some(value) => value,
-                        None => sources.project(snapshot, current_manifest, path)?,
-                    };
-                    let old = match previous.zip(before) {
-                        Some((s, m)) => sources.project(s, m, path)?,
-                        None => Vec::new(),
-                    };
-                    let changed = current != old;
-                    next_path = Some(old);
-                    changed.then_some("composed immutable path changed")
-                }
-            };
+            let found = history_reason(
+                filter,
+                (snapshot, current_manifest),
+                previous.zip(before),
+                &mut sources,
+                &mut next_path,
+            )?;
             if let Some(reason) = found {
                 total += 1;
                 if rows.len() < limit {
@@ -141,6 +205,51 @@ impl Project {
             rows,
         })
     }
+}
+
+fn history_reason(
+    filter: ProjectHistoryFilter<'_>,
+    (snapshot, manifest): (&Snapshot, &ManifestVersion),
+    previous: Option<(&Snapshot, &ManifestVersion)>,
+    sources: &mut SourceProjection<'_>,
+    next_path: &mut Option<PathValue>,
+) -> io::Result<Option<&'static str>> {
+    Ok(match filter {
+        ProjectHistoryFilter::All => Some("published Snapshot"),
+        ProjectHistoryFilter::EffectiveContent => previous
+            .is_none_or(|(p, _)| p.content != snapshot.content)
+            .then_some("effective Project content changed"),
+        ProjectHistoryFilter::Component {
+            selector,
+            content_only,
+        } => {
+            let old = previous.and_then(|(s, m)| component(s, m, selector));
+            let new = component(snapshot, manifest, selector);
+            let changed = if content_only {
+                old.map(|(loc, _, tree)| (loc, tree)) != new.map(|(loc, _, tree)| (loc, tree))
+            } else {
+                old != new
+            };
+            changed.then_some(if content_only {
+                "component mount or tree changed"
+            } else {
+                "component mount or exact pin changed"
+            })
+        }
+        ProjectHistoryFilter::Path(path) => {
+            let current = match next_path.take() {
+                Some(value) => value,
+                None => sources.project(snapshot, manifest, path)?,
+            };
+            let old = match previous {
+                Some((s, m)) => sources.project(s, m, path)?,
+                None => Vec::new(),
+            };
+            let changed = current != old;
+            *next_path = Some(old);
+            changed.then_some("composed immutable path changed")
+        }
+    })
 }
 
 fn pinned_manifest<'a>(

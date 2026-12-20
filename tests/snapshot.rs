@@ -692,6 +692,34 @@ fn project_history_distinguishes_exact_pins_from_content_and_composed_paths() {
     assert_eq!(paths["history"]["total"], 2);
     assert_eq!(paths["history"]["rows"][0]["snapshot"], three);
     assert_eq!(paths["history"]["rows"][1]["snapshot"], one);
+    let path_page = |anchor: &str| {
+        cli(
+            &dir,
+            &[
+                "project",
+                "snapshot",
+                "history-page",
+                anchor,
+                "--path",
+                "lib/f",
+                "--scan",
+                "1",
+            ],
+        )["history_page"]
+            .clone()
+    };
+    let page = path_page("main");
+    assert_eq!(page["anchor"], three);
+    assert_eq!(page["examined"], 1);
+    assert_eq!(page["rows"][0], paths["history"]["rows"][0]);
+    assert_eq!(page["next_anchor"], two);
+    let empty = path_page(page["next_anchor"].as_str().unwrap());
+    assert_eq!(empty["examined"], 1);
+    assert!(empty["rows"].as_array().unwrap().is_empty());
+    assert_eq!(empty["next_anchor"], one);
+    let end = path_page(empty["next_anchor"].as_str().unwrap());
+    assert_eq!(end["rows"][0], paths["history"]["rows"][1]);
+    assert!(end["next_anchor"].is_null());
 
     let effective = cli(
         &dir,
@@ -2771,4 +2799,103 @@ fn native_verification_checks_every_repeated_pin_against_its_exact_tree() {
         );
     }
     assert_eq!(app.read_branch(&main).unwrap(), Some(second));
+}
+
+#[test]
+fn exact_history_pages_walk_beyond_4096_without_revisiting_a_moving_ref() {
+    use ravel::project_history::ProjectHistoryFilter;
+    let temp = tempfile::tempdir().unwrap();
+    let source = Repository::initialize(&directory(temp.path(), "source")).unwrap();
+    native(&source, b"retained immutable source");
+    let at = directory(temp.path(), "project");
+    let project = Project::initialize(&at, "deep-history").unwrap();
+    add(&project, &source, "app");
+    let branch = "main".parse().unwrap();
+    let initial = project
+        .prepare_snapshot(&branch, None, &BTreeMap::new())
+        .unwrap();
+    let initial = project.resume_snapshot(initial.operation).unwrap();
+    let manifest = project.manifest().unwrap();
+    let mut connection =
+        rusqlite::Connection::open(at.join(".ravel-project/state.sqlite")).unwrap();
+    let tx = connection.transaction().unwrap();
+    // Construct stored immutable rows with the production assembler and exact
+    // live pins. One transaction keeps fixture setup from measuring fsync.
+    let binary = |id: ObjectId| {
+        let text = id.to_string();
+        (0..64)
+            .step_by(2)
+            .map(|index| u8::from_str_radix(&text[index..index + 2], 16).unwrap())
+            .collect::<Vec<_>>()
+    };
+    let mut chronological = vec![initial.id];
+    let mut parent = initial.id;
+    for _ in 0..4202 {
+        let next = ravel::snapshot_identity::Snapshot::assemble(
+            &manifest,
+            vec![parent],
+            initial.pins.clone(),
+        )
+        .unwrap();
+        tx.execute("INSERT INTO snapshots(id,manifest,parent,content,pin_count,operation) VALUES(?1,?2,?3,?4,?5,?6)",
+            rusqlite::params![binary(next.id), binary(next.manifest), binary(parent), binary(next.content), next.pins.len(), uuid::Uuid::new_v4().to_string()]).unwrap();
+        for pin in &next.pins {
+            tx.execute(
+                "INSERT INTO snapshot_pins VALUES(?1,?2,?3,?4,?5)",
+                rusqlite::params![
+                    binary(next.id),
+                    pin.component.to_string(),
+                    pin.repository.to_string(),
+                    binary(pin.commit),
+                    binary(pin.tree)
+                ],
+            )
+            .unwrap();
+        }
+        chronological.push(next.id);
+        parent = next.id;
+    }
+    tx.execute(
+        "UPDATE snapshot_refs SET id=?1 WHERE name='main'",
+        [binary(parent)],
+    )
+    .unwrap();
+    tx.commit().unwrap();
+    let main = "main".parse().unwrap();
+    let legacy = project
+        .query_snapshot_history(&main, None, ProjectHistoryFilter::All, 50)
+        .unwrap_err();
+    assert!(legacy.to_string().contains("4096"));
+    let first = project
+        .query_snapshot_history_page(&main, ProjectHistoryFilter::All, 97, 111)
+        .unwrap();
+    assert_eq!(first.anchor, parent.to_string());
+    assert_eq!(first.examined, 97);
+    let mut next = first.next_anchor;
+    let mut seen: Vec<_> = first.rows.into_iter().map(|row| row.snapshot).collect();
+
+    // An independently updated branch name cannot make the fixed continuation
+    // revisit new rows, skip old rows or change the queried histories.
+    connection
+        .execute(
+            "UPDATE snapshot_refs SET id=?1 WHERE name='main'",
+            [binary(initial.id)],
+        )
+        .unwrap();
+    while let Some(id) = next {
+        let page = project
+            .query_snapshot_history_page(&id.parse().unwrap(), ProjectHistoryFilter::All, 101, 101)
+            .unwrap();
+        assert_eq!(page.anchor, id);
+        assert_eq!(page.rows.len(), page.examined);
+        seen.extend(page.rows.into_iter().map(|row| row.snapshot));
+        next = page.next_anchor;
+    }
+    let expected: Vec<_> = chronological
+        .into_iter()
+        .rev()
+        .map(|id| id.to_string())
+        .collect();
+    assert_eq!(seen, expected);
+    assert_eq!(project.snapshot_ref(&branch).unwrap(), Some(initial.id));
 }

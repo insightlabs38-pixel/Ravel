@@ -120,3 +120,18 @@ Repeat using the existing `project-history-interval-holdout.py` and
 `project-pin-verification-holdout.py` drivers. Exact base `3d77288` binary:
 `60b5ad321b60e975f5ae53764790da218f0ddcd0c25b3df8d79bf88698b03b6d`;
 trial `f6c8ff590f63ea8ef40a22f3ffcee27f94e024d89698a15512d5d23cb3cb8d36`.
+
+### Walk large first-parent histories in pages
+
+`project snapshot history-page [REF_OR_ID] [--path PATH | --component
+NAME] [--content] [--limit 50] [--scan 512]` checks only a bounded
+window of exact Snapshot ancestry. Use each non-null `next_anchor` as the
+next positional argument, repeating the filter. The next anchor is a
+retained immutable Snapshot ID, never an offset into a moving branch.
+An empty filtered page can still have a continuation. This mode does not
+claim a total count or scan the complete ancestry upfront.
+
+A 4,203-Snapshot fixture crossed the former 4,096-Snapshot full-query cap,
+reconstructing every ordered result after the branch moved. A separate
+two-component fixture verified identical path-change rows across a
+component removal, including an empty filtered intermediate page.
