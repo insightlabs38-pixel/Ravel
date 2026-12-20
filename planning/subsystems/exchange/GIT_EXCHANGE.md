@@ -921,3 +921,28 @@ both original Git repositories and a third native owner offline. The
 exact pin and bytes matched after retrying a corrupt donor; the budget
 one byte short refused. Both reverse Git exports passed strict fsck
 after the donor was moved offline.
+
+### Change one independent Gitlink pin natively
+
+```sh
+ravel branch review --from @
+ravel git repin-link components/vendor/qoi --branch review \
+  --expect-native OLD_NATIVE_COMMIT --expect-link OLD_GIT_COMMIT \
+  --donor APPROVED_LOCAL_GIT --commit EXACT_NEW_GIT_COMMIT \
+  -m "Update the QOI pin" --author-name NAME --author-email EMAIL
+```
+
+This creates a native Commit changing only an existing typed Gitlink.
+The inactive branch and previous link must match the exact expectations;
+the donor must contain the exact new Commit in the same object format.
+No donor ref, worktree, staged entry, or active native branch is changed.
+This checks the donor Commit's identity, not its trust, ancestry or
+complete source availability. For bytes, use explicit bound
+`git materialize branch:review`; no submodule is fetched automatically.
+Same-format reverse export restores the resulting mode-160000 Gitlink
+and unchanged parent, even with the donor offline.
+
+[Real QOI holdout](../../../scripts/git-native-repin-holdout.sh) checked
+the exact header from the new QOI pin and strict offline Git fsck.
+Native CLI tests covered SHA-1 and SHA-256, stale pins, an object of the
+wrong kind, an ordinary file, and dirty/staged native work.

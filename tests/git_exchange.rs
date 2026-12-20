@@ -4463,3 +4463,184 @@ fn materializes_nested_gitlink_pins_with_only_explicit_offline_donors() {
         assert!(!target.join(".git").exists() && !target.join(".ravel").exists());
     }
 }
+
+#[test]
+fn native_gitlink_repin_advances_only_one_inactive_ref_and_roundtrips_both_formats() {
+    if !external_git() {
+        eprintln!("Git executable unavailable: native Gitlink repinning not exercised.");
+        return;
+    }
+    for algorithm in ["sha1", "sha256"] {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        let donor = source_with_algorithm(home, "donor", algorithm);
+        let old_git = git(&donor, &["rev-parse", "HEAD"]);
+        fs::write(
+            donor.join("nested/core"),
+            b"replacement committed donor bytes",
+        )
+        .unwrap();
+        git(&donor, &["add", "nested/core"]);
+        git(&donor, &["commit", "-m", "advance exact donor input"]);
+        let new_git = git(&donor, &["rev-parse", "HEAD"]);
+        let donor_blob = git(&donor, &["rev-parse", "HEAD:nested/core"]);
+        git(
+            &donor,
+            &["commit", "--allow-empty", "-m", "isolated later donor tip"],
+        );
+        fs::write(donor.join("nested/core"), b"dirty donor").unwrap();
+
+        let origin = source_with_algorithm(home, "parent", algorithm);
+        git(
+            &origin,
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("160000,{old_git},inside/link"),
+            ],
+        );
+        git(&origin, &["commit", "-m", "frozen independent Gitlink"]);
+        let old_parent = git(&origin, &["rev-parse", "HEAD"]);
+        let native = home.join("native");
+        cli(
+            home,
+            &[
+                "git",
+                "import",
+                origin.to_str().unwrap(),
+                "--preserve-gitlinks",
+                "--into",
+                native.to_str().unwrap(),
+            ],
+        );
+        fs::rename(&origin, home.join("offline-origin")).unwrap();
+        let repo = Repository::open(&native).unwrap();
+        let main = "main".parse().unwrap();
+        let work = "review".parse().unwrap();
+        let start = repo.read_branch(&main).unwrap().unwrap();
+        repo.compare_and_set_branch(&work, None, start).unwrap();
+        fs::write(native.join("only-local"), b"staged bytes").unwrap();
+        repo.stage_files(vec!["only-local".parse().unwrap()])
+            .unwrap();
+        fs::write(native.join("only-local"), b"later dirty bytes").unwrap();
+        let stage = repo.staged_entries().unwrap();
+        let start_name = start.to_string();
+        let attempt = |path: &str, branch: &str, expected: &str, new: &str, success: bool| {
+            let response = Command::new(env!("CARGO_BIN_EXE_ravel"))
+                .arg("--json")
+                .arg("--at")
+                .arg(&native)
+                .args([
+                    "git",
+                    "repin-link",
+                    path,
+                    "--branch",
+                    branch,
+                    "--expect-native",
+                    &start_name,
+                    "--expect-link",
+                    expected,
+                    "--donor",
+                    donor.to_str().unwrap(),
+                    "--commit",
+                    new,
+                    "--message",
+                    "Review dependency update",
+                    "--author-name",
+                    "Fixture",
+                    "--author-email",
+                    "fixture@example.test",
+                ])
+                .output()
+                .unwrap();
+            assert_eq!(
+                response.status.success(),
+                success,
+                "{}",
+                String::from_utf8_lossy(&response.stderr)
+            );
+            if success {
+                serde_json::from_slice(&response.stdout).unwrap()
+            } else {
+                serde_json::Value::Null
+            }
+        };
+        attempt("inside/link", "main", &old_git, &new_git, false);
+        attempt("inside/link", "review", &new_git, &new_git, false);
+        attempt("inside/link", "review", &old_git, &donor_blob, false);
+        attempt("blob", "review", &old_git, &new_git, false);
+        assert_eq!(repo.read_branch(&work).unwrap(), Some(start));
+        let checked = attempt("inside/link", "review", &old_git, &new_git, true);
+        let row = &checked["gitlink_update"];
+        assert_eq!(row["algorithm"], algorithm);
+        assert_eq!(row["previous_git"], old_git);
+        assert_eq!(row["next_git"], new_git);
+        assert_eq!(row["previous_native"], start_name);
+        let changed = repo.read_branch(&work).unwrap().unwrap();
+        assert_eq!(row["native_commit"], changed.to_string());
+        assert_eq!(repo.read_branch(&main).unwrap(), Some(start));
+        assert_eq!(repo.current_branch().unwrap(), main);
+        assert_eq!(repo.staged_entries().unwrap(), stage);
+        assert_eq!(
+            fs::read(native.join("only-local")).unwrap(),
+            b"later dirty bytes"
+        );
+        assert!(!native.join("inside/link").exists());
+        attempt("inside/link", "review", &old_git, &new_git, false);
+        let projected = home.join("exact-new-tree");
+        cli(
+            &native,
+            &[
+                "git",
+                "materialize",
+                "branch:review",
+                "--bind",
+                &format!("inside/link={}", donor.display()),
+                "--into",
+                projected.to_str().unwrap(),
+            ],
+        );
+        assert_eq!(
+            fs::read(projected.join("inside/link/nested/core")).unwrap(),
+            b"replacement committed donor bytes"
+        );
+        fs::rename(&donor, home.join("offline-donor")).unwrap();
+        cli(&native, &["verify", "--deep"]);
+        let export = home.join("reverse-git");
+        cli(
+            &native,
+            &[
+                "git",
+                "export",
+                "--algorithm",
+                algorithm,
+                "--into",
+                export.to_str().unwrap(),
+            ],
+        );
+        assert_eq!(git(&export, &["rev-parse", "refs/heads/main"]), old_parent);
+        assert_eq!(
+            git(&export, &["rev-parse", "refs/heads/review^"]),
+            old_parent
+        );
+        assert!(
+            git(&export, &["ls-tree", "refs/heads/review", "inside/link"])
+                .contains(&format!("160000 commit {new_git}"))
+        );
+        assert_eq!(
+            git(
+                &export,
+                &[
+                    "diff-tree",
+                    "--no-commit-id",
+                    "--name-only",
+                    "-r",
+                    "refs/heads/review"
+                ]
+            ),
+            "inside/link"
+        );
+        git(&export, &["fsck", "--full", "--strict"]);
+    }
+}

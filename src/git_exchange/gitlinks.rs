@@ -144,3 +144,122 @@ pub(crate) fn translate_bound_tree(
     *remaining_large = large_left;
     Ok(native)
 }
+
+/// A single explicit submodule pointer edit, not a donor checkout or import.
+pub struct GitlinkUpdateRequest<'a> {
+    pub path: &'a crate::path::RepoPath,
+    pub branch: &'a BranchName,
+    pub expect_native: ObjectId,
+    pub expect_link: &'a str,
+    pub donor: &'a Path,
+    pub git_commit: &'a str,
+    pub author: crate::format::Identity,
+    pub message: Vec<u8>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct GitlinkUpdate {
+    pub branch: String,
+    pub path: String,
+    pub previous_native: String,
+    pub native_commit: String,
+    pub previous_git: String,
+    pub next_git: String,
+    pub algorithm: &'static str,
+}
+
+pub fn repin_gitlink(
+    repo: &Repository,
+    request: GitlinkUpdateRequest<'_>,
+) -> io::Result<GitlinkUpdate> {
+    use crate::{
+        format::{Commit, MetadataObject},
+        refs::RefUpdate,
+    };
+    if request.author.name.is_empty()
+        || request.author.email.is_empty()
+        || request.message.is_empty()
+    {
+        return Err(invalid(
+            "Gitlink update requires author name, author email and a message",
+        ));
+    }
+    let changed = || {
+        io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "inactive branch or exact Gitlink pin changed",
+        )
+    };
+    if repo.current_branch()? == *request.branch
+        || repo.read_branch(request.branch)? != Some(request.expect_native)
+    {
+        return Err(changed());
+    }
+    let prior = crate::history::load_commit(repo, request.expect_native)?;
+    let Some((Mode::Gitlink, pointer)) =
+        crate::restore::tree_entry(repo, prior.root, request.path)?
+    else {
+        return Err(invalid(
+            "Gitlink update requires an existing typed submodule pin",
+        ));
+    };
+    let old = read_gitlink(repo, pointer)?;
+    if old.to_string() != request.expect_link {
+        return Err(changed());
+    }
+    let new = GitId::from_hex(request.git_commit.as_bytes()).map_err(git_err)?;
+    if new.kind() != old.kind()
+        || new.is_null()
+        || new.to_string() != request.git_commit
+        || new == old
+    {
+        return Err(invalid(
+            "new Gitlink must be a different exact Commit ID in the same algorithm",
+        ));
+    }
+    let donor = open_local(request.donor)?;
+    if donor.object_hash() != new.kind() {
+        return Err(invalid(
+            "Gitlink algorithm does not match its approved donor",
+        ));
+    }
+    let object = read_git_object(&donor, new, GitKind::Commit)?;
+    object
+        .try_into_commit()
+        .map_err(git_err)?
+        .decode()
+        .map_err(git_err)?;
+    let bytes = new.as_slice();
+    let child = repo.pool().put_blob(bytes, bytes.len() as u64)?;
+    let tree = repo.edit_tree(
+        Some(prior.root),
+        vec![crate::index::StagedEntry {
+            path: request.path.clone(),
+            mode: Mode::Gitlink,
+            id: child,
+        }],
+        Vec::new(),
+    )?;
+    let commit = repo.pool().put_metadata(&MetadataObject::Commit(Commit {
+        root: tree,
+        parents: vec![request.expect_native],
+        author: request.author.clone(),
+        committer: request.author,
+        message: request.message,
+        git_witness: None,
+    }))?;
+    if repo.advance_inactive_branch(request.branch, request.expect_native, commit)?
+        != RefUpdate::Applied
+    {
+        return Err(changed());
+    }
+    Ok(GitlinkUpdate {
+        branch: request.branch.as_str().to_owned(),
+        path: request.path.as_str().to_owned(),
+        previous_native: request.expect_native.to_string(),
+        native_commit: commit.to_string(),
+        previous_git: old.to_string(),
+        next_git: new.to_string(),
+        algorithm: GitAlgorithm::from_hash(new.kind())?.name(),
+    })
+}

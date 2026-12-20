@@ -130,6 +130,16 @@ impl Repository {
         self.compare_and_set_branch_checked(branch, None, proposed, None, true)
     }
 
+    /// Advance a native inactive branch without invoking worktree/index updates.
+    pub(crate) fn advance_inactive_branch(
+        &self,
+        branch: &BranchName,
+        expected: ObjectId,
+        proposed: ObjectId,
+    ) -> io::Result<RefUpdate> {
+        self.compare_and_set_branch_checked(branch, Some(expected), proposed, None, true)
+    }
+
     fn compare_and_set_branch_checked(
         &self,
         branch: &BranchName,
@@ -170,7 +180,7 @@ impl Repository {
         if require_inactive && crate::workspace::active_branch(&txn)? == *branch {
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
-                "destination became the active branch before fetch publication",
+                "destination became the active branch before inactive ref publication",
             ));
         }
         let current = read_branch(&txn, branch)?;

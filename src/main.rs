@@ -452,6 +452,30 @@ enum GitCommand {
         #[arg(default_value = "@")]
         revision: ravel::selector::Revision,
     },
+    /// Commit one exact Gitlink update on an inactive native branch.
+    RepinLink {
+        path: ravel::path::RepoPath,
+        #[arg(long)]
+        branch: ravel::refs::BranchName,
+        /// Only update this exact current native Commit.
+        #[arg(long)]
+        expect_native: ravel::object::ObjectId,
+        /// The currently recorded exact Git Commit ID.
+        #[arg(long)]
+        expect_link: String,
+        /// An independently approved local Git repository containing the new commit.
+        #[arg(long)]
+        donor: PathBuf,
+        /// The exact new Git Commit to record, never a ref or symbolic name.
+        #[arg(long = "commit")]
+        git_commit: String,
+        #[arg(short, long)]
+        message: String,
+        #[arg(long)]
+        author_name: Option<String>,
+        #[arg(long)]
+        author_email: Option<String>,
+    },
     /// Export one native tree with every Gitlink bound to an explicit local donor.
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     Materialize {
@@ -1965,6 +1989,40 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
                 "{}",
                 serde_json::to_string_pretty(&manifest).map_err(io::Error::other)?
             )
+        }
+        GitCommand::RepinLink {
+            path,
+            branch,
+            expect_native,
+            expect_link,
+            donor,
+            git_commit,
+            message,
+            author_name,
+            author_email,
+        } => {
+            let receipt = git_exchange::repin_gitlink(
+                &repository_at(cli)?,
+                git_exchange::GitlinkUpdateRequest {
+                    path,
+                    branch,
+                    expect_native: *expect_native,
+                    expect_link,
+                    donor,
+                    git_commit,
+                    author: identity(author_name.as_deref(), author_email.as_deref())?,
+                    message: message.as_bytes().to_vec(),
+                },
+            )?;
+            if cli.json {
+                writeln!(out, "{}", json!({"schema":1,"gitlink_update":receipt}))
+            } else {
+                writeln!(
+                    out,
+                    "{}: {} -> {} in {}",
+                    receipt.path, receipt.previous_git, receipt.next_git, receipt.native_commit
+                )
+            }
         }
         GitCommand::Gitlinks { revision } => {
             let (commit, pins) = git_exchange::gitlink_pins(&repository_at(cli)?, revision)?;

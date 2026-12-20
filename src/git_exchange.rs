@@ -366,7 +366,10 @@ pub fn import_with_large_blob_budget(
 }
 
 mod gitlinks;
-pub use gitlinks::{GitlinkPin, gitlink_pins, import_preserving_gitlinks};
+pub use gitlinks::{
+    GitlinkPin, GitlinkUpdate, GitlinkUpdateRequest, gitlink_pins, import_preserving_gitlinks,
+    repin_gitlink,
+};
 pub(crate) use gitlinks::{
     read_gitlink, read_pool_gitlink, translate_bound_tree, verify_gitlink_blob,
 };
