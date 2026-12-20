@@ -38,6 +38,7 @@ on:
       - 'src/worktree_ignore.rs'
       - 'src/status.rs'
       - 'src/diff.rs'
+      - 'src/graph.rs'
       - 'tests/diff.rs'
       - 'tests/status.rs'
       - 'tests/index.rs'

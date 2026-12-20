@@ -1,7 +1,7 @@
 //! Bounded commit-DAG queries. Parent order is semantic; timestamps never
 //! determine ancestry or which common ancestor is best.
 use crate::{
-    format::Commit,
+    format::{Commit, Kind, MetadataObject},
     history::load_commit,
     object::ObjectId,
     path::RepoPath,
@@ -248,13 +248,27 @@ fn reachable(
 ) -> io::Result<HashSet<ObjectId>> {
     let mut pending = vec![start];
     let mut reached = HashSet::from([start]);
+    // Each native history still verifies its own Commit bytes. Only its
+    // bounded codec context, not verification success, is reused here.
+    let mut decoder = crate::pool::MetadataWalkDecoder::default();
     while let Some(id) = pending.pop() {
         let capacity = graph.len() < WALK_NODES;
         if let std::collections::hash_map::Entry::Vacant(entry) = graph.entry(id) {
             if !capacity {
                 return Err(limit_exceeded("ancestry exceeds commit budget"));
             }
-            let parents = load_commit(repo, id)?.parents;
+            let parents = match repo
+                .pool()
+                .get_walk_metadata(id, Kind::Commit, &mut decoder)?
+            {
+                MetadataObject::Commit(commit) => commit.parents,
+                _ => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "expected a Commit object",
+                    ));
+                }
+            };
             *edges += parents.len();
             if *edges > WALK_EDGES {
                 return Err(limit_exceeded("ancestry exceeds edge budget"));
