@@ -9,6 +9,8 @@ on:
       - 'src/host_parallel.rs'
       - 'src/isolated_tasks.rs'
       - 'src/project_bisect.rs'
+      - 'src/project_bisect/**'
+      - 'tests/project_bisect_composition.rs'
       - 'src/project_watch.rs'
       - 'src/project_session.rs'
       - 'src/oci_cache.rs'
@@ -52,6 +54,7 @@ jobs:
       - run: rustup toolchain install 1.85.1 --profile minimal
       - run: docker pull "$RAVEL_OCI_TEST_IMAGE"
       - run: cargo +1.85.1 test --locked --features signing --test oci_runtime -- --ignored
+      - run: cargo +1.85.1 test --locked --test project_bisect_composition -- --ignored
       - run: docker compose version
       - run: cargo +1.85.1 test --locked --test dev_environment -- --ignored
       - run: >-

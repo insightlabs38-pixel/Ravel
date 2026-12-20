@@ -14,6 +14,11 @@ use std::{
 };
 use uuid::Uuid;
 
+#[cfg(unix)]
+mod composition;
+#[cfg(unix)]
+pub use composition::{CompositionExperiment, CompositionReport};
+
 pub use crate::project_manifest_delta::{
     ManifestComponentDelta as BisectComponentChange, ManifestDelta as BisectManifestChange,
 };
@@ -614,13 +619,23 @@ fn classify(
     docker: bool,
     observation: &mut BisectObservation,
 ) {
+    if !run.full_coverage {
+        observation.inconclusive.push(id);
+    } else {
+        classify_fresh(run, task, id, docker, observation);
+    }
+}
+
+fn classify_fresh(
+    run: &crate::run_store::RunReceipt,
+    task: &str,
+    id: Uuid,
+    docker: bool,
+    observation: &mut BisectObservation,
+) {
     let mut matching = run.attempts.iter().filter(|a| a.task == task);
     let attempt = matching.next();
-    if !run.full_coverage
-        || run.cache_of.is_some()
-        || !run.task_replays.is_empty()
-        || matching.next().is_some()
-    {
+    if run.cache_of.is_some() || !run.task_replays.is_empty() || matching.next().is_some() {
         observation.inconclusive.push(id);
     } else if attempt.is_some_and(|a| a.state == "succeeded") && run.state == "succeeded" {
         observation.passed.push(id);

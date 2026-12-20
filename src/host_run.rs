@@ -154,6 +154,21 @@ impl RunStore {
         )
     }
 
+    pub(crate) fn run_composition(
+        &self,
+        plan: &PipelinePlan,
+        materialize: impl FnOnce(&Path) -> io::Result<()>,
+    ) -> io::Result<RunReceipt> {
+        self.run_tasks(
+            plan,
+            RunScope::Composition(plan.history),
+            None,
+            None,
+            None,
+            materialize,
+        )
+    }
+
     pub(crate) fn run_watched(
         &self,
         plan: &PipelinePlan,

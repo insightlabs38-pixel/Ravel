@@ -1,0 +1,214 @@
+#![cfg(unix)]
+use ravel::{
+    format::Identity,
+    object::ObjectId,
+    project::{ComponentSpec, Project},
+    repository::Repository,
+    run_store::RunStore,
+    selector::Revision,
+    snapshots::SnapshotSelector,
+};
+use std::{collections::BTreeMap, fs, process::Command};
+
+#[test]
+fn exact_composition_probes_isolate_an_interaction_without_publishing_anything() {
+    composition_fixture(None);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires real Docker and the preloaded pinned fixture image"]
+fn docker_composition_probes_retain_failure_evidence_without_publishing() {
+    composition_fixture(Some(
+        std::env::var("RAVEL_OCI_TEST_IMAGE").expect("preload pinned image"),
+    ));
+}
+
+fn composition_fixture(image: Option<String>) {
+    let provider = if image.is_some() {
+        "docker"
+    } else {
+        "trusted-host"
+    };
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path().join("project");
+    fs::create_dir(&root).unwrap();
+    let project = Project::initialize(&root, "interaction").unwrap();
+    let main = "main".parse().unwrap();
+    let mut components = Vec::new();
+    for name in ["app", "dep", "noise"] {
+        let path = d.path().join(name);
+        fs::create_dir(&path).unwrap();
+        let repo = Repository::initialize(&path).unwrap();
+        fs::write(path.join("pin"), b"0").unwrap();
+        let mut stage = vec!["pin".parse().unwrap()];
+        if name == "app" {
+            let mut pipeline = String::from(
+                r#"schema=1
+name='interaction'
+[[tasks]]
+name='check'
+argv=['/bin/sh','-c','test "$(cat app/pin)$(cat dep/pin)" != 11']
+"#,
+            );
+            if let Some(image) = &image {
+                pipeline.push_str(&format!("image='{image}'\n"));
+            }
+            fs::write(path.join("pipeline.toml"), pipeline).unwrap();
+            stage.push("pipeline.toml".parse().unwrap());
+        }
+        repo.stage_files(stage).unwrap();
+        repo.commit_staged(&main, identity(), b"initial".to_vec())
+            .unwrap();
+        project
+            .add_component(
+                &repo,
+                ComponentSpec {
+                    name: name.into(),
+                    mount: name.into(),
+                    role: "source".into(),
+                    requires: Vec::new(),
+                },
+            )
+            .unwrap();
+        components.push((name, path, repo));
+    }
+    let create = |base, pins| {
+        let change = project.prepare_snapshot(&main, base, &pins).unwrap();
+        project.resume_snapshot(change.operation).unwrap().id
+    };
+    let good = create(None, BTreeMap::new());
+    let mut new_pins = BTreeMap::new();
+    for (name, root, repo) in &components {
+        fs::write(root.join("pin"), b"1").unwrap();
+        repo.stage_files(vec!["pin".parse().unwrap()]).unwrap();
+        let commit = repo
+            .commit_staged(&main, identity(), b"update".to_vec())
+            .unwrap();
+        new_pins.insert((*name).into(), Revision::Commit(commit));
+    }
+    let bad = create(Some(good), new_pins);
+    let store = RunStore::open(&root.join(".ravel-project"), true).unwrap();
+    let anchor = |snapshot| {
+        let selector = SnapshotSelector::Id(snapshot);
+        let plan = project
+            .pipeline_plan(&selector, "app", &"pipeline.toml".parse().unwrap())
+            .unwrap();
+        let materialize =
+            |into: &std::path::Path| project.materialize_snapshot(&selector, into).map(|_| ());
+        if image.is_some() {
+            store.run_local_docker(&plan, materialize).unwrap()
+        } else {
+            store.run_trusted_host(&plan, materialize).unwrap()
+        }
+    };
+    let pass = anchor(good);
+    let fail = anchor(bad);
+    assert_eq!(
+        (pass.state.as_str(), fail.state.as_str()),
+        ("succeeded", "failed")
+    );
+    assert!(pass.full_coverage && fail.full_coverage);
+    fs::write(components[0].1.join("pin"), b"dirty, uncommitted").unwrap();
+    let call = |into: &std::path::Path, budget: &str| {
+        Command::new(env!("CARGO_BIN_EXE_ravel"))
+            .arg("--at")
+            .arg(&root)
+            .args([
+                "--json",
+                "project",
+                "bisect-composition",
+                "--good",
+                &good.to_string(),
+                "--bad",
+                &bad.to_string(),
+                "--task",
+                "check",
+                "--run",
+                &pass.id.to_string(),
+                "--run",
+                &fail.id.to_string(),
+                "--pipeline",
+                "pipeline.toml",
+                "--component",
+                "app",
+                "--provider",
+                provider,
+                "--budget",
+                budget,
+                "--into",
+            ])
+            .arg(into)
+            .output()
+            .unwrap()
+    };
+    assert!(!call(&root.join("existing-project"), "12").status.success());
+    assert!(!root.join("existing-project").exists());
+    let ledger = d.path().join("experiment");
+    let result = call(&ledger, "12");
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let answer: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    let report = &answer["composition"];
+    assert_eq!(report["fully_observed"], true);
+    assert_eq!(report["non_monotone"], false);
+    assert_eq!(report["unstable"], false);
+    let minimal = &report["minimal_observed_failures"][0];
+    let members: std::collections::BTreeSet<_> = minimal
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m.as_str().unwrap())
+        .collect();
+    assert_eq!(members, ["app", "dep"].into_iter().collect());
+    assert_eq!(
+        report["minimal_observed_failures"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(report["observations"].as_array().unwrap().len(), 8);
+    let probe = RunStore::open_read_only(&ledger).unwrap();
+    let records = probe.recent(20).unwrap();
+    assert_eq!(records.len(), 12);
+    for run in records {
+        assert!(!run.full_coverage);
+        let synthetic: ObjectId = run.history.parse().unwrap();
+        assert!(project.snapshot(synthetic).unwrap().is_none());
+        assert_eq!(run.impact.unwrap()["composition_experiment"], run.history);
+    }
+    assert!(ledger.join("PLAN.json").is_file());
+    assert!(ledger.join("REPORT.json").is_file());
+    assert!(!call(&ledger, "12").status.success());
+    assert_eq!(project.snapshot_ref(&main).unwrap(), Some(bad));
+    assert_eq!(store.recent(20).unwrap().len(), 2);
+    assert_eq!(
+        fs::read(components[0].1.join("pin")).unwrap(),
+        b"dirty, uncommitted"
+    );
+    let bounded = call(&d.path().join("limited"), "1");
+    assert!(
+        bounded.status.success(),
+        "{}",
+        String::from_utf8_lossy(&bounded.stderr)
+    );
+    let response: serde_json::Value = serde_json::from_slice(&bounded.stdout).unwrap();
+    assert_eq!(response["composition"]["fully_observed"], false);
+    assert_eq!(
+        response["composition"]["minimal_observed_failures"],
+        serde_json::json!([])
+    );
+}
+
+fn identity() -> Identity {
+    Identity {
+        name: b"Fixture".to_vec(),
+        email: b"fixture@example.test".to_vec(),
+        seconds: 1,
+        offset_minutes: 0,
+    }
+}

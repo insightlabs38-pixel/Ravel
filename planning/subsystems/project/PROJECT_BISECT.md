@@ -135,3 +135,42 @@ used identical repository pins and pipeline bytes. Moving a dependency
 from `support` to `support-v2` caused the exact test failure; the report
 named that move even after the live unpublished manifest changed again.
 Reproduce with `python3 scripts/project-bisect-manifest-dogfood.py RAVEL SCRATCH --expect-manifest-change`.
+
+## Controlled pin combinations
+
+After finding one exact passing and failing boundary, use
+`ravel project bisect-composition --good GOOD --bad BAD --run GOOD_RUN
+--run BAD_RUN --task TASK --pipeline pipeline.toml --component APP
+--provider trusted-host --into NEW_EXPERIMENT`. Both endpoints must have the
+same exact Project manifest and unchanged pinned pipeline configuration.
+This is a separate execution command and requires explicit authorization
+for the same provider as the anchors. Linux/macOS native execution or
+digest-pinned Docker follows the ordinary provider's support boundary.
+
+Selectively substitute the changed component trees while holding everything
+else fixed. For 2–4 changed components, Ravel tries the proper subsets in
+increasing size within the fresh-Run budget. Every synthetic combination
+has a domain-separated identity and explicit coverage scope, and its Runs
+and artifacts stay in a separate ledger. No result can validate protected
+publication. The Project, component refs, staging, and worktrees do not move.
+The plan is saved before probing; an interruption can leave the plan and
+recorded Runs without a complete report.
+
+The default repeats each tested combination twice. A reported minimal
+observed failure has repeatable failure and every proper subset was observed
+passing; missing, insufficient, and inconsistent results remain distinct.
+A failing subset and passing superset is reported as non-monotone, not
+simplified into a single culprit. Results apply to the exact pinned inputs
+and prescribed task, not every environment or causal explanation.
+
+[Delta debugging](https://www.st.cs.uni-saarland.de/publications/details/zeller-tse-2002/)
+motivates controlled tests between passing and failing bounds. Here the test
+space is the small lattice of native Project component pins, not an
+assumption that failures increase monotonically.
+
+Run `bash scripts/project-composition-holdout.sh PATH_TO_RAVEL` with a local C
+compiler. Two independent edits, a lower admission limit and higher demand,
+pass individually but fail together. A third telemetry edit is independent.
+All six proper combinations ran twice, the sole observed minimal failure
+was the two interacting pins, and the Project retained its published head
+and its two original validation records.

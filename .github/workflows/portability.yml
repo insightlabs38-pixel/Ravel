@@ -34,6 +34,8 @@ on:
       - 'src/project_writable_workspace/**'
       - 'src/snapshots.rs'
       - 'src/project_bisect.rs'
+      - 'src/project_bisect/**'
+      - 'tests/project_bisect_composition.rs'
       - 'src/signing/output_capsule.rs'
       - 'src/checkout.rs'
       - 'src/index.rs'

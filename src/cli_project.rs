@@ -89,6 +89,32 @@ pub(super) enum ProjectCommand {
         #[arg(long, requires = "probe", value_parser = clap::value_parser!(u8).range(1..=12))]
         probe_budget: Option<u8>,
     },
+    /// Test controlled combinations of published component pins in an independent ledger.
+    #[cfg(unix)]
+    BisectComposition {
+        #[arg(long)]
+        good: ravel::snapshots::SnapshotSelector,
+        #[arg(long)]
+        bad: ravel::snapshots::SnapshotSelector,
+        #[arg(long)]
+        task: String,
+        #[arg(long = "run", required = true)]
+        runs: Vec<uuid::Uuid>,
+        #[arg(long)]
+        pipeline: ravel::path::RepoPath,
+        #[arg(long)]
+        component: String,
+        /// Explicitly run the pinned pipeline using the same provider as the accepted anchors.
+        #[arg(long, value_enum)]
+        provider: ProbeProvider,
+        #[arg(long, default_value_t = 12, value_parser = clap::value_parser!(u8).range(1..=32))]
+        budget: u8,
+        #[arg(long, default_value_t = 2, value_parser = clap::value_parser!(u8).range(1..=2))]
+        repeats: u8,
+        /// New independent directory for the plan, report, and all experimental Runs.
+        #[arg(long)]
+        into: PathBuf,
+    },
     /// Verify one published Snapshot ancestry, its bindings and exact native retention.
     Doctor {
         snapshot: Option<ravel::snapshots::SnapshotSelector>,
@@ -501,6 +527,58 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
         | ProjectCommand::RestoreRefs { .. }
         | ProjectCommand::VerifyBundleRefs { .. }
         | ProjectCommand::VerifyBundle { .. } => Err(invalid("expected an existing Project")),
+        #[cfg(unix)]
+        ProjectCommand::BisectComposition {
+            good,
+            bad,
+            task,
+            runs,
+            pipeline,
+            component,
+            provider,
+            budget,
+            repeats,
+            into,
+        } => {
+            let report =
+                project.bisect_composition(ravel::project_bisect::CompositionExperiment {
+                    good,
+                    bad,
+                    task,
+                    anchors: runs,
+                    path: pipeline,
+                    component,
+                    provider: (*provider).into(),
+                    budget: *budget,
+                    repeats: *repeats,
+                    into,
+                })?;
+            if cli.json {
+                writeln!(out, "{}", json!({"schema":1,"composition":report}))
+            } else {
+                writeln!(
+                    out,
+                    "Pinned task {}: {} compositions; complete {}, non-monotone {}, unstable {}.",
+                    report.task,
+                    report.observations.len(),
+                    report.fully_observed,
+                    report.non_monotone,
+                    report.unstable
+                )?;
+                for failure in report.minimal_observed_failures {
+                    writeln!(
+                        out,
+                        "Observed minimal failing combination: {}",
+                        failure.join(", ")
+                    )?;
+                }
+                writeln!(
+                    out,
+                    "Experimental evidence: {} (no published refs changed).",
+                    into.display()
+                )
+            }
+        }
         ProjectCommand::Bisect {
             good,
             bad,

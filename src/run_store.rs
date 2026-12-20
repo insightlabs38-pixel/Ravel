@@ -24,6 +24,7 @@ pub(crate) enum RunScope<'a> {
     Full,
     Focused(&'a Impact, &'a [CompilerObservation]),
     Projected(ObjectId),
+    Composition(ObjectId),
 }
 
 pub(crate) fn projected_scope(id: ObjectId) -> serde_json::Value {
@@ -310,6 +311,9 @@ impl RunStore {
                 )
             }
             RunScope::Projected(id) => Some(projected_scope(id).to_string()),
+            RunScope::Composition(id) => {
+                Some(serde_json::json!({"composition_experiment":id.to_string()}).to_string())
+            }
         };
         if let Some(prior) = retry_of {
             if impact.is_some() {
@@ -624,17 +628,42 @@ impl RunStore {
     }
 
     fn recent_ids(c: &Connection, schema: u32, limit: usize) -> io::Result<Vec<Uuid>> {
-        let sql = if schema >= 2 {
-            "SELECT id FROM runs ORDER BY created_seconds DESC,id LIMIT ?1"
-        } else {
-            "SELECT id FROM runs ORDER BY id LIMIT ?1"
+        let read_ids = |sql: &str, limit: usize| -> io::Result<Vec<Uuid>> {
+            let mut q = c.prepare(sql).map_err(sql_error)?;
+            let rows = q
+                .query_map([limit], |row| row.get::<_, String>(0))
+                .map_err(sql_error)?;
+            rows.map(|row| row.map_err(sql_error)?.parse().map_err(io::Error::other))
+                .collect()
         };
-        let mut q = c.prepare(sql).map_err(sql_error)?;
-        let rows = q
-            .query_map([limit], |r| r.get::<_, String>(0))
-            .map_err(sql_error)?;
-        rows.map(|row| row.map_err(sql_error)?.parse().map_err(io::Error::other))
-            .collect()
+        if schema >= 2 {
+            let ordered: bool = c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='ordered_runs')",
+                [],
+                |row| row.get(0),
+            ).map_err(sql_error)?;
+            if ordered {
+                let mut keys = read_ids(
+                    "SELECT run FROM ordered_runs ORDER BY sequence DESC LIMIT ?1",
+                    limit,
+                )?;
+                if keys.len() < limit {
+                    // Legacy entries never displace known new insertions.
+                    keys.extend(read_ids(
+                        "SELECT id FROM runs WHERE NOT EXISTS
+                            (SELECT 1 FROM ordered_runs WHERE run=runs.id)
+                         ORDER BY created_seconds DESC,id LIMIT ?1",
+                        limit - keys.len(),
+                    )?);
+                }
+                return Ok(keys);
+            }
+            return read_ids(
+                "SELECT id FROM runs ORDER BY created_seconds DESC,id LIMIT ?1",
+                limit,
+            );
+        }
+        read_ids("SELECT id FROM runs ORDER BY id LIMIT ?1", limit)
     }
 
     /// Newest recorded full success for the exact source and intended pipeline.
@@ -847,8 +876,12 @@ mod recent_snapshot_tests {
                 [original.to_string()],
             )
             .unwrap();
-        let newer = Uuid::new_v4();
+        // Force tied wall-clock stamps and UUID order opposite to insertion.
+        let newer = Uuid::from_u128(u128::MAX);
         RunStore::insert_execution(&write, newer, &plan, RunScope::Full, None).unwrap();
+        write
+            .execute("UPDATE runs SET created_seconds=42", [])
+            .unwrap();
         write.commit().unwrap();
         let old = RunStore::receipt_in(&tx, schema, original).unwrap();
         assert_eq!(old.state, "planned");
@@ -857,8 +890,20 @@ mod recent_snapshot_tests {
         drop(tx);
 
         let keys = store.recent(10).unwrap();
-        assert_eq!(keys.len(), 2);
-        assert!(keys.iter().any(|row| row.id == newer));
+        assert_eq!(
+            keys.iter().map(|row| row.id).collect::<Vec<_>>(),
+            [newer, original]
+        );
+        let db = store.connection().unwrap();
+        db.execute(
+            "DELETE FROM ordered_runs WHERE run=?1",
+            [original.to_string()],
+        )
+        .unwrap();
+        assert_eq!(
+            RunStore::recent_ids(&db, schema, 2).unwrap(),
+            [newer, original]
+        );
         let updated = keys.iter().find(|row| row.id == original).unwrap();
         assert_eq!(updated.state, "succeeded");
         assert_eq!(updated.attempts[0].exit_code, Some(0));
