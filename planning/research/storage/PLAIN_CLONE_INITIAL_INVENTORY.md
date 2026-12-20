@@ -42,3 +42,34 @@ candidate `1ae3ea581d25306789d53c1c557b0c50f9c2b5593765f9beb3bee3612e30eb41`.
 Run `python3 scripts/packed-ref-fold-holdout.py OLD NEW RAVEL_GIT
 RIPGREP_GIT EXT4_SCRATCH NATIVE_METER 6 --ordinary`; append
 `--reverse-first ravel ripgrep` for the opposite-order repeat.
+
+## Where ordinary clone spends its time
+
+One identical instrumented executable ran both arms with tracing off
+and on. Four pairs per fixture agreed on the exact clone, checkout
+modes, deep verification and allocation. Phase medians below are from
+the traced arm, not speedup claims. Copy/flush includes source reads and
+checks, creating independent records and all payload and shard barriers.
+
+| Fixture | Full clone | Copy and flush | Destination inventory | Deep verify and ref | Worktree |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Ravel | 3,651 ms | 2,763 ms | 57 ms | 77 ms | 465 ms |
+| ripgrep | 624 ms | 492 ms | 12 ms | 19 ms | 55 ms |
+| 72 MiB Blob | 295 ms | 125 ms | <1 ms | 29 ms | 120 ms |
+| Tiny | 23.2 ms | 2.7 ms | <1 ms | 2.6 ms | 3.9 ms |
+
+Copy and flush were 76% and 79% of the median per-run share on the two
+real histories; removing only the shallow walk targets a much smaller
+phase. The 72 MiB case shifts toward worktree copying. Trace on/off
+timings were noisy, so phase shares identify where to investigate and
+do not attribute time to individual syscalls. Do not relax verification
+or barriers; compare packed layout or measured writer placement
+instead of repeating the ref-folding trial.
+
+[Instrumentation patch](PLAIN_CLONE_PHASE_INSTRUMENTATION.patch) ·
+[Phase observations](PLAIN_CLONE_PHASE_OBSERVATIONS.jsonl) ·
+[Off/on controls](PLAIN_CLONE_PHASE_CONTROL.csv). Apply to `37b6560`
+and build one optimized all-feature executable (measured SHA-256
+`9a0c739180966151747da0449e94625577fae28c5106058c831d26a50a701742`).
+Run `python3 scripts/plain-clone-phase-holdout.py BIN BIN RAVEL_GIT
+RIPGREP_GIT EXT4_SCRATCH NATIVE_METER 4 NEW_PHASE_JSONL --ordinary`.
