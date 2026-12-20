@@ -382,3 +382,141 @@ fn named_history_can_restore_directly_to_an_independent_writable_structural_chec
         Some(tip)
     );
 }
+
+#[test]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+fn selected_named_archive_fences_roles_and_excludes_unrelated_retained_history() {
+    use ravel::format::{Commit, MetadataObject, Mode, TreeEntry};
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let source = root.join("source");
+    fs::create_dir(&source).unwrap();
+    let repo = Repository::initialize(&source).unwrap();
+    let main = "main".parse().unwrap();
+    let release = "release/v1".parse().unwrap();
+    let broken = "other/retained".parse().unwrap();
+    let who = Identity {
+        name: b"Fixture".to_vec(),
+        email: b"fixture@example.test".to_vec(),
+        seconds: 1,
+        offset_minutes: 0,
+    };
+    fs::write(source.join("payload"), b"exact selected file").unwrap();
+    repo.stage_files(vec!["payload".parse().unwrap()]).unwrap();
+    let tip = repo
+        .commit_staged(&main, who.clone(), b"release proof".to_vec())
+        .unwrap();
+    repo.compare_and_set_branch(&release, None, tip).unwrap();
+    let tag = repo
+        .create_tag(
+            &"release/v1".parse().unwrap(),
+            tip,
+            Some((who.clone(), b"annotated release".to_vec())),
+        )
+        .unwrap();
+    let pool = repo.pool();
+    let unrelated_body = b"part of a different branch";
+    let missing = pool
+        .put_blob(&unrelated_body[..], unrelated_body.len() as u64)
+        .unwrap();
+    let tree = pool
+        .put_metadata(&MetadataObject::Tree(vec![TreeEntry {
+            name: b"unrelated".to_vec(),
+            mode: Mode::File,
+            child: missing,
+        }]))
+        .unwrap();
+    let unrelated = pool
+        .put_metadata(&MetadataObject::Commit(Commit {
+            root: tree,
+            parents: vec![tip],
+            author: who.clone(),
+            committer: who,
+            message: b"independent".to_vec(),
+            git_witness: None,
+        }))
+        .unwrap();
+    repo.compare_and_set_branch(&broken, None, unrelated)
+        .unwrap();
+    let hex = missing.to_string();
+    fs::remove_file(
+        source
+            .join(".ravel/pool/objects")
+            .join(&hex[..2])
+            .join(&hex[2..]),
+    )
+    .unwrap();
+
+    let unmade = root.join("unmade");
+    cli(
+        &source,
+        &["write-refs", "--into", unmade.to_str().unwrap()],
+        false,
+    );
+    assert!(!unmade.exists());
+    cli(
+        &source,
+        &[
+            "write-refs",
+            "--branch",
+            "release/v1",
+            "--archive-active",
+            "main",
+            "--into",
+            unmade.to_str().unwrap(),
+        ],
+        false,
+    );
+    assert!(!unmade.exists());
+    let archive = root.join("selected.ravel");
+    let info = cli(
+        &source,
+        &[
+            "write-refs",
+            "--compact",
+            "--branch",
+            "release/v1",
+            "--tag",
+            "release/v1",
+            "--into",
+            archive.to_str().unwrap(),
+        ],
+        true,
+    );
+    assert_eq!(info["archive"]["selected_refs_only"], true);
+    assert_eq!(info["archive"]["active_branch"], "release/v1");
+    assert_eq!(info["archive"]["default_branch"], "release/v1");
+    assert_eq!(info["archive"]["refs"].as_array().unwrap().len(), 2);
+    assert_eq!(repo.current_branch().unwrap(), main);
+    assert_eq!(repo.read_branch(&broken).unwrap(), Some(unrelated));
+    let expected = cli(root, &["verify-refs", archive.to_str().unwrap()], true);
+    assert_eq!(expected["archive"], info["archive"]);
+
+    let restored = root.join("writable");
+    let decoded = cli(
+        root,
+        &[
+            "restore-refs",
+            archive.to_str().unwrap(),
+            "--into",
+            restored.to_str().unwrap(),
+            "--checkout",
+        ],
+        true,
+    );
+    assert_eq!(decoded["archive"], info["archive"]);
+    assert_eq!(
+        fs::read(restored.join("payload")).unwrap(),
+        b"exact selected file"
+    );
+    let restored = Repository::open(&restored).unwrap();
+    assert_eq!(restored.info().id, repo.info().id);
+    assert_eq!(restored.read_branch(&release).unwrap(), Some(tip));
+    assert_eq!(restored.read_branch(&main).unwrap(), None);
+    assert_eq!(restored.read_branch(&broken).unwrap(), None);
+    assert_eq!(
+        restored.tag(&"release/v1".parse().unwrap()).unwrap().id,
+        tag.id
+    );
+    restored.verify(true).unwrap();
+}

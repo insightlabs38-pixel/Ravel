@@ -46,6 +46,18 @@ pub(super) enum BundleCommand {
         /// Reuse the bounded compressed frame for the named-ref archive.
         #[arg(long)]
         compact: bool,
+        /// Include only these exact branches rather than the complete ref set.
+        #[arg(long = "branch")]
+        branches: Vec<ravel::refs::BranchName>,
+        /// Also retain this exact tag in a selected archive.
+        #[arg(long = "tag", requires = "branches")]
+        tags: Vec<ravel::tags::TagName>,
+        /// Default branch in the partial archive when the original is omitted.
+        #[arg(long, requires = "branches")]
+        archive_default: Option<ravel::refs::BranchName>,
+        /// Active branch in the partial archive when the original is omitted.
+        #[arg(long, requires = "branches")]
+        archive_active: Option<ravel::refs::BranchName>,
     },
     /// Restore an archive's repository identity, branch names and tags.
     RestoreRefs {
@@ -117,9 +129,14 @@ pub(super) fn run(cli: &crate::Cli, command: &BundleCommand) -> io::Result<()> {
         } else {
             writeln!(
                 out,
-                "Repository {}: restored {} named refs and {} files from {}.",
+                "Repository {}: restored {} {}named refs and {} files from {}.",
                 receipt.archive.repository,
                 receipt.archive.refs.len(),
+                if receipt.archive.selected_refs_only {
+                    "selected "
+                } else {
+                    ""
+                },
                 receipt.checkout.files,
                 receipt.archive.active_branch
             )
@@ -146,18 +163,41 @@ pub(super) fn run(cli: &crate::Cli, command: &BundleCommand) -> io::Result<()> {
         } else {
             writeln!(
                 out,
-                "Repository {}: restored {} named refs with {} checked packed Blobs.",
+                "Repository {}: restored {} {}named refs with {} checked packed Blobs.",
                 receipt.archive.repository,
                 receipt.archive.refs.len(),
+                if receipt.archive.selected_refs_only {
+                    "selected "
+                } else {
+                    ""
+                },
                 receipt.pack.entries
             )
         };
     }
     if let Some((receipt, verified)) = match command {
-        BundleCommand::WriteRefs { into, compact } => {
+        BundleCommand::WriteRefs {
+            into,
+            compact,
+            branches,
+            tags,
+            archive_default,
+            archive_active,
+        } => {
             let repo = crate::repository_at(cli)?;
             Some((
-                if *compact {
+                if !branches.is_empty() {
+                    repo.archive_selected_refs(
+                        into,
+                        ravel::repository_archive::ArchiveRefSelection {
+                            branches,
+                            tags,
+                            default: archive_default.as_ref(),
+                            active: archive_active.as_ref(),
+                        },
+                        *compact,
+                    )?
+                } else if *compact {
                     repo.archive_refs_compact(into)?
                 } else {
                     repo.archive_refs(into)?
@@ -184,9 +224,14 @@ pub(super) fn run(cli: &crate::Cli, command: &BundleCommand) -> io::Result<()> {
         } else {
             writeln!(
                 out,
-                "Repository {}: {} named refs, {} verified objects{}.",
+                "Repository {}: {} {}named refs, {} verified objects{}.",
                 receipt.repository,
                 receipt.refs.len(),
+                if receipt.selected_refs_only {
+                    "selected "
+                } else {
+                    ""
+                },
                 receipt.objects,
                 if verified {
                     " checked in disposable scratch"

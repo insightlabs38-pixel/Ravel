@@ -163,3 +163,18 @@ The [QOI holdout](../../research/vcs/SCOPED_NATIVE_VERIFY_QOI.json)
 verified one Tree and eight Blobs in snapshot scope, compared with
 379 Commits, 273 Trees and 276 Blobs in its full ancestry. Both
 resolved to the identical Commit and root Tree.
+
+Use `bundle write-refs --branch NAME --tag TAG --into BACKUP` to make
+an explicitly **partial** named-ref archive without scanning unrelated
+branches. Repeat selectors as needed. The archive marks the selected
+scope and preserves only those named histories. If one branch is
+selected it can supply both archived roles; for a wider selection,
+`--archive-default` and `--archive-active` can name included branches
+when the original roles were omitted. This new header requires current
+Ravel readers. The ordinary all-ref archive remains byte-compatible.
+
+The format proof compares ordinary archives byte for byte, verifies an
+older reader still restores them, and confirms that it refuses the new
+partial archive before publishing a checkout. The current reader then
+restored the exact selected branch with the original repository offline.
+[Reproducer](../../../scripts/selected-archive-format-proof.sh).

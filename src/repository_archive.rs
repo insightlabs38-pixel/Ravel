@@ -6,10 +6,10 @@ use crate::{
     refs::BranchName,
     repository::{Repository, database, sql_error},
 };
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     io::{self, Read, Write},
     path::Path,
 };
@@ -44,6 +44,8 @@ struct Header {
     default_branch: String,
     active_branch: String,
     refs: Vec<NamedRef>,
+    #[serde(default, skip_serializing_if = "false_value")]
+    selected_refs_only: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -54,6 +56,20 @@ pub struct RepositoryArchive {
     pub refs: Vec<NamedRef>,
     pub objects: usize,
     pub payload_bytes: u64,
+    #[serde(skip_serializing_if = "false_value")]
+    pub selected_refs_only: bool,
+}
+
+fn false_value(value: &bool) -> bool {
+    !value
+}
+
+/// An explicitly scoped archive never claims to contain the whole ref set.
+pub struct ArchiveRefSelection<'a> {
+    pub branches: &'a [BranchName],
+    pub tags: &'a [crate::tags::TagName],
+    pub default: Option<&'a BranchName>,
+    pub active: Option<&'a BranchName>,
 }
 
 #[derive(Debug, Serialize)]
@@ -80,7 +96,7 @@ impl RefKind {
 }
 
 impl Header {
-    fn capture(repo: &Repository) -> io::Result<Self> {
+    fn capture(repo: &Repository, selection: Option<&ArchiveRefSelection<'_>>) -> io::Result<Self> {
         let mut db = database(&repo.info().root.join(".ravel"), false)?;
         let tx = db.transaction().map_err(sql_error)?;
         let active_branch = crate::workspace::active_branch(&tx)?.as_str().to_owned();
@@ -97,31 +113,76 @@ impl Header {
                 "repository identity changed during archive selection",
             ));
         }
-        let mut refs =
+        let mut default_branch = default_branch;
+        let mut active_branch = active_branch;
+        let mut refs = if let Some(selection) = selection {
+            let branches: BTreeSet<_> = selection.branches.iter().map(BranchName::as_str).collect();
+            let tags: BTreeSet<_> = selection
+                .tags
+                .iter()
+                .map(crate::tags::TagName::as_str)
+                .collect();
+            if branches.is_empty()
+                || branches.len() != selection.branches.len()
+                || tags.len() != selection.tags.len()
+                || branches.len() + tags.len() > MAX_REFS
             {
-                let mut statement = tx.prepare(
-                "SELECT namespace,name,object_id FROM refs ORDER BY namespace,name LIMIT ?1",
-            ).map_err(sql_error)?;
-                let mut rows = statement.query([MAX_REFS + 1]).map_err(sql_error)?;
-                let mut refs = Vec::new();
-                while let Some(row) = rows.next().map_err(sql_error)? {
-                    if refs.len() == MAX_REFS {
-                        return Err(invalid("repository archive exceeds its ref count limit"));
-                    }
-                    let namespace: String = row.get(0).map_err(sql_error)?;
-                    let kind = match namespace.as_str() {
-                        "branch" => RefKind::Branch,
-                        "tag" => RefKind::LightweightTag, // resolved from immutable bytes after commit
-                        _ => return Err(invalid("unknown repository ref namespace")),
-                    };
-                    refs.push(NamedRef {
-                        name: row.get(1).map_err(sql_error)?,
-                        id: ObjectId(row.get::<_, [u8; 32]>(2).map_err(sql_error)?).to_string(),
-                        kind,
+                return Err(invalid(
+                    "select distinct branch and tag names within archive ref budget",
+                ));
+            }
+            default_branch = selected_role(&branches, selection.default, &default_branch)?;
+            active_branch = selected_role(&branches, selection.active, &active_branch)?;
+            let mut query = tx
+                .prepare("SELECT object_id FROM refs WHERE namespace=?1 AND name=?2")
+                .map_err(sql_error)?;
+            let mut chosen = Vec::with_capacity(branches.len() + tags.len());
+            for (kind, names) in [(RefKind::Branch, branches), (RefKind::LightweightTag, tags)] {
+                for name in names {
+                    let raw: [u8; 32] = query
+                        .query_row(params![kind.namespace(), name], |row| row.get(0))
+                        .optional()
+                        .map_err(sql_error)?
+                        .ok_or_else(|| {
+                            io::Error::new(
+                                io::ErrorKind::NotFound,
+                                format!("selected {} ref does not exist: {name}", kind.namespace()),
+                            )
+                        })?;
+                    chosen.push(NamedRef {
+                        name: name.to_owned(),
+                        id: ObjectId(raw).to_string(),
+                        kind: kind.clone(),
                     });
                 }
-                refs
-            };
+            }
+            chosen
+        } else {
+            let mut statement = tx
+                .prepare(
+                    "SELECT namespace,name,object_id FROM refs ORDER BY namespace,name LIMIT ?1",
+                )
+                .map_err(sql_error)?;
+            let mut rows = statement.query([MAX_REFS + 1]).map_err(sql_error)?;
+            let mut refs = Vec::new();
+            while let Some(row) = rows.next().map_err(sql_error)? {
+                if refs.len() == MAX_REFS {
+                    return Err(invalid("repository archive exceeds its ref count limit"));
+                }
+                let namespace: String = row.get(0).map_err(sql_error)?;
+                let kind = match namespace.as_str() {
+                    "branch" => RefKind::Branch,
+                    "tag" => RefKind::LightweightTag, // resolved from immutable bytes after commit
+                    _ => return Err(invalid("unknown repository ref namespace")),
+                };
+                refs.push(NamedRef {
+                    name: row.get(1).map_err(sql_error)?,
+                    id: ObjectId(row.get::<_, [u8; 32]>(2).map_err(sql_error)?).to_string(),
+                    kind,
+                });
+            }
+            refs
+        };
         tx.commit().map_err(sql_error)?;
         for row in &mut refs {
             if row.kind == RefKind::LightweightTag
@@ -132,19 +193,22 @@ impl Header {
             }
         }
         let header = Self {
-            schema: 1,
+            schema: if selection.is_some() { 2 } else { 1 },
             repository,
             default_branch,
             active_branch,
             refs,
+            selected_refs_only: selection.is_some(),
         };
         header.roots()?;
         Ok(header)
     }
 
     fn roots(&self) -> io::Result<Vec<(Kind, ObjectId)>> {
-        if self.schema != 1
-            || self.repository.is_nil()
+        if !matches!(
+            (self.schema, self.selected_refs_only),
+            (1, false) | (2, true)
+        ) || self.repository.is_nil()
             || !(1..=MAX_REFS).contains(&self.refs.len())
         {
             return Err(invalid(
@@ -223,8 +287,33 @@ impl Header {
             refs: self.refs,
             objects: count,
             payload_bytes: bytes,
+            selected_refs_only: self.selected_refs_only,
         }
     }
+}
+
+fn selected_role(
+    selected: &BTreeSet<&str>,
+    specified: Option<&BranchName>,
+    original: &str,
+) -> io::Result<String> {
+    if let Some(name) = specified {
+        if !selected.contains(name.as_str()) {
+            return Err(invalid(
+                "explicit archived branch role is outside the selection",
+            ));
+        }
+        return Ok(name.as_str().to_owned());
+    }
+    if selected.contains(original) {
+        return Ok(original.to_owned());
+    }
+    if selected.len() == 1 {
+        return Ok(selected.first().expect("one selected branch").to_string());
+    }
+    Err(invalid(
+        "choose an explicit archived active/default branch when its original role was omitted",
+    ))
 }
 
 fn tag_kind(repo: &Repository, name: &str, id: ObjectId) -> io::Result<Kind> {
@@ -243,15 +332,29 @@ fn tag_kind(repo: &Repository, name: &str, id: ObjectId) -> io::Result<Kind> {
 
 impl Repository {
     pub fn archive_refs(&self, into: &Path) -> io::Result<RepositoryArchive> {
-        self.archive_refs_with(into, false)
+        self.archive_refs_with(into, false, None)
     }
 
     pub fn archive_refs_compact(&self, into: &Path) -> io::Result<RepositoryArchive> {
-        self.archive_refs_with(into, true)
+        self.archive_refs_with(into, true, None)
     }
 
-    fn archive_refs_with(&self, into: &Path, compressed: bool) -> io::Result<RepositoryArchive> {
-        let header = Header::capture(self)?;
+    pub fn archive_selected_refs(
+        &self,
+        into: &Path,
+        selection: ArchiveRefSelection<'_>,
+        compressed: bool,
+    ) -> io::Result<RepositoryArchive> {
+        self.archive_refs_with(into, compressed, Some(&selection))
+    }
+
+    fn archive_refs_with(
+        &self,
+        into: &Path,
+        compressed: bool,
+        selection: Option<&ArchiveRefSelection<'_>>,
+    ) -> io::Result<RepositoryArchive> {
+        let header = Header::capture(self, selection)?;
         let objects = header.closure(self)?;
         let encoded = serde_json::to_vec(&header).map_err(io::Error::other)?;
         if encoded.len() > MAX_HEADER {
@@ -513,7 +616,7 @@ pub fn verify_refs(input: &Path, scratch: Option<&Path>) -> io::Result<Repositor
     let location = temp.path().join("repository");
     let receipt = restore_refs(input, &location)?;
     let repo = Repository::open(&location)?;
-    let actual = Header::capture(&repo)?;
+    let actual = Header::capture(&repo, None)?;
     let deep = repo.verify(true)?;
     let count = deep.objects.commits + deep.objects.trees + deep.objects.blobs + deep.objects.tags;
     if actual.repository != receipt.repository
@@ -657,6 +760,7 @@ mod header_tests {
         };
         let mut header = Header {
             schema: 1,
+            selected_refs_only: false,
             repository: Uuid::new_v4(),
             default_branch: "main".into(),
             active_branch: "work".into(),
@@ -671,5 +775,62 @@ mod header_tests {
         header.default_branch = "main".into();
         header.active_branch = "main".into();
         assert_eq!(header.roots().unwrap().len(), 2);
+    }
+}
+
+#[cfg(test)]
+mod selected_archive_scale_tests {
+    use super::*;
+    use crate::format::Identity;
+
+    #[test]
+    fn selected_header_reads_one_branch_past_the_full_archive_ref_cap() {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path();
+        let repo = Repository::initialize(root).unwrap();
+        std::fs::write(root.join("file"), b"retained once").unwrap();
+        let branch: BranchName = "main".parse().unwrap();
+        repo.stage_files(vec!["file".parse().unwrap()]).unwrap();
+        let tip = repo
+            .commit_staged(
+                &branch,
+                Identity {
+                    name: b"Fixture".to_vec(),
+                    email: b"fixture@example.test".to_vec(),
+                    seconds: 1,
+                    offset_minutes: 0,
+                },
+                b"valid target for many names".to_vec(),
+            )
+            .unwrap();
+        let mut con = database(&root.join(".ravel"), false).unwrap();
+        let tx = con.transaction().unwrap();
+        {
+            let mut statement = tx
+                .prepare("INSERT INTO refs(namespace,name,object_id) VALUES('branch',?1,?2)")
+                .unwrap();
+            for index in 0..MAX_REFS {
+                statement
+                    .execute(params![format!("archived/{index:05}"), &tip.0[..]])
+                    .unwrap();
+            }
+        }
+        tx.commit().unwrap();
+        assert!(Header::capture(&repo, None).is_err());
+        let selected: BranchName = format!("archived/{:05}", MAX_REFS - 1).parse().unwrap();
+        let header = Header::capture(
+            &repo,
+            Some(&ArchiveRefSelection {
+                branches: std::slice::from_ref(&selected),
+                tags: &[],
+                default: None,
+                active: None,
+            }),
+        )
+        .unwrap();
+        assert!(header.selected_refs_only);
+        assert_eq!(header.active_branch, selected.as_str());
+        assert_eq!(header.default_branch, selected.as_str());
+        assert_eq!(header.roots().unwrap(), [(Kind::Commit, tip)]);
     }
 }
