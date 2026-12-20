@@ -31,6 +31,11 @@ mod bound_gitlinks;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub use bound_gitlinks::{GitlinkBinding, MaterializedGitlinks};
 
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+mod lfs;
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+pub use lfs::MaterializedLfs;
+
 const MARKER: &str = ".ravel";
 const MAX_ENTRIES: usize = 1_000_000;
 const PATH_BUDGET: usize = 64 << 20;

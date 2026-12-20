@@ -469,6 +469,21 @@ enum GitCommand {
         #[arg(long)]
         large_blob_budget: Option<u64>,
     },
+    /// Restore explicitly selected Git LFS payloads from a local object store.
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    MaterializeLfs {
+        #[arg(default_value = "@")]
+        revision: ravel::selector::Revision,
+        /// The explicitly approved Git LFS objects directory, not a URL.
+        #[arg(long)]
+        store: PathBuf,
+        #[arg(long = "path", required = true)]
+        paths: Vec<ravel::path::RepoPath>,
+        #[arg(long)]
+        into: PathBuf,
+        #[arg(long, default_value_t = 2u64 << 30)]
+        byte_budget: u64,
+    },
     /// Inspect selected local Git history without creating a native repository.
     Inspect {
         source: PathBuf,
@@ -1907,6 +1922,26 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
                     result.tree.commit,
                     result.tree.files,
                     result.bindings.len()
+                )
+            }
+        }
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        GitCommand::MaterializeLfs {
+            revision,
+            store,
+            paths,
+            into,
+            byte_budget,
+        } => {
+            let receipt =
+                repository_at(cli)?.materialize_lfs(revision, paths, store, into, *byte_budget)?;
+            if cli.json {
+                writeln!(out, "{}", json!({"schema":1,"materialized_lfs":receipt}))
+            } else {
+                writeln!(
+                    out,
+                    "{}: restored {} LFS files ({} bytes).",
+                    receipt.tree.commit, receipt.tree.files, receipt.payload_bytes
                 )
             }
         }

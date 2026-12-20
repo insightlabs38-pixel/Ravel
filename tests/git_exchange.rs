@@ -83,6 +83,89 @@ fn source_with_algorithm(temp: &Path, name: &str, algorithm: &str) -> PathBuf {
 }
 
 #[test]
+fn offline_lfs_exports_selected_exact_payloads_without_rewriting_git_history() {
+    if !external_git() {
+        eprintln!("Git executable unavailable; offline LFS exchange was not exercised.");
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let source = source(home, "lfs-source");
+    const OID: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+    let pointer = format!("version https://git-lfs.github.com/spec/v1\noid sha256:{OID}\nsize 3\n");
+    fs::write(source.join("one.bin"), &pointer).unwrap();
+    fs::write(source.join("nested/two.bin"), &pointer).unwrap();
+    fs::write(source.join("not-lfs"), "different, not an LFS pointer").unwrap();
+    git(&source, &["add", "one.bin", "nested/two.bin", "not-lfs"]);
+    git(&source, &["commit", "-m", "portable opaque LFS pointers"]);
+    let head = git(&source, &["rev-parse", "HEAD"]);
+    let native = home.join("native");
+    cli(
+        home,
+        &[
+            "git",
+            "import",
+            source.to_str().unwrap(),
+            "--checkout",
+            "--into",
+            native.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(fs::read_to_string(native.join("one.bin")).unwrap(), pointer);
+    fs::rename(&source, home.join("source-offline")).unwrap();
+    let store = home.join("objects");
+    fs::create_dir_all(store.join("ba/78")).unwrap();
+    let body = store.join("ba/78").join(OID);
+    fs::write(&body, b"abc").unwrap();
+    let target = home.join("hydrated");
+    let run = |path, budget: &str| {
+        Command::new(env!("CARGO_BIN_EXE_ravel"))
+            .args(["--json", "--at"])
+            .arg(&native)
+            .args([
+                "git",
+                "materialize-lfs",
+                "--path",
+                "one.bin",
+                "--path",
+                path,
+                "--store",
+            ])
+            .arg(&store)
+            .args(["--byte-budget", budget, "--into"])
+            .arg(&target)
+            .output()
+            .unwrap()
+    };
+    for (path, budget) in [("nested/two.bin", "5"), ("not-lfs", "6"), ("nested", "6")] {
+        assert!(!run(path, budget).status.success());
+        assert!(!target.exists());
+    }
+    fs::write(&body, b"bad").unwrap();
+    assert!(!run("nested/two.bin", "6").status.success());
+    assert!(!target.exists());
+    fs::remove_file(&body).unwrap();
+    assert!(!run("nested/two.bin", "6").status.success());
+    assert!(!target.exists());
+    fs::write(&body, b"abc").unwrap();
+    let good = run("nested/two.bin", "6");
+    assert!(good.status.success(), "{good:?}");
+    let receipt: serde_json::Value = serde_json::from_slice(&good.stdout).unwrap();
+    assert_eq!(receipt["materialized_lfs"]["payload_bytes"], 6);
+    assert_eq!(fs::read(target.join("one.bin")).unwrap(), b"abc");
+    assert_eq!(fs::read(target.join("nested/two.bin")).unwrap(), b"abc");
+    assert!(!target.join("not-lfs").exists());
+    assert_eq!(fs::read_to_string(native.join("one.bin")).unwrap(), pointer);
+    let reverse = home.join("export");
+    cli(
+        &native,
+        &["git", "export", "--into", reverse.to_str().unwrap()],
+    );
+    assert_eq!(git(&reverse, &["rev-parse", "HEAD"]), head);
+    git(&reverse, &["fsck", "--full", "--strict"]);
+}
+
+#[test]
 fn packed_git_round_trip_preserves_exact_refs_ordered_merge_parents_and_metadata() {
     packed_roundtrip("sha1");
 }

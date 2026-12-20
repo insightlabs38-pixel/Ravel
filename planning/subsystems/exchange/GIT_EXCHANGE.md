@@ -860,3 +860,26 @@ in both files and reftable formats with a 512-descriptor export limit.
 The original source was offline during reverse export. Independent
 strict Git verification passed, while default and smaller budgets
 left no destination.
+
+## Restore Git LFS payloads from an offline store
+
+`ravel git materialize-lfs REV --store /approved/lfs/objects --path asset.bin
+--into NEW` exports explicitly selected files from the standard Git LFS
+object layout. Repeat `--path` for additional files. The working output is
+a fresh plain directory; Ravel's repository and reverse Git export retain
+the original pointer bytes. No attributes, hooks, filters, or remote
+transport run. Only canonical, unextended v1 pointers are supported for
+materialization; all pointer files remain ordinary immutable history.
+
+Before copying, Ravel charges the sum of selected output sizes, including
+duplicate destinations. Set `--byte-budget` above the 2 GiB default only
+when needed. Each actual file is streamed against its declared exact length
+and SHA-256 before the whole directory is visible. This follows the
+[Git LFS pointer and local storage layout](https://github.com/git-lfs/git-lfs/blob/main/docs/spec.md).
+
+The [Git LFS 3.6.1 holdout](../../research/exchange/GIT_LFS_OFFLINE.jsonl)
+used a real 76.9 MB Ravel executable and a separate small file. Both
+payloads matched after the source Git repository was moved; one byte
+below their combined budget refused without publishing a directory.
+With the LFS donor also offline, reverse Git export retained the exact
+Commit and original pointer, and independent strict fsck passed.
