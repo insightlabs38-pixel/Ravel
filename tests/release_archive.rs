@@ -129,6 +129,11 @@ fn archive_fixture(use_s3: bool, wide: bool, body_bank: bool) {
         project.resume_snapshot(intent.operation).unwrap().id
     };
     let initial = capture(None, BTreeMap::new());
+    let unrun = project
+        .snapshot_evidence(&SnapshotSelector::Id(initial), 20, true)
+        .unwrap();
+    assert!(!unrun.runtime_present && unrun.runs.is_empty() && unrun.generations.is_empty());
+    assert!(!root.join(".ravel-project/runtime").exists());
     let store = RunStore::open(&root.join(".ravel-project"), true).unwrap();
     let fresh = |id| {
         let source = SnapshotSelector::Id(id);
@@ -205,6 +210,57 @@ fn archive_fixture(use_s3: bool, wide: bool, body_bank: bool) {
         );
         assert!(!archive.exists());
     }
+    let active = project
+        .snapshot_evidence(&SnapshotSelector::Id(initial), 20, false)
+        .unwrap();
+    assert_eq!(active.runs.len(), 1);
+    assert_eq!(active.runs[0].id, first_run);
+    assert_eq!(active.runs[0].outputs.len(), 1);
+    assert!(active.runs[0].full_coverage);
+    assert!(active.generations.is_empty());
+    let retained = call(&root)
+        .args([
+            "project",
+            "snapshot",
+            "evidence",
+            &initial.to_string(),
+            "--retained",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        retained.status.success(),
+        "{}",
+        String::from_utf8_lossy(&retained.stderr)
+    );
+    let retained: serde_json::Value = serde_json::from_slice(&retained.stdout).unwrap();
+    let retained = &retained["snapshot_evidence"];
+    assert_eq!(retained["snapshot"], initial.to_string());
+    assert_eq!(retained["runs"][0]["id"], first_run.to_string());
+    assert_eq!(retained["generations"][0]["id"], historical.id.to_string());
+    assert_eq!(retained["generations"][0]["desired"], false);
+    assert_eq!(
+        retained["generations"][0]["services"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(
+        retained["generations"][0]["services"][0]["artifact"],
+        retained["runs"][0]["outputs"][0]["artifact"]
+    );
+    assert_eq!(retained["more_generations"], false);
+    let recent = project
+        .snapshot_evidence(&"main".parse().unwrap(), 20, false)
+        .unwrap();
+    assert_eq!(recent.snapshot, tip.to_string());
+    assert_eq!(recent.generations.len(), 1);
+    assert_eq!(recent.generations[0].id, latest.id);
+    assert!(recent.generations[0].desired);
+    assert!(!recent.generations[0].recorded_serving);
+    assert_ne!(recent.runs[0].id, first_run);
+
     let mut export = call(&root);
     export
         .args([

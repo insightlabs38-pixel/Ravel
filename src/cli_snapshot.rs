@@ -116,6 +116,16 @@ pub(super) enum SnapshotCommand {
         #[arg(long, default_value_t = 512)]
         scan: usize,
     },
+    /// Show recorded local Runs, outputs, and releases for an exact Snapshot.
+    Evidence {
+        #[arg(default_value = "main")]
+        target: SnapshotSelector,
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+        /// Include retained inactive rollout generations.
+        #[arg(long)]
+        retained: bool,
+    },
     /// Query exact published Snapshot sets across independent Project refs.
     Query {
         expression: String,
@@ -186,6 +196,45 @@ pub(super) fn run(
                 }
                 if let Some(next) = page.next_anchor {
                     writeln!(out, "Continue at {next} ({} examined).", page.examined)?;
+                }
+                Ok(())
+            }
+        }
+        SnapshotCommand::Evidence {
+            target,
+            limit,
+            retained,
+        } => {
+            let evidence = project.snapshot_evidence(target, *limit, *retained)?;
+            if cli.json {
+                writeln!(out, "{}", json!({"schema":1, "snapshot_evidence":evidence}))
+            } else {
+                writeln!(out, "Snapshot {} ({})", evidence.snapshot, evidence.content)?;
+                if !evidence.runtime_present {
+                    return writeln!(out, "No local Runtime has been recorded.");
+                }
+                for run in &evidence.runs {
+                    writeln!(
+                        out,
+                        "Run {}: {} ({} outputs, {} replayed tasks)",
+                        run.id,
+                        run.state,
+                        run.outputs.len(),
+                        run.replayed_tasks
+                    )?;
+                }
+                for release in &evidence.generations {
+                    let role = if release.recorded_serving {
+                        "recorded serving"
+                    } else if release.desired {
+                        "desired"
+                    } else {
+                        "retained"
+                    };
+                    writeln!(out, "Rollout {}: {} ({role})", release.rollout, release.id)?;
+                }
+                if evidence.more_runs || evidence.more_generations {
+                    writeln!(out, "More records exist outside this result.")?;
                 }
                 Ok(())
             }

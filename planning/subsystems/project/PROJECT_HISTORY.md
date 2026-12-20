@@ -135,3 +135,17 @@ A 4,203-Snapshot fixture crossed the former 4,096-Snapshot full-query cap,
 reconstructing every ordered result after the branch moved. A separate
 two-component fixture verified identical path-change rows across a
 component removal, including an empty filtered intermediate page.
+
+### Follow an exact Snapshot forward into local deployment
+
+`project snapshot evidence REF_OR_ID [--retained]` shows recorded local
+Runs, task-output IDs, and the releases made from that exact Snapshot.
+It separates full, replayed or projected execution evidence from
+deployment intent and the last recorded serving generation. A newer
+failed Snapshot can therefore show its failed Run with no rollout
+while the prior Snapshot still shows its healthy serving generation.
+
+This command does not read artifact bodies or contact an endpoint.
+A recorded serving pointer is not a liveness check or a new attestation.
+The history option includes inactive retained generations and expressly
+reports an incomplete bounded search.

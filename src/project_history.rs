@@ -1,4 +1,9 @@
 //! Typed history filters in the Project Snapshot domain, never the repository DAG.
+mod evidence;
+pub use evidence::{
+    SnapshotEvidence, SnapshotGenerationEvidence, SnapshotOutputEvidence, SnapshotRunEvidence,
+    SnapshotServiceEvidence,
+};
 mod sets;
 pub use sets::{SnapshotSetResult, SnapshotSetRow};
 

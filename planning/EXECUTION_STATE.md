@@ -10,8 +10,8 @@ to repeat a prompt label; prioritize integrated gaps and their evidence.
 
 ## Qualified checkpoints and scope
 
-- **Known private Linux full build `13d4759`:** 587 tests passed, zero
-  failed, 78 dedicated ignores. The exact unpacked build passed the 1 MiB
+- **Known private Linux full build `1c4270d`:** 596 tests passed, zero
+  failed, 83 dedicated ignores. The exact unpacked build passed the 1 MiB
   stack check, protected two-component reconciliation, offline historical
   release recovery, and foreground failed-update/restart rehearsal.
   This is not a public release. Use its exact history for claims about

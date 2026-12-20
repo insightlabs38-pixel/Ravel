@@ -211,6 +211,8 @@ impl RunStore {
             if version(&tx)? != 4 {
                 return Err(invalid("unknown runtime schema"));
             }
+            tx.execute_batch("CREATE INDEX IF NOT EXISTS runs_by_history ON runs(history);")
+                .map_err(sql_error)?;
             tx.commit().map_err(sql_error)?;
         }
         if !matches!(version(&database(&store.root, false)?)?, 1..=4) {

@@ -114,6 +114,17 @@ test "$(j trace.observed_follow_tip <<<"$trace")" = "$third"
 test "$(j trace.generations.0.snapshot <<<"$trace")" = "$second"
 test "$(j trace.generations.0.run <<<"$trace")" = "$second_run"
 test "$(j trace.generations.0.services.0.payload <<<"$trace")" = verified
+good_proof="$(r project project snapshot evidence "$second")"
+test "$(j snapshot_evidence.runs.0.id <<<"$good_proof")" = "$second_run"
+test "$(j snapshot_evidence.generations.0.id <<<"$good_proof")" = "$healthy"
+test "$(j snapshot_evidence.generations.0.recorded_serving <<<"$good_proof")" = True
+bad_proof="$(r project project snapshot evidence "$third")"
+test "$(j snapshot_evidence.runs.0.id <<<"$bad_proof")" = "$bad_run"
+test "$(j snapshot_evidence.runs.0.state <<<"$bad_proof")" = failed
+test "$(j snapshot_evidence.generations <<<"$bad_proof")" = '[]'
+old_proof="$(r project project snapshot evidence "$first" --retained)"
+test "$(j snapshot_evidence.generations.0.run <<<"$old_proof")" = "$first_run"
+test "$(j snapshot_evidence.generations.0.recorded_serving <<<"$old_proof")" = False
 r project project rollout supervise local pipeline.toml --component app --trusted-host --requests 1 >"$d/session.log" 2>&1 &
 pid=$!
 test "$(await_run "$third" failed)" = "$bad_run"
