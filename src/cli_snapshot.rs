@@ -120,6 +120,9 @@ pub(super) enum SnapshotCommand {
         path: Option<ravel::path::RepoPath>,
         #[arg(long)]
         content: bool,
+        /// Filter by an exact native Commit included in the named component's history.
+        #[arg(long, requires = "component", conflicts_with_all = ["content", "path"])]
+        contains_commit: Option<ObjectId>,
         /// Maximum matching rows to display.
         #[arg(long, default_value_t = 50)]
         limit: usize,
@@ -190,15 +193,23 @@ pub(super) fn run(
             component,
             path,
             content,
+            contains_commit,
             limit,
             scan,
         } => {
-            let page = project.query_snapshot_history_page(
-                anchor,
-                history_filter(component.as_deref(), path.as_ref(), *content),
-                *limit,
-                *scan,
-            )?;
+            let page = if let Some(wanted) = contains_commit {
+                let name = component
+                    .as_deref()
+                    .ok_or_else(|| invalid("commit ancestry filter needs a named component"))?;
+                project.query_snapshot_contains_page(anchor, name, *wanted, *limit, *scan)?
+            } else {
+                project.query_snapshot_history_page(
+                    anchor,
+                    history_filter(component.as_deref(), path.as_ref(), *content),
+                    *limit,
+                    *scan,
+                )?
+            };
             if cli.json {
                 writeln!(out, "{}", json!({"schema":1, "history_page":page}))
             } else {

@@ -2806,6 +2806,7 @@ fn exact_history_pages_walk_beyond_4096_without_revisiting_a_moving_ref() {
     use ravel::project_history::ProjectHistoryFilter;
     let temp = tempfile::tempdir().unwrap();
     let source = Repository::initialize(&directory(temp.path(), "source")).unwrap();
+    let earlier = native(&source, b"historically contained native change");
     native(&source, b"retained immutable source");
     let at = directory(temp.path(), "project");
     let project = Project::initialize(&at, "deep-history").unwrap();
@@ -2904,6 +2905,20 @@ fn exact_history_pages_walk_beyond_4096_without_revisiting_a_moving_ref() {
     let mut next = first.next_anchor;
     let mut seen: Vec<_> = first.rows.into_iter().map(|row| row.snapshot).collect();
 
+    let included = restored_project
+        .query_snapshot_contains_page(&main, "app", earlier, 101, 128)
+        .unwrap();
+    assert_eq!(included.anchor, parent.to_string());
+    assert_eq!(included.rows.len(), 101);
+    assert!(
+        included
+            .rows
+            .iter()
+            .all(|row| row.reason == "component history contains Commit")
+    );
+    let mut included_next = included.next_anchor;
+    let mut contains: Vec<_> = included.rows.into_iter().map(|row| row.snapshot).collect();
+
     // An independently updated branch name cannot make the fixed continuation
     // revisit new rows, skip old rows or change the queried histories.
     connection
@@ -2921,11 +2936,20 @@ fn exact_history_pages_walk_beyond_4096_without_revisiting_a_moving_ref() {
         seen.extend(page.rows.into_iter().map(|row| row.snapshot));
         next = page.next_anchor;
     }
+    while let Some(id) = included_next {
+        let page = project
+            .query_snapshot_contains_page(&id.parse().unwrap(), "app", earlier, 127, 128)
+            .unwrap();
+        assert_eq!(page.anchor, id);
+        contains.extend(page.rows.into_iter().map(|row| row.snapshot));
+        included_next = page.next_anchor;
+    }
     let expected: Vec<_> = chronological
         .into_iter()
         .rev()
         .map(|id| id.to_string())
         .collect();
     assert_eq!(seen, expected);
+    assert_eq!(contains, expected);
     assert_eq!(project.snapshot_ref(&branch).unwrap(), Some(initial.id));
 }

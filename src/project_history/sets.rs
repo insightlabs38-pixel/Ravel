@@ -1,5 +1,5 @@
 //! Bounded set queries over published Project Snapshots, not repository commits.
-use super::{SourceProjection, component, invalid};
+use super::{SourceProjection, component, invalid, native_pins::PinAncestry};
 use crate::{
     change_sets,
     history_query::Parser,
@@ -27,6 +27,7 @@ enum Projection {
     Content,
     Component(String),
     Pinned(String, ObjectId),
+    ContainsCommit(String, ObjectId),
     Path(RepoPath),
 }
 enum Binary {
@@ -78,7 +79,7 @@ impl Expr {
                 }
             }
             "content" => Self::Filter(Projection::Content, Box::new(Self::parse(p, next)?)),
-            "component" | "pinned" => {
+            "component" | "pinned" | "contains_commit" => {
                 let selector = p.token()?;
                 if Uuid::parse_str(&selector).is_err()
                     && !crate::project_manifest::valid_name(&selector)
@@ -86,10 +87,14 @@ impl Expr {
                     return Err(invalid("expected a Project component name or UUID"));
                 }
                 p.expect(',')?;
-                let projection = if name == "pinned" {
+                let projection = if name != "component" {
                     let commit = p.token()?.parse().map_err(io::Error::other)?;
                     p.expect(',')?;
-                    Projection::Pinned(selector, commit)
+                    if name == "pinned" {
+                        Projection::Pinned(selector, commit)
+                    } else {
+                        Projection::ContainsCommit(selector, commit)
+                    }
                 } else {
                     Projection::Component(selector)
                 };
@@ -106,12 +111,12 @@ impl Expr {
         Ok(expr)
     }
 
-    fn reads_paths(&self) -> bool {
+    fn reads_owners(&self) -> bool {
         match self {
             Self::Anchor(_) | Self::ChangeSetAnchor { .. } => false,
-            Self::Combine(_, a, b) => a.reads_paths() || b.reads_paths(),
-            Self::Filter(Projection::Path(_), _) => true,
-            Self::Ancestors(e) | Self::Parents(e) | Self::Filter(_, e) => e.reads_paths(),
+            Self::Combine(_, a, b) => a.reads_owners() || b.reads_owners(),
+            Self::Filter(Projection::Path(_) | Projection::ContainsCommit(_, _), _) => true,
+            Self::Ancestors(e) | Self::Parents(e) | Self::Filter(_, e) => e.reads_owners(),
         }
     }
 }
@@ -142,7 +147,7 @@ impl Project {
         parser.finish()?;
         let mut connection = self.connection()?;
         let tx = connection.transaction().map_err(sql_error)?;
-        let local = if expr.reads_paths() {
+        let local = if expr.reads_owners() {
             bindings(&tx)?
         } else {
             BTreeMap::new()
@@ -157,6 +162,7 @@ impl Project {
                 repositories: BTreeMap::new(),
                 entries: BTreeMap::new(),
             },
+            ancestry: PinAncestry::new(&local),
             work: 0,
             pins: 0,
         };
@@ -185,6 +191,7 @@ struct Eval<'a> {
     reader: SnapshotQueryReader<'a>,
     snapshots: BTreeMap<ObjectId, Snapshot>,
     sources: SourceProjection<'a>,
+    ancestry: PinAncestry<'a>,
     work: usize,
     pins: usize,
 }
@@ -352,6 +359,17 @@ impl Eval<'_> {
             return Ok(component(here, manifest, selector)
                 .is_some_and(|(_, current, _)| current == *commit));
         }
+        if let Projection::ContainsCommit(selector, commit) = filter {
+            self.charge(1 + pin_count)?;
+            let here = &self.snapshots[&id];
+            let manifest = self.reader.manifest(here.manifest)?;
+            let Some(pin) = super::native_pins::component_pin(here, manifest, selector) else {
+                return Ok(false);
+            };
+            let (result, used) = self.ancestry.contains(pin, *commit, MAX_WORK - self.work)?;
+            self.charge(used)?;
+            return Ok(result);
+        }
         let parent_id = self.snapshots[&id].parents.first().copied();
         if let Some(parent) = parent_id {
             self.ensure(parent)?;
@@ -365,7 +383,9 @@ impl Eval<'_> {
         let here = &self.snapshots[&id];
         let before = parent_id.map(|prior| &self.snapshots[&prior]);
         Ok(match filter {
-            Projection::Pinned(_, _) => unreachable!("handled exact pin predicate"),
+            Projection::Pinned(_, _) | Projection::ContainsCommit(_, _) => {
+                unreachable!("handled pin predicate")
+            }
             Projection::Content => before.is_none_or(|old| old.content != here.content),
             Projection::Component(name) => {
                 let new = component(here, self.reader.manifest(here.manifest)?, name);

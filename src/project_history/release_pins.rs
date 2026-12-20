@@ -4,7 +4,7 @@
 use crate::{
     change_sets::SetPhase,
     object::ObjectId,
-    project::{METADATA, Project},
+    project::{METADATA, Project, bindings},
     project_release::ReleaseEvidence,
     repository::{database_read_only, sql_error},
     run_store::RunStore,
@@ -15,7 +15,9 @@ use serde::Serialize;
 use std::{collections::BTreeMap, fs, io};
 use uuid::Uuid;
 
-use super::{SnapshotGenerationEvidence, SnapshotServiceEvidence, invalid};
+use super::{
+    SnapshotGenerationEvidence, SnapshotServiceEvidence, invalid, native_pins::PinAncestry,
+};
 
 pub struct RolloutPinQuery {
     pub repository: Uuid,
@@ -32,6 +34,8 @@ pub struct RolloutPinPage {
     pub repository: Uuid,
     pub commit: String,
     pub retained: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub ancestry: bool,
     pub runtime_present: bool,
     pub scanned: usize,
     pub next: Option<Uuid>,
@@ -173,12 +177,36 @@ impl Generation {
 
 impl Project {
     pub fn rollout_pin_evidence(&self, query: &RolloutPinQuery) -> io::Result<RolloutPinPage> {
+        self.rollout_commit_evidence_inner(query, false)
+    }
+
+    /// Find recorded deployments whose exact component pin contains a
+    /// native Commit, not merely deployments pinned to that exact Commit.
+    pub fn rollout_contains_commit_evidence(
+        &self,
+        query: &RolloutPinQuery,
+    ) -> io::Result<RolloutPinPage> {
+        self.rollout_commit_evidence_inner(query, true)
+    }
+
+    fn rollout_commit_evidence_inner(
+        &self,
+        query: &RolloutPinQuery,
+        contains: bool,
+    ) -> io::Result<RolloutPinPage> {
         if query.repository.is_nil() {
             return Err(invalid("rollout pin evidence requires an exact repository"));
         }
         let owner = self.info().id;
         let mut native = database_read_only(&self.info().root.join(METADATA))?;
         let snapshots = native.transaction().map_err(sql_error)?;
+        let local = if contains {
+            bindings(&snapshots)?
+        } else {
+            BTreeMap::new()
+        };
+        let mut graph = PinAncestry::new(&local);
+        let mut graph_budget = 1_000_000usize;
         let mut resolved = BTreeMap::<ObjectId, (ObjectId, Vec<Uuid>)>::new();
         let bounds = PageBounds {
             after: query.after,
@@ -202,14 +230,23 @@ impl Project {
                             "recorded generation Snapshot belongs to another Project",
                         ));
                     }
-                    let components = snapshot
+                    let mut components = Vec::new();
+                    for pin in snapshot
                         .pins
-                        .iter()
-                        .filter(|pin| {
-                            (pin.repository, pin.commit) == (query.repository, query.commit)
-                        })
-                        .map(|pin| pin.component)
-                        .collect();
+                        .into_iter()
+                        .filter(|pin| pin.repository == query.repository)
+                    {
+                        let selected = if contains {
+                            let (found, used) = graph.contains(pin, query.commit, graph_budget)?;
+                            graph_budget -= used;
+                            found
+                        } else {
+                            pin.commit == query.commit
+                        };
+                        if selected {
+                            components.push(pin.component);
+                        }
+                    }
                     place.insert((snapshot.content, components))
                 }
             };
@@ -225,6 +262,7 @@ impl Project {
             repository: query.repository,
             commit: query.commit.to_string(),
             retained: query.retained,
+            ancestry: contains,
             runtime_present: page.runtime_present,
             scanned: page.scanned,
             next: page.next,

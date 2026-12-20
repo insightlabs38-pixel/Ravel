@@ -9,8 +9,8 @@ H12 and H33 supplement v2.2. Work from evidence, not prompt labels.
 
 ## Qualified checkpoints
 
-- **Integrated Linux checkpoint** `d8b34d0`: 689 passed, no failures,
-  90 dedicated ignores; strict qualification, 1 MiB CLI, protected
+- **Integrated Linux checkpoint** `f1e7639`: 696 passed, no failures,
+  91 dedicated ignores; strict qualification, 1 MiB CLI, protected
   Project, coherent rollout, exact thin restore and last-healthy recovery.
   Later features are tracked by their focused receipts, not this count.
 - **Wide Windows checkout**: [native Windows 2022 at `04ef6fd`](https://github.com/insightlabs38-pixel/Ravel/actions/runs/50656346723/job/156309030583)
@@ -26,6 +26,10 @@ H12 and H33 supplement v2.2. Work from evidence, not prompt labels.
   passed overlapping isolated Jobs, exact Project development, failure
   propagation, cancellation and interruption. Protected preview remained
   non-authoritative. No sandbox, OCI, or Windows host-cache claim.
+- **Windows Git export:** [native Windows 2022 at `43ffe86`](https://github.com/insightlabs38-pixel/Ravel/actions/runs/50663612649/job/156331655728)
+  matched Git's literal link-file output without requiring or creating
+  symlinks. Linux amd64/arm64 and macOS portability also passed at that
+  exact revision.
 - **Wide native Project:** [QEMU + QOI over RustFS](research/exchange/S3_PACKED_QEMU_QOI_WHOLE.json)
   restored two independent owners, 328,390 objects, 6.73 GB decoded into
   2.14 GB allocated, with the original Project offline. Both exact pins

@@ -9,6 +9,7 @@ pub use release_pins::{
     RolloutArtifactMatch, RolloutArtifactPage, RolloutArtifactQuery, RolloutChangeSetMatch,
     RolloutChangeSetPage, RolloutChangeSetQuery, RolloutPinMatch, RolloutPinPage, RolloutPinQuery,
 };
+mod native_pins;
 mod sets;
 pub use sets::{SnapshotSetResult, SnapshotSetRow};
 
@@ -39,6 +40,15 @@ pub enum ProjectHistoryFilter<'a> {
     },
     Path(&'a RepoPath),
 }
+#[derive(Clone, Copy)]
+enum HistoryPageFilter<'a> {
+    Ordinary(ProjectHistoryFilter<'a>),
+    Contains {
+        component: &'a str,
+        commit: ObjectId,
+    },
+}
+
 #[derive(Debug, Serialize)]
 pub struct ProjectHistory {
     pub target: String,
@@ -72,6 +82,33 @@ impl Project {
         limit: usize,
         scan: usize,
     ) -> io::Result<ProjectHistoryPage> {
+        self.history_page(target, HistoryPageFilter::Ordinary(filter), limit, scan)
+    }
+
+    /// An exact bounded Snapshot page filtered by inclusive component ancestry.
+    pub fn query_snapshot_contains_page(
+        &self,
+        target: &SnapshotSelector,
+        component: &str,
+        commit: ObjectId,
+        limit: usize,
+        scan: usize,
+    ) -> io::Result<ProjectHistoryPage> {
+        self.history_page(
+            target,
+            HistoryPageFilter::Contains { component, commit },
+            limit,
+            scan,
+        )
+    }
+
+    fn history_page(
+        &self,
+        target: &SnapshotSelector,
+        filter: HistoryPageFilter<'_>,
+        limit: usize,
+        scan: usize,
+    ) -> io::Result<ProjectHistoryPage> {
         if !(1..=1000).contains(&limit) || !(1..=4096).contains(&scan) {
             return Err(invalid(
                 "history page needs 1–1000 results and a 1–4096 Snapshot scan window",
@@ -80,7 +117,11 @@ impl Project {
         let mut db = self.connection()?;
         let read = db.transaction().map_err(sql_error)?;
         let mut reader = SnapshotQueryReader::new(&read);
-        let bindings = if matches!(filter, ProjectHistoryFilter::Path(_)) {
+        let bindings = if matches!(
+            filter,
+            HistoryPageFilter::Ordinary(ProjectHistoryFilter::Path(_))
+                | HistoryPageFilter::Contains { .. }
+        ) {
             crate::project::bindings(&read)?
         } else {
             BTreeMap::new()
@@ -90,6 +131,8 @@ impl Project {
             repositories: BTreeMap::new(),
             entries: BTreeMap::new(),
         };
+        let mut ancestry = native_pins::PinAncestry::new(&bindings);
+        let mut ancestry_budget = 1_000_000usize;
         let anchor = reader.select(target)?;
         let mut next = Some(anchor);
         let mut lookahead = None;
@@ -113,25 +156,36 @@ impl Project {
                     "Project Snapshot page contains a first-parent cycle",
                 ));
             }
-            let reason = if matches!(filter, ProjectHistoryFilter::All) {
-                Some("retained Snapshot")
-            } else {
-                lookahead = next.map(|id| reader.row(id, 1024)).transpose()?;
-                let previous = lookahead
-                    .as_ref()
-                    .map(|row| {
-                        reader
-                            .manifest(row.manifest)
-                            .map(|definition| (row, definition))
-                    })
-                    .transpose()?;
-                history_reason(
-                    filter,
-                    (&current, reader.manifest(current.manifest)?),
-                    previous,
-                    &mut sources,
-                    &mut next_path,
-                )?
+            let reason = match filter {
+                HistoryPageFilter::Ordinary(ProjectHistoryFilter::All) => Some("retained Snapshot"),
+                HistoryPageFilter::Contains { component, commit } => {
+                    let manifest = reader.manifest(current.manifest)?;
+                    if let Some(pin) = native_pins::component_pin(&current, manifest, component) {
+                        let (contains, used) = ancestry.contains(pin, commit, ancestry_budget)?;
+                        ancestry_budget -= used;
+                        contains.then_some("component history contains Commit")
+                    } else {
+                        None
+                    }
+                }
+                HistoryPageFilter::Ordinary(ordinary) => {
+                    lookahead = next.map(|id| reader.row(id, 1024)).transpose()?;
+                    let previous = lookahead
+                        .as_ref()
+                        .map(|row| {
+                            reader
+                                .manifest(row.manifest)
+                                .map(|definition| (row, definition))
+                        })
+                        .transpose()?;
+                    history_reason(
+                        ordinary,
+                        (&current, reader.manifest(current.manifest)?),
+                        previous,
+                        &mut sources,
+                        &mut next_path,
+                    )?
+                }
             };
             examined += 1;
             if let Some(reason) = reason {

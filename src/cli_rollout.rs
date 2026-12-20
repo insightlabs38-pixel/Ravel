@@ -34,6 +34,9 @@ pub(super) enum RolloutRead {
         repository: uuid::Uuid,
         #[arg(long)]
         commit: ObjectId,
+        /// Match if an exact component pin contains this native Commit in its history.
+        #[arg(long)]
+        contains: bool,
         /// Also inspect inactive retained generations.
         #[arg(long)]
         retained: bool,
@@ -358,6 +361,7 @@ fn run_read(cli: &crate::Cli, at: &Path, command: &RolloutRead) -> io::Result<()
     if let RolloutRead::TracePin {
         repository,
         commit,
+        contains,
         retained,
         after,
         scan,
@@ -366,16 +370,20 @@ fn run_read(cli: &crate::Cli, at: &Path, command: &RolloutRead) -> io::Result<()
     {
         let root = Roots::discover_project(at)?
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no enclosing Ravel Project"))?;
-        let page = Project::open_read_only(&root)?.rollout_pin_evidence(
-            &ravel::project_history::RolloutPinQuery {
-                repository: *repository,
-                commit: *commit,
-                retained: *retained,
-                after: *after,
-                scan: *scan,
-                limit: *limit,
-            },
-        )?;
+        let project = Project::open_read_only(&root)?;
+        let query = ravel::project_history::RolloutPinQuery {
+            repository: *repository,
+            commit: *commit,
+            retained: *retained,
+            after: *after,
+            scan: *scan,
+            limit: *limit,
+        };
+        let page = if *contains {
+            project.rollout_contains_commit_evidence(&query)?
+        } else {
+            project.rollout_pin_evidence(&query)?
+        };
         if cli.json {
             return writeln!(out, "{}", json!({"schema":1,"rollout_pin_evidence":page}));
         }

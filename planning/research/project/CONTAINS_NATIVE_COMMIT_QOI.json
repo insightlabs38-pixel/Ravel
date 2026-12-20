@@ -1,0 +1,10 @@
+{
+  "qoi_git_tip": "ffb2d2cb74a1de60819b21b939f7209aa53e91c1",
+  "wanted_native_second_parent_git_id": "4ab68bbd20618a663255625160c40875713f5485",
+  "merge_git": "4461cc37ef08b24f157a5ab7c3f7d6c9e6caa6c0",
+  "published_snapshots": 64,
+  "contains": 17,
+  "does_not_contain": 47,
+  "exact_set_matches_independent_git": true,
+  "project_ref_creation_leaves_exact_query_unchanged": true
+}

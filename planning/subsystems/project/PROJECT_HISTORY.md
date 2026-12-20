@@ -166,3 +166,31 @@ The selection and its closure are captured in one database read.
 The all-ref backup remains the default. A Project with 257 names kept the
 full-backup cap but restored an exact two-ref compact archive and a
 later increment independently, without including its other names.
+
+### Trace an included change from components to published Snapshots and rollouts
+
+`contains_commit(COMPONENT,NATIVE_COMMIT_ID,SET)` selects a published Snapshot
+when its exact component pin includes that native Commit along any verified
+parent route. It includes the pinned Commit itself and ancestry through a second
+merge parent. It does not infer equivalent cherry-picks. An exact `pinned` query remains
+metadata-only; ancestry needs the matching local native owner and refuses
+missing required graph data instead of assuming a negative.
+
+```sh
+ravel project snapshot query 'contains_commit(app,NATIVE_COMMIT_ID,ancestors(main))'
+ravel project snapshot history-page main --component app --contains-commit NATIVE_COMMIT_ID
+ravel project rollout trace-pin --repository REPO_UUID --commit NATIVE_COMMIT_ID --contains --retained
+```
+
+The page can resume from its exact next Snapshot even after a ref moves.
+The rollout command reports recorded generation and Run IDs, not live probes
+or publication authority. Without `--contains`, it still matches only the
+exact pin and works with the original native repositories gone.
+
+The [real QOI holdout](../../research/project/CONTAINS_NATIVE_COMMIT_QOI.json)
+matched Git across 64 published Snapshots: 17 contained a chosen merge
+second-parent Commit and 47 did not. A separate native fixture paged through
+all 4,203 Snapshots and included a real native ancestor rather than only the
+pinned tip. The release fixture found a later recorded rollout containing
+the earlier Commit, while exact-pin lookup continued to find only the
+earlier retained generation.

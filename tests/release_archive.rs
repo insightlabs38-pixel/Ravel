@@ -288,6 +288,53 @@ fn archive_fixture(use_s3: bool, wide: bool, body_bank: bool) {
     assert!(recent.generations[0].desired);
     assert!(!recent.generations[0].recorded_serving);
     assert_ne!(recent.runs[0].id, first_run);
+    let contains = call(&root)
+        .args([
+            "project",
+            "rollout",
+            "trace-pin",
+            "--repository",
+            &pin_query.repository.to_string(),
+            "--commit",
+            &pin_query.commit.to_string(),
+            "--contains",
+        ])
+        .output()
+        .unwrap();
+    assert!(contains.status.success(), "{contains:?}");
+    let evidence: serde_json::Value = serde_json::from_slice(&contains.stdout).unwrap();
+    assert_eq!(evidence["rollout_pin_evidence"]["ancestry"], true);
+    assert_eq!(
+        evidence["rollout_pin_evidence"]["matches"][0]["id"],
+        latest.id.to_string()
+    );
+    assert_eq!(
+        evidence["rollout_pin_evidence"]["matches"][0]["snapshot"],
+        tip.to_string()
+    );
+    assert_eq!(
+        evidence["rollout_pin_evidence"]["matches"][0]["components"][0],
+        first_pin.component.to_string()
+    );
+    let retained_ancestry = project
+        .rollout_contains_commit_evidence(&ravel::project_history::RolloutPinQuery {
+            repository: pin_query.repository,
+            commit: pin_query.commit,
+            retained: true,
+            after: None,
+            scan: 16,
+            limit: 4,
+        })
+        .unwrap();
+    let generations = retained_ancestry
+        .matches
+        .into_iter()
+        .map(|row| row.generation.id)
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(
+        generations,
+        std::collections::BTreeSet::from([historical.id, latest.id])
+    );
     let hidden = d.path().join("first-repo-offline-for-reverse-trace");
     fs::rename(&sources[0].1, &hidden).unwrap();
     let artifact = &active.runs[0].outputs[0].artifact;
@@ -322,6 +369,11 @@ fn archive_fixture(use_s3: bool, wide: bool, body_bank: bool) {
             .unwrap()
             .len(),
         2
+    );
+    assert!(
+        project
+            .rollout_contains_commit_evidence(&pin_query)
+            .is_err()
     );
     let ordinary = call(&root)
         .args([
