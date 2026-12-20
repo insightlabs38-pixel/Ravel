@@ -668,6 +668,9 @@ pub(super) struct S3Args {
     bucket: String,
     #[arg(long)]
     prefix: String,
+    /// Reuse an existing exact --resume-dir without writing to it.
+    #[arg(long, global = true)]
+    resume_read_only: bool,
     #[command(subcommand)]
     command: S3Command,
 }
@@ -1138,6 +1141,62 @@ enum S3ProjectCommand {
 #[cfg(feature = "s3")]
 fn s3(cli: &crate::Cli, args: &S3Args) -> io::Result<serde_json::Value> {
     use ravel::s3_remote::{S3Config, S3Remote};
+    let (resume_dir, resume_budget) = match &args.command {
+        S3Command::Fetch(S3RepositoryFetchArgs {
+            resume_dir,
+            resume_byte_budget,
+            ..
+        })
+        | S3Command::Clone(S3RepositoryCloneArgs {
+            resume_dir,
+            resume_byte_budget,
+            ..
+        })
+        | S3Command::ReleaseFetch {
+            resume_dir,
+            resume_byte_budget,
+            ..
+        }
+        | S3Command::ReleaseFetchSource {
+            resume_dir,
+            resume_byte_budget,
+            ..
+        }
+        | S3Command::ReleaseFetchOutputs {
+            resume_dir,
+            resume_byte_budget,
+            ..
+        }
+        | S3Command::ArtifactFetch {
+            resume_dir,
+            resume_byte_budget,
+            ..
+        }
+        | S3Command::Project(
+            S3ProjectCommand::Clone(S3ProjectCloneArgs {
+                resume_dir,
+                resume_byte_budget,
+                ..
+            })
+            | S3ProjectCommand::Fetch(S3ProjectFetchArgs {
+                resume_dir,
+                resume_byte_budget,
+                ..
+            })
+            | S3ProjectCommand::CloneComponent(S3ProjectCloneComponentArgs {
+                resume_dir,
+                resume_byte_budget,
+                ..
+            }),
+        ) => (resume_dir.as_deref(), *resume_byte_budget),
+        _ => (None, None),
+    };
+    if args.resume_read_only && resume_dir.is_none() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "--resume-read-only requires --resume-dir on a supported fetch",
+        ));
+    }
     let config = S3Config {
         endpoint: &args.endpoint,
         region: &args.region,
@@ -1181,39 +1240,6 @@ fn s3(cli: &crate::Cli, args: &S3Args) -> io::Result<serde_json::Value> {
         ) => *byte_budget,
         _ => None,
     };
-    let resume_budget = match &args.command {
-        S3Command::Fetch(S3RepositoryFetchArgs {
-            resume_byte_budget, ..
-        })
-        | S3Command::Clone(S3RepositoryCloneArgs {
-            resume_byte_budget, ..
-        })
-        | S3Command::ReleaseFetch {
-            resume_byte_budget, ..
-        }
-        | S3Command::ReleaseFetchSource {
-            resume_byte_budget, ..
-        }
-        | S3Command::ReleaseFetchOutputs {
-            resume_byte_budget, ..
-        }
-        | S3Command::ArtifactFetch {
-            resume_byte_budget, ..
-        }
-        | S3Command::Project(
-            S3ProjectCommand::Clone(S3ProjectCloneArgs {
-                resume_byte_budget, ..
-            })
-            | S3ProjectCommand::Fetch(S3ProjectFetchArgs {
-                resume_byte_budget, ..
-            })
-            | S3ProjectCommand::CloneComponent(S3ProjectCloneComponentArgs {
-                resume_byte_budget,
-                ..
-            }),
-        ) => *resume_byte_budget,
-        _ => None,
-    };
     let release_budget = match &args.command {
         S3Command::ReleasePush {
             transfer_byte_budget,
@@ -1241,7 +1267,8 @@ fn s3(cli: &crate::Cli, args: &S3Args) -> io::Result<serde_json::Value> {
         .with_repository_byte_budget(transfer_budget)
         .with_project_byte_budget(project_budget)
         .with_release_transfer_byte_budget(release_budget)
-        .with_resume_byte_budget(resume_budget);
+        .with_resume_byte_budget(resume_budget)
+        .with_read_only_resume(args.resume_read_only);
     Ok(match &args.command {
         S3Command::Init { .. } | S3Command::ProbeConditionalWrites => unreachable!(),
         S3Command::ReleasePush {

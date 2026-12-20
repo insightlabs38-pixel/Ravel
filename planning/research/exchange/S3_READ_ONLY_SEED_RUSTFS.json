@@ -1,0 +1,15 @@
+{
+  "commit": "06c929fbb16d365f726ac51a9182c4d99cf7d3e2c4be5ddac69abcd9a15dc56d",
+  "bytes": 67108901,
+  "portable_seed_unchanged": true,
+  "exact_clone": true,
+  "source_offline": true,
+  "recovered": {
+    "fetched_bytes": 8388608,
+    "fetched_parts": 1,
+    "retained_bytes": 58720293,
+    "reused_bytes": 58720293,
+    "reused_parts": 8
+  },
+  "test_provider": "RustFS-1.1.0"
+}

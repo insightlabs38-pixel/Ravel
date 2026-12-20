@@ -4,7 +4,7 @@ set -euo pipefail
 test "$#" -eq 2 || { echo 'Usage: s3-resume-scratch-holdout.sh RAVEL SCRATCH' >&2; exit 2; }
 ravel=$(realpath "$1")
 root=$(mktemp -d "$(realpath "$2")/ravel-resume-cut.XXXXXX")
-trap 'rm -rf -- "$root"' EXIT
+trap 'chmod u+w "$root/seed" 2>/dev/null || true; rm -rf -- "$root"' EXIT
 : "${RAVEL_S3_TEST_ENDPOINT:?local S3 endpoint}"
 : "${RAVEL_S3_TEST_BUCKET:?local S3 bucket}"
 case "$RAVEL_S3_TEST_ENDPOINT" in http://127.0.0.1:*|http://localhost:*) ;; *) exit 2 ;; esac
@@ -34,6 +34,35 @@ s3 source push >/dev/null
 mv "$root/source" "$root/source-offline"
 s3 . clone --expect-head "$tip" --into "$root/first" --resume-dir "$root/cache" \
     --resume-byte-budget "$bytes" >"$root/first.json"
+if [[ "${RAVEL_TEST_READ_ONLY_SEED:-0}" == 1 ]]; then
+    mkdir "$root/seed"
+    cp "$root/cache/repository-resume.json" "$root/seed/"
+    cp "$root/cache"/part-* "$root/seed/"
+    seed_parts=("$root/seed"/part-*)
+    test "${#seed_parts[@]}" -eq 9
+    missing=$(stat -c '%s' "${seed_parts[0]}")
+    rm -- "${seed_parts[0]}" # A deliberately incomplete disposable imported seed.
+    chmod a-w "$root/seed"/*
+    chmod a-w "$root/seed"
+    (cd "$root/seed"; sha256sum * | sort) >"$root/seed.before"
+    s3 . clone --expect-head "$tip" --into "$root/recovered" --resume-dir "$root/seed" \
+        --resume-read-only --resume-byte-budget "$bytes" >"$root/recovered.json"
+    (cd "$root/seed"; sha256sum * | sort) >"$root/seed.after"
+    cmp "$root/seed.before" "$root/seed.after"
+    test ! -e "$root/seed/resume.lock"
+    test "$(r recovered show @ | jq -er .id)" = "$tip"
+    sha256sum "$root/recovered/wide.bin" | cut -d' ' -f1 | cmp - "$root/source.sha"
+    r recovered verify --deep >/dev/null
+    jq -ecn --arg tip "$tip" --argjson bytes "$bytes" --argjson missing "$missing" \
+      --slurpfile recovered "$root/recovered.json" '
+      $recovered[0].resume_parts as $r
+      | if ($r.fetched_parts==1 and $r.fetched_bytes==$missing and $r.reused_parts==8
+            and $r.reused_bytes==($bytes-$missing) and $r.retained_bytes==($bytes-$missing))
+        then {commit:$tip, bytes:$bytes, portable_seed_unchanged:true, exact_clone:true,
+              source_offline:true, recovered:$r}
+        else error("unexpected read-only cache receipt") end'
+    exit
+fi
 # The unit test makes three real process cuts. Here reproduce only the
 # normal same-inode names left after linking a fully verified part.
 cache_parts=("$root/cache"/part-*)

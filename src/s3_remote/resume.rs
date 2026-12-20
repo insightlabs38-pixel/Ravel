@@ -33,6 +33,7 @@ const MARKER_LIMIT: u64 = 4096;
 pub(super) struct ResumeBudget {
     bytes: u64,
     records: usize,
+    read_only: bool,
 }
 
 impl ResumeBudget {
@@ -41,7 +42,19 @@ impl ResumeBudget {
         Self {
             bytes,
             records: RECORDS.max(full_parts),
+            read_only: false,
         }
+    }
+
+    pub(super) fn with_read_only(mut self, read_only: bool) -> Self {
+        self.read_only = read_only;
+        self
+    }
+
+    pub(super) fn with_byte_limit(self, bytes: Option<u64>) -> Self {
+        bytes
+            .map_or_else(Self::default, Self::new)
+            .with_read_only(self.read_only)
     }
 }
 
@@ -134,11 +147,41 @@ pub struct ResumePartStats {
 
 pub(super) struct PartStage {
     directory: Dir,
-    root_sync: File,
-    lease: File,
+    writer: Option<ResumeWriter>,
     usage: Cell<(usize, u64)>,
     budget: ResumeBudget,
     stats: Cell<ResumePartStats>,
+}
+
+struct ResumeWriter {
+    root_sync: File,
+    _lease: ResumeLease,
+}
+
+struct ResumeLease(File);
+
+impl ResumeLease {
+    fn acquire(file: File) -> io::Result<Self> {
+        FileExt::try_lock_exclusive(&file).map_err(|error| {
+            if error.kind() == io::ErrorKind::WouldBlock {
+                io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "resume directory has another active writer",
+                )
+            } else {
+                error
+            }
+        })?;
+        Ok(Self(file))
+    }
+}
+
+impl Drop for ResumeLease {
+    fn drop(&mut self) {
+        // Explicitly unlock even if a just-forked child temporarily shares
+        // the descriptor. This also covers all failed opens after acquisition.
+        let _ = FileExt::unlock(&self.0);
+    }
 }
 
 pub(super) fn require_independent_paths(into: &Path, stage: &Path) -> io::Result<()> {
@@ -146,6 +189,13 @@ pub(super) fn require_independent_paths(into: &Path, stage: &Path) -> io::Result
         let name = path
             .file_name()
             .ok_or_else(|| invalid("resume and destination need explicit names"))?;
+        // Existing aliases (including case-folding volumes) denote the
+        // underlying entry, not a new slot with differently spelled bytes.
+        match std::fs::canonicalize(path) {
+            Ok(physical) => return Ok(physical),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+            Err(error) => return Err(error),
+        }
         let parent = path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
@@ -206,10 +256,13 @@ impl PartStage {
         mismatch: &str,
         budget: ResumeBudget,
     ) -> io::Result<Self> {
+        if budget.read_only {
+            return Self::open_existing_seed(path, owner, pin, mismatch, budget);
+        }
         if !cfg!(unix) {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
-                "S3 resume currently requires a private Unix directory",
+                "Writable S3 resume requires a private Unix directory; a verified seed can be opened read-only",
             ));
         }
         let parent_path = path
@@ -261,17 +314,7 @@ impl PartStage {
                 "resume directory has parts but no complete owner marker",
             ));
         }
-        let lease = open_lease(&directory)?;
-        FileExt::try_lock_exclusive(&lease).map_err(|error| {
-            if error.kind() == io::ErrorKind::WouldBlock {
-                io::Error::new(
-                    io::ErrorKind::WouldBlock,
-                    "resume directory has another active writer",
-                )
-            } else {
-                error
-            }
-        })?;
+        let lease = ResumeLease::acquire(open_lease(&directory)?)?;
         let root_sync = File::open(path)?;
         if same_file::Handle::from_file(directory.try_clone()?.into_std_file())?
             != same_file::Handle::from_file(root_sync.try_clone()?)?
@@ -309,17 +352,65 @@ impl PartStage {
             let pending = format!("{TEMP_PREFIX}{}", Uuid::new_v4().simple());
             publish_private(&directory, &root_sync, &pending, owner, &bytes)?;
         }
-        Ok(Self {
+        Ok(Self::from_inventory(
             directory,
-            root_sync,
-            lease,
+            Some(ResumeWriter {
+                root_sync,
+                _lease: lease,
+            }),
+            actual,
+            budget,
+        ))
+    }
+
+    fn open_existing_seed<P: serde::de::DeserializeOwned + Eq>(
+        path: &Path,
+        owner: &str,
+        pin: &P,
+        mismatch: &str,
+        budget: ResumeBudget,
+    ) -> io::Result<Self> {
+        let parent_path = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let name = path
+            .file_name()
+            .ok_or_else(|| invalid("resume directory needs an explicit name"))?;
+        let parent = Dir::open_ambient_dir(parent_path, ambient_authority())?;
+        let directory = parent.open_dir_nofollow(name)?;
+        let mut marker = open_regular(&directory, owner)?
+            .ok_or_else(|| invalid("read-only resume needs a complete existing owner marker"))?;
+        let bytes = crate::io::read_bounded(&mut marker, MARKER_LIMIT)?;
+        let found: P = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
+        if &found != pin {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("resume directory belongs to a {mismatch}"),
+            ));
+        }
+        // No lock, directory, or file creation. A mutable external seed is
+        // never authority: fetch checks every byte against the pinned part ID.
+        let actual = inventory(&directory, owner, budget)?;
+        Ok(Self::from_inventory(directory, None, actual, budget))
+    }
+
+    fn from_inventory(
+        directory: Dir,
+        writer: Option<ResumeWriter>,
+        actual: Inventory,
+        budget: ResumeBudget,
+    ) -> Self {
+        Self {
+            directory,
+            writer,
             usage: Cell::new((actual.entries, actual.bytes)),
             budget,
             stats: Cell::new(ResumePartStats {
                 retained_bytes: actual.bytes,
                 ..ResumePartStats::default()
             }),
-        })
+        }
     }
 
     pub(super) fn fetch(
@@ -355,13 +446,13 @@ impl PartStage {
         let mut stats = self.stats.get();
         stats.fetched_parts += 1;
         stats.fetched_bytes += length as u64;
-        if let Some(next) = used
+        let admissible = used
             .checked_add(length as u64)
-            .filter(|&n| n <= self.budget.bytes && files < self.budget.records)
-        {
+            .filter(|&n| n <= self.budget.bytes && files < self.budget.records);
+        if let Some((writer, next)) = self.writer.as_ref().zip(admissible) {
             publish_private(
                 &self.directory,
-                &self.root_sync,
+                &writer.root_sync,
                 PART_SCRATCH,
                 &name,
                 &bytes,
@@ -381,12 +472,6 @@ impl PartStage {
 
     pub(super) fn stats(&self) -> ResumePartStats {
         self.stats.get()
-    }
-}
-
-impl Drop for PartStage {
-    fn drop(&mut self) {
-        let _ = FileExt::unlock(&self.lease);
     }
 }
 
@@ -533,6 +618,115 @@ fn publish_private(
 #[cfg(test)]
 fn part_scratch_test_boundary(expected: &str) -> bool {
     std::env::var("RAVEL_TEST_RESUME_PART_SCRATCH").as_deref() == Ok(expected)
+}
+
+#[cfg(test)]
+mod portable_seed_tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn exact_seed_reuses_only_checked_bytes_without_a_writer_or_new_cache_files() {
+        let scratch = tempfile::tempdir().unwrap();
+        let source = scratch.path().join("portable-seed");
+        fs::create_dir(&source).unwrap();
+        let pin = ResumePin::new(
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            blob_id(b"snapshot"),
+            blob_id(b"bank"),
+        );
+        let owned = serde_json::to_vec(&pin).unwrap();
+        fs::write(source.join(OWNER), &owned).unwrap();
+        let reused = blob_id(b"seed");
+        let missing = blob_id(b"network");
+        let path = source.join(format!("{PART_PREFIX}{reused}"));
+        fs::write(&path, b"seed").unwrap();
+        let budget = ResumeBudget::new(4).with_read_only(true);
+        let view = PartStage::open(&source, &pin, budget).unwrap();
+        assert_eq!(
+            view.fetch(reused, 4, || panic!("already verified seed bytes"))
+                .unwrap(),
+            b"seed"
+        );
+        for _ in 0..2 {
+            assert_eq!(
+                view.fetch(missing, 7, || Ok(b"network".to_vec())).unwrap(),
+                b"network"
+            );
+        }
+        let stats = view.stats();
+        assert_eq!(
+            (
+                stats.reused_parts,
+                stats.fetched_parts,
+                stats.retained_bytes
+            ),
+            (1, 2, 4)
+        );
+        assert!(!source.join(LEASE).exists());
+        assert!(!source.join(PART_SCRATCH).exists());
+        assert!(!source.join(format!("{PART_PREFIX}{missing}")).exists());
+        assert_eq!(fs::read(source.join(OWNER)).unwrap(), owned);
+        assert_eq!(fs::read(&path).unwrap(), b"seed");
+        // Concurrent or copied changes are never accepted as cached content.
+        fs::write(&path, b"torn").unwrap();
+        assert!(
+            view.fetch(reused, 4, || panic!("damage is not bypassed"))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn seed_and_destination_must_refer_to_independent_entries() {
+        let scratch = tempfile::tempdir().unwrap();
+        let seed = scratch.path().join("PartSeed");
+        fs::create_dir(&seed).unwrap();
+        assert!(require_independent_paths(&seed, &seed).is_err());
+        assert!(require_independent_paths(&seed.join("new-target"), &seed).is_err());
+        assert!(require_independent_paths(&scratch.path().join("new-target"), &seed).is_ok());
+
+        let alternate = scratch.path().join("partseed");
+        if alternate.is_dir() {
+            assert!(require_independent_paths(&alternate, &seed).is_err());
+            assert!(require_independent_paths(&alternate.join("nested"), &seed).is_err());
+        }
+    }
+
+    #[test]
+    fn read_only_seed_requires_exact_preexisting_owner_and_checks_the_budget() {
+        let scratch = tempfile::tempdir().unwrap();
+        let source = scratch.path().join("seed");
+        let pin = ResumePin::new(
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            blob_id(b"snapshot"),
+            blob_id(b"bank"),
+        );
+        let other = ResumePin::new(
+            pin.remote,
+            pin.project,
+            blob_id(b"other snapshot"),
+            blob_id(b"bank"),
+        );
+        let budget = ResumeBudget::new(3).with_read_only(true);
+        assert!(PartStage::open(&source, &pin, budget).is_err());
+        assert!(!source.exists());
+        fs::create_dir(&source).unwrap();
+        assert!(PartStage::open(&source, &pin, budget).is_err());
+        assert!(fs::read_dir(&source).unwrap().next().is_none());
+        let marker = serde_json::to_vec(&pin).unwrap();
+        fs::write(source.join(OWNER), &marker).unwrap();
+        assert!(PartStage::open(&source, &other, budget).is_err());
+        fs::write(
+            source.join(format!("{PART_PREFIX}{}", blob_id(b"four"))),
+            b"four",
+        )
+        .unwrap();
+        assert!(PartStage::open(&source, &pin, budget).is_err());
+        assert!(!source.join(LEASE).exists());
+        assert_eq!(fs::read(source.join(OWNER)).unwrap(), marker);
+    }
 }
 
 #[cfg(all(test, unix))]
@@ -1046,6 +1240,20 @@ mod tests {
     }
 
     #[test]
+    fn cache_lease_drop_unlocks_even_with_an_inherited_descriptor() {
+        let temporary = tempfile::tempdir().unwrap();
+        let directory = Dir::open_ambient_dir(temporary.path(), ambient_authority()).unwrap();
+        let first = ResumeLease::acquire(open_lease(&directory).unwrap()).unwrap();
+        let inherited = first.0.try_clone().unwrap();
+        assert!(ResumeLease::acquire(open_lease(&directory).unwrap()).is_err());
+        drop(first);
+        let second = ResumeLease::acquire(open_lease(&directory).unwrap()).unwrap();
+        drop(inherited);
+        assert!(ResumeLease::acquire(open_lease(&directory).unwrap()).is_err());
+        drop(second);
+    }
+
+    #[test]
     fn an_explicit_cache_budget_can_grow_but_does_not_change_identity_or_admit_wrong_parts() {
         let temporary = tempfile::tempdir().unwrap();
         let path = temporary.path().join("private");
@@ -1103,6 +1311,7 @@ mod tests {
         ResumeBudget {
             bytes: 6,
             records: 2,
+            read_only: false,
         }
     }
 

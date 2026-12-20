@@ -797,7 +797,15 @@ impl S3Remote {
     /// Override only private verified part retention. This never authorizes
     /// additional decoded transfer bytes or any new remote access.
     pub fn with_resume_byte_budget(mut self, bytes: Option<u64>) -> Self {
-        self.resume_budget = bytes.map_or_else(Default::default, resume::ResumeBudget::new);
+        self.resume_budget = self.resume_budget.with_byte_limit(bytes);
+        self
+    }
+
+    /// Use a caller-selected, exact existing resume seed without retaining
+    /// downloads or creating a durable writer lease. Missing parts are still
+    /// obtained and verified using the same explicit provider request.
+    pub fn with_read_only_resume(mut self, read_only: bool) -> Self {
+        self.resume_budget = self.resume_budget.with_read_only(read_only);
         self
     }
 

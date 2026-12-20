@@ -908,7 +908,7 @@ entry count are checked; excess new parts are still verified and consumed
 but not retained. Opening an existing cache with too small a budget
 refuses without erasing it. To continue, repeat the wider budget or use a
 new empty cache. Owner/Pin checks, full object verification and independent
-transfer byte limits are unchanged. These private caches remain Unix-only.
+transfer byte limits are unchanged. Creating and extending a private cache still requires Unix.
 
 In [the RustFS holdout](../../../scripts/s3-wide-resume-cache-holdout.sh),
 a 603,979,776-byte Blob occupied 72 distinct parts. The default cache
@@ -917,3 +917,28 @@ reused all 72 and fetched no Blob-part bytes (remote metadata still
 checked). All three clones independently verified the same exact bytes
 and Commit with the native sender offline; shrinking the cache by one
 byte refused. This is recovery efficiency, not added transfer authority.
+
+### Use an existing checked cache as a portable seed
+
+On a supported resumable fetch or clone, combine `--resume-dir PATH`
+with `--resume-read-only`. Point it to an existing cache exported from
+the same exact repository ref and generation, Project Snapshot and bank,
+or immutable output. Ravel checks the existing owner marker and the size
+and identity of every reused part. It fetches missing parts from the
+explicit S3 source without keeping them in the seed. No lease, owner
+marker, partial file, or cleanup is created in the seed directory.
+The receiver and seed directories must remain independent.
+
+This also permits using a seed on Windows without promising writable
+Windows staging. The explicit provider can still be needed for
+metadata, verification and missing bytes. It is not an offline remote
+or permission to trust a different generation. A wrong owner or damaged
+saved part refuses rather than silently treating it as verified.
+
+A real RustFS clone reused eight parts (58,720,293 bytes) from a
+read-only incomplete seed, fetched one missing 8 MiB part, and
+deep-verified the cloned Commit with the native sender offline. Every
+seed file and its name stayed unchanged. The Windows GNU all-target
+cross-check passed; the dedicated native Windows test covers the local
+seed contract, not provider networking.
+[Exact provider receipt](../../research/exchange/S3_READ_ONLY_SEED_RUSTFS.json).

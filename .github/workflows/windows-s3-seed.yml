@@ -1,0 +1,28 @@
+name: Native Windows S3 seed
+on:
+  push:
+    branches: [develop, main]
+    paths:
+      - '.github/workflows/windows-s3-seed.yml'
+      - 'Cargo.lock'
+      - 'Cargo.toml'
+      - 'src/s3_remote.rs'
+      - 'src/s3_remote/resume.rs'
+      - 'src/cli_remote.rs'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  read-only-seed:
+    runs-on: windows-2022
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        env:
+          GIT_DEFAULT_HASH: sha256
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - run: rustup toolchain install 1.85.1 --profile minimal
+      - name: Validate an exact portable seed without a provider or writes
+        run: 'cargo +1.85.1 test --locked --features s3 --lib s3_remote::resume::portable_seed_tests::'
