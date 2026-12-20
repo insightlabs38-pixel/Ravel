@@ -34,7 +34,8 @@ mod rebuild;
 pub use preview::{ArchivePreview, ArchivePreviewProof, preview_static_generation_archive};
 #[cfg(any(unix, all(windows, feature = "windows-host")))]
 pub use rebuild::{
-    ArchiveRebuild, ArchiveRebuildReceipt, ArchiveRebuiltService, rebuild_static_generation_archive,
+    ArchiveOutputComparison, ArchiveOutputDifference, ArchiveOutputIdentity, ArchiveRebuild,
+    ArchiveRebuildReceipt, ArchiveRebuiltService, rebuild_static_generation_archive,
 };
 
 const MANIFEST: &str = "REPRODUCTION.json";

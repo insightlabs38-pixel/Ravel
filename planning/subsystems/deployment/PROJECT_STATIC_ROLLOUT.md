@@ -313,3 +313,16 @@ recovered historical 2,164,260,864-byte Blob matched exactly, while the
 successful release's checkout did not contain it. The 8.85 MB source
 wire size reflects deliberately repeated test data, not a compression
 claim. Undersized wire and decoded budgets left no published destination.
+
+Rebuild reports exact changed output paths and distinguishes content from
+mode changes. It compares checked manifests; it does not read output
+bodies a second time. `--max-output-differences` limits detailed rows
+across the report while retaining exact totals, including omissions.
+A task without a verified output is reported as missing, not as a
+generation that deleted every file.
+
+In the [QOI rebuild control](../../research/exchange/RELEASE_REBUILD_OUTPUT_DIFFERENCES.jsonl),
+the codec and its outputs matched after both repositories went offline.
+The environment-sensitive service differed only in the content of
+`index.html`; its mode was unchanged. Both builds were fresh,
+non-authoritative Runs and could not promote a release.

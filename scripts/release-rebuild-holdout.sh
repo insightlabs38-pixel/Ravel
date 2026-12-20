@@ -94,10 +94,22 @@ assert not report["publication_eligible"] and not report["rebuilt"]["full_covera
 assert report["rebuilt"]["id"] != report["archive"]["run"]
 assert services == {"codec": True, "environment": arm == "equal"}
 assert report["matches"] == (arm == "equal")
+details = {service["service"]: service["output_comparison"] for service in report["services"]}
+assert details["codec"] == {"differences": 0, "omitted": 0, "files": []}
+env = details["environment"]
+assert env["differences"] == (1 if arm == "varied" else 0) and env["omitted"] == 0
+if arm == "varied":
+    changed, = env["files"]
+    assert (changed["path"], changed["change"]) == ("index.html", "content")
+    assert changed["before"]["blob"] != changed["after"]["blob"]
+    assert changed["before"]["mode"] == changed["after"]["mode"]
+else:
+    assert not env["files"]
 print(json.dumps({"arm": arm, "archive": report["archive"]["id"], "engine_commit": sys.argv[3],
                   "qoi_commit": sys.argv[4], "source_offline": True, "fresh_non_authoritative": True,
                   "archived_source_bytes": report["archive"]["source_bytes"],
-                  "rebuilt_service_matches": services}, sort_keys=True))
+                  "rebuilt_service_matches": services,
+                  "output_comparison": details}, sort_keys=True))
 PY
     mv "$d/archive" "$d/archive-$arm"
 done

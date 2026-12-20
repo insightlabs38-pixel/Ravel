@@ -159,6 +159,9 @@ pub(super) struct ProjectRebuildReleaseArchiveArgs {
     output_budget: Option<u64>,
     #[command(flatten)]
     source_admission: ReleaseSourceAdmission,
+    /// Limit detailed changed-path rows across all services (counts remain exact).
+    #[arg(long, default_value_t = 128, value_parser = clap::value_parser!(u16).range(0..=16_384))]
+    max_output_differences: u16,
 }
 
 #[cfg(any(unix, all(windows, feature = "windows-host")))]
@@ -668,6 +671,7 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
         artifact_budget,
         output_budget,
         source_admission,
+        max_output_differences,
     }) = command
     {
         let report = ravel::release_archive::rebuild_static_generation_archive(
@@ -680,6 +684,7 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
                 artifact_budget: *artifact_budget,
                 output_budget: *output_budget,
                 source_budget: (*source_admission).into(),
+                max_output_differences: *max_output_differences as usize,
             },
         )?;
         if cli.json {
@@ -696,6 +701,14 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
                         "output differs or is missing"
                     }
                 )?;
+                if let Some(details) = &service.output_comparison {
+                    for row in &details.files {
+                        writeln!(out, "  {}: {}", row.path, row.change)?;
+                    }
+                    if details.omitted != 0 {
+                        writeln!(out, "  {} additional changed paths", details.omitted)?;
+                    }
+                }
             }
             writeln!(
                 out,
