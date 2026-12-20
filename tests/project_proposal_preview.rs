@@ -188,12 +188,12 @@ fn preview_fixture(image: Option<String>) {
     assert_eq!(pending.snapshot, proposal.snapshot.id.to_string());
     assert!(pending.runs.is_empty() && pending.generations.is_empty());
     let ledger = d.path().join("preview-evidence");
-    let command = |budget: &str| {
+    let command = |operation: uuid::Uuid, requests: &str, budget: &str| {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_ravel"));
         cmd.args(["--json", "--at"]).arg(&root).args([
             "project",
             "preview-proposal",
-            &proposal.operation.to_string(),
+            &operation.to_string(),
             "--pipeline",
             "pipeline.toml",
             "--component",
@@ -206,7 +206,7 @@ fn preview_fixture(image: Option<String>) {
                 "--trusted-host"
             },
             "--requests",
-            "1",
+            requests,
             "--output-budget",
             "256",
             "--spool-budget",
@@ -215,7 +215,7 @@ fn preview_fixture(image: Option<String>) {
         cmd
     };
     assert!(
-        !command("256")
+        !command(proposal.operation, "1", "256")
             .arg("--evidence")
             .arg(root.join("unapproved"))
             .output()
@@ -224,7 +224,7 @@ fn preview_fixture(image: Option<String>) {
             .success()
     );
     assert!(!root.join("unapproved").exists());
-    let too_small = command("1").output().unwrap();
+    let too_small = command(proposal.operation, "1", "1").output().unwrap();
     assert!(!too_small.status.success());
     assert!(
         too_small.stdout.is_empty(),
@@ -239,7 +239,7 @@ fn preview_fixture(image: Option<String>) {
         }
     }
     let mut child = Guard(
-        command("256")
+        command(proposal.operation, "1", "256")
             .arg("--evidence")
             .arg(&ledger)
             .stdout(Stdio::piped())
@@ -337,34 +337,23 @@ fn preview_fixture(image: Option<String>) {
         assert_ne!(protected.snapshot.id, proposal.snapshot.id);
         assert_eq!(protected.snapshot.content, proposal.snapshot.content);
         let protected_ledger = d.path().join("protected-preview-evidence");
-        let mut receipt = None;
-        project
-            .preview_proposal(
-                ravel::project_preview::ProposalPreview {
-                    operation: protected.operation,
-                    path: &pipeline_path,
-                    component: "app",
-                    task: "compose",
-                    docker: false,
-                    port: 0,
-                    requests: Some(0),
-                    evidence: Some(&protected_ledger),
-                    output_budget: Some(256),
-                    spool_budget: Some(256),
-                },
-                |ready| {
-                    receipt = Some(ready);
-                    Ok(())
-                },
-            )
+        // Use the shipped executable, which owns the Windows worker
+        // handshake. An integration test binary cannot act as that worker.
+        let proof = command(protected.operation, "0", "256")
+            .arg("--evidence")
+            .arg(&protected_ledger)
+            .output()
             .unwrap();
-        let receipt = receipt.unwrap();
-        assert_eq!(receipt.snapshot, protected.snapshot.id.to_string());
-        assert_eq!(receipt.pipeline, pipeline.to_string());
-        assert!(!receipt.full_coverage);
+        assert!(proof.status.success(), "{proof:?}");
+        let proof: serde_json::Value = serde_json::from_slice(&proof.stdout).unwrap();
+        let receipt = &proof["proposal_preview"];
+        assert_eq!(receipt["snapshot"], protected.snapshot.id.to_string());
+        assert_eq!(receipt["pipeline"], pipeline.to_string());
+        assert_eq!(receipt["full_coverage"], false);
+        let preview_run = receipt["run"].as_str().unwrap().parse().unwrap();
         assert!(
             project
-                .attest_snapshot(protected.operation, receipt.run)
+                .attest_snapshot(protected.operation, preview_run)
                 .is_err()
         );
         let refusal = project.resume_snapshot(protected.operation).unwrap_err();
