@@ -100,6 +100,33 @@ pub(super) enum PoolCommand {
         #[arg(long)]
         plan: ravel::object::ObjectId,
     },
+    /// Export a completed loose quarantine as a standalone verified compact Blob pack (Unix).
+    #[cfg(unix)]
+    ExportLooseQuarantine {
+        path: PathBuf,
+        #[arg(long)]
+        expect_pool: uuid::Uuid,
+        #[arg(long)]
+        plan: ravel::object::ObjectId,
+        #[arg(long)]
+        into: PathBuf,
+    },
+    /// Release local quarantine names only against a verified independent backup (Unix).
+    #[cfg(unix)]
+    ReleaseLooseQuarantine {
+        path: PathBuf,
+        #[arg(long)]
+        expect_pool: uuid::Uuid,
+        #[arg(long)]
+        expect_root_set: ravel::object::ObjectId,
+        #[arg(long)]
+        plan: ravel::object::ObjectId,
+        #[arg(long)]
+        backup: PathBuf,
+        /// Require this exact exported pack to remove local names; omit to preview.
+        #[arg(long)]
+        expect_backup: Option<ravel::object::ObjectId>,
+    },
     /// List repository enrollments without changing any objects or refs.
     Status { path: PathBuf },
     /// Rebind the selected repository to its same relocated shared pool; never removes storage.
@@ -274,6 +301,65 @@ pub(super) fn run(cli: &crate::Cli, command: &PoolCommand) -> io::Result<()> {
                 )
             };
         }
+    }
+
+    #[cfg(unix)]
+    if let PoolCommand::ExportLooseQuarantine {
+        path,
+        expect_pool,
+        plan,
+        into,
+    } = command
+    {
+        let receipt = SharedPool::export_loose_quarantine(path, *expect_pool, *plan, into)?;
+        let mut out = io::stdout().lock();
+        return if cli.json {
+            writeln!(
+                out,
+                "{}",
+                json!({"schema":1,"loose_quarantine_backup":receipt})
+            )
+        } else {
+            writeln!(
+                out,
+                "Verified backup {}: {} Blob records, {} stored bytes.",
+                receipt.pack, receipt.blobs, receipt.bytes
+            )
+        };
+    }
+
+    #[cfg(unix)]
+    if let PoolCommand::ReleaseLooseQuarantine {
+        path,
+        expect_pool,
+        expect_root_set,
+        plan,
+        backup,
+        expect_backup,
+    } = command
+    {
+        let receipt = SharedPool::release_loose_quarantine(
+            path,
+            *expect_pool,
+            *plan,
+            *expect_root_set,
+            backup,
+            *expect_backup,
+        )?;
+        let mut out = io::stdout().lock();
+        return if cli.json {
+            writeln!(
+                out,
+                "{}",
+                json!({"schema":1,"loose_quarantine_release":receipt})
+            )
+        } else {
+            writeln!(
+                out,
+                "Exact backup {}: {} local names removed, {} still archived.",
+                receipt.backup, receipt.removed_names, receipt.archived_names
+            )
+        };
     }
 
     #[cfg(unix)]
@@ -741,7 +827,9 @@ pub(super) fn run(cli: &crate::Cli, command: &PoolCommand) -> io::Result<()> {
         | PoolCommand::QuarantinePack { .. }
         | PoolCommand::ReleaseQuarantine { .. }
         | PoolCommand::QuarantineLoose { .. }
-        | PoolCommand::RestoreLooseQuarantine { .. } => unreachable!(),
+        | PoolCommand::RestoreLooseQuarantine { .. }
+        | PoolCommand::ExportLooseQuarantine { .. }
+        | PoolCommand::ReleaseLooseQuarantine { .. } => unreachable!(),
         PoolCommand::Audit { .. }
         | PoolCommand::Rebind { .. }
         | PoolCommand::Checkpoint { .. }

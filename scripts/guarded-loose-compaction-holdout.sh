@@ -3,6 +3,7 @@
 # RAVEL_TEST_QUARANTINE=1 also checks safe quarantine of a superseded pack.
 # RAVEL_TEST_RELEASE_QUARANTINE=1 additionally tests reclaiming the archive name.
 # RAVEL_TEST_QUARANTINE_UNSEEN=1 qualifies reversible quarantine of an unstaged Blob.
+# RAVEL_TEST_RELEASE_UNSEEN=1 qualifies release against an independently retained pack.
 set -euo pipefail
 if [[ "$#" != 8 ]]; then
     echo 'Usage: guarded-loose-compaction-holdout.sh NEW_RAVEL OLD_RAVEL SCRATCH RAVEL_GIT OLD_PIN NEW_PIN QOI_GIT QOI_PIN' >&2
@@ -75,6 +76,44 @@ if [[ "${RAVEL_TEST_QUARANTINE_UNSEEN:-0}" == 1 ]]; then
     jq -n --arg orphan "$orphan" --slurpfile applied "$root/unseen-apply.json" --slurpfile restored "$root/unseen-restore.json" \
       '{orphan:$orphan,logical_bytes:33554432,applied:$applied[0].loose_quarantine,restored:$restored[0].loose_quarantine,
         exact_loose_record:true,staged_member_guard:true,previous_reader_passed:true}' >"$root/unseen.json"
+fi
+printf '%s\n' null >"$root/release-unseen.json"
+if [[ "${RAVEL_TEST_RELEASE_UNSEEN:-0}" == 1 ]]; then
+    mkdir "$root/companion/discarded" "$root/donor-check"
+    git -C "$source" archive "$newer" src | tar -x -C "$root/companion/discarded"
+    mapfile -d '' -t discarded < <(cd "$root/companion" && find discarded -type f -print0)
+    for path in "${discarded[@]}"; do
+        printf '\nNative disposable source holdout: %s\n' "$path" >>"$root/companion/$path"
+    done
+    run companion add --recursive discarded >"$root/discarded-stage"
+    mapfile -t dead < <(jq -r '.staged[].object' "$root/discarded-stage" | sort -u)
+    test "${#dead[@]}" -gt 100
+    run companion unstage "${discarded[@]}" >/dev/null
+    rm -rf -- "$root/companion/discarded"
+    req=()
+    for id in "${dead[@]}"; do req+=(--blob "$id"); done
+    clear=$(run . pool quarantine-loose "$root/bank" --expect-pool "$pool" --expect-root-set "$roots" "${req[@]}" | jq -er .loose_quarantine.plan)
+    run . pool quarantine-loose "$root/bank" --expect-pool "$pool" --expect-root-set "$roots" "${req[@]}" --expect-plan "$clear" >"$root/clear.json"
+    dir="$root/bank/loose-quarantine/$clear"
+    raw_bytes=0
+    for id in "${dead[@]}"; do
+        test "$(stat -c %h "$dir/$id")" -eq 1
+        raw_bytes=$((raw_bytes + $(stat -c %b "$dir/$id") * 512))
+    done
+    run . pool export-loose-quarantine "$root/bank" --expect-pool "$pool" --plan "$clear" --into "$root/external.pack" >"$root/exported.json"
+    pack_id=$(jq -er .loose_quarantine_backup.pack "$root/exported.json")
+    run . pool release-loose-quarantine "$root/bank" --expect-pool "$pool" --expect-root-set "$roots" --plan "$clear" --backup "$root/external.pack" --expect-backup "$pack_id" >"$root/released.json"
+    test "$(jq -er .loose_quarantine_release.removed_names "$root/released.json")" -eq "${#dead[@]}"
+    for id in "${dead[@]}"; do test ! -e "$dir/$id"; done
+    run donor-check init >/dev/null
+    recovered=$(run donor-check pack attach "$root/external.pack")
+    test "$(jq -er .attachment.pack <<<"$recovered")" = "$pack_id"
+    test "$(jq -er .attachment.entries <<<"$recovered")" -eq "${#dead[@]}"
+    backup_bytes=$(($(stat -c %b "$root/external.pack") * 512))
+    test "$backup_bytes" -lt "$raw_bytes"
+    jq -n --argjson raw "$raw_bytes" --argjson backup "$backup_bytes" --slurpfile release "$root/released.json" \
+      '{released_raw_allocated_bytes:$raw,standalone_pack_allocated_bytes:$backup,
+        checked_in_independent_receiver:true,receipt:$release[0].loose_quarantine_release}' >"$root/release-unseen.json"
 fi
 alloc_before=$(du -s -B1 "$root/bank/objects" | cut -f1)
 attach() {
@@ -166,7 +205,7 @@ run offline project verify-bundle "$root/recovery.rav" --scratch "$root/offline"
 jq -ecn --arg older "$older" --arg newer "$newer" --arg qoi "$qoi_pin" \
   --arg early "$early" --arg late "$late" --arg companion "$video" --arg snapshot "$snapshot" \
   --argjson before "$alloc_before" --argjson after "$alloc_after" --argjson reattached "$reattached" --slurpfile apply "$root/apply" --slurpfile quarantine "$root/quarantine.json" --slurpfile release "$root/release.json" \
-  --argjson archive_blocks "$archive_blocks" --slurpfile unseen "$root/unseen.json" '
+  --argjson archive_blocks "$archive_blocks" --slurpfile unseen "$root/unseen.json" --slurpfile released_unseen "$root/release-unseen.json" '
   {git_sources:{engine_old:$older,engine_new:$newer,qoi:$qoi}, native_pins:[$early,$late,$companion],
    loose_namespace_allocated_bytes:{before:$before,after:$after},
    compaction:$apply[0].loose_compaction,
@@ -176,4 +215,5 @@ jq -ecn --arg older "$older" --arg newer "$newer" --arg qoi "$qoi_pin" \
    + (if $release[0] == null then {} else
       {quarantine_release:$release[0].pack_quarantine_release,
        removed_last_archive_name_allocated_bytes:$archive_blocks} end)
-   + (if $unseen[0] == null then {} else {reversible_unseen_quarantine:$unseen[0]} end)'
+   + (if $unseen[0] == null then {} else {reversible_unseen_quarantine:$unseen[0]} end)
+   + (if $released_unseen[0] == null then {} else {released_with_independent_backup:$released_unseen[0]} end)'

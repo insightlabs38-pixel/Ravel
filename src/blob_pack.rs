@@ -422,6 +422,13 @@ impl BlobPack {
     /// exactly the generation named by the catalog. Traverse payloads once
     /// even for compact records; compressed bytes also feed the outer hash.
     pub(crate) fn verify_catalog_identity(&mut self, expected: ObjectId) -> io::Result<()> {
+        if self.checked_pack_identity()? != expected {
+            return invalid("packed inventory file differs from committed physical identity");
+        }
+        Ok(())
+    }
+
+    pub(crate) fn checked_pack_identity(&mut self) -> io::Result<ObjectId> {
         self.file.seek(SeekFrom::Start(0))?;
         let mut input = DigestReader {
             input: &mut self.file,
@@ -447,12 +454,10 @@ impl BlobPack {
         // The index/footer were already verified on open. Include them
         // verbatim in the same physical digest, with an exact EOF check.
         let footer = count as u64 * ROW + 40;
-        if io::copy(&mut (&mut input).take(footer + 1), &mut io::sink())? != footer
-            || input.hash.finalize().as_bytes() != &expected.0
-        {
+        if io::copy(&mut (&mut input).take(footer + 1), &mut io::sink())? != footer {
             return invalid("packed inventory file differs from committed physical identity");
         }
-        Ok(())
+        Ok(ObjectId(*input.hash.finalize().as_bytes()))
     }
 
     fn prefers_buffered_scan(&self) -> bool {

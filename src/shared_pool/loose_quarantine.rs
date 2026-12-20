@@ -1,7 +1,9 @@
 //! Reversible quarantine of exact loose Blob names absent from all enrolled
 //! roots. The compatible, exclusive lease is held until all barriers finish.
+mod backup;
 use super::{SharedPool, invalid, maintenance};
 use crate::{object::ObjectId, pool::verify_blob_bytes};
+pub use backup::{LooseQuarantineBackup, LooseQuarantineRelease};
 use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
 use cap_std::{
     ambient_authority,
@@ -18,6 +20,8 @@ use uuid::Uuid;
 
 const SHELF: &str = "loose-quarantine";
 const INTENT: &str = "INTENT";
+const EXTERNAL_BACKUP: &str = "EXTERNAL-BACKUP";
+const RELEASED: &str = "RELEASED";
 const RESTORING: &str = "RESTORING";
 const RESTORED: &str = "RESTORED";
 const MANIFEST_BYTES: u64 = 16 << 20;
@@ -219,6 +223,11 @@ impl SharedPool {
             return Err(invalid("existing loose quarantine has a different intent"));
         }
         if let Some(dir) = &bank {
+            if read_file(dir, EXTERNAL_BACKUP)?.is_some() {
+                return Err(invalid(
+                    "quarantine is already being released to its exported pack",
+                ));
+            }
             if read_file(dir, RESTORING)?.is_some() || read_file(dir, RESTORED)?.is_some() {
                 return Err(invalid(
                     "a loose quarantine being restored or restored cannot be applied again",
@@ -324,22 +333,10 @@ impl SharedPool {
         pool_id: Uuid,
         plan: ObjectId,
     ) -> io::Result<LooseQuarantine> {
-        let lease = maintenance::exclusive(path, pool_id)?;
-        let pool = Self::open_with_lease(path, Some(lease.clone()))?;
-        if pool.id != pool_id || !pool.is_maintenance_owner() {
-            return Err(invalid("guarded pool changed during loose restore opening"));
-        }
-        let root = Dir::open_ambient_dir(&pool.root, ambient_authority())?;
-        if !lease.covers_directory(&root)? {
-            return Err(invalid("guarded pool moved during loose restore opening"));
-        }
-        let shelf = root.open_dir_nofollow(SHELF)?;
-        let bank = shelf.open_dir_nofollow(plan.to_string())?;
-        let manifest =
-            parse_manifest(&bank)?.ok_or_else(|| invalid("quarantine has no durable intent"))?;
-        if manifest.pool != pool_id || canonical(&manifest)?.0 != plan {
+        let (_pool, root, bank, manifest) = quarantine_generation(path, pool_id, plan)?;
+        if read_file(&bank, EXTERNAL_BACKUP)?.is_some() {
             return Err(invalid(
-                "quarantine manifest does not match the selected pool and plan",
+                "this quarantine is being released; recover from its verified exported pack",
             ));
         }
         let ids: Vec<ObjectId> = manifest
@@ -395,6 +392,36 @@ impl SharedPool {
             restored: true,
         })
     }
+}
+
+fn quarantine_generation(
+    path: &Path,
+    pool_id: Uuid,
+    plan: ObjectId,
+) -> io::Result<(SharedPool, Dir, Dir, Manifest)> {
+    let lease = maintenance::exclusive(path, pool_id)?;
+    let pool = SharedPool::open_with_lease(path, Some(lease.clone()))?;
+    if pool.id != pool_id || !pool.is_maintenance_owner() {
+        return Err(invalid(
+            "guarded pool changed during loose quarantine opening",
+        ));
+    }
+    let root = Dir::open_ambient_dir(&pool.root, ambient_authority())?;
+    if !lease.covers_directory(&root)? {
+        return Err(invalid(
+            "guarded pool moved during loose quarantine opening",
+        ));
+    }
+    let shelf = root.open_dir_nofollow(SHELF)?;
+    let bank = shelf.open_dir_nofollow(plan.to_string())?;
+    let manifest =
+        parse_manifest(&bank)?.ok_or_else(|| invalid("quarantine has no durable intent"))?;
+    if manifest.pool != pool_id || canonical(&manifest)?.0 != plan {
+        return Err(invalid(
+            "quarantine manifest does not match the selected pool and plan",
+        ));
+    }
+    Ok((pool, root, bank, manifest))
 }
 
 // Re-sync all named shards when resuming a cut after unlink or restore link,

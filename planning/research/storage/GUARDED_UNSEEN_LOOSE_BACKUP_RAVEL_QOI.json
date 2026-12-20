@@ -1,0 +1,49 @@
+{
+    "git_sources": {
+        "engine_old": "85a3066977ec224b52875b67d8b657814a92214fb35cd9ba56fb38e2a2f0ffe3",
+        "engine_new": "9783725750e4cd01ec65b090b9398d1b580dcafb152cf6fec1b7183ba699beb3",
+        "qoi": "ffb2d2cb74a1de60819b21b939f7209aa53e91c1"
+    },
+    "native_pins": [
+        "259e684e77694483c2f2bcda24759893973a4d47227f2632b0049dd5c7cb7fb4",
+        "ee3748a43161e016a6f9b7c6324e10be22e76922701b8884bea85a8bb965bb95",
+        "a0dffbe773d8d709c1d2fb338172f16059cefe90f405da90bfa7ddf500c5c340"
+    ],
+    "loose_namespace_allocated_bytes": {
+        "before": 7049216,
+        "after": 1122304
+    },
+    "compaction": {
+        "already_packed": 0,
+        "applied": true,
+        "pack": "1d833fd038d3290a4bc202b1ccbd7388110a0595106310b6067e9f6926661f5f",
+        "pool": "69a9ccee-5634-47bf-ba79-3cf3e4397346",
+        "redundant_loose_bytes": 5404865,
+        "redundant_loose_files": 226,
+        "removed_loose_files": 226,
+        "root_set": "6ca95d67206a563b1cc6ab0bd950a23992ba952d3a4dc35858767e3d8eec13f8",
+        "selected": 226
+    },
+    "quarantine": null,
+    "archived_pack_compatibly_reattached": false,
+    "same_roots": true,
+    "two_readers_verified": true,
+    "old_and_new_trees_exact": true,
+    "retained_unique_staged_data": true,
+    "verified_offline_snapshot": "f13aeec9d970358c463e38918c8c4cf85d5c4451a401f4fd6e9bb817cd8ed92a",
+    "released_with_independent_backup": {
+        "released_raw_allocated_bytes": 5046272,
+        "standalone_pack_allocated_bytes": 1273856,
+        "checked_in_independent_receiver": true,
+        "receipt": {
+            "archived_names": 0,
+            "backup": "111c06c2c87457851ed8d8f5a6b7f63dbd3446050d9e17f22ae092742a979ac8",
+            "backup_bytes": 1270554,
+            "plan": "e07139e64742f3ba3c334bca7c422a2cc7b616368a76a9571cefe6eb8300e41d",
+            "pool": "69a9ccee-5634-47bf-ba79-3cf3e4397346",
+            "released": true,
+            "removed_names": 201,
+            "root_set": "6ca95d67206a563b1cc6ab0bd950a23992ba952d3a4dc35858767e3d8eec13f8"
+        }
+    }
+}

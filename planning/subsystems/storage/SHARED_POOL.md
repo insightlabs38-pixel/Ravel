@@ -546,3 +546,20 @@ the original pool offline.
 [Exact evidence](../../research/storage/GUARDED_UNSEEN_LOOSE_RAVEL_QOI.json).
 Reproduce with `RAVEL_TEST_QUARANTINE_UNSEEN=1` and
 `scripts/guarded-loose-compaction-holdout.sh`.
+
+Export a completed plan with `pool export-loose-quarantine BANK
+--expect-pool ID --plan PLAN --output BACKUP`. The resulting standard
+BlobPack is independently readable. Then preview
+`pool release-loose-quarantine BANK --expect-pool ID
+--expect-root-set ROOTS --plan PLAN --backup BACKUP`. Apply only with
+the returned `--expect-backup`. The pack must live outside the pool
+and all enrolled worktrees. Release rechecks the complete current
+root set and exact backup contents, records durable intent, and
+removes only the archived local names. It never deletes the backup.
+After release, reattach the backup pack to recover those objects.
+
+The Ravel + QOI holdout retired 201 archived names (5,046,272 allocated
+bytes), retaining an independent 1,273,856-byte pack. Both owners and
+the offline Snapshot verified; three process cuts covered durable release.
+[Receipt](../../research/storage/GUARDED_UNSEEN_LOOSE_BACKUP_RAVEL_QOI.json).
+Reproduce with `RAVEL_TEST_RELEASE_UNSEEN=1`.

@@ -950,6 +950,13 @@ fn bounded_envelope(
     Ok((codec, decoded, stored))
 }
 
+/// Check the physical loose Blob envelope and leave the cursor at its
+/// raw body for a downstream writer that verifies the logical ID.
+#[cfg(unix)]
+pub(crate) fn loose_blob_body_length(file: &mut File) -> io::Result<u64> {
+    envelope(file, Kind::Blob, MAX_BLOB).map(|(_, length, _)| length)
+}
+
 pub(crate) fn verify_blob_bytes(
     file: &mut File,
     expected: ObjectId,
