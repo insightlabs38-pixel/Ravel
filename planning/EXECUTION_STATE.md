@@ -12,23 +12,28 @@ over isolated optimizations. Keep `main` stable for the owner’s video merge.
 
 ## Current checkpoint
 
-- **Post-audit private candidate `865f9eb`:** 566 passed, zero failed,
-  75 designated ignores; 1 MiB main stack, protected CI, signed Git round
-  trips and exact offline release recovery. Backup restore requires both
-  named branch roles to exist; loopback static and mixed routes share
-  one strict Host policy; static release imports check their cumulative
-  serving budget before reading payloads. [Hosted CI](https://github.com/insightlabs38-pixel/Ravel/actions/runs/50587299436)
-  and [real OCI](https://github.com/insightlabs38-pixel/Ravel/actions/runs/50587299433)
-  passed on this SHA. It is not a public release.
-- **Git interoperability:** approved linked worktree and shallow-donor
-  import, explicit oversized Blob streaming, and typed offline submodule
-  pins. Espressif's 1,473-Commit history and 26 Gitlinks matched independent
-  Git after reverse export with the source offline.
-  [Exact commands and scope](subsystems/exchange/GIT_EXCHANGE.md).
-- **Scalable native exchange:** explicit wide S3 prefixes keep the existing
-  total transfer budget, branch pages keep memory bounded past 1,024
-  refs, and a named-ref archive can populate an independent writable
-  checkout without touching the old workspace.
+- **Current private Linux candidate `6fd92a0`:** 576 passed, zero failed,
+  77 designated ignores across 85 targets. The unpacked full build passed
+  the 1 MiB stack test, protected Project workflow and verified historical
+  release recovery offline. [Hosted core](https://github.com/insightlabs38-pixel/Ravel/actions/runs/50590412006)
+  passed on this exact SHA. No public release or submission.
+- **Release audit:** named-ref restore requires both archived branch
+  roles, static and mixed routes share the same loopback Host guard, and
+  a release checks its aggregate static serving budget before payload I/O.
+- **Git migration:** approved linked worktrees and shallow donors, exact
+  historical commits, and typed submodule pins. Espressif's 1,473-Commit
+  branch restored with all 26 pins; an explicit QOI donor snapshot decoded
+  53,843 bytes instead of its nearly 3 MB history. The earlier exact
+  [Windows streaming test](https://github.com/insightlabs38-pixel/Ravel/actions/runs/50589808392/job/156101045523)
+  passed the packed 65 MiB Blob and logical executable mode.
+  [Git workflows](subsystems/exchange/GIT_EXCHANGE.md).
+- **Scalable exchange and recovery:** scoped S3 ref pages exceed the
+  old 1,024 listing ceiling and artifacts recover only selected files.
+  [RustFS](https://github.com/insightlabs38-pixel/Ravel/actions/runs/50589581025/job/156100344269)
+  recovered a 513 MiB Blob and passed both resume process cuts. Loose
+  and packed archives populate independent writable checkouts on
+  [native Windows](https://github.com/insightlabs38-pixel/Ravel/actions/runs/50589136979/job/156098943622)
+  without touching the original.
 - **Self-hosted fixture:** an exact Ravel revision built through native
   two-component Project CI, passing its own selected tests. The second Run
   replayed only the 44 MB build artifact and freshly ran companion
@@ -43,10 +48,6 @@ over isolated optimizations. Keep `main` stable for the owner’s video merge.
   rollout. The local static rehearsal kept the prior deployment after a
   failed Run. Trace records exact source pins, Run, attempt and artifact;
   hosted Docker is a separate qualification.
-- **Artifact exchange:** explicit, content-only S3 backup and fresh
-  restoration. A real compatible endpoint restored the same 9 MiB body
-  under two paths, plus an empty output, with the sender and Run store
-  offline. Artifact recovery does not import provenance or change refs.
 - **CI replay storage:** fully cached Runs retain no disposable captured
   source. Actual Ravel tree and ELF captures saved 3.5 MB and 14.8 MB per
   replay respectively; task/artifact receipts and protected Run rules

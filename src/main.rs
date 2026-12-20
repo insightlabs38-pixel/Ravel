@@ -71,6 +71,15 @@ enum LocalCommand {
     Verify {
         #[arg(long)]
         deep: bool,
+        /// Check one resolved Commit rather than the entire repository's retained roots.
+        #[arg(long)]
+        revision: Option<ravel::selector::Revision>,
+        /// Check the selected tree and its Blobs, not parent commits or older trees.
+        #[arg(long, requires = "revision")]
+        tree_only: bool,
+        /// Refuse when a selector no longer resolves to this exact native Commit.
+        #[arg(long, requires = "revision")]
+        expect_commit: Option<ravel::object::ObjectId>,
     },
     /// Diagnose repository state without repairing or modifying it.
     Doctor {
@@ -665,7 +674,18 @@ fn main() -> ExitCode {
         Command::Local(LocalCommand::Init { pool }) => init(&cli, pool.as_deref()),
         Command::Local(LocalCommand::Pool { command }) => cli_pool::run(&cli, command),
         Command::Local(LocalCommand::Pack { command }) => cli_pack::run(&cli, command),
-        Command::Local(LocalCommand::Verify { deep }) => verify(&cli, *deep, false),
+        Command::Local(LocalCommand::Verify {
+            deep,
+            revision,
+            tree_only,
+            expect_commit,
+        }) => {
+            if let Some(revision) = revision {
+                verify_revision(&cli, revision, *expect_commit, *deep, *tree_only)
+            } else {
+                verify(&cli, *deep, false)
+            }
+        }
         Command::Local(LocalCommand::Doctor {
             deep,
             runtime: false,
@@ -1081,6 +1101,40 @@ fn runtime_doctor(
         )?;
     }
     writeln!(out, "This is recorded state, not a live health probe.")
+}
+
+fn verify_revision(
+    cli: &Cli,
+    revision: &ravel::selector::Revision,
+    expected: Option<ravel::object::ObjectId>,
+    deep: bool,
+    tree_only: bool,
+) -> io::Result<()> {
+    use ravel::verify::RevisionVerificationScope;
+    let scope = if tree_only {
+        RevisionVerificationScope::Tree
+    } else {
+        RevisionVerificationScope::Ancestry
+    };
+    let report = repository_at(cli)?.verify_revision(revision, expected, deep, scope)?;
+    let mut out = io::stdout().lock();
+    if cli.json {
+        writeln!(
+            out,
+            "{}",
+            json!({"schema":1,"revision_verification":report})
+        )
+    } else {
+        writeln!(
+            out,
+            "Verified exact {} at {}: {} trees and {} Blobs ({}).",
+            scope.name(),
+            report.commit,
+            report.objects.trees,
+            report.objects.blobs,
+            if deep { "contents" } else { "envelopes only" }
+        )
+    }
 }
 
 fn verify(cli: &Cli, deep: bool, storage: bool) -> io::Result<()> {

@@ -149,3 +149,17 @@ expansion-and-collapse commit without moving the ref. The new binary
 created one Commit for both changes and Git verified the reverse export.
 [Receipt](../../research/vcs/NATIVE_STAGED_TOPOLOGY.json) and
 [reproducer](../../../scripts/native-staged-topology-holdout.sh).
+
+For a large or partially unavailable repository, `verify --revision REV
+--deep` checks that exact committed ancestry rather than unrelated
+retained roots and staged content. Add `--tree-only` to verify just the
+selected snapshot's file bodies; missing history remains a separate
+failure and is not declared healthy. An optional `--expect-commit ID`
+refuses a selector that has moved. Plain `verify --deep` still checks
+the full retained repository.
+Gitlinks are verified as exact typed pointers; this does not verify the
+independently owned submodule repositories.
+The [QOI holdout](../../research/vcs/SCOPED_NATIVE_VERIFY_QOI.json)
+verified one Tree and eight Blobs in snapshot scope, compared with
+379 Commits, 273 Trees and 276 Blobs in its full ancestry. Both
+resolved to the identical Commit and root Tree.

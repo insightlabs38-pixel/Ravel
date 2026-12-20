@@ -44,7 +44,62 @@ pub struct Verification {
     pub objects: VerifiedObjects,
 }
 
+#[derive(Clone, Copy, Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RevisionVerificationScope {
+    Tree,
+    Ancestry,
+}
+
+impl RevisionVerificationScope {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Tree => "tree",
+            Self::Ancestry => "ancestry",
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct RevisionVerification {
+    pub commit: String,
+    pub root: String,
+    pub deep: bool,
+    pub scope: RevisionVerificationScope,
+    pub objects: VerifiedObjects,
+}
+
 impl Repository {
+    /// Check one exact resolved revision without requiring every other
+    /// branch, archived root, Project pin, or staged object to be healthy.
+    pub fn verify_revision(
+        &self,
+        revision: &crate::selector::Revision,
+        expected: Option<ObjectId>,
+        deep: bool,
+        scope: RevisionVerificationScope,
+    ) -> io::Result<RevisionVerification> {
+        let found = self.inspect_revision(revision)?;
+        if expected.is_some_and(|expected| expected != found.id) {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "selected revision no longer matches the expected Commit",
+            ));
+        }
+        let root = match scope {
+            RevisionVerificationScope::Tree => (Kind::Tree, found.commit.root),
+            RevisionVerificationScope::Ancestry => (Kind::Commit, found.id),
+        };
+        let objects = walk(self, vec![root], deep)?;
+        Ok(RevisionVerification {
+            commit: found.id.to_string(),
+            root: found.commit.root.to_string(),
+            deep,
+            scope,
+            objects,
+        })
+    }
+
     pub fn verify(&self, deep: bool) -> io::Result<Verification> {
         self.verify_marked(deep, None, |id| self.check_verified_blob(deep, id))
     }

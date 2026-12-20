@@ -120,3 +120,86 @@ fn verification_reports_a_pending_conflict_without_consuming_it() {
             .is_none()
     );
 }
+
+#[test]
+fn targeted_tree_verification_separates_the_pinned_tree_from_broken_history() {
+    let temporary = tempfile::tempdir().unwrap();
+    let root = temporary.path();
+    let repo = Repository::initialize(root).unwrap();
+    let branch = "main".parse().unwrap();
+    let identity = || Identity {
+        name: b"Fixture".to_vec(),
+        email: b"fixture@example.test".to_vec(),
+        seconds: 1,
+        offset_minutes: 0,
+    };
+    fs::write(root.join("payload"), b"obsolete retained version").unwrap();
+    let old_entry = repo
+        .stage_files(vec!["payload".parse().unwrap()])
+        .unwrap()
+        .remove(0);
+    let old = repo
+        .commit_staged(&branch, identity(), b"history".to_vec())
+        .unwrap();
+    fs::write(root.join("payload"), b"current exact tree").unwrap();
+    repo.stage_files(vec!["payload".parse().unwrap()]).unwrap();
+    let tip = repo
+        .commit_staged(&branch, identity(), b"current".to_vec())
+        .unwrap();
+    fs::write(root.join("private-edit"), b"outside the verification scope").unwrap();
+    let staged = repo
+        .stage_files(vec!["private-edit".parse().unwrap()])
+        .unwrap();
+    let hex = old_entry.id.to_string();
+    let historical = root
+        .join(".ravel/pool/objects")
+        .join(&hex[..2])
+        .join(&hex[2..]);
+    fs::remove_file(historical).unwrap(); // Remove only the owned, retained historical fixture.
+    let cli = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_ravel"))
+            .args(["--json", "--at"])
+            .arg(root)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    assert!(!cli(&["verify", "--deep"]).status.success());
+    assert!(
+        !cli(&["verify", "--revision", "@", "--deep"])
+            .status
+            .success()
+    );
+    let outdated = cli(&[
+        "verify",
+        "--revision",
+        "@",
+        "--expect-commit",
+        &old.to_string(),
+        "--tree-only",
+        "--deep",
+    ]);
+    assert!(!outdated.status.success());
+    assert!(String::from_utf8_lossy(&outdated.stderr).contains("expected Commit"));
+    let output = cli(&[
+        "verify",
+        "--revision",
+        "@",
+        "--expect-commit",
+        &tip.to_string(),
+        "--tree-only",
+        "--deep",
+    ]);
+    assert!(output.status.success(), "{output:?}");
+    let got: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(got["revision_verification"]["commit"], tip.to_string());
+    assert_eq!(got["revision_verification"]["scope"], "tree");
+    assert_eq!(got["revision_verification"]["objects"]["blobs"], 1);
+    assert_eq!(got["revision_verification"]["objects"]["commits"], 0);
+    assert_eq!(repo.read_branch(&branch).unwrap(), Some(tip));
+    assert_eq!(repo.staged_entries().unwrap(), staged);
+    assert_eq!(
+        fs::read(root.join("payload")).unwrap(),
+        b"current exact tree"
+    );
+}
