@@ -888,7 +888,7 @@ fn populated_migration(algorithm: &str) {
     git(&from, &["add", "topic"]);
     // Git retains Unix executable metadata on Windows, but a native checkout
     // cannot faithfully materialize it there. Exercise an ordinary tip.
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     git(&from, &["update-index", "--chmod=-x", "nested/core"]);
     git(&from, &["commit", "-m", "topic"]);
     let topic = git(&from, &["rev-parse", "HEAD"]);
@@ -942,7 +942,7 @@ fn populated_migration(algorithm: &str) {
         );
     }
 
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     {
         let rejected = t.path().join("executable-tip");
         let failed = Command::new(env!("CARGO_BIN_EXE_ravel"))
@@ -961,7 +961,6 @@ fn populated_migration(algorithm: &str) {
             String::from_utf8_lossy(&failed.stderr).contains("unqualified native file mode"),
             "{failed:?}"
         );
-        #[cfg(windows)]
         assert!(!rejected.exists());
     }
 

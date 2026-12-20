@@ -941,11 +941,16 @@ requires=['api']
                     if state != "succeeded" {
                         return run.id;
                     }
-                    let state = project.rollout_status("group").unwrap();
-                    let follow = project.rollout_follow_status("group").unwrap().unwrap();
-                    if follow.last_run == Some(run.id)
-                        && state.serving.is_some()
-                        && state.serving == state.desired
+                    // Read one runtime snapshot and require this exact Run's
+                    // serving generation. Old desired==serving can still be
+                    // true before the follow worker activates the new Run.
+                    let trace = project.rollout_trace("group", None, false).unwrap();
+                    if trace.rollout.serving == trace.rollout.desired
+                        && trace.generations.iter().any(|generation| {
+                            Some(generation.id) == trace.rollout.serving
+                                && generation.run == run.id
+                                && generation.snapshot == snapshot.to_string()
+                        })
                     {
                         return run.id;
                     }
