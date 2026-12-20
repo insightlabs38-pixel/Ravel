@@ -267,6 +267,9 @@ enum LocalCommand {
         /// Preserve bounded in-export symbolic links in a fresh Linux or macOS directory.
         #[arg(long)]
         safe_links: bool,
+        /// Export stored link target bytes as ordinary files; never create or follow links.
+        #[arg(long, conflicts_with = "safe_links")]
+        literal_links: bool,
     },
 }
 
@@ -504,6 +507,9 @@ enum GitCommand {
         /// Preserve safe relative symbolic links within each independent mount (Linux/macOS).
         #[arg(long)]
         safe_links: bool,
+        /// Export stored link target bytes as ordinary files; never create or follow links.
+        #[arg(long, conflicts_with = "safe_links")]
+        literal_links: bool,
     },
     /// Restore explicitly selected Git LFS payloads from a local object store.
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
@@ -980,7 +986,8 @@ fn main() -> ExitCode {
             into,
             paths,
             safe_links,
-        }) => materialize(&cli, revision, into, paths, *safe_links),
+            literal_links,
+        }) => materialize(&cli, revision, into, paths, *safe_links, *literal_links),
         Command::Exchange(ExchangeCommand::Reflog { branch, limit }) => {
             reflog(&cli, branch.as_ref(), *limit)
         }
@@ -1821,8 +1828,22 @@ fn materialize(
     into: &std::path::Path,
     paths: &[ravel::path::RepoPath],
     safe_links: bool,
+    literal_links: bool,
 ) -> io::Result<()> {
     let repo = repository_at(cli)?;
+    if literal_links {
+        let report = repo.materialize_with_literal_links(revision, into, paths)?;
+        let mut out = io::stdout().lock();
+        return if cli.json {
+            writeln!(out, "{}", json!({"schema":1, "literal_link_export":report}))
+        } else {
+            writeln!(
+                out,
+                "Materialized {} files ({} link targets as literal files) from {}.",
+                report.tree.files, report.literal_links, report.tree.commit
+            )
+        };
+    }
     if safe_links {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
@@ -2047,6 +2068,7 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
             donor_budget,
             large_blob_budget,
             safe_links,
+            literal_links,
         } => {
             let result = repository_at(cli)?.materialize_bound_gitlinks_with_options(
                 revision,
@@ -2056,6 +2078,7 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
                     donor_budget: *donor_budget,
                     large_blob_budget: *large_blob_budget,
                     safe_links: *safe_links,
+                    literal_links: *literal_links,
                 },
             )?;
             if cli.json {
@@ -2063,10 +2086,11 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
             } else {
                 writeln!(
                     out,
-                    "{}: materialized {} files with {} explicitly bound Gitlinks.",
+                    "{}: materialized {} files with {} explicitly bound Gitlinks and {} literal link targets.",
                     result.tree.commit,
                     result.tree.files,
-                    result.bindings.len()
+                    result.bindings.len(),
+                    result.literal_links.unwrap_or_default()
                 )
             }
         }

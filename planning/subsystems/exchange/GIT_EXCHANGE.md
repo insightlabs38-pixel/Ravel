@@ -1099,3 +1099,22 @@ checked 921 objects and [Ravel SHA-256](../../research/exchange/GIT_LINKED_REHEA
 checked 9,537. Each matched its direct immutable-Commit check, refused a
 different full ID, left dirty source files unchanged and removed its
 disposable state.
+
+### Export link targets without filesystem links
+
+`ravel materialize --literal-links --into NEW_DIR` writes each selected
+symbolic link's stored target bytes to an ordinary file, like
+[Git's `core.symlinks=false`](https://git-scm.com/docs/git-config#Documentation/git-config.txt-coresymlinks).
+This is an explicit detached export, not a registered worktree or a
+rewrite of the original Git modes. It creates no links and does not open
+their targets. It can therefore export a dangling link as literal data
+and does not need Windows symlink privileges. `--path` scopes a standalone
+export. In `ravel git materialize --bind … --literal-links`, the same
+rule applies inside each approved donor; exact Gitlink pins are still
+checked and no implicit donor is used. Literal and safe-link modes are
+mutually exclusive.
+
+A [real ripgrep comparison](../../research/exchange/GIT_LITERAL_LINKS_RIPGREP.json)
+matched all 231 regular output files against Git, including the
+`HomebrewFormula` link target. Reverse Git export retained the original
+Git history and passed strict fsck.

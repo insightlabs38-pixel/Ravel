@@ -5379,3 +5379,166 @@ fn safe_symbolic_links_compose_with_gitlinks_without_crossing_owner_mounts() {
             .contains("crosses an independent Gitlink boundary")
     );
 }
+
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[test]
+fn literal_git_links_match_git_without_symlink_privilege_or_dereferencing() {
+    if !external_git() {
+        return;
+    }
+    let scratch = tempfile::tempdir().unwrap();
+    let root = scratch.path();
+    let add_link = |repo: &Path, name: &str, body: &[u8]| {
+        fs::write(repo.join("untracked-link-data"), body).unwrap();
+        let id = git(repo, &["hash-object", "-w", "untracked-link-data"]);
+        git(
+            repo,
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("120000,{id},{name}"),
+            ],
+        );
+        fs::remove_file(repo.join("untracked-link-data")).unwrap();
+    };
+    let donor = source(root, "component");
+    add_link(&donor, "nested/alias", b"../blob");
+    git(&donor, &["commit", "-m", "native independent link"]);
+    let donor_pin = git(&donor, &["rev-parse", "HEAD"]);
+
+    let src = source(root, "super");
+    add_link(&src, "relative", b"nested/core");
+    add_link(&src, "missing-target", b"not-present");
+    git(&src, &["commit", "-m", "link metadata on both platforms"]);
+    let first = git(&src, &["rev-parse", "HEAD"]);
+    let native = root.join("native-ordinary");
+    cli(
+        root,
+        &[
+            "git",
+            "import",
+            src.to_str().unwrap(),
+            "--from-commit",
+            &first,
+            "--into",
+            native.to_str().unwrap(),
+        ],
+    );
+    let git_reference = root.join("git-reference");
+    fs::create_dir(&git_reference).unwrap();
+    let prefix = format!("{}/", git_reference.to_string_lossy().replace('\\', "/"));
+    git(
+        &src,
+        &[
+            "-c",
+            "core.symlinks=false",
+            "checkout-index",
+            "--all",
+            &format!("--prefix={prefix}"),
+        ],
+    );
+    let output = root.join("literal");
+    let repo = Repository::open(&native).unwrap();
+    let head = repo.read_branch(&"main".parse().unwrap()).unwrap().unwrap();
+    let result = cli(
+        &native,
+        &[
+            "materialize",
+            "@",
+            "--into",
+            output.to_str().unwrap(),
+            "--literal-links",
+        ],
+    );
+    assert_eq!(result["literal_link_export"]["literal_links"], 2);
+    for name in ["relative", "missing-target", "nested/core", "blob"] {
+        assert!(
+            fs::symlink_metadata(output.join(name)).unwrap().is_file(),
+            "{name}"
+        );
+        assert_eq!(
+            fs::read(output.join(name)).unwrap(),
+            fs::read(git_reference.join(name)).unwrap()
+        );
+    }
+    let path = root.join("selected");
+    let thin = cli(
+        &native,
+        &[
+            "materialize",
+            "@",
+            "--into",
+            path.to_str().unwrap(),
+            "--path",
+            "relative",
+            "--literal-links",
+        ],
+    );
+    assert_eq!(thin["literal_link_export"]["literal_links"], 1);
+    assert_eq!(fs::read(path.join("relative")).unwrap(), b"nested/core");
+    assert!(!path.join("nested").exists());
+    assert_eq!(
+        repo.read_branch(&"main".parse().unwrap()).unwrap(),
+        Some(head)
+    );
+    assert!(repo.staged_entries().unwrap().is_empty());
+    assert!(!native.join("relative").exists());
+
+    git(
+        &src,
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("160000,{donor_pin},vendor"),
+        ],
+    );
+    git(&src, &["commit", "-m", "independent donor pin"]);
+    let with_donor = root.join("native-bound");
+    cli(
+        root,
+        &[
+            "git",
+            "import",
+            src.to_str().unwrap(),
+            "--preserve-gitlinks",
+            "--into",
+            with_donor.to_str().unwrap(),
+        ],
+    );
+    let combined = root.join("with-donor");
+    let flags = format!("vendor={}", donor.display());
+    let both = cli(
+        &with_donor,
+        &[
+            "git",
+            "materialize",
+            "@",
+            "--into",
+            combined.to_str().unwrap(),
+            "--bind",
+            &flags,
+            "--literal-links",
+        ],
+    );
+    assert_eq!(both["materialized"]["literal_links"], 3);
+    assert_eq!(both["materialized"]["bindings"][0]["git_commit"], donor_pin);
+    assert!(
+        fs::symlink_metadata(combined.join("vendor/nested/alias"))
+            .unwrap()
+            .is_file()
+    );
+    assert_eq!(
+        fs::read(combined.join("vendor/nested/alias")).unwrap(),
+        b"../blob"
+    );
+    assert_eq!(
+        fs::read(combined.join("vendor/blob")).unwrap(),
+        b"\0binary\r\n"
+    );
+    assert_eq!(
+        fs::read(combined.join("missing-target")).unwrap(),
+        b"not-present"
+    );
+}

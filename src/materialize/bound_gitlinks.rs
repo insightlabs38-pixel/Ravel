@@ -38,6 +38,7 @@ pub struct GitlinkExportOptions {
     pub donor_budget: u64,
     pub large_blob_budget: Option<u64>,
     pub safe_links: bool,
+    pub literal_links: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -50,6 +51,8 @@ pub struct MaterializedGitlinks {
     pub streamed_donor_bytes: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub links: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub literal_links: Option<usize>,
 }
 
 impl Repository {
@@ -82,6 +85,7 @@ impl Repository {
                 donor_budget,
                 large_blob_budget,
                 safe_links: false,
+                literal_links: false,
             },
         )
     }
@@ -97,7 +101,11 @@ impl Repository {
             donor_budget,
             large_blob_budget,
             safe_links,
+            literal_links,
         } = options;
+        if safe_links && literal_links {
+            return Err(invalid("choose safe links or literal links, not both"));
+        }
         if safe_links && !cfg!(any(target_os = "linux", target_os = "macos")) {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
@@ -109,7 +117,7 @@ impl Repository {
             found.commit.root,
             None,
             |id| self.pool().get_metadata(id, Kind::Tree),
-            safe_links,
+            safe_links || literal_links,
             true,
         )?;
         let mut pending = BTreeMap::new();
@@ -205,7 +213,7 @@ impl Repository {
                 tree,
                 None,
                 |id| pool.get_metadata(id, Kind::Tree),
-                safe_links,
+                safe_links || literal_links,
                 true,
             )?;
             if manifest.entries.len() + child.entries.len() > MAX_ENTRIES {
@@ -247,6 +255,7 @@ impl Repository {
                 ),
             ));
         }
+        let literal_count = literal_links.then(|| manifest.links_as_files());
         let pool_for = |id| {
             if originals.contains(&id) {
                 self.pool()
@@ -291,6 +300,7 @@ impl Repository {
             links: safe_links.then_some(verified.len()),
             #[cfg(not(any(target_os = "linux", target_os = "macos")))]
             links: None,
+            literal_links: literal_count,
         })
     }
 }

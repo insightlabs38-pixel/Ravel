@@ -49,6 +49,13 @@ pub struct Materialized {
     pub directories: usize,
 }
 
+#[derive(Debug, Serialize)]
+pub struct MaterializedWithLiteralLinks {
+    #[serde(flatten)]
+    pub tree: Materialized,
+    pub literal_links: usize,
+}
+
 /// Proof of the exact native source checked in Project-wide preflight.
 pub(crate) struct VerifiedExport {
     repository: Uuid,
@@ -94,6 +101,65 @@ impl Repository {
         grouped: bool,
     ) -> io::Result<Materialized> {
         self.materialize_selected(revision, into, grouped, None, None)
+    }
+
+    /// Export link targets as inert ordinary file bytes, not symlinks.
+    /// The immutable history and any registered worktree remain unchanged.
+    pub fn materialize_with_literal_links(
+        &self,
+        revision: &Revision,
+        into: &Path,
+        paths: &[RepoPath],
+    ) -> io::Result<MaterializedWithLiteralLinks> {
+        if !cfg!(any(target_os = "linux", target_os = "macos", windows)) {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "literal link exports require atomic new-directory publication",
+            ));
+        }
+        let parent = into
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+            .canonicalize()?;
+        let name = into
+            .file_name()
+            .ok_or_else(|| invalid("literal link export needs a new named directory"))?;
+        let into = parent.join(name);
+        if into.starts_with(self.info().root.join(MARKER)) {
+            return Err(invalid(
+                "literal link export cannot write into repository metadata",
+            ));
+        }
+        let found = self.inspect_revision(revision)?;
+        let picks = (!paths.is_empty())
+            .then(|| selected_paths(paths))
+            .transpose()?;
+        let mut manifest = Manifest::collect_with_links(
+            found.commit.root,
+            picks.as_ref(),
+            |id| self.pool().get_metadata(id, Kind::Tree),
+            true,
+        )?;
+        let literal_links = manifest.links_as_files();
+        let tree = crate::bundle::restore_new(
+            &into,
+            |private| {
+                write_materialized(
+                    found.id,
+                    manifest,
+                    private,
+                    true,
+                    MaterializeRoot::Private,
+                    |id, output| self.pool().copy_blob(id, output),
+                )
+            },
+            || {},
+        )?;
+        Ok(MaterializedWithLiteralLinks {
+            tree,
+            literal_links,
+        })
     }
 
     /// Export exact native paths into a fresh, non-authoritative directory.
@@ -535,6 +601,18 @@ impl Manifest {
         reader: impl FnMut(ObjectId) -> io::Result<MetadataObject>,
     ) -> io::Result<Self> {
         Self::collect_with_links(tree, selection, reader, false)
+    }
+
+    fn links_as_files(&mut self) -> usize {
+        let mut links = 0;
+        for (mode, _) in self.entries.values_mut() {
+            if *mode == Mode::Symlink {
+                *mode = Mode::File;
+                links += 1;
+            }
+        }
+        self.files += links;
+        links
     }
 
     fn collect_with_links(
