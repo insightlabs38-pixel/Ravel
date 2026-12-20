@@ -103,7 +103,12 @@ Manifest count, role links, and distinct payload bytes answer different
 questions. A Blob may be reused by many Runs, cache entries, or deployment
 generations, including desired, serving and prior healthy state. Role
 totals overlap; do not sum them into physical usage. Deep mode checks each
-distinct referenced Blob once. The physical scan follows capture and is
+distinct referenced Blob once, and admits the total distinct logical
+payload bytes before reading any bodies. The default is 4 GiB;
+`pipeline artifact-census --deep --verify-budget BYTES` sets an explicit
+local read budget, including on a store with individual artifacts above
+512 MiB. Metadata-only census does not apply that budget. The physical
+scan follows capture and is
 advisory. It reports loose file allocation where available, unavailable
 and damaged payloads, and loose files outside the captured manifests
 separately. None of these observations authorizes deletion or starts a

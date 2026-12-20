@@ -2950,6 +2950,15 @@ fn single_wide_artifact_restores_without_a_second_full_temporary_copy() {
         })
         .unwrap();
     assert_eq!(run.state, "succeeded");
+    let census = store.artifact_census(true).unwrap();
+    assert_eq!(census.known_loose.files, 1);
+    assert_eq!(census.unique_payload_bytes, size);
+    assert_eq!(census.unavailable_payloads + census.damaged_payloads, 0);
+    assert!(
+        store
+            .artifact_census_with_budget(true, Some(size - 1))
+            .is_err()
+    );
     let mut outputs = store.run_artifacts(run.id).unwrap();
     let artifact = outputs.pop().unwrap().1;
     let id = artifact.id.parse().unwrap();

@@ -188,9 +188,12 @@ pub(super) enum PipelineCommand {
     ArtifactCensus {
         #[arg(long)]
         project: bool,
-        /// Also verify exact immutable payload bytes once per manifest Blob.
+        /// Also verify exact immutable payload bytes once per distinct Blob.
         #[arg(long)]
         deep: bool,
+        /// Maximum distinct payload bytes admitted before deep verification. Defaults to 4 GiB.
+        #[arg(long, requires = "deep")]
+        verify_budget: Option<u64>,
     },
     /// Export exact verified artifact files without replacing an existing destination.
     ExportArtifact {
@@ -1032,16 +1035,21 @@ pub(super) fn run(cli: &crate::Cli, c: &PipelineCommand) -> io::Result<()> {
                 Ok(())
             }
         }
-        PipelineCommand::ArtifactCensus { project, deep } => {
+        PipelineCommand::ArtifactCensus {
+            project,
+            deep,
+            verify_budget,
+        } => {
             let context = Source::context(cli, *project)?;
-            let report = RunStore::open_read_only(&context.metadata())?.artifact_census(*deep)?;
+            let report = RunStore::open_read_only(&context.metadata())?
+                .artifact_census_with_budget(*deep, *verify_budget)?;
             let mut out = io::stdout().lock();
             if cli.json {
                 writeln!(out, "{}", json!({"schema":1,"artifact_census":report}))
             } else {
                 writeln!(
                     out,
-                    "{} verified manifests describe {} distinct payloads ({} logical bytes).",
+                    "{} verified manifests describe {} distinct payloads ({} distinct bytes).",
                     report.manifests, report.distinct_payloads, report.unique_payload_bytes
                 )?;
                 writeln!(

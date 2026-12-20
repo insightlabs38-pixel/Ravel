@@ -4,6 +4,7 @@ use super::*;
 use crate::repository::sql_error;
 use rusqlite::Connection;
 
+const DEFAULT_DEEP_PAYLOAD_BUDGET: u64 = 4 << 30;
 const MANIFESTS: usize = 16_384;
 const MANIFEST_BYTES: u64 = 128 << 20;
 const CLAIMS: u64 = 262_144;
@@ -69,6 +70,7 @@ impl ArtifactFootprint {
 pub struct ArtifactCensus {
     pub manifest_observation: String,
     pub deep: bool,
+    pub verification_byte_budget: Option<u64>,
     pub manifests: usize,
     pub output_paths: usize,
     pub logical_output_bytes: u64,
@@ -120,9 +122,22 @@ pub(crate) struct CensusObservation {
 
 impl RunStore {
     pub fn artifact_census(&self, deep: bool) -> io::Result<ArtifactCensus> {
+        self.artifact_census_with_budget(deep, None)
+    }
+    pub fn artifact_census_with_budget(
+        &self,
+        deep: bool,
+        body_budget: Option<u64>,
+    ) -> io::Result<ArtifactCensus> {
+        if !deep && body_budget.is_some() {
+            return Err(invalid(
+                "an artifact verification byte budget requires deep census",
+            ));
+        }
         let mut db = self.connection()?;
         let tx = db.transaction().map_err(sql_error)?;
-        let observation = CensusObservation::capture(&tx, deep)?;
+        let verification = deep.then_some(body_budget.unwrap_or(DEFAULT_DEEP_PAYLOAD_BUDGET));
+        let observation = CensusObservation::capture_with_budget(&tx, verification)?;
         tx.commit().map_err(sql_error)?;
         observation.finish(self.root())
     }
@@ -130,6 +145,9 @@ impl RunStore {
 
 impl CensusObservation {
     pub(crate) fn capture(db: &Connection, deep: bool) -> io::Result<Self> {
+        Self::capture_with_budget(db, deep.then_some(DEFAULT_DEEP_PAYLOAD_BUDGET))
+    }
+    fn capture_with_budget(db: &Connection, verification: Option<u64>) -> io::Result<Self> {
         let mut claims = BTreeMap::<ObjectId, u8>::new();
         let mut budget = ClaimBudget::default();
         for (table, role) in [
@@ -239,9 +257,6 @@ impl CensusObservation {
                     .map_err(sql_error)?
                     .ok_or_else(|| invalid("artifact census manifest exceeds its byte limit"))?;
                 let artifact = decode_record(id, &text)?;
-                if deep {
-                    artifact.require_byte_budget(super::DEFAULT_ARTIFACT_BYTES)?;
-                }
                 let role = claims.remove(&id).unwrap_or(0);
                 observed.update(&id.0);
                 observed.update(&[role]);
@@ -281,9 +296,15 @@ impl CensusObservation {
                 }
             }
         }
+        if verification.is_some_and(|budget| unique > budget) {
+            return Err(invalid(
+                "distinct artifact payloads exceed the deep census byte budget",
+            ));
+        }
         let report = ArtifactCensus {
             manifest_observation: observed.finalize().to_hex().to_string(),
-            deep,
+            deep: verification.is_some(),
+            verification_byte_budget: verification,
             manifests,
             output_paths: paths,
             logical_output_bytes: logical,
@@ -656,7 +677,24 @@ mod tests {
         let readonly = RunStore::open_read_only(&metadata).unwrap();
         let light = readonly.artifact_census(false).unwrap();
         assert_eq!(light.damaged_payloads, 0);
-        let report = readonly.artifact_census(true).unwrap();
+        assert_eq!(light.verification_byte_budget, None);
+        assert!(light.logical_output_bytes > light.unique_payload_bytes);
+        let short = readonly
+            .artifact_census_with_budget(true, Some(light.unique_payload_bytes - 1))
+            .unwrap_err();
+        assert!(short.to_string().contains("byte budget"));
+        assert!(
+            readonly
+                .artifact_census_with_budget(false, Some(0))
+                .is_err()
+        );
+        let report = readonly
+            .artifact_census_with_budget(true, Some(light.unique_payload_bytes))
+            .unwrap();
+        assert_eq!(
+            report.verification_byte_budget,
+            Some(light.unique_payload_bytes)
+        );
         assert_eq!(report.manifests, 4);
         assert_eq!(report.distinct_payloads, 3);
         assert_eq!(
