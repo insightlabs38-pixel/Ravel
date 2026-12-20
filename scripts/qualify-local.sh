@@ -38,3 +38,4 @@ print(paths[0])'
 printf 'Core test target: %s\n' "$target"
 bash scripts/qualify-cli-stack.sh "$binary"
 bash scripts/dogfood.sh "$binary"
+bash scripts/project-fetch-protected-dogfood.sh "$binary"

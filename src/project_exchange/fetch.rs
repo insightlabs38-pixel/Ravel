@@ -15,6 +15,17 @@ pub struct ProjectFetchReceipt {
     pub copied_objects: usize,
     pub copied_bytes: u64,
     pub reused_objects: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider: Option<ProjectFetchProvider>,
+}
+
+#[derive(Debug, Default, Serialize)]
+pub struct ProjectFetchProvider {
+    pub descriptor_bytes: u64,
+    pub metadata_objects: usize,
+    pub metadata_bytes: u64,
+    pub blob_objects: usize,
+    pub blob_bytes: u64,
 }
 
 pub(crate) fn fetch_filesystem_project(
@@ -24,148 +35,211 @@ pub(crate) fn fetch_filesystem_project(
     head: ObjectId,
     bank: &LoosePool,
 ) -> io::Result<ProjectFetchReceipt> {
-    receive_from_bank(project, request, header, head, bank, || {
-        #[cfg(test)]
-        if std::env::var_os("RAVEL_PROJECT_FETCH_CUT_REMOTE").is_some() {
-            std::process::exit(89);
-        }
-    })
+    let plan = ProjectReceivePlan::new(project, request, header, head)?;
+    let records = plan.inventory(bank, None)?;
+    plan.receive(
+        records,
+        |pool, missing| {
+            let mut bytes = 0;
+            bundle::copy_local_records(
+                bank,
+                &mut pool.record_population(),
+                missing.iter().map(|(id, kind)| (id, kind)),
+                |n| bundle::add_budget(&mut bytes, n),
+            )?;
+            Ok(bytes)
+        },
+        || {
+            #[cfg(test)]
+            if std::env::var_os("RAVEL_PROJECT_FETCH_CUT_REMOTE").is_some() {
+                std::process::exit(89);
+            }
+        },
+    )
 }
 
-fn receive_from_bank(
-    project: &Project,
-    request: &TrackingExpectation<'_>,
-    header: &[u8],
+pub(crate) struct ProjectReceivePlan<'p, 'r> {
+    project: &'p Project,
+    request: &'p TrackingExpectation<'r>,
+    selection: Selection,
     head: ObjectId,
-    bank: &LoosePool,
-    before_publish: impl FnOnce(),
-) -> io::Result<ProjectFetchReceipt> {
-    let locations = project.tracking_bindings(request)?;
-    let selection = checked_bank_header(header, project.info().id, head)?;
-    if request
-        .expected
-        .is_some_and(|base| !selection.snapshots.iter().any(|s| s.id == base))
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::WouldBlock,
-            "remote Project history does not extend the tracked Snapshot",
-        ));
-    }
-    let groups = selection.roots()?;
-    let mut repositories = BTreeMap::<Uuid, Repository>::new();
-    let mut bound = BTreeSet::new();
-    // Refuse missing or remapped bindings before installing an object in any
-    // existing native repository. Different copies with one UUID are not
-    // interchangeable destinations for a Project's tracked history.
-    for pin in selection.snapshots.iter().flat_map(|s| &s.pins) {
-        if !bound.insert((pin.component, pin.repository)) {
-            continue;
-        }
-        let repo = bound_repository(&locations, pin.component, pin.repository)?;
-        match repositories.entry(pin.repository) {
-            Entry::Vacant(v) => {
-                v.insert(repo);
-            }
-            Entry::Occupied(v) if v.get().info().root == repo.info().root => (),
-            Entry::Occupied(_) => {
-                return Err(invalid(
-                    "one tracked native repository is bound to different working copies",
-                ));
-            }
-        }
-    }
+    groups: BTreeMap<Uuid, NativeGroup>,
+    repositories: BTreeMap<Uuid, Repository>,
+    locations: BTreeMap<Uuid, (Uuid, std::path::PathBuf)>,
+}
 
-    let mut inventory_count = 0;
-    let mut copied = 0;
-    let mut bytes = 0;
-    let mut reused = 0;
-    for (repository, group) in groups {
-        let repo = repositories
-            .get(&repository)
-            .ok_or_else(|| invalid("missing local repository for tracked Project history"))?;
-        let roots = group
-            .trees
-            .keys()
-            .map(|&id| (Kind::Commit, id))
-            .collect::<Vec<_>>();
-        let objects = bundle::inventory_from_pool_for_emission(
-            bank,
-            &group.trees.keys().copied().collect::<Vec<_>>(),
-        )?;
-        inventory_count = budget(inventory_count, objects.len())?;
-        let mut missing = Vec::new();
-        for (id, kind) in &objects {
-            if repo.pool().contains_loose_record(*id)? {
-                reused += 1;
-            } else if *kind == Kind::Blob {
-                match repo.pool().blob_envelope(*id) {
-                    Ok(()) => reused += 1,
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => missing.push((id, kind)),
-                    Err(e) => return Err(e),
-                }
-            } else if repo.pool().contains_record(*id)? {
-                reused += 1;
-            } else {
-                missing.push((id, kind));
-            }
-        }
-        copied += missing.len();
-        bundle::copy_local_records(
-            bank,
-            &mut repo.pool().record_population(),
-            missing.into_iter(),
-            |n| bundle::add_budget(&mut bytes, n),
-        )?;
-
-        // Reuse is only a transfer decision. Every installed/reused body,
-        // typed edge and pinned tree still takes the same deep check.
-        let mut matched = 0;
-        crate::verify::walk_with(repo, roots, true, |kind, id| {
-            if objects.get(&id) != Some(&kind) {
-                return Err(invalid(
-                    "tracked native history differs from exact remote inventory",
-                ));
-            }
-            matched += 1;
-            Ok(())
-        })?;
-        if matched != objects.len() {
-            return Err(invalid(
-                "tracked native history misses verified remote objects",
+impl<'p, 'r> ProjectReceivePlan<'p, 'r> {
+    pub(crate) fn new(
+        project: &'p Project,
+        request: &'p TrackingExpectation<'r>,
+        header: &[u8],
+        head: ObjectId,
+    ) -> io::Result<Self> {
+        let locations = project.tracking_bindings(request)?;
+        let selection = checked_bank_header(header, project.info().id, head)?;
+        if request
+            .expected
+            .is_some_and(|base| !selection.snapshots.iter().any(|s| s.id == base))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "remote Project history does not extend the tracked Snapshot",
             ));
         }
-        group.verify(repo)?;
-        // Include all now-present loose shards; a concurrent publisher could
-        // have linked a reused object after our initial presence probe.
-        let mut loose = Vec::new();
-        for &id in objects.keys() {
-            if repo.pool().contains_loose_record(id)? {
-                loose.push(id);
+        let groups = selection.roots()?;
+        let mut repositories = BTreeMap::<Uuid, Repository>::new();
+        let mut bound = BTreeSet::new();
+        // Refuse missing or remapped bindings before installing an object in any
+        // existing native repository. Different copies with one UUID are not
+        // interchangeable destinations for a Project's tracked history.
+        for pin in selection.snapshots.iter().flat_map(|s| &s.pins) {
+            if !bound.insert((pin.component, pin.repository)) {
+                continue;
+            }
+            let repo = bound_repository(&locations, pin.component, pin.repository)?;
+            match repositories.entry(pin.repository) {
+                Entry::Vacant(v) => {
+                    v.insert(repo);
+                }
+                Entry::Occupied(v) if v.get().info().root == repo.info().root => (),
+                Entry::Occupied(_) => {
+                    return Err(invalid(
+                        "one tracked native repository is bound to different working copies",
+                    ));
+                }
             }
         }
-        repo.pool().flush_verified_shards(loose)?;
+
+        Ok(Self {
+            project,
+            request,
+            selection,
+            head,
+            groups,
+            repositories,
+            locations,
+        })
     }
 
-    project.install_tracking_history(
-        request,
-        &selection.snapshots,
-        &selection.manifests,
-        &repositories,
-        &locations,
-        before_publish,
-    )?;
-    Ok(ProjectFetchReceipt {
-        project: project.info().id,
-        remote: request.source.remote,
-        upstream_branch: request.source.branch.as_str().to_owned(),
-        tracking: request.name.as_str().to_owned(),
-        snapshot: head.to_string(),
-        history: selection.snapshots.len(),
-        repositories: repositories.len(),
-        copied_objects: copied,
-        copied_bytes: bytes,
-        reused_objects: reused,
-    })
+    pub(crate) fn inventory(
+        &self,
+        bank: &LoosePool,
+        expected: Option<&BTreeMap<ObjectId, Kind>>,
+    ) -> io::Result<ProjectBankPlan> {
+        if let Some(expected) = expected {
+            return plan_project_bank_groups(bank, &self.groups, expected);
+        }
+        let mut output = BTreeMap::new();
+        let mut count = 0;
+        for (&repository, group) in &self.groups {
+            let commits = group.trees.keys().copied().collect::<Vec<_>>();
+            let records = bundle::inventory_from_pool_for_emission(bank, &commits)?;
+            count = budget(count, records.len())?;
+            output.insert(repository, records);
+        }
+        Ok(output)
+    }
+
+    pub(crate) fn receive(
+        self,
+        mut records: ProjectBankPlan,
+        mut copy_missing: impl FnMut(&LoosePool, &[(ObjectId, Kind)]) -> io::Result<u64>,
+        before_publish: impl FnOnce(),
+    ) -> io::Result<ProjectFetchReceipt> {
+        let Self {
+            project,
+            request,
+            selection,
+            head,
+            groups,
+            repositories,
+            locations,
+        } = self;
+        let mut copied = 0;
+        let mut bytes = 0;
+        let mut reused = 0;
+        for (repository, group) in groups {
+            let repo = repositories
+                .get(&repository)
+                .ok_or_else(|| invalid("missing local repository for tracked Project history"))?;
+            let roots = group
+                .trees
+                .keys()
+                .map(|&id| (Kind::Commit, id))
+                .collect::<Vec<_>>();
+            let objects = records
+                .remove(&repository)
+                .ok_or_else(|| invalid("missing verified inventory for tracked repository"))?;
+            let mut missing = Vec::new();
+            for (id, kind) in &objects {
+                if repo.pool().contains_loose_record(*id)? {
+                    reused += 1;
+                } else if *kind == Kind::Blob {
+                    match repo.pool().blob_envelope(*id) {
+                        Ok(()) => reused += 1,
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => missing.push((*id, *kind)),
+                        Err(e) => return Err(e),
+                    }
+                } else if repo.pool().contains_record(*id)? {
+                    reused += 1;
+                } else {
+                    missing.push((*id, *kind));
+                }
+            }
+            copied += missing.len();
+            bundle::add_budget(&mut bytes, copy_missing(repo.pool(), &missing)?)?;
+
+            // Reuse is only a transfer decision. Every installed/reused body,
+            // typed edge and pinned tree still takes the same deep check.
+            let mut matched = 0;
+            crate::verify::walk_with(repo, roots, true, |kind, id| {
+                if objects.get(&id) != Some(&kind) {
+                    return Err(invalid(
+                        "tracked native history differs from exact remote inventory",
+                    ));
+                }
+                matched += 1;
+                Ok(())
+            })?;
+            if matched != objects.len() {
+                return Err(invalid(
+                    "tracked native history misses verified remote objects",
+                ));
+            }
+            group.verify(repo)?;
+            // Include all now-present loose shards; a concurrent publisher could
+            // have linked a reused object after our initial presence probe.
+            let mut loose = Vec::new();
+            for &id in objects.keys() {
+                if repo.pool().contains_loose_record(id)? {
+                    loose.push(id);
+                }
+            }
+            repo.pool().flush_verified_shards(loose)?;
+        }
+
+        project.install_tracking_history(
+            request,
+            &selection.snapshots,
+            &selection.manifests,
+            &repositories,
+            &locations,
+            before_publish,
+        )?;
+        Ok(ProjectFetchReceipt {
+            project: project.info().id,
+            remote: request.source.remote,
+            upstream_branch: request.source.branch.as_str().to_owned(),
+            tracking: request.name.as_str().to_owned(),
+            snapshot: head.to_string(),
+            history: selection.snapshots.len(),
+            repositories: repositories.len(),
+            copied_objects: copied,
+            copied_bytes: bytes,
+            reused_objects: reused,
+            provider: None,
+        })
+    }
 }
 
 #[cfg(test)]

@@ -27,6 +27,15 @@ remote and branch must extend that exact ID. A failed or interrupted fetch
 does not expose partial tracking history. Unreferenced verified native objects
 may remain, and the exact retry can reuse them.
 
+The same workflow works against an S3 object bank: use
+`remote s3 --endpoint URL --bucket BUCKET --prefix PREFIX project-fetch`
+with the same pin and tracking options. Its receipt separates descriptor,
+provider metadata, and provider Blob bytes; a verified unchanged local Blob
+does not require a provider body read. The loopback ZeroS3 provider fixture
+retained a 65 MiB file while fetching both repositories’ 24 newly needed Blob
+bytes; an exact retry fetched no Blob bytes. Provider metadata validation and
+all native deep checks still run.
+
 Review and verification work offline. Reconcile prepares a normal local
 proposal for the same active layout; it does not import upstream CI results.
 The local required pipeline, if any, must attest the exact proposal before

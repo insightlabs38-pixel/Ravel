@@ -766,6 +766,85 @@ impl S3Remote {
         Ok((snapshot, bank))
     }
 
+    /// Fetch a pinned S3 Project history into existing native component pools.
+    /// The provider is read-only and the Project's published refs stay put.
+    pub fn fetch_project(
+        &self,
+        project: &Project,
+        branch: &BranchName,
+        tracking: &BranchName,
+        expected_snapshot: ObjectId,
+        expected_tracking: Option<ObjectId>,
+    ) -> io::Result<crate::project_exchange::ProjectFetchReceipt> {
+        use crate::project_exchange::{ProjectFetchProvider, ProjectReceivePlan};
+        use crate::snapshots::{TrackingExpectation, TrackingSource};
+        let id = project.info().id;
+        let source = TrackingSource {
+            remote: self.id,
+            branch: branch.clone(),
+        };
+        let request = TrackingExpectation {
+            name: tracking,
+            expected: expected_tracking,
+            source: &source,
+        };
+        project.tracking_bindings(&request)?;
+        let (snapshot, bank) =
+            self.selected_bank_head(id, branch, Some(expected_snapshot), "Project fetch")?;
+        let (descriptor, descriptor_bytes) = self.decode_bank_descriptor(bank)?;
+        let (expected, _) = descriptor.inventory(id, snapshot)?;
+        let plan =
+            ProjectReceivePlan::new(project, &request, descriptor.header.as_bytes(), snapshot)?;
+
+        // Native metadata establishes the exact typed closure before any live
+        // pool is touched. Unchanged Blob bodies never enter this stage.
+        let stage = tempfile::tempdir()?;
+        let metadata = crate::pool::LoosePool::open(stage.path())?;
+        let mut provider = ProjectFetchProvider {
+            descriptor_bytes: descriptor_bytes as u64,
+            ..Default::default()
+        };
+        metadata.populate_provisional(|population| {
+            self.install_bank_rows(
+                population,
+                descriptor.records.iter().filter(|row| {
+                    if row.kind == Kind::Blob as u8 {
+                        return false;
+                    }
+                    provider.metadata_objects += 1;
+                    provider.metadata_bytes += row.bytes;
+                    true
+                }),
+                None,
+            )
+        })?;
+        let inventory = plan.inventory(&metadata, Some(&expected))?;
+        let mut receipt = plan.receive(
+            inventory,
+            |target, missing| {
+                let mut population = target.record_population();
+                let mut bytes = 0;
+                let mut blobs = Vec::new();
+                for &(id, kind) in missing {
+                    let row = descriptor.row(id, kind)?;
+                    budget(&mut bytes, row.bytes)?;
+                    if kind == Kind::Blob {
+                        provider.blob_objects += 1;
+                        provider.blob_bytes += row.bytes;
+                        blobs.push(row);
+                    } else {
+                        population.put_metadata(&metadata.get_metadata(id, kind)?, id)?;
+                    }
+                }
+                self.install_bank_rows(&mut population, blobs.into_iter(), None)?;
+                Ok(bytes)
+            },
+            || {},
+        )?;
+        receipt.provider = Some(provider);
+        Ok(receipt)
+    }
+
     /// Verify the exact Project head metadata without downloading component objects.
     pub fn describe_project(
         &self,

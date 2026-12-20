@@ -1742,3 +1742,190 @@ fn real_s3_workspace_reuses_verified_shared_large_payload_only() {
         measured["distinct"]
     );
 }
+
+#[test]
+#[ignore = "requires an isolated S3-compatible fixture bucket"]
+fn incremental_project_fetch_reuses_large_local_bodies_and_reconciles_two_repositories() {
+    use ravel::{
+        project::{ComponentSpec, Project},
+        snapshots::SnapshotSelector,
+    };
+    use std::{
+        collections::BTreeMap,
+        io::{Read, Write},
+    };
+    let endpoint = std::env::var("RAVEL_S3_TEST_ENDPOINT").unwrap();
+    let bucket = std::env::var("RAVEL_S3_TEST_BUCKET").unwrap();
+    let prefix = format!("ravel-project-fetch/{}", uuid::Uuid::new_v4());
+    let remote = S3Remote::initialize(&S3Config {
+        endpoint: &endpoint,
+        bucket: &bucket,
+        region: "us-east-1",
+        prefix: &prefix,
+    })
+    .unwrap();
+    let t = tempfile::tempdir().unwrap();
+    let branch = "main".parse().unwrap();
+    let tracking = "peer".parse().unwrap();
+    let commit = |repo: &Repository, file: &str| {
+        repo.stage_files(vec![file.parse().unwrap()]).unwrap();
+        repo.commit_staged(
+            &branch,
+            Identity {
+                name: b"Fixture".to_vec(),
+                email: b"fixture@example.test".to_vec(),
+                seconds: 1,
+                offset_minutes: 0,
+            },
+            file.as_bytes().to_vec(),
+        )
+        .unwrap()
+    };
+    let component = |name: &str| {
+        let p = t.path().join(name);
+        fs::create_dir(&p).unwrap();
+        Repository::initialize(&p).unwrap()
+    };
+    let app = component("app");
+    let lib = component("lib");
+    let part = vec![0x53; 1 << 20];
+    let mut body = fs::File::create(app.info().root.join("large")).unwrap();
+    for _ in 0..65 {
+        body.write_all(&part).unwrap();
+    }
+    drop(body);
+    commit(&app, "large");
+    fs::write(lib.info().root.join("lib"), b"first").unwrap();
+    commit(&lib, "lib");
+
+    let source = t.path().join("source");
+    fs::create_dir(&source).unwrap();
+    let project = Project::initialize(&source, "fetch-proof").unwrap();
+    for (name, repo) in [("app", &app), ("lib", &lib)] {
+        project
+            .add_component(
+                repo,
+                ComponentSpec {
+                    name: name.into(),
+                    mount: name.into(),
+                    role: "source".into(),
+                    requires: vec![],
+                },
+            )
+            .unwrap();
+    }
+    let pending = project
+        .prepare_snapshot(&branch, None, &BTreeMap::new())
+        .unwrap();
+    let first = project.resume_snapshot(pending.operation).unwrap();
+    remote
+        .push_project(&project, &SnapshotSelector::Id(first.id), &branch, None)
+        .unwrap();
+    let receiver = t.path().join("receiver");
+    remote
+        .clone_project_at(
+            project.info().id,
+            &branch,
+            &receiver,
+            &branch,
+            Some(first.id),
+        )
+        .unwrap();
+    let receiver = Project::open(&receiver).unwrap();
+    let app_binding = receiver
+        .components()
+        .unwrap()
+        .into_iter()
+        .find(|row| row.component.name == "app")
+        .unwrap()
+        .local_root
+        .unwrap();
+    let bound_app = Repository::open(&app_binding).unwrap();
+    let old_head = bound_app.read_branch(&branch).unwrap();
+    fs::write(app_binding.join("local"), b"private").unwrap();
+    bound_app
+        .stage_files(vec!["local".parse().unwrap()])
+        .unwrap();
+    fs::write(app_binding.join("local"), b"dirty local").unwrap();
+    let old_status = serde_json::to_value(bound_app.status(&branch, true).unwrap()).unwrap();
+
+    fs::write(app.info().root.join("src"), b"incoming app").unwrap();
+    commit(&app, "src");
+    fs::write(lib.info().root.join("lib"), b"incoming lib").unwrap();
+    commit(&lib, "lib");
+    let revisions = BTreeMap::from([
+        ("app".into(), Revision::Current),
+        ("lib".into(), Revision::Current),
+    ]);
+    let pending = project
+        .prepare_snapshot(&branch, Some(first.id), &revisions)
+        .unwrap();
+    let next = project.resume_snapshot(pending.operation).unwrap();
+    remote
+        .push_project(
+            &project,
+            &SnapshotSelector::Id(next.id),
+            &branch,
+            Some(first.id),
+        )
+        .unwrap();
+
+    assert_eq!(
+        remote
+            .fetch_project(&receiver, &branch, &tracking, first.id, None)
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    assert!(receiver.snapshot_tracking_refs().unwrap().is_empty());
+    let received = remote
+        .fetch_project(&receiver, &branch, &tracking, next.id, None)
+        .unwrap();
+    let provider = received.provider.unwrap();
+    assert_eq!(provider.blob_objects, 2);
+    assert_eq!(provider.blob_bytes, 24);
+    assert!(provider.metadata_bytes < 8192 && provider.descriptor_bytes < 32768);
+    assert!(received.reused_objects >= 6 && received.copied_bytes < 8192);
+    let repeated = remote
+        .fetch_project(&receiver, &branch, &tracking, next.id, Some(next.id))
+        .unwrap();
+    assert_eq!(repeated.copied_objects, 0);
+    assert_eq!(repeated.provider.unwrap().blob_bytes, 0);
+    assert_eq!(receiver.snapshot_ref(&branch).unwrap(), Some(first.id));
+    assert_eq!(bound_app.read_branch(&branch).unwrap(), old_head);
+    assert_eq!(
+        serde_json::to_value(bound_app.status(&branch, true).unwrap()).unwrap(),
+        old_status
+    );
+
+    drop(remote);
+    for repo in [app, lib] {
+        fs::rename(
+            &repo.info().root,
+            repo.info().root.with_extension("offline"),
+        )
+        .unwrap();
+    }
+    let selected = SnapshotSelector::Tracking(tracking.clone());
+    receiver.verify_snapshot(&selected, true).unwrap();
+    let output = t.path().join("offline-output");
+    receiver.materialize_snapshot(&selected, &output).unwrap();
+    assert_eq!(fs::read(output.join("app/src")).unwrap(), b"incoming app");
+    assert_eq!(fs::read(output.join("lib/lib")).unwrap(), b"incoming lib");
+    let mut restored = fs::File::open(output.join("app/large")).unwrap();
+    let mut chunk = vec![0; part.len()];
+    for _ in 0..65 {
+        restored.read_exact(&mut chunk).unwrap();
+        assert_eq!(chunk, part);
+    }
+    assert_eq!(restored.read(&mut [0]).unwrap(), 0);
+    let proposal = receiver
+        .prepare_snapshot_from_tracking(&tracking, &branch, first.id, next.id)
+        .unwrap();
+    assert_eq!(proposal.snapshot.id, next.id);
+    assert_eq!(receiver.snapshot_ref(&branch).unwrap(), Some(first.id));
+    assert_eq!(
+        receiver.resume_snapshot(proposal.operation).unwrap().id,
+        next.id
+    );
+}

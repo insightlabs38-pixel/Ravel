@@ -593,6 +593,17 @@ enum S3Command {
         #[arg(long)]
         resume_dir: Option<PathBuf>,
     },
+    /// Bring verified S3 Project history into a tracking name, not a published ref.
+    ProjectFetch {
+        #[arg(long, default_value = "main")]
+        branch: BranchName,
+        #[arg(long = "into")]
+        tracking: BranchName,
+        #[arg(long)]
+        expect_snapshot: ObjectId,
+        #[arg(long)]
+        expect_tracking: Option<ObjectId>,
+    },
     /// Describe exact Project component pins without downloading any object bodies.
     ProjectDescribe {
         #[arg(long)]
@@ -773,6 +784,23 @@ fn s3(cli: &crate::Cli, args: &S3Args) -> io::Result<serde_json::Value> {
             } else {
                 json!({"schema":1,"project_transfer":remote.clone_project_at(*project,branch,into,reference,*expect_snapshot)?})
             }
+        }
+        S3Command::ProjectFetch {
+            branch,
+            tracking,
+            expect_snapshot,
+            expect_tracking,
+        } => {
+            let at = cli.at.clone().map_or_else(std::env::current_dir, Ok)?;
+            let project = crate::cli_project::project_at(&at)?;
+            let receipt = remote.fetch_project(
+                &project,
+                branch,
+                tracking,
+                *expect_snapshot,
+                *expect_tracking,
+            )?;
+            json!({"schema":1,"project_fetch":receipt})
         }
         S3Command::ProjectDescribe { project, branch } => {
             json!({"schema":1,"branch":branch.as_str(),

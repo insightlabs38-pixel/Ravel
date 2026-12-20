@@ -24,8 +24,10 @@ use uuid::Uuid;
 
 pub mod delta;
 mod fetch;
-pub use fetch::ProjectFetchReceipt;
+#[cfg(feature = "s3")]
+pub(crate) use fetch::ProjectReceivePlan;
 pub(crate) use fetch::fetch_filesystem_project;
+pub use fetch::{ProjectFetchProvider, ProjectFetchReceipt};
 
 const MAGIC: &[u8] = b"RAVEL-PROJECT-BUNDLE\x01";
 const REF_MAGIC: &[u8] = b"RAVEL-PROJECT-BUNDLE\x02";
