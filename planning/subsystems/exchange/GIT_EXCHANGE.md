@@ -1203,3 +1203,19 @@ this reads only named stores and never follows an alternates path. The
 refused each donor alone, recovered 934 objects with both, and verified
 the same checked commit with donor order reversed. The packed export
 passed strict Git fsck after all three participating stores were offline.
+
+### Check out validated symbolic links into a fresh native repository
+
+On Linux and macOS, `git import --checkout --checkout-safe-links` creates
+relative links to admitted files and directories in the exact imported
+tree. It refuses a dangling or escaping target, a link through another
+link, and an unqualified native type before publishing the worktree.
+Status reads the literal link target, not the pointed-to bytes. Ordinary
+checkout and in-place mutation policy are unchanged. Windows can use
+the detached literal export instead (analogous to
+[Git's `core.symlinks=false`](https://git-scm.com/docs/git-config#Documentation/git-config.txt-coresymlinks)).
+
+The [ripgrep run](../../research/exchange/GIT_NATIVE_LINK_CHECKOUT_RIPGREP.json)
+imported 2,381 commits, created the actual `HomebrewFormula -> pkg/brew`
+directory link, and reported a clean Ravel checkout. Packed reverse
+export recovered the exact Git tip and link and passed strict Git fsck.

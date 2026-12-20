@@ -67,3 +67,11 @@ Keep storage representation research separate from logical identity. Compare imm
   hydration policy and explicit object-store identities to the action key
   and attestation. A cached run using raw pointer files must not approve a
   hydrated build, and source exchange must never fetch implicitly.
+
+- **Native link authoring and checkout transitions.** Fresh Linux/macOS Git
+  import and native status can now preserve and observe checked links.
+  Staging new links requires a repository schema fence: the staged table
+  and existing worktree journal only admit ordinary file modes. Keep
+  link reads literal, reuse the checked tree policy, and qualify one
+  side of process-interrupted transitions at a time. Do not assume Windows
+  symlink privileges or treat a regular-file fallback as native link state.

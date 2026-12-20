@@ -73,6 +73,7 @@ struct ImportLimits {
     total_bytes: Option<u64>,
     large_blob_budget: Option<u64>,
     preserve_signed: bool,
+    checkout_safe_links: bool,
     preserve_gitlinks: bool,
     preserve_object_tags: bool,
     preserve_encoding: bool,
@@ -87,6 +88,7 @@ const NORMAL_IMPORT: ImportLimits = ImportLimits {
     total_bytes: None,
     large_blob_budget: None,
     preserve_signed: false,
+    checkout_safe_links: false,
     preserve_gitlinks: false,
     preserve_object_tags: false,
     preserve_encoding: false,
@@ -101,6 +103,7 @@ const DISPOSABLE_CHECK: ImportLimits = ImportLimits {
     total_bytes: Some(512 << 20),
     large_blob_budget: None,
     preserve_signed: false,
+    checkout_safe_links: false,
     preserve_gitlinks: false,
     preserve_object_tags: false,
     preserve_encoding: false,
@@ -623,7 +626,7 @@ fn import_resolved(
         if checkout {
             limits.observe(GitMigrationPhase::MaterializingCheckout, map.len());
             let head = map[&refs.branch[refs.head.as_str()]].id;
-            local.materialize_pending_import(head)?;
+            local.materialize_pending_import(head, limits.checkout_safe_links)?;
         }
         mapped_objects = map.len();
         verify_context()?;

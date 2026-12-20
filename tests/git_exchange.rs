@@ -6092,3 +6092,79 @@ fn shared_clone_can_restore_from_two_independently_insufficient_git_stores() {
     assert_eq!(git(&back, &["rev-parse", "refs/heads/main"]), expected);
     git(&back, &["fsck", "--strict"]);
 }
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn fresh_git_checkout_materializes_only_checked_native_links() {
+    use std::os::unix::fs::symlink;
+    if !external_git() {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let shared = source_with_algorithm(root, "link-source", "sha1");
+    fs::write(shared.join("nested/other"), b"alternative target").unwrap();
+    symlink("./nested", shared.join("directory-link")).unwrap();
+    symlink("nested/core", shared.join("file-link")).unwrap();
+    git(&shared, &["-c", "core.symlinks=true", "add", "."]);
+    git(&shared, &["commit", "-m", "checked local links"]);
+    let head = git(&shared, &["rev-parse", "HEAD"]);
+    let into = root.join("native");
+    let run = |head: &str, safe: bool, into: &Path| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_ravel"));
+        cmd.args(["--json", "git", "import"])
+            .arg(&shared)
+            .args(["--from-commit", head, "--checkout", "--into"])
+            .arg(into);
+        if safe {
+            cmd.arg("--checkout-safe-links");
+        }
+        cmd.output().unwrap()
+    };
+    assert!(!run(&head, false, &into).status.success());
+    assert!(!into.exists());
+    let good = run(&head, true, &into);
+    assert!(good.status.success(), "{good:?}");
+    assert_eq!(
+        fs::read_link(into.join("directory-link")).unwrap(),
+        Path::new("./nested")
+    );
+    assert_eq!(
+        fs::read(into.join("directory-link/core")).unwrap(),
+        b"original text\n"
+    );
+    assert!(
+        cli(&into, &["status"])["paths"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    fs::remove_file(into.join("file-link")).unwrap();
+    symlink("nested/other", into.join("file-link")).unwrap();
+    let changed = cli(&into, &["status", "--tracked-only", "--path", "file-link"]);
+    assert_eq!(changed["paths"][0]["working"], "modified");
+    fs::remove_file(into.join("file-link")).unwrap();
+    fs::write(into.join("file-link"), b"nested/core").unwrap();
+    let changed = cli(&into, &["status", "--path", "file-link"]);
+    assert_eq!(changed["paths"][0]["working"], "type_changed");
+    let exported = root.join("exported");
+    cli(
+        &into,
+        &[
+            "git",
+            "export",
+            "--packed",
+            "--into",
+            exported.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(git(&exported, &["rev-parse", "refs/heads/main"]), head);
+    git(&exported, &["fsck", "--strict"]);
+    symlink("missing-target", shared.join("not-present")).unwrap();
+    git(&shared, &["-c", "core.symlinks=true", "add", "not-present"]);
+    git(&shared, &["commit", "-m", "dangling is not admitted"]);
+    let dangling = git(&shared, &["rev-parse", "HEAD"]);
+    let refused = root.join("refused");
+    assert!(!run(&dangling, true, &refused).status.success());
+    assert!(!refused.exists());
+}

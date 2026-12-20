@@ -344,9 +344,45 @@ impl Repository {
     }
 
     /// Populate only the private, guarded root of a new repository before READY.
-    pub(crate) fn materialize_pending_import(&self, commit: ObjectId) -> io::Result<Materialized> {
+    pub(crate) fn materialize_pending_import(
+        &self,
+        commit: ObjectId,
+        checked_links: bool,
+    ) -> io::Result<Materialized> {
         self.require_pending_git_import()?;
-        self.materialize_unpublished_worktree(commit)
+        if !checked_links {
+            return self.materialize_unpublished_worktree(commit);
+        }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            let root = &self.info().root;
+            let tree = crate::history::load_commit(self, commit)?.root;
+            let mut manifest = Manifest::collect_with_links(
+                tree,
+                None,
+                |id| self.pool().get_metadata(id, Kind::Tree),
+                true,
+            )?;
+            let verified =
+                linked_export::prepare_links(&mut manifest, None, &BTreeSet::new(), |_| {
+                    self.pool()
+                })?;
+            let receipt = write_materialized(
+                commit,
+                manifest,
+                root,
+                true,
+                MaterializeRoot::PendingRepository,
+                |id, file| self.pool().copy_blob(id, file),
+            )?;
+            linked_export::publish_links(root, &verified)?;
+            Ok(receipt)
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "safe native link checkout is unavailable",
+        ))
     }
 
     pub(crate) fn materialize_pending_archive(&self, commit: ObjectId) -> io::Result<Materialized> {

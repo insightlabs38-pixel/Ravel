@@ -1,0 +1,9 @@
+{
+  "ripgrep_git_tip": "3e85c6c148fdce38a99ceeb9d2780dc7b03b4a4f",
+  "retained_git_commits": 2381,
+  "link": "HomebrewFormula",
+  "link_text": "pkg/brew",
+  "initial_status_clean": true,
+  "packed_git_exact_tip_and_link": true,
+  "git_fsck_strict_pass": true
+}

@@ -433,6 +433,9 @@ enum GitCommand {
         /// Also materialize the imported active branch before publishing the new repository.
         #[arg(long)]
         checkout: bool,
+        /// On Linux and macOS, create only relative links contained in the exact imported tree.
+        #[arg(long, requires = "checkout")]
+        checkout_safe_links: bool,
         /// Preserve opaque Git commit and tag signatures for exact same-format export.
         #[arg(long)]
         preserve_signed: bool,
@@ -2024,6 +2027,7 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
             into,
             branch,
             checkout,
+            checkout_safe_links,
             preserve_signed,
             linked_common,
             complete_donor,
@@ -2045,6 +2049,7 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
         } => {
             let options = git_exchange::GitImportOptions {
                 checkout: *checkout,
+                checkout_safe_links: *checkout_safe_links,
                 preserve_signed: *preserve_signed,
                 preserve_gitlinks: *preserve_gitlinks,
                 preserve_object_tags: *preserve_object_tags,

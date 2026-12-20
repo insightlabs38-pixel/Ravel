@@ -4,6 +4,7 @@ use super::*;
 #[derive(Default)]
 pub struct GitImportOptions {
     pub checkout: bool,
+    pub checkout_safe_links: bool,
     pub preserve_signed: bool,
     pub preserve_gitlinks: bool,
     pub preserve_object_tags: bool,
@@ -21,6 +22,17 @@ pub struct GitImportOptions {
 /// Source-independent import policy; the donor/ref selection stays separate.
 impl GitImportOptions {
     pub(super) fn limits(&self) -> io::Result<ImportLimits> {
+        if self.checkout_safe_links && !self.checkout {
+            return Err(invalid(
+                "safe symbolic links require a fresh import checkout",
+            ));
+        }
+        if self.checkout_safe_links && !cfg!(any(target_os = "linux", target_os = "macos")) {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "safe native link checkout requires Linux or macOS; use a literal detached export on Windows",
+            ));
+        }
         if self.compact_blobs || self.group_metadata {
             large_stream::supported_platform()?;
         }
@@ -32,6 +44,7 @@ impl GitImportOptions {
             ));
         }
         Ok(ImportLimits {
+            checkout_safe_links: self.checkout_safe_links,
             preserve_gitlinks: self.preserve_gitlinks,
             preserve_object_tags: self.preserve_object_tags,
             preserve_encoding: self.preserve_encoding,
