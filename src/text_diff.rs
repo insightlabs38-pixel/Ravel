@@ -91,6 +91,9 @@ fn line_comparison<const SPARSE_REVIEW: bool>(
     if cells > MATRIX_CELLS && (!SPARSE_REVIEW || old.len().abs_diff(new.len()) > SPARSE_DISTANCE) {
         return fallback(TextKind::Omitted);
     }
+    if !include_edits && (old.is_empty() || new.is_empty()) {
+        return exact_counts(old.len(), new.len(), 0);
+    }
     let mut edits = Vec::new();
     let mut inserted = 0;
     let mut deleted = 0;
@@ -137,6 +140,12 @@ fn line_comparison<const SPARSE_REVIEW: bool>(
         ) {
             return stats;
         }
+    }
+    if !include_edits {
+        // Counts need just the length, not a traceback or tie ordering.
+        // Keep the same admission bounds and exact sparse fallback above.
+        let retained = lcs_length(a, b);
+        return exact_counts(a.len(), b.len(), retained);
     }
     let mut table = vec![0u32; cells];
     if !a.is_empty() && !b.is_empty() {
@@ -191,6 +200,39 @@ fn line_comparison<const SPARSE_REVIEW: bool>(
         edits,
         edits_omitted,
     }
+}
+
+fn exact_counts(old: usize, new: usize, retained: usize) -> TextDiff {
+    TextDiff {
+        kind: TextKind::Text,
+        inserted: Some(new - retained),
+        deleted: Some(old - retained),
+        edits: Vec::new(),
+        edits_omitted: false,
+    }
+}
+
+fn lcs_length(a: &[u32], b: &[u32]) -> usize {
+    let (rows, columns) = if a.len() >= b.len() { (a, b) } else { (b, a) };
+    if columns.is_empty() {
+        return 0;
+    }
+    let mut previous = vec![0u32; columns.len()];
+    for &row in rows {
+        let mut diagonal = 0;
+        let mut left = 0;
+        for (&column, cell) in columns.iter().zip(&mut previous) {
+            let above = *cell;
+            left = if row == column {
+                diagonal + 1
+            } else {
+                left.max(above)
+            };
+            diagonal = above;
+            *cell = left;
+        }
+    }
+    previous.last().copied().unwrap_or(0) as usize
 }
 
 #[derive(Clone, Copy, Default)]
@@ -363,6 +405,50 @@ mod sparse_tests {
             .collect();
         assert_eq!(replayed, new);
         assert!(retained.next().is_none());
+    }
+
+    #[test]
+    fn stats_rows_match_stable_edits_on_repetitions_and_dense_boundary() {
+        let tokens = ["a\n", "b\n", "c\n"];
+        let mut all = Vec::new();
+        for length in 0u32..=4 {
+            for mut sequence in 0..3usize.pow(length) {
+                let mut text = String::new();
+                for _ in 0..length {
+                    text.push_str(tokens[sequence % tokens.len()]);
+                    sequence /= tokens.len();
+                }
+                all.push(text);
+            }
+        }
+        let compare = |a: &[u8], b: &[u8]| {
+            let stats = compare_review_lines(Some(a), Some(b), false);
+            let full = compare_review_lines(Some(a), Some(b), true);
+            assert_eq!(stats.kind, full.kind);
+            assert_eq!(stats.inserted, full.inserted);
+            assert_eq!(stats.deleted, full.deleted);
+            assert!(stats.edits.is_empty());
+            assert_eq!(stats.edits_omitted, stats.kind != TextKind::Text);
+        };
+        for a in &all {
+            for b in &all {
+                compare(a.as_bytes(), b.as_bytes());
+            }
+        }
+        use std::fmt::Write as _;
+        let mut dense_a = String::new();
+        let mut dense_b = String::new();
+        for i in 0..999 {
+            writeln!(dense_a, "a-{i}").unwrap();
+            writeln!(dense_b, "b-{i}").unwrap();
+        }
+        compare(dense_a.as_bytes(), dense_b.as_bytes());
+        compare(dense_a.as_bytes(), b"a-998");
+        compare(b"a-998", dense_b.as_bytes());
+        compare(b"\xff", b"invalid input");
+        compare(b"null\0", b"binary");
+        let unbounded = [b'x'; TEXT_LIMIT + 1];
+        compare(&unbounded, b"over the input bound");
     }
 
     #[test]
