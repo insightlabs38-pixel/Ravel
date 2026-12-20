@@ -20,6 +20,16 @@ pub(super) enum SnapshotCommand {
     Create(CreateArgs),
     /// Record an immutable proposal without publishing a ref.
     Prepare(CreateArgs),
+    /// Propose the exact fetched pins, using normal local protection.
+    PrepareTracking {
+        name: BranchName,
+        #[arg(long = "ref", default_value = "main")]
+        reference: BranchName,
+        #[arg(long)]
+        expect: ObjectId,
+        #[arg(long)]
+        expect_incoming: ObjectId,
+    },
     /// Prepare a new descendant that restores one exact ancestor's component pins.
     PrepareRevert {
         target: SnapshotSelector,
@@ -40,7 +50,7 @@ pub(super) enum SnapshotCommand {
     },
     /// Abort an unpublished proposal without deleting retention roots.
     Abort { operation: Uuid },
-    /// Show a published Snapshot by ref or exact ID.
+    /// Show a Snapshot by published ref, tracking:NAME, or exact ID.
     Show {
         #[arg(default_value = "main")]
         selector: SnapshotSelector,
@@ -51,6 +61,8 @@ pub(super) enum SnapshotCommand {
         #[arg(long)]
         from: SnapshotSelector,
     },
+    /// List explicitly fetched upstream Snapshots without mixing in published refs.
+    Tracking,
     /// List the Project's published Snapshot refs.
     Refs {
         #[arg(long, default_value_t = 50)]
@@ -189,6 +201,20 @@ pub(super) fn run(
             let result = resume(project, intent.operation)?;
             show_published(cli, out, &result, Some(intent.operation))
         }
+        SnapshotCommand::PrepareTracking {
+            name,
+            reference,
+            expect,
+            expect_incoming,
+        } => {
+            let intent = project.prepare_snapshot_from_tracking(
+                name,
+                reference,
+                *expect,
+                *expect_incoming,
+            )?;
+            output_intent(cli, out, &intent)
+        }
         SnapshotCommand::PrepareRevert {
             target,
             reference,
@@ -248,6 +274,21 @@ pub(super) fn run(
                 )
             } else {
                 writeln!(out, "Created Project ref {} at {id}", name.as_str())
+            }
+        }
+        SnapshotCommand::Tracking => {
+            let rows = project.snapshot_tracking_refs()?;
+            if cli.json {
+                writeln!(out, "{}", json!({"schema":1,"tracking":rows}))
+            } else {
+                for row in rows {
+                    writeln!(
+                        out,
+                        "tracking:{}  {}  ({}:{})",
+                        row.name, row.snapshot, row.remote, row.branch
+                    )?;
+                }
+                Ok(())
             }
         }
         SnapshotCommand::Refs { limit } => {

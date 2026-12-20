@@ -6,6 +6,35 @@
 
 The destination must not exist. Interrupted or rejected transfers leave either no destination or one without a ready marker. Ordinary `project init` refuses to promote an incomplete restore. Inspect or discard the incomplete destination and retry to a fresh path. Bundle integrity detects corruption; it is not proof of authorship.
 
+## Fetch and reconcile an existing Project
+
+Use the exact remote Snapshot ID from `remote project-describe`:
+
+```sh
+ravel --at receiving remote project-fetch /path/to/bank --branch main --expect-snapshot "$INCOMING" --into peer
+ravel --at receiving project snapshot tracking
+ravel --at receiving project snapshot show tracking:peer
+ravel --at receiving project snapshot prepare-tracking peer --ref main --expect "$LOCAL" --expect-incoming "$INCOMING"
+ravel --at receiving project snapshot resume "$OPERATION"
+```
+
+Fetch requires the same logical Project and all exact historical component
+bindings. It verifies the typed closure and reuses already-present object
+bodies without rewriting them. It does not move any published ref, trigger a
+deployment, change the active manifest, or change staged/dirty files. Advance
+a tracking name by adding `--expect-tracking OLD_ID`; the same upstream
+remote and branch must extend that exact ID. A failed or interrupted fetch
+does not expose partial tracking history. Unreferenced verified native objects
+may remain, and the exact retry can reuse them.
+
+Review and verification work offline. Reconcile prepares a normal local
+proposal for the same active layout; it does not import upstream CI results.
+The local required pipeline, if any, must attest the exact proposal before
+resume. Reconcile does not merge component commits or choose a new layout.
+After its first successful tracking fetch this Project database uses schema 5.
+Older binaries refuse it rather than confuse tracked and published history.
+Use an exact backup and a current compatible Ravel when moving the Project.
+
 ## One backup for diverged refs
 
 Use `ravel project bundle-refs --primary main --into history.ravel` to capture all published Snapshot ref names and tips from one database read transaction. The archive deduplicates shared Snapshot ancestors and native objects within each logical repository. It skips unpublished intents and worktrees. The primary ref chooses the active manifest at restore; an unpublished manifest edit is not backed up. The writer refuses an absent primary, more than 256 refs, or a selection over the archive's existing Snapshot, pin, repository or object budgets rather than silently truncating it.

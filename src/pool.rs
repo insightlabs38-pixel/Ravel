@@ -567,6 +567,10 @@ impl LoosePool {
         {
             return Ok(true);
         }
+        self.contains_loose_record(id)
+    }
+
+    pub(crate) fn contains_loose_record(&self, id: ObjectId) -> io::Result<bool> {
         let (shard, path) = self.location(id);
         match fs::symlink_metadata(&shard) {
             Ok(m) if m.is_dir() => (),

@@ -369,7 +369,7 @@ fn copy_local_objects_with(
     })
 }
 
-fn copy_local_records<'a>(
+pub(crate) fn copy_local_records<'a>(
     source: &LoosePool,
     population: &mut RecordPopulation<'_>,
     records: impl Iterator<Item = (&'a ObjectId, &'a Kind)>,

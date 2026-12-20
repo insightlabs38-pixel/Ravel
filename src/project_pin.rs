@@ -52,6 +52,23 @@ impl Repository {
         project: Uuid,
         pins: &[(Uuid, Pin)],
     ) -> io::Result<()> {
+        self.retain_import_pins(project, pins, false)
+    }
+
+    pub(crate) fn retain_tracking_pins(
+        &self,
+        project: Uuid,
+        pins: &[(Uuid, Pin)],
+    ) -> io::Result<()> {
+        self.retain_import_pins(project, pins, true)
+    }
+
+    fn retain_import_pins(
+        &self,
+        project: Uuid,
+        pins: &[(Uuid, Pin)],
+        retry: bool,
+    ) -> io::Result<()> {
         let mut roots = std::collections::BTreeMap::new();
         let mut c = database(&self.info().root.join(".ravel"), false)?;
         let tx = c
@@ -59,9 +76,13 @@ impl Repository {
             .map_err(sql_error)?;
         ensure_pin_schema(&tx)?;
         let mut insert = tx
-            .prepare("INSERT INTO project_pins VALUES(?1,?2,?3,?4,?5)")
+            .prepare(if retry {
+                "INSERT INTO project_pins VALUES(?1,?2,?3,?4,?5) ON CONFLICT DO NOTHING"
+            } else {
+                "INSERT INTO project_pins VALUES(?1,?2,?3,?4,?5)"
+            })
             .map_err(sql_error)?;
-        let project = project.to_string();
+        let project_arg = project.to_string();
         for (operation, pin) in pins {
             let root = match roots.entry(pin.commit) {
                 std::collections::btree_map::Entry::Occupied(entry) => *entry.get(),
@@ -74,15 +95,20 @@ impl Repository {
                     "Project exchange pin differs from its verified repository",
                 ));
             }
-            insert
+            let inserted = insert
                 .execute(params![
-                    project,
+                    project_arg,
                     operation.to_string(),
                     pin.component.to_string(),
                     &pin.commit.0[..],
                     &pin.tree.0[..]
                 ])
                 .map_err(sql_error)?;
+            if inserted == 0 && !matches_pin(&tx, project, *operation, pin)? {
+                return Err(invalid(
+                    "a different immutable Project tracking pin already exists",
+                ));
+            }
         }
         drop(insert);
         tx.commit().map_err(sql_error)

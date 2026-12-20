@@ -222,6 +222,38 @@ impl LocalProjectStore {
         }
     }
 
+    pub(crate) fn fetch(
+        &self,
+        project: &Project,
+        source: Uuid,
+        branch: &BranchName,
+        tracking: &BranchName,
+        expected_remote: ObjectId,
+        expected_local: Option<ObjectId>,
+    ) -> io::Result<crate::project_exchange::ProjectFetchReceipt> {
+        let (header, head) = self.component_bank_header(
+            project.info().id,
+            branch,
+            Some(expected_remote),
+            "Project fetch",
+        )?;
+        let request = crate::snapshots::TrackingExpectation {
+            name: tracking,
+            expected: expected_local,
+            source: &crate::snapshots::TrackingSource {
+                remote: source,
+                branch: branch.clone(),
+            },
+        };
+        crate::project_exchange::fetch_filesystem_project(
+            project,
+            &request,
+            &header,
+            head,
+            &self.bank(false)?,
+        )
+    }
+
     pub(crate) fn inspect(
         &self,
         project: Uuid,

@@ -23,6 +23,9 @@ use std::{
 use uuid::Uuid;
 
 pub mod delta;
+mod fetch;
+pub use fetch::ProjectFetchReceipt;
+pub(crate) use fetch::fetch_filesystem_project;
 
 const MAGIC: &[u8] = b"RAVEL-PROJECT-BUNDLE\x01";
 const REF_MAGIC: &[u8] = b"RAVEL-PROJECT-BUNDLE\x02";

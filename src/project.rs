@@ -171,7 +171,7 @@ impl Project {
                 .map_err(sql_error)?;
                 id
             }
-            1..=4 => {
+            1..=5 => {
                 let existing = load_current(&tx)?;
                 if existing.manifest.name != name {
                     return Err(invalid(
@@ -231,7 +231,7 @@ impl Project {
             ));
         }
         let db = open(&metadata)?;
-        if !matches!(version(&db)?, 1..=4) {
+        if !matches!(version(&db)?, 1..=5) {
             return Err(invalid("unknown Project database version"));
         }
         let id = load_current(&db)?.manifest.id;
@@ -403,7 +403,7 @@ impl Project {
 
     pub(crate) fn connection(&self) -> io::Result<Connection> {
         let c = database(&self.info.root.join(METADATA), false)?;
-        if !matches!(version(&c)?, 1..=4) {
+        if !matches!(version(&c)?, 1..=5) {
             return Err(invalid("unknown Project database version"));
         }
         Ok(c)

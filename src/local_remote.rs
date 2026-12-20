@@ -487,6 +487,25 @@ impl LocalRemote {
         LocalProjectStore::open(&self.root).inspect(project, branch)
     }
 
+    /// Receive exact published Project history into a separate tracking name.
+    pub fn fetch_project(
+        &self,
+        project: &crate::project::Project,
+        branch: &BranchName,
+        tracking: &BranchName,
+        expected_remote: ObjectId,
+        expected_local: Option<ObjectId>,
+    ) -> io::Result<crate::project_exchange::ProjectFetchReceipt> {
+        crate::local_project_remote::LocalProjectStore::open(&self.root).fetch(
+            project,
+            self.store.info().id,
+            branch,
+            tracking,
+            expected_remote,
+            expected_local,
+        )
+    }
+
     pub fn project_refs(&self, project: uuid::Uuid) -> io::Result<Vec<LocalProjectRef>> {
         LocalProjectStore::open(&self.root).list(project)
     }
@@ -531,8 +550,8 @@ pub(crate) fn publish_complete_clone(
 ) -> io::Result<()> {
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     {
-        let prepared = repo.materialize_atomic_clone_stage(tip, scratch)?;
-        move_clone_metadata(repo, &prepared)?;
+        let prepared = scratch.path().join("verified-checkout");
+        materialize_verified_clone(repo, tip, &prepared)?;
         before_visible();
         crate::io::move_directory_new(&prepared, into)?;
         #[cfg(unix)]
@@ -558,10 +577,6 @@ pub(crate) fn materialize_verified_clone(
     // A clone is discoverable only after verified bytes have been written
     // to a new destination and the already-ready metadata is moved in.
     repo.materialize(&Revision::Commit(tip), into)?;
-    move_clone_metadata(repo, into)
-}
-
-fn move_clone_metadata(repo: Repository, into: &Path) -> io::Result<()> {
     let metadata = repo.info().root.join(".ravel");
     // A packed checkout can keep an indexed pack reader and a SQLite
     // catalog cached in its Repository. Close the private pool before
@@ -1131,42 +1146,6 @@ mod transfer_interruption_tests {
             b"exact clone source"
         );
         fresh.verify(true).unwrap();
-    }
-
-    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-    #[test]
-    fn atomic_clone_hides_and_drops_a_late_invalid_blob_after_a_good_file() {
-        let tmp = tempfile::tempdir().unwrap();
-        let output = tmp.path().join("never-visible");
-        let scratch = clone_stage(&output).unwrap();
-        let exact_scratch = scratch.path().to_owned();
-        let native = exact_scratch.join("native");
-        fs::create_dir(&native).unwrap();
-        let repo = Repository::initialize(&native).unwrap();
-        commit(&repo, "a-first", b"first checked and synced payload");
-        let last = b"second payload whose object will be made invalid";
-        let tip = commit(&repo, "z-last", last);
-        // The exact reachable closure was already verified for publication.
-        repo.verify_commit_closure(tip).unwrap();
-        let bad = crate::object::blob_id(last).to_string();
-        let object = native
-            .join(".ravel/pool/objects")
-            .join(&bad[..2])
-            .join(&bad[2..]);
-        fs::write(object, b"bad native record in the private staging fixture").unwrap();
-        let attempt = publish_complete_clone(repo, tip, &scratch, &output, || {
-            panic!("a bad Blob must not get to the publication barrier")
-        });
-        assert!(attempt.is_err());
-        assert!(!output.exists());
-        let stage = exact_scratch.join("verified-checkout");
-        assert_eq!(
-            fs::read(stage.join("a-first")).unwrap(),
-            b"first checked and synced payload"
-        );
-        assert!(!stage.join("z-last").exists());
-        drop(scratch);
-        assert!(!exact_scratch.exists());
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]

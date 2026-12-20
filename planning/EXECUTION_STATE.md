@@ -6,9 +6,17 @@ Code Olympics Endurance ends **21 December 2026 at 18:00 UTC**. One source
 writer; leave `main`, earlier CI runs and ZeroS3 alone. Releases, tags and
 submission require the owner's decision. H12 supplements v2.2: finish the
 original implementation and advanced research before X1–X6. User-facing
-README, install/command guides and demo belong to the release phase.
+README, install/command guides and demo belong to the release phase. H33
+prioritizes integrated Project, storage, migration, CI and rollout workflows
+over isolated optimizations. Keep `main` stable for the owner’s video merge.
 
 ## Current checkpoint
+
+- **Project filesystem receive:** exact pinned fetch into private tracking,
+  offline review and local protected reconciliation. Two independent
+  repositories, a missing required body, an actual process exit, stale
+  expectations, and preservation of staged and dirty content were checked.
+  [Commands and scope](subsystems/exchange/PROJECT_EXCHANGE.md#fetch-and-reconcile-an-existing-project).
 
 - **Portable draft review:** review exact Change Set diffs offline, reuse
   sections from a prior capsule, or materialize a plain proposed tree.
@@ -40,9 +48,9 @@ README, install/command guides and demo belong to the release phase.
 
 ## Next
 
-- Qualify the ordinary fresh-clone inventory fold and dense diff-stat
-  allocation independently. Keep the existing engine unless paired real
-  workflows agree and the small/large controls do not regress.
+- Bring the same receive/reconcile workflow to real S3, including retained
+  large bodies, provider receipts and offline recovery. Then extend Project
+  comparison and release qualification where they improve the core workflow.
 - Keep the default Git translation strict. The migration census reports
   bounded metadata observations and does not strip unsupported metadata.
 - Continue original exchange, storage lifecycle, and platform gaps before

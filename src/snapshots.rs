@@ -17,6 +17,10 @@ use std::{
 };
 use uuid::Uuid;
 
+mod tracking;
+pub use tracking::SnapshotTrackingRef;
+pub(crate) use tracking::{TrackingExpectation, TrackingSource};
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SnapshotPhase {
     Prepared,
@@ -49,11 +53,15 @@ enum SnapshotOrigin<'a> {
         target: ObjectId,
         manifest: ObjectId,
     },
+    Tracking {
+        manifest: ObjectId,
+    },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum SnapshotSelector {
     Ref(BranchName),
+    Tracking(BranchName),
     Id(ObjectId),
 }
 
@@ -62,6 +70,9 @@ impl std::str::FromStr for SnapshotSelector {
     fn from_str(value: &str) -> io::Result<Self> {
         if let Some(name) = value.strip_prefix("ref:") {
             return name.parse().map(Self::Ref).map_err(io::Error::other);
+        }
+        if let Some(name) = value.strip_prefix("tracking:") {
+            return name.parse().map(Self::Tracking).map_err(io::Error::other);
         }
         if let Ok(id) = value.parse::<ObjectId>() {
             return Ok(Self::Id(id));
@@ -453,6 +464,11 @@ impl Project {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql_error)?;
         let selected = resolve_snapshot(&tx, from)?;
+        if tracking::tracking_only(&tx, selected.id)? {
+            return Err(invalid(
+                "fetched Snapshots need a local prepare-tracking proposal before publication",
+            ));
+        }
         #[cfg(unix)]
         crate::project_events::ensure_outbox(&tx)?;
         if tx
@@ -507,9 +523,14 @@ impl Project {
             return Ok(Vec::new());
         }
         let ids = {
-            let mut q = tx
-                .prepare("SELECT id FROM snapshots ORDER BY sequence DESC LIMIT ?1")
-                .map_err(sql_error)?;
+            let sql = if tracking::has_tracking_only(&tx)? {
+                "SELECT s.id FROM snapshots s
+                 WHERE NOT EXISTS(SELECT 1 FROM snapshot_tracking_only t WHERE t.id=s.id)
+                 ORDER BY s.sequence DESC LIMIT ?1"
+            } else {
+                "SELECT id FROM snapshots ORDER BY sequence DESC LIMIT ?1"
+            };
+            let mut q = tx.prepare(sql).map_err(sql_error)?;
             q.query_map([limit], |r| r.get::<_, Vec<u8>>(0))
                 .map_err(sql_error)?
                 .collect::<rusqlite::Result<Vec<_>>>()
@@ -530,6 +551,48 @@ impl Project {
         overrides: &BTreeMap<String, Revision>,
     ) -> io::Result<SnapshotIntent> {
         self.prepare_snapshot_inner(reference, expected, overrides, SnapshotOrigin::Ordinary)
+    }
+
+    /// Propose the fetched exact component commits through the ordinary local
+    /// Snapshot lifecycle. No upstream authority or CI evidence is inherited.
+    pub fn prepare_snapshot_from_tracking(
+        &self,
+        name: &BranchName,
+        reference: &BranchName,
+        expected_local: ObjectId,
+        expected_incoming: ObjectId,
+    ) -> io::Result<SnapshotIntent> {
+        let selected = self.resolve_snapshot(&SnapshotSelector::Tracking(name.clone()))?;
+        if selected.id != expected_incoming {
+            return Err(stale(
+                "tracked Snapshot differs from the proposal's exact expectation",
+            ));
+        }
+        let manifest = self.manifest()?;
+        if manifest.id != selected.manifest {
+            return Err(stale(
+                "tracked Snapshot has a different layout; apply its exact manifest intentionally first",
+            ));
+        }
+        let mut overrides = BTreeMap::new();
+        for component in &manifest.manifest.components {
+            let pin = selected
+                .pins
+                .iter()
+                .find(|p| p.component == component.id && p.repository == component.repository)
+                .ok_or_else(|| {
+                    invalid("tracked Snapshot is missing an exact local component pin")
+                })?;
+            overrides.insert(component.name.clone(), Revision::Commit(pin.commit));
+        }
+        self.prepare_snapshot_inner(
+            reference,
+            Some(expected_local),
+            &overrides,
+            SnapshotOrigin::Tracking {
+                manifest: manifest.id,
+            },
+        )
     }
 
     pub(crate) fn prepare_linked_snapshot(
@@ -661,6 +724,12 @@ impl Project {
         let manifest = load_current(&tx)?;
         if read_ref(&tx, reference)? != expected {
             return Err(stale("Project ref changed before Snapshot preparation"));
+        }
+        if matches!(origin, SnapshotOrigin::Tracking { manifest: captured } if manifest.id != captured)
+        {
+            return Err(stale(
+                "Project layout changed before the tracking proposal was prepared",
+            ));
         }
         let local = bindings(&tx)?;
         let parent = expected
@@ -1164,6 +1233,9 @@ fn snapshot_selection_id(c: &Connection, value: &SnapshotSelector) -> io::Result
         SnapshotSelector::Id(id) => Ok(*id),
         SnapshotSelector::Ref(name) => read_ref(c, name)?
             .ok_or_else(|| missing("Project Snapshot ref has no published version")),
+        SnapshotSelector::Tracking(name) => tracking::read_tracking(c, name)?
+            .map(|ref_| ref_.head)
+            .ok_or_else(|| missing("Project tracking name has no fetched Snapshot")),
     }
 }
 
@@ -1384,6 +1456,21 @@ fn publish(c: &Connection, intent: &SnapshotIntent) -> io::Result<()> {
     }
     if read_snapshot(c, snapshot.id)?.as_ref() != Some(snapshot) {
         return Err(invalid("published Snapshot pins do not match"));
+    }
+    if created == 0 && tracking::tracking_only(c, snapshot.id)? {
+        // The prepared, policy-checked local intent has already persisted its
+        // own exact pins. Give this published row that operation's provenance,
+        // rather than treating the remote retention receipt as authorization.
+        c.execute(
+            "UPDATE snapshots SET operation=?2 WHERE id=?1",
+            params![&snapshot.id.0[..], intent.operation.to_string()],
+        )
+        .map_err(sql_error)?;
+        c.execute(
+            "DELETE FROM snapshot_tracking_only WHERE id=?1",
+            [&snapshot.id.0[..]],
+        )
+        .map_err(sql_error)?;
     }
     #[cfg(unix)]
     crate::project_events::ensure_outbox(c)?;

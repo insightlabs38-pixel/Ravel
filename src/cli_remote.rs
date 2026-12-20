@@ -64,6 +64,20 @@ pub(super) enum RemoteCommand {
         #[arg(long, default_value = "main")]
         reference: BranchName,
     },
+    /// Bring verified Project history into a tracking name, not a published ref.
+    ProjectFetch {
+        path: PathBuf,
+        #[arg(long, default_value = "main")]
+        branch: BranchName,
+        #[arg(long = "into")]
+        tracking: BranchName,
+        /// Require the exact source Snapshot before copying any objects.
+        #[arg(long)]
+        expect_snapshot: ObjectId,
+        /// Require this current tracking Snapshot; otherwise the name must be new.
+        #[arg(long)]
+        expect_tracking: Option<ObjectId>,
+    },
     /// Describe exact Project component pins without copying any object bodies.
     ProjectDescribe {
         path: PathBuf,
@@ -265,6 +279,24 @@ pub(super) fn run(cli: &crate::Cli, c: &RemoteCommand) -> io::Result<()> {
         } => {
             json!({"schema":1,"project_transfer":LocalRemote::open(path)?.clone_project_at(*project,branch,into,reference,*expect_snapshot)?})
         }
+        RemoteCommand::ProjectFetch {
+            path,
+            branch,
+            tracking,
+            expect_snapshot,
+            expect_tracking,
+        } => {
+            let at = cli.at.clone().map_or_else(std::env::current_dir, Ok)?;
+            let project = crate::cli_project::project_at(&at)?;
+            let receipt = LocalRemote::open(path)?.fetch_project(
+                &project,
+                branch,
+                tracking,
+                *expect_snapshot,
+                *expect_tracking,
+            )?;
+            json!({"schema":1,"project_fetch":receipt})
+        }
         RemoteCommand::ProjectDescribe {
             path,
             project,
@@ -395,6 +427,15 @@ pub(super) fn run(cli: &crate::Cli, c: &RemoteCommand) -> io::Result<()> {
     let mut out = io::stdout().lock();
     if cli.json {
         writeln!(out, "{result}")
+    } else if let Some(receipt) = result.get("project_fetch") {
+        writeln!(
+            out,
+            "Fetched Snapshot {} as tracking:{} ({} copied, {} reused)",
+            receipt["snapshot"].as_str().unwrap_or_default(),
+            receipt["tracking"].as_str().unwrap_or_default(),
+            receipt["copied_objects"],
+            receipt["reused_objects"]
+        )
     } else if let Some(receipt) = result.get("project_transfer") {
         writeln!(
             out,
