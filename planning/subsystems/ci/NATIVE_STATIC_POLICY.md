@@ -2,8 +2,10 @@
 
 Use `cargo build --locked --features linux-static-policy` on Linux
 x86-64, then `ravel pipeline run PIPELINE --restricted-static`. The
-profile accepts standalone serial plans with a captured `./program`
-and no task environment overrides. It is intended for self-contained
+profile accepts serial plans with a captured `./program` and no task
+environment overrides. Use a standalone revision or an explicit
+`--snapshot ID --component NAME` for Project development; prepared
+proposals are not admitted by this provider. It is intended for self-contained
 static binaries in a private exact checkout. Ordinary trusted-host
 and digest-pinned OCI execution are unchanged.
 
@@ -24,3 +26,9 @@ files, and runs an actual pinned static QOI encoder. See the earlier
 for its distinct prior results and the
 [kernel Landlock interface](https://docs.kernel.org/userspace-api/landlock.html)
 for the permissions model.
+
+The [exact native Linux job](https://github.com/insightlabs38-pixel/Ravel/actions/runs/50696748677/job/156436192797)
+passed the standalone policy checks and reproduced the exact 30-byte
+QOI image. The Project test separately pins two independent repositories
+and changes their live inputs before launching the protected fixture
+paths. Its result cannot approve the Snapshot.

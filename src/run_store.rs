@@ -32,7 +32,7 @@ pub(crate) enum RunScope<'a> {
         target_arch = "x86_64",
         feature = "linux-static-policy"
     ))]
-    RestrictedStatic,
+    RestrictedStatic(Option<ObjectId>),
     Full,
     Focused(&'a Impact, &'a [CompilerObservation]),
     Projected(ObjectId),
@@ -388,8 +388,13 @@ impl RunStore {
                 target_arch = "x86_64",
                 feature = "linux-static-policy"
             ))]
-            RunScope::RestrictedStatic => {
-                Some(serde_json::json!({"development_policy":"linux-static-v1"}).to_string())
+            RunScope::RestrictedStatic(snapshot) => {
+                let mut scope = serde_json::json!({"development_policy":"linux-static-v1"});
+                if let Some(snapshot) = snapshot {
+                    scope["static_policy_snapshot"] =
+                        serde_json::Value::String(snapshot.to_string());
+                }
+                Some(scope.to_string())
             }
             RunScope::Focused(impact, []) => {
                 Some(serde_json::to_string(impact).map_err(io::Error::other)?)

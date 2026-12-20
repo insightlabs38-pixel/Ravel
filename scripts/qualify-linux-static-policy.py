@@ -61,8 +61,8 @@ with tempfile.TemporaryDirectory(prefix="ravel-static-policy-") as scratch:
                     str(src), "-o", str(repo / "worker")], check=True)
     env = dict(os.environ, RAVEL_OWNED_POLICY_ENV_CANARY="owned-process-probe")
 
-    def cli(*args, allow_failure=False):
-        result = subprocess.run([tool, "--json", "--at", repo, *args],
+    def cli(*args, allow_failure=False, at=repo):
+        result = subprocess.run([tool, "--json", "--at", at, *args],
                                 text=True, capture_output=True, env=env)
         if allow_failure:
             return result
@@ -110,8 +110,14 @@ with tempfile.TemporaryDirectory(prefix="ravel-static-policy-") as scratch:
         image_tool = fixture / "qoi-tool.c"
         image_tool.write_text(r"""#define QOI_IMPLEMENTATION
 #include "qoi.h"
-int main(void) {
+int main(int argc, char **argv) {
     const unsigned char pixels[8] = {0, 40, 80, 255, 120, 160, 200, 255};
+    if (argc == 2) {
+        FILE *control = fopen(argv[1], "rb");
+        if (!control || fgetc(control) != 'Q' || fclose(control)) return 7;
+    } else if (argc != 1) {
+        return 8;
+    }
     return qoi_write("sample.qoi", pixels, &(qoi_desc){2, 1, 4, 0}) ? 0 : 1;
 }
 """)
@@ -132,4 +138,43 @@ int main(void) {
         assert image[:12] == bytes.fromhex("716f69660000000200000001")
         evidence["static_qoi"] = {"git_header_sha256": expected, "output": image_out,
                                   "output_sha256": hashlib.sha256(image).hexdigest(), "bytes": len(image)}
+        assets = fixture / "assets-repo"
+        project = fixture / "project"
+        assets.mkdir()
+        project.mkdir()
+        cli("init", at=assets)
+        (assets / "control.txt").write_text("Q exact independent companion data\n")
+        cli("add", "control.txt", at=assets)
+        cli("commit", "-m", "Pin companion data", "--author-name", "Fixture",
+            "--author-email", "fixture@example.test", at=assets)
+        (repo / "pipeline.toml").write_text(
+            "schema=1\nname='pinned-project-qoi-static'\n[[tasks]]\nname='encode'\n"
+            "argv=['./app/qoi-tool','assets/control.txt']\noutputs=['sample.qoi']\n"
+        )
+        cli("add", "pipeline.toml")
+        cli("commit", "-m", "Pin real Project task", "--author-name", "Fixture",
+            "--author-email", "fixture@example.test")
+        cli("project", "init", "restricted-static-compose", at=project)
+        cli("project", "component", "add", "app", "--repo", repo, "--mount", "app", at=project)
+        cli("project", "component", "add", "assets", "--repo", assets, "--mount", "assets", at=project)
+        snapshot = cli("project", "snapshot", "create", at=project)["snapshot"]["id"]
+        (assets / "control.txt").write_text("X uncommitted data must not enter the capture\n")
+        (repo / "pipeline.toml").write_text("intentionally invalid working-tree plan\n")
+        project_run = cli("pipeline", "run", "pipeline.toml", "--component", "app",
+                          "--snapshot", snapshot, "--restricted-static", at=project)["run"]
+        assert project_run["history"] == snapshot and project_run["state"] == "succeeded"
+        assert not project_run["full_coverage"]
+        assert project_run["impact"]["static_policy_snapshot"] == snapshot
+        project_image = cli("pipeline", "artifacts", project_run["id"], "--project",
+                            at=project)["artifacts"][0]["artifact"]["id"]
+        assert project_image == image_out
+        restored = fixture / "project-qoi-output"
+        cli("pipeline", "export-artifact", project_image, "--project", "--into", restored, at=project)
+        assert (restored / "sample.qoi").read_bytes() == image
+        assert (assets / "control.txt").read_text().startswith("X uncommitted")
+        assert (repo / "pipeline.toml").read_text().startswith("intentionally invalid")
+        evidence["project_snapshot"] = {"snapshot": snapshot, "run": project_run["id"],
+                                        "same_exact_artifact": project_image,
+                                        "two_independent_repositories": True,
+                                        "fresh_approval_authority": False}
     print(json.dumps(evidence, sort_keys=True))

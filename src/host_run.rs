@@ -50,6 +50,33 @@ impl RunStore {
         plan: &PipelinePlan,
         materialize: impl FnOnce(&Path) -> io::Result<()>,
     ) -> io::Result<RunReceipt> {
+        self.restricted_static_tasks(plan, None, materialize)
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        feature = "linux-static-policy"
+    ))]
+    pub fn run_restricted_static_project(
+        &self,
+        plan: &PipelinePlan,
+        materialize: impl FnOnce(&Path) -> io::Result<()>,
+    ) -> io::Result<RunReceipt> {
+        self.restricted_static_tasks(plan, Some(plan.history), materialize)
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        feature = "linux-static-policy"
+    ))]
+    fn restricted_static_tasks(
+        &self,
+        plan: &PipelinePlan,
+        snapshot: Option<crate::object::ObjectId>,
+        materialize: impl FnOnce(&Path) -> io::Result<()>,
+    ) -> io::Result<RunReceipt> {
         if plan.definition.uses_oci()
             || plan.definition.isolated_jobs.is_some()
             || plan.definition.tasks.iter().any(|task| {
@@ -65,7 +92,7 @@ impl RunStore {
         crate::linux_static_policy::preflight()?;
         self.run_tasks(
             plan,
-            RunScope::RestrictedStatic,
+            RunScope::RestrictedStatic(snapshot),
             None,
             None,
             None,
@@ -268,7 +295,7 @@ impl RunStore {
             target_arch = "x86_64",
             feature = "linux-static-policy"
         ))]
-        let restricted = matches!(scope, RunScope::RestrictedStatic);
+        let restricted = matches!(scope, RunScope::RestrictedStatic(_));
         #[cfg(not(all(
             target_os = "linux",
             target_arch = "x86_64",

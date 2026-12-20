@@ -111,7 +111,7 @@ pub(super) enum PipelineCommand {
         #[arg(long)]
         docker: bool,
         /// Run a pinned local static helper with explicit Linux filesystem/socket restrictions.
-        #[arg(long, conflicts_with_all = ["trusted_host", "docker", "snapshot", "proposal", "focus_from", "retry_of"])]
+        #[arg(long, conflicts_with_all = ["trusted_host", "docker", "proposal", "focus_from", "retry_of"])]
         restricted_static: bool,
         /// Maximum logical bytes per captured task output. Defaults to 512 MiB.
         #[arg(long, conflicts_with_all = ["reuse", "reuse_scoped", "host_cache_scope"])]
@@ -825,17 +825,23 @@ pub(super) fn run(cli: &crate::Cli, c: &PipelineCommand) -> io::Result<()> {
                     feature = "linux-static-policy"
                 ))]
                 {
-                    let context = Source::context(cli, false)?;
+                    let context = Source::context(cli, source.snapshot.is_some())?;
                     let plan = context.plan(source)?;
-                    let Source::Native(repo) = context else {
-                        return Err(bad("restricted static runs are currently standalone only"));
-                    };
-                    let store = RunStore::open(&repo.info().root.join(".ravel"), true)?
+                    let store = RunStore::open(&context.metadata(), true)?
                         .with_artifact_byte_budget(*output_budget);
-                    let receipt = store.run_restricted_static(&plan, |into| {
-                        repo.materialize(&Revision::Commit(plan.history), into)
-                            .map(|_| ())
-                    })?;
+                    let receipt = match context {
+                        Source::Native(repo) => store.run_restricted_static(&plan, |into| {
+                            repo.materialize(&Revision::Commit(plan.history), into)
+                                .map(|_| ())
+                        }),
+                        Source::Project(project) => {
+                            store.run_restricted_static_project(&plan, |into| {
+                                project
+                                    .materialize_snapshot(&SnapshotSelector::Id(plan.history), into)
+                                    .map(|_| ())
+                            })
+                        }
+                    }?;
                     print(cli, &receipt)?;
                     if receipt.state != "succeeded" {
                         return Err(io::Error::other(format!(

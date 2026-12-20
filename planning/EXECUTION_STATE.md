@@ -8,6 +8,14 @@ The owner controls the video merge, public releases and submission.
 H12 and H33 supplement v2.2. Work from evidence, not prompt labels.
 
 ## Qualified checkpoints
+- **Integrated Linux** `f5b92ec`: 791 passed, zero failures, 94
+  deliberate ignores. Unchanged 1 MiB stack and all integrated dogfoods
+  passed. Native Linux restricted static, real OCI and Windows offline
+  pin-backup checks passed independently. [Exact platform receipts](qualification/QUALIFICATION_MAP.md).
+- **Mixed guarded storage** `9373683`: real Ravel + QOI live pack
+  1,286,144→16,384 allocated bytes with four kept Blobs, five
+  interruption cuts, old reader and offline Snapshot proof. The
+  independent 205-record backup remains. [Receipt](research/storage/GUARDED_MIXED_PACK_RAVEL_QOI.json).
 - **Integrated Linux** `9d6097b`: 786 passed, zero failures, 94
   dedicated ignores. All integrated workflows and 1 MiB stack passed.
   The real linked ripgrep/QOI review carried an exact Gitlink through
