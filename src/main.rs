@@ -755,6 +755,9 @@ enum GitCommand {
         /// Explicit typed object budget for verification and translation of the source closure.
         #[arg(long)]
         object_budget: Option<usize>,
+        /// Install the exact missing Git objects as an immutable pack and index.
+        #[arg(long)]
+        packed: bool,
         /// Preserve Windows device names only in bare Git objects; no checkout is performed.
         #[arg(long)]
         preserve_device_names: bool,
@@ -2665,6 +2668,7 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
             expect_git,
             expect_absent: _,
             plan,
+            packed,
             object_budget,
             preserve_device_names,
             large_blob_budget,
@@ -2682,6 +2686,7 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
                 },
                 git_exchange::GitBridgePushOptions {
                     large_blob_budget: *large_blob_budget,
+                    packed: *packed,
                     object_budget: *object_budget,
                     preserve_device_names: *preserve_device_names,
                     reftable: *reftable,

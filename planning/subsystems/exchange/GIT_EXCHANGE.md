@@ -1267,3 +1267,26 @@ published and reopened exactly 1,002,915 translated objects and preserved
 budget refused a repeat verification. The prior reader still opened
 its existing separate tracking receipt. The initial transfer was not
 repeated to recover the interrupted follow-up checks.
+
+### Missing-only packed publication into an existing bare Git repository
+
+`git bridge-push --packed` keeps the normal exact native source and Git
+tracking-ref expectations. It stages undeltified Git pack frames, then
+builds a [standard pack and index](https://git-scm.com/docs/gitformat-pack)
+containing only the objects absent from the receiver. The pack payload
+is durable before its index is exposed. Ravel reopens and verifies the
+whole exact target closure, including earlier objects, before moving
+the ref. The default loose path is unchanged.
+
+Process cuts after the pack payload and after the completed pair both
+leave the old Git ref unchanged. Retrying uses the existing physical
+work and does not add another copy. This is not a claim about running
+an aggressive external Git prune concurrently with publication.
+
+[Three real holdouts](../../research/exchange/GIT_PACKED_BRIDGE_REAL.json)
+matched both exact Git tips under strict fsck. After the successor,
+allocated object bytes fell 49% on SHA-1 Ripgrep, 71% on SHA-1 QOI,
+and 37% on SHA-256 Ravel. The successor packs had only 8, 3, and 21
+missing objects respectively, equal to the loose writer's object counts.
+These are allocation comparisons, not timing or general compression
+claims. Reproduce with `scripts/git-packed-bridge-holdout.sh`.

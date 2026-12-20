@@ -8,7 +8,7 @@ use gix::{
     hash,
 };
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs::{self, File},
     io::{self, BufReader, BufWriter, Read, Seek, Write},
     path::{Path, PathBuf},
@@ -200,6 +200,106 @@ impl PackedExport {
     }
 
     pub(super) fn finish(self) -> io::Result<()> {
+        self.seal().map(|_| ())
+    }
+
+    /// Native bridge targets already holding some names need only the exact
+    /// missing members. Copy their checked no-delta frames without decoding
+    /// or recompressing them, then build a new matching canonical index.
+    pub(super) fn finish_selected(self, selected: &BTreeSet<GitId>) -> io::Result<Option<GitId>> {
+        if selected.is_empty() {
+            return Ok(None);
+        }
+        if selected.iter().any(|id| !self.entries.contains_key(id)) {
+            return Err(invalid("selected Git bridge pack object was not staged"));
+        }
+        if selected.len() == self.entries.len() {
+            return self.seal().map(Some);
+        }
+        let PackedExport {
+            dir,
+            hash,
+            chunk,
+            compressor,
+            buffer,
+            entries,
+        } = self;
+        let stream = chunk.out.into_inner().map_err(|e| e.into_error())?;
+        let old_bytes = stream.metadata()?.len();
+        let old_path = dir.join("ravel-incomplete.pack");
+        let filtered_path = dir.join("ravel-selected.pack");
+        drop(stream);
+        let mut input = BufReader::with_capacity(128 << 10, File::open(&old_path)?);
+        let mut ordered: Vec<_> = entries.into_iter().collect();
+        ordered.sort_unstable_by_key(|(_, entry)| entry.offset);
+        let file = File::create_new(&filtered_path)?;
+        let mut out = BufWriter::with_capacity(128 << 10, file);
+        out.write_all(b"PACK\x00\x00\x00\x02\x00\x00\x00\x00")?;
+        let mut result = Chunk {
+            out,
+            offset: 12,
+            crc: 0,
+        };
+        let mut kept = BTreeMap::new();
+        for (i, (id, entry)) in ordered.iter().enumerate() {
+            if !selected.contains(id) {
+                continue;
+            }
+            let next = ordered.get(i + 1).map_or(old_bytes, |(_, n)| n.offset);
+            let copy_bytes = next
+                .checked_sub(entry.offset)
+                .filter(|range| *range > entry.length as u64 && next <= old_bytes)
+                .ok_or_else(|| invalid("selected Git pack frame is outside its staged extent"))?;
+            input.seek(io::SeekFrom::Start(entry.offset))?;
+            let offset = result.offset;
+            result.crc = 0;
+            if io::copy(&mut (&mut input).take(copy_bytes), &mut result)? != copy_bytes
+                || result.crc != entry.crc
+            {
+                return Err(invalid(
+                    "selected Git pack member changed before publication",
+                ));
+            }
+            kept.insert(
+                *id,
+                Record {
+                    offset,
+                    crc: entry.crc,
+                    length: entry.length,
+                    header: entry.header,
+                },
+            );
+        }
+        if kept.len() != selected.len() {
+            return Err(invalid("selected Git pack lost a requested member"));
+        }
+        result.flush()?;
+        let Chunk { out, offset, crc } = result;
+        drop(out);
+        drop(input);
+        fs::remove_file(&old_path)?;
+        // Both names are inside the private scratch; the live bare
+        // repository is still unchanged.
+        fs::rename(filtered_path, &old_path)?;
+        let file = fs::OpenOptions::new().write(true).open(&old_path)?;
+        let chunk = Chunk {
+            out: BufWriter::with_capacity(128 << 10, file),
+            offset,
+            crc,
+        };
+        Self {
+            dir,
+            hash,
+            chunk,
+            compressor,
+            buffer,
+            entries: kept,
+        }
+        .seal()
+        .map(Some)
+    }
+
+    fn seal(self) -> io::Result<GitId> {
         let mut stream = self.chunk.out.into_inner().map_err(|e| e.into_error())?;
         let count = u32::try_from(self.entries.len())
             .map_err(|_| invalid("Git pack object count is not representable"))?;
@@ -226,7 +326,8 @@ impl PackedExport {
             pack_id,
             &self.entries,
         )?;
-        fs::rename(stage_path, self.dir.join(format!("pack-{pack_id}.pack")))
+        fs::rename(stage_path, self.dir.join(format!("pack-{pack_id}.pack")))?;
+        Ok(pack_id)
     }
     fn verify_members(
         hash: hash::Kind,

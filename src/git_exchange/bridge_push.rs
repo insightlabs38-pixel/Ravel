@@ -22,6 +22,8 @@ pub struct GitBridgePushOptions {
     pub large_blob_budget: Option<u64>,
     pub object_budget: Option<usize>,
     pub preserve_device_names: bool,
+    /// Install the exact missing Git objects as one verified immutable pack.
+    pub packed: bool,
     /// Require the explicitly approved bare reftable profile.
     pub reftable: bool,
 }
@@ -35,6 +37,8 @@ pub struct GitBridgePush {
     pub git_tip: String,
     pub verified_objects: usize,
     pub installed_objects: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub installed_pack: Option<String>,
     pub action: &'static str,
     pub published: bool,
 }
@@ -70,6 +74,7 @@ pub fn push_bridge_with_options(
         large_blob_budget,
         object_budget,
         preserve_device_names,
+        packed,
         reftable: approved_table,
     } = options;
     let object_budget = crate::verify::graph_budget(object_budget)?;
@@ -173,7 +178,9 @@ pub fn push_bridge_with_options(
     .map_err(git_err)?;
     let staging = open_local(scratch.path())?;
     let mut exporter = ExportWriter {
-        packed: None,
+        packed: packed
+            .then(|| packed_export::PackedExport::create(scratch.path(), staging.object_hash()))
+            .transpose()?,
         preserve_device_names,
         git: &staging,
         local: source,
@@ -193,6 +200,7 @@ pub fn push_bridge_with_options(
             "Git branch diverged; no destination objects or refs were changed",
         ));
     }
+    let packed_writer = exporter.packed.take();
     let mut records = BTreeMap::new();
     let mut large_by_git = BTreeMap::new();
     for (native, (git, kind)) in exporter.map {
@@ -215,54 +223,83 @@ pub fn push_bridge_with_options(
         "create"
     };
     let mut installed = 0;
+    let mut installed_pack = None;
     let publish = !preview && action != "unchanged";
     if publish {
         if let Some(observer) = &table {
             observer.require_no_ref_hooks()?;
         }
-        let objects = directory.open_dir_nofollow("objects")?;
-        let mut shards = BTreeSet::new();
-        for (&id, &kind) in &records {
-            let large = large_by_git.get(&id).copied();
-            if target.try_find_header(id).map_err(git_err)?.is_none() {
-                let written = if let Some((native, length)) = large {
-                    large_stream::export_blob(&target, source, native, length)?
-                } else {
-                    let bytes = read_git_object(&staging, id, kind)?;
-                    target
-                        .objects
-                        .write_buf(kind, &bytes.data)
-                        .map_err(git_err)?
-                };
-                if written != id {
-                    return Err(invalid("local Git object store wrote a different identity"));
+        if let Some(writer) = packed_writer {
+            let mut missing = BTreeSet::new();
+            for &id in records.keys() {
+                if target.try_find_header(id).map_err(git_err)?.is_none() {
+                    missing.insert(id);
                 }
-                let text = id.to_string();
-                let shard = objects.open_dir_nofollow(&text[..2])?;
-                let mut opts = OpenOptions::new();
-                opts.read(true).follow(FollowSymlinks::No);
-                let file = shard.open_with(&text[2..], &opts)?;
-                if !file.metadata()?.is_file() {
-                    return Err(invalid("published Git object is not an ordinary file"));
-                }
-                file.sync_all()?;
-                shards.insert(text[..2].to_owned());
-                installed += 1;
             }
-            verify_record(&target, id, kind, large.map(|(_, n)| n))?;
+            if let Some(pack) = writer.finish_selected(&missing)? {
+                publish_bridge_pack(&directory, scratch.path(), pack)?;
+                installed = missing.len();
+                installed_pack = Some(pack.to_string());
+            }
+            // Reopen the Git decoder after pair publication. A durable pair
+            // is not an authority receipt until every exact object is readable
+            // at the actual receiver, including its previously held objects.
+            let installed_target = open_local(&location)?;
+            for (&id, &kind) in &records {
+                verify_record(
+                    &installed_target,
+                    id,
+                    kind,
+                    large_by_git.get(&id).map(|&(_, len)| len),
+                )?;
+            }
+        } else {
+            let objects = directory.open_dir_nofollow("objects")?;
+            let mut shards = BTreeSet::new();
+            for (&id, &kind) in &records {
+                let large = large_by_git.get(&id).copied();
+                if target.try_find_header(id).map_err(git_err)?.is_none() {
+                    let written = if let Some((native, length)) = large {
+                        large_stream::export_blob(&target, source, native, length)?
+                    } else {
+                        let bytes = read_git_object(&staging, id, kind)?;
+                        target
+                            .objects
+                            .write_buf(kind, &bytes.data)
+                            .map_err(git_err)?
+                    };
+                    if written != id {
+                        return Err(invalid("local Git object store wrote a different identity"));
+                    }
+                    let text = id.to_string();
+                    let shard = objects.open_dir_nofollow(&text[..2])?;
+                    let mut opts = OpenOptions::new();
+                    opts.read(true).follow(FollowSymlinks::No);
+                    let file = shard.open_with(&text[2..], &opts)?;
+                    if !file.metadata()?.is_file() {
+                        return Err(invalid("published Git object is not an ordinary file"));
+                    }
+                    file.sync_all()?;
+                    shards.insert(text[..2].to_owned());
+                    installed += 1;
+                }
+                verify_record(&target, id, kind, large.map(|(_, n)| n))?;
+            }
+            for shard in shards {
+                objects
+                    .open_dir_nofollow(&shard)?
+                    .open(".")?
+                    .into_std()
+                    .sync_all()?;
+            }
+            objects.open(".")?.into_std().sync_all()?;
         }
-        for shard in shards {
-            objects
-                .open_dir_nofollow(&shard)?
-                .open(".")?
-                .into_std()
-                .sync_all()?;
-        }
-        objects.open(".")?.into_std().sync_all()?;
     } else if !preview {
         for (&id, &kind) in &records {
             verify_record(&target, id, kind, large_by_git.get(&id).map(|&(_, n)| n))?;
         }
+    } else if let Some(writer) = packed_writer {
+        writer.finish()?;
     }
     if same_file::Handle::from_path(&location)? != identity
         || source.inspect_revision(request.from)?.id != request.expected_native
@@ -312,9 +349,102 @@ pub fn push_bridge_with_options(
         git_tip: tip.to_string(),
         verified_objects: records.len(),
         installed_objects: installed,
+        installed_pack,
         action,
         published: publish,
     })
+}
+
+fn publish_bridge_pack(directory: &Dir, staging: &Path, id: GitId) -> io::Result<()> {
+    let objects = directory.open_dir_nofollow("objects")?;
+    let pack = match objects.open_dir_nofollow("pack") {
+        Ok(pack) => pack,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            match objects.create_dir("pack") {
+                Ok(()) => (),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => (),
+                Err(error) => return Err(error),
+            }
+            objects.open(".")?.into_std().sync_all()?;
+            objects.open_dir_nofollow("pack")?
+        }
+        Err(error) => return Err(error),
+    };
+    for suffix in ["pack", "idx"] {
+        let name = format!("pack-{id}.{suffix}");
+        let staged = staging.join("objects/pack").join(&name);
+        let temporary = format!("ravel-pending-{}", Uuid::new_v4());
+        let mut write = OpenOptions::new();
+        write
+            .write(true)
+            .create_new(true)
+            .follow(FollowSymlinks::No);
+        let mut created = false;
+        let install = (|| {
+            let mut body = fs::File::open(&staged)?;
+            let mut staged_copy = pack.open_with(&temporary, &write)?;
+            created = true;
+            if io::copy(&mut body, &mut staged_copy)? != body.metadata()?.len() {
+                return Err(invalid(
+                    "short copy while preparing a Git bridge pack member",
+                ));
+            }
+            staged_copy.sync_all()?;
+            drop(staged_copy);
+            match pack.hard_link(&temporary, &pack, &name) {
+                Ok(()) => Ok(()),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                    verify_pack_name(&pack, &name, &staged)
+                }
+                Err(error) => Err(error),
+            }
+        })();
+        if created {
+            match pack.remove_file(&temporary) {
+                Ok(()) => (),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+                Err(error) if install.is_ok() => return Err(error),
+                Err(_) => (),
+            }
+        }
+        install?;
+        // Git cannot follow an incomplete pair. Sync the payload name
+        // before making its index visible, then sync again before refs.
+        pack.open(".")?.into_std().sync_all()?;
+        if suffix == "pack" {
+            crate::bundle::restore_cut("git-bridge-pack-before-index");
+        }
+    }
+    Ok(())
+}
+
+fn verify_pack_name(directory: &Dir, name: &str, staged: &Path) -> io::Result<()> {
+    use std::io::Read;
+    let mut options = OpenOptions::new();
+    options.read(true).follow(FollowSymlinks::No);
+    let mut existing = directory.open_with(name, &options)?.into_std();
+    let metadata = existing.metadata()?;
+    let mut expected = fs::File::open(staged)?;
+    if !metadata.is_file() || metadata.len() != expected.metadata()?.len() {
+        return Err(invalid(
+            "existing Git bridge pack member is not the exact staged file",
+        ));
+    }
+    let mut remaining = metadata.len();
+    let mut a = vec![0; 128 << 10];
+    let mut b = vec![0; 128 << 10];
+    while remaining != 0 {
+        let count = remaining.min(a.len() as u64) as usize;
+        existing.read_exact(&mut a[..count])?;
+        expected.read_exact(&mut b[..count])?;
+        if a[..count] != b[..count] {
+            return Err(invalid(
+                "existing Git bridge pack member has different bytes",
+            ));
+        }
+        remaining -= count as u64;
+    }
+    existing.sync_all()
 }
 
 fn verify_record(
@@ -387,7 +517,7 @@ mod tests {
             .unwrap()
             .parse()
             .unwrap();
-        push_bridge(
+        push_bridge_with_options(
             &Repository::open(Path::new(&native)).unwrap(),
             &GitBridgePushRequest {
                 target: Path::new(&git),
@@ -396,6 +526,10 @@ mod tests {
                 expected_native: next,
                 expected_git: Some(&prior),
                 preview: false,
+            },
+            GitBridgePushOptions {
+                packed: std::env::var_os("RAVEL_TEST_PACKED_BRIDGE").is_some(),
+                ..Default::default()
             },
         )
         .unwrap();
@@ -470,5 +604,112 @@ mod tests {
                 .to_string(),
             accepted.git_tip
         );
+    }
+
+    #[test]
+    fn missing_only_pack_recovers_both_publication_cuts_in_sha1_and_sha256() {
+        for algorithm in [gix::hash::Kind::Sha1, gix::hash::Kind::Sha256] {
+            for phase in ["git-bridge-pack-before-index", "git-bridge-before-ref"] {
+                let temp = tempfile::tempdir().unwrap();
+                let root = temp.path().join("native");
+                let git = temp.path().join("bare");
+                fs::create_dir(&root).unwrap();
+                let native = Repository::initialize(&root).unwrap();
+                let branch = "main".parse().unwrap();
+                let write = |name: &str| {
+                    fs::write(root.join(name), name.as_bytes()).unwrap();
+                    native.stage_files(vec![name.parse().unwrap()]).unwrap();
+                    native
+                        .commit_staged(
+                            &branch,
+                            Identity {
+                                name: b"Fixture".to_vec(),
+                                email: b"fixture@example.test".to_vec(),
+                                seconds: 1,
+                                offset_minutes: 0,
+                            },
+                            name.as_bytes().to_vec(),
+                        )
+                        .unwrap()
+                };
+                gix::create::into(
+                    &git,
+                    gix::create::Kind::Bare,
+                    gix::create::Options {
+                        object_hash: Some(algorithm),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+                let first = write("first");
+                let advance = |commit, prior: Option<&str>, packed, preview| {
+                    push_bridge_with_options(
+                        &native,
+                        &GitBridgePushRequest {
+                            target: &git,
+                            branch: &branch,
+                            from: &Revision::Commit(commit),
+                            expected_native: commit,
+                            expected_git: prior,
+                            preview,
+                        },
+                        GitBridgePushOptions {
+                            packed,
+                            ..Default::default()
+                        },
+                    )
+                    .unwrap()
+                };
+                let initial = advance(first, None, false, false);
+                let prior = initial.git_tip;
+                assert_eq!(initial.installed_objects, 3);
+                let next = write("next");
+                let plan = advance(next, Some(&prior), true, true);
+                assert!(!plan.published && plan.installed_pack.is_none());
+
+                let cut = Command::new(std::env::current_exe().unwrap())
+                    .args([
+                        "--exact",
+                        "git_exchange::bridge_push::tests::bridge_push_cut_child",
+                    ])
+                    .env("RAVEL_NATIVE_BRIDGE_CUT", &root)
+                    .env("RAVEL_BARE_BRIDGE_CUT", &git)
+                    .env("RAVEL_PRIOR_BRIDGE_CUT", &prior)
+                    .env("RAVEL_NEXT_BRIDGE_CUT", next.to_string())
+                    .env("RAVEL_TEST_PACKED_BRIDGE", "true")
+                    .env("RAVEL_TEST_BUNDLE_CUT", phase)
+                    .output()
+                    .unwrap();
+                assert_eq!(cut.status.code(), Some(81), "{algorithm:?} {phase} {cut:?}");
+                assert_eq!(
+                    bare_ref(&open_local(&git).unwrap(), "refs/heads/main")
+                        .unwrap()
+                        .unwrap()
+                        .to_string(),
+                    prior
+                );
+                let file_count = || {
+                    fs::read_dir(git.join("objects/pack"))
+                        .unwrap()
+                        .map(Result::unwrap)
+                        .filter(|path| {
+                            path.path()
+                                .extension()
+                                .is_some_and(|ext| ext == "pack" || ext == "idx")
+                        })
+                        .count()
+                };
+                let at_pair = phase == "git-bridge-before-ref";
+                assert_eq!(file_count(), if at_pair { 2 } else { 1 });
+                let final_receipt = advance(next, Some(&prior), true, false);
+                assert_eq!(final_receipt.installed_objects, if at_pair { 0 } else { 3 });
+                assert_eq!(final_receipt.git_tip, plan.git_tip);
+                assert!(final_receipt.published);
+                assert_eq!(file_count(), 2);
+                let rechecked = advance(next, Some(&final_receipt.git_tip), true, false);
+                assert_eq!(rechecked.action, "unchanged");
+                assert_eq!(rechecked.installed_objects, 0);
+            }
+        }
     }
 }

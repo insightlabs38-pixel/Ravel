@@ -1,0 +1,126 @@
+{
+  "ripgrep": {
+    "git_format": "sha1",
+    "previous": "4a51093f78bfbef86d89275f4916fd6b6039fe9e",
+    "successor": "3e85c6c148fdce38a99ceeb9d2780dc7b03b4a4f",
+    "strict_fsck_both": true,
+    "allocated_object_bytes": {
+      "loose": [
+        93671424,
+        93736960
+      ],
+      "packed": [
+        47742976,
+        47792128
+      ]
+    },
+    "first_exact_pack": {
+      "action": "create",
+      "algorithm": "sha1",
+      "branch": "review",
+      "git_tip": "4a51093f78bfbef86d89275f4916fd6b6039fe9e",
+      "installed_objects": 14254,
+      "installed_pack": "0ec14a9f933707d64ff96b35cdcb974f3f1687eb",
+      "native_tip": "c9d42b135869ecd48bf1f4918a424129e1c819069ef4a877d55a625d08aec6f8",
+      "previous": null,
+      "published": true,
+      "verified_objects": 14254
+    },
+    "missing_only_successor_pack": {
+      "action": "fast_forward",
+      "algorithm": "sha1",
+      "branch": "review",
+      "git_tip": "3e85c6c148fdce38a99ceeb9d2780dc7b03b4a4f",
+      "installed_objects": 8,
+      "installed_pack": "4641786c848a09aba4aa8279516af241f6de31d1",
+      "native_tip": "22e5c2c3dd205c22e9864e0b831193c3b687ffb75ead55239cacc4a21887834d",
+      "previous": "4a51093f78bfbef86d89275f4916fd6b6039fe9e",
+      "published": true,
+      "verified_objects": 14262
+    }
+  },
+  "qoi": {
+    "git_format": "sha1",
+    "previous": "7565b12c93815761fcfff88a5e9975b305572979",
+    "successor": "ffb2d2cb74a1de60819b21b939f7209aa53e91c1",
+    "strict_fsck_both": true,
+    "allocated_object_bytes": {
+      "loose": [
+        5574656,
+        5591040
+      ],
+      "packed": [
+        1593344,
+        1605632
+      ]
+    },
+    "first_exact_pack": {
+      "action": "create",
+      "algorithm": "sha1",
+      "branch": "review",
+      "git_tip": "7565b12c93815761fcfff88a5e9975b305572979",
+      "installed_objects": 931,
+      "installed_pack": "16dc69aa850359f99ad914c83c1a83868de40cef",
+      "native_tip": "edbc070bd271d924445a3e98a383e03873c2127fbd02fef38a479729f1dcd492",
+      "previous": null,
+      "published": true,
+      "verified_objects": 931
+    },
+    "missing_only_successor_pack": {
+      "action": "fast_forward",
+      "algorithm": "sha1",
+      "branch": "review",
+      "git_tip": "ffb2d2cb74a1de60819b21b939f7209aa53e91c1",
+      "installed_objects": 3,
+      "installed_pack": "d361417f044cf23e6982895dbf0003d566eb0cd6",
+      "native_tip": "ec81f6110c7ab58dcf2623bd37309051bf164463aedbe512ab5ff72a52e9212b",
+      "previous": "7565b12c93815761fcfff88a5e9975b305572979",
+      "published": true,
+      "verified_objects": 934
+    }
+  },
+  "ravel_sha256": {
+    "git_format": "sha256",
+    "previous": "0beb2fd15f1cb700d55db6b6d530c8aa7bd9eba211a94357c1a66cd31021a681",
+    "successor": "696724c22e701e2734b70acd7c728a5642610a2fe9484b5f6b46ddf2a6f2b655",
+    "strict_fsck_both": true,
+    "allocated_object_bytes": {
+      "loose": [
+        85512192,
+        85663744
+      ],
+      "packed": [
+        53964800,
+        54063104
+      ]
+    },
+    "first_exact_pack": {
+      "action": "create",
+      "algorithm": "sha256",
+      "branch": "review",
+      "git_tip": "0beb2fd15f1cb700d55db6b6d530c8aa7bd9eba211a94357c1a66cd31021a681",
+      "installed_objects": 11071,
+      "installed_pack": "25ec8b0cb11f54bbe8c156d6c8c1ecc00a38db32507d251e93d606ebaadfcc2b",
+      "native_tip": "4732634f2341cb9c6287ff814b9c9216b1119e5b2a4952692cf9daef0a8d90f2",
+      "previous": null,
+      "published": true,
+      "verified_objects": 11071
+    },
+    "missing_only_successor_pack": {
+      "action": "fast_forward",
+      "algorithm": "sha256",
+      "branch": "review",
+      "git_tip": "696724c22e701e2734b70acd7c728a5642610a2fe9484b5f6b46ddf2a6f2b655",
+      "installed_objects": 21,
+      "installed_pack": "8d61b3f949b0c1295a3ba52ad6c7e020eb05e47a6c039e28580f448f5d4a003b",
+      "native_tip": "be20149b723a61eb49423c0a5f2e0daf3054d63e4172f0926812cedb2fb84dd3",
+      "previous": "0beb2fd15f1cb700d55db6b6d530c8aa7bd9eba211a94357c1a66cd31021a681",
+      "published": true,
+      "verified_objects": 11092
+    }
+  },
+  "native_process_cuts": [
+    "git-bridge-pack-before-index",
+    "git-bridge-before-ref"
+  ]
+}
