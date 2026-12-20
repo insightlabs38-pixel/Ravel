@@ -94,3 +94,11 @@ It still prefers an existing staged mode. The
 [Ravel holdout](../../research/vcs/SCOPED_TREE_BATCH_RAVEL.json) matched all
 32 edited path rows byte for byte in seven alternating Linux runs.
 Reproduce with `python3 scripts/scope-tree-holdout.py BASE NEW RAVEL_GIT`.
+
+`ravel add --recursive` accepts `--discovery-entries` and
+`--discovery-path-bytes` for wider trusted scopes. The defaults remain
+262,144 visited entries and 32 MiB of visited path names, including ignored
+entries. A budget refusal leaves the index unchanged. A
+[262,145-entry run](../../research/vcs/RECURSIVE_STAGE_DISCOVERY.json)
+refused the default, then staged just the one nonignored file at the exact
+entry budget. Reproduce with `python3 scripts/recursive-stage-wide-holdout.py RAVEL`.

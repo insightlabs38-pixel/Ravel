@@ -562,3 +562,54 @@ fn staged_topology_transition_checks_all_explicit_removals_before_publishing() {
     );
     repo.verify(true).unwrap();
 }
+
+#[test]
+fn recursive_discovery_budgets_are_exact_and_leave_the_prior_index_on_refusal() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let repo = Repository::initialize(home).unwrap();
+    fs::write(home.join("prior"), b"already staged").unwrap();
+    repo.stage_files(vec!["prior".parse().unwrap()]).unwrap();
+    let prior = repo.staged_entries().unwrap();
+    fs::create_dir(home.join("scope")).unwrap();
+    fs::write(home.join("scope/a"), b"one").unwrap();
+    fs::write(home.join("scope/b"), b"two").unwrap();
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_ravel"))
+            .arg("--at")
+            .arg(home)
+            .arg("--json")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    for (option, value) in [
+        ("--discovery-entries", "1"),
+        ("--discovery-path-bytes", "13"),
+    ] {
+        let rejected = run(&["add", "--recursive", option, value, "scope"]);
+        assert!(!rejected.status.success());
+        assert!(String::from_utf8_lossy(&rejected.stderr).contains(option));
+        assert_eq!(repo.staged_entries().unwrap(), prior);
+    }
+    let exact = run(&[
+        "add",
+        "--recursive",
+        "--discovery-entries",
+        "2",
+        "--discovery-path-bytes",
+        "14",
+        "scope",
+    ]);
+    assert!(
+        exact.status.success(),
+        "{}",
+        String::from_utf8_lossy(&exact.stderr)
+    );
+    assert_eq!(repo.staged_entries().unwrap().len(), 3);
+    assert!(
+        !run(&["add", "--discovery-entries", "2", "scope/a"])
+            .status
+            .success()
+    );
+}

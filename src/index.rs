@@ -56,21 +56,62 @@ pub struct RecursiveStage {
     pub removed: Vec<RepoPath>,
 }
 
-#[derive(Default)]
+/// Resource budget for working-directory discovery. It does not change
+/// immutable metadata limits or authorize any previously refused path kind.
+#[derive(Clone, Copy, Debug)]
+pub struct RecursiveBudget {
+    pub max_entries: u64,
+    pub max_path_bytes: u64,
+}
+
+impl Default for RecursiveBudget {
+    fn default() -> Self {
+        Self {
+            max_entries: 262_144,
+            max_path_bytes: 32 << 20,
+        }
+    }
+}
+
 struct Discovery {
-    count: usize,
-    bytes: usize,
+    budget: RecursiveBudget,
+    count: u64,
+    bytes: u64,
     paths: BTreeSet<RepoPath>,
 }
 
 impl Discovery {
-    fn enter(&mut self, bytes: usize) -> io::Result<()> {
-        self.count += 1;
-        self.bytes += bytes;
-        if self.count > 262_144 || self.bytes > 32 << 20 {
-            return invalid("recursive staging exceeds its discovery budget");
+    fn new(budget: RecursiveBudget) -> Self {
+        Self {
+            budget,
+            count: 0,
+            bytes: 0,
+            paths: BTreeSet::new(),
         }
-        Ok(())
+    }
+
+    fn enter(&mut self, bytes: usize) -> io::Result<()> {
+        fn charge(used: &mut u64, cost: u64, maximum: u64, option: &str) -> io::Result<()> {
+            *used = used.checked_add(cost).filter(|&next| next <= maximum).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("recursive staging exceeds {option} ({maximum}); narrow the scope or raise the budget"),
+                )
+            })?;
+            Ok(())
+        }
+        charge(
+            &mut self.count,
+            1,
+            self.budget.max_entries,
+            "--discovery-entries",
+        )?;
+        charge(
+            &mut self.bytes,
+            bytes as u64,
+            self.budget.max_path_bytes,
+            "--discovery-path-bytes",
+        )
     }
 
     fn collect(
@@ -94,7 +135,7 @@ impl Discovery {
                     "recursive staging encountered a non-UTF-8 path",
                 )
             })?;
-            self.enter(prefix.len() + name.len() + 1)?;
+            self.enter(prefix.len() + name.len() + usize::from(!prefix.is_empty()))?;
             if [".git", ".ravel", ".ravel-project"]
                 .iter()
                 .any(|item| name.eq_ignore_ascii_case(item))
@@ -200,7 +241,7 @@ impl Repository {
     /// Discover ordinary files under explicit roots without implicitly staging
     /// deletions or consuming an ignored untracked path.
     pub fn stage_recursive(&self, scope: RecursiveAdd) -> io::Result<Vec<StagedEntry>> {
-        self.stage_recursive_with(scope, false, || {})
+        self.stage_recursive_budgeted(scope, false, RecursiveBudget::default())
             .map(|result| result.entries)
     }
 
@@ -210,13 +251,24 @@ impl Repository {
         &self,
         scope: RecursiveAdd,
     ) -> io::Result<RecursiveStage> {
-        self.stage_recursive_with(scope, true, || {})
+        self.stage_recursive_budgeted(scope, true, RecursiveBudget::default())
+    }
+
+    /// Optionally admit a larger scan while retaining one atomic index update.
+    pub fn stage_recursive_budgeted(
+        &self,
+        scope: RecursiveAdd,
+        include_deletions: bool,
+        budget: RecursiveBudget,
+    ) -> io::Result<RecursiveStage> {
+        self.stage_recursive_with(scope, include_deletions, budget, || {})
     }
 
     fn stage_recursive_with(
         &self,
         scope: RecursiveAdd,
         include_deletions: bool,
+        budget: RecursiveBudget,
         before_publish: impl FnOnce(),
     ) -> io::Result<RecursiveStage> {
         let roots = match scope {
@@ -268,7 +320,7 @@ impl Repository {
         let removed: BTreeSet<_> = removed.into_iter().collect();
         let root = Dir::open_ambient_dir(&self.info().root, ambient_authority())?;
         let rules = IgnoreRules::load(&root)?;
-        let mut found = Discovery::default();
+        let mut found = Discovery::new(budget);
         if let Some(roots) = roots {
             for path in roots {
                 let dir = match crate::restore::open_parent(root.try_clone()?, path.as_str()) {
@@ -927,7 +979,7 @@ mod recursive_stage_tests {
 
         fs::write(root.join("scan/new"), b"would have staged").unwrap();
         let failed = repo
-            .stage_recursive_with(explicit("scan"), true, || {
+            .stage_recursive_with(explicit("scan"), true, RecursiveBudget::default(), || {
                 fs::create_dir(root.join("scan/deep")).unwrap();
                 fs::write(root.join("scan/deep/gone"), b"anything").unwrap();
             })
@@ -977,6 +1029,7 @@ mod recursive_stage_tests {
             .stage_recursive_with(
                 RecursiveAdd::Directories(vec!["scan".parse().unwrap()]),
                 false,
+                RecursiveBudget::default(),
                 || {
                     assert_eq!(repo.unstage(vec!["kept".parse().unwrap()]).unwrap(), 1);
                 },

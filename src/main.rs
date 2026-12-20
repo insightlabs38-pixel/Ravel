@@ -125,6 +125,12 @@ enum LocalCommand {
         /// Also stage missing tracked files within the named directory scopes.
         #[arg(long, requires = "recursive")]
         include_deletions: bool,
+        /// Maximum directory entries visited by recursive staging (default: 262144).
+        #[arg(long, requires = "recursive")]
+        discovery_entries: Option<u64>,
+        /// Maximum total bytes of visited path names (default: 33554432).
+        #[arg(long, requires = "recursive")]
+        discovery_path_bytes: Option<u64>,
         #[arg(required = true)]
         paths: Vec<String>,
     },
@@ -957,7 +963,18 @@ fn main() -> ExitCode {
             paths,
             recursive,
             include_deletions,
-        }) => add(&cli, paths, *recursive, *include_deletions),
+            discovery_entries,
+            discovery_path_bytes,
+        }) => {
+            let mut budget = ravel::index::RecursiveBudget::default();
+            if let Some(limit) = discovery_entries {
+                budget.max_entries = *limit;
+            }
+            if let Some(limit) = discovery_path_bytes {
+                budget.max_path_bytes = *limit;
+            }
+            add(&cli, paths, *recursive, *include_deletions, budget)
+        }
         Command::Local(LocalCommand::Rm { cached, paths }) => rm(&cli, *cached, paths.clone()),
         Command::Local(LocalCommand::Unstage { paths }) => unstage(&cli, paths.clone()),
         Command::Local(LocalCommand::Commit {
@@ -1492,7 +1509,13 @@ fn repository_at(cli: &Cli) -> io::Result<Repository> {
     Repository::open(&root)
 }
 
-fn add(cli: &Cli, paths: &[String], recursive: bool, include_deletions: bool) -> io::Result<()> {
+fn add(
+    cli: &Cli,
+    paths: &[String],
+    recursive: bool,
+    include_deletions: bool,
+    budget: ravel::index::RecursiveBudget,
+) -> io::Result<()> {
     use ravel::index::RecursiveAdd;
     let repository = repository_at(cli)?;
     let parse = || {
@@ -1507,12 +1530,8 @@ fn add(cli: &Cli, paths: &[String], recursive: bool, include_deletions: bool) ->
         } else {
             RecursiveAdd::Directories(parse()?)
         };
-        if include_deletions {
-            let result = repository.stage_recursive_with_deletions(scope)?;
-            (result.entries, result.removed)
-        } else {
-            (repository.stage_recursive(scope)?, Vec::new())
-        }
+        let result = repository.stage_recursive_budgeted(scope, include_deletions, budget)?;
+        (result.entries, result.removed)
     } else {
         (repository.stage_files(parse()?)?, Vec::new())
     };
