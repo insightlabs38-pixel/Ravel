@@ -21,9 +21,14 @@ def run(cmd):
                           check=True).stdout
 
 
-def pairs(rounds, commands, validate, write, family, operation):
+def pairs(rounds, commands, validate, write, family, operation, systems=("git", "ravel")):
     for i in range(rounds):
-        for whose in (("git", "ravel") if i % 2 == 0 else ("ravel", "git")):
+        if len(systems) == 3:  # Six runs use every order, not just every leading arm.
+            from itertools import permutations
+            order = tuple(permutations(systems))[i % 6]
+        else:
+            order = systems if i % 2 == 0 else systems[::-1]
+        for whose in order:
             started = time.perf_counter_ns()
             data = run(commands(whose, i))
             duration = time.perf_counter_ns() - started
@@ -74,7 +79,7 @@ def exported_files(root, paths):
     return h.hexdigest()
 
 
-def measure(source, revision, pin, binary, scratch, rounds):
+def measure(source, revision, pin, binary, scratch, rounds, compare_packed):
     writer = csv.writer(sys.stdout, lineterminator="\n")
     writer.writerow(("family", "operation", "round", "system", "elapsed_ns",
                      "stdout_bytes", "checked_rows_or_digest"))
@@ -120,20 +125,37 @@ def measure(source, revision, pin, binary, scratch, rounds):
         exact = relative_list(run(g("ls-files", "-z")))
         digest = exported_files(git_root, exact)
         assert exported_files(work, exact) == digest
+        expected_objects = json.loads(run(r(work, "verify", "--deep")))["verification"]["objects"]
+
+        def inventory(path):
+            files = set()
+            for folder, dirs, names in os.walk(path):
+                if Path(folder) == path:
+                    dirs[:] = [d for d in dirs if d not in (".git", ".ravel")]
+                for name in names:
+                    files.add((Path(folder) / name).relative_to(path).as_posix())
+            return files
         def verify_log(who, _, data):
             history = ([m.strip(b"\n") for m in data.split(b"\0") if m.strip(b"\n")] if who == "git"
                        else [bytes(row["message_bytes"]).strip(b"\n") for row in json.loads(data)["commits"]])
             assert history == expected_log
             return len(history)
-        def verify_clone(who, i, _):
+        def verify_clone(who, i, raw):
             destination = root / f"clone-{i}-{who}"
+            assert inventory(destination) == set(exact)
             assert exported_files(destination, exact) == digest
             if who == "git":
                 assert run(["git", "-C", str(destination), "rev-parse", "HEAD"]).strip() == source_tip
                 run(["git", "-C", str(destination), "fsck", "--strict"])
             else:
                 assert json.loads(run(r(destination, "log", "--limit", "1")))["commits"][0]["id"] == native_first
-                run(r(destination, "verify", "--deep"))
+                assert json.loads(run(r(destination, "verify", "--deep")))["verification"]["objects"] == expected_objects
+                if who == "ravel-packed":
+                    receipt = json.loads(raw)
+                    assert receipt["pack"]["entries"] > 0 and receipt["metadata_pack"]["records"] > 0
+            marker = destination / (".git" if who == "git" else ".ravel")
+            alloc = int(run(["du", "-s", "-B1", str(marker)]).split()[0])
+            print(f"clone_metadata_bytes arm={who} round={i+1} bytes={alloc}", file=sys.stderr)
             # Keep peak storage within one fresh physical checkout.
             shutil.rmtree(destination)
             return digest
@@ -143,7 +165,8 @@ def measure(source, revision, pin, binary, scratch, rounds):
             if who == "git":
                 return ["git", "-c", "protocol.file.allow=always", "clone", "--no-local",
                         "--quiet", "--no-tags", "-b", checkout, str(git_root), str(dest)]
-            return r(root, "remote", "clone", str(remote), "--branch", "main", "--into", str(dest))
+            flags = ("--packed",) if who == "ravel-packed" else ()
+            return r(root, "remote", "clone", str(remote), "--branch", "main", "--into", str(dest), *flags)
 
         pairs(rounds, lambda who, _: git_history() if who == "git" else ravel_history(),
               verify_log, writer, "actual", "first_parent_log_200")
@@ -178,7 +201,8 @@ def measure(source, revision, pin, binary, scratch, rounds):
             print(f"{name}_fresh_metadata_allocated={run(['du','-s','-B1',str(metadata)]).split()[0].decode()}", file=sys.stderr)
         shutil.rmtree(work)
         shutil.rmtree(native)
-        pairs(rounds, clone, verify_clone, writer, "actual", "fresh_clone")
+        clone_arms = ("git", "ravel", "ravel-packed") if compare_packed else ("git", "ravel")
+        pairs(rounds, clone, verify_clone, writer, "actual", "fresh_clone", clone_arms)
 
 
 def main():
@@ -189,11 +213,15 @@ def main():
     ap.add_argument("scratch", type=Path)
     ap.add_argument("--rounds", type=int, default=6)
     ap.add_argument("--pin", help="replay this exact ancestor of the supplied source branch")
+    ap.add_argument("--compare-packed", action="store_true",
+                    help="include the explicit grouped packed native receiver")
     a = ap.parse_args()
     if a.rounds < 4:
         ap.error("at least four alternated rounds are required")
+    if a.compare_packed and a.rounds % 6:
+        ap.error("packed three-arm comparisons require complete six-order blocks")
     try:
-        measure(a.source.resolve(), a.revision, a.pin, a.ravel.resolve(), a.scratch.resolve(), a.rounds)
+        measure(a.source.resolve(), a.revision, a.pin, a.ravel.resolve(), a.scratch.resolve(), a.rounds, a.compare_packed)
     except subprocess.CalledProcessError as exc:
         sys.stderr.buffer.write(exc.stderr)
         raise

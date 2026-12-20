@@ -1,0 +1,21 @@
+source_tip=b2e5797f6ebdac9998c35459681d4671c3276e8465bbc37a7386a55e833a7428 base=6372a6d010acac915d7a0bfb41cee790091c57c1be5823965d7f59d9bdffc500 git=git version 2.56.1 ravel_sha256=3be237fcdd18301f19b2d4efc0c9d6ce637f4c0a3caf53ba2b882bfb00748508 fs=ext4
+git_fresh_metadata_allocated=1646592
+ravel_fresh_metadata_allocated=40878080
+clone_metadata_bytes arm=git round=1 bytes=1638400
+clone_metadata_bytes arm=ravel round=1 bytes=40878080
+clone_metadata_bytes arm=ravel-packed round=1 bytes=11587584
+clone_metadata_bytes arm=git round=2 bytes=1638400
+clone_metadata_bytes arm=ravel-packed round=2 bytes=11587584
+clone_metadata_bytes arm=ravel round=2 bytes=40878080
+clone_metadata_bytes arm=ravel round=3 bytes=40878080
+clone_metadata_bytes arm=git round=3 bytes=1638400
+clone_metadata_bytes arm=ravel-packed round=3 bytes=11587584
+clone_metadata_bytes arm=ravel round=4 bytes=40878080
+clone_metadata_bytes arm=ravel-packed round=4 bytes=11587584
+clone_metadata_bytes arm=git round=4 bytes=1638400
+clone_metadata_bytes arm=ravel-packed round=5 bytes=11587584
+clone_metadata_bytes arm=git round=5 bytes=1638400
+clone_metadata_bytes arm=ravel round=5 bytes=40878080
+clone_metadata_bytes arm=ravel-packed round=6 bytes=11587584
+clone_metadata_bytes arm=ravel round=6 bytes=40878080
+clone_metadata_bytes arm=git round=6 bytes=1638400
