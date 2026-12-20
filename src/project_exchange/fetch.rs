@@ -40,18 +40,20 @@ pub(crate) fn fetch_filesystem_project(
     header: &[u8],
     head: ObjectId,
     bank: &LoosePool,
+    byte_budget: Option<u64>,
 ) -> io::Result<ProjectFetchReceipt> {
     let plan = ProjectReceivePlan::new(project, request, header, head)?;
     let records = plan.inventory(bank, None)?;
-    plan.receive(
+    plan.receive_with_budget(
         records,
-        |pool, missing| {
+        byte_budget,
+        |pool, missing, remaining| {
             let mut bytes = 0;
             bundle::copy_local_records(
                 bank,
                 &mut pool.record_population(),
                 missing.iter().map(|(id, kind)| (id, kind)),
-                |n| bundle::add_budget(&mut bytes, n),
+                |n| charge_local_bank_bytes(&mut bytes, n, remaining),
             )?;
             Ok(bytes)
         },
@@ -186,10 +188,26 @@ impl<'p, 'r> ProjectReceivePlan<'p, 'r> {
         })
     }
 
+    #[cfg(feature = "s3")]
     pub(crate) fn receive(
         &self,
-        mut records: ProjectBankPlan,
+        records: ProjectBankPlan,
         mut copy_missing: impl FnMut(&LoosePool, &[(ObjectId, Kind)]) -> io::Result<u64>,
+        before_publish: impl FnOnce(),
+    ) -> io::Result<ProjectFetchReceipt> {
+        self.receive_with_budget(
+            records,
+            None,
+            |pool, records, _| copy_missing(pool, records),
+            before_publish,
+        )
+    }
+
+    pub(crate) fn receive_with_budget(
+        &self,
+        mut records: ProjectBankPlan,
+        byte_budget: Option<u64>,
+        mut copy_missing: impl FnMut(&LoosePool, &[(ObjectId, Kind)], Option<u64>) -> io::Result<u64>,
         before_publish: impl FnOnce(),
     ) -> io::Result<ProjectFetchReceipt> {
         let Self {
@@ -233,7 +251,9 @@ impl<'p, 'r> ProjectReceivePlan<'p, 'r> {
                 }
             }
             copied += missing.len();
-            bundle::add_budget(&mut bytes, copy_missing(repo.pool(), &missing)?)?;
+            let remaining = byte_budget.map(|total| total - bytes);
+            let installed = copy_missing(repo.pool(), &missing, remaining)?;
+            charge_local_bank_bytes(&mut bytes, installed, byte_budget)?;
 
             // Reuse is only a transfer decision. Every installed/reused body,
             // typed edge and pinned tree still takes the same deep check.
@@ -400,15 +420,56 @@ mod tests {
         let next_app = commit(&app, "app", b"new app");
         let next_lib = commit(&lib, "lib", b"new lib");
         let next = prepare(Some(base), next_app, next_lib);
-        remote
+        let insufficient = remote
+            .push_project_with_budget(&donor, &rev, &main(), Some(base), Some(1))
+            .unwrap_err();
+        assert!(insufficient.to_string().contains("decoded byte budget"));
+        assert_eq!(
+            remote.project_refs(donor.info().id).unwrap()[0].snapshot,
+            base.to_string()
+        );
+        let promoted = remote
             .push_project(&donor, &rev, &main(), Some(base))
             .unwrap();
+        let bounded = root.join("bounded-clone");
+        assert!(
+            remote
+                .clone_project_with_budget(
+                    donor.info().id,
+                    &main(),
+                    &bounded,
+                    &main(),
+                    Some(next),
+                    Some(1)
+                )
+                .unwrap_err()
+                .to_string()
+                .contains("decoded byte budget")
+        );
+        assert!(!bounded.exists());
+        let clone = remote
+            .clone_project_with_budget(
+                donor.info().id,
+                &main(),
+                &bounded,
+                &main(),
+                Some(next),
+                Some(promoted.object_bytes),
+            )
+            .unwrap();
+        assert_eq!(clone.snapshot, next.to_string());
+        assert_eq!(clone.object_bytes, promoted.object_bytes);
         let tracking = "peer".parse().unwrap();
         assert!(
             remote
                 .fetch_project(&peer, &main(), &tracking, base, None)
                 .is_err()
         );
+        assert!(peer.snapshot_tracking_refs().unwrap().is_empty());
+        let insufficient = remote
+            .fetch_project_with_budget(&peer, &main(), &tracking, next, None, Some(1))
+            .unwrap_err();
+        assert!(insufficient.to_string().contains("decoded byte budget"));
         assert!(peer.snapshot_tracking_refs().unwrap().is_empty());
 
         // A fresh required body in a different repository must block the
@@ -496,7 +557,7 @@ mod tests {
                 .is_err()
         );
         let advanced = remote
-            .fetch_project(&peer, &main(), &tracking, third, Some(next))
+            .fetch_project_with_budget(&peer, &main(), &tracking, third, Some(next), Some(1024))
             .unwrap();
         assert!(advanced.copied_objects > 0);
         assert!(advanced.reused_objects > advanced.copied_objects);

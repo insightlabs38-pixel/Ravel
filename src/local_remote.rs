@@ -479,6 +479,23 @@ impl LocalRemote {
         LocalProjectStore::open(&self.root).push(project, from, branch, expected)
     }
 
+    pub fn push_project_with_budget(
+        &self,
+        project: &Project,
+        from: &SnapshotSelector,
+        branch: &BranchName,
+        expected: Option<ObjectId>,
+        byte_budget: Option<u64>,
+    ) -> io::Result<ProjectExchangeReceipt> {
+        LocalProjectStore::open(&self.root).push_with_byte_budget(
+            project,
+            from,
+            branch,
+            expected,
+            byte_budget,
+        )
+    }
+
     /// Restore one exact published component as a standalone native repository.
     pub fn clone_project_component(
         &self,
@@ -585,6 +602,25 @@ impl LocalRemote {
         LocalProjectStore::open(&self.root).clone_to(project, branch, reference, expected, into)
     }
 
+    pub fn clone_project_with_budget(
+        &self,
+        project: uuid::Uuid,
+        branch: &BranchName,
+        into: &Path,
+        reference: &BranchName,
+        expected: Option<ObjectId>,
+        byte_budget: Option<u64>,
+    ) -> io::Result<ProjectExchangeReceipt> {
+        LocalProjectStore::open(&self.root).clone_to_with_byte_budget(
+            project,
+            branch,
+            reference,
+            expected,
+            into,
+            byte_budget,
+        )
+    }
+
     /// Verify and describe the pinned metadata without opening the object pool.
     pub fn describe_project(
         &self,
@@ -603,13 +639,32 @@ impl LocalRemote {
         expected_remote: ObjectId,
         expected_local: Option<ObjectId>,
     ) -> io::Result<crate::project_exchange::ProjectFetchReceipt> {
+        self.fetch_project_with_budget(
+            project,
+            branch,
+            tracking,
+            expected_remote,
+            expected_local,
+            None,
+        )
+    }
+
+    pub fn fetch_project_with_budget(
+        &self,
+        project: &crate::project::Project,
+        branch: &BranchName,
+        tracking: &BranchName,
+        expected_remote: ObjectId,
+        expected_local: Option<ObjectId>,
+        byte_budget: Option<u64>,
+    ) -> io::Result<crate::project_exchange::ProjectFetchReceipt> {
         crate::local_project_remote::LocalProjectStore::open(&self.root).fetch(
             project,
             self.store.info().id,
             branch,
             tracking,
-            expected_remote,
-            expected_local,
+            (expected_remote, expected_local),
+            byte_budget,
         )
     }
 

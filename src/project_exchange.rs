@@ -230,6 +230,7 @@ impl Project {
         &self,
         snapshot: ObjectId,
         bank: &crate::pool::LoosePool,
+        byte_budget: Option<u64>,
     ) -> io::Result<(Vec<u8>, ProjectExchangeReceipt)> {
         let (snapshots, manifests, bindings) =
             self.exchange_selection(&SnapshotSelector::Id(snapshot))?;
@@ -259,7 +260,15 @@ impl Project {
                 let length = match known.entry(id) {
                     std::collections::btree_map::Entry::Vacant(entry) => {
                         let prior = bank.contains_record(id)?;
-                        let size = if prior {
+                        let length = if prior {
+                            if kind == Kind::Blob {
+                                let mut projected = bytes;
+                                charge_local_bank_bytes(
+                                    &mut projected,
+                                    bank.blob_length(id)?,
+                                    byte_budget,
+                                )?;
+                            }
                             verified_bank_length(bank, id, kind)?
                         } else {
                             copy_bank_record(
@@ -268,16 +277,22 @@ impl Project {
                                 id,
                                 kind,
                                 &mut transfer.copied_bytes,
+                                bytes,
+                                byte_budget,
                             )?
                         };
                         if prior {
                             transfer.verified_reused_records += 1;
-                            bundle::add_budget(&mut transfer.verified_reused_bytes, size)?;
+                            charge_local_bank_bytes(
+                                &mut transfer.verified_reused_bytes,
+                                length,
+                                byte_budget,
+                            )?;
                         } else {
                             transfer.copied_records += 1;
                         }
-                        entry.insert((kind, size, prior));
-                        size
+                        entry.insert((kind, length, prior));
+                        length
                     }
                     std::collections::btree_map::Entry::Occupied(entry) => {
                         let &(actual, size, _) = entry.get();
@@ -287,7 +302,7 @@ impl Project {
                         size
                     }
                 };
-                bundle::add_budget(&mut bytes, length)?;
+                charge_local_bank_bytes(&mut bytes, length, byte_budget)?;
             }
         }
         bank.flush_verified_shards(
@@ -540,18 +555,41 @@ fn verified_bank_length(
     }
 }
 
+pub(crate) fn charge_local_bank_bytes(
+    total: &mut u64,
+    bytes: u64,
+    budget: Option<u64>,
+) -> io::Result<()> {
+    let Some(limit) = budget else {
+        return bundle::add_budget(total, bytes);
+    };
+    let after = total
+        .checked_add(bytes)
+        .ok_or_else(|| invalid("Project bank decoded byte count overflow"))?;
+    if after > limit {
+        return Err(invalid(
+            "filesystem Project bank exceeds the decoded byte budget",
+        ));
+    }
+    *total = after;
+    Ok(())
+}
+
 fn copy_bank_record(
     source: &crate::pool::LoosePool,
     target: &mut crate::pool::RecordPopulation<'_>,
     id: ObjectId,
     kind: Kind,
     total: &mut u64,
+    mut logical: u64,
+    byte_budget: Option<u64>,
 ) -> io::Result<u64> {
     if kind == Kind::Blob {
         let mut length = 0;
         target.copy_exact_blob(source, id, |size| {
             length = size;
-            bundle::add_budget(total, size)
+            charge_local_bank_bytes(&mut logical, size, byte_budget)?;
+            charge_local_bank_bytes(total, size, byte_budget)
         })?;
         Ok(length)
     } else {
@@ -560,7 +598,8 @@ fn copy_bank_record(
         if size > bundle::MAX_METADATA {
             return Err(invalid("Project bank metadata exceeds decoded limit"));
         }
-        bundle::add_budget(total, size)?;
+        charge_local_bank_bytes(&mut logical, size, byte_budget)?;
+        charge_local_bank_bytes(total, size, byte_budget)?;
         target.put_metadata(&object, id)?;
         Ok(size)
     }
@@ -573,8 +612,28 @@ pub(crate) fn restore_bound_project_bank(
     reference: &BranchName,
     project: Uuid,
     snapshot: ObjectId,
+    byte_budget: Option<u64>,
 ) -> io::Result<ProjectExchangeReceipt> {
-    restore_project_bank_checked(data, bank, into, reference, project, snapshot, None)
+    if byte_budget.is_none() {
+        return restore_project_bank_checked(data, bank, into, reference, project, snapshot, None);
+    }
+    let selection = checked_bank_header(data, project, snapshot)?;
+    let groups = selection.roots()?;
+    restore_project_groups(
+        selection,
+        groups,
+        BTreeMap::new(),
+        bank,
+        into,
+        reference,
+        |_, pool, records, count| {
+            pool.populate_provisional(|population| {
+                bundle::copy_local_records(bank, population, records.iter(), |n| {
+                    charge_local_bank_bytes(count, n, byte_budget)
+                })
+            })
+        },
+    )
 }
 
 fn checked_bank_header(data: &[u8], project: Uuid, snapshot: ObjectId) -> io::Result<Selection> {

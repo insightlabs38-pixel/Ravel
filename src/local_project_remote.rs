@@ -67,15 +67,39 @@ impl LocalProjectStore {
         branch: &BranchName,
         expected: Option<ObjectId>,
     ) -> io::Result<ProjectExchangeReceipt> {
-        self.push_with(project, source, branch, expected, || {})
+        self.push_with_byte_budget(project, source, branch, expected, None)
     }
 
+    pub(crate) fn push_with_byte_budget(
+        &self,
+        project: &Project,
+        source: &SnapshotSelector,
+        branch: &BranchName,
+        expected: Option<ObjectId>,
+        byte_budget: Option<u64>,
+    ) -> io::Result<ProjectExchangeReceipt> {
+        self.push_bounded_with(project, source, branch, expected, byte_budget, || {})
+    }
+
+    #[cfg(test)]
     fn push_with(
         &self,
         project: &Project,
         source: &SnapshotSelector,
         branch: &BranchName,
         expected: Option<ObjectId>,
+        before_publish: impl FnOnce(),
+    ) -> io::Result<ProjectExchangeReceipt> {
+        self.push_bounded_with(project, source, branch, expected, None, before_publish)
+    }
+
+    fn push_bounded_with(
+        &self,
+        project: &Project,
+        source: &SnapshotSelector,
+        branch: &BranchName,
+        expected: Option<ObjectId>,
+        byte_budget: Option<u64>,
         before_publish: impl FnOnce(),
     ) -> io::Result<ProjectExchangeReceipt> {
         let mut db = self.initialize()?;
@@ -99,7 +123,7 @@ impl LocalProjectStore {
         let bank = self.bank(true)?;
         let headers = self.root.join("object-headers");
         ensure_directory(&headers)?;
-        let (header, receipt) = project.populate_remote_object_bank(target, &bank)?;
+        let (header, receipt) = project.populate_remote_object_bank(target, &bank, byte_budget)?;
         if receipt.project != project_id || receipt.snapshot != target.to_string() {
             return Err(invalid(
                 "Project bank receipt differs from pinned selection",
@@ -190,12 +214,29 @@ impl LocalProjectStore {
         expected: Option<ObjectId>,
         into: &Path,
     ) -> io::Result<ProjectExchangeReceipt> {
+        self.clone_to_with_byte_budget(project, branch, reference, expected, into, None)
+    }
+
+    pub(crate) fn clone_to_with_byte_budget(
+        &self,
+        project: Uuid,
+        branch: &BranchName,
+        reference: &BranchName,
+        expected: Option<ObjectId>,
+        into: &Path,
+        byte_budget: Option<u64>,
+    ) -> io::Result<ProjectExchangeReceipt> {
         let db = self.read_connection()?;
         let selected = read_head(&db, project, branch)?
             .ok_or_else(|| missing("filesystem Project ref does not exist"))?;
         crate::project_exchange::require_remote_project_snapshot(selected.snapshot, expected)?;
         match selected.storage {
             Storage::WholeArchive => {
+                if byte_budget.is_some() {
+                    return Err(invalid(
+                        "an explicit filesystem Project budget requires an object-bank ref",
+                    ));
+                }
                 let archive = self
                     .root
                     .join("archives")
@@ -217,6 +258,7 @@ impl LocalProjectStore {
                     reference,
                     project,
                     selected.snapshot,
+                    byte_budget,
                 )
             }
         }
@@ -228,8 +270,8 @@ impl LocalProjectStore {
         source: Uuid,
         branch: &BranchName,
         tracking: &BranchName,
-        expected_remote: ObjectId,
-        expected_local: Option<ObjectId>,
+        (expected_remote, expected_local): (ObjectId, Option<ObjectId>),
+        byte_budget: Option<u64>,
     ) -> io::Result<crate::project_exchange::ProjectFetchReceipt> {
         let (header, head) = self.component_bank_header(
             project.info().id,
@@ -251,6 +293,7 @@ impl LocalProjectStore {
             &header,
             head,
             &self.bank(false)?,
+            byte_budget,
         )
     }
 

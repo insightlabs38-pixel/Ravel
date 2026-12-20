@@ -155,6 +155,9 @@ pub(super) enum FileProjectCommand {
         branch: BranchName,
         #[arg(long)]
         expect: Option<ObjectId>,
+        /// Explicit decoded byte budget for the filesystem object-bank transfer.
+        #[arg(long)]
+        byte_budget: Option<u64>,
     },
     /// Restore a filesystem remote Project into a new directory.
     #[command(name = "project-clone")]
@@ -171,6 +174,9 @@ pub(super) enum FileProjectCommand {
         into: PathBuf,
         #[arg(long, default_value = "main")]
         reference: BranchName,
+        /// Explicit decoded byte budget for the filesystem object-bank transfer.
+        #[arg(long)]
+        byte_budget: Option<u64>,
     },
     /// Bring verified Project history into a tracking name, not a published ref.
     #[command(name = "project-fetch")]
@@ -186,6 +192,9 @@ pub(super) enum FileProjectCommand {
         /// Require this current tracking Snapshot; otherwise the name must be new.
         #[arg(long)]
         expect_tracking: Option<ObjectId>,
+        /// Explicit decoded byte budget for the filesystem object-bank transfer.
+        #[arg(long)]
+        byte_budget: Option<u64>,
     },
     /// Describe exact Project component pins without copying any object bodies.
     #[command(name = "project-describe")]
@@ -303,6 +312,7 @@ pub(super) fn run(cli: &crate::Cli, c: &RemoteCommand) -> io::Result<()> {
             from,
             branch,
             expect,
+            byte_budget,
         }) => {
             let at = cli
                 .at
@@ -310,7 +320,7 @@ pub(super) fn run(cli: &crate::Cli, c: &RemoteCommand) -> io::Result<()> {
                 .map(Ok)
                 .unwrap_or_else(std::env::current_dir)?;
             let project = crate::cli_project::project_at(&at)?;
-            json!({"schema":1,"project_transfer":LocalRemote::open(path)?.push_project(&project,from,branch,*expect)?})
+            json!({"schema":1,"project_transfer":LocalRemote::open(path)?.push_project_with_budget(&project,from,branch,*expect,*byte_budget)?})
         }
         RemoteCommand::Project(FileProjectCommand::Clone {
             path,
@@ -319,8 +329,9 @@ pub(super) fn run(cli: &crate::Cli, c: &RemoteCommand) -> io::Result<()> {
             expect_snapshot,
             into,
             reference,
+            byte_budget,
         }) => {
-            json!({"schema":1,"project_transfer":LocalRemote::open(path)?.clone_project_at(*project,branch,into,reference,*expect_snapshot)?})
+            json!({"schema":1,"project_transfer":LocalRemote::open(path)?.clone_project_with_budget(*project,branch,into,reference,*expect_snapshot,*byte_budget)?})
         }
         RemoteCommand::Project(FileProjectCommand::Fetch {
             path,
@@ -328,15 +339,17 @@ pub(super) fn run(cli: &crate::Cli, c: &RemoteCommand) -> io::Result<()> {
             tracking,
             expect_snapshot,
             expect_tracking,
+            byte_budget,
         }) => {
             let at = cli.at.clone().map_or_else(std::env::current_dir, Ok)?;
             let project = crate::cli_project::project_at(&at)?;
-            let receipt = LocalRemote::open(path)?.fetch_project(
+            let receipt = LocalRemote::open(path)?.fetch_project_with_budget(
                 &project,
                 branch,
                 tracking,
                 *expect_snapshot,
                 *expect_tracking,
+                *byte_budget,
             )?;
             json!({"schema":1,"project_fetch":receipt})
         }

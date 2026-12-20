@@ -188,3 +188,28 @@ checked all 335 files and executable modes with all three original
 repositories offline. It used a 242-Commit native history, an edited
 opaque asset and an unchanged configuration repository, and refused an
 occupied output directory.
+
+### Explicit budgets for local Project object banks
+
+`remote project-push`, `remote project-clone` and `remote project-fetch`
+accept `--byte-budget BYTES` on a filesystem object-bank route. The
+usual 2 GiB decoded budget remains when omitted. Push and fresh clone
+charge the logical contents of the selected repository closures,
+including records shared between independent repositories. Fetch charges
+actual missing decoded objects across all bound pools, not a separate
+allowance per component. Existing/reused content still receives the
+complete exact verification.
+
+An insufficient budget cannot publish a bank ref, expose a partial
+clone, or advance a tracking ref. A push or fetch may retain already
+verified immutable objects for a subsequent retry. No source authority
+or protected Project approval is transferred. This option does not raise
+legacy archive wire limits or S3 provider limits.
+
+The [two-history holdout](../../research/exchange/PROJECT_BANK_WIDE_REAL.json)
+moved 2,248,778,492 logical bytes across Ravel and QOI with a 3 GiB
+budget. Fetch copied 2,164,262,242 newly required bytes, left the
+published Project alone, and passed independent deep checks. The
+original inputs were offline during restore; the smaller budget
+left push, clone, and tracking publication untouched. Reproduce
+with `scripts/project-bank-wide-holdout.sh`.
