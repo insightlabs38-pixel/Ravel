@@ -15,3 +15,11 @@ restore of the published Snapshot. These same assertions passed
 against the unpacked full Linux candidate at `3c812b6` before the hosted
 package run. A compiled profile's feature list is not a claim about
 every runtime provider on a host.
+
+The exact `1c64c10` hosted workflow passed all three unpacked-archive
+jobs: [Windows core](https://github.com/insightlabs38-pixel/Ravel/actions/runs/50564421216/job/156022049206),
+[Windows full](https://github.com/insightlabs38-pixel/Ravel/actions/runs/50564421216/job/156022048988)
+and [macOS core](https://github.com/insightlabs38-pixel/Ravel/actions/runs/50564421216/job/156022049262).
+This establishes native execution and exact recovered payloads for those
+profiles. It does not publish a release or establish ZIP byte equality
+between independently built copies.

@@ -94,3 +94,9 @@ present. The revised hosted harness starts the otherwise unchanged
 fixture with only its standard streams. The fixture still independently
 checks and refuses before installing the policy. The original refusal
 is evidence for the precondition, not a successful combined-policy run.
+
+The [revised hosted run](https://github.com/insightlabs38-pixel/Ravel/actions/runs/50564894423/job/156023548562)
+passed the descriptor check and the filesystem, TCP and Internet-socket
+child cases on the same runner (Landlock ABI 8). The original direct
+shell refusal is retained separately. None of these results enables
+an execution provider or changes ordinary trusted-host CI.
