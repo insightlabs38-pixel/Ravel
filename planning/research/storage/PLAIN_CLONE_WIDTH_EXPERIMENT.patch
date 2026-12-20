@@ -1,0 +1,146 @@
+--- a/src/bundle.rs
++++ b/src/bundle.rs
+@@ -318,6 +318,12 @@
+     base: Option<ObjectId>,
+     provisional_clone: bool,
+ ) -> io::Result<BundleReceipt> {
++    let mark = || {
++        provisional_clone
++            .then(crate::local_remote::clone_phase_start)
++            .flatten()
++    };
++    let phase = mark();
+     let mut needed = if base.is_none() {
+         closure_for_full_emission(source, &[root])?
+     } else {
+@@ -342,6 +348,8 @@
+     if needed.is_empty() || needed.len() > MAX_COUNT {
+         return Err(invalid("local transfer object count exceeds bounds"));
+     }
++    crate::local_remote::clone_phase_end("source_inventory", phase);
++    let phase = mark();
+     let mut total = 0;
+     if provisional_clone {
+         copy_private_pool_records(source.pool(), into.pool(), &needed, &mut total)?;
+@@ -353,6 +361,8 @@
+             |n| add_budget(&mut total, n),
+         )?;
+     }
++    crate::local_remote::clone_phase_end("copy_objects_and_flush", phase);
++    let phase = mark();
+     let mut received = closure(into, root)?;
+     received.retain(|id, _| !previous.contains_key(id));
+     if received != needed {
+@@ -360,6 +370,7 @@
+             "installed local transfer inventory differs from exact closure",
+         ));
+     }
++    crate::local_remote::clone_phase_end("destination_shallow_inventory", phase);
+     Ok(BundleReceipt {
+         commit: root.to_string(),
+         source_repository: source.info().id,
+@@ -432,13 +443,21 @@
+             .filter(|kind| scope.includes(**kind))
+             .count(),
+     };
++    let limit = std::env::var("RAVEL_MEASURE_PRIVATE_COPY_WIDTH")
++        .ok()
++        .and_then(|raw| raw.parse::<usize>().ok())
++        .filter(|n| matches!(n, 2 | 4 | 8))
++        .unwrap_or(4);
+     let workers = if count >= 512 {
+         std::thread::available_parallelism()
+             .map_or(1, usize::from)
+-            .min(4)
++            .min(limit)
+     } else {
+         1
+     };
++    if std::env::var_os("RAVEL_MEASURE_PLAIN_CLONE").is_some() {
++        eprintln!("ravel-clone-worker-width:{workers}");
++    }
+     if workers <= 1 {
+         let mut charged = *total;
+         into.populate_provisional(|population| {
+--- a/src/local_remote.rs
++++ b/src/local_remote.rs
+@@ -314,11 +314,14 @@
+         before_ref: impl FnOnce(),
+         before_visible: impl FnOnce(),
+     ) -> io::Result<BundleReceipt> {
++        let setup_phase = clone_phase_start();
+         let tip = self.tip(branch)?;
+         require_remote_commit(tip, expected)?;
+         let scratch = clone_stage(into)?;
+         let native = scratch.path().join("native");
+         fs::create_dir(&native)?;
++        clone_phase_end("remote_ref_and_scratch", setup_phase);
++        let init_phase = clone_phase_start();
+         let mut receipt = None;
+         let repo = Repository::initialize_restored(&native, uuid::Uuid::new_v4(), |repo| {
+             receipt = Some(bundle::copy_provisional_clone_objects(
+@@ -327,8 +330,13 @@
+                 tip,
+             )?);
+             before_ref();
+-            bundle::publish(repo, &"main".parse().map_err(io::Error::other)?, None, tip)
++            let ref_phase = clone_phase_start();
++            let published =
++                bundle::publish(repo, &"main".parse().map_err(io::Error::other)?, None, tip);
++            clone_phase_end("initial_ref_deep_verify_and_commit", ref_phase);
++            published
+         })?;
++        clone_phase_end("repo_initialization_total", init_phase);
+         publish_complete_clone(repo, tip, &scratch, into, before_visible)?;
+         receipt.ok_or_else(|| invalid("clone completed without a transfer receipt"))
+     }
+@@ -510,6 +518,15 @@
+     Ok(())
+ }
+ 
++pub(crate) fn clone_phase_start() -> Option<std::time::Instant> {
++    std::env::var_os("RAVEL_MEASURE_PLAIN_CLONE").map(|_| std::time::Instant::now())
++}
++pub(crate) fn clone_phase_end(name: &str, start: Option<std::time::Instant>) {
++    if let Some(start) = start {
++        eprintln!("ravel-clone-phase:{name}:{}", start.elapsed().as_nanos());
++    }
++}
++
+ pub(crate) fn clone_stage(into: &Path) -> io::Result<tempfile::TempDir> {
+     tempfile::Builder::new()
+         .prefix(".ravel-clone-")
+@@ -534,12 +551,14 @@
+         let prepared = scratch.path().join("verified-checkout");
+         materialize_verified_clone(repo, tip, &prepared)?;
+         before_visible();
++        let phase = clone_phase_start();
+         crate::io::move_directory_new(&prepared, into)?;
+         #[cfg(unix)]
+         {
+             fs::File::open(scratch.path())?.sync_all()?;
+             fs::File::open(clone_parent(into))?.sync_all()?;
+         }
++        clone_phase_end("outer_publication_and_barriers", phase);
+         Ok(())
+     }
+     #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+@@ -557,7 +576,10 @@
+ ) -> io::Result<()> {
+     // A clone is discoverable only after verified bytes have been written
+     // to a new destination and the already-ready metadata is moved in.
++    let phase = clone_phase_start();
+     repo.materialize(&Revision::Commit(tip), into)?;
++    clone_phase_end("full_worktree_materialization", phase);
++    let phase = clone_phase_start();
+     let metadata = repo.info().root.join(".ravel");
+     // A packed checkout can keep an indexed pack reader and a SQLite
+     // catalog cached in its Repository. Close the private pool before
+@@ -571,6 +593,7 @@
+     })?;
+     #[cfg(unix)]
+     fs::File::open(into)?.sync_all()?;
++    clone_phase_end("metadata_move_and_directory_barrier", phase);
+     Ok(())
+ }
+ fn invalid(s: &'static str) -> io::Error {

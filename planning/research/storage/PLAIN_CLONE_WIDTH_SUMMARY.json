@@ -1,0 +1,498 @@
+{
+  "large": {
+    "measure_order": [
+      "wall_ms",
+      "cpu_ms",
+      "rss_mib",
+      "copy_phase_ms"
+    ],
+    "metadata_alloc_bytes": [
+      75661312
+    ],
+    "paired_to_width_4": {
+      "2": {
+        "copy_phase": {
+          "max": 1.1164,
+          "median_ratio": 1.0352,
+          "min": 0.8141,
+          "wins": 2
+        },
+        "cpu_s": {
+          "max": 1.4507,
+          "median_ratio": 1.1569,
+          "min": 0.9867,
+          "wins": 1
+        },
+        "rss_kib": {
+          "max": 1.0207,
+          "median_ratio": 0.9824,
+          "min": 0.9555,
+          "wins": 4
+        },
+        "wall_ns": {
+          "max": 1.4203,
+          "median_ratio": 1.1237,
+          "min": 0.9085,
+          "wins": 1
+        }
+      },
+      "8": {
+        "copy_phase": {
+          "max": 2.6233,
+          "median_ratio": 0.9672,
+          "min": 0.6938,
+          "wins": 3
+        },
+        "cpu_s": {
+          "max": 2.3832,
+          "median_ratio": 1.0155,
+          "min": 0.8639,
+          "wins": 3
+        },
+        "rss_kib": {
+          "max": 1.0358,
+          "median_ratio": 0.9975,
+          "min": 0.9851,
+          "wins": 3
+        },
+        "wall_ns": {
+          "max": 1.973,
+          "median_ratio": 1.0131,
+          "min": 0.7937,
+          "wins": 3
+        }
+      }
+    },
+    "widths": {
+      "2": {
+        "durations_ms": [
+          515.737005,
+          340.814131,
+          346.978363,
+          300.325903,
+          358.165804,
+          297.768902
+        ],
+        "effective_workers": [
+          1
+        ],
+        "medians": [
+          343.896,
+          248.275,
+          12.105,
+          132.829
+        ]
+      },
+      "4": {
+        "durations_ms": [
+          363.125329,
+          302.393124,
+          309.718219,
+          330.584855,
+          285.929871,
+          289.931002
+        ],
+        "effective_workers": [
+          1
+        ],
+        "medians": [
+          306.056,
+          212.57,
+          12.418,
+          134.354
+        ]
+      },
+      "8": {
+        "durations_ms": [
+          360.269062,
+          596.619315,
+          402.350984,
+          262.395023,
+          295.665719,
+          263.825198
+        ],
+        "effective_workers": [
+          1
+        ],
+        "medians": [
+          327.967,
+          236.666,
+          12.355,
+          124.649
+        ]
+      }
+    }
+  },
+  "ravel": {
+    "measure_order": [
+      "wall_ms",
+      "cpu_ms",
+      "rss_mib",
+      "copy_phase_ms"
+    ],
+    "metadata_alloc_bytes": [
+      58822656
+    ],
+    "paired_to_width_4": {
+      "2": {
+        "copy_phase": {
+          "max": 2.5365,
+          "median_ratio": 1.7041,
+          "min": 1.0689,
+          "wins": 0
+        },
+        "cpu_s": {
+          "max": 1.2084,
+          "median_ratio": 1.0086,
+          "min": 0.7759,
+          "wins": 3
+        },
+        "rss_kib": {
+          "max": 0.9989,
+          "median_ratio": 0.977,
+          "min": 0.9553,
+          "wins": 6
+        },
+        "wall_ns": {
+          "max": 2.062,
+          "median_ratio": 1.3244,
+          "min": 1.0806,
+          "wins": 0
+        }
+      },
+      "8": {
+        "copy_phase": {
+          "max": 2.1894,
+          "median_ratio": 0.8595,
+          "min": 0.6466,
+          "wins": 3
+        },
+        "cpu_s": {
+          "max": 1.5201,
+          "median_ratio": 1.2985,
+          "min": 1.0867,
+          "wins": 0
+        },
+        "rss_kib": {
+          "max": 1.106,
+          "median_ratio": 1.0923,
+          "min": 1.055,
+          "wins": 0
+        },
+        "wall_ns": {
+          "max": 1.8935,
+          "median_ratio": 0.8796,
+          "min": 0.732,
+          "wins": 4
+        }
+      }
+    },
+    "widths": {
+      "2": {
+        "durations_ms": [
+          4671.269985,
+          4197.599818,
+          4976.832592,
+          3209.754446,
+          4312.019673,
+          3477.015604
+        ],
+        "effective_workers": [
+          2
+        ],
+        "medians": [
+          4254.81,
+          1137.187,
+          13.492,
+          3616.702
+        ]
+      },
+      "4": {
+        "durations_ms": [
+          4323.045992,
+          2460.348928,
+          2413.608529,
+          2639.161061,
+          3499.086366,
+          2454.561243
+        ],
+        "effective_workers": [
+          4
+        ],
+        "medians": [
+          2549.755,
+          1120.206,
+          13.871,
+          1929.984
+        ]
+      },
+      "8": {
+        "durations_ms": [
+          3282.833744,
+          2631.947779,
+          1766.699465,
+          1966.134589,
+          3498.35833,
+          4647.810701
+        ],
+        "effective_workers": [
+          8
+        ],
+        "medians": [
+          2957.391,
+          1464.887,
+          15.09,
+          2068.64
+        ]
+      }
+    }
+  },
+  "ripgrep": {
+    "measure_order": [
+      "wall_ms",
+      "cpu_ms",
+      "rss_mib",
+      "copy_phase_ms"
+    ],
+    "metadata_alloc_bytes": [
+      13746176
+    ],
+    "paired_to_width_4": {
+      "2": {
+        "copy_phase": {
+          "max": 2.1073,
+          "median_ratio": 1.5316,
+          "min": 1.1087,
+          "wins": 0
+        },
+        "cpu_s": {
+          "max": 1.3896,
+          "median_ratio": 1.1843,
+          "min": 0.56,
+          "wins": 2
+        },
+        "rss_kib": {
+          "max": 1.0325,
+          "median_ratio": 0.9852,
+          "min": 0.9536,
+          "wins": 4
+        },
+        "wall_ns": {
+          "max": 1.9193,
+          "median_ratio": 1.3519,
+          "min": 1.0807,
+          "wins": 0
+        }
+      },
+      "8": {
+        "copy_phase": {
+          "max": 0.6564,
+          "median_ratio": 0.5815,
+          "min": 0.3524,
+          "wins": 6
+        },
+        "cpu_s": {
+          "max": 1.5892,
+          "median_ratio": 1.1584,
+          "min": 0.7293,
+          "wins": 1
+        },
+        "rss_kib": {
+          "max": 1.0933,
+          "median_ratio": 1.0366,
+          "min": 1.0317,
+          "wins": 0
+        },
+        "wall_ns": {
+          "max": 0.7632,
+          "median_ratio": 0.6517,
+          "min": 0.4166,
+          "wins": 6
+        }
+      }
+    },
+    "widths": {
+      "2": {
+        "durations_ms": [
+          970.035151,
+          771.921969,
+          1234.047599,
+          987.886964,
+          894.221475,
+          1446.27912
+        ],
+        "effective_workers": [
+          2
+        ],
+        "medians": [
+          978.961,
+          332.783,
+          13.355,
+          856.099
+        ]
+      },
+      "4": {
+        "durations_ms": [
+          669.487223,
+          649.457844,
+          642.976096,
+          638.554107,
+          827.429312,
+          1152.492368
+        ],
+        "effective_workers": [
+          4
+        ],
+        "medians": [
+          659.473,
+          276.033,
+          13.557,
+          518.674
+        ]
+      },
+      "8": {
+        "durations_ms": [
+          510.970863,
+          408.015855,
+          434.088789,
+          453.517474,
+          428.991826,
+          480.136176
+        ],
+        "effective_workers": [
+          8
+        ],
+        "medians": [
+          443.803,
+          325.087,
+          14.225,
+          309.486
+        ]
+      }
+    }
+  },
+  "tiny": {
+    "measure_order": [
+      "wall_ms",
+      "cpu_ms",
+      "rss_mib",
+      "copy_phase_ms"
+    ],
+    "metadata_alloc_bytes": [
+      159744
+    ],
+    "paired_to_width_4": {
+      "2": {
+        "copy_phase": {
+          "max": 1.563,
+          "median_ratio": 1.0839,
+          "min": 0.8471,
+          "wins": 2
+        },
+        "cpu_s": {
+          "max": 2.0568,
+          "median_ratio": 1.0445,
+          "min": 0.7616,
+          "wins": 3
+        },
+        "rss_kib": {
+          "max": 1.0166,
+          "median_ratio": 1.0,
+          "min": 0.9751,
+          "wins": 2
+        },
+        "wall_ns": {
+          "max": 1.8373,
+          "median_ratio": 0.9682,
+          "min": 0.9181,
+          "wins": 3
+        }
+      },
+      "8": {
+        "copy_phase": {
+          "max": 1.4431,
+          "median_ratio": 1.0507,
+          "min": 0.7795,
+          "wins": 2
+        },
+        "cpu_s": {
+          "max": 1.4254,
+          "median_ratio": 1.053,
+          "min": 0.7818,
+          "wins": 3
+        },
+        "rss_kib": {
+          "max": 1.0422,
+          "median_ratio": 1.0,
+          "min": 0.9751,
+          "wins": 2
+        },
+        "wall_ns": {
+          "max": 1.3565,
+          "median_ratio": 0.9793,
+          "min": 0.8545,
+          "wins": 4
+        }
+      }
+    },
+    "widths": {
+      "2": {
+        "durations_ms": [
+          19.765674,
+          45.727069,
+          19.105922,
+          19.827076,
+          20.257927,
+          21.758802
+        ],
+        "effective_workers": [
+          1
+        ],
+        "medians": [
+          20.043,
+          8.229,
+          12.23,
+          2.434
+        ]
+      },
+      "4": {
+        "durations_ms": [
+          21.529075,
+          24.888546,
+          20.671631,
+          21.472113,
+          20.012987,
+          19.977112
+        ],
+        "effective_workers": [
+          1
+        ],
+        "medians": [
+          21.072,
+          8.457,
+          12.355,
+          2.34
+        ]
+      },
+      "8": {
+        "durations_ms": [
+          20.763209,
+          33.761588,
+          20.149648,
+          18.34887,
+          19.688693,
+          23.155085
+        ],
+        "effective_workers": [
+          1
+        ],
+        "medians": [
+          20.456,
+          8.446,
+          12.355,
+          2.325
+        ]
+      }
+    }
+  }
+}
