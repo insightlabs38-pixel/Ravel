@@ -18,6 +18,35 @@ pub struct MaterializedLfs {
     pub payload_bytes: u64,
 }
 
+pub(crate) struct LfsPlan {
+    commit: ObjectId,
+    manifest: Manifest,
+    pointers: BTreeMap<ObjectId, Pointer>,
+    pub(crate) payload_bytes: u64,
+}
+
+impl LfsPlan {
+    pub(crate) fn write(self, root: &Dir, stage: &Path) -> io::Result<MaterializedLfs> {
+        let tree = write_materialized(
+            self.commit,
+            self.manifest,
+            stage,
+            true,
+            MaterializeRoot::PrivateTree { readable: false },
+            |id, file| {
+                self.pointers
+                    .get(&id)
+                    .ok_or_else(|| invalid("unexpected LFS path"))
+                    .and_then(|pointer| pointer.copy(root, file))
+            },
+        )?;
+        Ok(MaterializedLfs {
+            tree,
+            payload_bytes: self.payload_bytes,
+        })
+    }
+}
+
 impl Repository {
     /// Export only the explicitly selected ordinary v1 pointers. No Git
     /// attributes, drivers, hooks, URL resolution or network are involved.
@@ -29,9 +58,21 @@ impl Repository {
         into: &Path,
         byte_budget: u64,
     ) -> io::Result<MaterializedLfs> {
-        let wanted = selected_paths(paths)?;
         let selected = self.inspect_revision(revision)?;
-        let manifest = Manifest::collect(self, selected.commit.root, Some(&wanted))?;
+        let plan = self.plan_lfs(selected.id, selected.commit.root, paths, byte_budget)?;
+        let root = open_lfs_store(object_store)?;
+        crate::bundle::restore_new(into, |stage| plan.write(&root, stage), || {})
+    }
+
+    pub(crate) fn plan_lfs(
+        &self,
+        commit: ObjectId,
+        tree: ObjectId,
+        paths: &[RepoPath],
+        byte_budget: u64,
+    ) -> io::Result<LfsPlan> {
+        let wanted = selected_paths(paths)?;
+        let manifest = Manifest::collect(self, tree, Some(&wanted))?;
         let mut pointers = BTreeMap::new();
         let mut payload_bytes: u64 = 0;
         for path in paths {
@@ -62,42 +103,27 @@ impl Repository {
                 .filter(|&sum| sum <= byte_budget)
                 .ok_or_else(|| invalid("selected LFS payloads exceed the output byte budget"))?;
         }
-        let (parent, root_name) = match object_store.file_name() {
-            Some(name) => (
-                object_store
-                    .parent()
-                    .filter(|p| !p.as_os_str().is_empty())
-                    .unwrap_or_else(|| Path::new(".")),
-                name,
-            ),
-            None => (object_store, std::ffi::OsStr::new(".")),
-        };
-        let root =
-            Dir::open_ambient_dir(parent, ambient_authority())?.open_dir_nofollow(root_name)?;
-        crate::bundle::restore_new(
-            into,
-            |stage| {
-                let tree = write_materialized(
-                    selected.id,
-                    manifest,
-                    stage,
-                    true,
-                    MaterializeRoot::PrivateTree { readable: false },
-                    |id, file| {
-                        pointers
-                            .get(&id)
-                            .ok_or_else(|| invalid("unexpected LFS path"))
-                            .and_then(|pointer| pointer.copy(&root, file))
-                    },
-                )?;
-                Ok(MaterializedLfs {
-                    tree,
-                    payload_bytes,
-                })
-            },
-            || {},
-        )
+        Ok(LfsPlan {
+            commit,
+            manifest,
+            pointers,
+            payload_bytes,
+        })
     }
+}
+
+pub(crate) fn open_lfs_store(object_store: &Path) -> io::Result<Dir> {
+    let (parent, root_name) = match object_store.file_name() {
+        Some(name) => (
+            object_store
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new(".")),
+            name,
+        ),
+        None => (object_store, std::ffi::OsStr::new(".")),
+    };
+    Dir::open_ambient_dir(parent, ambient_authority())?.open_dir_nofollow(root_name)
 }
 
 impl Pointer {

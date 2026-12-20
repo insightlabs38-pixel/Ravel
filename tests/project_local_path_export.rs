@@ -244,3 +244,168 @@ fn local_exact_project_paths_skip_omitted_owners_and_never_publish_partial_resul
     );
     assert_eq!(project.snapshot_ref(&branch).unwrap(), Some(newer.id));
 }
+
+#[test]
+fn project_lfs_checks_one_budget_across_exact_owners_and_publishes_atomically() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let project_root = root.join("project");
+    fs::create_dir(&project_root).unwrap();
+    let project = Project::initialize(&project_root, "lfs-view").unwrap();
+    let branch = "main".parse().unwrap();
+    let store = root.join("local-lfs");
+    let mut payload_files = Vec::new();
+    let mut receipts = BTreeMap::new();
+    let identity = Identity {
+        name: b"Fixture".to_vec(),
+        email: b"test@example.test".to_vec(),
+        seconds: 1,
+        offset_minutes: 0,
+    };
+    let inputs: [(&str, &str, &[u8]); 3] = [
+        ("app", "apps/client", b"exact asset bytes"),
+        ("model", "packages/model", b"independent model payload"),
+        ("omit", "unused", b"never requested"),
+    ];
+    for (name, mount, bytes) in inputs {
+        let source = root.join(name);
+        fs::create_dir_all(source.join("data")).unwrap();
+        let repo = Repository::initialize(&source).unwrap();
+        let mut sha = gix::hash::hasher(gix::hash::Kind::Sha256);
+        sha.update(bytes);
+        let hash = sha.try_finalize().unwrap().to_string();
+        let tail = store.join(&hash[..2]).join(&hash[2..4]);
+        fs::create_dir_all(&tail).unwrap();
+        let payload = tail.join(&hash);
+        fs::write(&payload, bytes).unwrap();
+        payload_files.push(payload);
+        let pointer = format!(
+            "version https://git-lfs.github.com/spec/v1\noid sha256:{hash}\nsize {}\n",
+            bytes.len()
+        );
+        fs::write(source.join("data/pick"), pointer).unwrap();
+        fs::write(source.join("data/plain"), b"ordinary bytes").unwrap();
+        repo.stage_files(vec![
+            "data/pick".parse().unwrap(),
+            "data/plain".parse().unwrap(),
+        ])
+        .unwrap();
+        repo.commit_staged(&branch, identity.clone(), b"frozen pointer".to_vec())
+            .unwrap();
+        receipts.insert(
+            name,
+            repo.inspect_revision(&ravel::selector::Revision::Current)
+                .unwrap()
+                .id,
+        );
+        project
+            .add_component(
+                &repo,
+                ComponentSpec {
+                    name: name.into(),
+                    mount: mount.into(),
+                    role: "source".into(),
+                    requires: vec![],
+                },
+            )
+            .unwrap();
+    }
+    let intent = project
+        .prepare_snapshot(&branch, None, &BTreeMap::new())
+        .unwrap();
+    let original = project.resume_snapshot(intent.operation).unwrap();
+    command(
+        &project_root,
+        &["project", "workspace", "create", "lfs", "--from", "main"],
+        true,
+    );
+    let app = Repository::open(&root.join("app")).unwrap();
+    fs::write(root.join("app/data/pick"), b"not the project pin").unwrap();
+    app.stage_files(vec!["data/pick".parse().unwrap()]).unwrap();
+    app.commit_staged(
+        &branch,
+        Identity {
+            seconds: 2,
+            ..identity
+        },
+        b"later source".to_vec(),
+    )
+    .unwrap();
+    let successor = project
+        .prepare_snapshot(
+            &branch,
+            Some(original.id),
+            &BTreeMap::from([("app".into(), ravel::selector::Revision::Current)]),
+        )
+        .unwrap();
+    let newer = project.resume_snapshot(successor.operation).unwrap();
+    fs::rename(root.join("omit"), root.join("offline")).unwrap();
+    let dest = root.join("projection");
+    let one = "apps/client/data/pick";
+    let two = "packages/model/data/pick";
+    let budget = (inputs[0].2.len() + inputs[1].2.len()) as u64;
+    let run = |limit: u64, output: &Path, paths: &[&str], good: bool| {
+        let n = limit.to_string();
+        let mut args = vec![
+            "project",
+            "workspace",
+            "materialize-lfs",
+            "lfs",
+            "--into",
+            output.to_str().unwrap(),
+            "--store",
+            store.to_str().unwrap(),
+            "--byte-budget",
+            &n,
+        ];
+        for path in paths {
+            args.extend(["--select", *path]);
+        }
+        command(&project_root, &args, good)
+    };
+    run(budget - 1, &dest, &[two, one], false);
+    assert!(!dest.exists());
+    for bad in [
+        "apps/client",
+        "apps/client/data",
+        "apps/client/data/plain",
+        "unused/data/pick",
+    ] {
+        run(budget, &dest, &[bad], false);
+        assert!(!dest.exists(), "{bad}");
+    }
+    let other = inputs[1].2;
+    let mut corrupt = other.to_vec();
+    corrupt[0] ^= 1;
+    fs::write(&payload_files[1], corrupt).unwrap();
+    run(budget, &dest, &[one, two], false);
+    assert!(!dest.exists());
+    fs::write(&payload_files[1], other).unwrap();
+    let report = run(budget, &dest, &[two, one], true);
+    let export = &report["project_lfs_export"];
+    assert_eq!(export["payload_bytes"], budget);
+    assert_eq!(
+        export["export"]["scope"],
+        "verified_git_lfs_path_projection"
+    );
+    assert_eq!(export["export"]["snapshot"], original.id.to_string());
+    assert_eq!(
+        export["export"]["components"][0]["materialized"]["commit"],
+        receipts["app"].to_string()
+    );
+    assert_eq!(
+        export["export"]["components"][1]["materialized"]["commit"],
+        receipts["model"].to_string()
+    );
+    assert_eq!(fs::read(dest.join(one)).unwrap(), inputs[0].2);
+    assert_eq!(fs::read(dest.join(two)).unwrap(), other);
+    assert!(!dest.join("apps/client/data/plain").exists());
+    assert!(!dest.join("unused").exists());
+    assert_eq!(project.snapshot_ref(&branch).unwrap(), Some(newer.id));
+    assert_eq!(
+        fs::read(root.join("app/data/pick")).unwrap(),
+        b"not the project pin"
+    );
+    run(budget, &dest, &[one, two], false);
+    assert_eq!(fs::read(dest.join(two)).unwrap(), other);
+}

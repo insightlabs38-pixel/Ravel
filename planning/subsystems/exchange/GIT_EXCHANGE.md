@@ -897,3 +897,27 @@ independent reverse Git exports passed strict fsck. The same query
 matched the recorded v2.10 QEMU tip in its 327,462-object native
 repository. Native-only history or a portable archive with no recorded
 mapping returns no rows rather than inventing a source ID.
+
+### Offline LFS across a Project
+
+```sh
+ravel --at PROJECT project workspace materialize-lfs FROZEN_VIEW \
+  --select apps/client/media/logo.bin --select datasets/model/weights.bin \
+  --store APPROVED_LFS_OBJECTS --byte-budget 1073741824 --into FRESH_OUTPUT
+```
+
+The named view supplies an exact published Snapshot. Every selected path
+must be a canonical pointer at that component's pinned Commit and Tree.
+One logical byte budget covers all owners, including duplicate copies in
+the output. The approved store can contain payloads from several Git
+repositories. Unselected owners need not be present. A bad pin, incorrect
+payload or insufficient budget leaves no destination; no Git hooks, LFS
+filter, current component checkout, or network is used. This projection
+does not alter native objects or confer Run or publication authority.
+
+[Git LFS holdout](../../../scripts/git-lfs-project-holdout.sh): two
+independent native owners contributed 76,886,141 verified bytes with
+both original Git repositories and a third native owner offline. The
+exact pin and bytes matched after retrying a corrupt donor; the budget
+one byte short refused. Both reverse Git exports passed strict fsck
+after the donor was moved offline.

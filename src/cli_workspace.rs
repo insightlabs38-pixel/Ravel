@@ -91,6 +91,20 @@ pub(super) enum WorkspaceCommand {
         #[arg(long)]
         expect: ObjectId,
     },
+    /// Project selected Git LFS payloads from one pinned view and approved offline store.
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    MaterializeLfs {
+        name: Option<String>,
+        #[arg(long)]
+        into: PathBuf,
+        #[arg(long)]
+        store: PathBuf,
+        #[arg(long)]
+        byte_budget: u64,
+        /// Select a complete path under a component mount (repeatable).
+        #[arg(long = "select", required = true)]
+        paths: Vec<ravel::path::RepoPath>,
+    },
     /// Write exact pinned component trees into a fresh directory.
     Materialize {
         name: Option<String>,
@@ -292,6 +306,32 @@ pub(super) fn run(
                     )?;
                 }
                 Ok(())
+            }
+        }
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        WorkspaceCommand::MaterializeLfs {
+            name,
+            into,
+            store,
+            byte_budget,
+            paths,
+        } => {
+            let view = p.workspace(name.as_deref())?;
+            let result = p.materialize_lfs_paths(
+                &SnapshotSelector::Id(view.snapshot),
+                paths,
+                store,
+                into,
+                *byte_budget,
+            )?;
+            if cli.json {
+                writeln!(out, "{}", json!({"schema":1,"project_lfs_export":result}))
+            } else {
+                writeln!(
+                    out,
+                    "Projected {} verified Git LFS bytes from Project Snapshot {}.",
+                    result.payload_bytes, result.export.snapshot
+                )
             }
         }
         WorkspaceCommand::Materialize {

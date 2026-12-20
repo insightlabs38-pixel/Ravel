@@ -35,6 +35,8 @@ pub use bound_gitlinks::{GitlinkBinding, MaterializedGitlinks};
 mod lfs;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub use lfs::MaterializedLfs;
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+pub(crate) use lfs::{LfsPlan, open_lfs_store};
 
 const MARKER: &str = ".ravel";
 const MAX_ENTRIES: usize = 1_000_000;

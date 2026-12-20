@@ -986,6 +986,26 @@ pub(crate) struct PackedComponentRecords {
 }
 
 impl SelectedComponent {
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    pub(crate) fn exact_pin(&self) -> (ObjectId, ObjectId) {
+        (self.commit, self.tree)
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    pub(crate) fn path_receipt(
+        self,
+        materialized: crate::materialize::Materialized,
+    ) -> ComponentPathExport {
+        ComponentPathExport {
+            project: self.project,
+            snapshot: self.snapshot.to_string(),
+            component: self.component,
+            name: self.name,
+            repository: self.repository,
+            materialized,
+        }
+    }
+
     pub(crate) fn owner_identity(&self) -> (Uuid, Uuid) {
         (self.component, self.repository)
     }
@@ -1028,6 +1048,15 @@ struct BankWorkspaceMount {
 }
 
 impl SelectedBankWorkspace {
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    pub(crate) fn exact_file_scopes(
+        &self,
+    ) -> impl Iterator<Item = (&SelectedComponent, Option<&[RepoPath]>)> {
+        self.components
+            .iter()
+            .map(|entry| (&entry.component, entry.paths.as_deref()))
+    }
+
     #[cfg(feature = "s3")]
     pub(crate) fn can_share_full_outputs(&self) -> bool {
         self.selected_paths.is_empty() && self.components.len() > 1

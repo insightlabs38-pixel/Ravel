@@ -21,6 +21,10 @@ use uuid::Uuid;
 
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub use crate::project_writable_workspace::WritableWorkspace;
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+mod lfs;
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+pub use lfs::ProjectLfsExport;
 
 #[derive(Debug)]
 pub struct WorkspaceView {
