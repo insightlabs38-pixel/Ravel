@@ -442,3 +442,253 @@ fn guard_cancel(cancelled: &impl Fn() -> io::Result<bool>) -> io::Result<()> {
 fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
+
+// Compute the same selected-input identity before creating a private writable
+// checkout. The caller may only skip that checkout on a verified cache replay.
+pub(crate) fn replay_projection(
+    source: &Path,
+    task: &Task,
+    cancelled: &impl Fn() -> io::Result<bool>,
+) -> io::Result<ObjectId> {
+    #[derive(Default)]
+    enum Selection {
+        #[default]
+        Entire,
+        Partial(BTreeMap<String, Selection>),
+    }
+
+    fn insert(parts: &[&str], into: &mut BTreeMap<String, Selection>) {
+        if let [name] = parts {
+            into.insert((*name).into(), Selection::Entire);
+        } else if let Selection::Partial(children) = into
+            .entry(parts[0].into())
+            .or_insert_with(|| Selection::Partial(BTreeMap::new()))
+        {
+            insert(&parts[1..], children);
+        }
+    }
+
+    struct Proof<'a, F> {
+        hash: blake3::Hasher,
+        buffer: [u8; 64 * 1024],
+        limits: Limits,
+        cancelled: &'a F,
+        last: Option<Instant>,
+    }
+
+    impl<F: Fn() -> io::Result<bool>> Proof<'_, F> {
+        fn check(&mut self) -> io::Result<()> {
+            let now = Instant::now();
+            if self
+                .last
+                .is_none_or(|then| now.duration_since(then) >= Duration::from_millis(100))
+            {
+                guard_cancel(self.cancelled)?;
+                self.last = Some(now);
+            }
+            Ok(())
+        }
+
+        fn prefix(&mut self, name: &str, kind: &[u8]) {
+            self.hash.update(&(name.len() as u64).to_le_bytes());
+            self.hash.update(name.as_bytes());
+            self.hash.update(kind);
+        }
+
+        fn node(
+            &mut self,
+            dir: &Dir,
+            name: &str,
+            path: &str,
+            selected: &Selection,
+            depth: usize,
+        ) -> io::Result<()> {
+            self.check()?;
+            let meta = dir.symlink_metadata(name)?;
+            if meta.is_dir() {
+                self.limits.item(0)?;
+                self.prefix(path, b"D");
+                self.children(
+                    &open_directory(dir.try_clone()?, name)?,
+                    path,
+                    selected,
+                    depth,
+                )
+            } else if meta.is_file() && matches!(selected, Selection::Entire) {
+                let mut file = dir
+                    .open_with(
+                        name,
+                        OpenOptions::new().read(true).follow(FollowSymlinks::No),
+                    )?
+                    .into_std();
+                let before = file.metadata()?;
+                if !before.is_file() {
+                    return Err(invalid("projected input stopped being a regular file"));
+                }
+                let mut left = before.len();
+                self.limits.item(left)?;
+                let mut bytes = blob_hasher(left);
+                while left != 0 {
+                    self.check()?;
+                    let n = left.min(self.buffer.len() as u64) as usize;
+                    file.read_exact(&mut self.buffer[..n])?;
+                    bytes.update(&self.buffer[..n]);
+                    left -= n as u64;
+                }
+                let after = file.metadata()?;
+                if file.read(&mut [0])? != 0
+                    || before.len() != after.len()
+                    || before.modified()? != after.modified()?
+                    || before.permissions().mode() != after.permissions().mode()
+                {
+                    return Err(invalid("projected input changed during cache verification"));
+                }
+                self.prefix(path, b"F");
+                self.hash
+                    .update(&[u8::from(before.permissions().mode() & 0o111 != 0)]);
+                self.hash.update(bytes.finalize().as_bytes());
+                Ok(())
+            } else {
+                Err(invalid(
+                    "projected input is not an ordinary file or directory",
+                ))
+            }
+        }
+
+        fn children(
+            &mut self,
+            dir: &Dir,
+            prefix: &str,
+            selected: &Selection,
+            depth: usize,
+        ) -> io::Result<()> {
+            let name_at = |name: &str| {
+                if prefix.is_empty() {
+                    name.to_owned()
+                } else {
+                    format!("{prefix}/{name}")
+                }
+            };
+            match selected {
+                Selection::Partial(children) => {
+                    for (name, child) in children {
+                        self.node(dir, name, &name_at(name), child, 0)?;
+                    }
+                }
+                Selection::Entire => {
+                    if depth > 256 {
+                        return Err(invalid("isolated task source exceeds directory depth"));
+                    }
+                    let mut names = BTreeSet::new();
+                    for row in dir.entries()? {
+                        self.check()?;
+                        names.insert(row?.file_name());
+                        if names.len() > self.limits.items {
+                            return Err(invalid("isolated task exceeds checkout entry limit"));
+                        }
+                    }
+                    for name in names {
+                        let name = name
+                            .to_str()
+                            .ok_or_else(|| invalid("projected input is not UTF-8"))?;
+                        self.node(dir, name, &name_at(name), &Selection::Entire, depth + 1)?;
+                    }
+                }
+            }
+            Ok(())
+        }
+    }
+
+    let mut selected = BTreeMap::new();
+    for input in &task.inputs {
+        let path = task
+            .directory
+            .as_ref()
+            .map_or_else(|| input.clone(), |dir| format!("{dir}/{input}"));
+        let path: RepoPath = path.parse().map_err(io::Error::other)?;
+        let parts: Vec<_> = path.as_str().split('/').collect();
+        if parts.len() > 128 {
+            return Err(invalid(
+                "direct projection exceeds its explicit path depth budget",
+            ));
+        }
+        insert(&parts, &mut selected);
+    }
+    let mut proof = Proof {
+        hash: blake3::Hasher::new(),
+        buffer: [0; 64 * 1024],
+        limits: Limits::default(),
+        cancelled,
+        last: None,
+    };
+    proof.hash.update(b"RAVEL\0ISOLATED-INPUTS\0v1\0");
+    let root = Dir::open_ambient_dir(source, ambient_authority())?;
+    proof.children(&root, "", &Selection::Partial(selected), 0)?;
+    guard_cancel(cancelled)?;
+    Ok(ObjectId(*proof.hash.finalize().as_bytes()))
+}
+
+#[cfg(test)]
+mod direct_projection_tests {
+    use super::*;
+    use crate::pipeline::Pipeline;
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    fn task(inputs: &[&str]) -> Task {
+        let raw = format!(
+            "schema=1\nname='projection-test'\nisolated_jobs=2\n[[tasks]]\nname='project'\nargv=['/bin/sh','-c','true']\ninputs={inputs:?}\noutputs=['receipt']\ndeterministic_host_cache=true\n"
+        );
+        Pipeline::parse(&raw).unwrap().tasks[0].clone()
+    }
+
+    #[test]
+    fn direct_projection_matches_copied_inputs_for_nesting_modes_and_overlap() {
+        let base = tempfile::tempdir().unwrap();
+        let source = base.path().join("src");
+        let run = base.path().join("run");
+        fs::create_dir_all(source.join("a/nested/empty")).unwrap();
+        fs::create_dir(&run).unwrap();
+        fs::write(source.join("a/z"), b"").unwrap();
+        fs::write(source.join("a/nested/code"), vec![17; 160_000]).unwrap();
+        fs::set_permissions(
+            source.join("a/nested/code"),
+            fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        fs::write(source.join("a-nested"), b"separate lexical sibling").unwrap();
+        fs::write(source.join("outside"), b"not a declared input").unwrap();
+        let store = RunStore::open(base.path(), true).unwrap();
+        for inputs in [
+            vec!["a", "a/z", "a/nested/code", "a-nested"],
+            vec!["a/nested/code", "a/z", "a-nested"],
+            vec!["a/nested/empty"],
+        ] {
+            let task = task(&inputs);
+            let expected = prepare(&store, &source, &run, &[], &task, &|| Ok(false))
+                .unwrap()
+                .1
+                .unwrap();
+            assert_eq!(
+                replay_projection(&source, &task, &|| Ok(false)).unwrap(),
+                expected
+            );
+        }
+        let selected = task(&["a", "a-nested"]);
+        let old = replay_projection(&source, &selected, &|| Ok(false)).unwrap();
+        fs::write(source.join("a/nested/code"), vec![16; 160_000]).unwrap();
+        assert_ne!(
+            replay_projection(&source, &selected, &|| Ok(false)).unwrap(),
+            old
+        );
+        assert_eq!(
+            replay_projection(&source, &selected, &|| Ok(true))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::Interrupted
+        );
+        std::os::unix::fs::symlink(source.join("outside"), source.join("link")).unwrap();
+        let linked = task(&["link"]);
+        assert!(replay_projection(&source, &linked, &|| Ok(false)).is_err());
+        assert!(prepare(&store, &source, &run, &[], &linked, &|| Ok(false)).is_err());
+    }
+}

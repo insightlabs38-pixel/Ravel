@@ -154,3 +154,25 @@ rows; disabled reports had none. Timing varied considerably with order and
 host load; there is no speed claim. [Raw rows](../../research/ci/ISOLATED_CACHE_REPORT_EXT4.csv)
 and [binary/host record](../../research/ci/ISOLATED_CACHE_REPORT_EXT4.meta);
 rerun `python3 scripts/cache-report-holdout.py OLD_RAVEL NEW_RAVEL EXT4_ROOT`.
+
+### Replay without a second writable source checkout
+
+On the existing opt-in trusted-host cache path, a task with no dependency
+artifact overlay can verify its declared projection directly in the captured
+source. This saves the private task checkout only for a verified hit. An
+unavailable proof, missing or conflicting action, or a changed witness falls
+back to ordinary preparation and execution. A store with no candidate
+evidence skips direct probing. The source, action, executable, and output
+identities remain identical. A replay cannot satisfy full qualification.
+
+When every task in a successful isolated Run replays, its private captured
+source is disposable. Ravel removes that new capture only after recording
+the Run and artifact links. It keeps the exact source identity and receipts,
+all recorded artifacts, and the original native source. It does not sweep
+old, interrupted, failed, or partly executed Runs.
+
+The [ccache manual](https://ccache.dev/manual/latest.html) describes direct
+input validation; [Bazel's cache documentation](https://bazel.build/remote/caching)
+separates action results from output bodies. Ravel applies the same
+separation to verified Project inputs and local Run receipts without
+weakening their authority gates.

@@ -47,7 +47,7 @@ enum WorkerReceipt {
         key: ObjectId,
         hit: CacheHit,
         artifact: Artifact,
-        checkout: TempDir,
+        checkout: Option<TempDir>,
     },
 }
 
@@ -82,9 +82,12 @@ pub(crate) fn schedule(
         ));
     }
     let mut db = store.connection()?;
-    if options.cache_scope.is_some() {
+    let probe_replay = if options.cache_scope.is_some() {
         task_cache::ensure(&db)?;
-    }
+        task_cache::has_replay_candidate(store, &db)
+    } else {
+        false
+    };
     let tasks: Vec<&Task> = plan
         .order
         .iter()
@@ -245,6 +248,7 @@ pub(crate) fn schedule(
                                 abort,
                                 policy: plan.config,
                                 cache: options.cache_scope,
+                                probe_replay,
                                 docker: options.docker,
                             };
                             worker.run(task, i, &outputs)
@@ -341,10 +345,19 @@ pub(crate) fn schedule(
                                 abort: &abort,
                                 policy: plan.config,
                                 cache: None,
+                                probe_replay: false,
                                 docker: options.docker,
                             };
-                            worker
-                                .execute_prepared(task, i, checkout)
+                            let fallback = if let Some(checkout) = checkout {
+                                Ok(checkout)
+                            } else {
+                                isolated_tasks::prepare(store, captured, run, &[], task, &|| {
+                                    worker.cancelled()
+                                })
+                                .map(|(checkout, _)| checkout)
+                            };
+                            fallback
+                                .and_then(|checkout| worker.execute_prepared(task, i, checkout))
                                 .map(|(outcome, checkout)| {
                                     WorkerReceipt::Executed(
                                         outcome,
@@ -472,6 +485,7 @@ struct WorkerContext<'a> {
     abort: &'a AtomicBool,
     policy: ObjectId,
     cache: Option<&'a str>,
+    probe_replay: bool,
     docker: Option<&'a Docker>,
 }
 impl WorkerContext<'_> {
@@ -486,6 +500,37 @@ impl WorkerContext<'_> {
         outputs: &[DependencyOutput],
     ) -> io::Result<WorkerReceipt> {
         let cancelled = || self.cancelled();
+        // An exact replay does not launch a command. Avoid writing its
+        // private checkout when there are no dependent artifact overlays.
+        let mut observed_miss = None;
+        if let Some(scope) = self
+            .cache
+            .filter(|_| self.probe_replay && task.deterministic_host_cache && outputs.is_empty())
+        {
+            match isolated_tasks::replay_projection(self.source, task, &cancelled) {
+                Ok(projection) => {
+                    let key_for = || {
+                        task_cache::action_key(task, projection, outputs, self.policy, scope).ok()
+                    };
+                    if let Some(key) = key_for() {
+                        match task_cache::lookup(self.store, key, &task.name)? {
+                            Lookup::Reusable(hit, artifact) if key_for() == Some(key) => {
+                                return Ok(WorkerReceipt::Reusable {
+                                    key,
+                                    hit,
+                                    artifact,
+                                    checkout: None,
+                                });
+                            }
+                            Lookup::Reusable(_, _) => {}
+                            Lookup::NotReused(reason) => observed_miss = Some((key, reason)),
+                        }
+                    }
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => return Err(error),
+                Err(_) => {} // Keep the ordinary preparation error and fallback semantics.
+            }
+        }
         let (checkout, projection) =
             isolated_tasks::prepare(self.store, self.source, self.run, outputs, task, &cancelled)?;
         let key_for = || {
@@ -501,14 +546,16 @@ impl WorkerContext<'_> {
                 Miss::TaskNotOptedIn
             }
         });
-        if let Some(key) = key {
+        if let Some((_, reason)) = observed_miss.filter(|(prior, _)| Some(*prior) == key) {
+            miss = Some(reason);
+        } else if let Some(key) = key {
             match task_cache::lookup(self.store, key, &task.name)? {
                 Lookup::Reusable(hit, artifact) if key_for() == Some(key) => {
                     return Ok(WorkerReceipt::Reusable {
                         key,
                         hit,
                         artifact,
-                        checkout,
+                        checkout: Some(checkout),
                     });
                 }
                 Lookup::Reusable(_, _) => miss = Some(Miss::ActionChanged),

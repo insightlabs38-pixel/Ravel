@@ -61,6 +61,20 @@ pub(crate) fn ensure(db: &Connection) -> io::Result<()> {
     Ok(())
 }
 
+/// This is only an admission hint. It never authorizes a cache replay.
+pub(crate) fn has_replay_candidate(store: &RunStore, db: &Connection) -> bool {
+    #[cfg(feature = "signing")]
+    if store.cache_capsules.is_some() {
+        return true;
+    }
+    store.cache_donor.is_some()
+        || db
+            .query_row("SELECT EXISTS(SELECT 1 FROM isolated_actions)", [], |row| {
+                row.get(0)
+            })
+            .unwrap_or(false)
+}
+
 pub(crate) fn action_key(
     task: &Task,
     input: ObjectId,

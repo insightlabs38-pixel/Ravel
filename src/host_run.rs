@@ -272,8 +272,25 @@ impl RunStore {
                 Outcome::Failed => finish(self, id, "failed", None)?,
                 Outcome::Cancelled => finish(self, id, "cancelled", Some("cancelled by request"))?,
             }
+            let receipt = self.receipt(id)?;
+            if receipt.state == "succeeded" && receipt.task_replays.len() == plan.order.len() {
+                // Every task was a replay: no command used this private source
+                // or produced unrecorded workspace state. Remove only the new
+                // owned capture, after the durable Run and artifact receipts.
+                // Interrupted or partly executed checkouts are never swept.
+                if let Err(error) = Dir::open_ambient_dir(&run, ambient_authority())
+                    .and_then(|owned| owned.remove_dir_all("source"))
+                {
+                    if error.kind() != io::ErrorKind::NotFound {
+                        eprintln!(
+                            "Could not discard replay source for Run {id}: {}",
+                            error.to_string().escape_debug()
+                        );
+                    }
+                }
+            }
             fs2::FileExt::unlock(&lock)?;
-            return self.receipt(id);
+            return Ok(receipt);
         }
         let base = Dir::open_ambient_dir(&captured, ambient_authority())?;
         let mut passed = BTreeSet::new();

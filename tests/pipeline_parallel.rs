@@ -322,6 +322,9 @@ deterministic_host_cache=true
     assert_eq!(replay.state, "succeeded", "{:?}", replay.attempts);
     assert!(!replay.full_coverage);
     assert_eq!(replay.task_replays.len(), 3);
+    let captured = |run: &RunReceipt| f.store.root().join(run.id.to_string()).join("source");
+    assert!(captured(&fresh).is_dir());
+    assert!(!captured(&replay).exists());
     assert!(
         replay
             .task_replays
@@ -335,6 +338,7 @@ deterministic_host_cache=true
     assert_eq!(partial.state, "succeeded", "{:?}", partial.attempts);
     assert!(!partial.full_coverage);
     assert_eq!(partial.task_replays.len(), 1);
+    assert!(captured(&partial).is_dir());
     assert_eq!(partial.task_replays[0].task, "beta");
     assert_eq!(partial.task_replays[0].producer, fresh.id);
     let joined = f
