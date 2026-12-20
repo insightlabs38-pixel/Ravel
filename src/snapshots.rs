@@ -1236,7 +1236,7 @@ fn portable_manifest<'a>(
     }
 }
 
-fn resolve_snapshot(c: &Connection, value: &SnapshotSelector) -> io::Result<Snapshot> {
+pub(crate) fn resolve_snapshot(c: &Connection, value: &SnapshotSelector) -> io::Result<Snapshot> {
     let id = snapshot_selection_id(c, value)?;
     read_snapshot(c, id)?.ok_or_else(|| missing("Project Snapshot does not exist"))
 }

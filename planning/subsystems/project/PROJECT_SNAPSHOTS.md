@@ -48,3 +48,32 @@ single Project proposal transaction may leave detached native objects, but
 does not create a half-composed proposal or publish a member branch. Replay
 is bounded and never runs source commands. Current scope is 64 selected
 components over a bounded first-parent Project ancestry.
+
+## Rehearse an ordered Change Set queue
+
+`project change-set queue-plan --base EXACT --set APP_EDIT --set LIB_EDIT`
+computes exact ordered prefixes of distinct draft or prepared Change Sets
+sharing one published base. The queue keeps your order and shows a warning
+when a component dependency has another update later in the queue.
+Disjoint pins combine; a later descendant can extend an earlier Commit.
+Different diverged Commits are not silently merged, even if their trees
+happen to be equivalent. A conflict blocks its own and all later prefixes.
+
+Use `--expect PLAN_ID --through N --into NEW_DIR` with the same base and
+ordered selections to materialize a passing structural prefix. This is an
+independent plain directory, not a prepared proposal, a CI result, or a
+publication. No queue operation moves a Project or component ref.
+
+[Zuul project gating](https://zuulci.org/docs/zuul/latest/gating.html) and
+[GitHub merge queues](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/configuring-pull-request-merges/managing-a-merge-queue)
+illustrate why ordered combined candidates matter. Ravel’s native tool
+inspects component-pin prefixes and refuses ambiguous history rather than
+claiming automated merge authority.
+
+On the supported execution platforms, `project change-set queue-test` accepts
+the same base, ordered sets, expected plan ID and prefix, plus an explicitly
+trusted provider, pipeline component/path and fresh `--evidence` directory.
+It keeps the actual Run and outputs in that independent ledger. For example,
+an early application update can fail against the old required library even
+though the combined prefix passes. Neither trial is protected qualification,
+even when it succeeds, and neither can advance the published target.

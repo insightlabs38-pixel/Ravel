@@ -94,6 +94,8 @@ on:
       - 'tests/pipeline.rs'
       - 'src/change_sets/restack.rs'
       - 'tests/change_set.rs'
+      - 'src/change_sets/queue.rs'
+      - 'tests/change_queue.rs'
   workflow_dispatch:
 permissions:
   contents: read

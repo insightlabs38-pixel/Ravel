@@ -13,6 +13,8 @@ on:
       - 'tests/project_bisect_composition.rs'
       - 'src/project_watch.rs'
       - 'src/project_session.rs'
+      - 'src/change_sets/queue.rs'
+      - 'tests/change_queue.rs'
       - 'src/oci_cache.rs'
       - 'src/project_projection.rs'
       - 'src/materialize.rs'
@@ -58,6 +60,7 @@ jobs:
       - run: cargo +1.85.1 test --locked --features signing --test oci_runtime -- --ignored
       - run: cargo +1.85.1 test --locked --test project_bisect_composition -- --ignored
       - run: cargo +1.85.1 test --locked --test project_proposal_preview -- --ignored
+      - run: cargo +1.85.1 test --locked --test change_queue -- --ignored
       - run: docker compose version
       - run: cargo +1.85.1 test --locked --test dev_environment -- --ignored
       - run: >-

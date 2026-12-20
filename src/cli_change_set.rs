@@ -32,6 +32,43 @@ pub(super) enum ChangeSetCommand {
         #[arg(long, default_value_t = 20)]
         limit: usize,
     },
+    /// Inspect exact ordered Change Set prefixes and cross-component dependencies.
+    QueuePlan {
+        #[arg(long, default_value = "main")]
+        base: SnapshotSelector,
+        /// Change Set names in the intended order; repeat for every item.
+        #[arg(long = "set", required = true)]
+        sets: Vec<String>,
+        /// Rehearse one compatible prefix in a fresh plain directory.
+        #[arg(long, requires_all = ["through", "expect"])]
+        into: Option<std::path::PathBuf>,
+        #[arg(long, requires = "into")]
+        through: Option<usize>,
+        #[arg(long, requires = "into")]
+        expect: Option<ravel::object::ObjectId>,
+    },
+    /// Execute one exact queue prefix in an independent, non-authoritative ledger.
+    #[cfg(unix)]
+    QueueTest {
+        #[arg(long, default_value = "main")]
+        base: SnapshotSelector,
+        #[arg(long = "set", required = true)]
+        sets: Vec<String>,
+        #[arg(long)]
+        through: usize,
+        #[arg(long)]
+        expect: ravel::object::ObjectId,
+        #[arg(long)]
+        pipeline: RepoPath,
+        #[arg(long)]
+        component: String,
+        #[arg(long, conflicts_with = "docker", required_unless_present = "docker")]
+        trusted_host: bool,
+        #[arg(long)]
+        docker: bool,
+        #[arg(long)]
+        evidence: std::path::PathBuf,
+    },
     /// Validate structure, source pins and object closure; does not run CI.
     Validate {
         change_set: String,
@@ -133,6 +170,88 @@ pub(super) fn run(
     out: &mut impl Write,
 ) -> io::Result<()> {
     match command {
+        #[cfg(unix)]
+        ChangeSetCommand::QueueTest {
+            base,
+            sets,
+            through,
+            expect,
+            pipeline,
+            component,
+            trusted_host: _,
+            docker,
+            evidence,
+        } => {
+            let trial = p.test_change_queue(ravel::change_sets::QueueProbe {
+                base,
+                sets,
+                ordinal: *through,
+                expected: *expect,
+                pipeline,
+                component,
+                docker: *docker,
+                evidence,
+            })?;
+            if cli.json {
+                writeln!(out, "{}", json!({"schema":1,"queue_trial":trial}))?;
+            } else {
+                writeln!(
+                    out,
+                    "Queue prefix {}: {} (Run {}, not publication evidence).",
+                    trial.ordinal, trial.run.state, trial.run.id
+                )?;
+            }
+            if trial.run.state == "succeeded" {
+                Ok(())
+            } else {
+                Err(io::Error::other(format!(
+                    "queue prefix Run {} {}",
+                    trial.run.id, trial.run.state
+                )))
+            }
+        }
+        ChangeSetCommand::QueuePlan {
+            base,
+            sets,
+            into,
+            through,
+            expect,
+        } => {
+            let plan = if let Some(into) = into {
+                p.materialize_change_queue(
+                    base,
+                    sets,
+                    through.ok_or_else(|| invalid("choose an exact prefix"))?,
+                    expect.ok_or_else(|| invalid("provide the exact plan identity"))?,
+                    into,
+                )?
+            } else {
+                p.plan_change_queue(base, sets)?
+            };
+            if cli.json {
+                writeln!(out, "{}", json!({"schema":1,"queue":plan}))
+            } else {
+                writeln!(out, "Queue {} from {}", plan.id, plan.base)?;
+                for row in plan.prefixes {
+                    writeln!(out, "  {}: {} ({})", row.ordinal, row.name, row.status)?;
+                    for dep in row.later_dependencies {
+                        writeln!(
+                            out,
+                            "    {} has a later dependency update in {}",
+                            dep.component, dep.later_component
+                        )?;
+                    }
+                    for conflict in row.conflicts {
+                        writeln!(
+                            out,
+                            "    {}: conflicting exact commits {} and {}",
+                            conflict.component, conflict.earlier_commit, conflict.later_commit
+                        )?;
+                    }
+                }
+                Ok(())
+            }
+        }
         ChangeSetCommand::Create {
             name,
             description,
