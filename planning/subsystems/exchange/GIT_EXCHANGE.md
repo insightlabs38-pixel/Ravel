@@ -425,3 +425,23 @@ donor, with the parent's Git source offline. It decoded 53,843 donor
 bytes from the historical Commit and current tree, not the donor's complete
 history. [Receipt](../../research/exchange/GIT_BOUND_TREE_HOLDOUT.json)
 and [reproducer](../../../scripts/git-bound-tree-holdout.sh).
+
+### Explicit Git reftable import
+
+Use `git import SOURCE --reftable --into NATIVE` for an ordinary local
+Git repository that stores refs in reftable. The trusted Git executable
+reads the authoritative refs; Gitoxide still reads and validates objects.
+The source stays in reftable format. Ravel checks both the capture and the
+pre-publication reread and does not fetch, read Git configuration
+includes, rewrite refs, or import reflogs. The usual detached-HEAD
+`--branch`, signed-history and object-budget options remain available.
+The default adapter still does not execute Git to read refs.
+
+The [QOI holdout](../../research/exchange/GIT_REFTABLE_QOI.json) preserved
+379 Commits, two heads, one tag, and all source table bytes with Git 2.56.1.
+After the sender was moved aside, independent Git matched the exported
+refs and passed strict fsck. To reproduce, fetch the pinned Commit into a
+bare SHA-1 reftable in `refs/heads/main`; set `holdout-older` at
+`main~50` and the tag `holdout-pin` at `main`.
+[Reproducer](../../../scripts/reftable-git-holdout.py) and
+[Git reftable format](https://git-scm.com/docs/reftable).

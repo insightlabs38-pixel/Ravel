@@ -31,7 +31,7 @@ impl Drop for GitBody {
     }
 }
 
-fn absolute_git_executable() -> io::Result<PathBuf> {
+pub(super) fn absolute_git_executable() -> io::Result<PathBuf> {
     let path = std::env::var_os("PATH")
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "local Git is not on PATH"))?;
     let name = if cfg!(windows) { "git.exe" } else { "git" };
@@ -53,22 +53,17 @@ fn absolute_git_executable() -> io::Result<PathBuf> {
     }
     Err(io::Error::new(
         io::ErrorKind::NotFound,
-        "large Git Blob streaming requires an executable on an absolute PATH entry",
+        "trusted local Git requires an executable on an absolute PATH entry",
     ))
 }
 
-pub(super) fn import_blob(
-    source: &gix::Repository,
-    pool: &mut crate::pool::RecordPopulation<'_>,
-    id: GitId,
-    length: u64,
-) -> io::Result<ObjectId> {
+pub(super) fn local_git(executable: &Path, directory: &Path) -> Command {
     // Set the validated directory using the OS, not a Git path argument.
     // Windows canonical paths can be verbatim ("\\?\…"), which the Git
     // for Windows command line and its Unix path conversions need not accept.
     // Resolve the absolute executable first: never discover git in the donor.
-    let mut command = Command::new(absolute_git_executable()?);
-    command.current_dir(source.git_dir()).env_clear();
+    let mut command = Command::new(executable);
+    command.current_dir(directory).env_clear();
     for name in ["PATH", "SYSTEMROOT", "WINDIR"] {
         if let Some(value) = std::env::var_os(name) {
             command.env(name, value);
@@ -81,9 +76,22 @@ pub(super) fn import_blob(
             if cfg!(windows) { "NUL" } else { "/dev/null" },
         )
         .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_ALLOW_PROTOCOL", "")
+        .env("GIT_OPTIONAL_LOCKS", "0")
         .env("GIT_TERMINAL_PROMPT", "0")
         .arg("--no-replace-objects")
-        .arg("--git-dir=.")
+        .arg("--git-dir=.");
+    command
+}
+
+pub(super) fn import_blob(
+    source: &gix::Repository,
+    pool: &mut crate::pool::RecordPopulation<'_>,
+    id: GitId,
+    length: u64,
+) -> io::Result<ObjectId> {
+    let mut command = local_git(&absolute_git_executable()?, source.git_dir());
+    command
         .args(["cat-file", "blob"])
         .arg(id.to_string())
         .stdin(Stdio::null())

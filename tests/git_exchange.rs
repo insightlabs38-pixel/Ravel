@@ -2344,3 +2344,139 @@ fn git_signed_release_tags_roundtrip_and_verify_independently_after_native_backu
         fs::remove_file(&archive).unwrap();
     }
 }
+
+#[test]
+fn reftable_import_uses_exact_local_refs_without_rewriting_the_git_store() {
+    if !external_git() {
+        return;
+    }
+    let d = tempfile::tempdir().unwrap();
+    let home = d.path();
+    for algorithm in ["sha1", "sha256"] {
+        let source = home.join(format!("table-{algorithm}"));
+        fs::create_dir(&source).unwrap();
+        let initialized = Command::new("git")
+            .current_dir(&source)
+            .args([
+                "init",
+                "--ref-format=reftable",
+                &format!("--object-format={algorithm}"),
+                "--initial-branch=trunk",
+                "-q",
+            ])
+            .output()
+            .unwrap();
+        if !initialized.status.success()
+            && String::from_utf8_lossy(&initialized.stderr).contains("unknown option")
+        {
+            eprintln!("Installed Git does not provide native reftable authoring");
+            return;
+        }
+        assert!(
+            initialized.status.success(),
+            "{}",
+            String::from_utf8_lossy(&initialized.stderr)
+        );
+        fs::write(source.join("tracked"), b"first branch\n").unwrap();
+        git(&source, &["add", "tracked"]);
+        git(&source, &["commit", "-m", "trunk pinned"]);
+        git(&source, &["tag", "-a", "-m", "tag annotation", "release"]);
+        git(&source, &["branch", "other"]);
+        git(&source, &["switch", "other"]);
+        fs::write(source.join("tracked"), b"independent branch\n").unwrap();
+        git(&source, &["commit", "-am", "other pinned"]);
+        git(&source, &["switch", "trunk"]);
+        let refs = git(&source, &["show-ref", "--heads", "--tags"]);
+        let other = git(&source, &["rev-parse", "other"]);
+        let before = fs::read(source.join(".git/reftable/tables.list")).unwrap();
+        let ordinary = home.join(format!("strict-{algorithm}"));
+        let assert_denied = |target: &Path, flags: &[&str]| {
+            let result = Command::new(env!("CARGO_BIN_EXE_ravel"))
+                .args(["git", "import"])
+                .arg(&source)
+                .arg("--into")
+                .arg(target)
+                .args(flags)
+                .output()
+                .unwrap();
+            assert!(!result.status.success() && !target.join(".ravel/READY").exists());
+            String::from_utf8_lossy(&result.stderr).into_owned()
+        };
+        assert!(assert_denied(&ordinary, &["--branch", "trunk"]).contains("reftable"));
+        let imported = home.join(format!("imported-{algorithm}"));
+        let input = [
+            "git",
+            "import",
+            source.to_str().unwrap(),
+            "--reftable",
+            "--into",
+            imported.to_str().unwrap(),
+        ];
+        let report = cli(home, &[input.as_slice(), &["--checkout"]].concat());
+        assert_eq!(report["import"]["head"], "trunk");
+        assert_eq!(report["import"]["branches"], 2);
+        assert_eq!(report["import"]["tags"], 1);
+        assert_eq!(
+            fs::read(imported.join("tracked")).unwrap(),
+            b"first branch\n"
+        );
+        assert_eq!(
+            fs::read(source.join(".git/reftable/tables.list")).unwrap(),
+            before
+        );
+        assert_eq!(git(&source, &["show-ref", "--heads", "--tags"]), refs);
+
+        git(&source, &["checkout", "--detach", "trunk"]);
+        let detached = home.join(format!("detached-{algorithm}"));
+        assert_denied(&detached, &["--reftable"]);
+        let exact = home.join(format!("selected-{algorithm}"));
+        let selected = cli(
+            home,
+            &[
+                "git",
+                "import",
+                source.to_str().unwrap(),
+                "--reftable",
+                "--branch",
+                "other",
+                "--into",
+                exact.to_str().unwrap(),
+            ],
+        );
+        assert_eq!(selected["import"]["head"], "other");
+        assert_eq!(selected["import"]["excluded_local_refs"], 2);
+        assert!(cli(&exact, &["git", "map", &other])["native"].is_string());
+
+        git(
+            &source,
+            &["symbolic-ref", "refs/heads/alias", "refs/heads/trunk"],
+        );
+        assert!(
+            assert_denied(&detached, &["--reftable", "--branch", "trunk"]).contains("symbolic")
+        );
+        let config = source.join(".git/config");
+        let mut text = fs::read_to_string(&config).unwrap();
+        text.push_str("\n[include]\n path = unused-private-config\n");
+        fs::write(&config, text).unwrap();
+        assert!(
+            assert_denied(&detached, &["--reftable", "--branch", "trunk"]).contains("includes")
+        );
+
+        fs::rename(&source, home.join(format!("offline-{algorithm}"))).unwrap();
+        let exported = home.join(format!("returned-{algorithm}"));
+        cli(&imported, &["verify", "--deep"]);
+        cli(
+            &imported,
+            &[
+                "git",
+                "export",
+                "--algorithm",
+                algorithm,
+                "--into",
+                exported.to_str().unwrap(),
+            ],
+        );
+        assert_eq!(git(&exported, &["show-ref", "--heads", "--tags"]), refs);
+        git(&exported, &["fsck", "--strict"]);
+    }
+}

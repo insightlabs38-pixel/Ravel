@@ -289,8 +289,10 @@ mod gitlinks;
 pub use gitlinks::{GitlinkPin, gitlink_pins, import_preserving_gitlinks};
 pub(crate) use gitlinks::{read_gitlink, translate_bound_tree, verify_gitlink_blob};
 mod linked;
+mod reftable;
 mod shallow;
 pub use linked::import_linked_worktree;
+pub use reftable::import_reftable;
 pub use shallow::import_shallow_from_donor;
 
 fn select_refs(
@@ -575,18 +577,22 @@ fn open_local(path: &Path) -> io::Result<gix::Repository> {
     open_local_for(path, false)
 }
 
-fn open_local_for(path: &Path, shallow_refs: bool) -> io::Result<gix::Repository> {
+fn git_directory(path: &Path) -> io::Result<PathBuf> {
     if !fs::symlink_metadata(path)?.is_dir() {
         return Err(invalid("Git source must be an ordinary local directory"));
     }
     let absolute = fs::canonicalize(path)?;
     let dot = absolute.join(".git");
-    let gitdir = match fs::symlink_metadata(&dot) {
-        Ok(m) if m.is_dir() => dot,
-        Ok(_) => return Err(invalid("linked worktrees and Git files are unsupported")),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => absolute,
-        Err(e) => return Err(e),
-    };
+    match fs::symlink_metadata(&dot) {
+        Ok(m) if m.is_dir() => Ok(dot),
+        Ok(_) => Err(invalid("linked worktrees and Git files are unsupported")),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(absolute),
+        Err(e) => Err(e),
+    }
+}
+
+fn open_local_for(path: &Path, shallow_refs: bool) -> io::Result<gix::Repository> {
+    let gitdir = git_directory(path)?;
     for name in [
         EXPORT_INCOMPLETE,
         "commondir",
@@ -712,6 +718,12 @@ fn read_source_refs_for(
     repo: &gix::Repository,
     selected: Option<&BranchName>,
 ) -> io::Result<SourceRefs> {
+    if reftable::uses_reftable(repo) {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "read Git reftable refs with explicit git import --reftable",
+        ));
+    }
     let head = if let Some(branch) = selected {
         // A selected local branch is the authoritative root even if the
         // source is currently detached at a different Git Commit.

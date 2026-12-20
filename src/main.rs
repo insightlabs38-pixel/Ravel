@@ -380,7 +380,7 @@ enum GitCommand {
         #[arg(long)]
         branch: Option<ravel::refs::BranchName>,
         /// Import the exact complete Git Commit ID as native main, independent of source refs.
-        #[arg(long, conflicts_with_all = ["branch", "linked_common", "complete_donor"])]
+        #[arg(long, conflicts_with_all = ["branch", "linked_common", "complete_donor", "reftable"])]
         from_commit: Option<String>,
         /// Also materialize the imported active branch before publishing the new repository.
         #[arg(long)]
@@ -394,6 +394,9 @@ enum GitCommand {
         /// Complete offline Git object store for reconstructing a shallow branch.
         #[arg(long, conflicts_with = "linked_common")]
         complete_donor: Option<PathBuf>,
+        /// Read an approved local Git reftable with the trusted Git executable.
+        #[arg(long, conflicts_with_all = ["linked_common", "complete_donor"])]
+        reftable: bool,
         /// Stream oversized Blobs through trusted local Git, up to this total byte budget.
         #[arg(long)]
         large_blob_budget: Option<u64>,
@@ -1640,6 +1643,7 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
             preserve_signed,
             linked_common,
             complete_donor,
+            reftable,
             large_blob_budget,
             preserve_gitlinks,
             from_commit,
@@ -1652,6 +1656,8 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
             };
             let report = if let Some(pin) = from_commit {
                 git_exchange::import_exact_commit(source, into, pin, options)?
+            } else if *reftable {
+                git_exchange::import_reftable(source, into, branch.as_ref(), options)?
             } else if let Some(common) = linked_common {
                 git_exchange::import_linked_worktree(
                     source,
