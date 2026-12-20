@@ -26,16 +26,46 @@ pub struct HistoryQuery<'a> {
     pub limit: usize,
 }
 
+/// First-parent window: the next exact Commit is independent of ref movement.
+pub struct HistoryPage {
+    pub anchor: Option<ObjectId>,
+    pub examined: usize,
+    pub next_anchor: Option<ObjectId>,
+    pub rows: Vec<(ObjectId, Commit)>,
+}
+
 impl Repository {
     pub fn history(&self, query: HistoryQuery<'_>) -> io::Result<Vec<(ObjectId, Commit)>> {
+        let start = self.resolve_history_start(query.start)?;
+        self.walk_history(start, query.path, query.all_parents, query.limit)
+    }
+
+    /// Bound examined first-parent Commits independently of matching rows.
+    /// An empty filtered window can still return a continuation.
+    pub fn history_page(
+        &self,
+        query: HistoryQuery<'_>,
+        scan_limit: usize,
+    ) -> io::Result<HistoryPage> {
+        if query.all_parents || query.limit == 0 || !(1..WALK_NODES).contains(&scan_limit) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "history pages require first-parent mode and positive page limits below 100000",
+            ));
+        }
+        let start = self.resolve_history_start(query.start)?;
+        self.walk_history_window::<true>(start, query.path, false, query.limit, Some(scan_limit))
+    }
+
+    fn resolve_history_start(&self, start: Option<&Revision>) -> io::Result<Option<ObjectId>> {
         let mut db = database(&self.info().root.join(".ravel"), false)?;
         let tx = db.transaction().map_err(sql_error)?;
-        let start = match query.start {
+        let start = match start {
             Some(revision) => Some(resolve(self, &tx, revision)?),
             None => read_branch(&tx, &active_branch(&tx)?)?,
         };
         tx.commit().map_err(sql_error)?;
-        self.walk_history(start, query.path, query.all_parents, query.limit)
+        Ok(start)
     }
 
     pub(crate) fn walk_history(
@@ -55,6 +85,19 @@ impl Repository {
         all_parents: bool,
         limit: usize,
     ) -> io::Result<Vec<(ObjectId, Commit)>> {
+        Ok(self
+            .walk_history_window::<PREFETCH>(start, path, all_parents, limit, None)?
+            .rows)
+    }
+
+    fn walk_history_window<const PREFETCH: bool>(
+        &self,
+        start: Option<ObjectId>,
+        path: Option<&RepoPath>,
+        all_parents: bool,
+        limit: usize,
+        scan_limit: Option<usize>,
+    ) -> io::Result<HistoryPage> {
         if limit > 10_000 {
             return Err(limit_exceeded("log limit cannot exceed 10000"));
         }
@@ -66,10 +109,12 @@ impl Repository {
         let mut prefetched = None;
         let mut edges = 0;
         let mut output = 0;
-        while history.len() < limit {
+        let mut examined = 0;
+        while history.len() < limit && scan_limit.is_none_or(|limit| examined < limit) {
             let Some(id) = pending.pop() else {
                 break;
             };
+            examined += 1;
             let commit = match prefetched.take() {
                 Some((cached, commit)) if cached == id => commit,
                 _ => load_commit(self, id)?,
@@ -149,7 +194,12 @@ impl Repository {
                 history.push((id, commit));
             }
         }
-        Ok(history)
+        Ok(HistoryPage {
+            anchor: start,
+            examined,
+            next_anchor: pending.last().copied(),
+            rows: history,
+        })
     }
 
     /// Return every maximal shared ancestor. Multiple bases are not silently

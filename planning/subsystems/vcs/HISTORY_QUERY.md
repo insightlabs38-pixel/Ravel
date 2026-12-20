@@ -43,3 +43,19 @@ uses 291 real Git-derived commits and two scoped native captures. Both
 branch and dirty working bytes stayed unchanged. Run
 `python3 scripts/managed-history-query-holdout.py RAVEL RIPGREP_BARE SCRATCH`
 with the pinned `compat-holdout` fixture.
+
+## Resumable first-parent path history
+
+`ravel --json log --path src/lib.rs --scan-budget 100 --limit 20` returns
+at most 20 matching rows while examining at most 100 first-parent
+Commits. Reuse `page.next_anchor` as `--from FULL_ID` with the same path
+to continue. An empty page can still have a continuation; a null
+continuation means the root was reached. The immutable anchor does not
+follow later changes to a branch. Omitting `--scan-budget` leaves ordinary
+log output and all-parent options unchanged.
+
+The [Ravel and QOI checks](../../research/vcs/HISTORY_FIRST_PARENT_PAGES.jsonl)
+reconstructed the same rows as unpaged native history and independent
+[Git first-parent log](https://git-scm.com/docs/git-log). The sparse Ravel
+path included 17 empty pages. Reproduce with
+`scripts/history-page-holdout.py RAVEL GIT_REPO REVISION PATH SCRATCH`.

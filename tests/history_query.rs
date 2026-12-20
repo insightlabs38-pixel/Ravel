@@ -224,3 +224,91 @@ fn query_projects_exact_managed_revisions_into_ordinary_commit_sets() {
     assert_eq!(value["query"]["total"], 1);
     assert_eq!(value["query"]["commits"][0]["id"], base.to_string());
 }
+
+#[test]
+fn first_parent_history_resumes_across_empty_pages_without_following_a_moving_branch() {
+    let t = tempfile::tempdir().unwrap();
+    let repo = Repository::initialize(t.path()).unwrap();
+    let oldest = record(&repo, &[("tracked", b"original")], b"birth");
+    let gap_start = record(&repo, &[("doc", b"start")], b"ignored 1");
+    let gap_end = record(&repo, &[("doc", b"finish")], b"ignored 2");
+    let top = record(&repo, &[("tracked", b"current")], b"chosen tip");
+    let cli = |args: &[&str]| {
+        let result = Command::new(env!("CARGO_BIN_EXE_ravel"))
+            .arg("--at")
+            .arg(t.path())
+            .args(["--json", "log"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        serde_json::from_slice::<serde_json::Value>(&result.stdout).unwrap()
+    };
+    let page = |from: &str, scan: &str| {
+        cli(&[
+            "--path",
+            "tracked",
+            "--limit",
+            "20",
+            "--scan-budget",
+            scan,
+            "--from",
+            from,
+        ])
+    };
+    let baseline = cli(&["--path", "tracked", "--from", &top.to_string()]);
+    assert!(baseline.get("page").is_none());
+    let first = page("@", "1");
+    assert_eq!(first["page"]["anchor"], top.to_string());
+    assert_eq!(first["page"]["examined"], 1);
+    assert_eq!(first["page"]["next_anchor"], gap_end.to_string());
+    let moved = record(&repo, &[("tracked", b"new")], b"concurrent branch move");
+    assert_ne!(moved, top);
+    let second = page(first["page"]["next_anchor"].as_str().unwrap(), "2");
+    assert_eq!(second["page"]["examined"], 2);
+    assert!(second["commits"].as_array().unwrap().is_empty());
+    assert_eq!(second["page"]["next_anchor"], oldest.to_string());
+    let third = page(second["page"]["next_anchor"].as_str().unwrap(), "10");
+    assert_eq!(third["page"]["examined"], 1);
+    assert!(third["page"]["next_anchor"].is_null());
+    assert_eq!(
+        first["commits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .chain(third["commits"].as_array().unwrap())
+            .cloned()
+            .collect::<Vec<_>>(),
+        *baseline["commits"].as_array().unwrap()
+    );
+    let limited = cli(&[
+        "--scan-budget",
+        "10",
+        "--limit",
+        "1",
+        "--from",
+        &gap_end.to_string(),
+    ]);
+    assert_eq!(limited["page"]["examined"], 1);
+    assert_eq!(limited["page"]["next_anchor"], gap_start.to_string());
+    for args in [
+        vec!["--scan-budget", "0"],
+        vec!["--scan-budget", "1", "--all-parents"],
+    ] {
+        assert!(
+            !Command::new(env!("CARGO_BIN_EXE_ravel"))
+                .arg("--at")
+                .arg(t.path())
+                .args(["log"])
+                .args(args)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+    }
+}

@@ -1,0 +1,2 @@
+{"empty_pages": 17, "first_parent_commits": 597, "matched_commits": 35, "native_unpaged_and_git_exact": true, "pages": 32, "path": "src/git_exchange.rs", "row_budget": 8, "scan_budget": 19, "tip": "566b71e04048276e7ce87585a100bfcaa4a74cedc05d2a8f38a15f9cc11387a6"}
+{"empty_pages": 1, "first_parent_commits": 207, "matched_commits": 44, "native_unpaged_and_git_exact": true, "pages": 13, "path": "qoi.h", "row_budget": 8, "scan_budget": 19, "tip": "97bacc86a9c4abf5a2d452102dc26546c4c670b9"}

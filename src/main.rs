@@ -248,6 +248,9 @@ enum LocalCommand {
         path: Option<ravel::path::RepoPath>,
         #[arg(long)]
         all_parents: bool,
+        /// Page first-parent history after inspecting this many commits, even if no rows match.
+        #[arg(long, conflicts_with = "all_parents")]
+        scan_budget: Option<usize>,
     },
     /// Write verified immutable revision files into a new directory.
     Materialize {
@@ -773,6 +776,7 @@ fn main() -> ExitCode {
             from,
             path,
             all_parents,
+            scan_budget,
         }) => log(
             &cli,
             ravel::graph::HistoryQuery {
@@ -781,6 +785,7 @@ fn main() -> ExitCode {
                 all_parents: *all_parents,
                 limit: *limit,
             },
+            *scan_budget,
         ),
         Command::Exchange(ExchangeCommand::MergeBase { left, right }) => {
             merge_base(&cli, left, right)
@@ -2712,9 +2717,21 @@ fn merge_base(
     }
 }
 
-fn log(cli: &Cli, query: ravel::graph::HistoryQuery<'_>) -> io::Result<()> {
+fn log(
+    cli: &Cli,
+    query: ravel::graph::HistoryQuery<'_>,
+    scan_budget: Option<usize>,
+) -> io::Result<()> {
     let repo = repository_at(cli)?;
-    let history = repo.history(query)?;
+    let (history, page) = if let Some(scan_budget) = scan_budget {
+        let page = repo.history_page(query, scan_budget)?;
+        (
+            page.rows,
+            Some((page.anchor, page.examined, page.next_anchor)),
+        )
+    } else {
+        (repo.history(query)?, None)
+    };
     let mut out = io::stdout().lock();
     if cli.json {
         let records: Vec<_> = history.iter().map(|(id, c)| {
@@ -2725,12 +2742,20 @@ fn log(cli: &Cli, query: ravel::graph::HistoryQuery<'_>) -> io::Result<()> {
             }
             row
         }).collect();
-        writeln!(out, "{}", json!({"schema":1,"commits":records}))
+        let mut response = json!({"schema":1,"commits":records});
+        if let Some((anchor, examined, next)) = page {
+            response["page"] = json!({"anchor":anchor.map(|id| id.to_string()),
+                "examined":examined,"next_anchor":next.map(|id| id.to_string())});
+        }
+        writeln!(out, "{response}")
     } else {
         for (id, entry) in history {
             let text = entry.display_message();
             let first = text.lines().next().unwrap_or_default();
             writeln!(out, "{id}  {}", first.escape_debug())?;
+        }
+        if let Some((_, _, Some(next))) = page {
+            writeln!(out, "Continue with --from {next} and the same path filter.")?;
         }
         Ok(())
     }
