@@ -2563,10 +2563,25 @@ fn actual_s3_wide_artifact_has_independent_push_fetch_and_projection_budgets() {
     assert_eq!(fs::read_dir(selected).unwrap().count(), 1);
     assert_eq!(
         remote
-            .fetch_artifact_with_budget(id, &dest, Some(total))
+            .fetch_artifact_resuming(id, &dest, &[], Some(total), &temp.path().join("resume"))
+            .map(|(projection, stats)| {
+                assert_eq!(stats.fetched_bytes, size);
+                projection.artifact
+            })
             .unwrap(),
         artifact
     );
+    let (_, retry) = remote
+        .fetch_artifact_resuming(
+            id,
+            &temp.path().join("resumed-only"),
+            &["part17.bin".parse().unwrap()],
+            None,
+            &temp.path().join("resume"),
+        )
+        .unwrap();
+    assert_eq!(retry.reused_bytes, size);
+    assert_eq!(retry.fetched_bytes, 0);
     for row in names {
         let mut file = fs::File::open(dest.join(row)).unwrap();
         assert_eq!(file.metadata().unwrap().len(), size);

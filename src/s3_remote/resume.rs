@@ -17,6 +17,7 @@ use std::{
 
 const OWNER: &str = "project-resume.json";
 const REPOSITORY_OWNER: &str = "repository-resume.json";
+const OUTPUT_OWNER: &str = "immutable-output-resume.json";
 const LEASE: &str = "resume.lock";
 const PART_PREFIX: &str = "part-";
 const TEMP_PREFIX: &str = "pending-";
@@ -71,6 +72,32 @@ impl RepositoryResumePin {
     }
 }
 
+#[derive(Clone, Copy, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum ImmutableOutputKind {
+    Artifact,
+    Release,
+}
+
+#[derive(Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ImmutableOutputPin {
+    schema: u8,
+    remote: Uuid,
+    kind: ImmutableOutputKind,
+    content: String,
+}
+impl ImmutableOutputPin {
+    pub(super) fn new(remote: Uuid, kind: ImmutableOutputKind, content: ObjectId) -> Self {
+        Self {
+            schema: 1,
+            remote,
+            kind,
+            content: content.to_string(),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, Serialize)]
 pub struct ResumePartStats {
     pub fetched_parts: u64,
@@ -118,6 +145,15 @@ impl PartStage {
             REPOSITORY_OWNER,
             pin,
             "different exact repository ref or generation",
+        )
+    }
+
+    pub(super) fn open_immutable_output(path: &Path, pin: &ImmutableOutputPin) -> io::Result<Self> {
+        Self::open_pinned(
+            path,
+            OUTPUT_OWNER,
+            pin,
+            "different remote or exact immutable output",
         )
     }
 
@@ -419,6 +455,48 @@ mod tests {
         snapshots::SnapshotSelector,
     };
     use std::{collections::BTreeMap, fs, process::Command};
+
+    #[test]
+    fn immutable_output_resume_is_owned_by_exact_remote_kind_and_content() {
+        let home = tempfile::tempdir().unwrap();
+        let at = home.path().join("resume");
+        let remote = Uuid::new_v4();
+        let data = b"exact staged bytes";
+        let id = blob_id(data);
+        let content = blob_id(b"one archive ID");
+        let pin = ImmutableOutputPin::new(remote, ImmutableOutputKind::Release, content);
+        {
+            let stage = PartStage::open_immutable_output(&at, &pin).unwrap();
+            assert_eq!(
+                stage.fetch(id, data.len(), || Ok(data.to_vec())).unwrap(),
+                data
+            );
+            assert_eq!(stage.stats().fetched_bytes, data.len() as u64);
+        }
+        let other = [
+            ImmutableOutputPin::new(remote, ImmutableOutputKind::Artifact, content),
+            ImmutableOutputPin::new(Uuid::new_v4(), ImmutableOutputKind::Release, content),
+            ImmutableOutputPin::new(
+                remote,
+                ImmutableOutputKind::Release,
+                blob_id(b"other archive"),
+            ),
+        ];
+        for wrong in &other {
+            assert!(PartStage::open_immutable_output(&at, wrong).is_err());
+        }
+        let stage = PartStage::open_immutable_output(&at, &pin).unwrap();
+        assert_eq!(
+            stage
+                .fetch(id, data.len(), || panic!(
+                    "exact part should already be retained"
+                ))
+                .unwrap(),
+            data
+        );
+        assert_eq!(stage.stats().fetched_bytes, 0);
+        assert_eq!(stage.stats().reused_bytes, data.len() as u64);
+    }
 
     fn remote() -> S3Remote {
         S3Remote {

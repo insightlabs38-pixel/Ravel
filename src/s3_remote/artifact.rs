@@ -2,6 +2,7 @@
 use super::{
     project_bank::PartWriter,
     repository_segments::{SegmentOwner, SegmentReader, decode_part_ids},
+    resume::{ImmutableOutputKind, ImmutableOutputPin, PartStage, require_independent_paths},
     *,
 };
 use crate::{
@@ -205,17 +206,29 @@ impl S3Remote {
         paths: &[RepoPath],
         budget: Option<u64>,
     ) -> io::Result<ArtifactProjection> {
-        let selected = paths
-            .iter()
-            .map(RepoPath::as_str)
-            .collect::<std::collections::BTreeSet<_>>();
-        if selected.is_empty() || selected.len() != paths.len() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "artifact selection requires distinct paths",
-            ));
-        }
+        let selected = selected_paths(paths)?;
         self.fetch_artifact_parts(id, into, Some(&selected), budget)
+    }
+
+    pub fn fetch_artifact_resuming(
+        &self,
+        id: ObjectId,
+        into: &Path,
+        paths: &[RepoPath],
+        budget: Option<u64>,
+        resume: &Path,
+    ) -> io::Result<(ArtifactProjection, ResumePartStats)> {
+        let selected = if paths.is_empty() {
+            None
+        } else {
+            Some(selected_paths(paths)?)
+        };
+        let (artifact, stats) =
+            self.fetch_artifact_checked(id, into, selected.as_ref(), budget, Some(resume))?;
+        Ok((
+            artifact,
+            stats.ok_or_else(|| invalid("missing verified artifact resume receipt"))?,
+        ))
     }
 
     fn fetch_artifact_parts(
@@ -225,6 +238,19 @@ impl S3Remote {
         selected: Option<&std::collections::BTreeSet<&str>>,
         budget: Option<u64>,
     ) -> io::Result<ArtifactProjection> {
+        Ok(self
+            .fetch_artifact_checked(id, into, selected, budget, None)?
+            .0)
+    }
+
+    fn fetch_artifact_checked(
+        &self,
+        id: ObjectId,
+        into: &Path,
+        selected: Option<&std::collections::BTreeSet<&str>>,
+        budget: Option<u64>,
+        resume: Option<&Path>,
+    ) -> io::Result<(ArtifactProjection, Option<ResumePartStats>)> {
         if !cfg!(any(target_os = "linux", target_os = "macos", windows)) {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
@@ -292,6 +318,15 @@ impl S3Remote {
         value.require_byte_budget(budget.unwrap_or(DEFAULT_ARTIFACT_BYTES))?;
         require_output_modes(&value)?;
         let selected = inventory(&value, value.id.parse().map_err(io::Error::other)?)?;
+        let cache = resume
+            .map(|at| {
+                require_independent_paths(into, at)?;
+                PartStage::open_immutable_output(
+                    at,
+                    &ImmutableOutputPin::new(self.id, ImmutableOutputKind::Artifact, id),
+                )
+            })
+            .transpose()?;
         let parent = into
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
@@ -307,19 +342,34 @@ impl S3Remote {
             if bytes == 0 {
                 pool.put_blob_expected(io::empty(), bytes, id)?;
             } else {
-                let reader = SegmentReader::new(self, parts, bytes, SegmentOwner::Artifact)?;
+                let reader = SegmentReader::new(self, parts, bytes, SegmentOwner::Artifact)?
+                    .with_resume(cache.as_ref());
                 pool.put_blob_expected(reader, bytes, id)?;
             }
         }
         let selected_logical_bytes = value.entries.iter().map(|e| e.bytes).sum();
         let artifact = materialize_from_pool(value, &pool, into, || {})?;
-        Ok(ArtifactProjection {
-            original_id: id.to_string(),
-            artifact,
-            selected_logical_bytes,
-            selected_unique_blob_bytes: selected.values().sum(),
-        })
+        Ok((
+            ArtifactProjection {
+                original_id: id.to_string(),
+                artifact,
+                selected_logical_bytes,
+                selected_unique_blob_bytes: selected.values().sum(),
+            },
+            cache.as_ref().map(PartStage::stats),
+        ))
     }
+}
+
+fn selected_paths(paths: &[RepoPath]) -> io::Result<std::collections::BTreeSet<&str>> {
+    let selected: std::collections::BTreeSet<_> = paths.iter().map(RepoPath::as_str).collect();
+    if selected.is_empty() || selected.len() != paths.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "artifact selection requires distinct paths",
+        ));
+    }
+    Ok(selected)
 }
 
 #[cfg(all(test, unix))]
@@ -439,6 +489,34 @@ mod tests {
         let absent = local.path().join("absent");
         assert!(remote.fetch_artifact(id, &absent).is_err());
         assert!(!absent.exists());
+        let stage = local.path().join("candidate-resume");
+        assert!(
+            remote
+                .fetch_artifact_resuming(id, &absent, &[], None, &stage)
+                .is_err()
+        );
+        assert!(!absent.exists());
+        assert_eq!(
+            fs::metadata(stage.join(format!("part-{}", blob_id(&body[..PART]))))
+                .unwrap()
+                .len(),
+            PART as u64
+        );
+        remote
+            .transport
+            .put(&late, body[PART..].to_vec(), PutMode::Overwrite)
+            .unwrap();
+        let (resumed, stats) = remote
+            .fetch_artifact_resuming(id, &absent, &[], None, &stage)
+            .unwrap();
+        assert_eq!(resumed.artifact, artifact);
+        assert_eq!(stats.reused_bytes, PART as u64);
+        assert_eq!(stats.fetched_bytes, 7);
+        fs::remove_dir_all(&absent).unwrap();
+        remote
+            .transport
+            .put(&late, vec![99; 7], PutMode::Overwrite)
+            .unwrap();
 
         let choice = local.path().join("selected");
         let projection = remote

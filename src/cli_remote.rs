@@ -602,6 +602,9 @@ enum S3Command {
         /// Explicit logical artifact admission before requesting any payload.
         #[arg(long)]
         artifact_budget: Option<u64>,
+        /// Keep independently verified parts in this private Unix directory.
+        #[arg(long)]
+        resume_dir: Option<PathBuf>,
     },
     /// Recover exact selected release outputs without downloading their source capsule.
     ReleaseFetchOutputs {
@@ -616,6 +619,9 @@ enum S3Command {
         /// Maximum logical bytes across the selected outputs.
         #[arg(long)]
         artifact_budget: Option<u64>,
+        /// Keep independently verified parts in this private Unix directory.
+        #[arg(long)]
+        resume_dir: Option<PathBuf>,
     },
     /// Upload one verified artifact by its complete content ID, not its Run.
     ArtifactPush {
@@ -637,6 +643,9 @@ enum S3Command {
         /// Maximum logical bytes across selected paths. Defaults to 512 MiB.
         #[arg(long)]
         artifact_budget: Option<u64>,
+        /// Keep independently verified parts in this private Unix directory.
+        #[arg(long)]
+        resume_dir: Option<PathBuf>,
     },
     #[command(flatten)]
     Project(S3ProjectCommand),
@@ -891,8 +900,15 @@ fn s3(cli: &crate::Cli, args: &S3Args) -> io::Result<serde_json::Value> {
             id,
             into,
             artifact_budget,
+            resume_dir,
         } => {
-            json!({"schema":1,"release_archive":remote.fetch_static_release_with_artifact_budget(*id,into,*artifact_budget)?})
+            if let Some(stage) = resume_dir {
+                let (receipt, stats) =
+                    remote.fetch_static_release_resuming(*id, into, *artifact_budget, stage)?;
+                json!({"schema":1,"release_archive":receipt,"resume_parts":stats})
+            } else {
+                json!({"schema":1,"release_archive":remote.fetch_static_release_with_artifact_budget(*id,into,*artifact_budget)?})
+            }
         }
         S3Command::ReleaseFetchOutputs {
             id,
@@ -900,8 +916,21 @@ fn s3(cli: &crate::Cli, args: &S3Args) -> io::Result<serde_json::Value> {
             into,
             paths,
             artifact_budget,
+            resume_dir,
         } => {
-            json!({"schema":1,"release_outputs":remote.fetch_release_outputs(*id,*artifact,paths,into,*artifact_budget)?})
+            if let Some(stage) = resume_dir {
+                let (receipt, stats) = remote.fetch_release_outputs_resuming(
+                    *id,
+                    *artifact,
+                    paths,
+                    into,
+                    *artifact_budget,
+                    stage,
+                )?;
+                json!({"schema":1,"release_outputs":receipt,"resume_parts":stats})
+            } else {
+                json!({"schema":1,"release_outputs":remote.fetch_release_outputs(*id,*artifact,paths,into,*artifact_budget)?})
+            }
         }
         S3Command::ArtifactPush {
             id,
@@ -917,8 +946,17 @@ fn s3(cli: &crate::Cli, args: &S3Args) -> io::Result<serde_json::Value> {
             into,
             paths,
             artifact_budget,
+            resume_dir,
         } => {
-            if paths.is_empty() {
+            if let Some(stage) = resume_dir {
+                let (projection, stats) =
+                    remote.fetch_artifact_resuming(*id, into, paths, *artifact_budget, stage)?;
+                if paths.is_empty() {
+                    json!({"schema":1,"artifact":projection.artifact,"resume_parts":stats})
+                } else {
+                    json!({"schema":1,"projection":projection,"resume_parts":stats})
+                }
+            } else if paths.is_empty() {
                 json!({"schema":1,"artifact":remote.fetch_artifact_with_budget(*id,into,*artifact_budget)?})
             } else {
                 json!({"schema":1,"projection":remote.fetch_artifact_paths_with_budget(*id,into,paths,*artifact_budget)?})

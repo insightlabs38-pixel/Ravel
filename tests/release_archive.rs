@@ -347,9 +347,11 @@ fn archive_fixture(use_s3: bool, wide: bool, body_bank: bool) {
                 .unwrap();
             let expected_bytes = fs::read(archive.join("REPRODUCTION.json")).unwrap();
             fs::remove_dir_all(&archive).unwrap();
-            let restored = remote
-                .fetch_static_release_with_artifact_budget(expected, &archive, budget)
+            let stage = d.path().join("retained-parts");
+            let (restored, received) = remote
+                .fetch_static_release_resuming(expected, &archive, budget, &stage)
                 .unwrap();
+            assert!(received.fetched_bytes > 0);
             assert_eq!(restored.id, expected.to_string());
             assert!(restored.body_bank);
             assert_eq!(
@@ -359,6 +361,14 @@ fn archive_fixture(use_s3: bool, wide: bool, body_bank: bool) {
             // The receiver no longer has the original Project or current Run.
             // Make the remote source part fail its ordinary content check.
             overwrite_fixture_part(&endpoint, &bucket, &prefix, &source_part);
+            let retained = d.path().join("recovered-with-cache");
+            let (recovered, retry) = remote
+                .fetch_static_release_resuming(expected, &retained, budget, &stage)
+                .unwrap();
+            assert_eq!(recovered.id, expected.to_string());
+            assert_eq!(retry.fetched_bytes, 0);
+            assert!(retry.reused_bytes >= recovered.source_bytes);
+            fs::remove_dir_all(retained).unwrap();
             let refusals = d.path().join("bad-remote");
             assert!(
                 remote
@@ -401,8 +411,10 @@ fn archive_fixture(use_s3: bool, wide: bool, body_bank: bool) {
                     &artifact.to_string(),
                     "--select",
                     "same.bin",
-                    "--into",
+                    "--resume-dir",
                 ])
+                .arg(&stage)
+                .arg("--into")
                 .arg(&selected)
                 .output()
                 .unwrap();
@@ -414,6 +426,8 @@ fn archive_fixture(use_s3: bool, wide: bool, body_bank: bool) {
             let proof: serde_json::Value = serde_json::from_slice(&request.stdout).unwrap();
             assert_eq!(proof["release_outputs"]["source_verified"], false);
             assert_eq!(proof["release_outputs"]["logical_bytes"], payload_size);
+            assert_eq!(proof["resume_parts"]["reused_bytes"], payload_size);
+            assert_eq!(proof["resume_parts"]["fetched_bytes"], 0);
             assert_eq!(
                 fs::read(selected.join("same.bin")).unwrap(),
                 *payload.as_ref().unwrap()

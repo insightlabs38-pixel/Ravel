@@ -557,3 +557,19 @@ descriptor and downloads only the exact requested file bodies. Repeat
 `--select` for more files. The receipt relates a new projection identity
 to the original content ID; it confers no Run or deployment authority.
 Unrelated payloads are not fetched or declared verified.
+
+### Resume immutable output downloads
+
+On Unix, `artifact-fetch`, `release-fetch`, and `release-fetch-outputs`
+accept `--resume-dir PRIVATE_DIRECTORY`. The directory binds to the
+exact remote, output kind, and immutable ID. It retains at most 512 MiB
+of verified parts. After interruption or failure, the receiver reads the
+descriptor again and independently rechecks any cached part used.
+Operation budgets still charge logical output, rather than only cache
+misses. A cache does not grant Run, source, or deployment authority.
+
+Complete release and selective output reads of the same exact archive
+can share verified bytes. On an isolated endpoint, a full restore
+replayed a retained verified source part after the corresponding remote
+part was damaged; a fresh full restore still failed. An independent
+selected recovery transferred zero body bytes from the warmed stage.

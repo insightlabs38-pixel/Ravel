@@ -2,6 +2,7 @@
 use super::{
     project_bank::PartWriter,
     repository_segments::{SegmentOwner, SegmentReader, decode_part_ids},
+    resume::{ImmutableOutputKind, ImmutableOutputPin, PartStage, require_independent_paths},
     *,
 };
 use crate::release_archive::{
@@ -10,7 +11,7 @@ use crate::release_archive::{
     verify_static_generation_archive_with_artifact_budget,
 };
 use cap_std::{ambient_authority, fs::Dir};
-use std::{collections::BTreeSet, io::Write};
+use std::collections::BTreeSet;
 
 const MAX_WIRE_DESCRIPTOR: usize = 8 << 20;
 
@@ -34,6 +35,17 @@ pub struct ReleaseTransfer {
     pub uploaded_bytes: u64,
     pub descriptor_new: bool,
 }
+fn require_new_release_destination(into: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(into) {
+        Ok(_) => Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "release destination is occupied",
+        )),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
 fn wire_budget(files: &BTreeMap<String, ReleaseWireFile>) -> io::Result<()> {
     let mut bytes = 0;
     for file in files.values() {
@@ -86,22 +98,50 @@ impl S3Remote {
         into: &Path,
         artifact_budget: Option<u64>,
     ) -> io::Result<OutputProof> {
+        Ok(self
+            .fetch_release_outputs_checked(id, artifact, selected, into, artifact_budget, None)?
+            .0)
+    }
+
+    pub fn fetch_release_outputs_resuming(
+        &self,
+        id: ObjectId,
+        artifact: ObjectId,
+        selected: &[crate::path::RepoPath],
+        into: &Path,
+        artifact_budget: Option<u64>,
+        resume: &Path,
+    ) -> io::Result<(OutputProof, ResumePartStats)> {
+        let (proof, stats) = self.fetch_release_outputs_checked(
+            id,
+            artifact,
+            selected,
+            into,
+            artifact_budget,
+            Some(resume),
+        )?;
+        Ok((
+            proof,
+            stats.ok_or_else(|| invalid("missing release output resume receipt"))?,
+        ))
+    }
+
+    fn fetch_release_outputs_checked(
+        &self,
+        id: ObjectId,
+        artifact: ObjectId,
+        selected: &[crate::path::RepoPath],
+        into: &Path,
+        artifact_budget: Option<u64>,
+        resume: Option<&Path>,
+    ) -> io::Result<(OutputProof, Option<ResumePartStats>)> {
         if !cfg!(any(target_os = "linux", target_os = "macos", windows)) {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "release transfer requires native no-replace publication",
             ));
         }
-        match fs::symlink_metadata(into) {
-            Ok(_) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::AlreadyExists,
-                    "release output destination is occupied",
-                ));
-            }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
-        }
+        require_new_release_destination(into)?;
         let descriptor = self.read_release_descriptor(id)?;
         let projection = release_wire_projection(
             &descriptor.manifest,
@@ -114,6 +154,7 @@ impl S3Remote {
         wire_budget(layout)?;
         let parts = checked_parts(&descriptor, layout)?;
         let mut by_path: BTreeMap<_, _> = layout.keys().zip(parts).collect();
+        let cache = self.release_resume(into, id, resume)?;
         let parent = into
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
@@ -129,12 +170,30 @@ impl S3Remote {
             if bytes == 0 {
                 pool.put_blob_expected(io::empty(), 0, body)?;
             } else {
-                let reader = SegmentReader::new(self, parts, bytes, SegmentOwner::Release)?;
+                let reader = SegmentReader::new(self, parts, bytes, SegmentOwner::Release)?
+                    .with_resume(cache.as_ref());
                 pool.put_blob_expected(reader, bytes, body)?;
             }
         }
         crate::artifacts::materialize_from_pool(projection.files, &pool, into, || {})?;
-        Ok(projection.proof)
+        Ok((projection.proof, cache.as_ref().map(PartStage::stats)))
+    }
+
+    fn release_resume(
+        &self,
+        into: &Path,
+        id: ObjectId,
+        resume: Option<&Path>,
+    ) -> io::Result<Option<PartStage>> {
+        resume
+            .map(|at| {
+                require_independent_paths(into, at)?;
+                PartStage::open_immutable_output(
+                    at,
+                    &ImmutableOutputPin::new(self.id, ImmutableOutputKind::Release, id),
+                )
+            })
+            .transpose()
     }
 
     pub fn push_static_release(&self, root: &Path, id: ObjectId) -> io::Result<ReleaseTransfer> {
@@ -218,17 +277,46 @@ impl S3Remote {
         into: &Path,
         artifact_budget: Option<u64>,
     ) -> io::Result<ReleaseArchiveReceipt> {
+        Ok(self
+            .fetch_release_archive_checked(id, into, artifact_budget, None)?
+            .0)
+    }
+
+    pub fn fetch_static_release_resuming(
+        &self,
+        id: ObjectId,
+        into: &Path,
+        artifact_budget: Option<u64>,
+        resume: &Path,
+    ) -> io::Result<(ReleaseArchiveReceipt, ResumePartStats)> {
+        let (receipt, stats) =
+            self.fetch_release_archive_checked(id, into, artifact_budget, Some(resume))?;
+        Ok((
+            receipt,
+            stats.ok_or_else(|| invalid("missing static release resume receipt"))?,
+        ))
+    }
+
+    fn fetch_release_archive_checked(
+        &self,
+        id: ObjectId,
+        into: &Path,
+        artifact_budget: Option<u64>,
+        resume: Option<&Path>,
+    ) -> io::Result<(ReleaseArchiveReceipt, Option<ResumePartStats>)> {
         if !cfg!(any(target_os = "linux", target_os = "macos", windows)) {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "release transfer requires native no-replace publication",
             ));
         }
+        require_new_release_destination(into)?;
         let descriptor = self.read_release_descriptor(id)?;
         let layout = release_wire_layout(&descriptor.manifest, id, artifact_budget)?;
         wire_budget(&layout)?;
         let parts = checked_parts(&descriptor, &layout)?;
-        crate::bundle::restore_new(
+        let cache = self.release_resume(into, id, resume)?;
+        let receipt = crate::bundle::restore_new(
             into,
             |private| {
                 for ((path, spec), ids) in layout.iter().zip(parts) {
@@ -238,12 +326,15 @@ impl S3Remote {
                             .ok_or_else(|| invalid("release output parent missing"))?,
                     )?;
                     let mut file = fs::File::create_new(&dest)?;
-                    let mut left = spec.bytes;
-                    for part in ids {
-                        let n = left.min(PART as u64) as usize;
-                        let body = self.fetch_checked_part(part, n, SegmentOwner::Release)?;
-                        file.write_all(&body)?;
-                        left -= n as u64;
+                    if spec.bytes != 0 {
+                        let mut input =
+                            SegmentReader::new(self, ids, spec.bytes, SegmentOwner::Release)?
+                                .with_resume(cache.as_ref());
+                        if io::copy(&mut input, &mut file)? != spec.bytes {
+                            return Err(invalid(
+                                "recovered release file length differs from its manifest",
+                            ));
+                        }
                     }
                     if spec.executable {
                         crate::restore::apply_mode(&file, crate::format::Mode::Executable)?;
@@ -265,7 +356,8 @@ impl S3Remote {
                 Ok(verified)
             },
             || {},
-        )
+        )?;
+        Ok((receipt, cache.as_ref().map(PartStage::stats)))
     }
 }
 
