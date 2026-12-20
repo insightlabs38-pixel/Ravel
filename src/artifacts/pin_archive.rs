@@ -1,0 +1,445 @@
+//! Standalone content backups of explicitly selected Runtime retention pins.
+//! Captured names are observations; no Run provenance or approval is exported.
+use super::*;
+use crate::{
+    blob_pack::{BlobPack, PackEncoding},
+    refs::BranchName,
+    repository::sql_error,
+};
+use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt};
+#[cfg(unix)]
+use cap_std::fs::OpenOptionsExt;
+use rusqlite::Connection;
+use std::io::Write;
+
+const MANIFEST: &str = "pins.json";
+const PAYLOAD: &str = "payload.pack";
+const MAX_METADATA_BYTES: u64 = 16 << 20;
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Manifest {
+    schema: u8,
+    pins: BTreeMap<String, String>,
+    artifacts: BTreeMap<String, Artifact>,
+    pack: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct PinBackupReceipt {
+    pub backup: String,
+    pub pack: String,
+    pub names: usize,
+    pub manifests: usize,
+    pub distinct_payloads: usize,
+    pub logical_payload_bytes: u64,
+    pub verified: bool,
+}
+
+impl Manifest {
+    fn inventory(&self, budget: u64) -> io::Result<BTreeMap<ObjectId, u64>> {
+        if self.schema != 1 || self.pins.is_empty() {
+            return Err(invalid("unknown or empty artifact pin backup"));
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for (name, artifact) in &self.pins {
+            name.parse::<BranchName>().map_err(io::Error::other)?;
+            if !self.artifacts.contains_key(artifact) {
+                return Err(invalid("artifact pin backup references a missing manifest"));
+            }
+            seen.insert(artifact);
+        }
+        if seen.len() != self.artifacts.len() {
+            return Err(invalid(
+                "artifact pin backup includes an unreferenced manifest",
+            ));
+        }
+        let mut ids = BTreeMap::new();
+        let mut remaining = budget;
+        for (key, value) in &self.artifacts {
+            value.validate_manifest_content()?;
+            if key != &value.id {
+                return Err(invalid(
+                    "backup artifact manifest disagrees with its exact key",
+                ));
+            }
+            for entry in &value.entries {
+                let id = entry.blob.parse().map_err(io::Error::other)?;
+                match ids.insert(id, entry.bytes) {
+                    Some(old) if old != entry.bytes => {
+                        return Err(invalid(
+                            "backup manifests assign different lengths to one Blob",
+                        ));
+                    }
+                    None => {
+                        remaining = remaining.checked_sub(entry.bytes).ok_or_else(|| {
+                            invalid("distinct backup payload bytes exceed the approved budget")
+                        })?;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok(ids)
+    }
+
+    fn receipt(&self, wire: &[u8], ids: &BTreeMap<ObjectId, u64>) -> PinBackupReceipt {
+        let mut h = blake3::Hasher::new_derive_key("ravel runtime artifact pin backup v1");
+        h.update(wire);
+        PinBackupReceipt {
+            backup: ObjectId(*h.finalize().as_bytes()).to_string(),
+            pack: self.pack.clone(),
+            names: self.pins.len(),
+            manifests: self.artifacts.len(),
+            distinct_payloads: ids.len(),
+            logical_payload_bytes: ids.values().sum(),
+            verified: true,
+        }
+    }
+}
+
+fn pin_id(db: &Connection, name: &BranchName) -> io::Result<ObjectId> {
+    let raw: Vec<u8> = db
+        .prepare_cached("SELECT artifact FROM artifact_retention_pins WHERE name=?1")
+        .map_err(sql_error)?
+        .query_row([name.as_str()], |row| row.get(0))
+        .optional()
+        .map_err(sql_error)?
+        .ok_or_else(|| {
+            io::Error::new(io::ErrorKind::NotFound, "artifact retention pin is missing")
+        })?;
+    artifact_key(raw)
+}
+
+fn pin_manifest(db: &Connection, id: ObjectId) -> io::Result<Artifact> {
+    let text: Option<String> = db
+        .prepare_cached(
+            "SELECT CASE WHEN length(CAST(manifest AS BLOB))<=2097152 THEN manifest ELSE NULL END
+         FROM artifacts WHERE id=?1",
+        )
+        .map_err(sql_error)?
+        .query_row([&id.0[..]], |row| row.get(0))
+        .optional()
+        .map_err(sql_error)?
+        .ok_or_else(|| invalid("backup pin points at a missing artifact manifest"))?;
+    decode_record(
+        id,
+        &text.ok_or_else(|| invalid("backup artifact manifest exceeds its wire budget"))?,
+    )
+}
+
+impl RunStore {
+    pub fn backup_artifact_pins(
+        &self,
+        requested: &[BranchName],
+        into: &Path,
+        budget: Option<u64>,
+    ) -> io::Result<PinBackupReceipt> {
+        if requested.is_empty() {
+            return Err(invalid("choose at least one exact artifact retention pin"));
+        }
+        let mut connection = self.connection()?;
+        let tx = connection.transaction().map_err(sql_error)?;
+        if !census::exists(&tx, "artifact_retention_pins")? {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "Runtime has no artifact retention pins",
+            ));
+        }
+        let mut manifest = Manifest {
+            schema: 1,
+            pins: BTreeMap::new(),
+            artifacts: BTreeMap::new(),
+            // Keep the same bounded wire shape before any payload read.
+            pack: "0".repeat(64),
+        };
+        let mut wire_bytes = 0u64;
+        for name in requested {
+            let id = pin_id(&tx, name)?;
+            let id_text = id.to_string();
+            if manifest
+                .pins
+                .insert(name.as_str().into(), id_text.clone())
+                .is_some()
+            {
+                return Err(invalid("artifact pin backup names must be distinct"));
+            }
+            let encoded = if let std::collections::btree_map::Entry::Vacant(entry) =
+                manifest.artifacts.entry(id_text)
+            {
+                let artifact = pin_manifest(&tx, id)?;
+                let size = serde_json::to_vec(&artifact)
+                    .map_err(io::Error::other)?
+                    .len();
+                entry.insert(artifact);
+                size
+            } else {
+                0
+            };
+            wire_bytes = wire_bytes
+                .checked_add((name.as_str().len() + 80 + encoded) as u64)
+                .filter(|bytes| *bytes <= MAX_METADATA_BYTES)
+                .ok_or_else(|| {
+                    invalid("selected artifact metadata exceeds the backup wire budget")
+                })?;
+        }
+        tx.commit().map_err(sql_error)?;
+        let ids = manifest.inventory(budget.unwrap_or(DEFAULT_ARTIFACT_BYTES))?;
+        let wire = canonical(&manifest)?;
+        drop(wire);
+        let pool = self.output_artifact_pool()?;
+        for (&id, &bytes) in &ids {
+            if pool.blob_length(id)? != bytes {
+                return Err(invalid(
+                    "Runtime artifact length disagrees with the admitted backup",
+                ));
+            }
+        }
+        crate::bundle::restore_new(
+            into,
+            |stage| {
+                let path = stage.join(PAYLOAD);
+                let mut file = fs::File::create_new(&path)?;
+                BlobPack::write_encoded_stage(
+                    &pool,
+                    ids.keys().copied().collect(),
+                    &mut file,
+                    PackEncoding::Compact,
+                )?;
+                file.sync_all()?;
+                drop(file);
+                let mut pack = BlobPack::open(&path)?;
+                check_index(&mut pack, &ids)?;
+                manifest.pack = pack.checked_pack_identity()?.to_string();
+                let wire = canonical(&manifest)?;
+                let mut output = fs::File::create_new(stage.join(MANIFEST))?;
+                output.write_all(&wire)?;
+                output.sync_all()?;
+                crate::pool::sync_dir(stage)?;
+                Ok(manifest.receipt(&wire, &ids))
+            },
+            || crate::bundle::restore_cut("before-artifact-pin-backup"),
+        )
+    }
+}
+
+fn canonical(manifest: &Manifest) -> io::Result<Vec<u8>> {
+    let wire = serde_json::to_vec(manifest).map_err(io::Error::other)?;
+    if wire.len() as u64 > MAX_METADATA_BYTES {
+        return Err(invalid(
+            "artifact pin backup metadata exceeds its wire budget",
+        ));
+    }
+    Ok(wire)
+}
+
+fn open_record(directory: &Dir, name: &str) -> io::Result<fs::File> {
+    let mut opts = OpenOptions::new();
+    opts.read(true).follow(FollowSymlinks::No);
+    #[cfg(unix)]
+    opts.custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32);
+    let body = directory.open_with(name, &opts)?.into_std();
+    if !body.metadata()?.is_file() {
+        return Err(invalid("backup entry must be an ordinary file"));
+    }
+    Ok(body)
+}
+
+fn open_archive(path: &Path) -> io::Result<(Manifest, Vec<u8>, Dir)> {
+    if !fs::symlink_metadata(path)?.is_dir() {
+        return Err(invalid("artifact pin backup must be an ordinary directory"));
+    }
+    let directory = Dir::open_ambient_dir(path, ambient_authority())?;
+    let wire = crate::io::read_bounded(open_record(&directory, MANIFEST)?, MAX_METADATA_BYTES)?;
+    let manifest: Manifest = serde_json::from_slice(&wire).map_err(io::Error::other)?;
+    let pack: ObjectId = manifest.pack.parse().map_err(io::Error::other)?;
+    if wire != canonical(&manifest)? || manifest.pack != pack.to_string() {
+        return Err(invalid("artifact pin backup metadata is not canonical"));
+    }
+    Ok((manifest, wire, directory))
+}
+
+fn check_index(pack: &mut BlobPack, ids: &BTreeMap<ObjectId, u64>) -> io::Result<()> {
+    if !pack
+        .indexed_spans()
+        .map(|(id, _)| id)
+        .eq(ids.keys().copied())
+    {
+        return Err(invalid(
+            "backup pack does not contain exactly the declared distinct payloads",
+        ));
+    }
+    for (&id, &bytes) in ids {
+        if pack.record_length(id)? != bytes {
+            return Err(invalid(
+                "backup pack payload length differs from its manifest",
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub fn verify_pin_backup(path: &Path, budget: Option<u64>) -> io::Result<PinBackupReceipt> {
+    let (manifest, wire, directory) = open_archive(path)?;
+    let ids = manifest.inventory(budget.unwrap_or(DEFAULT_ARTIFACT_BYTES))?;
+    let mut pack = BlobPack::open_inventory(open_record(&directory, PAYLOAD)?)?;
+    check_index(&mut pack, &ids)?;
+    pack.verify_catalog_identity(manifest.pack.parse().map_err(io::Error::other)?)?;
+    Ok(manifest.receipt(&wire, &ids))
+}
+
+/// Recover one pinned artifact without hashing or inflating unrelated bodies.
+pub fn recover_pin_artifact(
+    backup: &Path,
+    name: &BranchName,
+    expect: ObjectId,
+    into: &Path,
+    budget: Option<u64>,
+) -> io::Result<Artifact> {
+    let (mut manifest, _, directory) = open_archive(backup)?;
+    let _ = manifest.inventory(u64::MAX)?;
+    let selected = manifest.pins.get(name.as_str()).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            "artifact retention pin is absent from backup",
+        )
+    })?;
+    if selected != &expect.to_string() {
+        return Err(invalid(
+            "backup pin differs from the exact expected artifact",
+        ));
+    }
+    let artifact = manifest
+        .artifacts
+        .remove(selected)
+        .expect("backup manifest validated");
+    artifact.require_byte_budget(budget.unwrap_or(DEFAULT_ARTIFACT_BYTES))?;
+    let mut pack = BlobPack::open_inventory(open_record(&directory, PAYLOAD)?)?;
+    for entry in &artifact.entries {
+        let id = entry.blob.parse().map_err(io::Error::other)?;
+        if pack.record_length(id)? != entry.bytes {
+            return Err(invalid(
+                "selected backup body differs from its declared length",
+            ));
+        }
+    }
+    materialize_from_exact_bodies(artifact, into, |id, expected, out| {
+        pack.feed_record(id, |decoded, input| {
+            if decoded != expected {
+                return Err(invalid(
+                    "selected backup record length changed during recovery",
+                ));
+            }
+            io::copy(input, out)?;
+            Ok(())
+        })
+    })
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pin_backup_deduplicates_and_recovers_exact_artifact_without_original_runtime() {
+        let tmp = tempfile::tempdir().unwrap();
+        let meta = tmp.path().join(".ravel");
+        fs::create_dir(&meta).unwrap();
+        let store = RunStore::open(&meta, true).unwrap();
+        let pool = store.writable_artifact_pool().unwrap();
+        let a = b"real referenced immutable image bytes";
+        let b = b"another distinct pinned body";
+        let first = pool.put_blob(a.as_slice(), a.len() as u64).unwrap();
+        let second = pool.put_blob(b.as_slice(), b.len() as u64).unwrap();
+        let item = |path: &str, id: ObjectId, bytes: usize| ArtifactEntry {
+            path: path.to_owned(),
+            bytes: bytes as u64,
+            blob: id.to_string(),
+            mode: 1,
+        };
+        let new = |entries: Vec<ArtifactEntry>| {
+            let id = identity(&entries).unwrap();
+            (
+                id,
+                Artifact {
+                    id: id.to_string(),
+                    entries,
+                },
+            )
+        };
+        let (one, image) = new(vec![
+            item("assets/body", first, a.len()),
+            item("mirror", first, a.len()),
+        ]);
+        let (two, other) = new(vec![
+            item("distinct", second, b.len()),
+            item("image", first, a.len()),
+        ]);
+        let mut db = store.connection().unwrap();
+        let tx = db.transaction().unwrap();
+        store_manifest(&tx, one, &image).unwrap();
+        store_manifest(&tx, two, &other).unwrap();
+        tx.commit().unwrap();
+        let left = "release/left".parse().unwrap();
+        let alias = "release/alias".parse().unwrap();
+        let right = "release/right".parse().unwrap();
+        store.pin_artifact(&left, one).unwrap();
+        store.pin_artifact(&alias, one).unwrap();
+        store.pin_artifact(&right, two).unwrap();
+        let archive = tmp.path().join("backup");
+        let pins = [right.clone(), left.clone(), alias];
+        let distinct = (a.len() + b.len()) as u64;
+        assert!(
+            store
+                .backup_artifact_pins(&pins, &archive, Some(distinct - 1))
+                .is_err()
+        );
+        assert!(!archive.exists());
+        let reported = store
+            .backup_artifact_pins(&pins, &archive, Some(distinct))
+            .unwrap();
+        assert_eq!(
+            (
+                reported.names,
+                reported.manifests,
+                reported.distinct_payloads
+            ),
+            (3, 2, 2)
+        );
+        assert_eq!(reported.logical_payload_bytes, distinct);
+        assert!(
+            store
+                .backup_artifact_pins(&pins, &archive, Some(distinct))
+                .is_err()
+        );
+        drop(db);
+        drop(pool);
+        drop(store);
+        fs::rename(&meta, tmp.path().join("runtime-offline")).unwrap();
+
+        assert!(verify_pin_backup(&archive, Some(distinct - 1)).is_err());
+        let verified = verify_pin_backup(&archive, Some(distinct)).unwrap();
+        assert_eq!(verified.backup, reported.backup);
+        let receiver = tmp.path().join("receiver");
+        assert!(recover_pin_artifact(&archive, &left, two, &receiver, None).is_err());
+        assert!(!receiver.exists());
+        assert!(
+            recover_pin_artifact(
+                &archive,
+                &left,
+                one,
+                &receiver,
+                Some((2 * a.len() - 1) as u64)
+            )
+            .is_err()
+        );
+        assert!(!receiver.exists());
+        let recovered =
+            recover_pin_artifact(&archive, &left, one, &receiver, Some((2 * a.len()) as u64))
+                .unwrap();
+        assert_eq!(recovered, image);
+        assert_eq!(fs::read(receiver.join("assets/body")).unwrap(), a);
+        assert_eq!(fs::read(receiver.join("mirror")).unwrap(), a);
+        assert!(!receiver.join(".ravel").exists());
+    }
+}

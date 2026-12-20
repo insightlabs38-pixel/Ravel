@@ -213,3 +213,28 @@ The [real QOI holdout](../../research/ci/RUNTIME_RETENTION_QOI.jsonl)
 built equal verified image bytes in standalone and Project Runtimes,
 tested independent identical pin names and refused stale deletion.
 Unpinning did not remove outputs or change the Run's claim.
+
+### Portable backups of named Runtime pins
+
+`ravel pipeline backup-artifact-pins --pin NAME --pin OTHER --into NEW_DIR`
+captures the selected explicit names from one local Runtime view. Add
+`--project` for a Project Runtime. The backup consists of canonical
+`pins.json` and a compact native `payload.pack`. The aggregate byte budget
+admits distinct immutable bodies before copying; two names for the same
+artifact don't cause a second payload copy.
+
+With the original Runtime offline, use
+`ravel pipeline verify-artifact-pin-backup DIR` to verify every record.
+`ravel pipeline recover-artifact-pin DIR --pin NAME --expect-artifact ID
+--into NEW_DIR` requires the exact expected artifact and verifies only
+its selected bodies before exposing output. `--artifact-budget` admits
+larger whole-backup or selected-output work explicitly. Recovery writes
+no Run, cache, attestation, or approval record. Read the canonical
+manifest to identify the captured named IDs.
+
+The [real holdout](../../research/ci/RUNTIME_PIN_BACKUP_RAVEL_QOI.jsonl)
+built QOI output alongside an 84 MB exact Ravel executable. Both the
+repository and Project Runtimes backed up two names as one manifest and
+two distinct bodies, refused a too-small budget without publication,
+and restored matching outputs byte-for-byte with the original Runtime
+directory moved offline.

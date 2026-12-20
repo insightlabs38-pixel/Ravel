@@ -1,5 +1,8 @@
 """Build actual QOI outputs in both Runtime scopes and qualify explicit retention."""
+import hashlib
 import json
+import os
+import shutil
 from pathlib import Path
 import subprocess
 import sys
@@ -11,6 +14,14 @@ revision = subprocess.check_output(
     ["git", "-C", source, "rev-parse", "HEAD"], text=True
 ).strip()
 header = subprocess.check_output(["git", "-C", source, "show", f"{revision}:qoi.h"])
+asset_hint = os.environ.get("RAVEL_PIN_ARCHIVE_ASSET")
+asset = Path(asset_hint).resolve(strict=True) if asset_hint else None
+if asset:
+    with asset.open("rb") as stream:
+        asset_digest = hashlib.file_digest(stream, "sha256").hexdigest()
+    asset_bytes = asset.stat().st_size
+else:
+    asset_bytes = 0
 
 
 def cli(at, *args, reject=False):
@@ -37,14 +48,21 @@ int main(void) {
     return qoi_write("sample.qoi", rgba, &(qoi_desc){2, 1, 4, 0}) ? 0 : 1;
 }
 """)
-    (app / "pipeline.toml").write_text("""schema=1
+    authored = """schema=1
 name='retained-qoi'
 [[tasks]]
 name='encode'
 argv=['/bin/sh','-c','src=.; test -f sample.c || src=app; cc "$src/sample.c" -o image-writer && ./image-writer']
 outputs=['sample.qoi']
-""")
-    cli(app, "add", "qoi.h", "sample.c", "pipeline.toml")
+"""
+    assets = []
+    if asset:
+        shutil.copyfile(asset, app / "ravel-image")
+        assets.append("ravel-image")
+        authored = authored.replace('./image-writer', './image-writer && cp "$src/ravel-image" engine.bin')
+        authored = authored.replace("outputs=['sample.qoi']", "outputs=['engine.bin', 'sample.qoi']")
+    (app / "pipeline.toml").write_text(authored)
+    cli(app, "add", "qoi.h", "sample.c", "pipeline.toml", *assets)
     cli(app, "commit", "-m", "Pin real QOI input", "--author-name", "Fixture",
         "--author-email", "fixture@example.test")
     cli(project, "project", "init", "retained-qoi")
@@ -79,7 +97,35 @@ outputs=['sample.qoi']
         image = (out / "sample.qoi").read_bytes()
         assert image.startswith(b"qoif") and image[4:12] == bytes.fromhex("0000000200000001")
         outputs.append(image)
-        print(json.dumps({"scope": scope, "source_git_commit": revision, "run": run["id"],
-                          "artifact": artifact, "bytes": len(image), "retained_role": before["roles"]["retention_pin"],
-                          "wrong_expectation_refused": True, "no_physical_bytes_removed": True}, sort_keys=True))
+        evidence = {"scope": scope, "source_git_commit": revision, "run": run["id"],
+                    "artifact": artifact, "bytes": len(image), "retained_role": before["roles"]["retention_pin"],
+                    "wrong_expectation_refused": True, "no_physical_bytes_removed": True}
+        if os.environ.get("RAVEL_TEST_PIN_ARCHIVE") == "1":
+            names = ("--pin", "release/demo", "--pin", "release/alias")
+            for label in ("release/demo", "release/alias"):
+                cli(at, "pipeline", "artifact-pin", label, artifact, *mode)
+            archive = root / f"pin-backup-{scope}"
+            cmd = ("pipeline", "backup-artifact-pins", *names, "--into", archive, *mode)
+            logical = len(image) + asset_bytes
+            cli(at, *cmd, "--artifact-budget", str(logical - 1), reject=True)
+            assert not archive.exists()
+            receipt = cli(at, *cmd, "--artifact-budget", str(logical))["artifact_pin_backup"]
+            assert (receipt["names"], receipt["manifests"], receipt["distinct_payloads"]) == (2, 1, 2 if asset else 1)
+            assert receipt["logical_payload_bytes"] == logical
+            runtime = at / (".ravel-project" if mode else ".ravel") / "runtime"
+            runtime.rename(root / f"runtime-offline-{scope}")
+            assert not runtime.exists()
+            offline = root / f"recover-pins-{scope}"
+            verified = cli(root, "pipeline", "verify-artifact-pin-backup", archive)["artifact_pin_backup"]
+            assert verified == receipt
+            cli(root, "pipeline", "recover-artifact-pin", archive, "--pin", "release/alias",
+                "--expect-artifact", artifact, "--into", offline)
+            assert (offline / "sample.qoi").read_bytes() == image
+            assert not (offline / ".ravel").exists()
+            evidence["standalone_backup_after_runtime_removed"] = receipt
+            if asset:
+                with (offline / "engine.bin").open("rb") as stream:
+                    assert hashlib.file_digest(stream, "sha256").hexdigest() == asset_digest
+                evidence["large_exact_output"] = {"bytes": asset_bytes, "sha256": asset_digest}
+        print(json.dumps(evidence, sort_keys=True))
     assert outputs[0] == outputs[1]

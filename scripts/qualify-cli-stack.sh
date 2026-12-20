@@ -20,6 +20,8 @@ ulimit -s 1024
 "$binary" project snapshot blame --help >/dev/null
 "$binary" project workspace materialize --help >/dev/null
 "$binary" pipeline run --help >/dev/null
+"$binary" pipeline backup-artifact-pins --help >/dev/null
+"$binary" pipeline recover-artifact-pin --help >/dev/null
 "$binary" pipeline preview --help >/dev/null
 "$binary" project preview-proposal --help >/dev/null
 "$binary" project rebuild-release-archive --help >/dev/null

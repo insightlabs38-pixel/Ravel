@@ -15,6 +15,41 @@ use std::{
 };
 use uuid::Uuid;
 
+// Keep the portable archive arguments on separate derived builder frames.
+#[derive(Args)]
+pub(super) struct BackupArtifactPinsArgs {
+    #[arg(long, required = true)]
+    pin: Vec<ravel::refs::BranchName>,
+    #[arg(long)]
+    into: PathBuf,
+    #[arg(long)]
+    project: bool,
+    /// Maximum distinct logical payload bytes, default 512 MiB.
+    #[arg(long)]
+    artifact_budget: Option<u64>,
+}
+
+#[derive(Args)]
+pub(super) struct VerifyArtifactPinBackupArgs {
+    backup: PathBuf,
+    #[arg(long)]
+    artifact_budget: Option<u64>,
+}
+
+#[derive(Args)]
+pub(super) struct RecoverArtifactPinArgs {
+    backup: PathBuf,
+    #[arg(long)]
+    pin: ravel::refs::BranchName,
+    #[arg(long)]
+    expect_artifact: ravel::object::ObjectId,
+    #[arg(long)]
+    into: PathBuf,
+    /// Maximum logical bytes admitted for this selected output.
+    #[arg(long)]
+    artifact_budget: Option<u64>,
+}
+
 #[derive(Subcommand)]
 pub(super) enum PipelineCommand {
     /// Parse and validate a pinned pipeline without executing it.
@@ -250,6 +285,12 @@ pub(super) enum PipelineCommand {
         #[arg(long)]
         project: bool,
     },
+    /// Independently back up an explicit set of Runtime artifact pins.
+    BackupArtifactPins(BackupArtifactPinsArgs),
+    /// Verify every declared body in a standalone artifact pin backup.
+    VerifyArtifactPinBackup(VerifyArtifactPinBackupArgs),
+    /// Recover one named exact artifact without accessing its original Runtime.
+    RecoverArtifactPin(RecoverArtifactPinArgs),
     /// Export exact verified artifact files without replacing an existing destination.
     ExportArtifact {
         id: ravel::object::ObjectId,
@@ -1310,6 +1351,71 @@ pub(super) fn run(cli: &crate::Cli, c: &PipelineCommand) -> io::Result<()> {
                     out,
                     "Removed pin {}. Artifact bytes were not changed.",
                     name.as_str()
+                )
+            }
+        }
+        PipelineCommand::BackupArtifactPins(BackupArtifactPinsArgs {
+            pin,
+            into,
+            project,
+            artifact_budget,
+        }) => {
+            let context = Source::context(cli, *project)?;
+            let receipt = RunStore::open_read_only(&context.metadata())?.backup_artifact_pins(
+                pin,
+                into,
+                *artifact_budget,
+            )?;
+            let mut out = io::stdout().lock();
+            if cli.json {
+                writeln!(out, "{}", json!({"schema":1,"artifact_pin_backup":receipt}))
+            } else {
+                writeln!(
+                    out,
+                    "Backed up {} pins and {} distinct payloads as {}.",
+                    receipt.names, receipt.distinct_payloads, receipt.backup
+                )
+            }
+        }
+        PipelineCommand::VerifyArtifactPinBackup(VerifyArtifactPinBackupArgs {
+            backup,
+            artifact_budget,
+        }) => {
+            let receipt = ravel::artifacts::verify_pin_backup(backup, *artifact_budget)?;
+            let mut out = io::stdout().lock();
+            if cli.json {
+                writeln!(out, "{}", json!({"schema":1,"artifact_pin_backup":receipt}))
+            } else {
+                writeln!(
+                    out,
+                    "Verified {} pins and {} distinct payloads in {}.",
+                    receipt.names, receipt.distinct_payloads, receipt.backup
+                )
+            }
+        }
+        PipelineCommand::RecoverArtifactPin(RecoverArtifactPinArgs {
+            backup,
+            pin,
+            expect_artifact,
+            into,
+            artifact_budget,
+        }) => {
+            let recovered = ravel::artifacts::recover_pin_artifact(
+                backup,
+                pin,
+                *expect_artifact,
+                into,
+                *artifact_budget,
+            )?;
+            let mut out = io::stdout().lock();
+            if cli.json {
+                writeln!(out, "{}", json!({"schema":1,"artifact_recovery":recovered}))
+            } else {
+                writeln!(
+                    out,
+                    "Recovered exact artifact {} for {}.",
+                    recovered.id,
+                    pin.as_str()
                 )
             }
         }

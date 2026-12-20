@@ -181,6 +181,19 @@ fn windows_serial_pipeline_captures_verified_outputs_and_leaves_source_untouched
         before["artifact_census"]["roles"]["retention_pin"]["payload_bytes"],
         11
     );
+    let backup_dir = root.path().join("portable-artifacts");
+    let backup_path = backup_dir.to_str().unwrap();
+    let backup = pipeline(
+        &[
+            "backup-artifact-pins",
+            "--pin",
+            "retained/windows",
+            "--into",
+            backup_path,
+        ],
+        true,
+    );
+    assert_eq!(backup["artifact_pin_backup"]["distinct_payloads"], 1);
     pipeline(
         &[
             "artifact-unpin",
@@ -215,6 +228,33 @@ fn windows_serial_pipeline_captures_verified_outputs_and_leaves_source_untouched
     assert_eq!(
         store.verify_artifact(artifact.id.parse().unwrap()).unwrap(),
         *artifact
+    );
+    drop(store);
+    let runtime = root.path().join(".ravel/runtime");
+    fs::rename(&runtime, root.path().join("Runtime-offline")).unwrap();
+    assert!(!runtime.exists());
+    let verified = pipeline(&["verify-artifact-pin-backup", backup_path], true);
+    assert_eq!(
+        verified["artifact_pin_backup"],
+        backup["artifact_pin_backup"]
+    );
+    let recovered = root.path().join("recovered-offline-output");
+    pipeline(
+        &[
+            "recover-artifact-pin",
+            backup_path,
+            "--pin",
+            "retained/windows",
+            "--expect-artifact",
+            &artifact.id,
+            "--into",
+            recovered.to_str().unwrap(),
+        ],
+        true,
+    );
+    assert_eq!(
+        fs::read(recovered.join("result.txt")).unwrap(),
+        b"candidate\r\n"
     );
 }
 
