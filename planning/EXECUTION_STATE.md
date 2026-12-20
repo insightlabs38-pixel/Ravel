@@ -10,16 +10,20 @@ to repeat a prompt label; prioritize integrated gaps and their evidence.
 
 ## Qualified checkpoints and scope
 
-- **Known private Linux full build `32b881c`:** exact source passed 634
-  tests, zero failures, 85 dedicated ignores, and the 1 MiB CLI gate.
-  The unpacked build passed protected reconciliation, restart and offline
-  preview, a strict packed-Git QOI round-trip, and independent shared-pool
-  recovery and rebind. [Checksums](qualification/LOCAL_PACKAGE.md). No
-  public release has been made.
-- **Wide exchange:** native filesystem and shared-pool routes keep the
-  2 GiB decoded default and allow a caller's explicit budget. Direct
-  packed Git preserves the full QEMU v2.10 selected history in 18 files
-  at 113 MiB peak RSS; Git recompression remains the denser archive option.
+- **Private Linux full build `b2a6072`:** exact source passed 641 tests,
+  zero failures, 85 dedicated ignores, and the 1 MiB CLI gate. The
+  unpacked build passed paged RustFS restore, offline exact Project
+  backup and checkout, protected reconciliation and a last-healthy
+  deployment restart. [Checksums](qualification/LOCAL_PACKAGE.md).
+  This build does not include later Windows or storage changes.
+- **Wide exchange:** independent byte budgets extend filesystem, S3,
+  offline named-ref and Project archive routes without changing their
+  2 GiB defaults. A paged RustFS Project verified 132,003 exact objects;
+  one selected QOI header needed 279 KB of an 18.7 MB catalog.
+  [Transport receipts](subsystems/exchange/S3_REMOTE.md) and
+  [archive receipts](subsystems/exchange/BACKUP_VERIFY.md) are separate.
+  Direct packed Git preserves QEMU v2.10 in 18 files with 113 MiB peak
+  export RSS; Git recompression remains the denser archival option.
 - **Audit fixes:** archived branch roles must name actual archived refs.
   Preview and static/mixed routes share the same loopback request guard.
   Release archive recipes admit the full logical serving workload against

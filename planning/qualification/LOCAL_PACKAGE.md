@@ -18,6 +18,19 @@ script from that revision rather than expect an unstamped binary to qualify.
 
 ## Current private full build
 
+Linux x86-64, exact source `b2a60721c1fbb338a2a6aedf76274b224be56eebd65a24234a56594bf5c9b6f7`.
+The archive has 11,485,966 bytes and SHA-256
+`e69bf9f5a777efa2c7a94e0bfb24e47a94aa81fa532057459bdc6d5530aa5c39`.
+Exact source passed 641 tests, zero failures, 85 dedicated ignores and the
+1 MiB CLI gate. The installed build independently verified a real paged
+RustFS Project, a two-ref offline Project archive and exact checkout, and
+the protected reconciliation and healthy deployment restart workflows.
+The full 132,003-object provider holdout is separately reported in the
+[S3 subsystem evidence](../subsystems/exchange/S3_REMOTE.md).
+This candidate was delivered privately, not publicly released.
+
+## Previous wide shared-pool build
+
 Linux x86-64, exact source `32b881cf24f997e1744dfda659d6d4482e2cbbf0638415739297db5b2aff5f76`.
 The archive has 11,412,622 bytes and SHA-256
 `a2cc011a0917fe622eb5d49cc6310fe595fc7c34291b282557385f6f1d01bfee`.
