@@ -415,15 +415,26 @@ Local dirty files, the Git index, advisory worktree configuration and
 concurrent Git working directories are not imported or changed. Add
 `--checkout` for a regular supported native working tree. This option does
 not change the read/write Git bridge, which still requires its independent
-ordinary/bare profiles. Detached linked worktrees can instead import an
-explicit branch from the common repository without linking.
-The checks follow Git's [repository layout](https://git-scm.com/docs/gitrepository-layout).
+ordinary/bare profiles. For a detached linked worktree, add
+`--from-commit FULL_GIT_ID`. That ID must match the worktree's detached
+HEAD, not the common repository's current branch; Ravel restores it as
+native `main`. It rechecks the bidirectional linkage and HEAD before
+publication. Git's [worktree controls](https://git-scm.com/docs/git-worktree)
+and [repository layout](https://git-scm.com/docs/gitrepository-layout)
+describe the attached/detached distinction and relative links.
 
 The real SHA-256 Ravel and SHA-1 ripgrep fixtures imported 355 and 290
 commits respectively. Both common directories were then taken offline;
 independent Git checked the reverse exports, including their exact branch
 tips and full fsck. [Receipts](../../research/exchange/GIT_LINKED_HOLDOUT.jsonl)
 and [reproducer](../../../scripts/linked-git-import-holdout.sh).
+
+A detached linked clone with Git's relative controls still imports after
+the entire checkout and common store move together. [The real holdout](../../research/exchange/GIT_DETACHED_RELATIVE_WORKTREES.jsonl)
+covered 649 SHA-256 Ravel Commits and 379 SHA-1 QOI Commits, including
+219 retained QOI signature records. Both worktrees and common stores were
+offline during deep verification and exact reverse Git export; both
+passed independent strict Git fsck. No Git signature trust was evaluated.
 
 Windows projects ordinary bytes from Git executable entries without
 claiming a POSIX permission bit on disk. The logical native mode stays

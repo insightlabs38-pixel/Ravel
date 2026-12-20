@@ -383,7 +383,7 @@ enum GitCommand {
         #[arg(long)]
         branch: Option<ravel::refs::BranchName>,
         /// Import the exact complete Git Commit ID as native main, independent of source refs.
-        #[arg(long, conflicts_with_all = ["branch", "linked_common", "complete_donor", "reftable"])]
+        #[arg(long, conflicts_with_all = ["branch", "complete_donor", "reftable"])]
         from_commit: Option<String>,
         /// Restore a manifest of exact local Git branch and tag object IDs.
         #[arg(long, conflicts_with_all = ["branch", "from_commit", "linked_common", "complete_donor", "reftable"])]
@@ -394,7 +394,7 @@ enum GitCommand {
         /// Preserve opaque Git commit and tag signatures for exact same-format export.
         #[arg(long)]
         preserve_signed: bool,
-        /// Explicit common Git repository for an attached linked worktree.
+        /// Explicit common Git repository; detached linked worktrees require --from-commit.
         #[arg(long)]
         linked_common: Option<PathBuf>,
         /// Complete offline Git object store for reconstructing a shallow branch.
@@ -1799,7 +1799,13 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
             } else if let Some(manifest) = ref_set {
                 git_exchange::import_pinned_ref_set(source, into, manifest, options)?
             } else if let Some(pin) = from_commit {
-                git_exchange::import_exact_commit(source, into, pin, options)?
+                if let Some(common) = linked_common {
+                    git_exchange::import_detached_linked_worktree(
+                        source, common, into, pin, options,
+                    )?
+                } else {
+                    git_exchange::import_exact_commit(source, into, pin, options)?
+                }
             } else if *reftable {
                 git_exchange::import_reftable(source, into, branch.as_ref(), options)?
             } else if let Some(common) = linked_common {

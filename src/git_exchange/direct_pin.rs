@@ -54,10 +54,19 @@ pub fn import_exact_commit(
     commit: &str,
     options: GitImportOptions,
 ) -> io::Result<GitImport> {
+    let pin = GitId::from_hex(commit.as_bytes()).map_err(git_err)?;
+    import_pinned_from_open_git(open_local(source)?, into, pin, options, || Ok(()))
+}
+
+pub(super) fn import_pinned_from_open_git(
+    git: gix::Repository,
+    into: &Path,
+    pin: GitId,
+    options: GitImportOptions,
+    verify_context: impl FnOnce() -> io::Result<()>,
+) -> io::Result<GitImport> {
     large_stream::supported_platform()?;
     let limits = options.limits()?;
-    let pin = GitId::from_hex(commit.as_bytes()).map_err(git_err)?;
-    let git = open_local(source)?;
     if pin.is_null() || pin.kind() != git.object_hash() {
         return Err(invalid(
             "the complete Git commit ID must match the local Git object format",
@@ -87,7 +96,7 @@ pub fn import_exact_commit(
                     partial_bodies: None,
                 },
                 |_| Ok((selected.clone(), 0)),
-                || Ok(()),
+                verify_context,
                 || {},
             )?
             .0)

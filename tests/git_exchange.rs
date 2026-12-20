@@ -1816,6 +1816,105 @@ fn linked_git_import_pins_one_attached_branch_from_the_approved_common_repositor
 }
 
 #[test]
+fn detached_linked_git_import_requires_the_exact_unreferenced_head() {
+    if !external_git() {
+        eprintln!("Git executable unavailable: detached worktree was not exercised.");
+        return;
+    }
+    for algorithm in ["sha1", "sha256"] {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        let common = source_with_algorithm(home, "common", algorithm);
+        let earlier = git(&common, &["rev-parse", "HEAD"]);
+        let linked = home.join("linked");
+        git(
+            &common,
+            &[
+                "worktree",
+                "add",
+                "--detach",
+                linked.to_str().unwrap(),
+                &earlier,
+            ],
+        );
+        fs::write(linked.join("detached"), b"exact detached Commit bytes").unwrap();
+        git(&linked, &["add", "detached"]);
+        git(&linked, &["commit", "-m", "detached work"]);
+        let pinned = git(&linked, &["rev-parse", "HEAD"]);
+        assert_ne!(pinned, earlier);
+        assert_eq!(git(&common, &["for-each-ref", "--points-at", &pinned]), "");
+        fs::write(
+            linked.join("detached"),
+            b"dirty bytes not part of the Commit",
+        )
+        .unwrap();
+
+        let rejected = home.join("rejected");
+        let run = |destination: &Path, pin: Option<&str>| {
+            let mut command = Command::new(env!("CARGO_BIN_EXE_ravel"));
+            command
+                .args(["git", "import"])
+                .arg(&linked)
+                .arg("--linked-common")
+                .arg(&common)
+                .arg("--into")
+                .arg(destination);
+            if let Some(pin) = pin {
+                command.args(["--from-commit", pin, "--checkout"]);
+            }
+            command.output().unwrap()
+        };
+        for pin in [
+            None,
+            Some(earlier.as_str()),
+            Some(&pinned[..12]),
+            Some("not-a-git-id"),
+        ] {
+            assert!(!run(&rejected, pin).status.success());
+            assert!(!rejected.exists());
+        }
+        let native = home.join("native-detached");
+        let imported = run(&native, Some(&pinned));
+        assert!(imported.status.success(), "{imported:?}");
+        assert_eq!(git(&common, &["rev-parse", "refs/heads/main"]), earlier);
+        assert_eq!(git(&linked, &["rev-parse", "HEAD"]), pinned);
+        assert_eq!(
+            fs::read(linked.join("detached")).unwrap(),
+            b"dirty bytes not part of the Commit"
+        );
+        assert_eq!(
+            fs::read(native.join("detached")).unwrap(),
+            b"exact detached Commit bytes"
+        );
+
+        fs::rename(&linked, home.join("linked-offline")).unwrap();
+        fs::rename(&common, home.join("common-offline")).unwrap();
+        cli(&native, &["verify", "--deep"]);
+        let reverse = home.join("reverse");
+        cli(
+            &native,
+            &[
+                "git",
+                "export",
+                "--algorithm",
+                algorithm,
+                "--into",
+                reverse.to_str().unwrap(),
+            ],
+        );
+        assert_eq!(git(&reverse, &["rev-parse", "HEAD"]), pinned);
+        assert_eq!(
+            git(
+                &reverse,
+                &["for-each-ref", "refs/heads", "--format=%(refname)"]
+            ),
+            "refs/heads/main"
+        );
+        git(&reverse, &["fsck", "--full", "--strict"]);
+    }
+}
+
+#[test]
 fn shallow_inputs_show_exact_full_history_only_with_an_approved_complete_donor() {
     if !external_git() {
         eprintln!("Git executable unavailable: shallow reconstruction was not exercised.");

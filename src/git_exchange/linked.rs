@@ -1,4 +1,4 @@
-//! Read one exact attached branch through Git's documented worktree layout.
+//! Read an attached branch or an exact detached Commit from a linked worktree.
 //! An explicitly authorized common repository provides every object and ref.
 
 use super::*;
@@ -10,7 +10,13 @@ const MAX_CONTROL: u64 = 32 << 10;
 struct LinkedControl {
     source: PathBuf,
     administrative: PathBuf,
-    head: BranchName,
+    head: LinkedHead,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+enum LinkedHead {
+    Attached(BranchName),
+    Detached(GitId),
 }
 
 pub fn import_linked_worktree(
@@ -29,7 +35,12 @@ pub fn import_linked_worktree(
     let git = open_local(common)?;
     let common = fs::canonicalize(git.git_dir())?;
     let control = LinkedControl::capture(source, &common)?;
-    if branch.is_some_and(|wanted| wanted != &control.head) {
+    let LinkedHead::Attached(head) = &control.head else {
+        return Err(invalid(
+            "detached linked import requires an exact --from-commit",
+        ));
+    };
+    if branch.is_some_and(|wanted| wanted != head) {
         return Err(invalid(
             "linked worktree HEAD differs from the expected branch",
         ));
@@ -41,28 +52,43 @@ pub fn import_linked_worktree(
             let (report, _) = import_preopened(
                 git,
                 target,
-                Some(&control.head),
+                Some(head),
                 ImportSettings {
                     limits,
                     checkout: options.checkout,
                     precreated: true,
                     partial_bodies: None,
                 },
-                || {
-                    if LinkedControl::capture(source, &common)? != control {
-                        return Err(io::Error::new(
-                            io::ErrorKind::WouldBlock,
-                            "Git worktree linkage changed during import",
-                        ));
-                    }
-                    Ok(())
-                },
+                || control.recheck(source, &common),
                 || {},
             )?;
             Ok(report)
         },
         || {},
     )
+}
+
+/// Adopt only the explicit Commit at the observed detached worktree HEAD.
+/// Never substitute the common repository's current branch or any reflog.
+pub fn import_detached_linked_worktree(
+    source: &Path,
+    common: &Path,
+    into: &Path,
+    commit: &str,
+    options: GitImportOptions,
+) -> io::Result<GitImport> {
+    let pin = GitId::from_hex(commit.as_bytes()).map_err(git_err)?;
+    let git = open_local(common)?;
+    let common = fs::canonicalize(git.git_dir())?;
+    let control = LinkedControl::capture(source, &common)?;
+    if control.head != LinkedHead::Detached(pin) {
+        return Err(invalid(
+            "linked worktree is not detached at the exact requested Commit",
+        ));
+    }
+    super::direct_pin::import_pinned_from_open_git(git, into, pin, options, || {
+        control.recheck(source, &common)
+    })
 }
 
 impl LinkedControl {
@@ -102,17 +128,25 @@ impl LinkedControl {
                 "linked Git worktree has a different reverse pointer",
             ));
         }
-        let head = read_line(&administrative.join("HEAD"))?;
-        let head = head
-            .strip_prefix("ref: refs/heads/")
-            .ok_or_else(|| invalid("linked import requires an attached local Git branch"))?
-            .parse()
-            .map_err(io::Error::other)?;
+        let text = read_line(&administrative.join("HEAD"))?;
+        let head = match text.strip_prefix("ref: refs/heads/") {
+            Some(name) => LinkedHead::Attached(name.parse().map_err(io::Error::other)?),
+            None => LinkedHead::Detached(GitId::from_hex(text.as_bytes()).map_err(git_err)?),
+        };
         Ok(Self {
             source,
             administrative,
             head,
         })
+    }
+    fn recheck(&self, source: &Path, common: &Path) -> io::Result<()> {
+        if Self::capture(source, common)? != *self {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "Git worktree linkage changed during import",
+            ));
+        }
+        Ok(())
     }
 }
 
