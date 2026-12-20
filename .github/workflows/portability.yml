@@ -41,6 +41,7 @@ on:
       - 'src/signing/output_capsule.rs'
       - 'src/checkout.rs'
       - 'src/index.rs'
+      - 'src/history.rs'
       - 'src/worktree_ignore.rs'
       - 'src/status.rs'
       - 'src/diff.rs'

@@ -321,3 +321,77 @@ fn local_reviews_follow_exact_revisions_even_when_proposed_trees_repeat() {
     assert_eq!(repo.read_branch(&main).unwrap(), Some(head));
     assert!(repo.staged_entries().unwrap().is_empty());
 }
+
+#[test]
+fn a_single_change_revision_can_restructure_a_path_without_moving_its_branch_or_index() {
+    let temporary = tempfile::tempdir().unwrap();
+    let root = temporary.path();
+    let repo = Repository::initialize(root).unwrap();
+    let branch = "main".parse().unwrap();
+    fs::write(root.join("slot"), b"before").unwrap();
+    repo.stage_files(vec!["slot".parse().unwrap()]).unwrap();
+    let base = repo
+        .commit_staged(
+            &branch,
+            Identity {
+                name: b"Fixture".to_vec(),
+                email: b"fixture@example.test".to_vec(),
+                seconds: 1,
+                offset_minutes: 0,
+            },
+            b"base".to_vec(),
+        )
+        .unwrap();
+    let created = cli(
+        root,
+        &[
+            "change",
+            "create",
+            "reshape",
+            "--description",
+            "Move content under slot",
+        ],
+        true,
+    );
+    let predecessor = created["change"]["current"]["id"].as_str().unwrap();
+    fs::remove_file(root.join("slot")).unwrap();
+    fs::create_dir(root.join("slot")).unwrap();
+    fs::write(root.join("slot/file"), b"after").unwrap();
+    fs::write(root.join("unrelated"), b"keep staged only").unwrap();
+    repo.stage_files(vec!["unrelated".parse().unwrap()])
+        .unwrap();
+    let before = repo.staged_entries().unwrap();
+    let result = cli(
+        root,
+        &[
+            "change",
+            "revise",
+            "reshape",
+            "--expect",
+            predecessor,
+            "--path",
+            "slot/file",
+            "--remove",
+            "slot",
+            "-m",
+            "Restructure exact path",
+            "--author-name",
+            "Fixture",
+            "--author-email",
+            "fixture@example.test",
+        ],
+        true,
+    );
+    let revision = &result["revision"];
+    assert_eq!(revision["previous"], predecessor);
+    assert_eq!(revision["base"], base.to_string());
+    assert_eq!(repo.read_branch(&branch).unwrap(), Some(base));
+    assert_eq!(repo.staged_entries().unwrap(), before);
+    let proposed = revision["proposed"].as_str().unwrap().parse().unwrap();
+    let plain = root.join("frozen");
+    repo.materialize(&ravel::selector::Revision::Commit(proposed), &plain)
+        .unwrap();
+    assert_eq!(fs::read(plain.join("slot/file")).unwrap(), b"after");
+    assert!(!plain.join("unrelated").exists());
+    repo.verify(true).unwrap();
+}

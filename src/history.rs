@@ -16,6 +16,8 @@ enum Edit {
     File(Mode, ObjectId),
     Delete,
     Directory(TreeEdit),
+    Expand(TreeEdit),
+    Collapse(Mode, ObjectId, TreeEdit),
 }
 
 impl TreeEdit {
@@ -35,7 +37,7 @@ impl TreeEdit {
                 .or_insert_with(|| Edit::Directory(TreeEdit::default()))
             {
                 Edit::Directory(child) => at = child,
-                Edit::File(_, _) | Edit::Delete => {
+                Edit::File(_, _) | Edit::Delete | Edit::Expand(_) | Edit::Collapse(..) => {
                     return invalid("staged paths conflict as file and directory");
                 }
             }
@@ -44,6 +46,35 @@ impl TreeEdit {
             return invalid("staged paths conflict as file and directory");
         }
         Ok(())
+    }
+
+    /// Overlay only explicit tombstones onto the proposed file edits. Keep
+    /// whether a type change had a deletion witness until the old Tree is
+    /// loaded and checked; mere prefix overlap never authorizes deletion.
+    fn with_removals(mut self, deletions: TreeEdit) -> io::Result<Self> {
+        use std::collections::btree_map::Entry;
+        for (name, deletion) in deletions.0 {
+            match self.0.entry(name) {
+                Entry::Vacant(slot) => {
+                    slot.insert(deletion);
+                }
+                Entry::Occupied(mut slot) => {
+                    let edit = std::mem::replace(slot.get_mut(), Edit::Delete);
+                    let combined = match (edit, deletion) {
+                        (Edit::Directory(new), Edit::Delete) => Edit::Expand(new),
+                        (Edit::File(mode, id), Edit::Directory(removed)) => {
+                            Edit::Collapse(mode, id, removed)
+                        }
+                        (Edit::Directory(new), Edit::Directory(removed)) => {
+                            Edit::Directory(new.with_removals(removed)?)
+                        }
+                        _ => return invalid("conflicting staged writes and removals"),
+                    };
+                    slot.insert(combined);
+                }
+            }
+        }
+        Ok(self)
     }
 }
 
@@ -134,10 +165,11 @@ impl Repository {
         for item in entries {
             edit.place(item.path.as_str(), Edit::File(item.mode, item.id))?;
         }
+        let mut deletions = TreeEdit::default();
         for path in removed {
-            edit.place(path.as_str(), Edit::Delete)?;
+            deletions.place(path.as_str(), Edit::Delete)?;
         }
-        match merge_tree(self, base, edit, false)? {
+        match merge_tree(self, base, edit.with_removals(deletions)?, false)? {
             Some(id) => Ok(id),
             None => self.pool().put_metadata(&MetadataObject::Tree(Vec::new())),
         }
@@ -221,6 +253,23 @@ fn merge_tree(
                 }
                 (mode, id)
             }
+            Edit::Expand(inner) => {
+                if !matches!(old, Some((Mode::File | Mode::Executable, _))) {
+                    return invalid(
+                        "expanded directory requires the explicitly removed ordinary file",
+                    );
+                }
+                let dir = merge_tree(repo, None, inner, reuse_verified)?
+                    .ok_or_else(|| io::Error::other("expanded directory has no staged files"))?;
+                (Mode::Directory, dir)
+            }
+            Edit::Collapse(mode, id, removals) => {
+                let Some((Mode::Directory, dir)) = old else {
+                    return invalid("collapsed directory requires its exact prior path");
+                };
+                verify_directory_removals(repo, dir, removals)?;
+                (mode, id)
+            }
             Edit::Directory(inner) => {
                 let old_dir = match old {
                     Some((Mode::Directory, id)) => Some(id),
@@ -250,6 +299,34 @@ fn merge_tree(
         reuse_verified,
     )
     .map(Some)
+}
+
+/// A new regular leaf may replace a directory only if every previously
+/// tracked leaf is an explicit ordinary-file tombstone. Do not materialize
+/// a partial transient Tree or silently drop incompatible entries.
+fn verify_directory_removals(
+    repo: &Repository,
+    id: ObjectId,
+    removals: TreeEdit,
+) -> io::Result<()> {
+    let MetadataObject::Tree(entries) = repo.pool().get_metadata(id, Kind::Tree)? else {
+        return invalid("expected a Tree object");
+    };
+    if entries.len() != removals.0.len() {
+        return invalid("staged file would replace a directory with unstaged descendants");
+    }
+    let mut removals = removals.0;
+    for entry in entries {
+        let deletion = removals.remove(&entry.name);
+        match (entry.mode, deletion) {
+            (Mode::Directory, Some(Edit::Directory(inner))) => {
+                verify_directory_removals(repo, entry.child, inner)?
+            }
+            (Mode::File | Mode::Executable, Some(Edit::Delete)) => (),
+            _ => return invalid("staged file would replace a directory with unstaged descendants"),
+        }
+    }
+    Ok(())
 }
 
 fn store_tree(

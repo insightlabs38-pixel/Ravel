@@ -461,3 +461,104 @@ fn scoped_recursive_cli_makes_missing_tracked_removals_explicit_without_touching
     );
     assert!(!root.join("outside").exists());
 }
+
+#[test]
+fn staged_topology_transition_checks_all_explicit_removals_before_publishing() {
+    use ravel::format::Identity;
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let repo = Repository::initialize(dir).unwrap();
+    let main = "main".parse().unwrap();
+    let identity = || Identity {
+        name: b"Staging Fixture".to_vec(),
+        email: b"fixture@example.test".to_vec(),
+        seconds: 37,
+        offset_minutes: 0,
+    };
+    let commit = |msg: &[u8]| repo.commit_staged(&main, identity(), msg.to_vec());
+    fs::write(dir.join("expand"), b"old regular file").unwrap();
+    fs::create_dir_all(dir.join("collapse/sub")).unwrap();
+    fs::write(dir.join("collapse/a"), b"old directory leaf").unwrap();
+    fs::write(
+        dir.join("collapse/sub/b"),
+        b"must be explicitly removed too",
+    )
+    .unwrap();
+    fs::write(dir.join("retained"), b"preserved original bytes").unwrap();
+    repo.stage_files(
+        ["expand", "collapse/a", "collapse/sub/b", "retained"]
+            .map(|p| p.parse().unwrap())
+            .to_vec(),
+    )
+    .unwrap();
+    let base = commit(b"base").unwrap();
+    fs::remove_file(dir.join("expand")).unwrap();
+    fs::create_dir_all(dir.join("expand/tree")).unwrap();
+    fs::write(dir.join("expand/tree/child"), b"new nested file").unwrap();
+    fs::remove_dir_all(dir.join("collapse")).unwrap();
+    fs::write(dir.join("collapse"), b"new replacement file").unwrap();
+    repo.stage_files(
+        ["expand/tree/child", "collapse"]
+            .map(|p| p.parse().unwrap())
+            .to_vec(),
+    )
+    .unwrap();
+
+    let staged = repo.staged_entries().unwrap();
+    assert!(commit(b"refuse missing tombstones").is_err());
+    assert_eq!(repo.read_branch(&main).unwrap(), Some(base));
+    assert_eq!(repo.staged_entries().unwrap(), staged);
+    repo.stage_removals(
+        &main,
+        ["expand", "collapse/a"]
+            .map(|p| p.parse().unwrap())
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(commit(b"refuse partial directory replacement").is_err());
+    assert_eq!(repo.read_branch(&main).unwrap(), Some(base));
+    assert_eq!(repo.staged_entries().unwrap(), staged);
+
+    let removed = Command::new(env!("CARGO_BIN_EXE_ravel"))
+        .arg("--at")
+        .arg(dir)
+        .args(["rm", "--cached", "collapse/sub/b"])
+        .output()
+        .unwrap();
+    assert!(removed.status.success(), "{removed:?}");
+    let published = Command::new(env!("CARGO_BIN_EXE_ravel"))
+        .arg("--at")
+        .arg(dir)
+        .args([
+            "commit",
+            "-m",
+            "publish both exact topology transitions",
+            "--author-name",
+            "Staging Fixture",
+            "--author-email",
+            "fixture@example.test",
+        ])
+        .output()
+        .unwrap();
+    assert!(published.status.success(), "{published:?}");
+    let tip = repo.read_branch(&main).unwrap().unwrap();
+    assert_ne!(tip, base);
+    assert!(repo.staged_entries().unwrap().is_empty());
+    assert!(repo.workspace_status(true).unwrap().is_empty());
+    let plain = dir.join("materialized");
+    repo.materialize(&ravel::selector::Revision::Commit(tip), &plain)
+        .unwrap();
+    assert_eq!(
+        fs::read(plain.join("expand/tree/child")).unwrap(),
+        b"new nested file"
+    );
+    assert_eq!(
+        fs::read(plain.join("collapse")).unwrap(),
+        b"new replacement file"
+    );
+    assert_eq!(
+        fs::read(plain.join("retained")).unwrap(),
+        b"preserved original bytes"
+    );
+    repo.verify(true).unwrap();
+}

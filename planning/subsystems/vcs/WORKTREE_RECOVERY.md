@@ -132,3 +132,20 @@ archived active tip, and installs the whole new directory at once. It
 does not replay the old index or dirty files, change the old workspace,
 or loosen in-place Windows topology guards. Add `--packed` to retain
 historical Blobs in the verified pack.
+
+A native commit can record an explicit file-to-directory or
+directory-to-file replacement in one revision. Stage the replacement
+files with `ravel add` and separately mark every conflicting tracked
+ordinary file with `ravel rm --cached`. Commit records both operations
+together. If a removal is missing, it leaves the branch and index intact.
+This records the desired topology from staged bytes; it does not enable
+in-place Windows structural switching.
+A Change revision can capture the same explicit topology with
+`change revise NAME --path NEW_FILE --remove OLD_FILE`, without moving
+an ordinary branch or including unrelated staged changes.
+
+On an independent QOI history, the older binary refused a single staged
+expansion-and-collapse commit without moving the ref. The new binary
+created one Commit for both changes and Git verified the reverse export.
+[Receipt](../../research/vcs/NATIVE_STAGED_TOPOLOGY.json) and
+[reproducer](../../../scripts/native-staged-topology-holdout.sh).
