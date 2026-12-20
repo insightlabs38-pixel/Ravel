@@ -85,13 +85,16 @@ fn import_local_partial_roots(
         ));
     }
     let git = open_local_layout(directory, shallow::Layout::Optional, true)?;
+    let limits = options.limits()?;
     let git_dir = git.git_dir().to_owned();
     let format = git.object_hash();
     let pinned = match roots {
         PartialRoots::Advertised { .. } => None,
-        PartialRoots::Pinned(path) => {
-            Some(ref_set::read_pins(path, GitAlgorithm::from_hash(format)?)?)
-        }
+        PartialRoots::Pinned(path) => Some(ref_set::read_pins(
+            path,
+            GitAlgorithm::from_hash(format)?,
+            limits.refs,
+        )?),
     };
     let boundary = shallow::optional_boundary_seal(&git_dir, format)?;
     let check_boundary = || {
@@ -143,7 +146,6 @@ fn import_local_partial_roots(
         PartialRoots::Advertised { branch, .. } => branch,
         PartialRoots::Pinned(_) => None,
     };
-    let limits = options.limits()?;
     crate::bundle::restore_new(
         into,
         |target| {
@@ -160,7 +162,7 @@ fn import_local_partial_roots(
                     if let Some(r) = &pinned {
                         Ok((r.clone(), 0))
                     } else {
-                        read_selected_source_refs(git, branch)
+                        read_selected_source_refs_with_budget(git, branch, limits.refs)
                     }
                 },
                 check_boundary,

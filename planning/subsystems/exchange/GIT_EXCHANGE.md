@@ -810,3 +810,21 @@ bare export, [`git repack -adF`](https://git-scm.com/docs/git-repack)
 recomputed that representation: the Ravel packed-first and loose-first
 arms both finished near 3.7 MB with exact Git verification. Direct export
 lets that workflow avoid the initial loose-file tree.
+
+### Import and export wide ref inventories
+
+`git import` and `git export` accept `--ref-budget COUNT` independently.
+It counts discovered source refs for a Git store (even when a branch is
+selected), or listed pins for a pinned manifest. Export counts the
+native refs it will publish. Defaults remain 10,000. This is a separate
+limit from object and payload admission. Large exports write bounded
+ref batches only inside the private destination, then compare every
+published name and object before exposing the directory.
+
+The [independent Git checks](../../research/exchange/GIT_WIDE_REF_BUDGET.jsonl)
+used full real QOI and ripgrep object histories with synthetic wide ref
+inventories. The ripgrep case preserved 32,768 refs and 14,262 Git objects
+in both files and reftable formats with a 512-descriptor export limit.
+The original source was offline during reverse export. Independent
+strict Git verification passed, while default and smaller budgets
+left no destination.

@@ -46,7 +46,7 @@ pub fn import_shallow_from_donor(
                     precreated: true,
                     partial_bodies: None,
                 },
-                |_| read_selected_source_refs(&source, Some(&selected)),
+                |_| read_selected_source_refs_with_budget(&source, Some(&selected), limits.refs),
                 || {
                     let head_unchanged = branch.is_some() || attached(&source)? == selected;
                     if !head_unchanged || boundary_seal(&source)? != boundary {

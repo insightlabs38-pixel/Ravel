@@ -51,10 +51,20 @@ pub use inspect::{
 const MAX_OBJECT_BYTES: u64 = 64 << 20;
 const MAX_OBJECTS: usize = 1_000_000;
 const MAX_REFS: usize = 10_000;
+
+fn ref_budget(value: Option<usize>) -> io::Result<usize> {
+    let limit = value.unwrap_or(MAX_REFS);
+    if (1..=MAX_OBJECTS).contains(&limit) {
+        Ok(limit)
+    } else {
+        Err(invalid("Git ref budget must be within 1..=1,000,000"))
+    }
+}
 const EXPORT_INCOMPLETE: &str = "RAVEL-EXPORT-INCOMPLETE";
 
 #[derive(Clone, Copy)]
 struct ImportLimits {
+    refs: usize,
     objects: usize,
     total_bytes: Option<u64>,
     large_blob_budget: Option<u64>,
@@ -67,6 +77,7 @@ struct ImportLimits {
     group_metadata: bool,
 }
 const NORMAL_IMPORT: ImportLimits = ImportLimits {
+    refs: MAX_REFS,
     objects: MAX_OBJECTS,
     total_bytes: None,
     large_blob_budget: None,
@@ -79,6 +90,7 @@ const NORMAL_IMPORT: ImportLimits = ImportLimits {
     group_metadata: false,
 };
 const DISPOSABLE_CHECK: ImportLimits = ImportLimits {
+    refs: MAX_REFS,
     objects: 65_536,
     total_bytes: Some(512 << 20),
     large_blob_budget: None,
@@ -442,11 +454,12 @@ fn import_preopened(
     verify_context: impl FnOnce() -> io::Result<()>,
     before_ready: impl FnOnce(),
 ) -> io::Result<(GitImport, SourceRefs)> {
+    let budget = settings.limits.refs;
     import_resolved(
         source,
         into,
         settings,
-        |source| read_selected_source_refs(source, selected),
+        |source| read_selected_source_refs_with_budget(source, selected, budget),
         verify_context,
         before_ready,
     )
@@ -857,19 +870,28 @@ fn check_git_nodes(root: PathBuf, allow_promisor: bool) -> io::Result<()> {
 }
 
 fn read_source_refs(repo: &gix::Repository) -> io::Result<SourceRefs> {
-    read_source_refs_for(repo, None)
+    read_source_refs_for(repo, None, MAX_REFS)
 }
 
 fn read_selected_source_refs(
     repo: &gix::Repository,
     selected: Option<&BranchName>,
 ) -> io::Result<(SourceRefs, usize)> {
-    select_refs(read_source_refs_for(repo, selected)?, selected)
+    read_selected_source_refs_with_budget(repo, selected, MAX_REFS)
+}
+
+fn read_selected_source_refs_with_budget(
+    repo: &gix::Repository,
+    selected: Option<&BranchName>,
+    budget: usize,
+) -> io::Result<(SourceRefs, usize)> {
+    select_refs(read_source_refs_for(repo, selected, budget)?, selected)
 }
 
 fn read_source_refs_for(
     repo: &gix::Repository,
     selected: Option<&BranchName>,
+    budget: usize,
 ) -> io::Result<SourceRefs> {
     if reftable::uses_reftable(repo) {
         return Err(io::Error::new(
@@ -902,7 +924,7 @@ fn read_source_refs_for(
     let iter = repo.references().map_err(git_err)?;
     for reference in iter.all().map_err(git_err)? {
         let reference = reference.map_err(git_err)?;
-        if result.branch.len() + result.tag.len() + result.ignored >= MAX_REFS {
+        if result.branch.len() + result.tag.len() + result.ignored >= budget {
             return Err(invalid("Git ref count exceeds import budget"));
         }
         let name = utf8(reference.name().as_bstr())?;
@@ -1810,6 +1832,8 @@ pub struct GitExportOptions {
     pub packed: bool,
     /// Matching Git object format; default remains SHA-1 for compatibility.
     pub algorithm: GitAlgorithm,
+    /// Caller-approved number of native refs in the export.
+    pub ref_budget: Option<usize>,
 }
 
 pub fn export(source: &Repository, into: &Path) -> io::Result<GitExport> {
@@ -1821,7 +1845,7 @@ pub fn export_with_options(
     into: &Path,
     options: GitExportOptions,
 ) -> io::Result<GitExport> {
-    let (head, refs) = read_native_refs(source)?;
+    let (head, refs) = read_native_refs_with_budget(source, ref_budget(options.ref_budget)?)?;
     export_refs_with(source, into, &head, refs, None, options, || {})
 }
 
@@ -1947,7 +1971,8 @@ fn export_selection_with_profile(
             Some(pinned),
         )
     } else {
-        let (head, refs) = read_native_refs(source)?;
+        let (head, refs) =
+            read_native_refs_with_budget(source, ref_budget(profile.options.ref_budget)?)?;
         (head, refs, None)
     };
     export_refs_budgeted(source, into, &head, refs, pinned, profile, || {})
@@ -1969,6 +1994,10 @@ fn export_refs_budgeted(
     } = profile;
     if options.packed {
         large_stream::supported_platform()?;
+    }
+    let admitted_refs = ref_budget(options.ref_budget)?;
+    if refs.len() > admitted_refs {
+        return Err(invalid("native ref count exceeds Git export budget"));
     }
     let roots = refs.iter().map(|row| (row.kind, row.id)).collect();
     if let Some(mut remaining) = large_blob_budget {
@@ -2057,7 +2086,14 @@ fn export_refs_budgeted(
         map: HashMap::new(),
         large_bytes_left: large_blob_budget,
     };
-    let mut edits = Vec::with_capacity(refs.len() + 1);
+    // All edits stay inside an unpublished bare Git repository. Bound
+    // simultaneous lock handles for large exports; attest every ref at EOF.
+    let batch = if refs.len() > MAX_REFS {
+        256
+    } else {
+        refs.len() + 1
+    };
+    let mut edits = Vec::with_capacity(batch);
     let (mut branches, mut tags) = (0, 0);
     for reference in &refs {
         let id = writer.translate(reference.id, reference.kind)?;
@@ -2071,6 +2107,10 @@ fn export_refs_budgeted(
             gix::refs::Target::Object(id),
             gix::refs::transaction::PreviousValue::MustNotExist,
         )?);
+        if edits.len() == batch {
+            git.edit_references_as(edits.drain(..), None)
+                .map_err(git_err)?;
+        }
     }
     let wanted_head = format!("refs/heads/{}", head.as_str());
     let wanted_head: gix::refs::FullName = wanted_head.as_str().try_into().map_err(git_err)?;
@@ -2080,7 +2120,7 @@ fn export_refs_budgeted(
         gix::refs::transaction::PreviousValue::MustExist,
     )?);
     git.edit_references_as(edits, None).map_err(git_err)?;
-    let exported = read_source_refs(&git)?;
+    let exported = read_source_refs_for(&git, None, admitted_refs)?;
     if &exported.head != head || exported.branch.len() != branches || exported.tag.len() != tags {
         return Err(invalid("Git export did not publish the expected refs"));
     }
@@ -2130,7 +2170,7 @@ fn export_refs_budgeted(
     // Keep the fast default. Archival callers may flush all Git objects
     // and the final files or reftable layout before making them visible.
     if options.durable {
-        sync_export_tree(&bare)?;
+        sync_export_tree(&bare, refs.len())?;
     }
     before_publish();
     fs::remove_file(marker)?;
@@ -2156,7 +2196,7 @@ fn export_refs_budgeted(
     })
 }
 
-fn sync_export_tree(root: &Path) -> io::Result<()> {
+fn sync_export_tree(root: &Path, ref_count: usize) -> io::Result<()> {
     fn visit(dir: &Path, depth: usize, budget: &mut usize) -> io::Result<()> {
         if depth > 140 {
             return Err(invalid("Git export directory depth exceeds budget"));
@@ -2190,7 +2230,7 @@ fn sync_export_tree(root: &Path) -> io::Result<()> {
     }
     // At most 128 components per portable ref name, 256 object shards, and
     // only the known fresh Git administrative skeleton beyond those entries.
-    let mut budget = MAX_OBJECTS + 128 * MAX_REFS + 1024;
+    let mut budget = MAX_OBJECTS + 128 * ref_count + 1024;
     visit(root, 0, &mut budget)
 }
 
@@ -2246,7 +2286,15 @@ fn git_edit(
     })
 }
 
+#[cfg(test)]
 fn read_native_refs(source: &Repository) -> io::Result<(BranchName, Vec<NativeRef>)> {
+    read_native_refs_with_budget(source, MAX_REFS)
+}
+
+fn read_native_refs_with_budget(
+    source: &Repository,
+    budget: usize,
+) -> io::Result<(BranchName, Vec<NativeRef>)> {
     let mut db = database(&source.info().root.join(".ravel"), false)?;
     let tx = db.transaction().map_err(sql_error)?;
     let head = crate::workspace::active_branch(&tx)?;
@@ -2260,7 +2308,7 @@ fn read_native_refs(source: &Repository) -> io::Result<(BranchName, Vec<NativeRe
             .map_err(sql_error)?;
         let mut rows = query.query([]).map_err(sql_error)?;
         while let Some(row) = rows.next().map_err(sql_error)? {
-            if result.len() >= MAX_REFS {
+            if result.len() >= budget {
                 return Err(invalid("native ref count exceeds Git export budget"));
             }
             let namespace = row.get::<_, String>(0).map_err(sql_error)?;

@@ -137,7 +137,7 @@ pub fn import_pinned_ref_set(
     let limits = options.limits()?;
     let git = open_local(source)?;
     let algorithm = GitAlgorithm::from_hash(git.object_hash())?;
-    let selected = read_pins(manifest, algorithm)?;
+    let selected = read_pins(manifest, algorithm, limits.refs)?;
     crate::bundle::restore_new(
         into,
         |target| {
@@ -160,7 +160,11 @@ pub fn import_pinned_ref_set(
     )
 }
 
-pub(super) fn read_pins(manifest: &Path, algorithm: GitAlgorithm) -> io::Result<SourceRefs> {
+pub(super) fn read_pins(
+    manifest: &Path,
+    algorithm: GitAlgorithm,
+    budget: usize,
+) -> io::Result<SourceRefs> {
     let input = crate::io::open_regular_nofollow(manifest)?;
     let bytes = crate::io::read_bounded(input, MAX_REF_SET_BYTES)?;
     let pins: RefSet = serde_json::from_slice(&bytes).map_err(git_err)?;
@@ -169,7 +173,7 @@ pub(super) fn read_pins(manifest: &Path, algorithm: GitAlgorithm) -> io::Result<
             "Git ref-set schema or source algorithm does not match",
         ));
     }
-    if pins.branches.len() + pins.tags.len() > MAX_REFS {
+    if pins.branches.len() + pins.tags.len() > budget {
         return Err(invalid("Git ref-set exceeds the selected ref budget"));
     }
     let pin = |value: &str| {

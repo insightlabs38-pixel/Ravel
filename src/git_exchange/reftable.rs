@@ -67,7 +67,10 @@ pub(super) fn import_reftable_with(
                     if check_admin(&admin)? != config {
                         return Err(changed("reftable configuration changed"));
                     }
-                    select_refs(capture_refs(&exe, &admin, algorithm, branch)?, branch)
+                    select_refs(
+                        capture_refs(&exe, &admin, algorithm, branch, limits.refs)?,
+                        branch,
+                    )
                 },
                 || {
                     if check_admin(&admin)? != config {
@@ -98,7 +101,13 @@ pub(super) fn migrate_fresh_export(bare: &Path, expected: &SourceRefs) -> io::Re
     }
     check_admin(bare)?;
     if scalar(&exe, bare, &["rev-parse", "--show-ref-format"])? != "reftable"
-        || capture_refs(&exe, bare, expected.algorithm, None)? != *expected
+        || capture_refs(
+            &exe,
+            bare,
+            expected.algorithm,
+            None,
+            expected.branch.len() + expected.tag.len(),
+        )? != *expected
     {
         return Err(invalid(
             "reftable export did not preserve the exact Git refs",
@@ -238,9 +247,10 @@ fn capture_refs(
     dir: &Path,
     algorithm: GitAlgorithm,
     selected: Option<&BranchName>,
+    budget: usize,
 ) -> io::Result<SourceRefs> {
     let head = selected.cloned().map_or_else(|| attached(exe, dir), Ok)?;
-    let limit = format!("--count={}", MAX_REFS + 1);
+    let limit = format!("--count={}", budget + 1);
     let capture = Capture::open(
         exe,
         dir,
@@ -250,7 +260,7 @@ fn capture_refs(
             "--format=%(refname)%00%(objectname)%00%(symref)",
         ],
     )?;
-    let result = stream_refs(capture, algorithm, head)?;
+    let result = stream_refs(capture, algorithm, head, budget)?;
     if selected.is_none() {
         if attached(exe, dir)? != result.head {
             return Err(changed("reftable HEAD moved during capture"));
@@ -322,7 +332,7 @@ impl SelectedRefs {
             ],
             Stdio::from(patterns),
         )?;
-        let result = stream_refs(capture, algorithm, head.clone())?;
+        let result = stream_refs(capture, algorithm, head.clone(), MAX_REFS)?;
         self.check_context()?;
         if result
             .branch
@@ -352,6 +362,7 @@ fn stream_refs(
     mut capture: Capture,
     algorithm: GitAlgorithm,
     head: BranchName,
+    budget: usize,
 ) -> io::Result<SourceRefs> {
     let mut result = SourceRefs {
         algorithm,
@@ -371,7 +382,7 @@ fn stream_refs(
             break;
         }
         if line.len() as u64 > MAX_RECORD_BYTES
-            || result.branch.len() + result.tag.len() + result.ignored >= MAX_REFS
+            || result.branch.len() + result.tag.len() + result.ignored >= budget
         {
             return Err(invalid(
                 "Git reftable exceeds the reference count or parsing budget",

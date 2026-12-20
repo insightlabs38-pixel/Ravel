@@ -430,6 +430,9 @@ enum GitCommand {
         /// Supply missing exact objects from approved offline repositories. Repeat to add donors in order.
         #[arg(long, requires = "local_partial")]
         missing_from: Vec<PathBuf>,
+        /// Explicit ref-row admission; the default remains 10,000.
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..=1_000_000))]
+        ref_budget: Option<u32>,
     },
     /// Write a JSON manifest of explicitly selected local Git branch and tag object IDs.
     CaptureRefSet {
@@ -524,6 +527,9 @@ enum GitCommand {
         /// Write oversized Blobs with bounded native streaming, up to this total byte budget.
         #[arg(long)]
         large_blob_budget: Option<u64>,
+        /// Explicit ref-row admission; the default remains 10,000.
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..=1_000_000))]
+        ref_budget: Option<u32>,
     },
     /// Preview or fetch a pinned local Git branch into an inactive native branch.
     BridgeFetch {
@@ -1757,6 +1763,7 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
             missing_from,
             from_commit,
             ref_set,
+            ref_budget,
         } => {
             let options = git_exchange::GitImportOptions {
                 checkout: *checkout,
@@ -1768,6 +1775,7 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
                 compact_blobs: *compact_blobs,
                 group_metadata: *group_metadata,
                 large_blob_budget: *large_blob_budget,
+                ref_budget: ref_budget.map(|n| n as usize),
             };
             let report = if *local_partial {
                 let donors = missing_from
@@ -1815,6 +1823,7 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
                 || *preserve_device_names
                 || *compact_blobs
                 || *group_metadata
+                || ref_budget.is_some()
             {
                 git_exchange::import_preserving_metadata(source, into, branch.as_ref(), options)?
             } else if *preserve_gitlinks {
@@ -2045,6 +2054,7 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
             reftable,
             preserve_device_names,
             large_blob_budget,
+            ref_budget,
         } => {
             let repo = repository_at(cli)?;
             let options = git_exchange::GitExportOptions {
@@ -2052,6 +2062,7 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
                 packed: *packed,
                 algorithm: *algorithm,
                 preserve_device_names: *preserve_device_names,
+                ref_budget: ref_budget.map(|n| n as usize),
             };
             let report = if *reftable {
                 let default = "main".parse().map_err(io::Error::other)?;

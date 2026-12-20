@@ -12,6 +12,7 @@ pub struct GitImportOptions {
     pub compact_blobs: bool,
     pub group_metadata: bool,
     pub large_blob_budget: Option<u64>,
+    pub ref_budget: Option<usize>,
 }
 
 /// Source-independent import policy; the donor/ref selection stays separate.
@@ -39,6 +40,7 @@ impl GitImportOptions {
             group_metadata: self.group_metadata,
             preserve_signed: self.preserve_signed,
             large_blob_budget: self.large_blob_budget,
+            refs: ref_budget(self.ref_budget)?,
             ..NORMAL_IMPORT
         })
     }
