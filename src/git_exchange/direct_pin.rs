@@ -1,0 +1,69 @@
+//! Import one exact Git object and its ancestry, independent of moving refs.
+use super::*;
+
+#[derive(Default)]
+pub struct GitPinImport {
+    pub checkout: bool,
+    pub preserve_signed: bool,
+    pub preserve_gitlinks: bool,
+    pub large_blob_budget: Option<u64>,
+}
+
+/// A local Git submodule donor (or any ordinary complete Git repository)
+/// need not have a branch at the requested commit. Do not substitute a ref.
+pub fn import_exact_commit(
+    source: &Path,
+    into: &Path,
+    commit: &str,
+    options: GitPinImport,
+) -> io::Result<GitImport> {
+    large_stream::supported_platform()?;
+    if options.checkout && options.preserve_gitlinks {
+        return Err(invalid(
+            "checkout does not materialize independent Git submodule pins",
+        ));
+    }
+    let pin = GitId::from_hex(commit.as_bytes()).map_err(git_err)?;
+    let git = open_local(source)?;
+    if pin.is_null() || pin.kind() != git.object_hash() {
+        return Err(invalid(
+            "the complete Git commit ID must match the local Git object format",
+        ));
+    }
+    if git.find_header(pin).map_err(git_err)?.kind() != GitKind::Commit {
+        return Err(invalid("the exact Git object is not a commit"));
+    }
+    let branch: BranchName = "main".parse().expect("default branch");
+    let selected = SourceRefs {
+        algorithm: GitAlgorithm::from_hash(git.object_hash())?,
+        head: branch.clone(),
+        branch: BTreeMap::from([(branch.as_str().to_owned(), pin)]),
+        tag: BTreeMap::new(),
+        ignored: 0,
+    };
+    let limits = ImportLimits {
+        preserve_gitlinks: options.preserve_gitlinks,
+        preserve_signed: options.preserve_signed,
+        large_blob_budget: options.large_blob_budget,
+        ..NORMAL_IMPORT
+    };
+    crate::bundle::restore_new(
+        into,
+        |target| {
+            Ok(import_resolved(
+                git,
+                target,
+                ImportSettings {
+                    limits,
+                    checkout: options.checkout,
+                    precreated: true,
+                },
+                |_| Ok((selected.clone(), 0)),
+                || Ok(()),
+                || {},
+            )?
+            .0)
+        },
+        || {},
+    )
+}

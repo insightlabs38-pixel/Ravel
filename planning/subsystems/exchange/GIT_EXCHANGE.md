@@ -370,3 +370,18 @@ and passed strict fsck. Ravel preserved the exact Git witness data of
 806 signed Commits. No submodule repository was cloned.
 [Receipt](../../research/exchange/GITLINK_HOLDOUT.json) and
 [reproducer](../../../scripts/gitlink-import-holdout.sh).
+
+A separately authorized complete donor can be imported at an exact
+Gitlink ID with `git import DONOR --from-commit FULL_ID --into NEW`.
+This is also useful for detached or historic commits that no source ref
+currently names. It installs native `main` at that exact Commit and
+omits the donor's branches, tags and later changes. Add `--checkout`
+for a mode-compatible independent working tree. No Gitlink path or URL
+is automatically resolved.
+
+The QOI pin from the Espressif example yielded 379 Commits, not the
+donor's later tip. A new native Project composed that pinned repository
+with an independent app. Its nine materialized files excluded a later
+dirty library edit; Git separately verified the exact historical export.
+[Receipt](../../research/exchange/GIT_PIN_PROJECT_HOLDOUT.json) and
+[reproducer](../../../scripts/git-pin-project-holdout.sh).

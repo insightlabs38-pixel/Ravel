@@ -28,6 +28,8 @@ use uuid::Uuid;
 
 mod bridge;
 mod bridge_push;
+mod direct_pin;
+pub use direct_pin::{GitPinImport, import_exact_commit};
 mod inspect;
 mod large_stream;
 pub use bridge::{GitBridgeFetch, GitBridgeRequest, fetch_bridge};

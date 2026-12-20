@@ -370,6 +370,9 @@ enum GitCommand {
         /// Import just this exact local branch and its ancestry, without tags.
         #[arg(long)]
         branch: Option<ravel::refs::BranchName>,
+        /// Import the exact complete Git Commit ID as native main, independent of source refs.
+        #[arg(long, conflicts_with_all = ["branch", "linked_common", "complete_donor"])]
+        from_commit: Option<String>,
         /// Also materialize the imported active branch before publishing the new repository.
         #[arg(long)]
         checkout: bool,
@@ -1553,8 +1556,21 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
             complete_donor,
             large_blob_budget,
             preserve_gitlinks,
+            from_commit,
         } => {
-            let report = if *preserve_gitlinks {
+            let report = if let Some(pin) = from_commit {
+                git_exchange::import_exact_commit(
+                    source,
+                    into,
+                    pin,
+                    git_exchange::GitPinImport {
+                        checkout: *checkout,
+                        preserve_signed: *preserve_signed,
+                        preserve_gitlinks: *preserve_gitlinks,
+                        large_blob_budget: *large_blob_budget,
+                    },
+                )?
+            } else if *preserve_gitlinks {
                 git_exchange::import_preserving_gitlinks(
                     source,
                     into,

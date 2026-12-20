@@ -1949,3 +1949,75 @@ fn selected_gitlinks_round_trip_as_typed_independent_pins_without_donor_files() 
         git(&back, &["fsck", "--strict"]);
     }
 }
+
+#[test]
+fn independent_git_donor_resolves_an_exact_detached_commit_not_the_donor_tip() {
+    if !external_git() {
+        eprintln!("Git executable unavailable: exact Git pin integration was not exercised.");
+        return;
+    }
+    for format in ["sha1", "sha256"] {
+        let temporary = tempfile::tempdir().unwrap();
+        let parent = temporary.path();
+        let donor = source_with_algorithm(parent, "donor", format);
+        let witness = git(&donor, &["rev-parse", "HEAD"]);
+        fs::write(donor.join("added-later"), b"new unrelated donor state").unwrap();
+        git(&donor, &["add", "added-later"]);
+        git(&donor, &["commit", "-m", "independent successor"]);
+        let latest = git(&donor, &["rev-parse", "HEAD"]);
+        assert_ne!(latest, witness);
+        git(&donor, &["checkout", "--quiet", "--detach", &latest]);
+        let tree = git(&donor, &["rev-parse", "HEAD^{tree}"]);
+        for (n, candidate) in [
+            (0, &witness[..12]),
+            (1, &tree),
+            (2, &"1".repeat(witness.len())),
+        ] {
+            let bad = parent.join(format!("refused-{n}"));
+            let result = Command::new(env!("CARGO_BIN_EXE_ravel"))
+                .args(["git", "import"])
+                .arg(&donor)
+                .args(["--from-commit", candidate, "--into"])
+                .arg(&bad)
+                .output()
+                .unwrap();
+            assert!(!result.status.success());
+            assert!(!bad.exists());
+        }
+        let native = parent.join("exact-component");
+        let result = cli(
+            parent,
+            &[
+                "git",
+                "import",
+                donor.to_str().unwrap(),
+                "--from-commit",
+                &witness,
+                "--checkout",
+                "--into",
+                native.to_str().unwrap(),
+            ],
+        );
+        assert_eq!(result["import"]["head"], "main");
+        assert_eq!(result["import"]["branches"], 1);
+        assert_eq!(result["import"]["tags"], 0);
+        assert_eq!(git(&donor, &["rev-parse", "HEAD"]), latest);
+        assert!(!native.join("added-later").exists());
+        fs::rename(&donor, parent.join("donor-offline")).unwrap();
+        cli(&native, &["verify", "--deep"]);
+        let back = parent.join("checked-git");
+        cli(
+            &native,
+            &[
+                "git",
+                "export",
+                "--algorithm",
+                format,
+                "--into",
+                back.to_str().unwrap(),
+            ],
+        );
+        assert_eq!(git(&back, &["rev-parse", "HEAD"]), witness);
+        git(&back, &["fsck", "--strict"]);
+    }
+}
