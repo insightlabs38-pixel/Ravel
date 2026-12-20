@@ -144,7 +144,11 @@ fn line_comparison<const SPARSE_REVIEW: bool>(
     if !include_edits {
         // Counts need just the length, not a traceback or tie ordering.
         // Keep the same admission bounds and exact sparse fallback above.
-        let retained = lcs_length(a, b);
+        let retained = if cells >= STAT_PROBE_MIN_CELLS && a.len().min(b.len()) >= 64 {
+            lcs_length_words(a, b)
+        } else {
+            lcs_length(a, b)
+        };
         return exact_counts(a.len(), b.len(), retained);
     }
     let mut table = vec![0u32; cells];
@@ -233,6 +237,47 @@ fn lcs_length(a: &[u32], b: &[u32]) -> usize {
         }
     }
     previous.last().copied().unwrap_or(0) as usize
+}
+
+fn lcs_length_words(a: &[u32], b: &[u32]) -> usize {
+    let (rows, columns) = if a.len() >= b.len() { (a, b) } else { (b, a) };
+    let words = columns.len().div_ceil(64);
+    if words == 0 || columns.len() * words > (128 << 10) / std::mem::size_of::<u64>() {
+        return lcs_length(a, b);
+    }
+
+    // Positions where extending the column prefix increases the LCS length.
+    // Treat the words as one unsigned bit string. Shift carry and subtract
+    // borrow must propagate from one low word into the next one.
+    let mut alphabet = HashMap::new();
+    let mut matches = Vec::<u64>::with_capacity(columns.len() * words);
+    for (column, &id) in columns.iter().enumerate() {
+        let start = *alphabet.entry(id).or_insert_with(|| {
+            let start = matches.len();
+            matches.resize(start + words, 0);
+            start
+        });
+        matches[start + column / 64] |= 1 << (column % 64);
+    }
+    let mut state = vec![0u64; words];
+    for &id in rows {
+        let Some(&start) = alphabet.get(&id) else {
+            continue; // A row symbol absent from the columns changes no prefix.
+        };
+        let mut shift = 1;
+        let mut borrow = false;
+        for (word, &symbol) in state.iter_mut().zip(&matches[start..start + words]) {
+            let old = *word;
+            let union = symbol | old;
+            let shifted = (old << 1) | shift;
+            shift = old >> 63;
+            let (diff, carry) = union.overflowing_sub(shifted);
+            let (diff, carry_in) = diff.overflowing_sub(u64::from(borrow));
+            borrow = carry || carry_in;
+            *word = union & !diff;
+        }
+    }
+    state.iter().map(|word| word.count_ones() as usize).sum()
 }
 
 #[derive(Clone, Copy, Default)]
@@ -449,6 +494,37 @@ mod sparse_tests {
         compare(b"null\0", b"binary");
         let unbounded = [b'x'; TEXT_LIMIT + 1];
         compare(&unbounded, b"over the input bound");
+    }
+
+    #[test]
+    fn word_length_keeps_carries_and_padding_correct_for_varied_alphabets() {
+        fn random_lines(state: &mut u64, length: usize, alphabet: u32) -> Vec<u32> {
+            (0..length)
+                .map(|_| {
+                    *state ^= *state << 13;
+                    *state ^= *state >> 7;
+                    *state ^= *state << 17;
+                    (*state >> 32) as u32 % alphabet
+                })
+                .collect()
+        }
+        let mut seed = 0xe415_3fca_852c_9461;
+        for a in [0, 1, 63, 64, 65, 127, 128, 129, 191, 255, 300] {
+            for b in [0, 1, 63, 64, 65, 127, 128, 129, 191, 257] {
+                for alphabet in [1, 2, 7, 31, 257, 1024] {
+                    let rows = random_lines(&mut seed, a, alphabet);
+                    let columns = random_lines(&mut seed, b, alphabet);
+                    let want = lcs_length(&rows, &columns);
+                    assert_eq!(
+                        lcs_length_words(&rows, &columns),
+                        want,
+                        "{a} × {b}, alphabet {alphabet}"
+                    );
+                    assert_eq!(lcs_length_words(&columns, &rows), want);
+                }
+            }
+        }
+        assert_eq!(lcs_length_words(&vec![0; 999], &vec![1; 999]), 0);
     }
 
     #[test]
