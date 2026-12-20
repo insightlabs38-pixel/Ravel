@@ -115,13 +115,14 @@ directory of ordinary files, or a directory collapses into one file.
 Choose the whole affected literal root. The patch records each changed
 path; a collapse also pins the complete old Tree. That means an independent
 recipient addition, even an otherwise invisible empty directory, cannot
-be discarded. Expansions containing an empty target directory are refused
-because the file-based index cannot represent them. Older patch readers
+be discarded. Empty directories inside an expansion or collapse are refused
+because the file-based index cannot represent the complete transition. Older patch readers
 reject the opt-in header rather than silently applying it.
 
-Stage with the ordinary complete recipient preimage check: structural
-patches do not use `--selected-only`. Both stage and commit leave the
-working path untouched, including on Windows. Materialize into a fresh
+The default scans the complete recipient tree. With `--selected-only`,
+stage checks touched routes and proves that every old file in a collapsed
+Tree has an explicit removal without opening unrelated subtrees. Both
+stage and commit leave the working path untouched, including on Windows. Materialize into a fresh
 directory to see the new shape; this is not support for in-place Windows
 topology changes.
 
@@ -130,3 +131,13 @@ replayed both directions after its sender went offline and kept an independent
 recipient commit and dirty working files. The focused test rejects a
 different exact Tree at the collapse site; the process-cut test checks that
 a verified body never implies that the index transaction committed.
+
+A [separate million-path test](../../research/vcs/SELECTED_TOPOLOGY_MILLION_PATHS.json)
+staged, committed, and verified each structural direction beside 1,048,576
+unrelated paths. The earlier whole-tree check hit its ordinary inventory
+budget on this fixture. This is not support for changing Windows working
+file/directory topology in place.
+
+The [selected-only Ravel replay](../../research/vcs/SELECTED_TOPOLOGY_RAVEL.json)
+also matched both paths with its sender offline and the recipient's
+independent changes untouched.

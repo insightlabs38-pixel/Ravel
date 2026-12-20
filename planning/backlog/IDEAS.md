@@ -62,11 +62,6 @@ Keep storage representation research separate from logical identity. Compare imm
   pack/object-reader design avoids additional physical reads.
   [Variant and paired evidence](../research/exchange/GIT_PACKED_SINGLE_VERIFY.md).
 
-- **Selected-only structural patch admission.** A collapse already pins
-  the old Tree, but accepting it without a complete namespace scan needs
-  a bounded proof that all removals cover that Tree, plus portable spelling
-  checks along affected ancestors. Preserve the full check until that proof
-  has independent large and stale-recipient controls.
 - **Hydrated LFS inputs in protected builds.** Detached hydration verifies
   content today. If this composition becomes a pipeline input, bind the
   hydration policy and explicit object-store identities to the action key

@@ -1,7 +1,10 @@
 #!/usr/bin/env bash
 # Replay an exact structural edit over a real immutable Ravel source.
 set -euo pipefail
-test "$#" -eq 4 || { echo "Usage: $0 RAVEL GIT_SOURCE GIT_PIN SCRATCH" >&2; exit 2; }
+[[ "$#" -eq 4 || ("$#" -eq 5 && "$5" = "--selected-only") ]] ||
+  { echo "Usage: $0 RAVEL GIT_SOURCE GIT_PIN SCRATCH [--selected-only]" >&2; exit 2; }
+verification=()
+if [[ $# == 5 ]]; then verification=("$5"); fi
 bin=$(realpath "$1"); origin=$(realpath "$2"); pin=$(git -C "$origin" rev-parse --verify "$3^{commit}")
 root=$(mktemp -d "$(realpath "$4")/ravel-topology.XXXXXX")
 trap 'rm -rf -- "$root"' EXIT
@@ -33,8 +36,8 @@ sha256sum "$root/recipient/$control" >"$root/dirty.sha"
 for move in expand contract; do
     active=$(r recipient show @|jq -er .id)
     patch=$(jq -er .patch.id "$root/$move.json")
-    r recipient patch stage "$root/$move" --expect "$active" --expect-patch "$patch" --check >/dev/null
-    r recipient patch stage "$root/$move" --expect "$active" --expect-patch "$patch" >/dev/null
+    r recipient patch stage "$root/$move" --expect "$active" --expect-patch "$patch" "${verification[@]}" --check >/dev/null
+    r recipient patch stage "$root/$move" --expect "$active" --expect-patch "$patch" "${verification[@]}" >/dev/null
     r recipient commit --author-name Fixture --author-email fixture@example.test -m "Adopt exact $move" >/dev/null
     r recipient materialize @ --path "$item" --into "$root/view-$move" >/dev/null
     # The regular working file never changes on either side of this history-only transfer.
@@ -44,6 +47,6 @@ done
 cmp "$root/view-expand/$item/notes" "$root/gold-notes"
 cmp "$root/view-expand/$item/manifest" "$root/gold-manifest"
 cmp "$root/view-contract/$item" "$root/gold-file"
-jq -cn --arg git "$pin" --slurpfile e "$root/expand.json" --slurpfile c "$root/contract.json" \
-  '{git_revision:$git,expanded_patch:$e[0].patch,collapsed_patch:$c[0].patch,exact_selected_bytes_both_directions:true,
+jq -cn --arg git "$pin" --argjson selected_only "$([[ ${#verification[@]} -eq 1 ]] && echo true || echo false)" --slurpfile e "$root/expand.json" --slurpfile c "$root/contract.json" \
+  '{git_revision:$git,selected_only:$selected_only,expanded_patch:$e[0].patch,collapsed_patch:$c[0].patch,exact_selected_bytes_both_directions:true,
     original_owner_offline:true,unrelated_commit_and_dirty_work_retained:true,working_path_unchanged:true}'

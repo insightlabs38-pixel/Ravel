@@ -28,6 +28,7 @@ pub use project_slice::{
     ProjectPatchReceipt, SealedProjectPatches,
 };
 mod slice;
+mod topology;
 pub use slice::EditSlice;
 
 const MAGIC: &[u8] = b"RAVEL-PATCH\x01";
@@ -310,6 +311,7 @@ impl Repository {
                     if let Some((Mode::Directory, tree)) =
                         crate::restore::tree_entry(self, root, &path)?
                     {
+                        verify_representable_tree(self, tree, &mut checked)?;
                         tree_preimages.push(TreeBefore {
                             path: row.path.clone(),
                             tree: tree.to_string(),
@@ -319,7 +321,7 @@ impl Repository {
                     if let Some((Mode::Directory, tree)) =
                         crate::restore::tree_entry(self, target_root, &path)?
                     {
-                        verify_ordinary_expansion(self, tree, &mut checked)?;
+                        verify_representable_tree(self, tree, &mut checked)?;
                     }
                 }
             }
@@ -445,7 +447,7 @@ impl Repository {
         let mut reader = native_input(input, None)?;
         let header = read_header(&mut reader)?;
         let changes = header.changes()?;
-        self.check_patch_preimages(expect, &changes, !header.topology, header.topology)?;
+        self.check_patch_preimages(expect, &changes, true, header.topology)?;
         self.verify_patch_preimage_bodies(&changes)?;
         let (total, checksum) = verify_patch_bodies(&changes, &mut reader, None)?;
         check_patch_id(Some(expected_patch), checksum)?;
@@ -464,7 +466,7 @@ impl Repository {
         topology: bool,
     ) -> io::Result<()> {
         if topology && selected_only {
-            return invalid("structural patches require complete recipient path verification");
+            return topology::check_selected(self, head, changes);
         }
         if selected_only {
             return preimages::check(self, head, &changes.edits);
@@ -473,10 +475,13 @@ impl Repository {
         validate_preimages(&files, &changes.edits, topology)?;
         if topology {
             let root = crate::history::load_commit(self, head)?.root;
+            let mut checked = BTreeSet::new();
             for (path, _, _) in changes.edits.iter().filter(|(_, old, _)| old.is_none()) {
                 let actual = crate::restore::tree_entry(self, root, path)?;
                 match actual {
-                    Some((Mode::Directory, tree)) if changes.trees.get(path) == Some(&tree) => {}
+                    Some((Mode::Directory, tree)) if changes.trees.get(path) == Some(&tree) => {
+                        verify_representable_tree(self, tree, &mut checked)?;
+                    }
                     None if !changes.trees.contains_key(path) => {}
                     _ => {
                         return invalid(
@@ -717,7 +722,7 @@ fn validate_destination(
     Ok(())
 }
 
-fn verify_ordinary_expansion(
+fn verify_representable_tree(
     repo: &Repository,
     root: ObjectId,
     seen: &mut BTreeSet<ObjectId>,
@@ -730,10 +735,12 @@ fn verify_ordinary_expansion(
         let crate::format::MetadataObject::Tree(entries) =
             repo.pool().get_metadata(id, Kind::Tree)?
         else {
-            return invalid("structural patch target does not contain its expected Tree");
+            return invalid("structural patch route does not contain its expected Tree");
         };
         if entries.is_empty() {
-            return invalid("native patch expansion cannot represent an empty target directory");
+            return invalid(
+                "native patch cannot represent an empty directory in a file topology change",
+            );
         }
         pending.extend(
             entries

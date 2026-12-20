@@ -983,13 +983,87 @@ fn selected_patch_stages_above_the_complete_worktree_inventory_budget() {
         fs::read(distant.join("huge/group-1023/file-1023")).unwrap(),
         b"older exact bytes"
     );
+    source
+        .stage_removals(&main, vec!["replace".parse().unwrap()])
+        .unwrap();
+    fs::remove_file(sender.join("replace")).unwrap();
+    fs::create_dir(sender.join("replace")).unwrap();
+    fs::write(sender.join("replace/child"), b"one structural child").unwrap();
+    source
+        .stage_files(vec!["replace/child".parse().unwrap()])
+        .unwrap();
+    let expanded_source = source
+        .commit_staged(&main, who(), b"expand one selected path".to_vec())
+        .unwrap();
+    let structural = root.join("structural.rvp");
+    let reverse = root.join("structural-reverse.rvp");
+    let create = |before, after, file| {
+        source
+            .write_patch_with_options(
+                &Revision::Commit(before),
+                &Revision::Commit(after),
+                file,
+                ravel::patch::PatchWriteOptions {
+                    paths: &["replace".parse().unwrap()],
+                    compact: true,
+                    topology: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+    };
+    create(new, expanded_source, &structural);
+    create(expanded_source, new, &reverse);
+    let structure = std::time::Instant::now();
+    receiver
+        .stage_patch_selected(&structural, &Revision::Commit(commit), false)
+        .unwrap();
+    let expanded = receiver
+        .commit_staged(&main, who(), b"expand exact selected path".to_vec())
+        .unwrap();
+    receiver
+        .stage_patch_selected(&reverse, &Revision::Commit(expanded), false)
+        .unwrap();
+    let contracted = receiver
+        .commit_staged(&main, who(), b"collapse exact selected path".to_vec())
+        .unwrap();
+    let structural_us = structure.elapsed().as_micros();
+    let expanded_out = root.join("expanded");
+    receiver
+        .materialize_paths(
+            &Revision::Commit(expanded),
+            &expanded_out,
+            &["replace".parse().unwrap()],
+        )
+        .unwrap();
+    assert_eq!(
+        fs::read(expanded_out.join("replace/child")).unwrap(),
+        b"one structural child"
+    );
+    let contracted_out = root.join("contracted");
+    receiver
+        .materialize_paths(
+            &Revision::Commit(contracted),
+            &contracted_out,
+            &["replace".parse().unwrap()],
+        )
+        .unwrap();
+    assert_eq!(
+        fs::read(contracted_out.join("replace")).unwrap(),
+        b"independent large recipient work"
+    );
+    assert_eq!(
+        fs::read(working.join("replace")).unwrap(),
+        b"older exact bytes"
+    );
     println!(
         "{}",
         serde_json::json!({
             "other_paths": 1_048_576, "staged_paths": 1, "legacy_refusal": legacy.to_string(),
             "legacy_check_refusal_micros": legacy_us, "selected_stage_micros": selected_us,
             "fixture_work_and_checks_micros": start.elapsed().as_micros(),
-            "patch_bytes": fs::metadata(patch).unwrap().len(), "exact_commit_and_distant_path": true
+            "patch_bytes": fs::metadata(patch).unwrap().len(), "exact_commit_and_distant_path": true,
+        "selected_structural_expand_and_collapse_verified": true, "structural_stage_and_commit_micros": structural_us
         })
     );
 }
@@ -1172,12 +1246,13 @@ fn structural_patch_replays_both_shapes_and_refuses_an_independent_directory_cha
             .put_blob(&child_bytes[..], child_bytes.len() as u64)
             .unwrap();
         let old_empty = tree(&repo, vec![]);
-        let children = tree(&repo, vec![entry("file", Mode::File, child)]);
+        let leaf_tree = tree(&repo, vec![entry("file", Mode::File, child)]);
+        let children = tree(&repo, vec![entry("nested", Mode::Directory, leaf_tree)]);
         let changed = tree(
             &repo,
             vec![
                 entry("extra-empty-directory", Mode::Directory, old_empty),
-                entry("file", Mode::File, child),
+                entry("nested", Mode::Directory, leaf_tree),
             ],
         );
         let commit = |mode, id, parents, message: &[u8]| {
@@ -1213,8 +1288,8 @@ fn structural_patch_replays_both_shapes_and_refuses_an_independent_directory_cha
         if shape == "file" {
             fs::write(path.join("slot"), bytes).unwrap();
         } else {
-            fs::create_dir(path.join("slot")).unwrap();
-            fs::write(path.join("slot/file"), child_bytes).unwrap();
+            fs::create_dir_all(path.join("slot/nested")).unwrap();
+            fs::write(path.join("slot/nested/file"), child_bytes).unwrap();
         }
         (path, repo, before, after, independent)
     };
@@ -1254,6 +1329,8 @@ fn structural_patch_replays_both_shapes_and_refuses_an_independent_directory_cha
         json(create(dir, file, &contract, true))["patch"]["paths"],
         2
     );
+    let unrepresented = root.join("empty-shape.rvp");
+    assert!(!create(other, file, &unrepresented, true).status.success() && !unrepresented.exists());
     drop(source);
     fs::rename(&owner, root.join("source-offline")).unwrap();
     let selected_only = cli(
@@ -1268,7 +1345,7 @@ fn structural_patch_replays_both_shapes_and_refuses_an_independent_directory_cha
             "--check",
         ],
     );
-    assert!(!selected_only.status.success());
+    assert!(selected_only.status.success(), "{selected_only:?}");
     let refused = cli(
         &conflict,
         &[
@@ -1281,13 +1358,18 @@ fn structural_patch_replays_both_shapes_and_refuses_an_independent_directory_cha
     );
     assert!(!refused.status.success(), "{refused:?}");
     assert!(String::from_utf8_lossy(&refused.stderr).contains("exact preimage"));
+    assert!(
+        target_conflict
+            .stage_patch_selected(&contract, &Revision::Commit(other), false)
+            .is_err()
+    );
     assert!(target_conflict.staged_entries().unwrap().is_empty());
     assert_eq!(target_conflict.read_branch(&main).unwrap(), Some(other));
     target_expand
-        .stage_patch(&expand, &Revision::Commit(file), false)
+        .stage_patch_selected(&expand, &Revision::Commit(file), false)
         .unwrap();
     target_collapse
-        .stage_patch(&contract, &Revision::Commit(dir), false)
+        .stage_patch_selected(&contract, &Revision::Commit(dir), false)
         .unwrap();
     let first = target_expand
         .commit_staged(&main, who(), b"adopt expanded structure".to_vec())
@@ -1300,7 +1382,7 @@ fn structural_patch_replays_both_shapes_and_refuses_an_independent_directory_cha
         b"stored ordinary parent"
     );
     assert_eq!(
-        fs::read(collapse.join("slot/file")).unwrap(),
+        fs::read(collapse.join("slot/nested/file")).unwrap(),
         b"stored child content"
     );
     target_expand
@@ -1310,7 +1392,7 @@ fn structural_patch_replays_both_shapes_and_refuses_an_independent_directory_cha
         .materialize(&Revision::Commit(second), &root.join("collapsed"))
         .unwrap();
     assert_eq!(
-        fs::read(root.join("expanded/slot/file")).unwrap(),
+        fs::read(root.join("expanded/slot/nested/file")).unwrap(),
         b"stored child content"
     );
     assert_eq!(

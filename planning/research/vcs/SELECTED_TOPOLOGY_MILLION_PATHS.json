@@ -1,0 +1,12 @@
+{
+  "exact_commit_and_distant_path": true,
+  "fixture_work_and_checks_micros": 5612029,
+  "legacy_check_refusal_micros": 5556593,
+  "legacy_refusal": "too many immutable tree entries for comparison",
+  "other_paths": 1048576,
+  "patch_bytes": 426,
+  "selected_stage_micros": 2296,
+  "selected_structural_expand_and_collapse_verified": true,
+  "staged_paths": 1,
+  "structural_stage_and_commit_micros": 8944
+}
