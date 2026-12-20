@@ -378,6 +378,8 @@ impl Repository {
         }
         crate::journal::ensure_idle(&txn)?;
         migrate(&txn)?;
+        #[cfg(windows)]
+        let entries = self.windows_index_projection(&txn, active, entries)?;
         let mut changed = 0;
         if !entries.is_empty() {
             let mut upsert = txn
@@ -406,6 +408,44 @@ impl Repository {
             bump(&txn)?;
         }
         txn.commit().map_err(sql_error)?;
+        Ok(entries)
+    }
+
+    #[cfg(windows)]
+    fn windows_index_projection(
+        &self,
+        tx: &Transaction<'_>,
+        active: &BranchName,
+        mut entries: Vec<StagedEntry>,
+    ) -> io::Result<Vec<StagedEntry>> {
+        // Win32 reports ordinary file bytes only. Preserve the exact logical
+        // executable bit from the staged row or its committed predecessor.
+        // The branch/index are held behind the same publication transaction.
+        if entries.is_empty() {
+            return Ok(entries);
+        }
+        let root = read_branch(tx, active)?
+            .map(|tip| crate::history::load_commit(self, tip).map(|commit| commit.root))
+            .transpose()?;
+        let mut staged = tx
+            .prepare("SELECT mode FROM staged WHERE path=?1")
+            .map_err(sql_error)?;
+        for entry in &mut entries {
+            use rusqlite::OptionalExtension as _;
+            let prior = staged
+                .query_row([entry.path.as_str()], |row| row.get::<_, u8>(0))
+                .optional()
+                .map_err(sql_error)?;
+            let executable = match (prior, root) {
+                (Some(mode), _) => mode == Mode::Executable as u8,
+                (None, Some(root)) => crate::restore::tree_entry(self, root, &entry.path)?
+                    .is_some_and(|(mode, _)| mode == Mode::Executable),
+                (None, None) => false,
+            };
+            if executable {
+                entry.mode = Mode::Executable;
+            }
+        }
         Ok(entries)
     }
 

@@ -546,7 +546,7 @@ impl Manifest {
                         pending.push((full.to_owned(), entry.child, depth + 1));
                     }
                     Mode::File => files += 1,
-                    Mode::Executable if cfg!(unix) => files += 1,
+                    Mode::Executable if cfg!(any(unix, windows)) => files += 1,
                     Mode::Symlink if allow_links => (),
                     mode => {
                         let unavailable = match mode {

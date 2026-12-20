@@ -424,7 +424,9 @@ fn compare_file_buffered(
             Mode::Executable
         }
     };
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    let mode = expected.0; // Git executable metadata has no distinct Win32 file mode.
+    #[cfg(not(any(unix, windows)))]
     let mode = Mode::File;
     Ok(
         (ObjectId(*digest.finalize().as_bytes()) != expected.1 || mode != expected.0)

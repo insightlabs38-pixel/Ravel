@@ -127,7 +127,7 @@ pub(crate) fn open_directory(current: Dir, component: &str) -> io::Result<Dir> {
 }
 
 fn ensure_supported(mode: Mode) -> io::Result<()> {
-    if mode == Mode::File || cfg!(unix) && mode == Mode::Executable {
+    if mode == Mode::File || cfg!(any(unix, windows)) && mode == Mode::Executable {
         Ok(())
     } else {
         Err(io::Error::new(

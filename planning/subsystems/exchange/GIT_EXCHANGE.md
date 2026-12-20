@@ -302,3 +302,11 @@ commits respectively. Both common directories were then taken offline;
 independent Git checked the reverse exports, including their exact branch
 tips and full fsck. [Receipts](../../research/exchange/GIT_LINKED_HOLDOUT.jsonl)
 and [reproducer](../../../scripts/linked-git-import-holdout.sh).
+
+Windows projects ordinary bytes from Git executable entries without
+claiming a POSIX permission bit on disk. The logical native mode stays
+in the Commit and staged replacements inherit it, so an independent Git
+export retains mode 100755 after a Windows edit. Case aliases, read-only
+replacement, symlinks and structural in-place switches remain under
+their existing guards. Git's own Windows interoperability similarly
+distinguishes tracked mode from [filesystem mode reporting](https://git-scm.com/docs/git-config#Documentation/git-config.txt-corefileMode).

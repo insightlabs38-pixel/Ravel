@@ -48,7 +48,7 @@ impl Repository {
             if old
                 .into_iter()
                 .chain(new)
-                .any(|state| state.0 != Mode::File)
+                .any(|state| !matches!(state.0, Mode::File | Mode::Executable))
             {
                 return Err(io::Error::new(
                     io::ErrorKind::Unsupported,
@@ -1917,7 +1917,7 @@ mod windows_tests {
     }
 
     #[test]
-    fn windows_checkout_refuses_alias_readonly_and_foreign_modes_before_journaling() {
+    fn windows_checkout_rejects_aliases_and_readonly_but_retains_logical_mode() {
         let tmp = tempfile::tempdir().unwrap();
         let (repo, _, after, destination) = fixture(tmp.path());
         let exact = tmp.path().join("tracked");
@@ -1951,12 +1951,13 @@ mod windows_tests {
         else {
             panic!("fixture missing tree");
         };
+        let unchanged_blob = tree[0].child;
         let tree = repo
             .pool()
             .put_metadata(&MetadataObject::Tree(vec![TreeEntry {
                 name: b"tracked".to_vec(),
                 mode: Mode::Executable,
-                child: tree[0].child,
+                child: unchanged_blob,
             }]))
             .unwrap();
         let foreign = repo
@@ -1973,11 +1974,28 @@ mod windows_tests {
         let special = "foreign".parse().unwrap();
         repo.compare_and_set_branch(&special, None, foreign)
             .unwrap();
-        let error = repo.record_switch_intent(&special).unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+        let operation = repo.record_switch_intent(&special).unwrap();
+        repo.apply_pending_switch(operation).unwrap();
+        repo.cleanup_completed_switch(operation).unwrap();
         assert!(repo.pending_switch().unwrap().is_none());
-        assert_eq!(fs::read(exact).unwrap(), b"later exact bytes");
-        assert_eq!(repo.current_branch().unwrap().as_str(), "main");
+        assert_eq!(fs::read(&exact).unwrap(), b"later exact bytes");
+        assert_eq!(repo.current_branch().unwrap().as_str(), "foreign");
+        let tracked = "tracked".parse().unwrap();
+        assert!(
+            crate::status::compare_file(
+                &Dir::open_ambient_dir(tmp.path(), ambient_authority()).unwrap(),
+                &tracked,
+                (Mode::Executable, unchanged_blob)
+            )
+            .unwrap()
+            .is_none()
+        );
+        fs::write(&exact, b"edited on Windows").unwrap();
+        assert_eq!(
+            repo.stage_files(vec![tracked]).unwrap()[0].mode,
+            Mode::Executable
+        );
+        repo.verify(true).unwrap();
     }
     #[test]
     fn windows_fast_forward_merge_finishes_exactly_after_a_worktree_cut() {
