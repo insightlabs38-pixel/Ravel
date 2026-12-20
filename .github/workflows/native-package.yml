@@ -6,6 +6,8 @@ on:
       - '.github/workflows/native-package.yml'
       - 'scripts/package-portable.py'
       - 'scripts/compare-native-zips.py'
+      - 'src/lib.rs'
+      - 'Cargo.toml'
   workflow_dispatch:
 permissions:
   contents: read

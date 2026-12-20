@@ -7,6 +7,7 @@ on:
       - '.github/workflows/portability.yml'
       - 'Cargo.toml'
       - 'Cargo.lock'
+      - 'src/lib.rs'
       - 'src/local_project_remote.rs'
       - 'src/local_remote.rs'
       - 'tests/local_remote_compare.rs'
