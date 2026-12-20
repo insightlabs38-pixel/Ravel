@@ -75,6 +75,7 @@ struct ImportLimits {
     preserve_device_names: bool,
     compact_blobs: bool,
     group_metadata: bool,
+    progress: Option<fn(GitMigrationProgress)>,
 }
 const NORMAL_IMPORT: ImportLimits = ImportLimits {
     refs: MAX_REFS,
@@ -88,6 +89,7 @@ const NORMAL_IMPORT: ImportLimits = ImportLimits {
     preserve_device_names: false,
     compact_blobs: false,
     group_metadata: false,
+    progress: None,
 };
 const DISPOSABLE_CHECK: ImportLimits = ImportLimits {
     refs: MAX_REFS,
@@ -101,7 +103,37 @@ const DISPOSABLE_CHECK: ImportLimits = ImportLimits {
     preserve_device_names: false,
     compact_blobs: false,
     group_metadata: false,
+    progress: None,
 };
+
+/// Observable milestones for local Git exchange. No progress is an admission
+/// or publication receipt; CLI publication is reported only after success.
+#[derive(Clone, Copy, Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GitMigrationPhase {
+    Translating,
+    SealingStorage,
+    VerifyingNativeGraph,
+    MaterializingCheckout,
+    Published,
+}
+
+#[derive(Clone, Copy, Debug, Serialize)]
+pub struct GitMigrationProgress {
+    pub phase: GitMigrationPhase,
+    pub mapped_objects: usize,
+}
+
+impl ImportLimits {
+    fn observe(self, phase: GitMigrationPhase, mapped_objects: usize) {
+        if let Some(report) = self.progress {
+            report(GitMigrationProgress {
+                phase,
+                mapped_objects,
+            });
+        }
+    }
+}
 
 /// Supported local Git repository object-name formats. Native IDs are independent.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -484,6 +516,7 @@ fn import_resolved(
     } = settings;
     source.object_cache_size(8 << 20);
     let (refs, excluded) = read_selection(&source)?;
+    limits.observe(GitMigrationPhase::Translating, 0);
     // Git translation may leave isolated verified objects on failure, but
     // the destination itself never becomes ready before its exact ref set.
     if !precreated {
@@ -550,6 +583,7 @@ fn import_resolved(
             locally_recovered_objects = reader.locally_recovered_objects;
             Ok(reader.map)
         })?;
+        limits.observe(GitMigrationPhase::SealingStorage, map.len());
         if let Some(ingest) = ingest {
             local.require_pending_git_import()?;
             compact_packs = ingest.install(local.pool())?;
@@ -576,8 +610,10 @@ fn import_resolved(
                 "Git refs changed during import; no refs were installed",
             ));
         }
+        limits.observe(GitMigrationPhase::VerifyingNativeGraph, map.len());
         publish_fresh_import(local, &refs, &map, limits.objects)?;
         if checkout {
+            limits.observe(GitMigrationPhase::MaterializingCheckout, map.len());
             let head = map[&refs.branch[refs.head.as_str()]].id;
             local.materialize_pending_import(head)?;
         }
@@ -1080,6 +1116,7 @@ impl<'a> ImportReader<'a, '_> {
                             kind: Kind::Blob,
                         },
                     );
+                    self.observe_frontier();
                     continue;
                 }
             }
@@ -1102,6 +1139,7 @@ impl<'a> ImportReader<'a, '_> {
                         kind: Kind::Blob,
                     },
                 );
+                self.observe_frontier();
                 continue;
             }
             if finalizing {
@@ -1114,6 +1152,7 @@ impl<'a> ImportReader<'a, '_> {
                     },
                 );
                 active.remove(&id);
+                self.observe_frontier();
             } else {
                 if !active.insert(id) {
                     return Err(invalid("Git graph contains a cycle"));
@@ -1142,6 +1181,14 @@ impl<'a> ImportReader<'a, '_> {
             .get(&start)
             .copied()
             .ok_or_else(|| invalid("Git translation lost its root"))
+    }
+
+    fn observe_frontier(&self) {
+        const BATCH: usize = 16_384;
+        let count = self.map.len();
+        if count % BATCH == 0 {
+            self.limits.observe(GitMigrationPhase::Translating, count);
+        }
     }
 
     fn mapped(&self, id: GitId, kind: Kind) -> io::Result<ObjectId> {
@@ -1840,6 +1887,8 @@ pub struct GitExportOptions {
     pub ref_budget: Option<usize>,
     /// Caller-approved typed graph size and maximum pending frontier.
     pub object_budget: Option<usize>,
+    /// Optionally observe exact export verification and staging milestones.
+    pub progress_observer: Option<fn(GitMigrationProgress)>,
 }
 
 pub fn export(source: &Repository, into: &Path) -> io::Result<GitExport> {
@@ -2006,7 +2055,16 @@ fn export_refs_budgeted(
         return Err(invalid("native ref count exceeds Git export budget"));
     }
     let object_budget = crate::verify::graph_budget(options.object_budget)?;
+    let observe = |phase, mapped_objects| {
+        if let Some(report) = options.progress_observer {
+            report(GitMigrationProgress {
+                phase,
+                mapped_objects,
+            });
+        }
+    };
     let roots = refs.iter().map(|row| (row.kind, row.id)).collect();
+    observe(GitMigrationPhase::VerifyingNativeGraph, 0);
     if let Some(mut remaining) = large_blob_budget {
         crate::verify::walk_with_blob_check_and_budget(
             source,
@@ -2086,6 +2144,7 @@ fn export_refs_budgeted(
         .packed
         .then(|| packed_export::PackedExport::create(&bare, git.object_hash()))
         .transpose()?;
+    observe(GitMigrationPhase::Translating, 0);
     let mut writer = ExportWriter {
         packed,
         preserve_device_names: options.preserve_device_names,
@@ -2094,6 +2153,7 @@ fn export_refs_budgeted(
         map: HashMap::new(),
         large_bytes_left: large_blob_budget,
         object_budget,
+        progress_observer: options.progress_observer,
     };
     // All edits stay inside an unpublished bare Git repository. Bound
     // simultaneous lock handles for large exports; attest every ref at EOF.
@@ -2149,6 +2209,7 @@ fn export_refs_budgeted(
         }
     }
     let count = writer.map.len();
+    observe(GitMigrationPhase::SealingStorage, count);
     if let Some(packed) = writer.packed.take() {
         packed.finish()?;
         // Do not use the handle that opened the empty object directory.
@@ -2421,6 +2482,7 @@ struct ExportWriter<'a> {
     map: HashMap<ObjectId, (GitId, Kind)>,
     large_bytes_left: Option<u64>,
     object_budget: usize,
+    progress_observer: Option<fn(GitMigrationProgress)>,
 }
 
 impl ExportWriter<'_> {
@@ -2462,6 +2524,7 @@ impl ExportWriter<'_> {
                     self.git.write_blob(data).map_err(git_err)?.detach()
                 };
                 self.map.insert(id, (exported, kind));
+                self.observe_frontier();
                 continue;
             }
             let metadata = self.local.pool().get_metadata(id, kind)?;
@@ -2469,6 +2532,7 @@ impl ExportWriter<'_> {
                 let oid = self.finalize(metadata)?;
                 self.map.insert(id, (oid, kind));
                 active.remove(&id);
+                self.observe_frontier();
             } else {
                 if !active.insert(id) {
                     return Err(invalid("native graph contains a cycle"));
@@ -2482,6 +2546,19 @@ impl ExportWriter<'_> {
             }
         }
         self.mapped(start, kind)
+    }
+
+    fn observe_frontier(&self) {
+        let mapped_objects = self.map.len();
+        if let Some(report) = self
+            .progress_observer
+            .filter(|_| mapped_objects % 16_384 == 0)
+        {
+            report(GitMigrationProgress {
+                phase: GitMigrationPhase::Translating,
+                mapped_objects,
+            });
+        }
     }
 
     fn mapped(&self, id: ObjectId, kind: Kind) -> io::Result<GitId> {

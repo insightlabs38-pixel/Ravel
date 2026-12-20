@@ -972,3 +972,10 @@ signed Git Commits. The default verifier refused, while widened packed
 reverse export preserved the exact upstream tip and parent and passed
 strict Git fsck with the Git sender offline. This is a capacity proof:
 the full debug export took about ten minutes on the qualified host.
+
+Add `--progress` to `git import` or `git export` for newline-delimited
+JSON on stderr. Translation counts are emitted every 16,384 mapped
+objects; independent verification, sealing, materialization (when
+requested) and publication have distinct phases. The ordinary stdout
+report is unchanged. A denied or interrupted operation does not emit a
+published event.

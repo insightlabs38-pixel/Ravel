@@ -14,6 +14,8 @@ pub struct GitImportOptions {
     pub large_blob_budget: Option<u64>,
     pub ref_budget: Option<usize>,
     pub object_budget: Option<usize>,
+    /// Optionally observe exact admitted translation and staging milestones.
+    pub progress_observer: Option<fn(GitMigrationProgress)>,
 }
 
 /// Source-independent import policy; the donor/ref selection stays separate.
@@ -40,6 +42,7 @@ impl GitImportOptions {
             large_blob_budget: self.large_blob_budget,
             refs: ref_budget(self.ref_budget)?,
             objects: crate::verify::graph_budget(self.object_budget)?,
+            progress: self.progress_observer,
             ..NORMAL_IMPORT
         })
     }

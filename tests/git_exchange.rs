@@ -4720,3 +4720,119 @@ fn exact_git_migration_and_native_verification_share_explicit_object_admission()
     assert_eq!(self::git(&exported, &["rev-parse", "HEAD"]), head);
     self::git(&exported, &["fsck", "--full", "--strict"]);
 }
+
+#[test]
+fn git_migration_progress_keeps_receipt_separate_and_reports_publication_only_when_visible() {
+    if !external_git() {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let src = source(home, "progress-source");
+    let dest = home.join("materialized");
+    let run = |limit: &str| {
+        Command::new(env!("CARGO_BIN_EXE_ravel"))
+            .args(["--json", "git", "import"])
+            .arg(&src)
+            .args([
+                "--checkout",
+                "--progress",
+                "--object-budget",
+                limit,
+                "--into",
+            ])
+            .arg(&dest)
+            .output()
+            .unwrap()
+    };
+    let refused = run("4");
+    assert!(!refused.status.success());
+    assert!(!String::from_utf8_lossy(&refused.stderr).contains("published"));
+    assert!(!dest.exists());
+    let accepted = run("5");
+    assert!(
+        accepted.status.success(),
+        "{}",
+        String::from_utf8_lossy(&accepted.stderr)
+    );
+    let receipt: serde_json::Value = serde_json::from_slice(&accepted.stdout).unwrap();
+    let events: Vec<serde_json::Value> = String::from_utf8_lossy(&accepted.stderr)
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let phases: Vec<_> = events
+        .iter()
+        .map(|event| event["phase"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        phases,
+        [
+            "translating",
+            "sealing_storage",
+            "verifying_native_graph",
+            "materializing_checkout",
+            "published"
+        ]
+    );
+    assert_eq!(events[0]["mapped_objects"], 0);
+    assert_eq!(
+        events[4]["mapped_objects"],
+        receipt["import"]["mapped_objects"]
+    );
+    assert_eq!(
+        fs::read(dest.join("nested/core")).unwrap(),
+        b"original text\n"
+    );
+    let reverse = home.join("progress-reverse");
+    let export = |budget| {
+        Command::new(env!("CARGO_BIN_EXE_ravel"))
+            .arg("--json")
+            .arg("--at")
+            .arg(&dest)
+            .args([
+                "git",
+                "export",
+                "--progress",
+                "--packed",
+                "--object-budget",
+                budget,
+                "--into",
+            ])
+            .arg(&reverse)
+            .output()
+            .unwrap()
+    };
+    let refused = export("4");
+    assert!(!refused.status.success());
+    assert!(!String::from_utf8_lossy(&refused.stderr).contains("published"));
+    assert!(!reverse.exists());
+    let accepted = export("5");
+    assert!(
+        accepted.status.success(),
+        "{}",
+        String::from_utf8_lossy(&accepted.stderr)
+    );
+    let receipt: serde_json::Value = serde_json::from_slice(&accepted.stdout).unwrap();
+    let events: Vec<serde_json::Value> = String::from_utf8_lossy(&accepted.stderr)
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let phases: Vec<_> = events
+        .iter()
+        .map(|event| event["phase"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        phases,
+        [
+            "verifying_native_graph",
+            "translating",
+            "sealing_storage",
+            "published"
+        ]
+    );
+    assert_eq!(events[3]["mapped_objects"], receipt["export"]["objects"]);
+    assert_eq!(
+        git(&reverse, &["rev-parse", "HEAD"]),
+        git(&src, &["rev-parse", "HEAD"])
+    );
+}

@@ -439,6 +439,9 @@ enum GitCommand {
         /// Explicit typed object and dependency-frontier budget (default: one million).
         #[arg(long)]
         object_budget: Option<usize>,
+        /// Write migration phases as newline-separated JSON to stderr.
+        #[arg(long)]
+        progress: bool,
     },
     /// Write a JSON manifest of explicitly selected local Git branch and tag object IDs.
     CaptureRefSet {
@@ -578,6 +581,9 @@ enum GitCommand {
         /// Explicit typed object and dependency-frontier budget (default: one million).
         #[arg(long)]
         object_budget: Option<usize>,
+        /// Write exact export phases as newline-separated JSON to stderr.
+        #[arg(long)]
+        progress: bool,
     },
     /// Preview or fetch a pinned local Git branch into an inactive native branch.
     BridgeFetch {
@@ -1807,6 +1813,13 @@ fn materialize(
     }
 }
 
+fn print_git_migration_progress(progress: ravel::git_exchange::GitMigrationProgress) {
+    let mut stderr = std::io::stderr().lock();
+    if serde_json::to_writer(&mut stderr, &progress).is_ok() {
+        let _ = writeln!(stderr);
+    }
+}
+
 fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
     use ravel::git_exchange;
     let mut out = io::stdout().lock();
@@ -1833,6 +1846,7 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
             ref_set,
             ref_budget,
             object_budget,
+            progress,
         } => {
             let options = git_exchange::GitImportOptions {
                 checkout: *checkout,
@@ -1846,6 +1860,7 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
                 large_blob_budget: *large_blob_budget,
                 ref_budget: ref_budget.map(|n| n as usize),
                 object_budget: *object_budget,
+                progress_observer: progress.then_some(print_git_migration_progress),
             };
             let report = if *local_partial {
                 let donors = missing_from
@@ -1901,6 +1916,7 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
                 || *group_metadata
                 || ref_budget.is_some()
                 || object_budget.is_some()
+                || *progress
                 || (*checkout && *preserve_gitlinks)
             {
                 git_exchange::import_preserving_metadata(source, into, branch.as_ref(), options)?
@@ -1936,6 +1952,12 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
                     None => git_exchange::import(source, into)?,
                 }
             };
+            if *progress {
+                print_git_migration_progress(git_exchange::GitMigrationProgress {
+                    phase: git_exchange::GitMigrationPhase::Published,
+                    mapped_objects: report.mapped_objects,
+                });
+            }
             if cli.json {
                 writeln!(out, "{}", json!({"schema":1,"import":report}))
             } else {
@@ -2188,6 +2210,7 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
             large_blob_budget,
             ref_budget,
             object_budget,
+            progress,
         } => {
             let repo = repository_at(cli)?;
             let options = git_exchange::GitExportOptions {
@@ -2197,6 +2220,7 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
                 preserve_device_names: *preserve_device_names,
                 ref_budget: ref_budget.map(|n| n as usize),
                 object_budget: *object_budget,
+                progress_observer: progress.then_some(print_git_migration_progress),
             };
             let report = if *reftable {
                 let default = "main".parse().map_err(io::Error::other)?;
@@ -2224,6 +2248,12 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
             } else {
                 git_exchange::export_with_options(&repo, into, options)?
             };
+            if *progress {
+                print_git_migration_progress(git_exchange::GitMigrationProgress {
+                    phase: git_exchange::GitMigrationPhase::Published,
+                    mapped_objects: report.objects,
+                });
+            }
             if cli.json {
                 writeln!(out, "{}", json!({"schema":1,"export":report}))
             } else {
