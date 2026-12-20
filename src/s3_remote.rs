@@ -716,6 +716,11 @@ impl S3Remote {
         }))
     }
 
+    /// Read just the named remote ref; do not list branches or download any objects.
+    pub fn head(&self, branch: &BranchName) -> io::Result<Option<ObjectId>> {
+        Ok(self.read_ref(branch)?.map(|reference| reference.head))
+    }
+
     pub fn branches(&self) -> io::Result<Vec<(BranchName, ObjectId)>> {
         self.branches_with_width(TRANSFER_BATCH_OBJECTS)
     }
@@ -2207,6 +2212,8 @@ mod tests {
         let mut expected = stored_branch_fixture(&remote, 23, repo.info().id, head);
         assert_eq!(remote.branches().unwrap(), expected);
         assert_eq!(remote.branches_with_width(1).unwrap(), expected);
+        let target = expected[2].0.clone();
+        assert_eq!(remote.head(&target).unwrap(), Some(head));
         let listed = expected.iter().map(|(branch, _)| branch.clone()).collect();
         let removed = expected.remove(8).0;
         let key = remote
@@ -2224,6 +2231,12 @@ mod tests {
             .put(&key, b"invalid ref fixture".to_vec(), PutMode::Create)
             .unwrap();
         assert!(remote.branches().is_err());
+        assert_eq!(remote.head(&target).unwrap(), Some(head));
+        assert_eq!(
+            remote.head(&"missing/branch".parse().unwrap()).unwrap(),
+            None
+        );
+        assert!(remote.head(&removed).is_err());
         let validated = remote.branches_with_width(1).unwrap_err();
         assert_eq!(
             remote.branches().unwrap_err().to_string(),

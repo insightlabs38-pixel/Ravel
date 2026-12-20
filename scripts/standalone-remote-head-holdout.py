@@ -29,7 +29,9 @@ with tempfile.TemporaryDirectory(dir=scratch, prefix="ravel-exact-remote-head-")
     initial_history = cli(native, "verify", "--deep")["verification"]["objects"]["commits"]
     assert initial_history == 355
     cli(root, "remote", "init", remote)
+    assert cli(root, "remote", "head", remote) == {"schema": 1, "branch": "main", "head": None}
     cli(native, "remote", "push", remote)
+    assert cli(root, "remote", "head", remote)["head"] == old
 
     contents = b"an exact new file after the observed head\n"
     (native / "guarded-path.txt").write_bytes(contents)
@@ -47,6 +49,10 @@ with tempfile.TemporaryDirectory(dir=scratch, prefix="ravel-exact-remote-head-")
     parked, output = root / "parked-payload", root / "verified-output"
     payload.rename(parked)
     names = {p.name for p in root.iterdir()}
+    observed = cli(root, "remote", "head", remote)
+    assert observed == {"schema": 1, "branch": "main", "head": head}
+    assert cli(root, "remote", "head", remote, "--branch", "unpublished/branch")["head"] is None
+    assert {p.name for p in root.iterdir()} == names
     legs = [("clone", ()), ("clone", ("--packed",)), ("export-paths", ("--select", "guarded-path.txt"))]
     for command, flags in legs:
         err = cli(root, "remote", command, remote, *flags, "--expect-head", old, "--into", output, status=3)
@@ -69,5 +75,7 @@ with tempfile.TemporaryDirectory(dir=scratch, prefix="ravel-exact-remote-head-")
         shutil.rmtree(output)
     print(json.dumps({"git_fixture": pin, "source_commits": initial_history,
                       "verified_clone_commits": expected_history, "exact_matched_legs": len(legs),
+                      "named_head_read_with_missing_payload": observed["head"],
+                      "absent_named_branch_returned_null": True,
                       "stale_ref_refused_before_missing_payload": True,
                       "stale_destinations_and_staging_unchanged": True}, sort_keys=True))

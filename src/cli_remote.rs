@@ -25,6 +25,12 @@ pub(super) enum RemoteCommand {
     List {
         path: PathBuf,
     },
+    /// Read one filesystem-remote branch ref without listing or fetching.
+    Head {
+        path: PathBuf,
+        #[arg(long, default_value = "main")]
+        branch: BranchName,
+    },
     /// Compare exact local and filesystem-remote Commit histories without fetching.
     Compare {
         path: PathBuf,
@@ -180,6 +186,10 @@ pub(super) enum RemoteCommand {
         branch: BranchName,
     },
 }
+fn named_head(branch: &BranchName, head: Option<ObjectId>) -> serde_json::Value {
+    json!({"schema":1,"branch":branch.as_str(),"head":head.map(|id| id.to_string())})
+}
+
 fn check_workspace_scope(
     components: &[String],
     paths: &[ravel::path::RepoPath],
@@ -220,6 +230,9 @@ pub(super) fn run(cli: &crate::Cli, c: &RemoteCommand) -> io::Result<()> {
                 .map(|(branch, head)| json!({"branch":branch.as_str(),"head":head.to_string()}))
                 .collect();
             json!({"schema":1,"branches":rows})
+        }
+        RemoteCommand::Head { path, branch } => {
+            named_head(branch, LocalRemote::open(path)?.head(branch)?)
         }
         RemoteCommand::Compare { path, from, branch } => {
             let repository = crate::repository_at(cli)?;
@@ -380,6 +393,16 @@ pub(super) fn run(cli: &crate::Cli, c: &RemoteCommand) -> io::Result<()> {
             out,
             "Transferred Project {} through Snapshot {}",
             receipt["project"], receipt["snapshot"]
+        )
+    } else if let Some(head) = result
+        .get("head")
+        .filter(|_| result.get("branch").is_some())
+    {
+        writeln!(
+            out,
+            "{}: {}",
+            result["branch"].as_str().unwrap_or_default(),
+            head.as_str().unwrap_or("(no remote branch)")
         )
     } else if let Some(comparison) = result.get("comparison") {
         writeln!(
@@ -582,6 +605,11 @@ enum S3Command {
         #[arg(long)]
         project: Option<uuid::Uuid>,
     },
+    /// Read one S3 branch ref without listing or fetching.
+    Head {
+        #[arg(long, default_value = "main")]
+        branch: BranchName,
+    },
     /// Upload the exact verified closure before advancing the expected remote head.
     Push {
         #[arg(long, default_value = "@")]
@@ -756,6 +784,7 @@ fn s3(cli: &crate::Cli, args: &S3Args) -> io::Result<serde_json::Value> {
             json!({"schema":1,"workspace_export":export,"transferred_object_bytes":object_bytes,
                 "transferred_descriptor_bytes":descriptor_bytes})
         }
+        S3Command::Head { branch } => named_head(branch, remote.head(branch)?),
         S3Command::List { project } => {
             let heads = if let Some(project) = project {
                 remote.project_branches(*project)?

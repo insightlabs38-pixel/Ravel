@@ -89,6 +89,37 @@ fn actual_endpoint_round_trips_and_proves_conditional_ref_updates() {
     );
     let listed: serde_json::Value = serde_json::from_slice(&cli.stdout).unwrap();
     assert_eq!(listed["branches"][0]["head"], head.to_string());
+    for (branch, expected) in [
+        ("main", serde_json::json!(head.to_string())),
+        ("unpublished/branch", serde_json::Value::Null),
+    ] {
+        let result = std::process::Command::new(env!("CARGO_BIN_EXE_ravel"))
+            .args([
+                "--json",
+                "remote",
+                "s3",
+                "--endpoint",
+                &endpoint,
+                "--bucket",
+                &bucket,
+                "--prefix",
+                &prefix,
+                "head",
+                "--branch",
+                branch,
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&result.stdout).unwrap(),
+            serde_json::json!({"schema":1,"branch":branch,"head":expected}),
+        );
+    }
     let retry = remote
         .push(&repo, &Revision::Current, &main, Some(head))
         .unwrap();

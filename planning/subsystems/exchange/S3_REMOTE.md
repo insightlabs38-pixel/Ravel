@@ -11,6 +11,12 @@ ravel remote s3 --endpoint https://s3.example.com --bucket repos --prefix exampl
 
 The repository profile also supports `list`, `fetch --into TRACKING [--base EXACT_OLD_HEAD]`, and Unix `pull`. Fetch moves only a new inactive ref; pull uses the same guarded native worktree transition as local transfer. Source Blob and metadata IDs are native, not S3 ETags. Remote objects are verified before ref publication, and remote ref writes use the observed ETag plus an explicit fast-forward expectation. The adapter proves both conditional operations on a fresh disposable probe key before ref writes. A non-qualifying endpoint is refused rather than receiving an unconditional ref overwrite. Use a dedicated prefix and endpoint, and do not mutate Ravel objects outside the protocol. The adapter needs read, list, and write permissions there; it attempts to delete its own probe key but does not delete repository objects. On ambiguous network failures, inspect the ref before retrying.
 
+For an exact guard without a prefix listing, use the repository
+`head --branch NAME` subcommand (with global `--json` for automation).
+It validates the remote marker and the named ref, not the referenced
+Commit or its payloads. Missing branches return `head: null`. Discovery
+does not make the later transfer atomic: use `--expect-head` there.
+
 The standalone repository profile keeps existing raw records for Blobs up to 64 MiB and bounded canonical metadata. Larger Blobs up to 512 MiB use a versioned ordered descriptor and immutable parts of up to 8 MiB. An exact clone checks each part and streams it directly to the unpublished native pool object, where the full Blob identity is verified before publication. A present raw record is never bypassed. An older reader can still use raw-only histories but refuses to finish a clone/fetch of a history with segmented Blobs. The 2 GiB logical transfer and object count limits remain. Already confirmed objects and unchanged parts are not uploaded again; standalone push receipts count new native records and uploaded object-body bytes, excluding descriptor and control overhead. An interrupted upload can leave immutable unreferenced parts; retry verifies and reuses them. Neither profile uses the provider multipart API or implements remote garbage collection. Run `bash scripts/qualify-s3.sh` on Linux amd64 to launch a verified RustFS 1.1.0 loopback fixture and test real requests. The default test suite uses no server or credentials.
 
 ## Project Snapshot refs

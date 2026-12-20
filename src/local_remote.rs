@@ -84,6 +84,10 @@ impl LocalRemote {
     pub fn root(&self) -> &Path {
         &self.root
     }
+    /// Observe just the named ref without verifying or transferring its objects.
+    pub fn head(&self, branch: &BranchName) -> io::Result<Option<ObjectId>> {
+        self.store.read_branch(branch)
+    }
     pub fn branches(&self) -> io::Result<Vec<(BranchName, ObjectId)>> {
         self.store.branches()
     }

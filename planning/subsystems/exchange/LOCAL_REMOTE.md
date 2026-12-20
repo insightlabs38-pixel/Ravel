@@ -6,6 +6,13 @@ The local remote is a native filesystem directory, not a server. Its permissions
 - `remote fetch PATH --branch NAME --into TRACKING [--base EXACT_ID]` verifies the selected closure and installs a new inactive branch without editing working files. A supplied base must be a strict ancestor, valid in the receiver, and consistent with the source inventory.
 - `remote clone PATH --branch NAME --into NEW_DIRECTORY` materializes a fresh verified repository with its own identity. The private clone pool groups directory barriers before publishing its internal ref; every payload is still individually checked and flushed. On Linux, macOS and Windows it publishes the complete prepared checkout and metadata with one same-volume no-replace directory move. A process cut before that move may leave a private staging directory, not the requested destination; a late occupant is never replaced. Unix `remote pull PATH` keeps the existing guarded fast-forward/worktree recovery path. Pull does not overwrite local edits.
 
+To discover the exact guard for a subsequent transfer, use
+`ravel --json remote head PATH --branch NAME`. It reads only the named
+repository ref, returns `head: null` for an unpublished name, and does
+not verify the Commit or its payload. Another publisher can still
+advance after this observation: pass the returned ID to
+`--expect-head` when fetching, cloning, or exporting paths.
+
 Direct local exchange uses the same native object types, exact payload identities, depth/record/byte bounds, and canonical accounting as the file bundle. It verifies transferred Blobs from one source handle into the destination's checked staging path and never relies on size or existence alone. It does not create a temporary full bundle. An interruption can retain verified immutable objects, but a ref is not advanced before the exact closure is available and the ref expectation is checked again.
 
 Independent tests compare full/thin receipts against ordinary file bundles, corrupt both sides separately, exercise a competing publisher and process exits before push and clone publication, and prove retry from the exact verified objects. Dirty worktree refusal and exact pull are covered by the prior workflow. The optimized holdout script seeds ordinary native histories and checks every transfer's receipt plus independent native deep verification.
