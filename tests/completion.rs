@@ -70,11 +70,17 @@ fn bash_completion_matches_nested_product_commands() {
                 COMP_WORDS=(ravel project workspace mat)
                 COMP_CWORD=3
                 _ravel ravel mat workspace
-                [[ ${COMPREPLY[*]} == materialize ]] || exit 5
+                [[ " ${COMPREPLY[*]} " == *" materialize "* ]] || exit 5
+                [[ " ${COMPREPLY[*]} " == *" materialize-lfs "* ]] || exit 6
                 COMP_WORDS=(ravel project workspace materialize --)
                 COMP_CWORD=4
                 _ravel ravel -- materialize
-                [[ " ${COMPREPLY[*]} " == *" --into "* ]] || exit 6
+                [[ " ${COMPREPLY[*]} " == *" --into "* ]] || exit 7
+                COMP_WORDS=(ravel project workspace materialize-lfs --)
+                COMP_CWORD=4
+                _ravel ravel -- materialize-lfs
+                [[ " ${COMPREPLY[*]} " == *" --store "* ]] || exit 8
+                [[ " ${COMPREPLY[*]} " == *" --byte-budget "* ]] || exit 9
             "#,
             "completion-test",
         ])
