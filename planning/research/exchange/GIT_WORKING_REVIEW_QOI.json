@@ -1,0 +1,29 @@
+{
+  "creation": {
+    "action": "create",
+    "algorithm": "sha1",
+    "branch": "qoi/demo",
+    "git_tip": "ffb2d2cb74a1de60819b21b939f7209aa53e91c1",
+    "installed_objects": 0,
+    "native_tip": "ec81f6110c7ab58dcf2623bd37309051bf164463aedbe512ab5ff72a52e9212b",
+    "previous": null,
+    "published": true,
+    "review_ref": "refs/ravel/review/qoi/demo",
+    "verified_objects": 934
+  },
+  "advance": {
+    "action": "fast_forward",
+    "algorithm": "sha1",
+    "branch": "qoi/demo",
+    "git_tip": "606ef1435136ffa573d8f4836ef140d1e1815c0f",
+    "installed_objects": 3,
+    "installed_pack": "312deb94c5dbdcce3aac80184c1ae1e56a15a57b",
+    "native_tip": "e4a7035996769d1a26d0950564baabf9c901474d67dd5e4348571bfa658b8bae",
+    "previous": "ffb2d2cb74a1de60819b21b939f7209aa53e91c1",
+    "published": true,
+    "review_ref": "refs/ravel/review/qoi/demo",
+    "verified_objects": 937
+  },
+  "strict_fsck": true,
+  "checkout_control_and_local_bytes_unchanged": true
+}

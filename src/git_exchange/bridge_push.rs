@@ -1,4 +1,4 @@
-//! Explicit fast-forward-only publication to a local bare Git repository.
+//! Exact local Git publication: a bare branch or an isolated review ref.
 use super::*;
 use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
 use cap_std::{
@@ -24,6 +24,8 @@ pub struct GitBridgePushOptions {
     pub preserve_device_names: bool,
     /// Install the exact missing Git objects as one verified immutable pack.
     pub packed: bool,
+    /// Publish under refs/ravel/review instead of writing a Git branch.
+    pub review: bool,
     /// Require the explicitly approved bare reftable profile.
     pub reftable: bool,
 }
@@ -32,6 +34,8 @@ pub struct GitBridgePushOptions {
 pub struct GitBridgePush {
     pub algorithm: &'static str,
     pub branch: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub review_ref: Option<String>,
     pub native_tip: String,
     pub previous: Option<String>,
     pub git_tip: String,
@@ -75,6 +79,7 @@ pub fn push_bridge_with_options(
         object_budget,
         preserve_device_names,
         packed,
+        review,
         reftable: approved_table,
     } = options;
     let object_budget = crate::verify::graph_budget(object_budget)?;
@@ -86,22 +91,36 @@ pub fn push_bridge_with_options(
     }
     let preview = request.preview;
     let target = open_local(request.target)?;
-    if !target.is_bare() {
-        return Err(invalid("Git bridge publication requires a bare repository"));
+    if review && (approved_table || preserve_device_names) {
+        return Err(invalid(
+            "Git review refs require portable paths and the files ref profile",
+        ));
     }
-    match fs::symlink_metadata(target.git_dir().join("worktrees")) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => (),
-        Err(error) => return Err(error),
-        Ok(_) => {
+    if !review {
+        if !target.is_bare() {
             return Err(invalid(
-                "Git bridge publication refuses registered worktrees",
+                "Git branch publication requires a bare repository; use --review-ref to stage a review in a working repository",
             ));
+        }
+        match fs::symlink_metadata(target.git_dir().join("worktrees")) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+            Err(error) => return Err(error),
+            Ok(_) => {
+                return Err(invalid(
+                    "Git branch publication refuses registered worktrees",
+                ));
+            }
         }
     }
     let location = fs::canonicalize(target.git_dir())?;
     let identity = same_file::Handle::from_path(&location)?;
     let directory = Dir::open_ambient_dir(&location, ambient_authority())?;
-    let name = format!("refs/heads/{}", request.branch.as_str());
+    let namespace = if review {
+        "refs/ravel/review/"
+    } else {
+        "refs/heads/"
+    };
+    let name = format!("{namespace}{}", request.branch.as_str());
     let expected = request
         .expected_git
         .map(|text| {
@@ -127,13 +146,13 @@ pub fn push_bridge_with_options(
     };
     let read_tip = || match &table {
         Some(observer) => observer.branch_tip(algorithm, request.branch),
-        None => bare_ref(&target, &name),
+        None => direct_git_ref(&target, &name),
     };
     let observed = read_tip()?;
     if observed != expected || source.inspect_revision(request.from)?.id != request.expected_native
     {
         return Err(stale(
-            "Git branch or native revision differs from the exact expectation",
+            "Git ref or native revision differs from the exact expectation",
         ));
     }
     let mut large_sizes = BTreeMap::new();
@@ -197,7 +216,7 @@ pub fn push_bridge_with_options(
             .any(|&(git, kind)| git == old && kind == Kind::Commit)
     }) {
         return Err(stale(
-            "Git branch diverged; no destination objects or refs were changed",
+            "Git ref diverged; no destination objects or refs were changed",
         ));
     }
     let packed_writer = exporter.packed.take();
@@ -319,7 +338,7 @@ pub fn push_bridge_with_options(
         };
         durable().map_err(|error: io::Error| {
             io::Error::other(format!(
-                "Git branch was updated to {tip}, but its durability check failed: {error}"
+                "Git ref was updated to {tip}, but its durability check failed: {error}"
             ))
         })?;
     } else if publish {
@@ -337,13 +356,14 @@ pub fn push_bridge_with_options(
         // error after this point is reported as such, not as an absent write.
         sync_ref(&directory, &name).map_err(|e| {
             io::Error::other(format!(
-                "Git branch was updated to {tip}, but its durability check failed: {e}"
+                "Git ref was updated to {tip}, but its durability check failed: {e}"
             ))
         })?;
     }
     Ok(GitBridgePush {
         algorithm: algorithm.name(),
         branch: request.branch.as_str().into(),
+        review_ref: review.then_some(name),
         native_tip: request.expected_native.to_string(),
         previous: expected.map(|id| id.to_string()),
         git_tip: tip.to_string(),
@@ -460,15 +480,15 @@ fn verify_record(
     }
 }
 
-fn bare_ref(target: &gix::Repository, name: &str) -> io::Result<Option<GitId>> {
+fn direct_git_ref(target: &gix::Repository, name: &str) -> io::Result<Option<GitId>> {
     let Some(reference) = target.try_find_reference(name).map_err(git_err)? else {
         return Ok(None);
     };
     match reference.target() {
         gix::refs::TargetRef::Object(id) => Ok(Some(id.to_owned())),
-        gix::refs::TargetRef::Symbolic(_) => {
-            Err(invalid("Git bridge cannot write a symbolic branch ref"))
-        }
+        gix::refs::TargetRef::Symbolic(_) => Err(invalid(
+            "Git bridge cannot write a symbolic destination ref",
+        )),
     }
 }
 

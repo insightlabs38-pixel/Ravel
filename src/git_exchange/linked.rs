@@ -7,9 +7,9 @@ use std::path::Component;
 const MAX_CONTROL: u64 = 32 << 10;
 
 #[derive(Debug, Eq, PartialEq)]
-struct LinkedControl {
+pub(super) struct LinkedControl {
     source: PathBuf,
-    administrative: PathBuf,
+    pub(super) administrative: PathBuf,
     head: LinkedHead,
 }
 
@@ -128,6 +128,20 @@ pub(super) fn import_detached_with_limits(
 }
 
 impl LinkedControl {
+    pub(super) fn for_branch(
+        worktree: &Path,
+        common: &Path,
+        branch: &BranchName,
+    ) -> io::Result<Self> {
+        let control = Self::capture(worktree, common)?;
+        if !matches!(&control.head, LinkedHead::Attached(head) if head == branch) {
+            return Err(invalid(
+                "linked Git worktree is not attached to the selected branch",
+            ));
+        }
+        Ok(control)
+    }
+
     fn capture(worktree: &Path, common: &Path) -> io::Result<Self> {
         if !fs::symlink_metadata(worktree)?.is_dir() {
             return Err(invalid("linked Git worktree must be an ordinary directory"));
@@ -175,11 +189,11 @@ impl LinkedControl {
             head,
         })
     }
-    fn recheck(&self, source: &Path, common: &Path) -> io::Result<()> {
+    pub(super) fn recheck(&self, source: &Path, common: &Path) -> io::Result<()> {
         if Self::capture(source, common)? != *self {
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
-                "Git worktree linkage changed during import",
+                "Git worktree linkage changed during verification",
             ));
         }
         Ok(())

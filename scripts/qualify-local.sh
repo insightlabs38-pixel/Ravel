@@ -12,7 +12,7 @@ if [[ -n "${CARGO_BUILD_TARGET:-}" ]]; then
     printf '%s\n' 'Local qualification executes a native binary; unset CARGO_BUILD_TARGET.' >&2
     exit 2
 fi
-for required in cargo python3 curl; do
+for required in cargo python3 curl git; do
     if ! command -v "$required" >/dev/null; then
         printf 'Missing prerequisite: %s\n' "$required" >&2
         exit 2

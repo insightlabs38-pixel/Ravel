@@ -30,6 +30,8 @@ pub struct GitBridgeFetchOptions<'a> {
     pub packed: bool,
     /// The only approved local fallback stores for a shallow/partial source.
     pub donor_paths: &'a [&'a Path],
+    /// Approve the common Git store backing the selected linked worktree.
+    pub linked_common: Option<&'a Path>,
     /// Require the selected read-only Git reftable profile.
     pub reftable: bool,
 }
@@ -108,6 +110,7 @@ pub fn fetch_bridge_with_options(
         object_budget,
         packed,
         donor_paths,
+        linked_common,
         reftable: approved_table,
     } = options;
     let defaults = if request.preview {
@@ -152,11 +155,18 @@ pub fn fetch_bridge_with_options(
         let tx = db.transaction().map_err(sql_error)?;
         local_expectation(&tx, request)?
     };
+    let store_path = linked_common.unwrap_or(request.source);
     let mut source = if donor_paths.is_empty() {
-        open_local(request.source)?
+        open_local(store_path)?
     } else {
-        open_local_layout(request.source, shallow::Layout::Optional, true)?
+        open_local_layout(store_path, shallow::Layout::Optional, true)?
     };
+    let common_directory = fs::canonicalize(source.git_dir())?;
+    let linked_control = linked_common
+        .map(|_| {
+            linked::LinkedControl::for_branch(request.source, &common_directory, request.upstream)
+        })
+        .transpose()?;
     let boundary_seal = shallow::optional_boundary_seal(source.git_dir(), source.object_hash())?;
     if donor_paths.is_empty() && boundary_seal.is_some() {
         return Err(stale(
@@ -166,7 +176,11 @@ pub fn fetch_bridge_with_options(
     let donors = partial::open_donors(&source, donor_paths)?;
     let partial_bodies = (!donor_paths.is_empty()).then_some(PartialBodies { donors: &donors });
     source.object_cache_size(8 << 20);
-    let directory = fs::canonicalize(source.git_dir())?;
+    let directory = linked_control
+        .as_ref()
+        .map_or(common_directory.as_path(), |control| {
+            control.administrative.as_path()
+        });
     let directory = directory
         .to_str()
         .ok_or_else(|| invalid("Git bridge requires a portable absolute source path"))?
@@ -181,7 +195,7 @@ pub fn fetch_bridge_with_options(
         ));
     }
     let table = if approved_table {
-        Some(reftable::SelectedRefs::open(request.source, &source)?)
+        Some(reftable::SelectedRefs::open(store_path, &source)?)
     } else {
         if reftable::uses_reftable(&source) {
             return Err(invalid(
@@ -192,6 +206,9 @@ pub fn fetch_bridge_with_options(
     };
     let selected = BTreeSet::from([request.upstream.as_str()]);
     let read_selected = || -> io::Result<SourceRefs> {
+        if let Some(control) = &linked_control {
+            control.recheck(request.source, &common_directory)?;
+        }
         if shallow::optional_boundary_seal(source.git_dir(), source.object_hash())? != boundary_seal
         {
             return Err(stale(

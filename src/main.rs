@@ -739,15 +739,22 @@ enum GitCommand {
         /// Approve a local fallback object store for a shallow or partial source.
         #[arg(long)]
         missing_from: Vec<PathBuf>,
+        /// Approve the common Git object store of this linked source worktree.
+        #[arg(long)]
+        linked_common: Option<PathBuf>,
         /// Read the exact branch from a local Git reftable, without writing Git refs.
         #[arg(long)]
         reftable: bool,
     },
-    /// Preview or advance a local bare Git branch from an exact native revision.
+    /// Publish an exact native revision to a local Git branch or isolated review ref.
     BridgePush {
         target: PathBuf,
-        #[arg(long)]
-        branch: ravel::refs::BranchName,
+        /// Name of the branch in a bare Git repository.
+        #[arg(long, required_unless_present = "review_ref")]
+        branch: Option<ravel::refs::BranchName>,
+        /// Name beneath refs/ravel/review; never moves a local Git branch.
+        #[arg(long, conflicts_with_all = ["branch", "reftable", "preserve_device_names"])]
+        review_ref: Option<ravel::refs::BranchName>,
         #[arg(long, default_value = "@")]
         from: ravel::selector::Revision,
         #[arg(long)]
@@ -2625,6 +2632,7 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
             packed,
             object_budget,
             missing_from,
+            linked_common,
             reftable,
         } => {
             let repo = repository_at(cli)?;
@@ -2652,6 +2660,7 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
                     packed: *packed,
                     object_budget: *object_budget,
                     donor_paths: &donors,
+                    linked_common: linked_common.as_deref(),
                     reftable: *reftable,
                 },
             )?;
@@ -2677,6 +2686,7 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
         GitCommand::BridgePush {
             target,
             branch,
+            review_ref,
             from,
             expect_native,
             expect_git,
@@ -2692,7 +2702,10 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
                 &repository_at(cli)?,
                 &git_exchange::GitBridgePushRequest {
                     target,
-                    branch,
+                    branch: branch
+                        .as_ref()
+                        .or(review_ref.as_ref())
+                        .expect("Git destination group checked"),
                     from,
                     expected_native: *expect_native,
                     expected_git: expect_git.as_deref(),
@@ -2704,6 +2717,7 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
                     object_budget: *object_budget,
                     preserve_device_names: *preserve_device_names,
                     reftable: *reftable,
+                    review: review_ref.is_some(),
                 },
             )?;
             if cli.json {
@@ -2713,7 +2727,7 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
                     out,
                     "{} {} at {} ({})",
                     result.action,
-                    result.branch,
+                    result.review_ref.as_deref().unwrap_or(&result.branch),
                     result.git_tip,
                     if *plan {
                         "preview only"

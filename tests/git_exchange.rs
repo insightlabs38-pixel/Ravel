@@ -6682,3 +6682,226 @@ fn packed_inbound_bridge_reuses_verified_content_without_raising_reader_floor() 
     assert_eq!(freeze["action"], "unchanged");
     assert!(!receiver.join("addition").exists());
 }
+
+#[test]
+fn bridge_tracks_exact_attached_linked_worktree_without_touching_git_or_active_branch() {
+    if !external_git() {
+        eprintln!("Git executable unavailable: linked bridge integration was not exercised.");
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let common = source(home, "source");
+    git(&common, &["update-index", "--chmod=-x", "nested/core"]);
+    git(&common, &["commit", "-m", "ordinary portable mode"]);
+    let main = git(&common, &["rev-parse", "HEAD"]);
+    let linked = home.join("linked");
+    git(
+        &common,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "parallel",
+            linked.to_str().unwrap(),
+        ],
+    );
+    let native = home.join("native");
+    fs::create_dir(&native).unwrap();
+    let repo = ravel::repository::Repository::initialize(&native).unwrap();
+    let tracking = "incoming".parse().unwrap();
+    let active = repo.current_branch().unwrap();
+    let git_command = |store: Option<&Path>, pin: &str, previous: Option<&str>, plan: bool| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_ravel"));
+        cmd.current_dir(&native)
+            .args(["--json", "git", "bridge-fetch"])
+            .arg(&linked)
+            .args([
+                "--branch",
+                "parallel",
+                "--expect-git",
+                pin,
+                "--into",
+                "incoming",
+            ]);
+        if let Some(store) = store {
+            cmd.arg("--linked-common").arg(store);
+        }
+        if let Some(previous) = previous {
+            cmd.args(["--expect-local", previous, "--reuse-boundary"]);
+        }
+        if plan {
+            cmd.arg("--plan");
+        }
+        cmd.output().unwrap()
+    };
+    let first = git(&linked, &["rev-parse", "HEAD"]);
+    let wrong = source(home, "wrong");
+    assert!(!git_command(None, &first, None, false).status.success());
+    assert!(
+        !git_command(Some(&wrong), &first, None, false)
+            .status
+            .success()
+    );
+    let preview = git_command(Some(&common), &first, None, true);
+    assert!(preview.status.success(), "{preview:?}");
+    assert_eq!(repo.read_branch(&tracking).unwrap(), None);
+    let accepted = git_command(Some(&common), &first, None, false);
+    assert!(accepted.status.success(), "{accepted:?}");
+    let accepted: serde_json::Value = serde_json::from_slice(&accepted.stdout).unwrap();
+    let previous = accepted["bridge"]["native_tip"].as_str().unwrap();
+    assert_eq!(accepted["bridge"]["git_tip"], first);
+
+    fs::write(linked.join("new"), b"committed linked bytes").unwrap();
+    git(&linked, &["add", "new"]);
+    git(&linked, &["commit", "-m", "linked successor"]);
+    let second = git(&linked, &["rev-parse", "HEAD"]);
+    fs::write(linked.join("new"), b"dirty bytes from user").unwrap();
+    git(&linked, &["checkout", "--detach"]);
+    assert!(
+        !git_command(Some(&common), &second, Some(previous), false)
+            .status
+            .success()
+    );
+    assert_eq!(
+        repo.read_branch(&tracking).unwrap().unwrap().to_string(),
+        previous
+    );
+    git(&linked, &["checkout", "parallel"]);
+    let updated = git_command(Some(&common), &second, Some(previous), false);
+    assert!(updated.status.success(), "{updated:?}");
+    let updated: serde_json::Value = serde_json::from_slice(&updated.stdout).unwrap();
+    assert_eq!(updated["bridge"]["git_tip"], second);
+    assert_eq!(updated["bridge"]["reused_boundary"]["git_commit"], first);
+    assert_eq!(repo.current_branch().unwrap(), active);
+    assert_eq!(repo.read_branch(&active).unwrap(), None);
+    assert_eq!(git(&common, &["rev-parse", "HEAD"]), main);
+    assert_eq!(git(&linked, &["rev-parse", "HEAD"]), second);
+    assert_eq!(
+        fs::read(linked.join("new")).unwrap(),
+        b"dirty bytes from user"
+    );
+    repo.verify(true).unwrap();
+}
+
+#[test]
+#[cfg(unix)]
+fn outbound_review_ref_updates_working_git_without_changing_any_checkout() {
+    if !external_git() {
+        eprintln!("Git executable unavailable: review-ref interoperability was not exercised.");
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let target = source(home, "working-git");
+    git(&target, &["update-index", "--chmod=-x", "nested/core"]);
+    git(&target, &["commit", "-m", "ordinary portable mode"]);
+    let old_git = git(&target, &["rev-parse", "HEAD"]);
+    let linked = home.join("linked");
+    git(
+        &target,
+        &["worktree", "add", "-b", "linked", linked.to_str().unwrap()],
+    );
+    let native = home.join("native");
+    cli(
+        home,
+        &[
+            "git",
+            "import",
+            target.to_str().unwrap(),
+            "--into",
+            native.to_str().unwrap(),
+            "--checkout",
+        ],
+    );
+    let raw = |path: &Path| fs::read(path).unwrap();
+    let git_index = raw(&target.join(".git/index"));
+    let linked_admin = target.join(".git/worktrees/linked");
+    let linked_index = raw(&linked_admin.join("index"));
+    let head = raw(&target.join(".git/HEAD"));
+    let linked_head = raw(&linked_admin.join("HEAD"));
+    fs::write(target.join("nested/core"), b"dirty primary").unwrap();
+    fs::write(linked.join("nested/core"), b"dirty linked").unwrap();
+    let first = cli(&native, &["show", "@"])["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let add = |destination: &str, id: &str, expected: Option<&str>, plan: bool| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_ravel"));
+        cmd.current_dir(&native)
+            .args(["--json", "git", "bridge-push"])
+            .arg(&target);
+        let (option, name) = if destination == "main" {
+            ("--branch", destination)
+        } else {
+            ("--review-ref", destination)
+        };
+        cmd.args([option, name, "--expect-native", id, "--packed"]);
+        if let Some(expected) = expected {
+            cmd.args(["--expect-git", expected]);
+        } else {
+            cmd.arg("--expect-absent");
+        }
+        if plan {
+            cmd.arg("--plan");
+        }
+        cmd.output().unwrap()
+    };
+    let review = "campaign/build";
+    let review_path = "refs/ravel/review/campaign/build";
+    assert!(!add("main", &first, Some(&old_git), false).status.success());
+    assert!(add(review, &first, None, true).status.success());
+    assert!(!target.join(".git").join(review_path).exists());
+    let initial = add(review, &first, None, false);
+    assert!(initial.status.success(), "{initial:?}");
+    assert_eq!(git(&target, &["rev-parse", review_path]), old_git);
+    fs::write(native.join("native-only"), b"review proposal").unwrap();
+    cli(&native, &["add", "native-only"]);
+    cli(
+        &native,
+        &[
+            "commit",
+            "-m",
+            "native successor",
+            "--author-name",
+            "Fixture",
+            "--author-email",
+            "fixture@example.test",
+        ],
+    );
+    let second = cli(&native, &["show", "@"])["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(!add(review, &second, None, false).status.success());
+    let result = add(review, &second, Some(&old_git), false);
+    assert!(result.status.success(), "{result:?}");
+    let result: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(result["bridge"]["review_ref"], review_path);
+    assert_eq!(result["bridge"]["action"], "fast_forward");
+    assert_eq!(
+        git(&target, &["rev-parse", review_path]),
+        result["bridge"]["git_tip"]
+    );
+    assert_eq!(
+        git(
+            &target,
+            &["show", "refs/ravel/review/campaign/build:native-only"]
+        ),
+        "review proposal"
+    );
+    assert_eq!(
+        git(
+            &target,
+            &["rev-parse", "refs/heads/main", "refs/heads/linked"]
+        ),
+        format!("{old_git}\n{old_git}")
+    );
+    assert_eq!(raw(&target.join(".git/HEAD")), head);
+    assert_eq!(raw(&linked_admin.join("HEAD")), linked_head);
+    assert_eq!(raw(&target.join(".git/index")), git_index);
+    assert_eq!(raw(&linked_admin.join("index")), linked_index);
+    assert_eq!(raw(&target.join("nested/core")), b"dirty primary");
+    assert_eq!(raw(&linked.join("nested/core")), b"dirty linked");
+    git(&target, &["fsck", "--strict", "--no-dangling"]);
+}

@@ -1327,3 +1327,33 @@ recovered 14,201 of 14,262 objects from a local donor and preserved 982
 signed commit envelopes. The packed Git round trip passed strict fsck.
 [Receipt](../../research/exchange/GIT_OFFLINE_BRIDGE_RIPGREP.json) and
 [reproducer](../../../scripts/git-offline-bridge-holdout.sh).
+
+### Review a native change in an existing Git checkout
+
+An attached Git worktree can be a bridge source when its common store is
+explicitly approved. Use `git bridge-fetch LINKED --linked-common COMMON
+--branch BRANCH --expect-git GIT_COMMIT --into TRACKING`. Ravel
+checks both worktree pointers and the attached branch before observing
+the approved repository, and rechecks them at publication. It reads
+committed objects only, never the linked working files or its index.
+A different registered worktree is a different source for bridge
+receipts even if it shares the same Git object store.
+
+A local working Git repository can receive a review without exposing a
+new Git branch or replacing writable files. Use `git bridge-push GIT_REPO
+--review-ref NAME --from TRACKING --expect-native NATIVE_COMMIT
+--expect-absent --packed`. Read it in Git with
+`git log refs/ravel/review/NAME`. For a later fast-forward, replace
+`--expect-absent` with `--expect-git OLD_GIT_COMMIT`. This is a
+dedicated Git ref namespace, not a checked-out branch. Normal
+`--branch` publication still requires a bare repository, and review
+writes use the files ref store on Unix. See the
+[Git repository layout](https://git-scm.com/docs/gitrepository-layout)
+for shared refs and per-worktree control files.
+
+The [ripgrep linked-source holdout](../../research/exchange/GIT_LINKED_BRIDGE_RIPGREP.json)
+reused the prior exact tip, preserved the worktree controls, and
+returned 14,265 Git objects under strict fsck. The
+[QOI working-repository holdout](../../research/exchange/GIT_WORKING_REVIEW_QOI.json)
+published exactly three new packed objects on its fast-forward, while both
+Git checkouts kept their HEAD, index and local bytes unchanged.
