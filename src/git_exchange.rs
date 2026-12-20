@@ -82,6 +82,7 @@ struct ImportLimits {
     preserve_encoding: bool,
     preserve_device_names: bool,
     compact_blobs: bool,
+    reuse_verified_blobs: bool,
     group_metadata: bool,
     progress: Option<fn(GitMigrationProgress)>,
 }
@@ -97,6 +98,7 @@ const NORMAL_IMPORT: ImportLimits = ImportLimits {
     preserve_encoding: false,
     preserve_device_names: false,
     compact_blobs: false,
+    reuse_verified_blobs: false,
     group_metadata: false,
     progress: None,
 };
@@ -112,6 +114,7 @@ const DISPOSABLE_CHECK: ImportLimits = ImportLimits {
     preserve_encoding: false,
     preserve_device_names: false,
     compact_blobs: false,
+    reuse_verified_blobs: false,
     group_metadata: false,
     progress: None,
 };
@@ -1349,7 +1352,16 @@ impl<'a> ImportReader<'a, '_> {
             }
             if expected == GitKind::Blob {
                 let native = if let Some(ingest) = self.blob_ingest.as_deref_mut() {
-                    ingest.store(raw.data.as_slice())?
+                    if self.limits.reuse_verified_blobs {
+                        let expected = crate::object::blob_id(&raw.data);
+                        if self.pool.verified_existing_blob(expected)? {
+                            expected
+                        } else {
+                            ingest.store(raw.data.as_slice())?
+                        }
+                    } else {
+                        ingest.store(raw.data.as_slice())?
+                    }
                 } else {
                     self.pool
                         .store_imported_blob(raw.data.as_slice(), raw.data.len() as u64)?

@@ -13,7 +13,6 @@ use std::{
     fs::File,
     io::{self, BufReader, BufWriter, Seek, SeekFrom, Write},
 };
-use tempfile::NamedTempFile;
 
 const ENCODING: PackEncoding = PackEncoding::Compact;
 
@@ -23,7 +22,7 @@ struct Record {
 }
 
 pub(crate) struct CompactIngest {
-    spool: NamedTempFile,
+    spool: File,
     output: BufWriter<File>,
     entries: BTreeMap<ObjectId, Record>,
     next: u64,
@@ -32,9 +31,9 @@ pub(crate) struct CompactIngest {
 
 impl CompactIngest {
     pub(crate) fn new(pool: &LoosePool) -> io::Result<Self> {
-        let spool = NamedTempFile::new_in(pool.root())?;
+        let spool = tempfile::tempfile_in(pool.root())?;
         Ok(Self {
-            output: BufWriter::new(spool.reopen()?),
+            output: BufWriter::new(spool.try_clone()?),
             spool,
             entries: BTreeMap::new(),
             next: 0,
@@ -94,7 +93,13 @@ impl CompactIngest {
     /// Install only into the still-unpublished import pool. The catalog
     /// independently validates physical and logical bytes before admitting it.
     pub(crate) fn install(self, pool: &LoosePool) -> io::Result<usize> {
-        self.install_with_bounds(pool, MAX_ROWS, MAX_BYTES)
+        self.install_with_bounds(pool, MAX_ROWS, MAX_BYTES, false)
+    }
+
+    /// The caller has checked the existing reader fence. Catalog
+    /// publication remains additive and never retires an existing route.
+    pub(crate) fn install_fenced(self, pool: &LoosePool) -> io::Result<usize> {
+        self.install_with_bounds(pool, MAX_ROWS, MAX_BYTES, true)
     }
 
     fn install_with_bounds(
@@ -102,13 +107,14 @@ impl CompactIngest {
         pool: &LoosePool,
         max_rows: usize,
         max_bytes: u64,
+        additive: bool,
     ) -> io::Result<usize> {
         self.output.flush()?;
         if self.output.get_ref().metadata()?.len() != self.next {
             return invalid("compact import spool length disagrees with written records");
         }
         drop(self.output);
-        let mut input = BufReader::new(self.spool.reopen()?);
+        let mut input = BufReader::new(self.spool.try_clone()?);
         let mut builder: Option<crate::pack_catalog::RestorePack> = None;
         let mut decoded = 0;
         let mut rows = 0;
@@ -118,10 +124,14 @@ impl CompactIngest {
                 return invalid("compact record exceeds its pack batch budget");
             }
             if rows == max_rows || decoded > max_bytes - record.decoded {
-                builder
+                let complete = builder
                     .take()
-                    .ok_or_else(|| io::Error::other("compact import lost its pack builder"))?
-                    .publish()?;
+                    .ok_or_else(|| io::Error::other("compact import lost its pack builder"))?;
+                if additive {
+                    complete.publish_additive()?;
+                } else {
+                    complete.publish()?;
+                }
                 installed += 1;
                 decoded = 0;
                 rows = 0;
@@ -138,7 +148,11 @@ impl CompactIngest {
             rows += 1;
         }
         if let Some(builder) = builder {
-            builder.publish()?;
+            if additive {
+                builder.publish_additive()?;
+            } else {
+                builder.publish()?;
+            }
             installed += 1;
         }
         Ok(installed)
@@ -156,7 +170,7 @@ mod tests {
         let mut spool = CompactIngest::new(&pool).unwrap();
         let id = spool.store(b"exact known content").unwrap();
         spool.output.flush().unwrap();
-        let mut damaged = spool.spool.reopen().unwrap();
+        let mut damaged = spool.spool.try_clone().unwrap();
         damaged
             .seek(SeekFrom::Start(ENCODING.header_bytes()))
             .unwrap();
@@ -178,7 +192,7 @@ mod tests {
                 (id, bytes)
             })
             .into();
-        assert_eq!(spool.install_with_bounds(&pool, 3, 8192).unwrap(), 3);
+        assert_eq!(spool.install_with_bounds(&pool, 3, 8192, false).unwrap(), 3);
         for (id, bytes) in rows {
             let mut restored = Vec::new();
             pool.copy_blob_sized(id, bytes.len() as u64, &mut restored)

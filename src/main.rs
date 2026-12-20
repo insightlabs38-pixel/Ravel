@@ -733,6 +733,9 @@ enum GitCommand {
         /// Bound Git graph translation and exact native closure verification.
         #[arg(long)]
         object_budget: Option<usize>,
+        /// Put new bounded Blob bodies in packs on an already fenced receiver.
+        #[arg(long)]
+        packed: bool,
         /// Read the exact branch from a local Git reftable, without writing Git refs.
         #[arg(long)]
         reftable: bool,
@@ -2616,6 +2619,7 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
             reuse_boundary,
             large_blob_budget,
             decoded_byte_budget,
+            packed,
             object_budget,
             reftable,
         } => {
@@ -2637,6 +2641,7 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
                     large_blob_budget: *large_blob_budget,
                     decoded_byte_budget: *decoded_byte_budget,
                     preserve_gitlinks: *preserve_gitlinks,
+                    packed: *packed,
                     object_budget: *object_budget,
                     reftable: *reftable,
                 },

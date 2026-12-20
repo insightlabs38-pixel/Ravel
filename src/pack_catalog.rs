@@ -262,13 +262,23 @@ impl RestorePack {
     }
 
     pub(crate) fn publish(self) -> io::Result<Attachment> {
+        self.publish_with_existing(false)
+    }
+
+    pub(crate) fn publish_additive(self) -> io::Result<Attachment> {
+        self.publish_with_existing(true)
+    }
+
+    fn publish_with_existing(self, allow_existing: bool) -> io::Result<Attachment> {
         let (stage, count) = self.writer.finish()?;
         let expected = physical_size(stage.as_file())?;
         // The actual frame count was backpatched. Independently hash the
         // completed physical bytes from the owned inode, without a second copy.
         let identity = hash_physical(&mut stage.reopen()?, expected, &mut io::sink())?;
         let attached = publish_stage(&self.root, stage, expected, identity)?;
-        if !attached.new_pack || attached.entries != count || attached.newly_registered != count {
+        if attached.entries != count
+            || !allow_existing && (!attached.new_pack || attached.newly_registered != count)
+        {
             return invalid("packed restore catalog differs from the checked Blob set");
         }
         Ok(attached)

@@ -26,6 +26,8 @@ pub struct GitBridgeFetchOptions {
     pub preserve_gitlinks: bool,
     /// Bound Git graph translation and the exact native closure, separately.
     pub object_budget: Option<usize>,
+    /// Stage small incoming Blobs in additive verified packs on a fenced receiver.
+    pub packed: bool,
     /// Require the selected read-only Git reftable profile.
     pub reftable: bool,
 }
@@ -39,6 +41,8 @@ pub struct GitBridgeFetch {
     pub native_tip: String,
     pub previous: Option<String>,
     pub observed_objects: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub packed_batches: Option<usize>,
     pub preserved_signed_commits: usize,
     pub action: &'static str,
     pub published: bool,
@@ -98,6 +102,7 @@ pub fn fetch_bridge_with_options(
         decoded_byte_budget,
         preserve_gitlinks,
         object_budget,
+        packed,
         reftable: approved_table,
     } = options;
     let defaults = if request.preview {
@@ -128,6 +133,16 @@ pub fn fetch_bridge_with_options(
         Some(repo.lock_worktree(false)?)
     };
     let mut db = database(&repo.info().root.join(".ravel"), false)?;
+    if packed && !request.preview && !repo.pool().has_guarded_lease() {
+        let floor: u32 = db
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .map_err(sql_error)?;
+        if floor < crate::bundle::PACKED_RESTORE_SCHEMA {
+            return Err(invalid(
+                "packed Git bridge needs an existing packed-reader fence or a guarded pool",
+            ));
+        }
+    }
     let prior = {
         let tx = db.transaction().map_err(sql_error)?;
         local_expectation(&tx, request)?
@@ -196,6 +211,7 @@ pub fn fetch_bridge_with_options(
                 native_tip: tip.to_string(),
                 previous: Some(tip.to_string()),
                 observed_objects: old.objects,
+                packed_batches: packed.then_some(0),
                 preserved_signed_commits: old.signed_commits,
                 action: "unchanged",
                 published: false,
@@ -241,11 +257,14 @@ pub fn fetch_bridge_with_options(
     } else {
         repo
     };
+    let mut pack_ingest = packed
+        .then(|| crate::blob_pack::CompactIngest::new(target.pool()))
+        .transpose()?;
     let mut population = target.pool().record_population();
     let mut importer = ImportReader {
         git: &source,
         pool: &mut population,
-        blob_ingest: None,
+        blob_ingest: pack_ingest.as_mut(),
         metadata_ingest: None,
         map: boundary
             .map(|(git, id)| {
@@ -262,6 +281,7 @@ pub fn fetch_bridge_with_options(
         limits: ImportLimits {
             objects: translation_budget,
             preserve_signed: request.preserve_signed,
+            reuse_verified_blobs: packed && !request.preview,
             preserve_gitlinks,
             large_blob_budget,
             total_bytes: decoded_byte_budget.or(defaults.total_bytes),
@@ -288,8 +308,16 @@ pub fn fetch_bridge_with_options(
             ));
         }
     }
-    verify_bridge_source(target, tip.id, large_blob_budget, graph_budget)?;
     let (map, preserved_signed_commits) = (importer.map, importer.preserved_signed_commits);
+    let packed_batches = match pack_ingest {
+        Some(ingest) if request.preview => Some(ingest.install(target.pool())?),
+        Some(ingest) => Some(ingest.install_fenced(target.pool())?),
+        None => None,
+    };
+    if packed {
+        crate::bundle::restore_cut("git-bridge-inbound-after-packs");
+    }
+    verify_bridge_source(target, tip.id, large_blob_budget, graph_budget)?;
     if request.expected_local == Some(tip.id) {
         return Err(invalid(
             "different exact Git commits collapsed to one native identity",
@@ -348,6 +376,7 @@ pub fn fetch_bridge_with_options(
         native_tip: tip.id.to_string(),
         previous: request.expected_local.map(|id| id.to_string()),
         observed_objects: map.len(),
+        packed_batches,
         preserved_signed_commits,
         action,
         published: !request.preview,
@@ -534,5 +563,137 @@ mod tests {
             [("prior".into(), MAX_OBJECTS, 2), ("wide".into(), wide, 2)]
         );
         assert!(db.execute(insert, params!["invalid", 0]).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn packed_inbound_cut_child() {
+        let Some(source) = std::env::var_os("RAVEL_TEST_PACKED_INBOUND_SOURCE") else {
+            return;
+        };
+        let receiver = std::env::var_os("RAVEL_TEST_PACKED_INBOUND_TARGET").unwrap();
+        let tip = std::env::var("RAVEL_TEST_PACKED_INBOUND_TIP").unwrap();
+        let repo = Repository::open(Path::new(&receiver)).unwrap();
+        fetch_bridge_with_options(
+            &repo,
+            &GitBridgeRequest {
+                source: Path::new(&source),
+                upstream: &"main".parse().unwrap(),
+                tracking: &"incoming".parse().unwrap(),
+                expected_git: &tip,
+                expected_local: None,
+                preserve_signed: false,
+                preview: false,
+            },
+            GitBridgeFetchOptions {
+                packed: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        panic!("packed inbound process cut did not run");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn packed_inbound_process_cut_keeps_refs_and_reuses_the_checked_pack() {
+        use std::process::Command;
+        if !Command::new("git")
+            .arg("--version")
+            .output()
+            .is_ok_and(|out| out.status.success())
+        {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("git-source");
+        let target = temp.path().join("native-target");
+        std::fs::create_dir(&source).unwrap();
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .current_dir(&source)
+                .args([
+                    "-c",
+                    "user.name=Fixture",
+                    "-c",
+                    "user.email=fixture@example.test",
+                    "-c",
+                    "commit.gpgsign=false",
+                ])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{args:?} {out:?}");
+            String::from_utf8(out.stdout).unwrap().trim().to_owned()
+        };
+        git(&["init", "--initial-branch=main", "--object-format=sha1"]);
+        std::fs::write(source.join("base"), b"kept immutable base body").unwrap();
+        git(&["add", "base"]);
+        git(&["commit", "-m", "exact base"]);
+        let main = "main".parse().unwrap();
+        super::super::import_preserving_metadata(
+            &source,
+            &target,
+            Some(&main),
+            super::super::GitImportOptions {
+                compact_blobs: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let before = std::fs::read_dir(target.join(".ravel/pool/packs"))
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|item| item.path().extension().is_some_and(|ext| ext == "pack"))
+            .count();
+        std::fs::write(source.join("new"), b"independent incoming Blob").unwrap();
+        git(&["add", "new"]);
+        git(&["commit", "-m", "exact successor"]);
+        let tip = git(&["rev-parse", "HEAD"]);
+        let child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "git_exchange::bridge::tests::packed_inbound_cut_child",
+            ])
+            .env("RAVEL_TEST_PACKED_INBOUND_SOURCE", &source)
+            .env("RAVEL_TEST_PACKED_INBOUND_TARGET", &target)
+            .env("RAVEL_TEST_PACKED_INBOUND_TIP", &tip)
+            .env("RAVEL_TEST_BUNDLE_CUT", "git-bridge-inbound-after-packs")
+            .output()
+            .unwrap();
+        assert_eq!(child.status.code(), Some(81), "{child:?}");
+        let repo = Repository::open(&target).unwrap();
+        let incoming = "incoming".parse().unwrap();
+        assert_eq!(repo.read_branch(&incoming).unwrap(), None);
+        repo.verify(true).unwrap();
+        let middle = std::fs::read_dir(target.join(".ravel/pool/packs"))
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|item| item.path().extension().is_some_and(|ext| ext == "pack"))
+            .count();
+        assert_eq!(middle, before + 1);
+        let accepted = fetch_bridge_with_options(
+            &repo,
+            &GitBridgeRequest {
+                source: &source,
+                upstream: &main,
+                tracking: &incoming,
+                expected_git: &tip,
+                expected_local: None,
+                preserve_signed: false,
+                preview: false,
+            },
+            GitBridgeFetchOptions {
+                packed: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(accepted.published && accepted.packed_batches == Some(0));
+        assert_eq!(
+            repo.read_branch(&incoming).unwrap(),
+            Some(accepted.native_tip.parse().unwrap())
+        );
+        repo.verify(true).unwrap();
     }
 }

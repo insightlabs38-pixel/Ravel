@@ -1290,3 +1290,26 @@ and 37% on SHA-256 Ravel. The successor packs had only 8, 3, and 21
 missing objects respectively, equal to the loose writer's object counts.
 These are allocation comparisons, not timing or general compression
 claims. Reproduce with `scripts/git-packed-bridge-holdout.sh`.
+
+### Compact incoming Blob storage on fenced receivers
+
+`git bridge-fetch --packed` stages eligible new Blob bodies into additive
+verified packs. It reuses a held Blob only after reading and checking its
+exact native identity. A normal repository that has no packed-reader fence
+refuses this mode rather than raising its reader floor in place. Existing
+packed receivers and guarded pool members can use it, and a scratch plan can
+preview it without touching the receiver. Separately streamed oversized
+Blobs still use the checked loose path.
+
+The tracking ref is installed only after the catalog and full native
+history verify. A process cut after pack publication leaves the ref
+unchanged; retry can verify the installed bytes without writing another
+pack. The private spool does not require a persistent named staging file.
+
+In the [matched wide QOI-history case](../../research/exchange/GIT_COMPACT_INBOUND_BRIDGE_QOI.json),
+the receiving pool used 202 MB allocated instead of 4.25 GB (95.2% less).
+The exact 1,002,915-object native tip and 219 signed Commit witnesses
+matched across layouts, and the compact receiver independently reopened
+and verified deeply. This is one wide, small-object workload rather
+than a general compression or timing claim. Reproduce the compact path
+with `scripts/git-wide-compact-inbound-bridge-holdout.sh`.

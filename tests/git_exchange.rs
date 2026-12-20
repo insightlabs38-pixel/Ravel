@@ -6509,3 +6509,93 @@ fn inbound_object_budget_also_admits_the_entire_reused_native_closure() {
     assert_eq!(repo.read_branch(&branch).unwrap(), Some(exact_native));
     repo.verify_commit_closure(exact_native).unwrap();
 }
+
+#[test]
+fn packed_inbound_bridge_reuses_verified_content_without_raising_reader_floor() {
+    if !external_git() {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let source = source_with_algorithm(temp.path(), "packed-inbound-source", "sha256");
+    let first = git(&source, &["rev-parse", "HEAD"]);
+    let receiver = temp.path().join("packed-inbound-target");
+    let seeded = Command::new(env!("CARGO_BIN_EXE_ravel"))
+        .args(["git", "import"])
+        .arg(&source)
+        .args(["--branch", "main", "--compact-blobs", "--into"])
+        .arg(&receiver)
+        .output()
+        .unwrap();
+    assert!(seeded.status.success(), "{seeded:?}");
+
+    let plain = temp.path().join("ordinary-inbound-target");
+    fs::create_dir(&plain).unwrap();
+    let ordinary = Repository::initialize(&plain).unwrap();
+    let branch = "incoming".parse().unwrap();
+    let fetch = |at: &std::path::Path, tip: &str, extra: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_ravel"))
+            .arg("--json")
+            .arg("--at")
+            .arg(at)
+            .args(["git", "bridge-fetch"])
+            .arg(&source)
+            .args([
+                "--branch",
+                "main",
+                "--into",
+                "incoming",
+                "--expect-git",
+                tip,
+                "--packed",
+            ])
+            .args(extra)
+            .output()
+            .unwrap()
+    };
+    let accept = |out: std::process::Output| {
+        assert!(out.status.success(), "{out:?}");
+        serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap()["bridge"].clone()
+    };
+    assert!(!fetch(&plain, &first, &[]).status.success());
+    assert_eq!(ordinary.read_branch(&branch).unwrap(), None);
+    assert!(!plain.join(".ravel/pool/packs").exists());
+    assert_eq!(
+        accept(fetch(&plain, &first, &["--plan"]))["packed_batches"],
+        1
+    );
+    assert!(!plain.join(".ravel/pool/packs").exists());
+
+    let first_receipt = accept(fetch(&receiver, &first, &[]));
+    assert_eq!(first_receipt["packed_batches"], 0);
+    let prior = first_receipt["native_tip"].as_str().unwrap();
+    fs::write(source.join("addition"), b"the new packed inbound Blob").unwrap();
+    git(&source, &["add", "addition"]);
+    git(&source, &["commit", "-m", "Single new body"]);
+    let second = git(&source, &["rev-parse", "HEAD"]);
+    let receipt = accept(fetch(
+        &receiver,
+        &second,
+        &["--expect-local", prior, "--reuse-boundary"],
+    ));
+    assert_eq!(receipt["packed_batches"], 1);
+    let exact = receipt["native_tip"].as_str().unwrap().parse().unwrap();
+    let reopened = Repository::open(&receiver).unwrap();
+    assert_eq!(reopened.read_branch(&branch).unwrap(), Some(exact));
+    reopened.verify(true).unwrap();
+    let id = ravel::object::blob_id(b"the new packed inbound Blob").to_string();
+    assert!(
+        !receiver
+            .join(".ravel/pool/objects")
+            .join(&id[..2])
+            .join(&id[2..])
+            .exists()
+    );
+    let freeze = accept(fetch(
+        &receiver,
+        &second,
+        &["--expect-local", &exact.to_string()],
+    ));
+    assert_eq!(freeze["packed_batches"], 0);
+    assert_eq!(freeze["action"], "unchanged");
+    assert!(!receiver.join("addition").exists());
+}

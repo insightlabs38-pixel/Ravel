@@ -216,6 +216,14 @@ impl RecordPopulation<'_> {
             .put_blob_with_id(source, len, None, &mut self.publication)
     }
 
+    pub(crate) fn verified_existing_blob(&self, id: ObjectId) -> io::Result<bool> {
+        match self.pool.verify_blob(id) {
+            Ok(()) => Ok(true),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
     pub(crate) fn store_imported_metadata(
         &mut self,
         object: &MetadataObject,
@@ -281,6 +289,10 @@ impl LoosePool {
     #[cfg(test)]
     pub(crate) fn catalog_for_tests(&self) -> &Catalog {
         &self.catalog
+    }
+
+    pub(crate) fn has_guarded_lease(&self) -> bool {
+        self._maintenance.is_some()
     }
 
     pub(crate) fn root(&self) -> &Path {

@@ -1,0 +1,41 @@
+{
+  "same_exact_native_tip": true,
+  "exact_fetch": {
+    "action": "create",
+    "algorithm": "sha1",
+    "git_tip": "3e275e9633c11a628c83550403a68c3d5f03f0ee",
+    "native_tip": "5500abae516106fc2a20b7d5b08fb82571745bbb629f8031778e4112ae132b9f",
+    "observed_objects": 1002915,
+    "packed_batches": 2,
+    "preserved_signed_commits": 219,
+    "previous": null,
+    "published": true,
+    "tracking": "wide",
+    "upstream": "main"
+  },
+  "offline_native_verification": {
+    "deep": true,
+    "active_branch": "main",
+    "branches": 2,
+    "tags": 0,
+    "staged": 0,
+    "pending_worktree": null,
+    "pending_merge": null,
+    "retained_roots": 0,
+    "project_pins": 0,
+    "change_revisions": 0,
+    "objects": {
+      "commits": 383,
+      "trees": 1256,
+      "blobs": 1001279,
+      "tags": 0
+    }
+  },
+  "compact_pool_allocated_bytes": 202162176,
+  "baseline_loose_objects_allocated_bytes": 4250341376,
+  "baseline_loose_pool_allocated_bytes": 4250349568,
+  "fixture": "QOI history with a synthetic million-object wide holdout",
+  "process_cut": "after-packs-before-refs",
+  "reused_exact_existing_bodies": true,
+  "oversized_streaming_representation": "unchanged loose path"
+}
