@@ -394,6 +394,15 @@ refused before a destination object is installed. A matching fast-forward
 uses Git's checked ref transaction after validating the entire translated
 closure and syncing newly installed loose objects. Native refs do not move.
 
+Bridge push and its read-only plan accept an independent
+`--object-budget` for native verification and translation. A narrow
+budget refuses before installing a destination object or changing its
+ref. An explicit `--preserve-device-names` carries previously retained
+special names such as `aux.c` only into the bare Git object graph. No
+worktree or filesystem device is opened through those names.
+The [budgeted ripgrep replay](../../research/vcs/GIT_BRIDGE_OBJECT_ADMISSION_RIPGREP.json)
+admitted exactly 14,262 objects; a budget of 14,261 refused.
+
 In the real ripgrep fixture, preview left the destination unchanged, then
 only 68 absent Git objects were installed from the 14,262-object exact
 closure. The new Git tip matched the upstream object exactly, and independent

@@ -1,0 +1,27 @@
+{
+  "applied": {
+    "action": "fast_forward",
+    "algorithm": "sha1",
+    "branch": "bridge",
+    "git_tip": "3e85c6c148fdce38a99ceeb9d2780dc7b03b4a4f",
+    "installed_objects": 68,
+    "native_tip": "22e5c2c3dd205c22e9864e0b831193c3b687ffb75ead55239cacc4a21887834d",
+    "previous": "574b20493bcf6f20c1aea43d4b3b9952fc3ee17f",
+    "published": true,
+    "verified_objects": 14262
+  },
+  "git_fsck": "passed",
+  "object_budget": 14262,
+  "plan": {
+    "action": "fast_forward",
+    "algorithm": "sha1",
+    "branch": "bridge",
+    "git_tip": "3e85c6c148fdce38a99ceeb9d2780dc7b03b4a4f",
+    "installed_objects": 0,
+    "native_tip": "22e5c2c3dd205c22e9864e0b831193c3b687ffb75ead55239cacc4a21887834d",
+    "previous": "574b20493bcf6f20c1aea43d4b3b9952fc3ee17f",
+    "published": false,
+    "verified_objects": 14262
+  },
+  "under_budget_refused": true
+}

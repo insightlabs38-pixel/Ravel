@@ -662,6 +662,12 @@ enum GitCommand {
         expect_absent: bool,
         #[arg(long)]
         plan: bool,
+        /// Explicit typed object budget for verification and translation of the source closure.
+        #[arg(long)]
+        object_budget: Option<usize>,
+        /// Preserve Windows device names only in bare Git objects; no checkout is performed.
+        #[arg(long)]
+        preserve_device_names: bool,
         /// Maximum total decoded bytes of oversized Blobs in the published closure.
         #[arg(long)]
         large_blob_budget: Option<u64>,
@@ -2409,9 +2415,11 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
             expect_git,
             expect_absent: _,
             plan,
+            object_budget,
+            preserve_device_names,
             large_blob_budget,
         } => {
-            let result = git_exchange::push_bridge_with_large_blob_budget(
+            let result = git_exchange::push_bridge_with_options(
                 &repository_at(cli)?,
                 &git_exchange::GitBridgePushRequest {
                     target,
@@ -2421,7 +2429,11 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
                     expected_git: expect_git.as_deref(),
                     preview: *plan,
                 },
-                *large_blob_budget,
+                git_exchange::GitBridgePushOptions {
+                    large_blob_budget: *large_blob_budget,
+                    object_budget: *object_budget,
+                    preserve_device_names: *preserve_device_names,
+                },
             )?;
             if cli.json {
                 writeln!(out, "{}", json!({"schema":1,"bridge":result}))

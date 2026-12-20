@@ -17,6 +17,13 @@ pub struct GitBridgePushRequest<'a> {
     pub preview: bool,
 }
 
+#[derive(Clone, Copy, Default)]
+pub struct GitBridgePushOptions {
+    pub large_blob_budget: Option<u64>,
+    pub object_budget: Option<usize>,
+    pub preserve_device_names: bool,
+}
+
 #[derive(Debug, Serialize)]
 pub struct GitBridgePush {
     pub algorithm: &'static str,
@@ -42,6 +49,27 @@ pub fn push_bridge_with_large_blob_budget(
     request: &GitBridgePushRequest<'_>,
     large_blob_budget: Option<u64>,
 ) -> io::Result<GitBridgePush> {
+    push_bridge_with_options(
+        source,
+        request,
+        GitBridgePushOptions {
+            large_blob_budget,
+            ..Default::default()
+        },
+    )
+}
+
+pub fn push_bridge_with_options(
+    source: &Repository,
+    request: &GitBridgePushRequest<'_>,
+    options: GitBridgePushOptions,
+) -> io::Result<GitBridgePush> {
+    let GitBridgePushOptions {
+        large_blob_budget,
+        object_budget,
+        preserve_device_names,
+    } = options;
+    let object_budget = crate::verify::graph_budget(object_budget)?;
     if !cfg!(unix) && !request.preview {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
@@ -87,9 +115,10 @@ pub fn push_bridge_with_large_blob_budget(
     }
     let mut large_sizes = BTreeMap::new();
     if let Some(mut remaining) = large_blob_budget {
-        crate::verify::walk_with_blob_check(
+        crate::verify::walk_with_blob_check_and_budget(
             source,
             vec![(Kind::Commit, request.expected_native)],
+            object_budget,
             |_, _| Ok(()),
             |id| {
                 let size = source.pool().blob_length(id)?;
@@ -103,7 +132,12 @@ pub fn push_bridge_with_large_blob_budget(
             },
         )?;
     } else {
-        source.verify_commit_closure(request.expected_native)?;
+        crate::verify::walk_with_object_budget(
+            source,
+            vec![(Kind::Commit, request.expected_native)],
+            object_budget,
+            true,
+        )?;
     }
 
     // Prepare the complete exact translated closure privately. Divergent
@@ -122,12 +156,12 @@ pub fn push_bridge_with_large_blob_budget(
     let staging = open_local(scratch.path())?;
     let mut exporter = ExportWriter {
         packed: None,
-        preserve_device_names: false,
+        preserve_device_names,
         git: &staging,
         local: source,
         map: HashMap::new(),
         large_bytes_left: large_blob_budget,
-        object_budget: MAX_OBJECTS,
+        object_budget,
         progress_observer: None,
     };
     let tip = exporter.translate(request.expected_native, Kind::Commit)?;

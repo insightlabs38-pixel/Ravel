@@ -41,7 +41,8 @@ pub use bridge::{
     GitBridgeBoundary, GitBridgeFetch, GitBridgeRequest, fetch_bridge, fetch_bridge_with_boundary,
 };
 pub use bridge_push::{
-    GitBridgePush, GitBridgePushRequest, push_bridge, push_bridge_with_large_blob_budget,
+    GitBridgePush, GitBridgePushOptions, GitBridgePushRequest, push_bridge,
+    push_bridge_with_large_blob_budget, push_bridge_with_options,
 };
 pub use inspect::{
     GitBlockerCensus, GitBlockerCount, GitInspection, GitInspectionResult, GitSourceBlocker,

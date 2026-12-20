@@ -2950,6 +2950,73 @@ fn reserved_windows_devices_can_roundtrip_only_as_bare_git_history() {
             git(&source, &["ls-tree", "HEAD"])
         );
         git(&returned, &["fsck", "--strict"]);
+        let bare = home.join("bridge.git");
+        fs::create_dir(&bare).unwrap();
+        git(
+            &bare,
+            &[
+                "init",
+                "--bare",
+                "--object-format",
+                algorithm,
+                "--initial-branch",
+                "main",
+            ],
+        );
+        git(
+            &bare,
+            &[
+                "fetch",
+                "--no-tags",
+                source.to_str().unwrap(),
+                &format!("{old}:refs/heads/main"),
+            ],
+        );
+        let native_id = cli(&native, &["show", "@"])["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let before = git(&bare, &["count-objects", "-v"]);
+        let bridge = [
+            "git",
+            "bridge-push",
+            bare.to_str().unwrap(),
+            "--branch",
+            "main",
+            "--expect-native",
+            &native_id,
+            "--expect-git",
+            &old,
+        ];
+        let mut refused = bridge.to_vec();
+        refused.push("--plan");
+        let strict = call(&refused);
+        assert!(!strict.status.success());
+        assert!(String::from_utf8_lossy(&strict.stderr).contains("Windows device"));
+        refused.extend(["--preserve-device-names", "--object-budget", "1"]);
+        let over = call(&refused);
+        assert!(!over.status.success());
+        assert!(String::from_utf8_lossy(&over.stderr).contains("budget"));
+        let mut admitted = bridge.to_vec();
+        admitted.extend(["--preserve-device-names", "--plan"]);
+        let planned = cli(&native, &admitted);
+        assert_eq!(planned["bridge"]["git_tip"], tip);
+        assert_eq!(planned["bridge"]["published"], false);
+        assert_eq!(git(&bare, &["count-objects", "-v"]), before);
+        assert_eq!(git(&bare, &["rev-parse", "HEAD"]), old);
+        #[cfg(unix)]
+        {
+            let count = planned["bridge"]["verified_objects"]
+                .as_u64()
+                .unwrap()
+                .to_string();
+            admitted.pop();
+            admitted.extend(["--object-budget", &count]);
+            let applied = cli(&native, &admitted);
+            assert_eq!(applied["bridge"]["published"], true);
+            assert_eq!(git(&bare, &["rev-parse", "HEAD"]), tip);
+            git(&bare, &["fsck", "--strict"]);
+        }
     }
 }
 
