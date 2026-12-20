@@ -139,11 +139,9 @@ fn preview_fixture(image: Option<String>) {
             .unwrap();
     }
     let published = project.resume_snapshot(initial.operation).unwrap().id;
-    // Windows runs in this test are always non-authoritative. Establish the
-    // base without protection and then enable it before preparing the edit.
-    #[cfg(windows)]
-    protect();
-
+    // An attached Change Set must start from a Snapshot with the current
+    // manifest. Windows cannot seed a protected publication by running CI.
+    // Keep this base unprotected; exercise the protected preview separately.
     let mut selected = BTreeMap::new();
     for (name, dir, repo, base) in &sources {
         let change = repo
@@ -299,6 +297,7 @@ fn preview_fixture(image: Option<String>) {
             .attest_snapshot(proposal.operation, preview_run)
             .is_err()
     );
+    #[cfg(unix)]
     assert!(project.resume_snapshot(proposal.operation).is_err());
     assert_eq!(project.snapshot_ref(&main).unwrap(), Some(published));
     assert_eq!(
@@ -317,8 +316,74 @@ fn preview_fixture(image: Option<String>) {
         );
     }
     #[cfg(windows)]
-    if let Ok(runtime) = RunStore::open_read_only(&root.join(".ravel-project")) {
-        assert!(runtime.recent(10).unwrap().is_empty());
+    {
+        // Use the same exact repository pins with a new protected manifest.
+        // The original Change Set remains pinned to its unprotected base, and
+        // the new protected proposal can be inspected without ever publishing it.
+        protect();
+        let model = project.manifest().unwrap().manifest;
+        let overrides = model
+            .components
+            .iter()
+            .zip(&proposal.snapshot.pins)
+            .map(|(component, pin)| {
+                assert_eq!(component.id, pin.component);
+                (component.name.clone(), Revision::Commit(pin.commit))
+            })
+            .collect();
+        let protected = project
+            .prepare_snapshot(&main, Some(published), &overrides)
+            .unwrap();
+        assert_ne!(protected.snapshot.id, proposal.snapshot.id);
+        assert_eq!(protected.snapshot.content, proposal.snapshot.content);
+        let protected_ledger = d.path().join("protected-preview-evidence");
+        let mut receipt = None;
+        project
+            .preview_proposal(
+                ravel::project_preview::ProposalPreview {
+                    operation: protected.operation,
+                    path: &pipeline_path,
+                    component: "app",
+                    task: "compose",
+                    docker: false,
+                    port: 0,
+                    requests: Some(0),
+                    evidence: Some(&protected_ledger),
+                    output_budget: Some(256),
+                    spool_budget: Some(256),
+                },
+                |ready| {
+                    receipt = Some(ready);
+                    Ok(())
+                },
+            )
+            .unwrap();
+        let receipt = receipt.unwrap();
+        assert_eq!(receipt.snapshot, protected.snapshot.id.to_string());
+        assert_eq!(receipt.pipeline, pipeline.to_string());
+        assert!(!receipt.full_coverage);
+        assert!(
+            project
+                .attest_snapshot(protected.operation, receipt.run)
+                .is_err()
+        );
+        let refusal = project.resume_snapshot(protected.operation).unwrap_err();
+        assert!(
+            refusal.to_string().contains("requires a successful Run"),
+            "{refusal}"
+        );
+        assert_eq!(project.snapshot_ref(&main).unwrap(), Some(published));
+        assert_eq!(
+            project
+                .snapshot_intent(protected.operation)
+                .unwrap()
+                .unwrap()
+                .phase,
+            SnapshotPhase::Prepared,
+        );
+        if let Ok(runtime) = RunStore::open_read_only(&root.join(".ravel-project")) {
+            assert!(runtime.recent(10).unwrap().is_empty());
+        }
     }
     #[cfg(unix)]
     {
