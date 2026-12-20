@@ -60,6 +60,10 @@ if (( static_musl )); then
     export CC_x86_64_unknown_linux_musl="$compiler"
     export CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER="$compiler"
 fi
+if [[ "$profile" == full && "$target" == x86_64-unknown-linux-* ]] &&
+    grep -Eq '^linux-static-policy[[:space:]]*=' "$d/source/Cargo.toml"; then
+    features+=',linux-static-policy'
+fi
 export SOURCE_DATE_EPOCH="$epoch" RAVEL_PACKAGE_REVISION="$rev"
 supplied_cache="${CARGO_TARGET_DIR:-}"
 cache="$(python3 -c 'import pathlib,sys;print(pathlib.Path(sys.argv[1]).resolve())' "${supplied_cache:-$d/target}")"
@@ -178,6 +182,9 @@ if [[ "$profile" == full ]]; then
     printf '\nThis full build enables backend, remote S3, and signing commands. Runtime providers are separate.\n' >> "$d/content/ravel/QUICKSTART.md"
 else
     printf '\nThis core build does not enable the optional backend, remote S3, or signing features.\n' >> "$d/content/ravel/QUICKSTART.md"
+fi
+if [[ ",$features," == *",linux-static-policy,"* ]]; then
+    printf '\nThe explicit Linux restricted static profile requires host kernel support. It is not a general sandbox.\n' >> "$d/content/ravel/QUICKSTART.md"
 fi
 if (( static_musl )); then
     printf '\nThis executable is statically linked with musl and does not require glibc. Tools used by individual workflows remain separate.\n' >> "$d/content/ravel/QUICKSTART.md"

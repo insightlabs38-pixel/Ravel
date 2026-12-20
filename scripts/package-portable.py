@@ -232,14 +232,23 @@ def verify_project(binary, scratch, program):
                      sort_keys=True))
 
 
+def package_features(profile, target, cargo_toml):
+    if profile != "full":
+        return []
+    features = ["backend", "s3", "signing"]
+    declared = {line.partition("=")[0].strip() for line in cargo_toml.splitlines()}
+    if "-windows-" in target and "windows-host" in declared:
+        features.append("windows-host")
+    if target.startswith("x86_64-unknown-linux-") and "linux-static-policy" in declared:
+        features.append("linux-static-policy")
+    return features
+
+
 def pack(commit, output, profile, expected_target):
     root = Path(__file__).resolve().parent.parent
     revision = run("git", "rev-parse", "--verify", "--end-of-options", commit + "^{commit}",
                    cwd=root).strip()
     epoch = int(run("git", "show", "--no-patch", "--format=%ct", revision, cwd=root))
-    features = ["backend", "s3", "signing"] if profile == "full" else []
-    if profile == "full" and os.name == "nt":
-        features.append("windows-host")
     if output.suffix != ".zip" or os.path.lexists(output):
         raise ValueError("destination must be a new .zip file")
     target = next(line.removeprefix("host: ") for line in run("rustc", "-vV").splitlines()
@@ -256,6 +265,7 @@ def pack(commit, output, profile, expected_target):
         subprocess.run(["git", "archive", "--format=zip", "-o", str(archive), revision],
                        cwd=root, check=True)
         unpack_source(archive, source)
+        features = package_features(profile, target, (source / "Cargo.toml").read_text(encoding="utf-8"))
         binary = build(source, revision, epoch, profile == "full", target)
         executable = "ravel.exe" if os.name == "nt" else "ravel"
         shutil.copyfile(binary, content / executable)
