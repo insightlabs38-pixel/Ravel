@@ -582,7 +582,7 @@ mod tests {
         };
         let first = write("first");
         export_revision(&native, &Revision::Commit(first), &branch, &git).unwrap();
-        let prior = bare_ref(&open_local(&git).unwrap(), "refs/heads/main")
+        let prior = direct_git_ref(&open_local(&git).unwrap(), "refs/heads/main")
             .unwrap()
             .unwrap();
         let next = write("next");
@@ -600,7 +600,7 @@ mod tests {
             .unwrap();
         assert_eq!(exited.code(), Some(81));
         assert_eq!(
-            bare_ref(&open_local(&git).unwrap(), "refs/heads/main").unwrap(),
+            direct_git_ref(&open_local(&git).unwrap(), "refs/heads/main").unwrap(),
             Some(prior)
         );
         let accepted = push_bridge(
@@ -618,7 +618,7 @@ mod tests {
         assert!(accepted.published);
         assert_eq!(accepted.installed_objects, 0);
         assert_eq!(
-            bare_ref(&open_local(&git).unwrap(), "refs/heads/main")
+            direct_git_ref(&open_local(&git).unwrap(), "refs/heads/main")
                 .unwrap()
                 .unwrap()
                 .to_string(),
@@ -702,7 +702,7 @@ mod tests {
                     .unwrap();
                 assert_eq!(cut.status.code(), Some(81), "{algorithm:?} {phase} {cut:?}");
                 assert_eq!(
-                    bare_ref(&open_local(&git).unwrap(), "refs/heads/main")
+                    direct_git_ref(&open_local(&git).unwrap(), "refs/heads/main")
                         .unwrap()
                         .unwrap()
                         .to_string(),
