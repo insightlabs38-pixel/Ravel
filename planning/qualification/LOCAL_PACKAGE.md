@@ -18,6 +18,19 @@ script from that revision rather than expect an unstamped binary to qualify.
 
 ## Current private full build
 
+Linux x86-64, exact source `cf2e9bd32a9c300a188f20597d5ab3b645a09ba9867d87c963ee0d79acd555db`.
+The archive has 11,505,448 bytes and SHA-256
+`af68f3c03612b30cac5baa64bb023a4b0780c7a1fe9c16125c658c3e8e3142ef`.
+Exact source passed 649 tests, zero failures, 86 dedicated ignores and the
+1 MiB CLI gate. The extracted binary recovered and rebound a two-member
+shared pool offline, replayed an exact thin Project archive, compared
+recorded releases, and passed protected reconciliation and last-healthy
+deployment restart. The multi-gigabyte and real-history scale receipts
+come from their dedicated subsystem runs, not this repeat qualification.
+Private candidate only; no public release.
+
+## Previous paged S3 candidate
+
 Linux x86-64, exact source `b2a60721c1fbb338a2a6aedf76274b224be56eebd65a24234a56594bf5c9b6f7`.
 The archive has 11,485,966 bytes and SHA-256
 `e69bf9f5a777efa2c7a94e0bfb24e47a94aa81fa532057459bdc6d5530aa5c39`.

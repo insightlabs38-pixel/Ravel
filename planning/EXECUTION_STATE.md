@@ -10,12 +10,12 @@ to repeat a prompt label; prioritize integrated gaps and their evidence.
 
 ## Qualified checkpoints and scope
 
-- **Private Linux full build `b2a6072`:** exact source passed 641 tests,
-  zero failures, 85 dedicated ignores, and the 1 MiB CLI gate. The
-  unpacked build passed paged RustFS restore, offline exact Project
-  backup and checkout, protected reconciliation and a last-healthy
-  deployment restart. [Checksums](qualification/LOCAL_PACKAGE.md).
-  This build does not include later Windows or storage changes.
+- **Private Linux full build `cf2e9bd`:** exact source passed 649 tests,
+  zero failures, 86 dedicated ignores and the 1 MiB CLI gate. Unpacked
+  execution passed offline shared-pool recovery, thin Project replay,
+  recorded release comparison, protected reconciliation and restart.
+  [Checksum and scope](qualification/LOCAL_PACKAGE.md). Later Git
+  reftable capture and endpoint-specific impact changes are not in it.
 - **Wide exchange:** independent byte budgets extend filesystem, S3,
   offline named-ref and Project archive routes without changing their
   2 GiB defaults. A paged RustFS Project verified 132,003 exact objects;
