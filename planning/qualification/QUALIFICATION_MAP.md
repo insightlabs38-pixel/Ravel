@@ -12,6 +12,7 @@ checkpoint does not substitute for an exact later build.
 
 | Current evidence | Supported scope |
 | --- | --- |
+| Exact `26c1b1f` [Windows RustFS 1.1.0](https://github.com/insightlabs38-pixel/Ravel/actions/runs/50691793016/job/156420561274) | Native Windows 2022 ran both actual-provider tests: conditional ref admission and the >64 MiB segmented standalone round trip with exactly one edited segment uploaded. This is loopback fixture evidence, not general Windows provider deployment support. |
 | Exact `c117053` private full Linux | 767 tests, zero failures, 94 dedicated ignores; 1 MiB CLI, protected workflows, and independently unpacked offline 32-owner packed-pool recovery. The binary needs glibc 2.39 or later. |
 | Exact `fe06d24` [native Windows 2022](https://github.com/insightlabs38-pixel/Ravel/actions/runs/50684482639/job/156397299826) | Native Windows Job scheduling consumed provider-local timing hints and preserved the exact artifacts and coverage. Test controls dispatch order, not elapsed time. |
 | Exact `c8dc913` [native Windows S3 seed](https://github.com/insightlabs38-pixel/Ravel/actions/runs/50682503913/job/156391077836) | Exact pinned read-only cache seed with no directory writes; not a Windows live-provider or writable-resume qualification. |

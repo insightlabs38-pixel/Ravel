@@ -8,6 +8,23 @@ The owner controls the video merge, public releases and submission.
 H12 and H33 supplement v2.2. Work from evidence, not prompt labels.
 
 ## Qualified checkpoints
+- **Integrated Linux** `26c1b1f`: 783 passed, zero failures, 94
+  dedicated ignores. Includes offline Git donors and verified loose
+  backup release; 1 MiB and three integrated dogfoods passed. The
+  native Windows provider workflow is separate from this Linux result.
+- **Integrated Linux** `d49b82f`: 781 passed, zero failures, 94
+  dedicated ignores. Protected Project, rollout, offline historical
+  preview, thin restore and 1 MiB CLI passed. Exact GNU Windows
+  all-target cross-check passed, not native runtime qualification.
+  [Packed million-object Git receipt](research/exchange/GIT_COMPACT_INBOUND_BRIDGE_QOI.json).
+- **Guarded loose archive release** `5506a8f`: release requires exact,
+  independently verified backup outside the pool. Ravel + QOI retired
+  201 archived names after three interruption cuts were qualified.
+  [Receipt](research/storage/GUARDED_UNSEEN_LOOSE_BACKUP_RAVEL_QOI.json).
+- **Offline Git donors** `56caa90`: ripgrep restored 14,201 missing
+  objects from an explicit local donor without a usable promisor.
+  The exact packed Git return passed strict fsck.
+  [Receipt](research/exchange/GIT_OFFLINE_BRIDGE_RIPGREP.json).
 - **Integrated offline Linux** `696724c`: 775 passed, zero failures, 94
   dedicated ignores. All three workflows and 1 MiB CLI passed. Includes
   exact Gitlink bridge, guarded quarantine/restore, and non-monotone

@@ -537,6 +537,7 @@ fn project_bank_exceeds_archive_cap_and_updates_only_changed_objects_on_real_pro
         .push(&repo, &Revision::Current, &branch, None)
         .unwrap();
     assert_eq!(standalone.payload_bytes, 0);
+    drop(repo);
     fs::rename(&work, t.path().join("original-is-offline")).unwrap();
     let picks = ["part-0".parse().unwrap(), "part-5".parse().unwrap()];
     let sparse_project = t.path().join("raw-project-paths");

@@ -27,6 +27,9 @@ MAX_EXECUTABLE = 1 << 30
 CASES = (
     "actual_endpoint_round_trips_and_proves_conditional_ref_updates",
     "segmented_standalone_blob_transfers_only_one_edited_part_on_real_provider",
+    "actual_provider_preserves_ref_page_scope_and_cli_continuation",
+    "project_bank_exceeds_archive_cap_and_updates_only_changed_objects_on_real_provider",
+    "wide_prefix_streams_a_blob_above_legacy_size_without_repeating_payload",
 )
 BUCKET = "ravel-fixture"
 

@@ -29,5 +29,5 @@ jobs:
         with:
           python-version: '3.12'
       - run: rustup toolchain install 1.85.1 --profile minimal
-      - name: Prove conditional refs and segmented transfer against native RustFS
+      - name: Qualify standalone and Project exchange against native RustFS
         run: python scripts/qualify-windows-rustfs.py
