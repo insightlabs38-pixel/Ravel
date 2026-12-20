@@ -18,14 +18,16 @@ const DESIRED: u8 = 4;
 const SERVING: u8 = 8;
 const LAST_HEALTHY: u8 = 16;
 const GENERATION: u8 = 32;
+const RETENTION_PIN: u8 = 64;
 
-const ROLES: [(&str, u8); 6] = [
+const ROLES: [(&str, u8); 7] = [
     ("run", RUN),
     ("cache", CACHE),
     ("desired", DESIRED),
     ("serving", SERVING),
     ("last_healthy", LAST_HEALTHY),
     ("stored_generation", GENERATION),
+    ("retention_pin", RETENTION_PIN),
 ];
 
 #[derive(Debug, Default, Serialize)]
@@ -152,6 +154,7 @@ impl CensusObservation {
         let mut budget = ClaimBudget::default();
         for (table, role) in [
             ("artifact_provenance", RUN),
+            ("artifact_retention_pins", RETENTION_PIN),
             ("isolated_actions", CACHE),
             ("oci_action_cache", CACHE),
             ("host_action_cache", CACHE),
@@ -331,7 +334,7 @@ impl CensusObservation {
     }
 }
 
-fn exists(db: &Connection, name: &str) -> io::Result<bool> {
+pub(super) fn exists(db: &Connection, name: &str) -> io::Result<bool> {
     db.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name=?1 AND type='table')",
         [name],

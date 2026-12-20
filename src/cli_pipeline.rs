@@ -220,6 +220,33 @@ pub(super) enum PipelineCommand {
         #[arg(long, requires = "deep")]
         verify_budget: Option<u64>,
     },
+    /// Pin an exact verified artifact independently of its Run or deployment.
+    ArtifactPin {
+        name: ravel::refs::BranchName,
+        id: ravel::object::ObjectId,
+        #[arg(long)]
+        project: bool,
+        /// Maximum logical bytes to verify. Defaults to 512 MiB.
+        #[arg(long)]
+        artifact_budget: Option<u64>,
+    },
+    /// Observe a page of explicit artifact retention pins.
+    ArtifactPins {
+        #[arg(long)]
+        project: bool,
+        #[arg(long, default_value_t = 100)]
+        limit: usize,
+        #[arg(long)]
+        after: Option<ravel::refs::BranchName>,
+    },
+    /// Remove only the named, exactly matched retention pin. Keep all bytes.
+    ArtifactUnpin {
+        name: ravel::refs::BranchName,
+        #[arg(long)]
+        expect_artifact: ravel::object::ObjectId,
+        #[arg(long)]
+        project: bool,
+    },
     /// Export exact verified artifact files without replacing an existing destination.
     ExportArtifact {
         id: ravel::object::ObjectId,
@@ -1180,6 +1207,70 @@ pub(super) fn run(cli: &crate::Cli, c: &PipelineCommand) -> io::Result<()> {
                     }
                 }
                 Ok(())
+            }
+        }
+        PipelineCommand::ArtifactPin {
+            name,
+            id,
+            project,
+            artifact_budget,
+        } => {
+            let context = Source::context(cli, *project)?;
+            let changed = RunStore::open(&context.metadata(), false)?
+                .with_artifact_byte_budget(*artifact_budget)
+                .pin_artifact(name, *id)?;
+            let mut out = io::stdout().lock();
+            if cli.json {
+                writeln!(
+                    out,
+                    "{}",
+                    json!({"schema":1,"artifact_pin":{"name":name.as_str(),"artifact":id.to_string(),"created":changed}})
+                )
+            } else {
+                writeln!(out, "{} pins {}.", name.as_str(), id)
+            }
+        }
+        PipelineCommand::ArtifactPins {
+            project,
+            limit,
+            after,
+        } => {
+            let context = Source::context(cli, *project)?;
+            let page = RunStore::open_read_only(&context.metadata())?
+                .artifact_retention_pins(after.as_ref(), *limit)?;
+            let mut out = io::stdout().lock();
+            if cli.json {
+                writeln!(out, "{}", json!({"schema":1,"artifact_pins":page}))
+            } else {
+                for pin in page.pins {
+                    writeln!(out, "{} {}", pin.name, pin.artifact)?;
+                }
+                if let Some(next) = page.next_after {
+                    writeln!(out, "Continue with --after {next}.")?;
+                }
+                Ok(())
+            }
+        }
+        PipelineCommand::ArtifactUnpin {
+            name,
+            expect_artifact,
+            project,
+        } => {
+            let context = Source::context(cli, *project)?;
+            RunStore::open(&context.metadata(), false)?.unpin_artifact(name, *expect_artifact)?;
+            let mut out = io::stdout().lock();
+            if cli.json {
+                writeln!(
+                    out,
+                    "{}",
+                    json!({"schema":1,"artifact_unpin":{"name":name.as_str(),"artifact":expect_artifact.to_string()}})
+                )
+            } else {
+                writeln!(
+                    out,
+                    "Removed pin {}. Artifact bytes were not changed.",
+                    name.as_str()
+                )
             }
         }
         PipelineCommand::ArtifactCensus {

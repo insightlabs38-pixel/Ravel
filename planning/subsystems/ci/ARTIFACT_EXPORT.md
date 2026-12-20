@@ -190,3 +190,26 @@ process exit at a 192-descriptor limit on `0419d9f`. The updated Linux
 runner exported all 128 exact files at both 192 and 512 descriptors. Its
 artifact ID matched the old runner's successful 512-descriptor control.
 The ordinary Linux test suite reproduces the narrower limit.
+
+## Keep an artifact independently of its Run
+
+`ravel pipeline artifact-pin release/demo ARTIFACT_ID` verifies the
+complete output before adding a named pin. Use `--project` for a
+Project Runtime. The two stores remain independent. `artifact-pins`
+lists names and exact content IDs, with `--limit` and `--after` for
+paging. `artifact-unpin release/demo --expect-artifact ARTIFACT_ID`
+removes only that matching pin. It leaves all bytes and provenance
+intact; a name pointing at a different artifact cannot be overwritten.
+
+The census reports explicit pins separately from Run, cache, and
+deployment claims. Multiple pins on one artifact do not multiply the
+physical footprint. These are local Runtime claims, not compilation
+evidence, release approval, an archive, or permission to reclaim
+anything. A later collector would still need a shared publication and
+reader fence. See [Nix garbage collector roots](https://nix.dev/manual/nix/stable/package-management/garbage-collector-roots)
+for the distinction between named roots and ordinary stored objects.
+
+The [real QOI holdout](../../research/ci/RUNTIME_RETENTION_QOI.jsonl)
+built equal verified image bytes in standalone and Project Runtimes,
+tested independent identical pin names and refused stale deletion.
+Unpinning did not remove outputs or change the Run's claim.

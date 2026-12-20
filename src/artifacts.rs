@@ -15,8 +15,10 @@ use std::{collections::BTreeMap, fs, io, path::Path};
 use uuid::Uuid;
 
 mod census;
+mod pins;
 pub(crate) use census::CensusObservation;
 pub use census::{ArtifactCensus, ArtifactCensusIssue, ArtifactFootprint, ArtifactRoleCensus};
+pub use pins::{ArtifactRetentionPage, ArtifactRetentionPin};
 
 pub(crate) const DEFAULT_ARTIFACT_BYTES: u64 = 512 << 20;
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
