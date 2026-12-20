@@ -31,6 +31,8 @@ pub struct MaterializedGitlink {
     pub path: String,
     pub git_commit: String,
     pub native_tree: String,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub projected: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -97,6 +99,22 @@ impl Repository {
         into: &Path,
         options: GitlinkExportOptions,
     ) -> io::Result<MaterializedGitlinks> {
+        self.materialize_gitlink_paths(revision, bindings, into, &[], options)
+    }
+
+    /// Only the explicitly selected donor paths are decoded. Selections may
+    /// cross a Gitlink, but each crossed mount still needs an exact local donor.
+    pub fn materialize_gitlink_paths(
+        &self,
+        revision: &Revision,
+        bindings: &[GitlinkBinding],
+        into: &Path,
+        paths: &[RepoPath],
+        options: GitlinkExportOptions,
+    ) -> io::Result<MaterializedGitlinks> {
+        let picks = (!paths.is_empty())
+            .then(|| selected_paths(paths))
+            .transpose()?;
         let GitlinkExportOptions {
             donor_budget,
             large_blob_budget,
@@ -115,7 +133,7 @@ impl Repository {
         let found = self.inspect_revision(revision)?;
         let mut manifest = Manifest::collect_policy(
             found.commit.root,
-            None,
+            picks.as_ref(),
             |id| self.pool().get_metadata(id, Kind::Tree),
             safe_links || literal_links,
             true,
@@ -194,7 +212,10 @@ impl Repository {
             if target.starts_with(&source) {
                 return Err(invalid("Gitlink export must be independent of each donor"));
             }
-            let tree = match verified_trees.entry((source, pin)) {
+            let partial = picks
+                .as_ref()
+                .and_then(|all| child_picks(all, path.as_str()));
+            let tree = match verified_trees.entry((source, pin, partial.clone())) {
                 std::collections::btree_map::Entry::Occupied(found) => *found.get(),
                 std::collections::btree_map::Entry::Vacant(slot) => {
                     let tree = translate_bound_tree(
@@ -203,6 +224,7 @@ impl Repository {
                         &pool,
                         &mut remaining,
                         &mut remaining_large,
+                        partial.as_ref(),
                     )?;
                     *slot.insert(tree)
                 }
@@ -211,7 +233,7 @@ impl Repository {
             // Donor .gitmodules, symlinks and worktree bytes are never followed.
             let child = Manifest::collect_policy(
                 tree,
-                None,
+                partial.as_ref(),
                 |id| pool.get_metadata(id, Kind::Tree),
                 safe_links || literal_links,
                 true,
@@ -244,6 +266,7 @@ impl Repository {
                 path: path.as_str().to_owned(),
                 git_commit: pin.to_string(),
                 native_tree: tree.to_string(),
+                projected: partial.is_some(),
             });
         }
         if let Some((extra, _)) = donors.first_key_value() {
@@ -266,7 +289,7 @@ impl Repository {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         let verified = if safe_links {
             let mounts = receipts.iter().map(|pin| pin.path.clone()).collect();
-            super::linked_export::prepare_links(&mut manifest, None, &mounts, pool_for)?
+            super::linked_export::prepare_links(&mut manifest, picks.as_ref(), &mounts, pool_for)?
         } else {
             Vec::new()
         };
@@ -303,4 +326,21 @@ impl Repository {
             literal_links: literal_count,
         })
     }
+}
+
+fn child_picks(all: &BTreeSet<String>, path: &str) -> Option<BTreeSet<String>> {
+    if all.contains(path)
+        || path
+            .match_indices('/')
+            .any(|(cut, _)| all.contains(&path[..cut]))
+    {
+        return None;
+    }
+    let prefix = format!("{path}/");
+    Some(
+        all.range(prefix.clone()..)
+            .take_while(|candidate| candidate.starts_with(&prefix))
+            .map(|candidate| candidate[prefix.len()..].to_owned())
+            .collect(),
+    )
 }

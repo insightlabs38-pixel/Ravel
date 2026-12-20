@@ -1,0 +1,11 @@
+{
+  "ripgrep_pin": "3e85c6c148fdce38a99ceeb9d2780dc7b03b4a4f",
+  "unbound_qoi_pin": "ffb2d2cb74a1de60819b21b939f7209aa53e91c1",
+  "full_selected_donor": 3351641,
+  "scoped_selected_donor": 3939,
+  "scoped_files": 3,
+  "exact_bytes_match_git": true,
+  "literal_link_matches_git": true,
+  "omitted_sibling_has_no_binding": true,
+  "exact_budget_accepted_and_one_byte_less_refused": true
+}

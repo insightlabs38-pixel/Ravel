@@ -673,7 +673,12 @@ impl Manifest {
                 if let Some(picks) = selection {
                     if picks.contains(full) {
                         seen.insert(full.to_owned());
-                    } else if !includes_selection(picks, full, entry.mode == Mode::Directory) {
+                    } else if !includes_selection(
+                        picks,
+                        full,
+                        entry.mode == Mode::Directory
+                            || (allow_gitlinks && entry.mode == Mode::Gitlink),
+                    ) {
                         continue;
                     }
                 }
@@ -710,7 +715,14 @@ impl Manifest {
             }
         }
         if let Some(picks) = selection {
-            if let Some(absent) = picks.difference(&seen).next() {
+            if let Some(absent) = picks.difference(&seen).find(|path| {
+                !(allow_gitlinks
+                    && path.match_indices('/').any(|(cut, _)| {
+                        entries
+                            .get(&path[..cut])
+                            .is_some_and(|(mode, _)| *mode == Mode::Gitlink)
+                    }))
+            }) {
                 return Err(io::Error::new(
                     io::ErrorKind::NotFound,
                     format!("sparse materialization path not found in snapshot: {absent}"),

@@ -1118,3 +1118,21 @@ A [real ripgrep comparison](../../research/exchange/GIT_LITERAL_LINKS_RIPGREP.js
 matched all 231 regular output files against Git, including the
 `HomebrewFormula` link target. Reverse Git export retained the original
 Git history and passed strict fsck.
+
+### Read selected files through Gitlink mounts
+
+`ravel git materialize --path vendor/tools/file --bind vendor/tools=LOCAL_DONOR --into NEW_DIR`
+exports exact literal paths, including paths through explicitly bound
+nested Gitlinks. Bind each crossed mount by its full output path; an
+unselected sibling needs no donor. A complete selected directory still
+restores its complete contents. Partial donors validate the pinned Commit
+and selected Tree route but do not read excluded file bodies. Their
+reported native Tree is a projection, not the whole donor Tree.
+Selection composes with both explicit literal links and qualified safe
+link exports. No omitted paths are interpreted as file removals.
+
+[Real ripgrep and QOI pins](../../research/exchange/GIT_SCOPED_GITLINKS_REAL.json)
+verified 3,939 decoded donor bytes for a narrow export versus 3,351,641
+for the whole ripgrep donor; an unselected QOI mount needed no donor.
+Both selected files matched Git exactly. The precise budget succeeded
+and one byte less left no output.

@@ -98,6 +98,7 @@ pub(crate) fn translate_bound_tree(
     pool: &crate::pool::LoosePool,
     remaining: &mut u64,
     remaining_large: &mut Option<u64>,
+    selected: Option<&BTreeSet<String>>,
 ) -> io::Result<ObjectId> {
     let mut git = open_local(source)?;
     if id.kind() != git.object_hash() || id.is_null() {
@@ -106,7 +107,11 @@ pub(crate) fn translate_bound_tree(
         ));
     }
     git.object_cache_size(8 << 20);
-    let commit = read_git_object(&git, id, GitKind::Commit)?
+    let commit_header = git.find_header(id).map_err(git_err)?;
+    if commit_header.size() > *remaining {
+        return Err(invalid("bound Git Commit exceeds decoded input budget"));
+    }
+    let commit = read_git_object_with_header(&git, id, GitKind::Commit, commit_header)?
         .try_into_commit()
         .map_err(git_err)?;
     let used_before_tree = commit.data.len() as u64;
@@ -137,12 +142,110 @@ pub(crate) fn translate_bound_tree(
             partial_bodies: None,
             locally_recovered_objects: 0,
         };
-        let native = reader.translate(tree, GitKind::Tree)?;
-        Ok((native.id, reader.bytes, reader.large_bytes_left))
+        let native = if let Some(selected) = selected {
+            project_bound_tree(&mut reader, tree, selected, &mut 0, 0)?
+        } else {
+            reader.translate(tree, GitKind::Tree)?.id
+        };
+        Ok((native, reader.bytes, reader.large_bytes_left))
     })?;
     *remaining -= used_before_tree + used;
     *remaining_large = large_left;
     Ok(native)
+}
+
+// A partial view is an unpublished native projection, not a replacement
+// for the donor's exact Commit or the original Git tree ID.
+fn project_bound_tree(
+    reader: &mut ImportReader<'_, '_>,
+    tree: GitId,
+    selected: &BTreeSet<String>,
+    walked: &mut usize,
+    depth: usize,
+) -> io::Result<ObjectId> {
+    if depth >= 256 || *walked + reader.map.len() >= reader.limits.objects {
+        return Err(invalid("selected donor tree exceeds its work budget"));
+    }
+    *walked += 1;
+    let header = reader.git.find_header(tree).map_err(git_err)?;
+    reader.charge_decoded_input(header.size())?;
+    let raw = read_git_object_with_header(reader.git, tree, GitKind::Tree, header)?
+        .try_into_tree()
+        .map_err(git_err)?;
+    let decoded = raw.decode().map_err(git_err)?;
+    let mut wanted = Vec::new();
+    let mut canonical = Vec::with_capacity(decoded.entries.len());
+    let mut normalized = BTreeSet::new();
+    for entry in decoded.entries {
+        let name = utf8(entry.filename)?;
+        if name.contains('/') || !normalized.insert(crate::path::portable_spelling(name)) {
+            return Err(invalid(
+                "Git tree has a non-component or a case-colliding name",
+            ));
+        }
+        let mode = if entry.mode.kind() == EntryKind::Commit {
+            Mode::Gitlink
+        } else {
+            from_git_mode(entry.mode.kind())?
+        };
+        let pinned = entry.oid.to_owned();
+        canonical.push(objs::tree::Entry {
+            mode: git_mode(mode).into(),
+            filename: entry.filename.to_owned(),
+            oid: pinned,
+        });
+        let prefix = format!("{name}/");
+        let entire = selected.contains(name);
+        let partial = if !entire && matches!(mode, Mode::Directory | Mode::Gitlink) {
+            selected
+                .range(prefix.clone()..)
+                .take_while(|path| path.starts_with(&prefix))
+                .map(|path| path[prefix.len()..].to_owned())
+                .collect::<BTreeSet<_>>()
+        } else {
+            BTreeSet::new()
+        };
+        if entire || !partial.is_empty() {
+            git_history_component(name, false)?;
+            wanted.push((name.as_bytes().to_vec(), mode, pinned, partial));
+        }
+    }
+    canonical.sort();
+    exact(&raw.data, &objs::Tree { entries: canonical })?;
+    drop(raw);
+    let mut native = Vec::with_capacity(wanted.len());
+    for (name, mode, git, partial) in wanted {
+        let child = match mode {
+            Mode::Gitlink => {
+                if git.is_null() {
+                    return Err(invalid("Git submodule pointer is null"));
+                }
+                reader
+                    .pool
+                    .store_imported_blob(git.as_bytes(), git.as_bytes().len() as u64)?
+            }
+            Mode::Directory if !partial.is_empty() => {
+                project_bound_tree(reader, git, &partial, walked, depth + 1)?
+            }
+            mode => {
+                let kind = if mode == Mode::Directory {
+                    GitKind::Tree
+                } else {
+                    GitKind::Blob
+                };
+                let overall = reader.limits.objects;
+                reader.limits.objects = overall.saturating_sub(*walked);
+                let result = reader.translate(git, kind);
+                reader.limits.objects = overall;
+                result?.id
+            }
+        };
+        native.push(TreeEntry { name, mode, child });
+    }
+    native.sort_by(|a, b| a.name.cmp(&b.name));
+    reader
+        .pool
+        .store_imported_metadata(&MetadataObject::Tree(native))
 }
 
 /// A single explicit submodule pointer edit, not a donor checkout or import.

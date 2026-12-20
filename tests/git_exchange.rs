@@ -5542,3 +5542,117 @@ fn literal_git_links_match_git_without_symlink_privilege_or_dereferencing() {
         b"not-present"
     );
 }
+
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[test]
+fn literal_path_through_nested_gitlinks_skips_sibling_donors_and_unselected_bodies() {
+    if !external_git() {
+        return;
+    }
+    let family = tempfile::tempdir().unwrap();
+    let root = family.path();
+    let add_module = |work: &Path, path: &str, pin: &str| {
+        git(
+            work,
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("160000,{pin},{path}"),
+            ],
+        );
+    };
+    let child = source(root, "inner");
+    fs::write(child.join("huge-unselected"), vec![1; 8 << 20]).unwrap();
+    git(&child, &["add", "huge-unselected"]);
+    git(&child, &["commit", "-m", "add a large unaffected file"]);
+    let child_pin = git(&child, &["rev-parse", "HEAD"]);
+    let child_tip = git(&child, &["show", "HEAD:nested/core"]);
+    let middle = source(root, "middle");
+    add_module(&middle, "inner", &child_pin);
+    git(&middle, &["commit", "-m", "independent nested Gitlink"]);
+    let mid_pin = git(&middle, &["rev-parse", "HEAD"]);
+    let source = source(root, "top");
+    add_module(&source, "module", &mid_pin);
+    add_module(&source, "other-unavailable", &child_pin);
+    git(&source, &["commit", "-m", "two independent Gitlink roots"]);
+    let native = root.join("native");
+    cli(
+        root,
+        &[
+            "git",
+            "import",
+            source.to_str().unwrap(),
+            "--preserve-gitlinks",
+            "--into",
+            native.to_str().unwrap(),
+        ],
+    );
+    fs::rename(&source, root.join("offline-top")).unwrap();
+    let dst = root.join("scoped");
+    let args = [
+        format!("module={}", middle.display()),
+        format!("module/inner={}", child.display()),
+    ];
+    let command = |path: &str, budget: &str, output: &Path| {
+        Command::new(env!("CARGO_BIN_EXE_ravel"))
+            .arg("--at")
+            .arg(&native)
+            .arg("--json")
+            .args([
+                "git",
+                "materialize",
+                "@",
+                "--path",
+                path,
+                "--path",
+                "blob",
+                "--bind",
+                &args[0],
+                "--bind",
+                &args[1],
+                "--donor-budget",
+                budget,
+                "--into",
+            ])
+            .arg(output)
+            .output()
+            .unwrap()
+    };
+    let refused = root.join("refused");
+    let absent = command("module/inner/nested/unknown", "8192", &refused);
+    assert!(!absent.status.success() && !refused.exists());
+    assert!(
+        !command("module/inner/nested/core", "1", &refused)
+            .status
+            .success()
+            && !refused.exists()
+    );
+    let success = command("module/inner/nested/core", "8192", &dst);
+    assert!(success.status.success(), "{success:?}");
+    let report: serde_json::Value = serde_json::from_slice(&success.stdout).unwrap();
+    let modules = report["materialized"]["bindings"].as_array().unwrap();
+    assert_eq!(modules.len(), 2);
+    assert!(modules.iter().all(|row| row["projected"] == true));
+    assert_eq!(modules[0]["git_commit"], mid_pin);
+    assert_eq!(modules[1]["git_commit"], child_pin);
+    assert!(
+        report["materialized"]["decoded_donor_bytes"]
+            .as_u64()
+            .unwrap()
+            < 8192
+    );
+    assert_eq!(
+        fs::read(dst.join("module/inner/nested/core")).unwrap(),
+        format!("{child_tip}\n").into_bytes()
+    );
+    assert_eq!(fs::read(dst.join("blob")).unwrap(), b"\0binary\r\n");
+    for missing in [
+        "other-unavailable",
+        "module/blob",
+        "module/inner/huge-unselected",
+        "module/inner/blob",
+    ] {
+        assert!(!dst.join(missing).exists(), "{missing}");
+    }
+}

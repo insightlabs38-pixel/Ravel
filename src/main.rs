@@ -495,6 +495,9 @@ enum GitCommand {
         revision: ravel::selector::Revision,
         #[arg(long)]
         into: PathBuf,
+        /// Select literal exported paths, including inside explicitly bound Gitlinks.
+        #[arg(long = "path")]
+        paths: Vec<ravel::path::RepoPath>,
         /// Bind one exact native path to its complete local Git object store (PATH=REPO).
         #[arg(long = "bind", required = true)]
         bindings: Vec<ravel::materialize::GitlinkBinding>,
@@ -2065,15 +2068,17 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
             revision,
             into,
             bindings,
+            paths,
             donor_budget,
             large_blob_budget,
             safe_links,
             literal_links,
         } => {
-            let result = repository_at(cli)?.materialize_bound_gitlinks_with_options(
+            let result = repository_at(cli)?.materialize_gitlink_paths(
                 revision,
                 bindings,
                 into,
+                paths,
                 ravel::materialize::GitlinkExportOptions {
                     donor_budget: *donor_budget,
                     large_blob_budget: *large_blob_budget,
