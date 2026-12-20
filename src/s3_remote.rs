@@ -63,6 +63,7 @@ pub struct S3Remote {
     profile: SegmentProfile,
     repository_byte_budget: Option<u64>,
     project_byte_budget: Option<u64>,
+    resume_budget: resume::ResumeBudget,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -726,6 +727,7 @@ impl S3Remote {
             profile,
             repository_byte_budget: None,
             project_byte_budget: None,
+            resume_budget: Default::default(),
         })
     }
     fn connect(transport: Transport) -> io::Result<Self> {
@@ -748,6 +750,7 @@ impl S3Remote {
             profile,
             repository_byte_budget: None,
             project_byte_budget: None,
+            resume_budget: Default::default(),
         })
     }
     /// Override only the standalone repository transfer budget. Project,
@@ -772,6 +775,13 @@ impl S3Remote {
     /// wire rules or authorizing repository and release transfers.
     pub fn with_project_byte_budget(mut self, budget: Option<u64>) -> Self {
         self.project_byte_budget = budget;
+        self
+    }
+
+    /// Override only private verified part retention. This never authorizes
+    /// additional decoded transfer bytes or any new remote access.
+    pub fn with_resume_byte_budget(mut self, bytes: Option<u64>) -> Self {
+        self.resume_budget = bytes.map_or_else(Default::default, resume::ResumeBudget::new);
         self
     }
 
@@ -1241,7 +1251,11 @@ impl S3Remote {
         }
         let stage = resume
             .map(|path| {
-                PartStage::open_repository(path, &RepositoryResumePin::new(self.id, branch, &tip))
+                PartStage::open_repository(
+                    path,
+                    &RepositoryResumePin::new(self.id, branch, &tip),
+                    self.resume_budget,
+                )
             })
             .transpose()?;
         let downloaded = self.materialize_objects(&tip, repo, base, stage.as_ref())?;
@@ -1305,7 +1319,11 @@ impl S3Remote {
         let scratch = crate::local_remote::clone_stage(into)?;
         let stage = resume
             .map(|path| {
-                PartStage::open_repository(path, &RepositoryResumePin::new(self.id, branch, &tip))
+                PartStage::open_repository(
+                    path,
+                    &RepositoryResumePin::new(self.id, branch, &tip),
+                    self.resume_budget,
+                )
             })
             .transpose()?;
         let native = scratch.path().join("native");

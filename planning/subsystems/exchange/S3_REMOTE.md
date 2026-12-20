@@ -842,3 +842,23 @@ phases to stderr while stdout remains the normal receipt. Intermediate
 object counts and sealed repositories are still private; only
 `published` means the destination is visible. A failed transfer never
 emits that terminal phase.
+
+### Size the verified retry cache for large restores
+
+Set `--resume-byte-budget BYTES` alongside `--resume-dir` on resumable
+repository, Project, release or artifact downloads. The default remains
+512 MiB and 64 records. A wider cache admits at least one record per 8
+MiB of the new budget, with the default 64-record floor. Both bytes and
+entry count are checked; excess new parts are still verified and consumed
+but not retained. Opening an existing cache with too small a budget
+refuses without erasing it. To continue, repeat the wider budget or use a
+new empty cache. Owner/Pin checks, full object verification and independent
+transfer byte limits are unchanged. These private caches remain Unix-only.
+
+In [the RustFS holdout](../../../scripts/s3-wide-resume-cache-holdout.sh),
+a 603,979,776-byte Blob occupied 72 distinct parts. The default cache
+kept 64. A widened retry reused those 64 and fetched 8; the next retry
+reused all 72 and fetched no Blob-part bytes (remote metadata still
+checked). All three clones independently verified the same exact bytes
+and Commit with the native sender offline; shrinking the cache by one
+byte refused. This is recovery efficiency, not added transfer authority.

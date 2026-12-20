@@ -1115,7 +1115,11 @@ impl S3Remote {
             .resume_dir
             .map(|path| {
                 plan.check_scratch(|owned| super::resume::require_independent_paths(owned, path))?;
-                PartStage::open(path, &ResumePin::new(self.id, id, snapshot, bank))
+                PartStage::open(
+                    path,
+                    &ResumePin::new(self.id, id, snapshot, bank),
+                    self.resume_budget,
+                )
             })
             .transpose()?;
 
@@ -1319,7 +1323,13 @@ impl S3Remote {
             decoded_bytes,
         });
         let cache = resume_dir
-            .map(|path| PartStage::open(path, &ResumePin::new(self.id, project, snapshot, bank)))
+            .map(|path| {
+                PartStage::open(
+                    path,
+                    &ResumePin::new(self.id, project, snapshot, bank),
+                    self.resume_budget,
+                )
+            })
             .transpose()?;
         let result = restore_packed_project_bank(
             descriptor.header.as_bytes(),
@@ -1718,7 +1728,11 @@ impl S3Remote {
             options
                 .resume_dir
                 .map(|path| {
-                    PartStage::open(path, &ResumePin::new(self.id, project, snapshot, bank))
+                    PartStage::open(
+                        path,
+                        &ResumePin::new(self.id, project, snapshot, bank),
+                        self.resume_budget,
+                    )
                 })
                 .transpose()
         };
@@ -2021,7 +2035,13 @@ impl S3Remote {
             .map(|row| row.id.parse::<ObjectId>().map_err(io::Error::other))
             .collect::<io::Result<std::collections::BTreeSet<_>>>()?;
         let cache = resume_dir
-            .map(|path| PartStage::open(path, &ResumePin::new(self.id, project, snapshot, bank)))
+            .map(|path| {
+                PartStage::open(
+                    path,
+                    &ResumePin::new(self.id, project, snapshot, bank),
+                    self.resume_budget,
+                )
+            })
             .transpose()?;
         let result = restore_remote_project_bank(
             descriptor.header.as_bytes(),
@@ -2298,6 +2318,7 @@ mod tests {
             profile: SegmentProfile::Standard,
             repository_byte_budget: None,
             project_byte_budget: budget,
+            resume_budget: Default::default(),
             transport: Transport {
                 store: Box::new(InMemory::new()),
                 runtime: tokio::runtime::Builder::new_current_thread()
@@ -2431,6 +2452,7 @@ mod tests {
             profile: SegmentProfile::Standard,
             repository_byte_budget: None,
             project_byte_budget: None,
+            resume_budget: Default::default(),
             transport: Transport {
                 store: Box::new(InMemory::new()),
                 runtime: tokio::runtime::Builder::new_current_thread()
@@ -2552,6 +2574,7 @@ mod tests {
             profile: SegmentProfile::Standard,
             repository_byte_budget: None,
             project_byte_budget: None,
+            resume_budget: Default::default(),
             transport: Transport {
                 store: Box::new(InMemory::new()),
                 runtime: tokio::runtime::Builder::new_current_thread()
@@ -2818,6 +2841,7 @@ mod tests {
             profile: SegmentProfile::Standard,
             repository_byte_budget: None,
             project_byte_budget: None,
+            resume_budget: Default::default(),
             transport: Transport {
                 store: Box::new(InMemory::new()),
                 runtime: tokio::runtime::Builder::new_current_thread()

@@ -26,6 +26,28 @@ const RECORDS: usize = 64;
 const LIMIT: u64 = 512 << 20;
 const MARKER_LIMIT: u64 = 4096;
 
+#[derive(Clone, Copy)]
+pub(super) struct ResumeBudget {
+    bytes: u64,
+    records: usize,
+}
+
+impl ResumeBudget {
+    pub(super) fn new(bytes: u64) -> Self {
+        let full_parts = usize::try_from(bytes.div_ceil(PART as u64)).unwrap_or(usize::MAX);
+        Self {
+            bytes,
+            records: RECORDS.max(full_parts),
+        }
+    }
+}
+
+impl Default for ResumeBudget {
+    fn default() -> Self {
+        Self::new(LIMIT)
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ResumePin {
@@ -112,6 +134,7 @@ pub(super) struct PartStage {
     root_sync: File,
     lease: File,
     usage: Cell<(usize, u64)>,
+    budget: ResumeBudget,
     stats: Cell<ResumePartStats>,
 }
 
@@ -135,25 +158,41 @@ pub(super) fn require_independent_paths(into: &Path, stage: &Path) -> io::Result
 }
 
 impl PartStage {
-    pub(super) fn open(path: &Path, pin: &ResumePin) -> io::Result<Self> {
-        Self::open_pinned(path, OWNER, pin, "different exact Project Snapshot or bank")
+    pub(super) fn open(path: &Path, pin: &ResumePin, budget: ResumeBudget) -> io::Result<Self> {
+        Self::open_pinned(
+            path,
+            OWNER,
+            pin,
+            "different exact Project Snapshot or bank",
+            budget,
+        )
     }
 
-    pub(super) fn open_repository(path: &Path, pin: &RepositoryResumePin) -> io::Result<Self> {
+    pub(super) fn open_repository(
+        path: &Path,
+        pin: &RepositoryResumePin,
+        budget: ResumeBudget,
+    ) -> io::Result<Self> {
         Self::open_pinned(
             path,
             REPOSITORY_OWNER,
             pin,
             "different exact repository ref or generation",
+            budget,
         )
     }
 
-    pub(super) fn open_immutable_output(path: &Path, pin: &ImmutableOutputPin) -> io::Result<Self> {
+    pub(super) fn open_immutable_output(
+        path: &Path,
+        pin: &ImmutableOutputPin,
+        budget: ResumeBudget,
+    ) -> io::Result<Self> {
         Self::open_pinned(
             path,
             OUTPUT_OWNER,
             pin,
             "different remote or exact immutable output",
+            budget,
         )
     }
 
@@ -162,6 +201,7 @@ impl PartStage {
         owner: &str,
         pin: &P,
         mismatch: &str,
+        budget: ResumeBudget,
     ) -> io::Result<Self> {
         if !cfg!(unix) {
             return Err(io::Error::new(
@@ -211,7 +251,7 @@ impl PartStage {
 
         // No lease creation in an unrelated, already populated directory.
         // A genuinely interrupted stage may have only its lock/temporary file.
-        let before = inventory(&directory, owner)?;
+        let before = inventory(&directory, owner, budget)?;
         if before.records > 0 && open_regular(&directory, owner)?.is_none() {
             return Err(invalid(
                 "resume directory has parts but no complete owner marker",
@@ -236,7 +276,7 @@ impl PartStage {
                 "resume directory changed while acquiring its lease",
             ));
         }
-        let actual = inventory(&directory, owner)?;
+        let actual = inventory(&directory, owner, budget)?;
         if let Some(mut file) = open_regular(&directory, owner)? {
             let bytes = crate::io::read_bounded(&mut file, MARKER_LIMIT)?;
             let found: P = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
@@ -253,7 +293,7 @@ impl PartStage {
                 ));
             }
             let bytes = serde_json::to_vec(pin).map_err(io::Error::other)?;
-            if actual.entries >= RECORDS {
+            if actual.entries >= budget.records {
                 return Err(invalid("resume directory has no room for its owner marker"));
             }
             publish_private(&directory, &root_sync, owner, &bytes)?;
@@ -263,6 +303,7 @@ impl PartStage {
             root_sync,
             lease,
             usage: Cell::new((actual.entries, actual.bytes)),
+            budget,
             stats: Cell::new(ResumePartStats {
                 retained_bytes: actual.bytes,
                 ..ResumePartStats::default()
@@ -303,10 +344,13 @@ impl PartStage {
         let mut stats = self.stats.get();
         stats.fetched_parts += 1;
         stats.fetched_bytes += length as u64;
-        if files < RECORDS && used + length as u64 <= LIMIT {
+        if let Some(next) = used
+            .checked_add(length as u64)
+            .filter(|&n| n <= self.budget.bytes && files < self.budget.records)
+        {
             publish_private(&self.directory, &self.root_sync, &name, &bytes)?;
-            self.usage.set((files + 1, used + length as u64));
-            stats.retained_bytes = used + length as u64;
+            self.usage.set((files + 1, next));
+            stats.retained_bytes = next;
             #[cfg(test)]
             if std::env::var_os("RAVEL_TEST_PROJECT_RESUME_CUT").is_some()
                 && stats.fetched_parts == 2
@@ -336,7 +380,7 @@ struct Inventory {
     bytes: u64,
 }
 
-fn inventory(dir: &Dir, owner: &str) -> io::Result<Inventory> {
+fn inventory(dir: &Dir, owner: &str, budget: ResumeBudget) -> io::Result<Inventory> {
     let mut sum = Inventory::default();
     for row in dir.entries()? {
         let row = row?;
@@ -360,7 +404,7 @@ fn inventory(dir: &Dir, owner: &str) -> io::Result<Inventory> {
             return Err(invalid("unrecognized entry in resume directory"));
         }
         let meta = dir.symlink_metadata(&name)?;
-        if !meta.is_file() || meta.len() > PART as u64 || sum.entries >= RECORDS {
+        if !meta.is_file() || meta.len() > PART as u64 || sum.entries >= budget.records {
             return Err(invalid(
                 "resume directory exceeds its verified record budget",
             ));
@@ -370,8 +414,8 @@ fn inventory(dir: &Dir, owner: &str) -> io::Result<Inventory> {
         sum.bytes = sum
             .bytes
             .checked_add(meta.len())
-            .filter(|&size| size <= LIMIT)
-            .ok_or_else(|| invalid("resume directory exceeds its 512 MiB data budget"))?;
+            .filter(|&size| size <= budget.bytes)
+            .ok_or_else(|| invalid("resume directory exceeds the approved cache byte budget"))?;
     }
     Ok(sum)
 }
@@ -466,7 +510,8 @@ mod tests {
         let content = blob_id(b"one archive ID");
         let pin = ImmutableOutputPin::new(remote, ImmutableOutputKind::Release, content);
         {
-            let stage = PartStage::open_immutable_output(&at, &pin).unwrap();
+            let stage =
+                PartStage::open_immutable_output(&at, &pin, ResumeBudget::default()).unwrap();
             assert_eq!(
                 stage.fetch(id, data.len(), || Ok(data.to_vec())).unwrap(),
                 data
@@ -483,9 +528,9 @@ mod tests {
             ),
         ];
         for wrong in &other {
-            assert!(PartStage::open_immutable_output(&at, wrong).is_err());
+            assert!(PartStage::open_immutable_output(&at, wrong, ResumeBudget::default()).is_err());
         }
-        let stage = PartStage::open_immutable_output(&at, &pin).unwrap();
+        let stage = PartStage::open_immutable_output(&at, &pin, ResumeBudget::default()).unwrap();
         assert_eq!(
             stage
                 .fetch(id, data.len(), || panic!(
@@ -503,6 +548,7 @@ mod tests {
             profile: crate::s3_remote::SegmentProfile::Standard,
             repository_byte_budget: None,
             project_byte_budget: None,
+            resume_budget: Default::default(),
             transport: Transport {
                 store: Box::new(object_store::memory::InMemory::new()),
                 runtime: tokio::runtime::Builder::new_current_thread()
@@ -677,7 +723,7 @@ mod tests {
             PART as u64
         );
         let wrong_pin = ResumePin::new(remote.id, id, blob_id(b"other Snapshot"), bank);
-        assert!(PartStage::open(&cache, &wrong_pin).is_err());
+        assert!(PartStage::open(&cache, &wrong_pin, ResumeBudget::default()).is_err());
 
         // These fixture provider keys no longer serve either checked part.
         for part in &part_ids[..2] {
@@ -873,7 +919,7 @@ mod tests {
             blob_id(b"snapshot"),
             blob_id(b"bank"),
         );
-        assert!(PartStage::open(&cache, &project).is_err());
+        assert!(PartStage::open(&cache, &project, ResumeBudget::default()).is_err());
         assert!(!cache.join(OWNER).exists());
         for id in &first_parts {
             let key = remote.part_key(*id).unwrap();
@@ -936,11 +982,11 @@ mod tests {
         fs::DirBuilder::new().mode(0o700).create(&local).unwrap();
         fs::write(local.join("important"), b"not Ravel state").unwrap();
         let shared = ResumePin::new(Uuid::new_v4(), Uuid::new_v4(), blob_id(b"s"), blob_id(b"b"));
-        assert!(PartStage::open(&local, &shared).is_err());
+        assert!(PartStage::open(&local, &shared, ResumeBudget::default()).is_err());
         assert!(!local.join(LEASE).exists());
         let redirected = temp.path().join("link");
         symlink(&local, &redirected).unwrap();
-        assert!(PartStage::open(&redirected, &shared).is_err());
+        assert!(PartStage::open(&redirected, &shared, ResumeBudget::default()).is_err());
         assert!(!local.join(OWNER).exists());
         assert_eq!(
             fs::read(local.join("important")).unwrap(),
@@ -948,6 +994,43 @@ mod tests {
         );
         assert!(require_independent_paths(&local, &local).is_err());
         assert!(require_independent_paths(&local.join("inside"), &local).is_err());
+    }
+
+    #[test]
+    fn an_explicit_cache_budget_can_grow_but_does_not_change_identity_or_admit_wrong_parts() {
+        let temporary = tempfile::tempdir().unwrap();
+        let path = temporary.path().join("private");
+        let pin = ResumePin::new(Uuid::new_v4(), Uuid::new_v4(), blob_id(b"s"), blob_id(b"b"));
+        let one = b"123";
+        let two = b"456";
+        let stage = PartStage::open(&path, &pin, ResumeBudget::new(3)).unwrap();
+        stage.fetch(blob_id(one), 3, || Ok(one.to_vec())).unwrap();
+        stage.fetch(blob_id(two), 3, || Ok(two.to_vec())).unwrap();
+        assert_eq!(stage.stats().retained_bytes, 3);
+        drop(stage);
+        assert!(PartStage::open(&path, &pin, ResumeBudget::new(2)).is_err());
+        let stage = PartStage::open(&path, &pin, ResumeBudget::new(6)).unwrap();
+        stage
+            .fetch(blob_id(one), 3, || panic!("verified first part exists"))
+            .unwrap();
+        assert!(
+            stage
+                .fetch(blob_id(two), 3, || Ok(b"bad".to_vec()))
+                .is_err()
+        );
+        assert_eq!(stage.stats().retained_bytes, 3);
+        stage.fetch(blob_id(two), 3, || Ok(two.to_vec())).unwrap();
+        assert_eq!(stage.stats().retained_bytes, 6);
+        drop(stage);
+        let wrong = ResumePin::new(Uuid::new_v4(), Uuid::new_v4(), blob_id(b"s"), blob_id(b"b"));
+        assert!(PartStage::open(&path, &wrong, ResumeBudget::new(6)).is_err());
+        let stage = PartStage::open(&path, &pin, ResumeBudget::new(6)).unwrap();
+        stage
+            .fetch(blob_id(two), 3, || panic!("verified second part exists"))
+            .unwrap();
+        assert_eq!(stage.stats().reused_bytes, 3);
+        assert_eq!(ResumeBudget::new((PART as u64) * 72).records, 72);
+        assert_eq!(ResumeBudget::default().records, 64);
     }
 
     #[test]
@@ -960,7 +1043,7 @@ mod tests {
             blob_id(b"snapshot"),
             blob_id(b"bank"),
         );
-        let stage = PartStage::open(&cache, &pin).unwrap();
+        let stage = PartStage::open(&cache, &pin, ResumeBudget::default()).unwrap();
         for v in 0..RECORDS {
             let bytes = v.to_le_bytes();
             stage
@@ -981,7 +1064,7 @@ mod tests {
             (RECORDS * std::mem::size_of::<usize>()) as u64
         );
         drop(stage);
-        let reopened = PartStage::open(&cache, &pin).unwrap();
+        let reopened = PartStage::open(&cache, &pin, ResumeBudget::default()).unwrap();
         let first = 0usize.to_le_bytes();
         assert_eq!(
             reopened

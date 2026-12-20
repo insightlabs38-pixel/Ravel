@@ -701,6 +701,9 @@ struct S3RepositoryFetchArgs {
     /// Store verified large-Blob parts in a separate, exact-head Unix directory.
     #[arg(long, requires = "expect_head")]
     resume_dir: Option<PathBuf>,
+    /// Limit verified part cache storage; defaults to 512 MiB.
+    #[arg(long, requires = "resume_dir")]
+    resume_byte_budget: Option<u64>,
     /// Admit this many standalone repository object bytes instead of 2 GiB.
     #[arg(long)]
     byte_budget: Option<u64>,
@@ -719,6 +722,9 @@ struct S3RepositoryCloneArgs {
     /// Save checked large-Blob parts in a private exact-ref Unix directory.
     #[arg(long)]
     resume_dir: Option<PathBuf>,
+    /// Limit verified part cache storage; defaults to 512 MiB.
+    #[arg(long, requires = "resume_dir")]
+    resume_byte_budget: Option<u64>,
     /// Admit this many standalone repository object bytes instead of 2 GiB.
     #[arg(long)]
     byte_budget: Option<u64>,
@@ -770,6 +776,9 @@ enum S3Command {
         /// Keep independently verified parts in this private Unix directory.
         #[arg(long)]
         resume_dir: Option<PathBuf>,
+        /// Limit verified part cache storage; defaults to 512 MiB.
+        #[arg(long, requires = "resume_dir")]
+        resume_byte_budget: Option<u64>,
         #[command(flatten)]
         source_admission: crate::cli_project::ReleaseSourceAdmission,
     },
@@ -789,6 +798,9 @@ enum S3Command {
         /// Keep independently verified parts in this private Unix directory.
         #[arg(long)]
         resume_dir: Option<PathBuf>,
+        /// Limit verified part cache storage; defaults to 512 MiB.
+        #[arg(long, requires = "resume_dir")]
+        resume_byte_budget: Option<u64>,
     },
     /// Upload one verified artifact by its complete content ID, not its Run.
     ArtifactPush {
@@ -813,6 +825,9 @@ enum S3Command {
         /// Keep independently verified parts in this private Unix directory.
         #[arg(long)]
         resume_dir: Option<PathBuf>,
+        /// Limit verified part cache storage; defaults to 512 MiB.
+        #[arg(long, requires = "resume_dir")]
+        resume_byte_budget: Option<u64>,
     },
     #[command(flatten)]
     Project(S3ProjectCommand),
@@ -928,6 +943,9 @@ struct S3ProjectCloneArgs {
     /// Save and reuse checked parts in this private, exact-pinned Unix directory.
     #[arg(long)]
     resume_dir: Option<PathBuf>,
+    /// Limit verified part cache storage; defaults to 512 MiB.
+    #[arg(long, requires = "resume_dir")]
+    resume_byte_budget: Option<u64>,
     /// Explicitly admit this many decoded Project object bytes.
     #[arg(long)]
     byte_budget: Option<u64>,
@@ -956,6 +974,9 @@ struct S3ProjectFetchArgs {
     /// Reuse verified parts in an independent, exact-pinned private directory.
     #[arg(long)]
     resume_dir: Option<PathBuf>,
+    /// Limit verified part cache storage; defaults to 512 MiB.
+    #[arg(long, requires = "resume_dir")]
+    resume_byte_budget: Option<u64>,
     /// Prefer using checked local metadata to downloading it from the provider.
     #[arg(long)]
     reuse_local_metadata: bool,
@@ -987,6 +1008,9 @@ struct S3ProjectCloneComponentArgs {
     /// Resume checked segmented parts in an independent private Unix directory.
     #[arg(long, requires = "expect_snapshot")]
     resume_dir: Option<PathBuf>,
+    /// Limit verified part cache storage; defaults to 512 MiB.
+    #[arg(long, requires = "resume_dir")]
+    resume_byte_budget: Option<u64>,
     /// Read only paged catalog ranges needed by this component, not the whole bank.
     #[arg(long)]
     sparse_catalog: bool,
@@ -1112,9 +1136,40 @@ fn s3(cli: &crate::Cli, args: &S3Args) -> io::Result<serde_json::Value> {
         ) => *byte_budget,
         _ => None,
     };
+    let resume_budget = match &args.command {
+        S3Command::Fetch(S3RepositoryFetchArgs {
+            resume_byte_budget, ..
+        })
+        | S3Command::Clone(S3RepositoryCloneArgs {
+            resume_byte_budget, ..
+        })
+        | S3Command::ReleaseFetch {
+            resume_byte_budget, ..
+        }
+        | S3Command::ReleaseFetchOutputs {
+            resume_byte_budget, ..
+        }
+        | S3Command::ArtifactFetch {
+            resume_byte_budget, ..
+        }
+        | S3Command::Project(
+            S3ProjectCommand::Clone(S3ProjectCloneArgs {
+                resume_byte_budget, ..
+            })
+            | S3ProjectCommand::Fetch(S3ProjectFetchArgs {
+                resume_byte_budget, ..
+            })
+            | S3ProjectCommand::CloneComponent(S3ProjectCloneComponentArgs {
+                resume_byte_budget,
+                ..
+            }),
+        ) => *resume_byte_budget,
+        _ => None,
+    };
     let remote = S3Remote::open(&config)?
         .with_repository_byte_budget(transfer_budget)
-        .with_project_byte_budget(project_budget);
+        .with_project_byte_budget(project_budget)
+        .with_resume_byte_budget(resume_budget);
     Ok(match &args.command {
         S3Command::Init { .. } | S3Command::ProbeConditionalWrites => unreachable!(),
         S3Command::ReleasePush {
@@ -1132,6 +1187,7 @@ fn s3(cli: &crate::Cli, args: &S3Args) -> io::Result<serde_json::Value> {
             into,
             artifact_budget,
             resume_dir,
+            resume_byte_budget: _,
             source_admission,
         } => {
             let (receipt, stats) = remote.fetch_static_release_with_budgets(
@@ -1154,6 +1210,7 @@ fn s3(cli: &crate::Cli, args: &S3Args) -> io::Result<serde_json::Value> {
             paths,
             artifact_budget,
             resume_dir,
+            resume_byte_budget: _,
         } => {
             if let Some(stage) = resume_dir {
                 let (receipt, stats) = remote.fetch_release_outputs_resuming(
@@ -1184,6 +1241,7 @@ fn s3(cli: &crate::Cli, args: &S3Args) -> io::Result<serde_json::Value> {
             paths,
             artifact_budget,
             resume_dir,
+            resume_byte_budget: _,
         } => {
             if let Some(stage) = resume_dir {
                 let (projection, stats) =

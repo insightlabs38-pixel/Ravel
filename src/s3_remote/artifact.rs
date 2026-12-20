@@ -330,6 +330,7 @@ impl S3Remote {
                 PartStage::open_immutable_output(
                     at,
                     &ImmutableOutputPin::new(self.id, ImmutableOutputKind::Artifact, id),
+                    self.resume_budget,
                 )
             })
             .transpose()?;
