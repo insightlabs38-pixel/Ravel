@@ -518,6 +518,18 @@ original tip and checked the exported object graph after both inputs
 were moved away. [Receipt](../../research/exchange/GIT_SHALLOW_HOLDOUT.json)
 and [reproducer](../../../scripts/shallow-git-donor-holdout.sh).
 
+For a fresh export containing both symbolic links and explicit Gitlink
+donors on Linux or macOS, use `ravel git materialize REV --bind PATH=LOCAL_GIT
+--safe-links --into NEW_DIR`. Each link must remain within its owning
+repository's mount. Links that enter or leave another mount, or alias a
+directory containing an independent mount, are refused before publication.
+This never follows a donor worktree, a submodule URL, or a chain of links.
+
+The [QOI + ripgrep composition](../../research/exchange/GIT_COMPOSED_LINKS_QOI_RIPGREP.json)
+retained both the superproject's relative link and ripgrep's actual
+`HomebrewFormula -> pkg/brew` link. Independent Git matched the donor's
+file bytes, modes, and link text with the original superproject checkout offline.
+
 ### Retain exact independent submodule pins
 
 `git import --preserve-gitlinks` records Git's typed submodule entries and

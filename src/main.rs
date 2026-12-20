@@ -501,6 +501,9 @@ enum GitCommand {
         /// Use trusted local Git to stream oversized donor Blobs up to this total.
         #[arg(long)]
         large_blob_budget: Option<u64>,
+        /// Preserve safe relative symbolic links within each independent mount (Linux/macOS).
+        #[arg(long)]
+        safe_links: bool,
     },
     /// Restore explicitly selected Git LFS payloads from a local object store.
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
@@ -2043,13 +2046,17 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
             bindings,
             donor_budget,
             large_blob_budget,
+            safe_links,
         } => {
-            let result = repository_at(cli)?.materialize_bound_gitlinks_with_budgets(
+            let result = repository_at(cli)?.materialize_bound_gitlinks_with_options(
                 revision,
                 bindings,
                 into,
-                *donor_budget,
-                *large_blob_budget,
+                ravel::materialize::GitlinkExportOptions {
+                    donor_budget: *donor_budget,
+                    large_blob_budget: *large_blob_budget,
+                    safe_links: *safe_links,
+                },
             )?;
             if cli.json {
                 writeln!(out, "{}", json!({"schema":1, "materialized":result}))

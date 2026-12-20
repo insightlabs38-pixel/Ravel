@@ -33,6 +33,13 @@ pub struct MaterializedGitlink {
     pub native_tree: String,
 }
 
+#[derive(Clone, Copy)]
+pub struct GitlinkExportOptions {
+    pub donor_budget: u64,
+    pub large_blob_budget: Option<u64>,
+    pub safe_links: bool,
+}
+
 #[derive(Debug, Serialize)]
 pub struct MaterializedGitlinks {
     #[serde(flatten)]
@@ -41,6 +48,8 @@ pub struct MaterializedGitlinks {
     pub decoded_donor_bytes: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub streamed_donor_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub links: Option<usize>,
 }
 
 impl Repository {
@@ -65,12 +74,42 @@ impl Repository {
         donor_budget: u64,
         large_blob_budget: Option<u64>,
     ) -> io::Result<MaterializedGitlinks> {
+        self.materialize_bound_gitlinks_with_options(
+            revision,
+            bindings,
+            into,
+            GitlinkExportOptions {
+                donor_budget,
+                large_blob_budget,
+                safe_links: false,
+            },
+        )
+    }
+
+    pub fn materialize_bound_gitlinks_with_options(
+        &self,
+        revision: &Revision,
+        bindings: &[GitlinkBinding],
+        into: &Path,
+        options: GitlinkExportOptions,
+    ) -> io::Result<MaterializedGitlinks> {
+        let GitlinkExportOptions {
+            donor_budget,
+            large_blob_budget,
+            safe_links,
+        } = options;
+        if safe_links && !cfg!(any(target_os = "linux", target_os = "macos")) {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "safe link export with Gitlink donors requires Linux or macOS",
+            ));
+        }
         let found = self.inspect_revision(revision)?;
         let mut manifest = Manifest::collect_policy(
             found.commit.root,
             None,
             |id| self.pool().get_metadata(id, Kind::Tree),
-            false,
+            safe_links,
             true,
         )?;
         let mut pending = BTreeMap::new();
@@ -118,7 +157,9 @@ impl Repository {
         let originals: HashSet<_> = manifest
             .entries
             .values()
-            .filter_map(|(mode, id)| matches!(mode, Mode::File | Mode::Executable).then_some(*id))
+            .filter_map(|(mode, id)| {
+                matches!(mode, Mode::File | Mode::Executable | Mode::Symlink).then_some(*id)
+            })
             .collect();
         let mut path_weight = manifest
             .entries
@@ -164,7 +205,7 @@ impl Repository {
                 tree,
                 None,
                 |id| pool.get_metadata(id, Kind::Tree),
-                false,
+                safe_links,
                 true,
             )?;
             if manifest.entries.len() + child.entries.len() > MAX_ENTRIES {
@@ -206,25 +247,36 @@ impl Repository {
                 ),
             ));
         }
+        let pool_for = |id| {
+            if originals.contains(&id) {
+                self.pool()
+            } else {
+                &pool
+            }
+        };
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let verified = if safe_links {
+            let mounts = receipts.iter().map(|pin| pin.path.clone()).collect();
+            super::linked_export::prepare_links(&mut manifest, None, &mounts, pool_for)?
+        } else {
+            Vec::new()
+        };
         let tree = crate::bundle::restore_new(
             &target,
             |private| {
-                write_materialized(
+                let tree = write_materialized(
                     found.id,
                     manifest,
                     private,
                     true,
                     MaterializeRoot::Private,
-                    |id, file| {
-                        // A shared ID never substitutes donor bytes where
-                        // the original workspace itself must supply that body.
-                        if originals.contains(&id) {
-                            self.pool().copy_blob(id, file)
-                        } else {
-                            pool.copy_blob(id, file)
-                        }
-                    },
-                )
+                    |id, file| pool_for(id).copy_blob(id, file),
+                )?;
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                if !verified.is_empty() {
+                    super::linked_export::publish_links(private, &verified)?;
+                }
+                Ok(tree)
             },
             || {},
         )?;
@@ -235,6 +287,10 @@ impl Repository {
             streamed_donor_bytes: large_blob_budget
                 .zip(remaining_large)
                 .map(|(total, left)| total - left),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            links: safe_links.then_some(verified.len()),
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            links: None,
         })
     }
 }

@@ -5255,3 +5255,127 @@ fn inbound_git_bridge_streams_wide_history_and_charges_a_reused_boundary() {
         b"local working bytes"
     );
 }
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn safe_symbolic_links_compose_with_gitlinks_without_crossing_owner_mounts() {
+    use std::os::unix::fs::symlink;
+    if !external_git() {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let donor = source_with_algorithm(home, "donor", "sha1");
+    let source = source_with_algorithm(home, "superproject", "sha1");
+    fs::create_dir(donor.join("aliases")).unwrap();
+    symlink("../nested/core", donor.join("aliases/local")).unwrap();
+    git(&donor, &["add", "aliases/local"]);
+    git(&donor, &["commit", "-m", "keep a relative donor link"]);
+    let safe_pin = git(&donor, &["rev-parse", "HEAD"]);
+    let pin_donor = |pin: &str| {
+        git(
+            &source,
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("160000,{pin},deps/tool"),
+            ],
+        );
+    };
+    pin_donor(&safe_pin);
+    symlink("blob", source.join("own-link")).unwrap();
+    git(&source, &["add", "own-link"]);
+    git(
+        &source,
+        &["commit", "-m", "compose a local link and an exact Gitlink"],
+    );
+    let store = |name: &str| {
+        let into = home.join(name);
+        cli(
+            home,
+            &[
+                "git",
+                "import",
+                source.to_str().unwrap(),
+                "--preserve-gitlinks",
+                "--into",
+                into.to_str().unwrap(),
+            ],
+        );
+        into
+    };
+    let binding = format!("deps/tool={}", donor.display());
+    let render = |native: &Path, target: &Path, with_links: bool| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_ravel"));
+        cmd.arg("--json")
+            .arg("--at")
+            .arg(native)
+            .args(["git", "materialize", "--bind", &binding, "--into"])
+            .arg(target);
+        if with_links {
+            cmd.arg("--safe-links");
+        }
+        cmd.output().unwrap()
+    };
+    let first = store("safe-native");
+    let old = home.join("default-refusal");
+    assert!(!render(&first, &old, false).status.success() && !old.exists());
+    let out = home.join("composed");
+    let answer = render(&first, &out, true);
+    assert!(answer.status.success(), "{answer:?}");
+    let report: serde_json::Value = serde_json::from_slice(&answer.stdout).unwrap();
+    assert_eq!(report["materialized"]["links"], 2);
+    assert_eq!(
+        fs::read_link(out.join("own-link")).unwrap(),
+        Path::new("blob")
+    );
+    assert_eq!(
+        fs::read_link(out.join("deps/tool/aliases/local")).unwrap(),
+        Path::new("../nested/core")
+    );
+    assert_eq!(
+        fs::read(out.join("own-link")).unwrap(),
+        fs::read(source.join("blob")).unwrap()
+    );
+    assert_eq!(
+        fs::read(out.join("deps/tool/aliases/local")).unwrap(),
+        fs::read(donor.join("nested/core")).unwrap()
+    );
+
+    // A parent alias must not tunnel through a directory into the bound donor.
+    symlink("deps", source.join("directory-alias")).unwrap();
+    git(&source, &["add", "directory-alias"]);
+    git(
+        &source,
+        &[
+            "commit",
+            "-m",
+            "directory alias would cover an independent repo",
+        ],
+    );
+    let parent_alias = store("parent-alias-native");
+    let absent = home.join("unsafe-parent-alias");
+    let failure = render(&parent_alias, &absent, true);
+    assert!(!failure.status.success() && !absent.exists());
+    assert!(String::from_utf8_lossy(&failure.stderr).contains("independent Gitlink mount"));
+
+    git(&source, &["rm", "directory-alias"]);
+    symlink("../../../blob", donor.join("aliases/cross")).unwrap();
+    git(&donor, &["add", "aliases/cross"]);
+    git(
+        &donor,
+        &["commit", "-m", "refuse leaving the independent donor mount"],
+    );
+    let crossing_pin = git(&donor, &["rev-parse", "HEAD"]);
+    pin_donor(&crossing_pin);
+    git(&source, &["commit", "-m", "pin the second donor tree"]);
+    let crossed = store("crossed-native");
+    let absent = home.join("unsafe-donor-alias");
+    let failure = render(&crossed, &absent, true);
+    assert!(!failure.status.success() && !absent.exists());
+    assert!(
+        String::from_utf8_lossy(&failure.stderr)
+            .contains("crosses an independent Gitlink boundary")
+    );
+}

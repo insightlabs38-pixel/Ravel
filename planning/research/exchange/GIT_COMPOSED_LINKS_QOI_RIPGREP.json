@@ -1,0 +1,23 @@
+{
+  "parent_git": "ffb2d2cb74a1de60819b21b939f7209aa53e91c1",
+  "donor_git": "3e85c6c148fdce38a99ceeb9d2780dc7b03b4a4f",
+  "root_relative_link": "qoi.h",
+  "donor_relative_link": "pkg/brew",
+  "source_checkout_offline": true,
+  "exact_git_archive_contents_and_modes": true,
+  "default_refused": true,
+  "materialized": {
+    "bindings": [
+      {
+        "git_commit": "3e85c6c148fdce38a99ceeb9d2780dc7b03b4a4f",
+        "native_tree": "d59a35e9902fda2e7fc450cc49fa290201c5677ad133fcff48316cf645e472aa",
+        "path": "deps/ripgrep"
+      }
+    ],
+    "commit": "4ead222ea95ae1a92353cc98e2db1251674b4ef8e8e1d11161e6efdc5e2b106d",
+    "decoded_donor_bytes": 3351641,
+    "directories": 61,
+    "files": 238,
+    "links": 2
+  }
+}

@@ -29,7 +29,7 @@ pub use linked_export::MaterializedWithLinks;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod bound_gitlinks;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-pub use bound_gitlinks::{GitlinkBinding, MaterializedGitlinks};
+pub use bound_gitlinks::{GitlinkBinding, GitlinkExportOptions, MaterializedGitlinks};
 
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod lfs;

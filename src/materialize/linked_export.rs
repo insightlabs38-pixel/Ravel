@@ -30,38 +30,9 @@ impl Repository {
             |id| self.pool().get_metadata(id, Kind::Tree),
             true,
         )?;
-        let links: BTreeSet<&str> = manifest
-            .entries
-            .iter()
-            .filter(|(_, (mode, _))| *mode == Mode::Symlink)
-            .map(|(path, _)| path.as_str())
-            .collect();
-        let mut retained = 0usize;
-        let mut verified = Vec::<(RepoPath, String)>::with_capacity(links.len().min(1_024));
-        for &path in &links {
-            let (_, id) = manifest.entries[path];
-            let mut contents = Vec::new();
+        let verified = prepare_links(&mut manifest, picks.as_ref(), &BTreeSet::new(), |_| {
             self.pool()
-                .copy_framed_blob(id, &mut contents, |len, output| {
-                    if len == 0 || len > MAX_LINK_TARGET {
-                        return Err(invalid("exported symbolic link target exceeds its bound"));
-                    }
-                    retained = retained
-                        .checked_add(len as usize + path.len() + 48)
-                        .filter(|&total| total <= MAX_LINK_BYTES)
-                        .ok_or_else(|| invalid("symbolic link export exceeds its memory budget"))?;
-                    output.reserve_exact(len as usize);
-                    Ok(())
-                })?;
-            let text = String::from_utf8(contents)
-                .map_err(|_| invalid("exported symbolic link target must be UTF-8"))?;
-            validate(path, &text, &manifest, &links, picks.as_ref())?;
-            verified.push((path.parse().map_err(io::Error::other)?, text));
-        }
-        drop(links);
-        manifest
-            .entries
-            .retain(|_, (mode, _)| *mode != Mode::Symlink);
+        })?;
         crate::bundle::restore_new(
             into,
             |private| {
@@ -73,20 +44,7 @@ impl Repository {
                     MaterializeRoot::Private,
                     |id, output| self.pool().copy_blob(id, output),
                 )?;
-                let root = Dir::open_ambient_dir(private, ambient_authority())?;
-                for (path, target) in &verified {
-                    let (parent, name) = entry_location(path);
-                    let directory = if parent.is_empty() {
-                        root.try_clone()?
-                    } else {
-                        open_parent(root.try_clone()?, parent)?
-                    };
-                    // Destination uses the already opened no-follow parent.
-                    // Source is exact verified literal data, not dereferenced.
-                    rustix::fs::symlinkat(target.as_str(), &directory, name)?;
-                    sync_dir(&directory)?;
-                }
-                sync_dir(&root)?;
+                publish_links(private, &verified)?;
                 Ok(MaterializedWithLinks {
                     tree,
                     links: verified.len(),
@@ -97,12 +55,81 @@ impl Repository {
     }
 }
 
+pub(super) fn prepare_links<'pool>(
+    manifest: &mut Manifest,
+    picks: Option<&BTreeSet<String>>,
+    mounts: &BTreeSet<String>,
+    pool_for: impl Fn(ObjectId) -> &'pool crate::pool::LoosePool,
+) -> io::Result<Vec<(RepoPath, String)>> {
+    let links: BTreeSet<&str> = manifest
+        .entries
+        .iter()
+        .filter(|(_, (mode, _))| *mode == Mode::Symlink)
+        .map(|(path, _)| path.as_str())
+        .collect();
+    let mut retained = 0usize;
+    let mut verified = Vec::<(RepoPath, String)>::with_capacity(links.len().min(1_024));
+    for &path in &links {
+        let (_, id) = manifest.entries[path];
+        let mut contents = Vec::new();
+        pool_for(id).copy_framed_blob(id, &mut contents, |len, output| {
+            if len == 0 || len > MAX_LINK_TARGET {
+                return Err(invalid("exported symbolic link target exceeds its bound"));
+            }
+            retained = retained
+                .checked_add(len as usize + path.len() + 48)
+                .filter(|&total| total <= MAX_LINK_BYTES)
+                .ok_or_else(|| invalid("symbolic link export exceeds its memory budget"))?;
+            output.reserve_exact(len as usize);
+            Ok(())
+        })?;
+        let text = String::from_utf8(contents)
+            .map_err(|_| invalid("exported symbolic link target must be UTF-8"))?;
+        validate(path, &text, manifest, &links, picks, mounts)?;
+        verified.push((path.parse().map_err(io::Error::other)?, text));
+    }
+    drop(links);
+    manifest
+        .entries
+        .retain(|_, (mode, _)| *mode != Mode::Symlink);
+    Ok(verified)
+}
+
+pub(super) fn publish_links(private: &Path, verified: &[(RepoPath, String)]) -> io::Result<()> {
+    let root = Dir::open_ambient_dir(private, ambient_authority())?;
+    for (path, target) in verified {
+        let (parent, name) = entry_location(path);
+        let directory = if parent.is_empty() {
+            root.try_clone()?
+        } else {
+            open_parent(root.try_clone()?, parent)?
+        };
+        // Destination uses the already opened no-follow parent.
+        // Source is exact verified literal data, not dereferenced.
+        rustix::fs::symlinkat(target.as_str(), &directory, name)?;
+        sync_dir(&directory)?;
+    }
+    sync_dir(&root)?;
+    Ok(())
+}
+
+fn owner_of<'p>(path: &'p str, mounts: &BTreeSet<String>) -> Option<&'p str> {
+    if mounts.contains(path) {
+        return Some(path);
+    }
+    path.match_indices('/')
+        .rev()
+        .map(|(cut, _)| &path[..cut])
+        .find(|prefix| mounts.contains(*prefix))
+}
+
 fn validate(
     path: &str,
     text: &str,
     manifest: &Manifest,
     links: &BTreeSet<&str>,
     picks: Option<&BTreeSet<String>>,
+    mounts: &BTreeSet<String>,
 ) -> io::Result<()> {
     let refuse = |reason: &str| {
         io::Error::new(
@@ -113,6 +140,7 @@ fn validate(
     let mut at: Vec<&str> = path
         .rsplit_once('/')
         .map_or_else(Vec::new, |(parent, _)| parent.split('/').collect());
+    let origin = owner_of(path, mounts);
     let mut components = text.split('/').peekable();
     while let Some(part) = components.next() {
         match part {
@@ -137,6 +165,9 @@ fn validate(
                 }
             }
         }
+        if !mounts.is_empty() && owner_of(&at.join("/"), mounts) != origin {
+            return Err(refuse("the target crosses an independent Gitlink boundary"));
+        }
     }
     let target = at.join("/");
     match manifest.entries.get(target.as_str()) {
@@ -155,6 +186,15 @@ fn validate(
                 ));
             }
             let prefix = format!("{target}/");
+            if mounts
+                .range(prefix.clone()..)
+                .next()
+                .is_some_and(|name| name.starts_with(&prefix))
+            {
+                return Err(refuse(
+                    "a directory target contains an independent Gitlink mount",
+                ));
+            }
             if links
                 .range(prefix.as_str()..)
                 .next()
