@@ -671,3 +671,21 @@ reduced the compact-Blob baseline from 42.00 to 28.22 MB for Ravel
 (4,316 to 5 physical files) and from 3.74 to 1.40 MB for QOI.
 Both passed exact offline-capable reverse export checks. These are
 physical allocation comparisons, not an import throughput claim.
+
+### Large Blobs in local outbound handoffs
+
+`ravel git bridge-push ... --large-blob-budget BYTES` admits the aggregate
+decoded size of large Blobs in the entire proposed branch closure. It
+keeps the exact native-tip and expected Git-ref guards. Oversized Blobs
+are verified before object installation, streamed to the bare Git store,
+and verified there using unfiltered [Git object reads](https://git-scm.com/docs/git-cat-file).
+A preview writes no Git destination objects. Existing packed bodies must
+still verify. Native Windows outbound publication is unchanged; use an
+explicit fresh bare export there.
+
+In the [LLVM holdout](../../research/exchange/GIT_BRIDGE_LARGE_LLVM.json),
+the actual Rust 1.85.1 LLVM shared library (154,167,488 bytes) was
+transferred with the Git sender offline. Independent Git returned the
+exact bytes and passed strict fsck. A rerun after packing the receiver
+found the exact same tip and installed nothing. Reproduce with
+`scripts/git-bridge-large-holdout.sh RAVEL PAYLOAD SCRATCH sha256`.

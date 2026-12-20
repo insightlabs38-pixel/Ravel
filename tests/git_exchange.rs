@@ -3786,3 +3786,125 @@ fn pinned_ref_set_preserves_selected_divergent_branches_and_release_tag_after_re
         }
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn outbound_git_bridge_streams_exact_large_blobs_under_a_separate_budget() {
+    use std::io::{Seek, SeekFrom, Write};
+    if !external_git() {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let source = source_with_algorithm(temp.path(), "origin", "sha256");
+    let path = source.join("large.bin");
+    let mut body = fs::File::create(&path).unwrap();
+    const SIZE: u64 = (65 << 20) + 73;
+    body.set_len(SIZE).unwrap();
+    body.seek(SeekFrom::Start(SIZE - 4)).unwrap();
+    body.write_all(b"tail").unwrap();
+    drop(body);
+    git(&source, &["add", "large.bin"]);
+    git(&source, &["commit", "-m", "large"]);
+    let tip = git(&source, &["rev-parse", "HEAD"]);
+    let native = temp.path().join("native");
+    cli(
+        temp.path(),
+        &[
+            "git",
+            "import",
+            source.to_str().unwrap(),
+            "--from-commit",
+            &tip,
+            "--large-blob-budget",
+            &SIZE.to_string(),
+            "--into",
+            native.to_str().unwrap(),
+        ],
+    );
+    let native_id = Repository::open(&native)
+        .unwrap()
+        .inspect_revision(&ravel::selector::Revision::Current)
+        .unwrap()
+        .id
+        .to_string();
+    let receiver = temp.path().join("receiver.git");
+    fs::create_dir(&receiver).unwrap();
+    git(
+        &receiver,
+        &[
+            "init",
+            "--bare",
+            "--object-format=sha256",
+            "--initial-branch=main",
+        ],
+    );
+    let run = |expected: &[&str], budget: Option<u64>, plan: bool| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_ravel"));
+        cmd.args(["--json", "--at"])
+            .arg(&native)
+            .args(["git", "bridge-push"])
+            .arg(&receiver)
+            .args(["--branch", "main", "--expect-native", &native_id])
+            .args(expected);
+        if let Some(n) = budget {
+            cmd.args(["--large-blob-budget", &n.to_string()]);
+        }
+        if plan {
+            cmd.arg("--plan");
+        }
+        cmd.output().unwrap()
+    };
+    let error = |output: std::process::Output| {
+        assert!(!output.status.success());
+        String::from_utf8(output.stderr).unwrap()
+    };
+    assert!(error(run(&["--expect-absent"], None, false)).contains("export size bound"));
+    assert!(
+        error(run(&["--expect-absent"], Some(SIZE - 1), false)).contains("approved byte budget")
+    );
+    assert_eq!(
+        git(&receiver, &["count-objects", "-v"])
+            .lines()
+            .next()
+            .unwrap(),
+        "count: 0"
+    );
+    let plan = run(&["--expect-absent"], Some(SIZE), true);
+    assert!(
+        plan.status.success(),
+        "{}",
+        String::from_utf8_lossy(&plan.stderr)
+    );
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&plan.stdout).unwrap()["bridge"]["git_tip"],
+        tip
+    );
+    assert!(git(&receiver, &["for-each-ref"]).is_empty());
+    assert_eq!(
+        git(&receiver, &["count-objects", "-v"])
+            .lines()
+            .next()
+            .unwrap(),
+        "count: 0"
+    );
+    let actual = run(&["--expect-absent"], Some(SIZE), false);
+    assert!(
+        actual.status.success(),
+        "{}",
+        String::from_utf8_lossy(&actual.stderr)
+    );
+    assert_eq!(git(&receiver, &["rev-parse", "HEAD"]), tip);
+    let object = git(&source, &["rev-parse", "HEAD:large.bin"]);
+    assert_eq!(git(&receiver, &["rev-parse", "HEAD:large.bin"]), object);
+    git(&receiver, &["repack", "-a", "-d"]);
+    let same = run(&["--expect-git", &tip], Some(SIZE), false);
+    assert!(
+        same.status.success(),
+        "{}",
+        String::from_utf8_lossy(&same.stderr)
+    );
+    let same: serde_json::Value = serde_json::from_slice(&same.stdout).unwrap();
+    assert_eq!(same["bridge"]["action"], "unchanged");
+    assert_eq!(same["bridge"]["installed_objects"], 0);
+    git(&receiver, &["fsck", "--strict"]);
+}

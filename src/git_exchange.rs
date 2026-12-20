@@ -39,7 +39,9 @@ mod large_stream;
 pub use bridge::{
     GitBridgeBoundary, GitBridgeFetch, GitBridgeRequest, fetch_bridge, fetch_bridge_with_boundary,
 };
-pub use bridge_push::{GitBridgePush, GitBridgePushRequest, push_bridge};
+pub use bridge_push::{
+    GitBridgePush, GitBridgePushRequest, push_bridge, push_bridge_with_large_blob_budget,
+};
 pub use inspect::{
     GitBlockerCensus, GitBlockerCount, GitInspection, GitInspectionResult, GitSourceBlocker,
     InspectedGitRef, inspect_source, inspect_source_blockers,

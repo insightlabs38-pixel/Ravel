@@ -90,6 +90,30 @@ pub(super) fn import_blob(
     id: GitId,
     length: u64,
 ) -> io::Result<ObjectId> {
+    with_git_blob(source, id, length, |stream| {
+        pool.store_imported_blob(stream, length)
+    })
+}
+
+pub(super) fn verify_blob(source: &gix::Repository, id: GitId, length: u64) -> io::Result<()> {
+    let header = source.find_header(id).map_err(git_err)?;
+    if header.kind() != GitKind::Blob || header.size() != length {
+        return Err(invalid("installed large Git Blob header differs"));
+    }
+    with_git_blob(source, id, length, |mut stream| {
+        if io::copy(&mut stream, &mut io::sink())? != length {
+            return Err(invalid("installed large Git Blob length differs"));
+        }
+        Ok(())
+    })
+}
+
+fn with_git_blob<T>(
+    source: &gix::Repository,
+    id: GitId,
+    length: u64,
+    consume: impl FnOnce(BodyReader<'_, GitSeal>) -> io::Result<T>,
+) -> io::Result<T> {
     let mut command = local_git(&absolute_git_executable()?, source.git_dir());
     command
         .args(["cat-file", "blob"])
@@ -116,14 +140,14 @@ pub(super) fn import_blob(
         check: Some(GitSeal { hash, expected: id }),
         ended: false,
     };
-    let native = pool.store_imported_blob(streaming, length);
-    if native
+    let result = consume(streaming);
+    if result
         .as_ref()
         .is_err_and(|error| error.kind() != io::ErrorKind::UnexpectedEof)
     {
         // The reader may still be running on integrity or storage failures.
         // The Drop guard stops it without waiting for an undrained pipe.
-        return native;
+        return result;
     }
     let status = body.child.wait()?;
     if !status.success() {
@@ -132,7 +156,7 @@ pub(super) fn import_blob(
             format!("local Git could not stream the exact selected Blob ({status})"),
         ));
     }
-    native
+    result
 }
 
 pub(super) fn export_blob(

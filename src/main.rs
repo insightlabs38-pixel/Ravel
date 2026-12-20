@@ -538,6 +538,9 @@ enum GitCommand {
         expect_absent: bool,
         #[arg(long)]
         plan: bool,
+        /// Maximum total decoded bytes of oversized Blobs in the published closure.
+        #[arg(long)]
+        large_blob_budget: Option<u64>,
     },
     /// Look up a full SHA-1 or SHA-256 Git object ID from import.
     Map { id: String },
@@ -2087,8 +2090,9 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
             expect_git,
             expect_absent: _,
             plan,
+            large_blob_budget,
         } => {
-            let result = git_exchange::push_bridge(
+            let result = git_exchange::push_bridge_with_large_blob_budget(
                 &repository_at(cli)?,
                 &git_exchange::GitBridgePushRequest {
                     target,
@@ -2098,6 +2102,7 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
                     expected_git: expect_git.as_deref(),
                     preview: *plan,
                 },
+                *large_blob_budget,
             )?;
             if cli.json {
                 writeln!(out, "{}", json!({"schema":1,"bridge":result}))

@@ -34,6 +34,14 @@ pub fn push_bridge(
     source: &Repository,
     request: &GitBridgePushRequest<'_>,
 ) -> io::Result<GitBridgePush> {
+    push_bridge_with_large_blob_budget(source, request, None)
+}
+
+pub fn push_bridge_with_large_blob_budget(
+    source: &Repository,
+    request: &GitBridgePushRequest<'_>,
+    large_blob_budget: Option<u64>,
+) -> io::Result<GitBridgePush> {
     if !cfg!(unix) && !request.preview {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
@@ -77,7 +85,26 @@ pub fn push_bridge(
             "Git branch or native revision differs from the exact expectation",
         ));
     }
-    source.verify_commit_closure(request.expected_native)?;
+    let mut large_sizes = BTreeMap::new();
+    if let Some(mut remaining) = large_blob_budget {
+        crate::verify::walk_with_blob_check(
+            source,
+            vec![(Kind::Commit, request.expected_native)],
+            |_, _| Ok(()),
+            |id| {
+                let size = source.pool().blob_length(id)?;
+                if size > MAX_OBJECT_BYTES {
+                    remaining = remaining.checked_sub(size).ok_or_else(|| {
+                        invalid("Git bridge large Blobs exceed the approved byte budget")
+                    })?;
+                    large_sizes.insert(id, size);
+                }
+                source.pool().verify_blob(id)
+            },
+        )?;
+    } else {
+        source.verify_commit_closure(request.expected_native)?;
+    }
 
     // Prepare the complete exact translated closure privately. Divergent
     // refs, malformed native objects and mismatched signed Git payloads do
@@ -98,7 +125,7 @@ pub fn push_bridge(
         git: &staging,
         local: source,
         map: HashMap::new(),
-        large_bytes_left: None,
+        large_bytes_left: large_blob_budget,
     };
     let tip = exporter.translate(request.expected_native, Kind::Commit)?;
     if expected.is_some_and(|old| {
@@ -111,21 +138,20 @@ pub fn push_bridge(
             "Git branch diverged; no destination objects or refs were changed",
         ));
     }
-    let records: BTreeMap<_, _> = exporter
-        .map
-        .into_values()
-        .map(|(id, kind)| {
-            (
-                id,
-                match kind {
-                    Kind::Blob => GitKind::Blob,
-                    Kind::Tree => GitKind::Tree,
-                    Kind::Commit => GitKind::Commit,
-                    Kind::Tag => GitKind::Tag,
-                },
-            )
-        })
-        .collect();
+    let mut records = BTreeMap::new();
+    let mut large_by_git = BTreeMap::new();
+    for (native, (git, kind)) in exporter.map {
+        if let Some(&length) = large_sizes.get(&native) {
+            large_by_git.insert(git, (native, length));
+        }
+        let kind = match kind {
+            Kind::Blob => GitKind::Blob,
+            Kind::Tree => GitKind::Tree,
+            Kind::Commit => GitKind::Commit,
+            Kind::Tag => GitKind::Tag,
+        };
+        records.insert(git, kind);
+    }
     let action = if expected == Some(tip) {
         "unchanged"
     } else if expected.is_some() {
@@ -139,14 +165,18 @@ pub fn push_bridge(
         let objects = directory.open_dir_nofollow("objects")?;
         let mut shards = BTreeSet::new();
         for (&id, &kind) in &records {
-            if target.try_find_object(id).map_err(git_err)?.is_none() {
-                let bytes = read_git_object(&staging, id, kind)?;
-                if target
-                    .objects
-                    .write_buf(kind, &bytes.data)
-                    .map_err(git_err)?
-                    != id
-                {
+            let large = large_by_git.get(&id).copied();
+            if target.try_find_header(id).map_err(git_err)?.is_none() {
+                let written = if let Some((native, length)) = large {
+                    large_stream::export_blob(&target, source, native, length)?
+                } else {
+                    let bytes = read_git_object(&staging, id, kind)?;
+                    target
+                        .objects
+                        .write_buf(kind, &bytes.data)
+                        .map_err(git_err)?
+                };
+                if written != id {
                     return Err(invalid("local Git object store wrote a different identity"));
                 }
                 let text = id.to_string();
@@ -161,7 +191,7 @@ pub fn push_bridge(
                 shards.insert(text[..2].to_owned());
                 installed += 1;
             }
-            read_git_object(&target, id, kind)?;
+            verify_record(&target, id, kind, large.map(|(_, n)| n))?;
         }
         for shard in shards {
             objects
@@ -173,7 +203,7 @@ pub fn push_bridge(
         objects.open(".")?.into_std().sync_all()?;
     } else if !preview {
         for (&id, &kind) in &records {
-            read_git_object(&target, id, kind)?;
+            verify_record(&target, id, kind, large_by_git.get(&id).map(|&(_, n)| n))?;
         }
     }
     if same_file::Handle::from_path(&location)? != identity
@@ -215,6 +245,19 @@ pub fn push_bridge(
         action,
         published: publish,
     })
+}
+
+fn verify_record(
+    target: &gix::Repository,
+    id: GitId,
+    kind: GitKind,
+    length: Option<u64>,
+) -> io::Result<()> {
+    if let Some(length) = length {
+        large_stream::verify_blob(target, id, length)
+    } else {
+        read_git_object(target, id, kind).map(|_| ())
+    }
 }
 
 fn bare_ref(target: &gix::Repository, name: &str) -> io::Result<Option<GitId>> {
