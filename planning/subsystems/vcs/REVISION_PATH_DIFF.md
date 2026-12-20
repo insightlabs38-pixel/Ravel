@@ -37,3 +37,26 @@ python3 scripts/name-only-diff-holdout.py . \
   b2e5797f6ebdac9998c35459681d4671c3276e8465bbc37a7386a55e833a7428 \
   /path/to/ravel /ext4/scratch --rounds 12
 ```
+
+## Limit a diff to literal paths
+
+Repeat `--path PATH` with up to 32 literal files or directory prefixes.
+Working diff opens only selected tracked paths. Committed and staged
+diffs still determine exact renames across the entire change set, so a
+rename that enters or leaves the selected scope remains one rename and
+duplicate-content moves remain ambiguous. Payload checks are done for
+reported rows, not arbitrary out-of-scope paths. Committed `--name-only`
+keeps its metadata-only semantics and lists selected changed names
+without inferring renames. None of these results is a full content audit.
+
+Nine rotated optimized Linux/ext4 pairs per case matched each scoped
+result to the filtered original report and both full reports byte for
+byte. Working scope median went from 10.34 to 6.08 ms on actual Ravel
+source, 29.11 to 4.80 ms with 3,072 paths, and 13.34 to 5.81 ms on the
+2 MiB-file control (9/9 faster for each). Scoped staged/committed gains
+were smaller for ordinary files; large edited payloads were the
+strongest case. Full-comparison timings were mixed (the largest
+difference was 13.73 to 14.40 ms for unchanged-scope large committed
+diff). This is a narrower-operation speedup, not a full-report speedup.
+[Paired receipts](../../research/vcs/DIFF_PATHS_EXT4.csv). Reproduce with
+`python3 scripts/diff-path-holdout.py OLD NEW RAVEL_GIT EXT4_SCRATCH GIT_REV`.

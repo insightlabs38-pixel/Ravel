@@ -298,3 +298,111 @@ fn name_only_diff_verifies_changed_tree_metadata_without_claiming_blob_health() 
         false,
     );
 }
+
+#[test]
+fn literal_diff_scopes_keep_cross_directory_renames_and_global_ambiguity() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    json(root, &["init"]);
+    for dir in ["src", "generated", "src-extra", "external"] {
+        fs::create_dir(root.join(dir)).unwrap();
+    }
+    let put = |path, bytes: &[u8]| fs::write(root.join(path), bytes).unwrap();
+    put("src/keep", b"before\n");
+    put("src/rename", b"unique cross-directory\n");
+    put("src/ambiguous", b"duplicate\n");
+    put("external/ambiguous", b"duplicate\n");
+    put("src-extra/no", b"do not select\n");
+    json(root, &["add", "--recursive", "."]);
+    let first = commit(root, "before");
+    put("src/keep", b"staged\n");
+    put("src-extra/no", b"outside\n");
+    fs::rename(root.join("src/rename"), root.join("generated/new")).unwrap();
+    fs::rename(root.join("src/ambiguous"), root.join("generated/same")).unwrap();
+    fs::remove_file(root.join("external/ambiguous")).unwrap();
+    json(root, &["add", "--recursive", "--include-deletions", "."]);
+    put("src/keep", b"working\n");
+    put("src-extra/no", b"also working, still outside\n");
+    put("src/untracked", b"not a tracked diff\n");
+
+    let full = json(root, &["diff", "--staged"]);
+    let rows = full["paths"].as_array().unwrap();
+    let staged_selected = json(
+        root,
+        &["diff", "--staged", "--path", "src", "--path", "src/keep"],
+    );
+    let choose = |row: &&Value| {
+        ["path", "prior_path"]
+            .into_iter()
+            .any(|field| row[field].as_str().is_some_and(|s| s.starts_with("src/")))
+    };
+    assert_eq!(
+        staged_selected["paths"],
+        serde_json::to_value(rows.iter().filter(choose).collect::<Vec<_>>()).unwrap()
+    );
+    assert_eq!(
+        staged_selected["paths"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| (&r["path"], &r["kind"]))
+            .collect::<Vec<_>>(),
+        vec![
+            (&Value::from("generated/new"), &Value::from("rename")),
+            (&Value::from("src/ambiguous"), &Value::from("delete")),
+            (&Value::from("src/keep"), &Value::from("modify")),
+        ]
+    );
+    let working = json(root, &["diff", "--path", "src"]);
+    assert_eq!(working["paths"].as_array().unwrap().len(), 1);
+    assert_eq!(working["paths"][0]["text"]["edits"][1]["text"], "working\n");
+    assert_eq!(
+        json(root, &["diff", "--path", "not-found"])["paths"],
+        serde_json::json!([])
+    );
+    let second = commit(root, "after");
+    assert_eq!(
+        json(
+            root,
+            &["diff", "--from", &first, "--to", &second, "--path", "src"]
+        ),
+        staged_selected
+    );
+    assert_eq!(
+        json(
+            root,
+            &[
+                "diff",
+                "--name-only",
+                "--from",
+                &first,
+                "--to",
+                &second,
+                "--path",
+                "src"
+            ]
+        ),
+        serde_json::json!({"schema":1,"paths":["src/ambiguous","src/keep","src/rename"],"payload_verified":false})
+    );
+    assert_eq!(
+        json(
+            root,
+            &[
+                "diff",
+                "--stat",
+                "--from",
+                &first,
+                "--to",
+                &second,
+                "--path",
+                "generated/new"
+            ]
+        )["paths"][0],
+        staged_selected["paths"][0]
+    );
+    let mut excessive = vec!["diff"];
+    for _ in 0..33 {
+        excessive.extend(["--path", "src"]);
+    }
+    call(root, &excessive, false);
+}

@@ -33,6 +33,8 @@ on:
       - 'src/index.rs'
       - 'src/worktree_ignore.rs'
       - 'src/status.rs'
+      - 'src/diff.rs'
+      - 'tests/diff.rs'
       - 'tests/status.rs'
       - 'tests/index.rs'
       - 'tests/checkout_portable.rs'

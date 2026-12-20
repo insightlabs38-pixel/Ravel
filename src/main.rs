@@ -156,6 +156,9 @@ enum LocalCommand {
         /// List changed committed paths only, without opening Blob payloads.
         #[arg(long, requires_all = ["from", "to"], conflicts_with_all = ["stat", "staged"])]
         name_only: bool,
+        /// Include only these literal paths or directory prefixes.
+        #[arg(long = "path")]
+        paths: Vec<ravel::path::RepoPath>,
     },
     /// Compare one committed JSON file semantically, without reading the worktree.
     DiffJson {
@@ -668,12 +671,14 @@ fn main() -> ExitCode {
             to,
             stat,
             name_only,
+            paths,
         }) => diff(
             &cli,
             *staged,
             from.as_ref().zip(to.as_ref()),
             *stat,
             *name_only,
+            paths,
         ),
         Command::Local(LocalCommand::DiffJson { path, from, to }) => {
             diff_json(&cli, path, from, to)
@@ -2222,6 +2227,7 @@ fn diff(
     bounds: Option<(&ravel::selector::Revision, &ravel::selector::Revision)>,
     stat: bool,
     name_only: bool,
+    paths: &[ravel::path::RepoPath],
 ) -> io::Result<()> {
     use ravel::diff::{Comparison, DiffRow};
     let repo = repository_at(cli)?;
@@ -2232,7 +2238,11 @@ fn diff(
                 "name-only diff requires two committed revisions",
             )
         })?;
-        let paths = repo.changed_revision_paths(from, to)?;
+        let paths = if paths.is_empty() {
+            repo.changed_revision_paths(from, to)?
+        } else {
+            repo.changed_revision_paths_under(from, to, paths)?
+        };
         let mut out = io::stdout().lock();
         if cli.json {
             let paths: Vec<_> = paths.iter().map(|path| path.as_str()).collect();
@@ -2252,7 +2262,11 @@ fn diff(
         None if staged => Comparison::Staged,
         None => Comparison::Working,
     };
-    let rows = repo.diff(comparison, !stat)?;
+    let rows = if paths.is_empty() {
+        repo.diff(comparison, !stat)?
+    } else {
+        repo.diff_under(comparison, !stat, paths)?
+    };
     let mut out = io::stdout().lock();
     if cli.json {
         #[derive(Serialize)]

@@ -3,7 +3,7 @@ use crate::{
     format::{Kind, MetadataObject, Mode},
     index,
     object::{ObjectId, blob_hasher},
-    path::RepoPath,
+    path::{PathScope, RepoPath},
     refs::{BranchName, read_branch},
     repository::{Repository, database, sql_error},
     worktree_ignore::IgnoreRules,
@@ -21,39 +21,6 @@ use std::{
 };
 
 const MAX_PATHS: usize = 1_000_000;
-
-struct PathScope(BTreeSet<RepoPath>);
-impl PathScope {
-    fn new(picks: &[RepoPath]) -> io::Result<Self> {
-        if !(1..=32).contains(&picks.len()) {
-            return invalid("status needs 1–32 literal selected paths");
-        }
-        let mut selected = BTreeSet::new();
-        let mut sorted = picks.to_vec();
-        sorted.sort();
-        for path in sorted {
-            if !Self::covers(&selected, path.as_str()) {
-                selected.insert(path);
-            }
-        }
-        Ok(Self(selected))
-    }
-
-    fn covers(selected: &BTreeSet<RepoPath>, path: &str) -> bool {
-        selected.contains(path)
-            || path
-                .match_indices('/')
-                .any(|(i, _)| selected.contains(&path[..i]))
-    }
-
-    fn may_contain(&self, path: &str) -> bool {
-        self.0.iter().any(|pick| {
-            pick.as_str()
-                .strip_prefix(path)
-                .is_some_and(|suffix| suffix.starts_with('/'))
-        })
-    }
-}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -104,7 +71,7 @@ impl Repository {
     /// Exact working/staged status under selected literal committed path prefixes.
     /// Untracked discovery and branches outside those scopes are not examined.
     pub fn tracked_status_under(&self, paths: &[RepoPath]) -> io::Result<Vec<PathStatus>> {
-        let scope = PathScope::new(paths)?;
+        let scope = PathScope::new(paths, "status needs 1–32 literal selected paths")?;
         self.status_at(None, false, false, Some(&scope))
             .map(|(_, rows)| rows)
     }
@@ -117,7 +84,7 @@ impl Repository {
         paths: &[RepoPath],
         show_ignored: bool,
     ) -> io::Result<Vec<PathStatus>> {
-        let scope = PathScope::new(paths)?;
+        let scope = PathScope::new(paths, "status needs 1–32 literal selected paths")?;
         self.status_at(None, true, show_ignored, Some(&scope))
             .map(|(_, rows)| rows)
     }
@@ -150,14 +117,14 @@ impl Repository {
         };
         let tip = read_branch(&tx, branch)?;
         let (staged, removed) = if let Some(scope) = scope {
-            index::snapshot_under(&tx, &scope.0)?
+            index::snapshot_under(&tx, scope.roots())?
         } else {
             (index::snapshot(&tx)?.1, index::removals(&tx)?)
         };
         let removed: BTreeSet<_> = removed.into_iter().collect();
         tx.commit().map_err(sql_error)?;
         let committed = match scope {
-            Some(paths) => self.commit_files_under(tip, &paths.0)?,
+            Some(paths) => self.commit_files_under(tip, paths.roots())?,
             None => self.tree_files(tip)?,
         };
         let mut staged_by_path = BTreeMap::new();
@@ -483,10 +450,7 @@ fn scan_untracked<const SCOPED: bool>(
     if depth >= 256 {
         return invalid("working path exceeds depth limit");
     }
-    let included = !SCOPED
-        || scan
-            .scope
-            .is_some_and(|scope| PathScope::covers(&scope.0, prefix));
+    let included = !SCOPED || scan.scope.is_some_and(|scope| scope.contains(prefix));
     for child in root.entries()? {
         *visited += 1;
         if *visited > MAX_PATHS {
@@ -508,10 +472,7 @@ fn scan_untracked<const SCOPED: bool>(
             continue;
         }
         let joined = join(prefix, name);
-        let selected = included
-            || scan
-                .scope
-                .is_some_and(|scope| PathScope::covers(&scope.0, &joined));
+        let selected = included || scan.scope.is_some_and(|scope| scope.contains(&joined));
         if !selected && !scan.scope.is_some_and(|scope| scope.may_contain(&joined)) {
             continue;
         }

@@ -1,4 +1,4 @@
-use std::{fmt, path::PathBuf, str::FromStr};
+use std::{collections::BTreeSet, fmt, io, path::PathBuf, str::FromStr};
 
 /// Canonical portable path for a repository entry, not filesystem authorization.
 /// Callers must still prevent symlink traversal while opening or materializing entries.
@@ -84,6 +84,48 @@ impl RepoPath {
 
     pub fn to_native(&self) -> PathBuf {
         self.0.split('/').collect()
+    }
+}
+
+/// Non-overlapping roots for a bounded literal path selection.
+pub(crate) struct PathScope(BTreeSet<RepoPath>);
+impl PathScope {
+    pub(crate) fn new(picks: &[RepoPath], error: &str) -> io::Result<Self> {
+        if !(1..=32).contains(&picks.len()) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, error));
+        }
+        let mut selected = BTreeSet::new();
+        let mut sorted = picks.to_vec();
+        sorted.sort();
+        for path in sorted {
+            if !Self::covers(&selected, path.as_str()) {
+                selected.insert(path);
+            }
+        }
+        Ok(Self(selected))
+    }
+
+    fn covers(selected: &BTreeSet<RepoPath>, path: &str) -> bool {
+        selected.contains(path)
+            || path
+                .match_indices('/')
+                .any(|(i, _)| selected.contains(&path[..i]))
+    }
+
+    pub(crate) fn contains(&self, path: &str) -> bool {
+        Self::covers(&self.0, path)
+    }
+
+    pub(crate) fn roots(&self) -> &BTreeSet<RepoPath> {
+        &self.0
+    }
+
+    pub(crate) fn may_contain(&self, path: &str) -> bool {
+        self.0.iter().any(|pick| {
+            pick.as_str()
+                .strip_prefix(path)
+                .is_some_and(|suffix| suffix.starts_with('/'))
+        })
     }
 }
 

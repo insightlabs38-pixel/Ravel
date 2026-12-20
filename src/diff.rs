@@ -5,7 +5,7 @@ use crate::{
     history::load_commit,
     index,
     object::ObjectId,
-    path::RepoPath,
+    path::{PathScope, RepoPath},
     pool::copy_hashed,
     refs::read_branch,
     repository::{Repository, database, sql_error},
@@ -59,6 +59,27 @@ pub struct DiffRow {
 
 impl Repository {
     pub fn diff(&self, comparison: Comparison<'_>, with_edits: bool) -> io::Result<Vec<DiffRow>> {
+        self.diff_at(comparison, with_edits, None)
+    }
+
+    /// Diff literal paths and their descendants. A rename is included when
+    /// either endpoint is selected, with ambiguity evaluated across the tree.
+    pub fn diff_under(
+        &self,
+        comparison: Comparison<'_>,
+        with_edits: bool,
+        paths: &[RepoPath],
+    ) -> io::Result<Vec<DiffRow>> {
+        let scope = PathScope::new(paths, "diff needs 1–32 literal selected paths")?;
+        self.diff_at(comparison, with_edits, Some(&scope))
+    }
+
+    fn diff_at(
+        &self,
+        comparison: Comparison<'_>,
+        with_edits: bool,
+        scope: Option<&PathScope>,
+    ) -> io::Result<Vec<DiffRow>> {
         let _worktree = match comparison {
             Comparison::Working => Some(self.lock_worktree(false)?),
             _ => None,
@@ -76,15 +97,21 @@ impl Repository {
                     crate::journal::ensure_file_idle(&tx)?;
                 }
                 let head = read_branch(&tx, &active_branch(&tx)?)?;
-                let (_, adds) = index::snapshot(&tx)?;
-                (head, None, Some((adds, index::removals(&tx)?)))
+                let staged = match scope.filter(|_| matches!(comparison, Comparison::Working)) {
+                    Some(selected) => index::snapshot_under(&tx, selected.roots())?,
+                    None => (index::snapshot(&tx)?.1, index::removals(&tx)?),
+                };
+                (head, None, Some(staged))
             }
         };
         tx.commit().map_err(sql_error)?;
         if let Some(to) = target {
-            return self.diff_commit(tip, to, with_edits);
+            return self.diff_commit_at(tip, to, with_edits, scope);
         }
-        let committed = self.tree_files(tip)?;
+        let committed = match scope.filter(|_| matches!(comparison, Comparison::Working)) {
+            Some(selected) => self.commit_files_under(tip, selected.roots())?,
+            None => self.tree_files(tip)?,
+        };
         let mut report = Report::default();
         let (adds, removes) = staged.ok_or_else(|| io::Error::other("staging snapshot missing"))?;
         let (baseline, mut staged) = if matches!(comparison, Comparison::Staged) {
@@ -99,7 +126,7 @@ impl Repository {
             staged.insert(add.path, (add.mode, add.id));
         }
         if let Some(committed) = baseline {
-            self.diff_maps(&committed, &staged, with_edits, &mut report)?;
+            self.diff_maps(&committed, &staged, with_edits, &mut report, scope)?;
         } else {
             let root = Dir::open_ambient_dir(&self.info().root, ambient_authority())?;
             for (path, old) in staged {
@@ -146,6 +173,25 @@ impl Repository {
         from: &Revision,
         to: &Revision,
     ) -> io::Result<Vec<RepoPath>> {
+        self.changed_revision_paths_at(from, to, None)
+    }
+
+    pub fn changed_revision_paths_under(
+        &self,
+        from: &Revision,
+        to: &Revision,
+        paths: &[RepoPath],
+    ) -> io::Result<Vec<RepoPath>> {
+        let scope = PathScope::new(paths, "diff needs 1–32 literal selected paths")?;
+        self.changed_revision_paths_at(from, to, Some(&scope))
+    }
+
+    fn changed_revision_paths_at(
+        &self,
+        from: &Revision,
+        to: &Revision,
+        scope: Option<&PathScope>,
+    ) -> io::Result<Vec<RepoPath>> {
         let mut db = crate::repository::database_read_only(&self.info().root.join(".ravel"))?;
         let snapshot = db.transaction().map_err(sql_error)?;
         let old = resolve(self, &snapshot, from)?;
@@ -155,7 +201,7 @@ impl Repository {
         let mut bytes = 0;
         let mut paths = Vec::new();
         for (path, before, after) in ordered_files(&before, &after) {
-            if before != after {
+            if before != after && scope.is_none_or(|scope| scope.contains(path.as_str())) {
                 bytes += path.as_str().len() + 16;
                 if bytes > RESPONSE_BUDGET {
                     return Err(io::Error::new(
@@ -186,13 +232,23 @@ impl Repository {
         new: ObjectId,
         with_edits: bool,
     ) -> io::Result<Vec<DiffRow>> {
+        self.diff_commit_at(old, new, with_edits, None)
+    }
+
+    fn diff_commit_at(
+        &self,
+        old: Option<ObjectId>,
+        new: ObjectId,
+        with_edits: bool,
+        scope: Option<&PathScope>,
+    ) -> io::Result<Vec<DiffRow>> {
         let mut report = Report::default();
         let (before, after) = if let Some(old) = old {
             self.revision_tree_candidates(old, new)?
         } else {
             (Files::new(), self.tree_files(Some(new))?)
         };
-        self.diff_maps(&before, &after, with_edits, &mut report)?;
+        self.diff_maps(&before, &after, with_edits, &mut report, scope)?;
         Ok(report.rows)
     }
 
@@ -202,8 +258,9 @@ impl Repository {
         new: &Files,
         with_edits: bool,
         report: &mut Report,
+        scope: Option<&PathScope>,
     ) -> io::Result<()> {
-        self.diff_pairs(|| ordered_files(old, new), with_edits, report)
+        self.diff_pairs(|| ordered_files(old, new), with_edits, report, scope)
     }
 
     fn diff_pairs<'a, I>(
@@ -211,18 +268,21 @@ impl Repository {
         pairs: impl Fn() -> I,
         with_edits: bool,
         report: &mut Report,
+        scope: Option<&PathScope>,
     ) -> io::Result<()>
     where
         I: Iterator<Item = (&'a RepoPath, Option<Node>, Option<Node>)>,
     {
-        compare_pairs(
-            pairs,
-            with_edits,
-            report,
-            |_, _, id| self.content(id),
-            |_, _, id| self.pool().verify_blob(id),
-            false,
-        )
+        let content = |_, _: &RepoPath, id| self.content(id);
+        let verify = |_, _: &RepoPath, id| self.pool().verify_blob(id);
+        match scope {
+            Some(scope) => {
+                compare_pairs(pairs, with_edits, report, content, verify, false, |path| {
+                    scope.contains(path.as_str())
+                })
+            }
+            None => compare_pairs(pairs, with_edits, report, content, verify, false, |_| true),
+        }
     }
 
     pub(crate) fn content(&self, id: ObjectId) -> io::Result<Option<Vec<u8>>> {
@@ -253,6 +313,7 @@ pub(crate) fn diff_composed_maps(
         content,
         verify,
         true,
+        |_| true,
     )?;
     Ok(report.rows)
 }
@@ -264,6 +325,7 @@ fn compare_pairs<'a, I>(
     content: impl Fn(Side, &RepoPath, ObjectId) -> io::Result<Option<Vec<u8>>>,
     verify: impl Fn(Side, &RepoPath, ObjectId) -> io::Result<()>,
     separate_sources: bool,
+    selected: impl Fn(&RepoPath) -> bool,
 ) -> io::Result<()>
 where
     I: Iterator<Item = (&'a RepoPath, Option<Node>, Option<Node>)>,
@@ -290,6 +352,9 @@ where
         if let Some(node) = after.filter(|_| before.is_none()) {
             let key = (node.0 as u8, node.1);
             if let (Some(Some(prior)), Some(Some(_))) = (removed.get(&key), added.get(&key)) {
+                if !selected(path) && !selected(prior) {
+                    continue;
+                }
                 // A rename is byte-and-mode exact, never inferred from a partial ID.
                 verify(Side::Before, prior, node.1)?;
                 if separate_sources {
@@ -300,6 +365,9 @@ where
                 report.push(entry)?;
                 continue;
             }
+        }
+        if !selected(path) {
+            continue;
         }
         let kind = match (before, after) {
             (None, Some(_)) => DiffKind::Add,
@@ -380,7 +448,7 @@ impl Report {
         if self.bytes > RESPONSE_BUDGET {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "diff exceeds result budget; use --stat or narrower revision range",
+                "diff exceeds result budget; use --stat, --path, or a narrower revision range",
             ));
         }
         self.rows.push(row);
@@ -485,6 +553,7 @@ mod ordered_diff_tests {
             },
             patch,
             &mut report,
+            None,
         )
         .unwrap();
         report
@@ -492,7 +561,7 @@ mod ordered_diff_tests {
 
     fn ordered(repo: &Repository, old: &Files, new: &Files, patch: bool) -> Report {
         let mut report = Report::default();
-        repo.diff_maps(old, new, patch, &mut report).unwrap();
+        repo.diff_maps(old, new, patch, &mut report, None).unwrap();
         report
     }
 
