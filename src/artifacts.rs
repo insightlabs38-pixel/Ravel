@@ -14,6 +14,10 @@ use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, fs, io, path::Path};
 use uuid::Uuid;
 
+mod census;
+pub(crate) use census::CensusObservation;
+pub use census::{ArtifactCensus, ArtifactCensusIssue, ArtifactFootprint, ArtifactRoleCensus};
+
 const MAX_ARTIFACT_BYTES: u64 = 512 << 20;
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

@@ -181,6 +181,14 @@ pub(super) enum PipelineCommand {
         #[arg(long)]
         usage: bool,
     },
+    /// Observe the local runtime artifact store without reclaiming anything.
+    ArtifactCensus {
+        #[arg(long)]
+        project: bool,
+        /// Also verify exact immutable payload bytes once per manifest Blob.
+        #[arg(long)]
+        deep: bool,
+    },
     /// Export exact verified artifact files without replacing an existing destination.
     ExportArtifact {
         id: ravel::object::ObjectId,
@@ -954,6 +962,32 @@ pub(super) fn run(cli: &crate::Cli, c: &PipelineCommand) -> io::Result<()> {
                     writeln!(out, "{}: {}", miss.task, miss.reason)?;
                 }
                 Ok(())
+            }
+        }
+        PipelineCommand::ArtifactCensus { project, deep } => {
+            let context = Source::context(cli, *project)?;
+            let report = RunStore::open_read_only(&context.metadata())?.artifact_census(*deep)?;
+            let mut out = io::stdout().lock();
+            if cli.json {
+                writeln!(out, "{}", json!({"schema":1,"artifact_census":report}))
+            } else {
+                writeln!(
+                    out,
+                    "{} verified manifests describe {} distinct payloads ({} logical bytes).",
+                    report.manifests, report.distinct_payloads, report.unique_payload_bytes
+                )?;
+                writeln!(
+                    out,
+                    "{} known loose files; {} loose files outside captured manifests; {} unavailable and {} damaged payloads.",
+                    report.known_loose.files,
+                    report.unmanifested_loose.files,
+                    report.unavailable_payloads,
+                    report.damaged_payloads
+                )?;
+                writeln!(
+                    out,
+                    "Observational only; no retention or deletion decision was made."
+                )
             }
         }
         PipelineCommand::Artifacts { id, project, usage } => {

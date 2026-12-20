@@ -89,3 +89,30 @@ The first and revised joins were materialized and verified byte-for-byte.
 This is storage and provenance evidence, not a timing comparison or
 retention permission. Reproduce with
 `python3 scripts/artifact-cache-footprint-holdout.py RAVEL OPAQUE_SAMPLE SCRATCH`.
+
+## Runtime artifact inventory
+
+Use `ravel pipeline artifact-census --project --deep` to inspect the
+recorded runtime artifact store. Omit `--project` for a standalone
+repository, or omit `--deep` to check envelopes rather than payload bodies.
+`ravel project doctor --runtime --artifact-storage --artifact-deep`
+includes the same inventory beside recorded deployment status, from the
+same SQLite read snapshot.
+
+Manifest count, role links, and distinct payload bytes answer different
+questions. A Blob may be reused by many Runs, cache entries, or deployment
+generations, including desired, serving and prior healthy state. Role
+totals overlap; do not sum them into physical usage. Deep mode checks each
+distinct referenced Blob once. The physical scan follows capture and is
+advisory. It reports loose file allocation where available, unavailable
+and damaged payloads, and loose files outside the captured manifests
+separately. None of these observations authorizes deletion or starts a
+runner, container, service, or health probe.
+
+The runtime dogfood produced four distinct output payloads across six Run
+links. The recorded serving deployments shared two of those payloads;
+their three serving links therefore did not count as three stored copies.
+The standalone census and attached runtime doctor returned the same
+observation. A separate fixture damaged one Blob and withheld another;
+deep census identified both without changing runtime rows.
+[Exact fixture receipt](../../research/ci/ARTIFACT_CENSUS_DOGFOOD.json).

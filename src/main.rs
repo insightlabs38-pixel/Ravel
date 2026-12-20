@@ -78,6 +78,12 @@ enum LocalCommand {
         /// Report recorded CI and deployment state without starting or probing anything.
         #[arg(long, conflicts_with = "deep")]
         runtime: bool,
+        /// Include local artifact storage and its recorded deployment roles.
+        #[arg(long, requires = "runtime")]
+        artifact_storage: bool,
+        /// Verify exact artifact bytes instead of just observing their envelopes.
+        #[arg(long, requires = "artifact_storage")]
+        artifact_deep: bool,
         /// Observe physical loose files and both packed formats in the bound pool.
         #[arg(long, conflicts_with = "runtime")]
         storage: bool,
@@ -623,10 +629,21 @@ fn main() -> ExitCode {
             deep,
             runtime: false,
             storage,
+            ..
         }) => verify(&cli, *deep, *storage),
-        Command::Local(LocalCommand::Doctor { runtime: true, .. }) => {
-            repository_at(&cli).and_then(|repo| runtime_doctor(&cli, &repo.info().root, false))
-        }
+        Command::Local(LocalCommand::Doctor {
+            runtime: true,
+            artifact_storage,
+            artifact_deep,
+            ..
+        }) => repository_at(&cli).and_then(|repo| {
+            runtime_doctor(
+                &cli,
+                &repo.info().root,
+                false,
+                artifact_storage.then_some(*artifact_deep),
+            )
+        }),
         Command::Local(LocalCommand::Add {
             paths,
             recursive,
@@ -946,8 +963,17 @@ fn build_info(cli: &Cli) -> io::Result<()> {
     Ok(())
 }
 
-fn runtime_doctor(cli: &Cli, root: &std::path::Path, project: bool) -> io::Result<()> {
-    let report = ravel::runtime_doctor::RuntimeDiagnosis::inspect(root, project)?;
+fn runtime_doctor(
+    cli: &Cli,
+    root: &std::path::Path,
+    project: bool,
+    artifact_deep: Option<bool>,
+) -> io::Result<()> {
+    let report = ravel::runtime_doctor::RuntimeDiagnosis::inspect_with_artifacts(
+        root,
+        project,
+        artifact_deep,
+    )?;
     let mut out = io::stdout().lock();
     if cli.json {
         return writeln!(
@@ -995,6 +1021,22 @@ fn runtime_doctor(cli: &Cli, root: &std::path::Path, project: bool) -> io::Resul
         if let Some(problem) = row.problem {
             writeln!(out, "  Recorded problem: {}", problem.escape_debug())?;
         }
+    }
+    if let Some(census) = report.artifacts {
+        writeln!(
+            out,
+            "Artifact store: {} manifests, {} distinct payloads, {} unavailable, {} damaged.",
+            census.manifests,
+            census.distinct_payloads,
+            census.unavailable_payloads,
+            census.damaged_payloads
+        )?;
+        let serving = &census.roles["serving"];
+        writeln!(
+            out,
+            "Recorded serving generations use {} distinct artifact bytes.",
+            serving.payload_bytes
+        )?;
     }
     writeln!(out, "This is recorded state, not a live health probe.")
 }

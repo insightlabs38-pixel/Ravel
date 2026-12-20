@@ -100,6 +100,12 @@ pub(super) enum ProjectCommand {
         /// Report recorded CI and rollout state without starting or probing anything.
         #[arg(long, conflicts_with_all = ["snapshot", "all_refs", "deep", "storage"])]
         runtime: bool,
+        /// Include local artifact storage and its recorded deployment roles.
+        #[arg(long, requires = "runtime")]
+        artifact_storage: bool,
+        /// Verify exact artifact bytes instead of just observing their envelopes.
+        #[arg(long, requires = "artifact_storage")]
+        artifact_deep: bool,
         /// Observe physical object pools bound to one exact published Snapshot.
         #[arg(long, conflicts_with_all = ["all_refs", "deep", "runtime"])]
         storage: bool,
@@ -594,9 +600,17 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
                 Ok(())
             }
         }
-        ProjectCommand::Doctor { runtime: true, .. } => {
-            crate::runtime_doctor(cli, &project.info().root, true)
-        }
+        ProjectCommand::Doctor {
+            runtime: true,
+            artifact_storage,
+            artifact_deep,
+            ..
+        } => crate::runtime_doctor(
+            cli,
+            &project.info().root,
+            true,
+            artifact_storage.then_some(*artifact_deep),
+        ),
         ProjectCommand::Doctor {
             all_refs: true,
             deep,

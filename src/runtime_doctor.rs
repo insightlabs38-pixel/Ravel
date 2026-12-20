@@ -14,6 +14,8 @@ pub struct RuntimeDiagnosis {
     pub run_sample_truncated: bool,
     pub runs: BTreeMap<String, u64>,
     pub deployments: Vec<RecordedDeployment>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub artifacts: Option<crate::artifacts::ArtifactCensus>,
 }
 
 #[derive(Debug, Serialize)]
@@ -80,6 +82,15 @@ pub struct RecordedDeployment {
 
 impl RuntimeDiagnosis {
     pub fn inspect(root: &Path, project: bool) -> io::Result<Self> {
+        Self::inspect_with_artifacts(root, project, None)
+    }
+
+    /// Observe runtime rows and artifact roles from the same SQLite read view.
+    pub fn inspect_with_artifacts(
+        root: &Path,
+        project: bool,
+        artifact_deep: Option<bool>,
+    ) -> io::Result<Self> {
         let location = root
             .join(if project { METADATA } else { ".ravel" })
             .join("runtime");
@@ -88,6 +99,7 @@ impl RuntimeDiagnosis {
             run_sample_truncated: false,
             runs: BTreeMap::new(),
             deployments: Vec::new(),
+            artifacts: None,
         };
         match fs::symlink_metadata(&location) {
             Ok(meta) if meta.is_dir() => (),
@@ -166,7 +178,13 @@ impl RuntimeDiagnosis {
                 FROM project_rollouts d ORDER BY d.name LIMIT ?1",
             ), |backend| if backend { Profile::ProjectBackend } else { Profile::ProjectStatic }, &mut report.deployments)?;
         }
+        let census = artifact_deep
+            .map(|deep| crate::artifacts::CensusObservation::capture(&snapshot, deep))
+            .transpose()?;
         snapshot.commit().map_err(sql_error)?;
+        report.artifacts = census
+            .map(|observation| observation.finish(&location))
+            .transpose()?;
         Ok(report)
     }
 }
