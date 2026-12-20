@@ -552,6 +552,7 @@ impl Manifest {
                         let unavailable = match mode {
                             Mode::Executable => "executable permissions",
                             Mode::Symlink => "symbolic links",
+                            Mode::Gitlink => "unbound independent Git submodule pins",
                             _ => "this file mode",
                         };
                         return Err(io::Error::new(

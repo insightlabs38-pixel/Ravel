@@ -385,6 +385,14 @@ enum GitCommand {
         /// Stream oversized Blobs through trusted local Git, up to this total byte budget.
         #[arg(long)]
         large_blob_budget: Option<u64>,
+        /// Preserve exact independent Git submodule pins without fetching or checking them out.
+        #[arg(long, conflicts_with_all = ["checkout", "linked_common", "complete_donor"])]
+        preserve_gitlinks: bool,
+    },
+    /// Show the exact independent Git submodule pins in a native revision.
+    Gitlinks {
+        #[arg(default_value = "@")]
+        revision: ravel::selector::Revision,
     },
     /// Inspect selected local Git history without creating a native repository.
     Inspect {
@@ -1544,8 +1552,17 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
             linked_common,
             complete_donor,
             large_blob_budget,
+            preserve_gitlinks,
         } => {
-            let report = if let Some(common) = linked_common {
+            let report = if *preserve_gitlinks {
+                git_exchange::import_preserving_gitlinks(
+                    source,
+                    into,
+                    branch.as_ref(),
+                    *preserve_signed,
+                    *large_blob_budget,
+                )?
+            } else if let Some(common) = linked_common {
                 git_exchange::import_linked_worktree(
                     source,
                     common,
@@ -1605,6 +1622,27 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
                         "Working files were not checked out."
                     }
                 )
+            }
+        }
+        GitCommand::Gitlinks { revision } => {
+            let (commit, pins) = git_exchange::gitlink_pins(&repository_at(cli)?, revision)?;
+            if cli.json {
+                writeln!(
+                    out,
+                    "{}",
+                    json!({"schema":1,"commit":commit,"gitlinks":pins})
+                )
+            } else {
+                for pin in pins {
+                    writeln!(
+                        out,
+                        "{}  {}  {}",
+                        pin.path.as_str(),
+                        pin.algorithm,
+                        pin.commit
+                    )?;
+                }
+                Ok(())
             }
         }
         GitCommand::Inspect {

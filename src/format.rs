@@ -33,6 +33,9 @@ pub enum Mode {
     Executable = 2,
     Directory = 3,
     Symlink = 4,
+    /// An exact commit pointer in an independent Git repository.
+    /// The native Blob stores a 20- or 32-byte Git object name.
+    Gitlink = 5,
 }
 
 impl TryFrom<u8> for Mode {
@@ -43,6 +46,7 @@ impl TryFrom<u8> for Mode {
             2 => Ok(Self::Executable),
             3 => Ok(Self::Directory),
             4 => Ok(Self::Symlink),
+            5 => Ok(Self::Gitlink),
             _ => Err(FormatError("unknown tree entry mode")),
         }
     }

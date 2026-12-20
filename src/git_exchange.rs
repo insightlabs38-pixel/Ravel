@@ -48,18 +48,21 @@ struct ImportLimits {
     total_bytes: Option<u64>,
     large_blob_budget: Option<u64>,
     preserve_signed: bool,
+    preserve_gitlinks: bool,
 }
 const NORMAL_IMPORT: ImportLimits = ImportLimits {
     objects: MAX_OBJECTS,
     total_bytes: None,
     large_blob_budget: None,
     preserve_signed: false,
+    preserve_gitlinks: false,
 };
 const DISPOSABLE_CHECK: ImportLimits = ImportLimits {
     objects: 65_536,
     total_bytes: Some(512 << 20),
     large_blob_budget: None,
     preserve_signed: false,
+    preserve_gitlinks: false,
 };
 
 /// Supported local Git repository object-name formats. Native IDs are independent.
@@ -276,6 +279,9 @@ pub fn import_with_large_blob_budget(
     )
 }
 
+mod gitlinks;
+pub(crate) use gitlinks::verify_gitlink_blob;
+pub use gitlinks::{GitlinkPin, gitlink_pins, import_preserving_gitlinks};
 mod linked;
 mod shallow;
 pub use linked::import_linked_worktree;
@@ -847,7 +853,12 @@ impl ImportReader<'_, '_> {
                     return Err(invalid("Git graph contains a cycle"));
                 }
                 pending.push((id, expected, true));
-                let children = git_children_with_census(raw, None, self.limits.preserve_signed)?;
+                let children = git_children_profile(
+                    raw,
+                    None,
+                    self.limits.preserve_signed,
+                    self.limits.preserve_gitlinks,
+                )?;
                 if pending.len() + children.len() > self.limits.objects {
                     return Err(invalid("Git dependency queue exceeds budget"));
                 }
@@ -923,7 +934,13 @@ impl ImportReader<'_, '_> {
                 let mut canonical = Vec::with_capacity(tree.entries.len());
                 let mut folded = BTreeSet::new();
                 for entry in tree.entries {
-                    let mode = from_git_mode(entry.mode.kind())?;
+                    let mode = if self.limits.preserve_gitlinks
+                        && entry.mode.kind() == EntryKind::Commit
+                    {
+                        Mode::Gitlink
+                    } else {
+                        from_git_mode(entry.mode.kind())?
+                    };
                     let filename = utf8(entry.filename)?;
                     if filename.contains('/')
                         || !folded.insert(crate::path::portable_spelling(filename))
@@ -934,14 +951,22 @@ impl ImportReader<'_, '_> {
                     }
                     filename.parse::<RepoPath>().map_err(io::Error::other)?;
                     let id = entry.oid.to_owned();
-                    let child = self.mapped(
-                        id,
-                        if mode == Mode::Directory {
-                            Kind::Tree
-                        } else {
-                            Kind::Blob
-                        },
-                    )?;
+                    let child = if mode == Mode::Gitlink {
+                        let digest = id.as_bytes();
+                        if id.is_null() {
+                            return Err(invalid("Git submodule pointer is null"));
+                        }
+                        self.pool.store_imported_blob(digest, digest.len() as u64)?
+                    } else {
+                        self.mapped(
+                            id,
+                            if mode == Mode::Directory {
+                                Kind::Tree
+                            } else {
+                                Kind::Blob
+                            },
+                        )?
+                    };
                     canonical.push(objs::tree::Entry {
                         mode: git_mode(mode).into(),
                         filename: entry.filename.to_owned(),
@@ -1037,6 +1062,15 @@ fn git_children_with_census(
     census: Option<&mut GitBlockerCensus>,
     preserve_signed: bool,
 ) -> io::Result<Vec<(GitId, GitKind)>> {
+    git_children_profile(raw, census, preserve_signed, false)
+}
+
+fn git_children_profile(
+    raw: gix::Object<'_>,
+    census: Option<&mut GitBlockerCensus>,
+    preserve_signed: bool,
+    preserve_gitlinks: bool,
+) -> io::Result<Vec<(GitId, GitKind)>> {
     match raw.kind {
         GitKind::Commit => {
             let value = raw.try_into_commit().map_err(git_err)?;
@@ -1059,7 +1093,7 @@ fn git_children_with_census(
             let mut has_gitlink = false;
             for entry in tree.entries {
                 let kind = entry.mode.kind();
-                if kind == EntryKind::Commit && census.is_some() {
+                if kind == EntryKind::Commit && (census.is_some() || preserve_gitlinks) {
                     // Gitlinks refer to external repositories, not objects
                     // required in the locally observed closure.
                     has_gitlink = true;
@@ -1348,6 +1382,7 @@ fn git_mode(mode: Mode) -> EntryKind {
         Mode::Executable => EntryKind::BlobExecutable,
         Mode::Directory => EntryKind::Tree,
         Mode::Symlink => EntryKind::Link,
+        Mode::Gitlink => EntryKind::Commit,
     }
 }
 
@@ -1926,14 +1961,24 @@ impl ExportWriter<'_> {
                         ));
                     }
                     name.parse::<RepoPath>().map_err(io::Error::other)?;
-                    let oid = self.mapped(
-                        item.child,
-                        if item.mode == Mode::Directory {
-                            Kind::Tree
-                        } else {
-                            Kind::Blob
-                        },
-                    )?;
+                    let oid = if item.mode == Mode::Gitlink {
+                        let pin = gitlinks::read_gitlink(self.local, item.child)?;
+                        if pin.kind() != self.git.object_hash() {
+                            return Err(invalid(
+                                "Git submodule pointers require export in their original Git object format",
+                            ));
+                        }
+                        pin
+                    } else {
+                        self.mapped(
+                            item.child,
+                            if item.mode == Mode::Directory {
+                                Kind::Tree
+                            } else {
+                                Kind::Blob
+                            },
+                        )?
+                    };
                     entries.push(objs::tree::Entry {
                         mode: git_mode(item.mode).into(),
                         filename: item.name.into(),
@@ -1971,6 +2016,7 @@ fn native_children(item: MetadataObject) -> io::Result<Vec<(ObjectId, Kind)>> {
         }
         MetadataObject::Tree(items) => Ok(items
             .into_iter()
+            .filter(|item| item.mode != Mode::Gitlink)
             .map(|item| {
                 (
                     item.child,

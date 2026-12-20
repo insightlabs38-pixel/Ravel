@@ -467,19 +467,45 @@ fn walk_in_pool_checked(
     check_commit_tree: impl FnMut(ObjectId, ObjectId) -> io::Result<()>,
 ) -> io::Result<VerifiedObjects> {
     let mut decoder = crate::pool::MetadataWalkDecoder::default();
-    walk_from_metadata(roots, visit, check_blob, check_commit_tree, |id, kind| {
-        pool.get_walk_metadata(id, kind, &mut decoder)
-    })
+    walk_from_metadata_typed(
+        roots,
+        visit,
+        check_blob,
+        check_commit_tree,
+        |id, kind| pool.get_walk_metadata(id, kind, &mut decoder),
+        |id| crate::git_exchange::verify_gitlink_blob(pool, id),
+    )
 }
 
 /// Reuse the exact graph checks for an operation that owns a verified
 /// metadata source. Every returned metadata item must match its typed ID.
+/// This is inventory-only: the receiver must run the in-pool walk before
+/// publishing refs, including size/content validation of external pins.
+#[cfg(feature = "s3")]
 pub(crate) fn walk_from_metadata(
+    roots: Vec<(Kind, ObjectId)>,
+    visit: impl FnMut(Kind, ObjectId) -> io::Result<()>,
+    check_blob: impl FnMut(ObjectId) -> io::Result<()>,
+    check_commit_tree: impl FnMut(ObjectId, ObjectId) -> io::Result<()>,
+    metadata: impl FnMut(ObjectId, Kind) -> io::Result<MetadataObject>,
+) -> io::Result<VerifiedObjects> {
+    walk_from_metadata_typed(
+        roots,
+        visit,
+        check_blob,
+        check_commit_tree,
+        metadata,
+        |_| Ok(()),
+    )
+}
+
+fn walk_from_metadata_typed(
     roots: Vec<(Kind, ObjectId)>,
     mut visit: impl FnMut(Kind, ObjectId) -> io::Result<()>,
     mut check_blob: impl FnMut(ObjectId) -> io::Result<()>,
     mut check_commit_tree: impl FnMut(ObjectId, ObjectId) -> io::Result<()>,
     mut metadata: impl FnMut(ObjectId, Kind) -> io::Result<MetadataObject>,
+    mut check_gitlink: impl FnMut(ObjectId) -> io::Result<()>,
 ) -> io::Result<VerifiedObjects> {
     struct TreeFinish {
         after: usize,
@@ -498,6 +524,7 @@ pub(crate) fn walk_from_metadata(
     let mut heights = HashMap::<ObjectId, Option<u16>>::new();
     let mut finishing = Vec::<TreeFinish>::new();
     let mut seen = HashSet::new();
+    let mut checked_gitlinks = HashSet::new();
     let mut work = 0;
     let mut count = VerifiedObjects::default();
     loop {
@@ -562,6 +589,15 @@ pub(crate) fn walk_from_metadata(
                 let after = pending.len();
                 let mut has_directories = false;
                 for entry in tree {
+                    if entry.mode == Mode::Gitlink && checked_gitlinks.insert(entry.child) {
+                        if checked_gitlinks.len() > OBJECT_BUDGET {
+                            return Err(walk_budget(
+                                "Git submodule pins exceed verification budget",
+                            ));
+                        }
+                        check_gitlink(entry.child)
+                            .map_err(|error| with_object(error, Kind::Blob, entry.child))?;
+                    }
                     let kind = if entry.mode == Mode::Directory {
                         has_directories = true;
                         Kind::Tree
@@ -772,6 +808,49 @@ mod frontier_tests {
             let error = walk_project_pins(&repo, &wrong, deep).unwrap_err();
             assert_eq!(error.kind(), io::ErrorKind::InvalidData);
             assert!(error.to_string().contains(&ancestor.to_string()));
+        }
+    }
+
+    #[test]
+    fn typed_gitlinks_verify_exact_shape_without_banning_ordinary_blobs() {
+        let fixture = tempfile::tempdir().unwrap();
+        let repo = Repository::initialize(fixture.path()).unwrap();
+        let pool = repo.pool();
+        for (bytes, valid) in [
+            (&[9u8; 20][..], true),
+            (&[9u8; 32][..], true),
+            (&[0u8; 20][..], false),
+            (&[7u8; 21][..], false),
+        ] {
+            let child = pool.put_blob(bytes, bytes.len() as u64).unwrap();
+            let tree = pool
+                .put_metadata(&MetadataObject::Tree(vec![
+                    TreeEntry {
+                        name: b"ordinary".to_vec(),
+                        mode: Mode::File,
+                        child,
+                    },
+                    TreeEntry {
+                        name: b"outside".to_vec(),
+                        mode: Mode::Gitlink,
+                        child,
+                    },
+                ]))
+                .unwrap();
+            // The ordinary Blob is valid independently. Its verification must
+            // not suppress the stricter semantic check on the typed edge.
+            assert!(pool.verify_blob(child).is_ok());
+            let result = walk_in_pool(
+                pool,
+                vec![(Kind::Tree, tree)],
+                |_, _| Ok(()),
+                |id| pool.blob_envelope(id),
+            );
+            if valid {
+                assert_eq!(result.unwrap().blobs, 1);
+            } else {
+                assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
+            }
         }
     }
 

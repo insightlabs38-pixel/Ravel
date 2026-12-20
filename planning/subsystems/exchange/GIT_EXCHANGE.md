@@ -349,3 +349,24 @@ offline donor reconstructed 290, and independent Git accepted the exact
 original tip and checked the exported object graph after both inputs
 were moved away. [Receipt](../../research/exchange/GIT_SHALLOW_HOLDOUT.json)
 and [reproducer](../../../scripts/shallow-git-donor-holdout.sh).
+
+### Retain exact independent submodule pins
+
+`git import --preserve-gitlinks` records Git's typed submodule entries and
+their original commit IDs without reading any submodule repository.
+`git gitlinks [REV]` lists paths, source object formats, and exact pins.
+A same-format Git export reconstructs the original tree entry and commit
+without needing the independently owned submodule content. Default
+import and checkouts stay strict. Ravel neither executes `.gitmodules`
+nor fetches or materializes any referenced repository. Older readers that
+do not know the new native Tree mode reject the affected graphs. For the
+meaning of the original pointer, see
+[Git's submodule specification](https://git-scm.com/docs/gitsubmodules).
+
+A real Espressif components migration preserved 1,473 Commits and all
+26 Gitlinks at the selected tip across an offline reverse export. Git
+independently matched the original tip, typed entries and target IDs,
+and passed strict fsck. Ravel preserved the exact Git witness data of
+806 signed Commits. No submodule repository was cloned.
+[Receipt](../../research/exchange/GITLINK_HOLDOUT.json) and
+[reproducer](../../../scripts/gitlink-import-holdout.sh).

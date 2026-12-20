@@ -1820,3 +1820,132 @@ fn shallow_inputs_show_exact_full_history_only_with_an_approved_complete_donor()
         assert_eq!(git(&shallow, &["rev-list", "--count", "HEAD"]), "2");
     }
 }
+
+#[test]
+fn selected_gitlinks_round_trip_as_typed_independent_pins_without_donor_files() {
+    if !external_git() {
+        eprintln!("Git executable unavailable: exact submodule-pin integration was not exercised.");
+        return;
+    }
+    for algorithm in ["sha1", "sha256"] {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        let donor = source_with_algorithm(home, "donor", algorithm);
+        let pin = git(&donor, &["rev-parse", "HEAD"]);
+        let origin = source_with_algorithm(home, "origin", algorithm);
+        fs::write(
+            origin.join(".gitmodules"),
+            b"[submodule \"tool\"]\n\tpath = deps/tool\n\turl = ../independent-tool\n",
+        )
+        .unwrap();
+        git(&origin, &["add", ".gitmodules"]);
+        git(
+            &origin,
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("160000,{pin},deps/tool"),
+            ],
+        );
+        git(
+            &origin,
+            &["commit", "-m", "pin independently owned component"],
+        );
+        let tip = git(&origin, &["rev-parse", "HEAD"]);
+        let unadmitted = home.join("strict");
+        let refusal = Command::new(env!("CARGO_BIN_EXE_ravel"))
+            .args(["git", "import"])
+            .arg(&origin)
+            .arg("--into")
+            .arg(&unadmitted)
+            .output()
+            .unwrap();
+        assert!(!refusal.status.success());
+        assert!(!unadmitted.join(".ravel/READY").exists());
+        fs::rename(&donor, home.join("donor-offline")).unwrap();
+
+        let native = home.join("native");
+        cli(
+            home,
+            &[
+                "git",
+                "import",
+                origin.to_str().unwrap(),
+                "--preserve-gitlinks",
+                "--into",
+                native.to_str().unwrap(),
+            ],
+        );
+        fs::rename(&origin, home.join("origin-offline")).unwrap();
+        cli(&native, &["verify", "--deep"]);
+        let pins = cli(&native, &["git", "gitlinks"]);
+        assert_eq!(pins["gitlinks"].as_array().unwrap().len(), 1);
+        assert_eq!(pins["gitlinks"][0]["path"], "deps/tool");
+        assert_eq!(pins["gitlinks"][0]["commit"], pin);
+        assert_eq!(pins["gitlinks"][0]["algorithm"], algorithm);
+        assert!(!native.join("deps/tool").exists());
+        let plain = home.join("plain-refused");
+        let refused = Command::new(env!("CARGO_BIN_EXE_ravel"))
+            .arg("--at")
+            .arg(&native)
+            .args(["materialize", "--into"])
+            .arg(&plain)
+            .output()
+            .unwrap();
+        assert!(!refused.status.success());
+        assert!(!plain.exists());
+
+        let bundle = home.join("refs.bundle");
+        cli(
+            &native,
+            &["bundle", "write-refs", "--into", bundle.to_str().unwrap()],
+        );
+        let restored = home.join("restored");
+        cli(
+            home,
+            &[
+                "bundle",
+                "restore-refs",
+                bundle.to_str().unwrap(),
+                "--into",
+                restored.to_str().unwrap(),
+            ],
+        );
+        let restored_pins = cli(&restored, &["git", "gitlinks"]);
+        assert_eq!(pins, restored_pins);
+        let wrong = if algorithm == "sha1" {
+            "sha256"
+        } else {
+            "sha1"
+        };
+        let wrong_output = home.join("wrong-format");
+        let refused = Command::new(env!("CARGO_BIN_EXE_ravel"))
+            .arg("--at")
+            .arg(&restored)
+            .args(["git", "export", "--algorithm", wrong, "--into"])
+            .arg(&wrong_output)
+            .output()
+            .unwrap();
+        assert!(!refused.status.success());
+        assert!(!wrong_output.exists());
+        let back = home.join("back");
+        cli(
+            &restored,
+            &[
+                "git",
+                "export",
+                "--algorithm",
+                algorithm,
+                "--into",
+                back.to_str().unwrap(),
+            ],
+        );
+        assert_eq!(git(&back, &["rev-parse", "HEAD"]), tip);
+        assert_eq!(
+            git(&back, &["ls-tree", "HEAD", "deps/tool"]),
+            format!("160000 commit {pin}\tdeps/tool")
+        );
+        git(&back, &["fsck", "--strict"]);
+    }
+}
