@@ -712,7 +712,7 @@ impl RunStore {
             == 1)
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, all(windows, feature = "windows-host")))]
     pub(crate) fn cancellation_requested(&self, id: Uuid) -> io::Result<bool> {
         let c = self.connection()?;
         c.query_row(

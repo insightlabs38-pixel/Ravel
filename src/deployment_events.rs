@@ -328,7 +328,7 @@ pub(crate) fn desired_committed(db: &Connection, name: &str) {
     );
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, all(windows, feature = "windows-host")))]
 pub(crate) fn run_committed(db: &Connection, run: Uuid) {
     let run = run.to_string();
     let _ = notify(
