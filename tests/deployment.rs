@@ -64,10 +64,22 @@ fn supervisor_keeps_stable_address_across_promotion_and_rollback() {
     let given = StaticSite::listen(([127, 0, 0, 1], 0).into()).unwrap();
     let address = given.local_addr().unwrap();
     store.create_deployment("demo", address.port()).unwrap();
+    let status = || {
+        let command = std::process::Command::new(env!("CARGO_BIN_EXE_ravel"))
+            .current_dir(root)
+            .args(["--json", "deploy", "status", "DEMO"])
+            .output()
+            .unwrap();
+        assert!(command.status.success(), "{command:?}");
+        serde_json::from_slice::<serde_json::Value>(&command.stdout).unwrap()
+    };
+    assert_eq!(status()["supervisor_presence"], "unknown");
+    assert!(!store.root().join("supervisor-presence").exists());
     let g1 = store.promote("demo", None, one, "web").unwrap();
     let mutator = RunStore::open(&root.join(".ravel"), false).unwrap();
     let job = thread::spawn(move || mutator.supervise("demo", given, Some(3)).unwrap());
     assert!(get(address).ends_with("<h1>first</h1>"));
+    assert_eq!(status()["supervisor_presence"], "observed");
     assert!(store.promote("demo", None, two, "web").is_err());
     let g2 = store.promote("demo", Some(g1.id), two, "web").unwrap();
     let wait = |id| {
@@ -85,6 +97,7 @@ fn supervisor_keeps_stable_address_across_promotion_and_rollback() {
     wait(back.id);
     assert!(get(address).ends_with("<h1>first</h1>"));
     job.join().unwrap();
+    assert_eq!(status()["supervisor_presence"], "not_observed");
     let fresh = RunStore::open(&root.join(".ravel"), false).unwrap();
     assert_eq!(fresh.deployment("demo").unwrap().desired, Some(back.id));
     let new_listener = fresh.bind_deployment("demo").unwrap();

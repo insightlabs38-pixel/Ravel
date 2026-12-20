@@ -57,10 +57,14 @@ pub(super) enum DeployCommand {
 
 pub(super) fn run(cli: &crate::Cli, project: bool, cmd: &DeployCommand) -> io::Result<()> {
     let source = crate::cli_pipeline::Source::context(cli, project)?;
-    let store = RunStore::open(
-        &source.metadata(),
-        matches!(cmd, DeployCommand::Init { .. }),
-    )?;
+    let store = if matches!(cmd, DeployCommand::Status { .. }) {
+        RunStore::open_read_only(&source.metadata())?
+    } else {
+        RunStore::open(
+            &source.metadata(),
+            matches!(cmd, DeployCommand::Init { .. }),
+        )?
+    };
     let value = match cmd {
         DeployCommand::Init { name, port } => {
             json!({"schema":1,"deployment":store.create_deployment(name,*port)?})
@@ -93,7 +97,8 @@ pub(super) fn run(cli: &crate::Cli, project: bool, cmd: &DeployCommand) -> io::R
             json!({"schema":1,"deployment":store.refresh_deployment(name)?,"follow":store.deployment_follow(name)?})
         }
         DeployCommand::Status { name } => {
-            json!({"schema":1,"deployment":store.deployment(name)?,"follow":store.deployment_follow(name)?})
+            json!({"schema":1,"deployment":store.deployment(name)?,"follow":store.deployment_follow(name)?,
+                   "supervisor_presence":store.deployment_supervisor(name)})
         }
         DeployCommand::Serve { name, requests } => {
             let listener = store.bind_deployment(name)?;
@@ -141,6 +146,9 @@ pub(super) fn run(cli: &crate::Cli, project: bool, cmd: &DeployCommand) -> io::R
             deployment["desired"].as_str().unwrap_or("none"),
             deployment["serving"].as_str().unwrap_or("none")
         )?;
+        if let Some(presence) = value["supervisor_presence"].as_str() {
+            writeln!(out, "Local supervisor: {}", presence.replace('_', " "))?;
+        }
         if let Some(error) = deployment["error"].as_str() {
             writeln!(out, "Last reload error: {}", error.escape_debug())?;
         }

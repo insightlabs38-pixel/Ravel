@@ -424,7 +424,13 @@ pub(super) fn run(cli: &crate::Cli, at: &Path, command: &RolloutCommand) -> io::
 
 fn run_write(cli: &crate::Cli, at: &Path, command: &RolloutWrite) -> io::Result<()> {
     let mut out = io::stdout().lock();
-    let project = crate::cli_project::project_at(at)?;
+    let project = if matches!(command, RolloutWrite::Status { .. }) {
+        let root = Roots::discover_project(at)?
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no enclosing Ravel Project"))?;
+        Project::open_read_only(&root)?
+    } else {
+        crate::cli_project::project_at(at)?
+    };
     match command {
         RolloutWrite::Init {
             name,
@@ -443,8 +449,22 @@ fn run_write(cli: &crate::Cli, at: &Path, command: &RolloutWrite) -> io::Result<
             print_rollout(cli, &mut out, &status)
         }
         RolloutWrite::Status { name } => {
-            let status = project.rollout_status(name)?;
-            print_rollout(cli, &mut out, &status)
+            let (status, presence) = project.observe_rollout(name)?;
+            if cli.json {
+                writeln!(
+                    out,
+                    "{}",
+                    serde_json::json!({"schema":1,"rollout":status,"supervisor_presence":presence})
+                )
+            } else {
+                print_rollout(cli, &mut out, &status)?;
+                let state = serde_json::to_value(presence).map_err(io::Error::other)?;
+                writeln!(
+                    out,
+                    "Local supervisor: {}",
+                    state.as_str().unwrap_or("unknown").replace('_', " ")
+                )
+            }
         }
         RolloutWrite::ExportGeneration {
             name,

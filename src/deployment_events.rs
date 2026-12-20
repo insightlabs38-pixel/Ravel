@@ -8,6 +8,17 @@ use std::{
 };
 use uuid::Uuid;
 
+mod presence;
+pub use presence::SupervisorPresence;
+
+pub(crate) fn deployment_presence(store: &RunStore, name: &str) -> SupervisorPresence {
+    presence::observe(store.root(), Kind::Standalone.scope(), name)
+}
+
+pub(crate) fn project_presence(store: &RunStore, name: &str) -> SupervisorPresence {
+    presence::observe(store.root(), Kind::Project.scope(), name)
+}
+
 const RECONCILE: Duration = Duration::from_secs(10);
 const LEASE_SECONDS: u64 = 120;
 
@@ -18,6 +29,7 @@ pub(crate) struct Wake<'a> {
     token: Uuid,
     socket: UdpSocket,
     renewed: Instant,
+    _presence: Option<std::fs::File>,
 }
 
 #[derive(Clone, Copy)]
@@ -29,6 +41,15 @@ enum Kind {
 }
 
 impl Kind {
+    fn scope(self) -> &'static str {
+        match self {
+            Self::Standalone => "deployment",
+            Self::Project => "project",
+            #[cfg(feature = "backend")]
+            Self::StandaloneBackend => "backend",
+        }
+    }
+
     fn names(self) -> (&'static str, &'static str) {
         match self {
             Self::Standalone => ("deployment_listeners", "deployment_epochs"),
@@ -62,6 +83,7 @@ impl<'a> Wake<'a> {
             token: Uuid::new_v4(),
             socket,
             renewed: Instant::now(),
+            _presence: presence::hold(store.root(), kind.scope(), name).ok(),
         };
         let mut db = store.connection()?;
         let tx = db

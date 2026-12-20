@@ -1,4 +1,5 @@
 //! Persistent desired static generations and a same-binary loopback supervisor.
+pub use crate::deployment_events::SupervisorPresence;
 use crate::{object::ObjectId, preview::StaticSite, repository::sql_error, run_store::RunStore};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::Serialize;
@@ -56,6 +57,10 @@ impl RunStore {
     pub fn deployment(&self, name: &str) -> io::Result<Deployment> {
         read(&self.connection()?, name)
     }
+    pub fn deployment_supervisor(&self, name: &str) -> SupervisorPresence {
+        crate::deployment_events::deployment_presence(self, name)
+    }
+
     pub fn promote(
         &self,
         name: &str,

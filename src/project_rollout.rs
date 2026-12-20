@@ -192,6 +192,18 @@ impl Project {
         status(&self.rollout_store(false)?.connection()?, name)
     }
 
+    /// Read recorded rollout state and compatible local presence without
+    /// opening or upgrading the runtime store for write.
+    pub fn observe_rollout(
+        &self,
+        name: &str,
+    ) -> io::Result<(ProjectRolloutStatus, crate::deployment::SupervisorPresence)> {
+        let runtime = RunStore::open_read_only(&self.info().root.join(METADATA))?;
+        let view = status(&runtime.connection()?, name)?;
+        let presence = crate::deployment_events::project_presence(&runtime, &view.name);
+        Ok((view, presence))
+    }
+
     /// Ask the supervisor to recheck this exact failed generation, not a new release.
     pub fn rollout_retry(&self, name: &str, expected: Uuid) -> io::Result<ProjectRolloutStatus> {
         let mut c = self.rollout_store(false)?.connection()?;
