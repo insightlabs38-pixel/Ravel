@@ -8,6 +8,10 @@ The owner controls the video merge, public releases and submission.
 H12 and H33 supplement v2.2. Work from evidence, not prompt labels.
 
 ## Qualified checkpoints
+- **Integrated offline Linux** `696724c`: 775 passed, zero failures, 94
+  dedicated ignores. All three workflows and 1 MiB CLI passed. Includes
+  exact Gitlink bridge, guarded quarantine/restore, and non-monotone
+  queue triage. [Real QOI queue evidence](research/project/QUEUE_TRIAGE_QOI.json).
 - **Integrated Linux** `0419d9f`: 769 passed, zero failures, 94 dedicated
   ignores; all three dogfoods and 1 MiB CLI passed. Optional guarded format
   5 used 19.6% less allocated disk than guarded format 4 on the same

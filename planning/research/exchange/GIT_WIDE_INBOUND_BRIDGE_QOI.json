@@ -1,0 +1,50 @@
+{
+  "fixture": "QOI history with an exact synthetic wide holdout",
+  "initial": {
+    "action": "create",
+    "algorithm": "sha1",
+    "git_tip": "3e275e9633c11a628c83550403a68c3d5f03f0ee",
+    "native_tip": "5500abae516106fc2a20b7d5b08fb82571745bbb629f8031778e4112ae132b9f",
+    "observed_objects": 1002915,
+    "preserved_signed_commits": 219,
+    "previous": null,
+    "published": true,
+    "tracking": "wide",
+    "upstream": "main"
+  },
+  "reopen": {
+    "action": "unchanged",
+    "algorithm": "sha1",
+    "git_tip": "3e275e9633c11a628c83550403a68c3d5f03f0ee",
+    "native_tip": "5500abae516106fc2a20b7d5b08fb82571745bbb629f8031778e4112ae132b9f",
+    "observed_objects": 1002915,
+    "preserved_signed_commits": 219,
+    "previous": "5500abae516106fc2a20b7d5b08fb82571745bbb629f8031778e4112ae132b9f",
+    "published": false,
+    "tracking": "wide",
+    "upstream": "main"
+  },
+  "prior_legacy_reader": {
+    "action": "unchanged",
+    "algorithm": "sha1",
+    "git_tip": "6cadc5a68fdb655c20e5fc990fba5c785928d824",
+    "native_tip": "a79f5668394c6d775f9c916dd9fe32183170db833aa2b7a2a1bd1fb94f4464d1",
+    "observed_objects": 3,
+    "preserved_signed_commits": 0,
+    "previous": "a79f5668394c6d775f9c916dd9fe32183170db833aa2b7a2a1bd1fb94f4464d1",
+    "published": false,
+    "tracking": "old",
+    "upstream": "main"
+  },
+  "boundary_checks": {
+    "git_tip": "3e275e9633c11a628c83550403a68c3d5f03f0ee",
+    "narrow_refused": true,
+    "native_tip": "5500abae516106fc2a20b7d5b08fb82571745bbb629f8031778e4112ae132b9f",
+    "objects": 1002915,
+    "old_reader_preserved_prior_receipt": true,
+    "signed_commits": 219
+  },
+  "loose_object_allocated_bytes": 4250341376,
+  "resumed_follow_up_without_retranslating": true,
+  "source_remained_unchanged": true
+}

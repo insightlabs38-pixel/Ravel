@@ -38,6 +38,13 @@ An independent extraction repeated the ELF and exact revision checks,
 preview. Core does not include backend, S3, or signing. The default
 package and the exact optional-provider qualification remain separate.
 
+The full static profile at exact `42ee235` used 12,506,443 bytes
+(SHA-256 `33449db1f73789e4c10eaf71197354446f6f18597c362b730cfaa1827a0a2eb6`).
+The unpacked binary passed the same static ELF and 1 MiB checks, an
+exact push-and-clone against real loopback RustFS, and native signing
+with explicit repository scope. It validated backend configuration
+and status without starting Docker. This is a private candidate.
+
 ## Current private full build
 
 Exact Linux x86-64 source `c117053`; archive 12,421,129 bytes, SHA-256

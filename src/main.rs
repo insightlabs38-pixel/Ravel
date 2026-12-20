@@ -730,6 +730,9 @@ enum GitCommand {
         /// Admit this many decoded bytes of newly translated Git objects.
         #[arg(long)]
         decoded_byte_budget: Option<u64>,
+        /// Bound Git graph translation and exact native closure verification.
+        #[arg(long)]
+        object_budget: Option<usize>,
         /// Read the exact branch from a local Git reftable, without writing Git refs.
         #[arg(long)]
         reftable: bool,
@@ -2610,6 +2613,7 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
             reuse_boundary,
             large_blob_budget,
             decoded_byte_budget,
+            object_budget,
             reftable,
         } => {
             let repo = repository_at(cli)?;
@@ -2630,6 +2634,7 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
                     large_blob_budget: *large_blob_budget,
                     decoded_byte_budget: *decoded_byte_budget,
                     preserve_gitlinks: *preserve_gitlinks,
+                    object_budget: *object_budget,
                     reftable: *reftable,
                 },
             )?;

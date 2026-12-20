@@ -6405,3 +6405,107 @@ fn bridge_fast_forwards_exact_gitlink_pins_with_donors_offline() {
         assert!(!donor.exists());
     }
 }
+
+#[test]
+fn inbound_object_budget_also_admits_the_entire_reused_native_closure() {
+    if !external_git() {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let source = source_with_algorithm(temp.path(), "bounded-sender", "sha256");
+    let first = git(&source, &["rev-parse", "HEAD"]);
+    let target = temp.path().join("bounded-receiver");
+    fs::create_dir(&target).unwrap();
+    let repo = Repository::initialize(&target).unwrap();
+    let branch = "incoming".parse().unwrap();
+    let attempt = |tip: &str, extra: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_ravel"))
+            .arg("--json")
+            .arg("--at")
+            .arg(&target)
+            .args(["git", "bridge-fetch"])
+            .arg(&source)
+            .args([
+                "--branch",
+                "main",
+                "--expect-git",
+                tip,
+                "--into",
+                "incoming",
+            ])
+            .args(extra)
+            .output()
+            .unwrap()
+    };
+    let accept = |output: std::process::Output| {
+        assert!(output.status.success(), "{output:?}");
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()["bridge"].clone()
+    };
+    let first_count = git(&source, &["rev-list", "--objects", &first])
+        .lines()
+        .count();
+    let exact = first_count.to_string();
+    let short = (first_count - 1).to_string();
+    for args in [
+        vec!["--plan", "--object-budget", &short],
+        vec!["--object-budget", &short],
+        vec!["--object-budget", "0"],
+    ] {
+        let rejected = attempt(&first, &args);
+        assert!(!rejected.status.success());
+        assert!(String::from_utf8_lossy(&rejected.stderr).contains("budget"));
+        assert_eq!(repo.read_branch(&branch).unwrap(), None);
+    }
+    let planned = accept(attempt(&first, &["--plan", "--object-budget", &exact]));
+    assert_eq!(repo.read_branch(&branch).unwrap(), None);
+    let first_receipt = accept(attempt(&first, &["--object-budget", &exact]));
+    assert_eq!(planned["native_tip"], first_receipt["native_tip"]);
+    let tip = first_receipt["native_tip"].as_str().unwrap();
+
+    let no_change = attempt(&first, &["--expect-local", tip, "--object-budget", &short]);
+    assert!(!no_change.status.success());
+    assert!(String::from_utf8_lossy(&no_change.stderr).contains("budget"));
+    assert_eq!(
+        accept(attempt(
+            &first,
+            &["--expect-local", tip, "--object-budget", &exact]
+        ))["action"],
+        "unchanged"
+    );
+
+    fs::write(source.join("new-input"), b"entirely new immutable bytes").unwrap();
+    git(&source, &["add", "new-input"]);
+    git(&source, &["commit", "-m", "extend the source"]);
+    let second = git(&source, &["rev-parse", "HEAD"]);
+    let second_count = git(&source, &["rev-list", "--objects", &second])
+        .lines()
+        .count();
+    let with_boundary = |budget: usize| {
+        attempt(
+            &second,
+            &[
+                "--expect-local",
+                tip,
+                "--reuse-boundary",
+                "--object-budget",
+                &budget.to_string(),
+            ],
+        )
+    };
+    let denied = with_boundary(second_count - 1);
+    assert!(!denied.status.success());
+    assert!(
+        String::from_utf8_lossy(&denied.stderr).contains("object verification exceeds work budget")
+    );
+    assert_eq!(
+        repo.read_branch(&branch).unwrap(),
+        Some(tip.parse().unwrap())
+    );
+    let next = accept(with_boundary(second_count));
+    assert_eq!(next["git_tip"], second);
+    assert_eq!(next["reused_boundary"]["git_commit"], first);
+    let exact_native: ravel::object::ObjectId =
+        next["native_tip"].as_str().unwrap().parse().unwrap();
+    assert_eq!(repo.read_branch(&branch).unwrap(), Some(exact_native));
+    repo.verify_commit_closure(exact_native).unwrap();
+}

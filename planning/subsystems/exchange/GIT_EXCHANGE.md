@@ -1245,3 +1245,25 @@ first translated 14,262 objects, then reused its confirmed tracking
 boundary and advanced a QOI pin. The outgoing bare Git tip matched
 exactly and passed `git fsck --strict`. Reproduce with
 `scripts/git-bridge-gitlinks-holdout.sh`.
+
+### Size admission for inbound Git bridges
+
+`git bridge-fetch --object-budget N` explicitly admits the Git graph
+walk and the resulting native closure. The same bound applies when
+reusing the previously confirmed tip or confirming that a tracking
+ref is unchanged; a small translated suffix is not a shortcut around
+retained history verification. The preview's smaller default and the
+separate decoded-input and oversized-Blob byte budgets are unchanged.
+
+A checked receipt above the old one-million ceiling widens only the
+existing receipt table, transactionally with the tracking ref and
+Git mapping. Existing receipt keys and columns do not change. This
+does not imply packed-only bridge writes; provision scratch space for
+a large ordinary loose receiver.
+
+The [wide QOI-history fixture](../../research/exchange/GIT_WIDE_INBOUND_BRIDGE_QOI.json)
+published and reopened exactly 1,002,915 translated objects and preserved
+219 original signed Commit witnesses. An explicit one-million-object
+budget refused a repeat verification. The prior reader still opened
+its existing separate tracking receipt. The initial transfer was not
+repeated to recover the interrupted follow-up checks.

@@ -24,6 +24,8 @@ pub struct GitBridgeFetchOptions {
     pub decoded_byte_budget: Option<u64>,
     /// Admit new typed Gitlink pins, without consulting submodules.
     pub preserve_gitlinks: bool,
+    /// Bound Git graph translation and the exact native closure, separately.
+    pub object_budget: Option<usize>,
     /// Require the selected read-only Git reftable profile.
     pub reftable: bool,
 }
@@ -95,8 +97,16 @@ pub fn fetch_bridge_with_options(
         large_blob_budget,
         decoded_byte_budget,
         preserve_gitlinks,
+        object_budget,
         reftable: approved_table,
     } = options;
+    let defaults = if request.preview {
+        DISPOSABLE_CHECK
+    } else {
+        NORMAL_IMPORT
+    };
+    let graph_budget = crate::verify::graph_budget(object_budget)?;
+    let translation_budget = object_budget.unwrap_or(defaults.objects);
     if decoded_byte_budget == Some(0) {
         return Err(invalid("decoded Git bridge byte budget must be positive"));
     }
@@ -172,7 +182,7 @@ pub fn fetch_bridge_with_options(
             let tip = request
                 .expected_local
                 .ok_or_else(|| invalid("bridge ref has no exact native tip"))?;
-            verify_bridge_source(repo, tip, large_blob_budget)?;
+            verify_bridge_source(repo, tip, large_blob_budget, graph_budget)?;
             if read_selected()? != frozen || local_expectation(&db, request)? != prior {
                 return Err(stale(
                     "exact Git or native bridge ref changed during verification",
@@ -192,7 +202,7 @@ pub fn fetch_bridge_with_options(
                 reused_boundary: None,
             });
         }
-        if !extends_git(&source, expected, old_git)? {
+        if !extends_git(&source, expected, old_git, graph_budget)? {
             return Err(stale(
                 "Git branch diverged or rewound; use another inactive branch to review",
             ));
@@ -232,11 +242,6 @@ pub fn fetch_bridge_with_options(
         repo
     };
     let mut population = target.pool().record_population();
-    let defaults = if request.preview {
-        DISPOSABLE_CHECK
-    } else {
-        NORMAL_IMPORT
-    };
     let mut importer = ImportReader {
         git: &source,
         pool: &mut population,
@@ -255,6 +260,7 @@ pub fn fetch_bridge_with_options(
             .into_iter()
             .collect(),
         limits: ImportLimits {
+            objects: translation_budget,
             preserve_signed: request.preserve_signed,
             preserve_gitlinks,
             large_blob_budget,
@@ -282,7 +288,7 @@ pub fn fetch_bridge_with_options(
             ));
         }
     }
-    verify_bridge_source(target, tip.id, large_blob_budget)?;
+    verify_bridge_source(target, tip.id, large_blob_budget, graph_budget)?;
     let (map, preserved_signed_commits) = (importer.map, importer.preserved_signed_commits);
     if request.expected_local == Some(tip.id) {
         return Err(invalid(
@@ -311,16 +317,7 @@ pub fn fetch_bridge_with_options(
         write_git_mappings(&tx, frozen.algorithm, &map)?;
         crate::operations::ensure_schema(&tx)?;
         install_branch(&tx, request.tracking, tip.id)?;
-        tx.execute_batch(
-            "CREATE TABLE IF NOT EXISTS git_bridge_inbound(
-                    name TEXT PRIMARY KEY, directory TEXT NOT NULL, upstream TEXT NOT NULL,
-                    preserve_signed INTEGER NOT NULL CHECK(preserve_signed IN (0,1)),
-                    git_tip TEXT NOT NULL, native_tip BLOB NOT NULL CHECK(length(native_tip)=32),
-                    objects INTEGER NOT NULL CHECK(objects BETWEEN 1 AND 1000000),
-                    signed_commits INTEGER NOT NULL CHECK(signed_commits BETWEEN 0 AND objects)
-                 ) WITHOUT ROWID, STRICT;",
-        )
-        .map_err(sql_error)?;
+        ensure_receipt_capacity(&tx, map.len())?;
         tx.execute(
                 "INSERT INTO git_bridge_inbound(name,directory,upstream,preserve_signed,git_tip,native_tip,objects,signed_commits)
                  VALUES(?1,?2,?3,?4,?5,?6,?7,?8)
@@ -362,17 +359,56 @@ pub fn fetch_bridge_with_options(
     })
 }
 
+const RECEIPT_TABLE: &str = "CREATE TABLE IF NOT EXISTS git_bridge_inbound(
+    name TEXT PRIMARY KEY, directory TEXT NOT NULL, upstream TEXT NOT NULL,
+    preserve_signed INTEGER NOT NULL CHECK(preserve_signed IN (0,1)),
+    git_tip TEXT NOT NULL, native_tip BLOB NOT NULL CHECK(length(native_tip)=32),
+    objects INTEGER NOT NULL CHECK(objects >= 1),
+    signed_commits INTEGER NOT NULL CHECK(signed_commits BETWEEN 0 AND objects)
+) WITHOUT ROWID, STRICT;";
+
+/// Widen only a legacy table that would reject this exact checked count.
+/// Columns and meanings stay readable by older binaries. Ref, evidence,
+/// and migration commit together in the caller's publication transaction.
+fn ensure_receipt_capacity(tx: &rusqlite::Transaction<'_>, objects: usize) -> io::Result<()> {
+    tx.execute_batch(RECEIPT_TABLE).map_err(sql_error)?;
+    if objects > MAX_OBJECTS {
+        let definition: String = tx
+            .query_row(
+                "SELECT sql FROM sqlite_schema WHERE name='git_bridge_inbound' AND type='table'",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(sql_error)?;
+        if definition.contains("objects BETWEEN 1 AND 1000000") {
+            tx.execute_batch("ALTER TABLE git_bridge_inbound RENAME TO git_bridge_inbound_legacy;")
+                .map_err(sql_error)?;
+            tx.execute_batch(RECEIPT_TABLE).map_err(sql_error)?;
+            tx.execute_batch(
+                "INSERT INTO git_bridge_inbound
+                 SELECT name,directory,upstream,preserve_signed,git_tip,native_tip,objects,signed_commits
+                   FROM git_bridge_inbound_legacy;
+                 DROP TABLE git_bridge_inbound_legacy;",
+            )
+            .map_err(sql_error)?;
+        }
+    }
+    Ok(())
+}
+
 fn verify_bridge_source(
     repo: &Repository,
     tip: ObjectId,
     large_blob_budget: Option<u64>,
+    object_budget: usize,
 ) -> io::Result<()> {
     let Some(mut left) = large_blob_budget else {
-        return repo.verify_commit_closure(tip);
+        return repo.verify_commit_closure_with_object_budget(tip, Some(object_budget));
     };
-    crate::verify::walk_with_blob_check(
+    crate::verify::walk_with_blob_check_and_budget(
         repo,
         vec![(Kind::Commit, tip)],
+        object_budget,
         |_, _| Ok(()),
         |id| {
             let length = repo.pool().blob_length(id)?;
@@ -387,7 +423,12 @@ fn verify_bridge_source(
     Ok(())
 }
 
-fn extends_git(source: &gix::Repository, tip: GitId, ancestor: GitId) -> io::Result<bool> {
+fn extends_git(
+    source: &gix::Repository,
+    tip: GitId,
+    ancestor: GitId,
+    object_budget: usize,
+) -> io::Result<bool> {
     let mut pending = std::collections::VecDeque::from([tip]);
     let mut seen = HashSet::from([tip]);
     while let Some(id) = pending.pop_front() {
@@ -398,7 +439,7 @@ fn extends_git(source: &gix::Repository, tip: GitId, ancestor: GitId) -> io::Res
         let commit = raw.try_into_commit().map_err(git_err)?;
         for parent in commit.decode().map_err(git_err)?.parents() {
             if seen.insert(parent) {
-                if seen.len() > MAX_OBJECTS {
+                if seen.len() > object_budget {
                     return Err(invalid("Git bridge ancestry exceeds its graph budget"));
                 }
                 pending.push_back(parent);
@@ -450,4 +491,48 @@ fn local_expectation(
 
 fn stale(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::WouldBlock, message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_receipt_capacity_is_widened_atomically_without_changing_columns() {
+        let mut db = Connection::open_in_memory().unwrap();
+        db.execute_batch(&RECEIPT_TABLE.replace("objects >= 1", "objects BETWEEN 1 AND 1000000"))
+            .unwrap();
+        let insert = "INSERT INTO git_bridge_inbound
+                      VALUES(?1,'source','main',1,'git-id',zeroblob(32),?2,2)";
+        db.execute(insert, params!["prior", MAX_OBJECTS]).unwrap();
+
+        let wide = MAX_OBJECTS + 1;
+        assert!(db.execute(insert, params!["wide", wide]).is_err());
+        {
+            let tx = db.transaction().unwrap();
+            ensure_receipt_capacity(&tx, wide).unwrap();
+            tx.execute(insert, params!["wide", wide]).unwrap();
+            tx.rollback().unwrap();
+        }
+        assert!(db.execute(insert, params!["wide", wide]).is_err());
+
+        {
+            let tx = db.transaction().unwrap();
+            ensure_receipt_capacity(&tx, wide).unwrap();
+            tx.execute(insert, params!["wide", wide]).unwrap();
+            tx.commit().unwrap();
+        }
+        let observations = db
+            .prepare("SELECT name,objects,signed_commits FROM git_bridge_inbound ORDER BY name")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .unwrap()
+            .collect::<Result<Vec<(String, usize, usize)>, _>>()
+            .unwrap();
+        assert_eq!(
+            observations,
+            [("prior".into(), MAX_OBJECTS, 2), ("wide".into(), wide, 2)]
+        );
+        assert!(db.execute(insert, params!["invalid", 0]).is_err());
+    }
 }
