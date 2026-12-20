@@ -1179,3 +1179,18 @@ bytes and refused one byte less. The wide case recovered an exact 72 MiB
 historical Blob after both original owners went offline and reverse
 export passed strict Git fsck. Synthetic SHA-1 and SHA-256 fixtures also
 retain the exact pinned Commit with an ignored, stale alternate hint.
+
+To compare an exact shared-clone commit against a packed reverse export
+without retaining a destination, run:
+
+```sh
+ravel git check SHARED_CLONE --from-commit FULL_GIT_OID \
+  --borrowed-donor COMPLETE_LOCAL_DONOR --packed
+```
+
+Use `--decoded-byte-budget` on either command to bound the combined
+logical Git data from the primary and explicit donor; it is independent
+of both the temporary primary copy budget and the per-Blob allowance.
+The [QOI rehearsal](../../research/exchange/GIT_BORROWED_QOI_REHEARSAL.json)
+used 1,106 stored primary bytes, recovered 934 objects from the donor and
+left no destination. The ordinary archive and import paths are unchanged.

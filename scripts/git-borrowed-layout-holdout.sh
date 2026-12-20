@@ -31,6 +31,12 @@ cmp "$root/result.json" "$root/exact.json"
 if import --primary-copy-budget "$((exact_bytes-1))" --into "$root/refused-exact" >"$root/refused-exact.log" 2>&1; then exit 1; fi
 test ! -e "$root/refused-exact"
 
+mkdir "$root/rehearsal"
+"$bin" --json git check "$root/borrowed" --from-commit "$expected" --borrowed-donor "$root/donor" \
+  --scratch "$root/rehearsal" --packed --preserve-signed --preserve-encoding --primary-copy-budget "$exact_bytes" >"$root/check.json"
+jq -e --arg exact "$expected" --argjson bytes "$exact_bytes" \
+  '.check.exact_input_commit==$exact and .check.exact_ref_roundtrip and .check.borrowed_primary_copy_bytes==$bytes' "$root/check.json" >/dev/null
+test -z "$(ls -A "$root/rehearsal")"
 cmp "$root/borrowed/.git/objects/info/alternates" "$root/marker"
 mv "$root/donor" "$root/original-donor-offline"
 mv "$root/borrowed" "$root/original-borrowed-offline"
@@ -46,4 +52,4 @@ jq -ec --arg git "$ancestor" --arg local "$expected" '
     {real_qoi_git_base:$git,exact_borrowed_commit:$local,primary_copy_bytes:$p.primary_bytes,
      primary_copy_files:$p.primary_files,donor_recovered_objects:$p.translated.locally_recovered_objects,
      exact_output_and_git_refs:true,sources_offline:true,alternate_hint_ignored_and_unchanged:true,
-     newer_head_not_selected:true,exact_budget_accepted_and_one_byte_less_refused:true}' "$root/result.json"
+     newer_head_not_selected:true,exact_budget_accepted_and_one_byte_less_refused:true,packed_rehearsal_kept_no_destination:true}' "$root/result.json"

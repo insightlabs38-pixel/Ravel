@@ -5867,7 +5867,7 @@ fn borrowed_git_clones_import_unique_and_donor_objects_without_using_the_hint() 
         let obsolete = root.join("not-used-as-a-donor");
         let literal = format!("{}\n", obsolete.display());
         fs::write(&marker, &literal).unwrap();
-        let attempt = |budget: &str| {
+        let attempt = |budget: &str, decoded: &str| {
             Command::new(env!("CARGO_BIN_EXE_ravel"))
                 .arg("--at")
                 .arg(&root)
@@ -5884,13 +5884,16 @@ fn borrowed_git_clones_import_unique_and_donor_objects_without_using_the_hint() 
                     output.to_str().unwrap(),
                     "--primary-copy-budget",
                     budget,
+                    "--decoded-byte-budget",
+                    decoded,
                     "--checkout",
                 ])
                 .output()
                 .unwrap()
         };
-        assert!(!attempt("1").status.success() && !output.exists());
-        let okay = attempt("1048576");
+        assert!(!attempt("1", "1048576").status.success() && !output.exists());
+        assert!(!attempt("1048576", "1").status.success() && !output.exists());
+        let okay = attempt("1048576", "1048576");
         assert!(okay.status.success(), "{okay:?}");
         let report: serde_json::Value = serde_json::from_slice(&okay.stdout).unwrap();
         assert!(
@@ -5911,6 +5914,32 @@ fn borrowed_git_clones_import_unique_and_donor_objects_without_using_the_hint() 
         );
         assert_eq!(fs::read_to_string(&marker).unwrap(), literal);
         assert_eq!(report["borrowed_git_import"]["exact_git_commit"], expected);
+        let scratch = root.join("rehearsal");
+        fs::create_dir(&scratch).unwrap();
+        let rehearsal = cli(
+            &root,
+            &[
+                "git",
+                "check",
+                shared.to_str().unwrap(),
+                "--from-commit",
+                &expected,
+                "--borrowed-donor",
+                donor.to_str().unwrap(),
+                "--scratch",
+                scratch.to_str().unwrap(),
+                "--packed",
+                "--preserve-signed",
+                "--preserve-encoding",
+            ],
+        );
+        assert_eq!(rehearsal["check"]["exact_input_commit"], expected);
+        assert_eq!(rehearsal["check"]["exact_ref_roundtrip"], true);
+        assert_eq!(
+            rehearsal["check"]["borrowed_primary_copy_bytes"],
+            report["borrowed_git_import"]["primary_bytes"]
+        );
+        assert!(fs::read_dir(&scratch).unwrap().next().is_none());
         fs::rename(&shared, root.join("borrowed-unavailable")).unwrap();
         fs::rename(&donor, root.join("approved-unavailable")).unwrap();
         assert_eq!(

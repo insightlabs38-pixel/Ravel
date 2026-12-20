@@ -27,8 +27,35 @@ pub fn import_borrowed_commit(
     into: &Path,
     commit: &str,
     copy_budget: u64,
+    decoded_budget: Option<u64>,
     options: GitImportOptions,
 ) -> io::Result<BorrowedGitImport> {
+    if decoded_budget == Some(0) {
+        return Err(invalid("decoded borrowed Git byte budget must be positive"));
+    }
+    let mut limits = options.limits()?;
+    limits.total_bytes = decoded_budget.or(limits.total_bytes);
+    import_borrowed_with_limits(
+        source,
+        donor,
+        into,
+        commit,
+        copy_budget,
+        limits,
+        options.checkout,
+    )
+    .map(|pair| pair.0)
+}
+
+pub(super) fn import_borrowed_with_limits(
+    source: &Path,
+    donor: &Path,
+    into: &Path,
+    commit: &str,
+    copy_budget: u64,
+    limits: ImportLimits,
+    checkout: bool,
+) -> io::Result<(BorrowedGitImport, SourceRefs)> {
     large_stream::supported_platform()?;
     let pin = GitId::from_hex(commit.as_bytes()).map_err(git_err)?;
     if pin.is_null() || pin.to_string() != commit {
@@ -100,8 +127,7 @@ pub fn import_borrowed_commit(
         tag: BTreeMap::new(),
         ignored: 0,
     };
-    let limits = options.limits()?;
-    let translated = crate::bundle::restore_new(
+    let (translated, selected) = crate::bundle::restore_new(
         into,
         |target| {
             import_resolved(
@@ -109,7 +135,7 @@ pub fn import_borrowed_commit(
                 target,
                 ImportSettings {
                     limits,
-                    checkout: options.checkout,
+                    checkout,
                     precreated: true,
                     partial_bodies: Some(PartialBodies { donors: &donors }),
                 },
@@ -117,16 +143,18 @@ pub fn import_borrowed_commit(
                 || Ok(()),
                 || {},
             )
-            .map(|value| value.0)
         },
         || {},
     )?;
-    Ok(BorrowedGitImport {
-        translated,
-        exact_git_commit: pin.to_string(),
-        primary_bytes: tally.bytes,
-        primary_files: tally.files,
-    })
+    Ok((
+        BorrowedGitImport {
+            translated,
+            exact_git_commit: pin.to_string(),
+            primary_bytes: tally.bytes,
+            primary_files: tally.files,
+        },
+        selected,
+    ))
 }
 
 fn setup_view(at: &Path, algorithm: GitAlgorithm) -> io::Result<()> {

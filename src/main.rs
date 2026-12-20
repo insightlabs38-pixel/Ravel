@@ -395,6 +395,9 @@ enum GitCommand {
         /// Maximum stored bytes copied from the clone's own object database.
         #[arg(long, default_value_t = 512 << 20)]
         primary_copy_budget: u64,
+        /// Independently bound decoded Git object bytes from both local stores.
+        #[arg(long)]
+        decoded_byte_budget: Option<u64>,
         /// Admit trusted local Git streaming of oversized selected Blobs.
         #[arg(long)]
         large_blob_budget: Option<u64>,
@@ -574,6 +577,12 @@ enum GitCommand {
         /// Verify one exact Git Commit independent of current refs.
         #[arg(long, conflicts_with_all = ["branch", "ref_set", "reftable", "local_partial"])]
         from_commit: Option<String>,
+        /// Use this explicit independent local donor for a shared clone.
+        #[arg(long, requires = "from_commit", conflicts_with_all = ["linked_common", "missing_from"])]
+        borrowed_donor: Option<PathBuf>,
+        /// Bound stored primary data copied from the shared clone.
+        #[arg(long, requires = "borrowed_donor")]
+        primary_copy_budget: Option<u64>,
         /// Authorize the common Git repository of a linked worktree.
         #[arg(long, conflicts_with_all = ["ref_set", "reftable", "local_partial"])]
         linked_common: Option<PathBuf>,
@@ -1944,6 +1953,7 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
             into,
             checkout,
             primary_copy_budget,
+            decoded_byte_budget,
             large_blob_budget,
         } => {
             let result = git_exchange::import_borrowed_commit(
@@ -1952,6 +1962,7 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
                 into,
                 from_commit,
                 *primary_copy_budget,
+                *decoded_byte_budget,
                 git_exchange::GitImportOptions {
                     checkout: *checkout,
                     preserve_signed: true,
@@ -2309,6 +2320,8 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
             branch,
             scratch,
             from_commit,
+            borrowed_donor,
+            primary_copy_budget,
             linked_common,
             ref_set,
             reftable,
@@ -2326,7 +2339,19 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
             large_blob_budget,
         } => {
             let donors: Vec<_> = missing_from.iter().map(PathBuf::as_path).collect();
-            let input = if let Some(manifest) = ref_set {
+            let input = if let Some(donor) = borrowed_donor {
+                let commit = from_commit.as_deref().ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "borrowed Git check requires the exact Commit",
+                    )
+                })?;
+                git_exchange::GitCheckInput::Borrowed {
+                    commit,
+                    donor,
+                    primary_copy_budget: primary_copy_budget.unwrap_or(512 << 20),
+                }
+            } else if let Some(manifest) = ref_set {
                 git_exchange::GitCheckInput::Pinned {
                     manifest,
                     donors: &donors,

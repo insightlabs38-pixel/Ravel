@@ -229,6 +229,8 @@ pub struct GitCheck {
     pub exact_ref_roundtrip: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub exact_input_commit: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub borrowed_primary_copy_bytes: Option<u64>,
     pub verified_native_objects: crate::verify::VerifiedObjects,
 }
 
@@ -672,6 +674,11 @@ pub enum GitCheckInput<'a> {
     Files,
     Reftable,
     Commit(&'a str),
+    Borrowed {
+        commit: &'a str,
+        donor: &'a Path,
+        primary_copy_budget: u64,
+    },
     Linked {
         common: &'a Path,
         commit: Option<&'a str>,
@@ -731,6 +738,7 @@ pub fn check_input(
             input,
             GitCheckInput::Pinned { .. }
                 | GitCheckInput::Commit(_)
+                | GitCheckInput::Borrowed { .. }
                 | GitCheckInput::Linked {
                     commit: Some(_),
                     ..
@@ -743,6 +751,7 @@ pub fn check_input(
     }
     let exact_input_commit = match &input {
         GitCheckInput::Commit(commit)
+        | GitCheckInput::Borrowed { commit, .. }
         | GitCheckInput::Linked {
             commit: Some(commit),
             ..
@@ -753,6 +762,7 @@ pub fn check_input(
         ),
         _ => None,
     };
+    let mut copied = None;
     let mut proof = check_limited_via(scratch, limits, |into| match input {
         GitCheckInput::Files => import_selection(source, into, branch, limits),
         GitCheckInput::Commit(commit) => direct_pin::import_pinned_with_limits(
@@ -763,6 +773,23 @@ pub fn check_input(
             false,
             || Ok(()),
         ),
+        GitCheckInput::Borrowed {
+            commit,
+            donor,
+            primary_copy_budget,
+        } => {
+            let (imported, selected) = borrowed::import_borrowed_with_limits(
+                source,
+                donor,
+                into,
+                commit,
+                primary_copy_budget,
+                limits,
+                false,
+            )?;
+            copied = Some(imported.primary_bytes);
+            Ok((imported.translated, selected))
+        }
         GitCheckInput::Linked {
             common,
             commit: Some(commit),
@@ -802,6 +829,7 @@ pub fn check_input(
         ),
     })?;
     proof.exact_input_commit = exact_input_commit;
+    proof.borrowed_primary_copy_bytes = copied;
     Ok(proof)
 }
 
@@ -941,6 +969,7 @@ fn check_limited_via(
         verified_native_objects,
         exact_ref_roundtrip: true,
         exact_input_commit: None,
+        borrowed_primary_copy_bytes: None,
     })
 }
 
