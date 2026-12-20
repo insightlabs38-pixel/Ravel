@@ -1027,12 +1027,27 @@ impl Project {
     }
 
     pub fn resume_snapshot(&self, operation: Uuid) -> io::Result<Snapshot> {
-        self.resume_snapshot_with(operation, |_, _| {})
+        self.resume_snapshot_with_object_budget(operation, None)
+    }
+
+    /// Widen the caller's typed graph admission without changing any pins,
+    /// authority policy, or publication ordering of the prepared operation.
+    pub fn resume_snapshot_with_object_budget(
+        &self,
+        operation: Uuid,
+        object_budget: Option<usize>,
+    ) -> io::Result<Snapshot> {
+        self.resume_snapshot_with(
+            operation,
+            crate::verify::graph_budget(object_budget)?,
+            |_, _| {},
+        )
     }
 
     fn resume_snapshot_with(
         &self,
         operation: Uuid,
+        object_budget: usize,
         mut cut: impl FnMut(&str, usize),
     ) -> io::Result<Snapshot> {
         let mut db = self.connection()?;
@@ -1063,7 +1078,7 @@ impl Project {
         let mut held = Vec::new();
         for (i, pin) in intent.snapshot.pins.iter().enumerate() {
             let repo = bound_repository(&locations, pin.component, pin.repository)?;
-            repo.retain_project_pin(self.info().id, operation, pin)?;
+            repo.retain_project_pin(self.info().id, operation, pin, object_budget)?;
             if !repo.has_project_pin(self.info().id, operation, pin)? {
                 return Err(invalid("component pin did not persist"));
             }
@@ -2180,11 +2195,15 @@ mod tests {
             .unwrap();
         Project::open(Path::new(&path))
             .unwrap()
-            .resume_snapshot_with(op, |boundary, index| {
-                if boundary == tag && index == pos {
-                    std::process::exit(72);
-                }
-            })
+            .resume_snapshot_with(
+                op,
+                crate::verify::graph_budget(None).unwrap(),
+                |boundary, index| {
+                    if boundary == tag && index == pos {
+                        std::process::exit(72);
+                    }
+                },
+            )
             .unwrap();
         panic!("requested Snapshot cut did not occur");
     }

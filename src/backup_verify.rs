@@ -3,8 +3,8 @@ use crate::{
     bundle::{BundleReceipt, restore},
     project::Project,
     project_exchange::{
-        ProjectExchangeReceipt, restore_packed_archive, restore_ref_bundle_with_budget,
-        restore_ref_delta_with_budgets, restore_snapshot_bundle_with_budget,
+        ProjectArchiveBudget, ProjectExchangeReceipt, restore_archive_with_admission,
+        restore_ref_delta_with_budgets,
     },
     repository::Repository,
 };
@@ -98,9 +98,7 @@ pub fn verify_project_archive_with_budget(
     parent: Option<&Path>,
     byte_budget: Option<u64>,
 ) -> io::Result<ProjectExchangeReceipt> {
-    verify_project_snapshot(parent, |destination, reference| {
-        restore_snapshot_bundle_with_budget(input, destination, reference, byte_budget)
-    })
+    verify_project_archive_with_admission(input, parent, false, false, byte_budget.into())
 }
 
 pub fn verify_packed_project_archive(
@@ -109,19 +107,30 @@ pub fn verify_packed_project_archive(
     named_refs: bool,
     byte_budget: Option<u64>,
 ) -> io::Result<ProjectExchangeReceipt> {
+    verify_project_archive_with_admission(input, parent, named_refs, true, byte_budget.into())
+}
+
+pub fn verify_project_archive_with_admission(
+    input: &Path,
+    parent: Option<&Path>,
+    named_refs: bool,
+    packed: bool,
+    admission: ProjectArchiveBudget,
+) -> io::Result<ProjectExchangeReceipt> {
     if named_refs {
-        verify_project_refs(parent, |destination| {
-            restore_packed_archive(input, destination, None, byte_budget)
+        verify_project_refs(parent, admission.objects, |destination| {
+            restore_archive_with_admission(input, destination, None, packed, admission)
         })
     } else {
-        verify_project_snapshot(parent, |destination, reference| {
-            restore_packed_archive(input, destination, Some(reference), byte_budget)
+        verify_project_snapshot(parent, admission.objects, |destination, reference| {
+            restore_archive_with_admission(input, destination, Some(reference), packed, admission)
         })
     }
 }
 
 fn verify_project_snapshot(
     parent: Option<&Path>,
+    object_budget: Option<usize>,
     restore: impl FnOnce(&Path, &crate::refs::BranchName) -> io::Result<ProjectExchangeReceipt>,
 ) -> io::Result<ProjectExchangeReceipt> {
     let temp = scratch(parent)?;
@@ -129,7 +138,11 @@ fn verify_project_snapshot(
     let reference = "recovered".parse().map_err(io::Error::other)?;
     let receipt = restore(&destination, &reference)?;
     let project = Project::open(&destination)?;
-    let checked = project.verify_snapshot(&receipt.snapshot.parse()?, true)?;
+    let checked = project.verify_snapshot_with_object_budget(
+        &receipt.snapshot.parse()?,
+        true,
+        object_budget,
+    )?;
     if checked.snapshot != receipt.snapshot
         || checked.project != receipt.project
         || checked.snapshots != receipt.snapshots
@@ -155,9 +168,7 @@ pub fn verify_project_ref_archive_with_budget(
     parent: Option<&Path>,
     byte_budget: Option<u64>,
 ) -> io::Result<ProjectExchangeReceipt> {
-    verify_project_refs(parent, |destination| {
-        restore_ref_bundle_with_budget(input, destination, byte_budget)
-    })
+    verify_project_archive_with_admission(input, parent, true, false, byte_budget.into())
 }
 
 pub fn verify_project_ref_delta(
@@ -174,20 +185,21 @@ pub fn verify_project_ref_delta_with_budgets(
     parent: Option<&Path>,
     admission: crate::project_exchange::delta::DeltaBudgets,
 ) -> io::Result<ProjectExchangeReceipt> {
-    verify_project_refs(parent, |destination| {
+    verify_project_refs(parent, None, |destination| {
         restore_ref_delta_with_budgets(base, input, destination, admission)
     })
 }
 
 fn verify_project_refs(
     parent: Option<&Path>,
+    object_budget: Option<usize>,
     restore: impl FnOnce(&Path) -> io::Result<ProjectExchangeReceipt>,
 ) -> io::Result<ProjectExchangeReceipt> {
     let temp = scratch(parent)?;
     let destination = temp.path().join("project");
     let receipt = restore(&destination)?;
     let project = Project::open(&destination)?;
-    let checked = project.verify_published_refs(true)?;
+    let checked = project.verify_published_refs_with_object_budget(true, object_budget)?;
     if checked.refs != receipt.refs
         || checked.project != receipt.project
         || checked.snapshots != receipt.snapshots

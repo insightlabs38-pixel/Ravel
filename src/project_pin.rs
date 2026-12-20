@@ -1,6 +1,7 @@
 //! Append-only repository retention receipts for prepared Project Snapshots.
 //! No Project operation needs to move a repository branch.
 use crate::{
+    format::Kind,
     history::load_commit,
     repository::{Repository, database, sql_error},
     snapshot_identity::Pin,
@@ -16,13 +17,19 @@ impl Repository {
         project: Uuid,
         operation: Uuid,
         pin: &Pin,
+        object_budget: usize,
     ) -> io::Result<()> {
         if self.info().id != pin.repository || load_commit(self, pin.commit)?.root != pin.tree {
             return Err(invalid(
                 "Project pin does not match repository or immutable tree",
             ));
         }
-        self.verify_commit_closure(pin.commit)?;
+        crate::verify::walk_with_object_budget(
+            self,
+            vec![(Kind::Commit, pin.commit)],
+            object_budget,
+            true,
+        )?;
         let mut c = database(&self.info().root.join(".ravel"), false)?;
         let tx = c
             .transaction_with_behavior(TransactionBehavior::Immediate)

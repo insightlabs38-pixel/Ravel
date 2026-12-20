@@ -17,7 +17,13 @@ use uuid::Uuid;
 #[derive(Subcommand)]
 pub(super) enum SnapshotCommand {
     /// Prepare and publish a Snapshot. Existing component pins stay frozen by default.
-    Create(CreateArgs),
+    Create {
+        #[command(flatten)]
+        snapshot: CreateArgs,
+        /// Maximum typed objects proved per component before publishing.
+        #[arg(long)]
+        object_budget: Option<usize>,
+    },
     /// Record an immutable proposal without publishing a ref.
     Prepare(CreateArgs),
     /// Preview a three-way Project reconciliation without changing any refs.
@@ -51,7 +57,12 @@ pub(super) enum SnapshotCommand {
     /// Inspect one or all pending proposals.
     Pending { operation: Option<Uuid> },
     /// Finish a proposal using its exact recorded component commits.
-    Resume { operation: Uuid },
+    Resume {
+        operation: Uuid,
+        /// Maximum typed objects proved per component before publishing.
+        #[arg(long)]
+        object_budget: Option<usize>,
+    },
     /// Attach a successful exact-pipeline Run to a prepared Snapshot.
     Attest {
         operation: Uuid,
@@ -285,14 +296,16 @@ pub(super) fn run(
                 Ok(())
             }
         }
-        SnapshotCommand::Prepare(args) | SnapshotCommand::Create(args) => {
-            let base = args.expect.or(project.snapshot_ref(&args.reference)?);
-            let pins = parse_overrides(&args.pin)?;
-            let intent = project.prepare_snapshot(&args.reference, base, &pins)?;
-            if matches!(command, SnapshotCommand::Prepare(_)) {
-                return output_intent(cli, out, &intent);
+        SnapshotCommand::Prepare(args) => output_intent(cli, out, &prepare(project, args)?),
+        SnapshotCommand::Create {
+            snapshot,
+            object_budget,
+        } => {
+            if *object_budget == Some(0) {
+                return Err(invalid("object budget must be positive"));
             }
-            let result = resume(project, intent.operation)?;
+            let intent = prepare(project, snapshot)?;
+            let result = resume(project, intent.operation, *object_budget)?;
             show_published(cli, out, &result, Some(intent.operation))
         }
         SnapshotCommand::PlanTracking {
@@ -343,9 +356,15 @@ pub(super) fn run(
             let intent = project.prepare_snapshot_revert(reference, *expect, target)?;
             output_intent(cli, out, &intent)
         }
-        SnapshotCommand::Resume { operation } => {
-            show_published(cli, out, &resume(project, *operation)?, Some(*operation))
-        }
+        SnapshotCommand::Resume {
+            operation,
+            object_budget,
+        } => show_published(
+            cli,
+            out,
+            &resume(project, *operation, *object_budget)?,
+            Some(*operation),
+        ),
         SnapshotCommand::Attest { operation, run } => {
             project.attest_snapshot(*operation, *run)?;
             if cli.json {
@@ -593,15 +612,27 @@ fn parse_overrides(values: &[String]) -> io::Result<BTreeMap<String, Revision>> 
     Ok(pins)
 }
 
-fn resume(project: &Project, operation: Uuid) -> io::Result<Snapshot> {
-    project.resume_snapshot(operation).map_err(|err| {
-        io::Error::new(
-            err.kind(),
-            format!(
-                "Snapshot {operation}: {err}; inspect with project snapshot pending {operation}"
-            ),
-        )
-    })
+fn prepare(project: &Project, args: &CreateArgs) -> io::Result<SnapshotIntent> {
+    let base = args.expect.or(project.snapshot_ref(&args.reference)?);
+    let pins = parse_overrides(&args.pin)?;
+    project.prepare_snapshot(&args.reference, base, &pins)
+}
+
+fn resume(
+    project: &Project,
+    operation: Uuid,
+    object_budget: Option<usize>,
+) -> io::Result<Snapshot> {
+    project
+        .resume_snapshot_with_object_budget(operation, object_budget)
+        .map_err(|err| {
+            io::Error::new(
+                err.kind(),
+                format!(
+                    "Snapshot {operation}: {err}; inspect with project snapshot pending {operation}"
+                ),
+            )
+        })
 }
 
 fn show_published(

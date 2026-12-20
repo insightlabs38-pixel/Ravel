@@ -187,22 +187,41 @@ impl Project {
         selector: &SnapshotSelector,
         deep: bool,
     ) -> io::Result<ProjectVerification> {
+        self.verify_snapshot_with_object_budget(selector, deep, None)
+    }
+
+    pub fn verify_snapshot_with_object_budget(
+        &self,
+        selector: &SnapshotSelector,
+        deep: bool,
+        object_budget: Option<usize>,
+    ) -> io::Result<ProjectVerification> {
+        let budget = crate::verify::graph_budget(object_budget)?;
         let (snapshots, _, bindings) = self.exchange_selection(selector)?;
         let head = snapshots
             .last()
             .ok_or_else(|| io::Error::other("Snapshot history is empty"))?
             .id;
-        self.verify_snapshot_closure(&snapshots, &bindings, head, deep)
+        self.verify_snapshot_closure(&snapshots, &bindings, head, deep, budget)
     }
 
     /// Verify the union of every published Project ref, visiting shared ancestry once.
     pub fn verify_published_refs(&self, deep: bool) -> io::Result<ProjectRefVerification> {
+        self.verify_published_refs_with_object_budget(deep, None)
+    }
+
+    pub fn verify_published_refs_with_object_budget(
+        &self,
+        deep: bool,
+        object_budget: Option<usize>,
+    ) -> io::Result<ProjectRefVerification> {
+        let budget = crate::verify::graph_budget(object_budget)?;
         let (refs, (snapshots, _, bindings)) = self.exchange_ref_selection()?;
         let anchor = refs
             .first()
             .ok_or_else(|| io::Error::other("no published Project refs"))?
             .1;
-        let verified = self.verify_snapshot_closure(&snapshots, &bindings, anchor, deep)?;
+        let verified = self.verify_snapshot_closure(&snapshots, &bindings, anchor, deep, budget)?;
         Ok(ProjectRefVerification {
             project: verified.project,
             refs: refs
@@ -217,12 +236,13 @@ impl Project {
         })
     }
 
-    pub(crate) fn verify_snapshot_closure(
+    fn verify_snapshot_closure(
         &self,
         snapshots: &[Snapshot],
         bindings: &BTreeMap<Uuid, (Uuid, PathBuf)>,
         head: ObjectId,
         deep: bool,
+        object_budget: usize,
     ) -> io::Result<ProjectVerification> {
         let project = self.info().id;
         let db = self.connection()?;
@@ -275,15 +295,21 @@ impl Project {
             }
         }
         let mut objects = VerifiedObjects::default();
+        let mut remaining = object_budget;
         for native in repos.values() {
+            if remaining == 0 {
+                return invalid("Project verification exceeds its combined object budget");
+            }
             native.repo.verify_project_pin_rows(project, &native.pins)?;
-            let checked = walk_project_pins(&native.repo, &native.roots, deep)?;
+            let checked = walk_project_pins(&native.repo, &native.roots, deep, object_budget)?;
+            remaining = remaining
+                .checked_sub(checked.commits + checked.trees + checked.blobs)
+                .ok_or_else(|| {
+                    io::Error::other("Project verification exceeds its combined object budget")
+                })?;
             objects.commits += checked.commits;
             objects.trees += checked.trees;
             objects.blobs += checked.blobs;
-            if objects.commits + objects.trees + objects.blobs > 1_000_000 {
-                return invalid("Project verification exceeds its combined object budget");
-            }
         }
         Ok(ProjectVerification {
             project,

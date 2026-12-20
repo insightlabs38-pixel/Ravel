@@ -219,6 +219,9 @@ pub(super) struct ProjectDoctorArgs {
     all_refs: bool,
     #[arg(long)]
     deep: bool,
+    /// Maximum typed objects across all verified repositories.
+    #[arg(long, conflicts_with_all = ["runtime", "storage"])]
+    object_budget: Option<usize>,
     /// Report recorded CI and rollout state without starting or probing anything.
     #[arg(long, conflicts_with_all = ["snapshot", "all_refs", "deep", "storage"])]
     runtime: bool,
@@ -398,6 +401,9 @@ pub(super) enum ArchiveCommand {
         /// Independently admit this many decoded native object bytes.
         #[arg(long)]
         byte_budget: Option<u64>,
+        /// Maximum typed objects across the full archive (default: one million).
+        #[arg(long)]
+        object_budget: Option<usize>,
     },
     /// Export all or selected published refs and their exact ancestor closure.
     BundleRefs {
@@ -414,6 +420,9 @@ pub(super) enum ArchiveCommand {
         /// Independently admit this many decoded native object bytes.
         #[arg(long)]
         byte_budget: Option<u64>,
+        /// Maximum typed objects across the full archive (default: one million).
+        #[arg(long)]
+        object_budget: Option<usize>,
     },
     /// Deep-check a multi-ref Project archive or thin increment in disposable scratch.
     VerifyBundleRefs {
@@ -426,6 +435,9 @@ pub(super) enum ArchiveCommand {
         /// Independently admit this many decoded native object bytes.
         #[arg(long, conflicts_with = "base")]
         byte_budget: Option<u64>,
+        /// Maximum typed objects across the full archive (default: one million).
+        #[arg(long, conflicts_with = "base")]
+        object_budget: Option<usize>,
         /// Use independent verified Blob packs instead of loose restores.
         #[arg(long, conflicts_with = "base")]
         packed: bool,
@@ -443,6 +455,9 @@ pub(super) enum ArchiveCommand {
         /// Independently admit this many decoded native object bytes.
         #[arg(long, conflicts_with = "base")]
         byte_budget: Option<u64>,
+        /// Maximum typed objects across the full archive (default: one million).
+        #[arg(long, conflicts_with = "base")]
+        object_budget: Option<usize>,
         /// Use independent verified Blob packs instead of loose restores.
         #[arg(long, conflicts_with = "base")]
         packed: bool,
@@ -488,6 +503,9 @@ pub(super) enum ArchiveCommand {
         /// Independently admit this many decoded native object bytes.
         #[arg(long)]
         byte_budget: Option<u64>,
+        /// Maximum typed objects across the full archive (default: one million).
+        #[arg(long)]
+        object_budget: Option<usize>,
         /// Use independent verified Blob packs instead of loose restores.
         #[arg(long)]
         packed: bool,
@@ -502,6 +520,9 @@ pub(super) enum ArchiveCommand {
         /// Independently admit this many decoded native object bytes.
         #[arg(long)]
         byte_budget: Option<u64>,
+        /// Maximum typed objects across the full archive (default: one million).
+        #[arg(long)]
+        object_budget: Option<usize>,
         /// Use independent verified Blob packs instead of loose restores.
         #[arg(long)]
         packed: bool,
@@ -532,6 +553,16 @@ pub(super) enum ComponentCommand {
     },
 }
 
+fn project_archive_admission(
+    payload_bytes: Option<u64>,
+    objects: Option<usize>,
+) -> ravel::project_exchange::ProjectArchiveBudget {
+    ravel::project_exchange::ProjectArchiveBudget {
+        payload_bytes,
+        objects,
+    }
+}
+
 pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> {
     let at = cli
         .at
@@ -555,47 +586,34 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
         into,
         reference,
         byte_budget,
+        object_budget,
         packed,
     }) = command
     {
-        let receipt = if *packed {
-            ravel::project_exchange::restore_packed_archive(
-                input,
-                into,
-                Some(reference),
-                *byte_budget,
-            )?
-        } else {
-            ravel::project_exchange::restore_snapshot_bundle_with_budget(
-                input,
-                into,
-                reference,
-                *byte_budget,
-            )?
-        };
+        let receipt = ravel::project_exchange::restore_archive_with_admission(
+            input,
+            into,
+            Some(reference),
+            *packed,
+            project_archive_admission(*byte_budget, *object_budget),
+        )?;
         return print_exchange(cli, &mut out, &receipt);
     }
     if let ProjectCommand::Archive(ArchiveCommand::VerifyBundle {
         input,
         scratch,
         byte_budget,
+        object_budget,
         packed,
     }) = command
     {
-        let receipt = if *packed {
-            ravel::backup_verify::verify_packed_project_archive(
-                input,
-                scratch.as_deref(),
-                false,
-                *byte_budget,
-            )?
-        } else {
-            ravel::backup_verify::verify_project_archive_with_budget(
-                input,
-                scratch.as_deref(),
-                *byte_budget,
-            )?
-        };
+        let receipt = ravel::backup_verify::verify_project_archive_with_admission(
+            input,
+            scratch.as_deref(),
+            false,
+            *packed,
+            project_archive_admission(*byte_budget, *object_budget),
+        )?;
         return print_exchange(cli, &mut out, &receipt);
     }
     if let ProjectCommand::Archive(ArchiveCommand::RestoreRefs {
@@ -603,6 +621,7 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
         base,
         into,
         byte_budget,
+        object_budget,
         packed,
         admission,
     }) = command
@@ -614,12 +633,13 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
                 into,
                 (*admission).into(),
             )?,
-            None if *packed => {
-                ravel::project_exchange::restore_packed_archive(input, into, None, *byte_budget)?
-            }
-            None => {
-                ravel::project_exchange::restore_ref_bundle_with_budget(input, into, *byte_budget)?
-            }
+            None => ravel::project_exchange::restore_archive_with_admission(
+                input,
+                into,
+                None,
+                *packed,
+                project_archive_admission(*byte_budget, *object_budget),
+            )?,
         };
         return print_exchange(cli, &mut out, &receipt);
     }
@@ -628,6 +648,7 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
         base,
         scratch,
         byte_budget,
+        object_budget,
         packed,
         admission,
     }) = command
@@ -639,16 +660,12 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
                 scratch.as_deref(),
                 (*admission).into(),
             )?,
-            None if *packed => ravel::backup_verify::verify_packed_project_archive(
+            None => ravel::backup_verify::verify_project_archive_with_admission(
                 input,
                 scratch.as_deref(),
                 true,
-                *byte_budget,
-            )?,
-            None => ravel::backup_verify::verify_project_ref_archive_with_budget(
-                input,
-                scratch.as_deref(),
-                *byte_budget,
+                *packed,
+                project_archive_admission(*byte_budget, *object_budget),
             )?,
         };
         return print_exchange(cli, &mut out, &receipt);
@@ -1318,9 +1335,10 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
         ProjectCommand::Doctor(ProjectDoctorArgs {
             all_refs: true,
             deep,
+            object_budget,
             ..
         }) => {
-            let report = project.verify_published_refs(*deep)?;
+            let report = project.verify_published_refs_with_object_budget(*deep, *object_budget)?;
             if cli.json {
                 writeln!(out, "{}", json!({"schema":1,"verification":report}))
             } else {
@@ -1334,9 +1352,18 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
                 )
             }
         }
-        ProjectCommand::Doctor(ProjectDoctorArgs { snapshot, deep, .. }) => {
+        ProjectCommand::Doctor(ProjectDoctorArgs {
+            snapshot,
+            deep,
+            object_budget,
+            ..
+        }) => {
             let default = "main".parse()?;
-            let report = project.verify_snapshot(snapshot.as_ref().unwrap_or(&default), *deep)?;
+            let report = project.verify_snapshot_with_object_budget(
+                snapshot.as_ref().unwrap_or(&default),
+                *deep,
+                *object_budget,
+            )?;
             if cli.json {
                 writeln!(out, "{}", json!({"schema":1,"verification":report}))
             } else {
@@ -1424,12 +1451,13 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
             into,
             compact,
             byte_budget,
+            object_budget,
         }) => {
-            let receipt = project.write_snapshot_bundle_with_budget(
+            let receipt = project.write_snapshot_bundle_with_admission(
                 snapshot,
                 into,
                 *compact,
-                *byte_budget,
+                project_archive_admission(*byte_budget, *object_budget),
             )?;
             print_exchange(cli, &mut out, &receipt)
         }
@@ -1450,9 +1478,15 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
             into,
             compact,
             byte_budget,
+            object_budget,
         }) => {
-            let receipt =
-                project.write_selected_ref_bundle(primary, refs, into, *compact, *byte_budget)?;
+            let receipt = project.write_selected_ref_bundle_with_admission(
+                primary,
+                refs,
+                into,
+                *compact,
+                project_archive_admission(*byte_budget, *object_budget),
+            )?;
             print_exchange(cli, &mut out, &receipt)
         }
         ProjectCommand::Show => {

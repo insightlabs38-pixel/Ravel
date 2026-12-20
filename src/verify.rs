@@ -559,11 +559,12 @@ pub(crate) fn walk_project_pins(
     repo: &Repository,
     pins: &BTreeMap<ObjectId, ObjectId>,
     deep: bool,
+    budget: usize,
 ) -> io::Result<VerifiedObjects> {
     walk_in_pool_checked(
         repo.pool(),
         pins.keys().map(|&id| (Kind::Commit, id)).collect(),
-        OBJECT_BUDGET,
+        budget,
         |_, _| Ok(()),
         |id| repo.check_verified_blob(deep, id),
         |id, tree| {
@@ -959,10 +960,10 @@ mod frontier_tests {
             .unwrap();
         for deep in [false, true] {
             let pins = BTreeMap::from([(ancestor, tree), (child, empty)]);
-            let counts = walk_project_pins(&repo, &pins, deep).unwrap();
+            let counts = walk_project_pins(&repo, &pins, deep, OBJECT_BUDGET).unwrap();
             assert_eq!((counts.commits, counts.trees, counts.blobs), (2, 2, 1));
             let wrong = BTreeMap::from([(ancestor, empty), (child, empty)]);
-            let error = walk_project_pins(&repo, &wrong, deep).unwrap_err();
+            let error = walk_project_pins(&repo, &wrong, deep, OBJECT_BUDGET).unwrap_err();
             assert_eq!(error.kind(), io::ErrorKind::InvalidData);
             assert!(error.to_string().contains(&ancestor.to_string()));
         }

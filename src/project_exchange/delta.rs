@@ -366,7 +366,7 @@ fn create_live_with(
         target_wire_limit: archive_wire_limit(admission.target)?,
         target_payload_budget: admission.target,
     };
-    write_selection(input, bindings, &mut delta)?;
+    write_selection(input, bindings, &mut delta, super::MAX_OBJECTS)?;
     delta.flush_span()?;
     let target = delta.target.finalize();
     let receipt = DeltaReceipt {

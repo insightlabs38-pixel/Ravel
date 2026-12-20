@@ -174,6 +174,24 @@ offline, and both named and single-Snapshot packed rehearsals verified.
 
 ### Wide portable Project archives
 
+Use `--object-budget COUNT` independently of archive byte admission on
+full Project writers, restores, rehearsals and `project doctor`. The
+default stays at one million typed objects. For a new Snapshot that must
+retain a wider component, pass `--object-budget` on `snapshot create`
+or on `snapshot resume` for the exact prepared operation. Snapshot
+admission is per component; archive and doctor admission covers the
+combined archive/verification closure. Required fresh CI and final ref
+checks are unchanged.
+
+The [million-object Project holdout](../../research/exchange/WIDE_PACKED_PROJECT_OBJECT_COUNT.json)
+combined a QOI-derived mixed history with an independent real Ravel history.
+It resumed the same prepared operation after default admission refused,
+then restored 1,012,503 exact objects and both named refs with the sender
+offline. One repository used two Blob packs and the other used one. The
+packed rehearsal independently reopened the Project and removed its scratch.
+Thin increments still use their separate base and target budgets.
+
+
 Supply `--byte-budget BYTES` independently to a full Project archive writer,
 verifier or restore. It admits decoded bytes across all component repositories,
 not compressed bytes or a per-repository allowance. The default stays 2 GiB,

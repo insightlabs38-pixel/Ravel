@@ -1,0 +1,32 @@
+{
+  "archive_bytes": 83307207,
+  "native_pins": [
+    "5500abae516106fc2a20b7d5b08fb82571745bbb629f8031778e4112ae132b9f",
+    "ee79d6373b88449a5514f260fa94bf778091fdd370fb7e023c9941a2a9a1065a"
+  ],
+  "companion_git_pin": "8e84d382c52f5c51e728d262a9cc000898a55c63a0665519c6527c57ebd43718",
+  "exact_refs": {
+    "baseline": "9cb36ae25b935164f4ad51e37a03d5afd8f498b74e07ee18962b714131312df8",
+    "main": "e61027cad6041648fa090c84fd9338da9765a8fae8608af9d6b16450f441e8cf"
+  },
+  "objects": {
+    "blobs": 1005720,
+    "commits": 1074,
+    "tags": 0,
+    "trees": 5709
+  },
+  "per_repository_pack_rows": [
+    [
+      1000000,
+      1278
+    ],
+    [
+      4442
+    ]
+  ],
+  "sender_offline": true,
+  "default_publication_refused_and_same_intent_resumed": true,
+  "default_writer_and_reader_refused": true,
+  "independent_packed_rehearsal": true,
+  "scratch_clean": true
+}

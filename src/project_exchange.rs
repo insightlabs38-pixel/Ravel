@@ -75,6 +75,43 @@ fn archive_compact_limits(budget: Option<u64>) -> io::Result<bundle::compact::Li
     bundle::compact::Limits::with_wire_budget(archive_wire_limit(budget)?)
 }
 
+#[derive(Clone, Copy, Default)]
+pub struct ProjectArchiveBudget {
+    pub payload_bytes: Option<u64>,
+    pub objects: Option<usize>,
+}
+
+impl From<Option<u64>> for ProjectArchiveBudget {
+    fn from(payload_bytes: Option<u64>) -> Self {
+        Self {
+            payload_bytes,
+            objects: None,
+        }
+    }
+}
+
+impl ProjectArchiveBudget {
+    fn objects(self) -> io::Result<usize> {
+        let objects = crate::verify::graph_budget(self.objects)?;
+        u32::try_from(objects)
+            .map_err(|_| invalid("Project archive object budget exceeds the wire count"))?;
+        Ok(objects)
+    }
+
+    fn compact_limits(self, objects: usize) -> io::Result<bundle::compact::Limits> {
+        if objects == MAX_OBJECTS {
+            return archive_compact_limits(self.payload_bytes);
+        }
+        let wire_overhead = (MAX_HEADER + MAX_REPOSITORIES * 20 + 64) as u64 + objects as u64 * 41;
+        let wire = self
+            .payload_bytes
+            .unwrap_or(bundle::MAX_BYTES)
+            .checked_add(wire_overhead)
+            .ok_or_else(|| invalid("Project decoded archive budget overflows its wire limit"))?;
+        bundle::compact::Limits::with_wire_budget(wire)
+    }
+}
+
 #[derive(Debug, Serialize)]
 pub struct PackedArchiveRepository {
     pub repository: Uuid,
@@ -170,6 +207,34 @@ impl NativeGroup {
     fn closure(&self, repo: &Repository) -> io::Result<BTreeMap<ObjectId, crate::format::Kind>> {
         bundle::closure_many(repo, &self.trees.keys().copied().collect::<Vec<_>>())
     }
+    fn archive_closure(
+        &self,
+        repo: &Repository,
+        limit: usize,
+        emission: bool,
+    ) -> io::Result<BTreeMap<ObjectId, Kind>> {
+        let mut records = BTreeMap::new();
+        crate::verify::walk_with_blob_check_and_budget(
+            repo,
+            self.trees.keys().map(|&id| (Kind::Commit, id)).collect(),
+            limit,
+            |kind, id| {
+                if records.insert(id, kind).is_some_and(|prior| prior != kind) {
+                    return Err(invalid("Project archive has inconsistent object kinds"));
+                }
+                Ok(())
+            },
+            |id| {
+                if emission {
+                    // The provisional writer verifies all emitted Blob bodies.
+                    Ok(())
+                } else {
+                    repo.pool().blob_envelope(id)
+                }
+            },
+        )?;
+        Ok(records)
+    }
 }
 
 struct Selection {
@@ -220,6 +285,16 @@ impl Project {
         compact: bool,
         byte_budget: Option<u64>,
     ) -> io::Result<ProjectExchangeReceipt> {
+        self.write_snapshot_bundle_with_admission(snapshot, into, compact, byte_budget.into())
+    }
+
+    pub fn write_snapshot_bundle_with_admission(
+        &self,
+        snapshot: &SnapshotSelector,
+        into: &Path,
+        compact: bool,
+        admission: ProjectArchiveBudget,
+    ) -> io::Result<ProjectExchangeReceipt> {
         let (snapshots, manifests, bindings) = self.exchange_selection(snapshot)?;
         let input = Selection {
             project: self.info().id,
@@ -227,7 +302,7 @@ impl Project {
             snapshots,
             refs: None,
         };
-        write_bundle(&input, &bindings, into, compact, byte_budget)
+        write_bundle(&input, &bindings, into, compact, admission)
     }
 
     #[cfg(feature = "s3")]
@@ -398,8 +473,25 @@ impl Project {
         compact: bool,
         byte_budget: Option<u64>,
     ) -> io::Result<ProjectExchangeReceipt> {
+        self.write_selected_ref_bundle_with_admission(
+            primary,
+            refs,
+            into,
+            compact,
+            byte_budget.into(),
+        )
+    }
+
+    pub fn write_selected_ref_bundle_with_admission(
+        &self,
+        primary: &BranchName,
+        refs: &[BranchName],
+        into: &Path,
+        compact: bool,
+        admission: ProjectArchiveBudget,
+    ) -> io::Result<ProjectExchangeReceipt> {
         self.with_archive_refs(primary, refs, |input, bindings| {
-            write_bundle(input, bindings, into, compact, byte_budget)
+            write_bundle(input, bindings, into, compact, admission)
         })
     }
 
@@ -503,6 +595,7 @@ fn write_selection(
     input: &Selection,
     bindings: &ArchiveBindings,
     out: &mut impl ArchiveOutput,
+    object_limit: usize,
 ) -> io::Result<ProjectExchangeReceipt> {
     let repos = input.roots()?;
     let encoded = serde_json::to_vec(&input.header()?).map_err(io::Error::other)?;
@@ -523,11 +616,8 @@ fn write_selection(
     for (repository, group) in &repos {
         let repo = bound_repository(bindings, group.component, *repository)?;
         group.verify(&repo)?;
-        let members = bundle::closure_for_full_emission(
-            &repo,
-            &group.trees.keys().copied().collect::<Vec<_>>(),
-        )?;
-        objects = budget(objects, members.len())?;
+        let members = group.archive_closure(&repo, object_limit, true)?;
+        objects = admit_objects(objects, members.len(), object_limit)?;
         out.literal(&[repository.as_bytes(), &(members.len() as u32).to_le_bytes()])?;
         out.records(*repository, &repo, &members, &mut bytes)?;
     }
@@ -539,10 +629,11 @@ fn write_bundle(
     bindings: &ArchiveBindings,
     into: &Path,
     compact: bool,
-    byte_budget: Option<u64>,
+    admission: ProjectArchiveBudget,
 ) -> io::Result<ProjectExchangeReceipt> {
+    let object_limit = admission.objects()?;
     let limits = compact
-        .then(|| archive_compact_limits(byte_budget))
+        .then(|| admission.compact_limits(object_limit))
         .transpose()?;
     let parent = into
         .parent()
@@ -551,12 +642,24 @@ fn write_bundle(
     let mut staging = tempfile::NamedTempFile::new_in(parent)?;
     let receipt = if let Some(limits) = limits {
         let mut encoded = bundle::compact::start(staging.as_file_mut())?;
-        let receipt = write_archive_body(input, bindings, &mut encoded, byte_budget)?;
+        let receipt = write_archive_body(
+            input,
+            bindings,
+            &mut encoded,
+            admission.payload_bytes,
+            object_limit,
+        )?;
         encoded.finish()?;
         bundle::compact::check_stored(staging.as_file(), limits)?;
         receipt
     } else {
-        write_archive_body(input, bindings, staging.as_file_mut(), byte_budget)?
+        write_archive_body(
+            input,
+            bindings,
+            staging.as_file_mut(),
+            admission.payload_bytes,
+            object_limit,
+        )?
     };
     staging.as_file().sync_all()?;
     staging.persist_noclobber(into).map_err(|e| e.error)?;
@@ -570,13 +673,14 @@ fn write_archive_body(
     bindings: &ArchiveBindings,
     sink: &mut impl Write,
     byte_budget: Option<u64>,
+    object_limit: usize,
 ) -> io::Result<ProjectExchangeReceipt> {
     let (receipt, hash) = {
         let mut out = FullArchiveWriter {
             writer: HashWriter::new(&mut *sink),
             byte_budget,
         };
-        let receipt = write_selection(selection, bindings, &mut out)?;
+        let receipt = write_selection(selection, bindings, &mut out, object_limit)?;
         (receipt, out.writer.hash.finalize())
     };
     sink.write_all(hash.as_bytes())?;
@@ -620,14 +724,25 @@ pub fn restore_packed_archive(
     reference: Option<&BranchName>,
     byte_budget: Option<u64>,
 ) -> io::Result<ProjectExchangeReceipt> {
+    restore_archive_with_admission(input, into, reference, true, byte_budget.into())
+}
+
+pub fn restore_archive_with_admission(
+    input: &Path,
+    into: &Path,
+    reference: Option<&BranchName>,
+    packed: bool,
+    admission: ProjectArchiveBudget,
+) -> io::Result<ProjectExchangeReceipt> {
     restore_with_layout(
         input,
         into,
         reference,
         None,
         FullArchiveRestore {
-            byte_budget,
-            packed: true,
+            byte_budget: admission.payload_bytes,
+            object_limit: admission.objects()?,
+            packed,
         },
         || {},
     )
@@ -2022,6 +2137,7 @@ pub(crate) fn restore_verified_snapshot_input(
 #[derive(Clone, Copy)]
 struct FullArchiveRestore {
     byte_budget: Option<u64>,
+    object_limit: usize,
     packed: bool,
 }
 
@@ -2029,6 +2145,7 @@ impl From<Option<u64>> for FullArchiveRestore {
     fn from(byte_budget: Option<u64>) -> Self {
         Self {
             byte_budget,
+            object_limit: MAX_OBJECTS,
             packed: false,
         }
     }
@@ -2062,7 +2179,10 @@ fn restore_with_layout(
 ) -> io::Result<ProjectExchangeReceipt> {
     let file = crate::io::open_regular_nofollow(input)?;
     restore_from(
-        bundle::compact::Input::open(file, archive_compact_limits(layout.byte_budget)?)?,
+        bundle::compact::Input::open(
+            file,
+            ProjectArchiveBudget::from(layout.byte_budget).compact_limits(layout.object_limit)?,
+        )?,
         into,
         reference,
         layout,
@@ -2127,7 +2247,8 @@ fn restore_from(
                 ));
             }
             let count = u32::from_le_bytes(read(&mut reader)?) as usize;
-            target.objects = budget(target.objects, count)?;
+            let remaining = layout.object_limit - target.objects;
+            target.objects = admit_objects(target.objects, count, layout.object_limit)?;
             let location = target.area.join(repository.to_string());
             fs::create_dir(&location)?;
             let repo = Repository::initialize_restored(&location, repository, |repo| {
@@ -2139,7 +2260,7 @@ fn restore_from(
                         &mut target.bytes,
                         bundle::PackedArchiveRead {
                             byte_budget: layout.byte_budget,
-                            object_limit: MAX_OBJECTS,
+                            object_limit: remaining,
                             rows_per_pack: crate::blob_pack::MAX_ROWS,
                             between_packs: "packed-project-archive-between-packs",
                         },
@@ -2158,15 +2279,16 @@ fn restore_from(
                     bundle::restore_cut("packed-project-archive-before-closure");
                     actual
                 } else {
-                    bundle::read_private_records_with_budget(
+                    bundle::read_private_records_with_admission(
                         repo.pool(),
                         count,
                         &mut reader,
                         &mut target.bytes,
                         layout.byte_budget,
+                        remaining,
                     )?
                 };
-                if actual != group.closure(repo)? {
+                if actual != group.archive_closure(repo, layout.object_limit, false)? {
                     return Err(invalid(
                         "Project bundle members differ from the exact repository closure",
                     ));
@@ -2523,9 +2645,12 @@ fn read<const N: usize>(r: &mut impl Read) -> io::Result<[u8; N]> {
     Ok(bytes)
 }
 fn budget(current: usize, added: usize) -> io::Result<usize> {
+    admit_objects(current, added, MAX_OBJECTS)
+}
+fn admit_objects(current: usize, added: usize, limit: usize) -> io::Result<usize> {
     current
         .checked_add(added)
-        .filter(|n| *n <= MAX_OBJECTS)
+        .filter(|n| *n <= limit)
         .ok_or_else(|| invalid("Project exchange exceeds object budget"))
 }
 fn object(text: &str) -> io::Result<ObjectId> {
@@ -2598,6 +2723,7 @@ mod tests {
             None,
             FullArchiveRestore {
                 byte_budget: None,
+                object_limit: MAX_OBJECTS,
                 packed: std::env::var_os("RAVEL_TEST_PROJECT_ARCHIVE_PACKED").is_some(),
             },
             || {
@@ -3066,13 +3192,44 @@ mod project_publication_directory_tests {
         let token = project
             .prepare_snapshot(&main, None, &BTreeMap::new())
             .unwrap();
-        let exact = project.resume_snapshot(token.operation).unwrap();
+        assert!(
+            project
+                .resume_snapshot_with_object_budget(token.operation, Some(2))
+                .is_err()
+        );
+        assert!(project.snapshot_ref(&main).unwrap().is_none());
+        let exact = project
+            .resume_snapshot_with_object_budget(token.operation, Some(3))
+            .unwrap();
         let archive = t.path().join("archive");
-        project.write_ref_bundle(&main, &archive).unwrap();
+        let stock = project.write_ref_bundle(&main, &archive).unwrap();
+        let exact_budget = ProjectArchiveBudget {
+            payload_bytes: Some(stock.object_bytes),
+            objects: Some(stock.objects),
+        };
+        let narrow = ProjectArchiveBudget {
+            objects: Some(stock.objects - 1),
+            ..exact_budget
+        };
+        let refused_write = t.path().join("refused-write");
+        assert!(
+            project
+                .write_selected_ref_bundle_with_admission(&main, &[], &refused_write, true, narrow)
+                .is_err()
+        );
+        assert!(!refused_write.exists());
         let compact_named = t.path().join("compact-named");
         project
             .write_ref_bundle_compact(&main, &compact_named)
             .unwrap();
+        let exact_named = t.path().join("exact-named");
+        project
+            .write_selected_ref_bundle_with_admission(&main, &[], &exact_named, true, exact_budget)
+            .unwrap();
+        assert_eq!(
+            fs::read(&exact_named).unwrap(),
+            fs::read(&compact_named).unwrap()
+        );
         let snapshot_archive = t.path().join("compact-snapshot");
         project
             .write_snapshot_bundle_compact(&SnapshotSelector::Id(exact.id), &snapshot_archive)
@@ -3148,6 +3305,13 @@ mod project_publication_directory_tests {
         assert!(!output.exists());
         assert!(restore_packed_archive(&archive, &output, None, Some(1)).is_err());
         assert!(!output.exists());
+        for packed in [false, true] {
+            assert!(
+                restore_archive_with_admission(&exact_named, &output, None, packed, narrow)
+                    .is_err()
+            );
+            assert!(!output.exists());
+        }
         for (input, reference) in [
             (&archive, None),
             (&compact_named, None),
@@ -3155,7 +3319,9 @@ mod project_publication_directory_tests {
         ] {
             let test = tempfile::tempdir_in(t.path()).unwrap();
             let packed = test.path().join("packed");
-            let proof = restore_packed_archive(input, &packed, reference, None).unwrap();
+            let proof =
+                restore_archive_with_admission(input, &packed, reference, true, exact_budget)
+                    .unwrap();
             assert_eq!(proof.snapshot, exact.id.to_string());
             assert_eq!(proof.packed_repositories.len(), 2);
             assert!(proof.packed_repositories.iter().all(|row| {
@@ -3165,6 +3331,19 @@ mod project_publication_directory_tests {
             }));
             let project = Project::open(&packed).unwrap();
             assert_eq!(project.snapshot_ref(&main).unwrap(), Some(exact.id));
+            assert!(
+                project
+                    .verify_published_refs_with_object_budget(true, narrow.objects)
+                    .is_err()
+            );
+            let checked = project
+                .verify_published_refs_with_object_budget(true, exact_budget.objects)
+                .unwrap();
+            assert_eq!(
+                checked.objects.commits + checked.objects.trees + checked.objects.blobs,
+                stock.objects
+            );
+
             let materialized = test.path().join("materialized");
             project
                 .materialize_snapshot(&SnapshotSelector::Id(exact.id), &materialized)
@@ -3295,7 +3474,8 @@ mod wide_project_wire_holdout {
             let bytes = serde_json::to_vec(&header.header().unwrap()).unwrap();
             assert_eq!(bytes.len() >= 4 << 20, target.0 == "wide");
             let before = root.join(format!("{}.ravel", target.0));
-            let report = write_bundle(&header, &bindings, &before, false, None).unwrap();
+            let report =
+                write_bundle(&header, &bindings, &before, false, Default::default()).unwrap();
             assert_eq!(report.snapshots, target.1);
             println!("retained {} header bytes {}", target.0, bytes.len());
         }
