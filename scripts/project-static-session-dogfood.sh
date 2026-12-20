@@ -127,7 +127,7 @@ printf 'slow\n' >"$d/app/page"
 commit page
 fourth="$(r project project snapshot create --expect "$third" --pin app=@ | j snapshot.id)"
 python3 - "$ravel" "$d/project" "$port" "$fourth" <<'PY'
-import json, socket, subprocess, sys, time, urllib.request
+import http.client, json, socket, subprocess, sys, time
 binary, project, port, snapshot = sys.argv[1:]
 port = int(port)
 prefix = [binary, "--json", "--at", project]
@@ -139,15 +139,31 @@ def runs():
     return json.loads(subprocess.check_output(prefix + ["pipeline", "list", "--project"]))["runs"]
 def exact():
     return next((r for r in runs() if r["history"] == snapshot), None)
-def wait_ready():
+def wait_ready(child):
+    # Connect retries cannot consume the bounded HTTP request. Make exactly
+    # one request after connection succeeds, without a proxy, and fail with
+    # the actual response or transport error instead of hiding it in retries.
     deadline = time.monotonic() + 4
     while time.monotonic() < deadline:
+        if child.poll() is not None:
+            raise AssertionError(f"session exited before accepting a connection: {child.returncode}")
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=0.5)
         try:
-            with urllib.request.urlopen(f"http://127.0.0.1:{port}/site/index.html", timeout=0.5) as resp:
-                return resp.read()
-        except OSError:
+            conn.connect()
+        except ConnectionRefusedError:
+            conn.close()
             time.sleep(0.03)
-    raise AssertionError("no serving response")
+            continue
+        try:
+            conn.sock.settimeout(4)
+            conn.request("GET", "/site/index.html", headers={"Connection": "close"})
+            response = conn.getresponse()
+            body = response.read()
+            assert response.status == 200, (response.status, body, child.poll())
+            return body
+        finally:
+            conn.close()
+    raise AssertionError(f"session never listened on its configured port: {child.poll()}")
 def free_port():
     with socket.socket() as listener:
         listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -171,7 +187,7 @@ finally:
 # Retaining the parent pipe must not trap a request-limited session.
 proc = subprocess.Popen(session + ["--requests", "1"], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL)
 try:
-    assert wait_ready() in (b"second\n", b"slow\n")
+    assert wait_ready(proc) in (b"second\n", b"slow\n")
     assert proc.wait(timeout=4) == 0
     assert not proc.stdin.closed
     free_port()
@@ -184,7 +200,7 @@ finally:
 # Idle drain exits without a timer or an additional HTTP request.
 proc = subprocess.Popen(session, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL)
 try:
-    assert wait_ready() in (b"second\n", b"slow\n")
+    assert wait_ready(proc) in (b"second\n", b"slow\n")
     started = time.monotonic()
     proc.stdin.write(b"x")
     proc.stdin.flush()
