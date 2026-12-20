@@ -57,6 +57,20 @@ pub(super) enum ChangeSetCommand {
         #[arg(long)]
         patch: bool,
     },
+    /// Reuse byte-identical sections of an exact prior offline review.
+    ReviewDelta {
+        base: std::path::PathBuf,
+        target: std::path::PathBuf,
+        #[arg(long)]
+        into: std::path::PathBuf,
+    },
+    /// Reconstruct a complete offline review from its exact base and delta.
+    ExpandReview {
+        base: std::path::PathBuf,
+        delta: std::path::PathBuf,
+        #[arg(long)]
+        into: std::path::PathBuf,
+    },
     /// Explain task impact from the frozen Change Set without preparing it or running CI.
     Impact {
         change_set: String,
@@ -185,6 +199,9 @@ pub(super) fn run(
             scratch,
             patch,
         } => read_offline(cli, out, input, scratch.as_deref(), *patch),
+        ChangeSetCommand::ReviewDelta { .. } | ChangeSetCommand::ExpandReview { .. } => Err(
+            invalid("offline review transport must be handled without a Project"),
+        ),
         ChangeSetCommand::RestackPlan { change_set, onto } => {
             let report = p.plan_change_set_restack(change_set, onto)?;
             if cli.json {
@@ -375,6 +392,34 @@ fn show(cli: &crate::Cli, out: &mut impl Write, set: &ChangeSet) -> io::Result<(
         )
     }
 }
+pub(super) fn transport(
+    cli: &crate::Cli,
+    out: &mut impl Write,
+    command: &ChangeSetCommand,
+) -> Option<io::Result<()>> {
+    use ravel::change_sets::review_delta;
+    let receipt = match command {
+        ChangeSetCommand::ReviewDelta { base, target, into } => {
+            review_delta::create(base, target, into)
+        }
+        ChangeSetCommand::ExpandReview { base, delta, into } => {
+            review_delta::expand(base, delta, into)
+        }
+        _ => return None,
+    };
+    Some(receipt.and_then(|receipt| {
+        if cli.json {
+            writeln!(out, "{}", json!({"schema":1,"review_delta":receipt}))
+        } else {
+            writeln!(
+                out,
+                "Offline review {}: {} borrowed bytes, {} literal bytes.",
+                receipt.selection, receipt.borrowed_bytes, receipt.literal_bytes
+            )
+        }
+    }))
+}
+
 pub(super) fn read_offline(
     cli: &crate::Cli,
     out: &mut impl Write,

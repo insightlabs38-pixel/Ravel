@@ -81,3 +81,26 @@ used 263 real ripgrep Commits and a 10 MB opaque asset. Both mounted
 rows matched the live draft exactly with both owners offline. The reader
 refused damaged bytes and a well-formed capsule with mismatched native
 member increments without presenting a review.
+
+### Send a smaller follow-up review
+
+```sh
+ravel project change-set review-delta earlier.rvreview next.rvreview --into next.rvdelta
+ravel project change-set expand-review earlier.rvreview next.rvdelta --into next.rvreview
+ravel project change-set read-review next.rvreview --patch
+```
+
+Both reviews must name the same exact base Project Snapshot. The
+delta borrows byte-identical sections from the specified earlier file.
+Expansion needs that exact earlier file, not a checkout or an equivalent
+base snapshot. It writes the complete target bytes into a new file only
+after verifying the target checksum. Use the ordinary reader to verify
+its native history and review rows. This saves transport bytes, not the
+scratch needed for a complete expanded review.
+
+In the [real two-owner fixture](../../research/exchange/OFFLINE_REVIEW_DELTA.json),
+an app-only edit reduced the next 28,502,323-byte review to 6,666 bytes.
+After edits to both owners, the delta was 20,288,941 bytes instead of
+38,644,653 bytes. Every reconstructed archive was byte-identical and
+produced the same checked review. Keep the earlier review to expand a
+delta; the complete capsule is still the standalone route.

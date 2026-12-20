@@ -156,6 +156,60 @@ fn detached_review_matches_mounted_live_rows_without_owners_or_publication() {
         base
     );
 
+    let previous = ok(&app, &["change", "show", "review"]);
+    fs::write(app.join("new.txt"), b"a new selected draft").unwrap();
+    ok(
+        &app,
+        &[
+            "change",
+            "revise",
+            "review",
+            "--expect",
+            text(&previous["change"]["current"], "id"),
+            "--path",
+            "new.txt",
+            "-m",
+            "second draft",
+            "--author-name",
+            "Example",
+            "--author-email",
+            "example@example.test",
+        ],
+    );
+    ok(
+        &project,
+        &[
+            "project",
+            "change-set",
+            "create",
+            "next",
+            "--description",
+            "a second draft",
+            "--base",
+            base,
+            "--select",
+            "app=review",
+            "--select",
+            "assets=review",
+        ],
+    );
+    let next = root.join("next.ravel");
+    ok(
+        &project,
+        &[
+            "project",
+            "change-set",
+            "export-review",
+            "next",
+            "--into",
+            next.to_str().unwrap(),
+        ],
+    );
+    let live_next = ok(
+        &project,
+        &["project", "change-set", "diff", "next", "--patch"],
+    );
+
     fs::rename(originals, root.join("offline")).unwrap();
     let scratch = root.join("scratch");
     fs::create_dir(&scratch).unwrap();
@@ -183,6 +237,81 @@ fn detached_review_matches_mounted_live_rows_without_owners_or_publication() {
     assert_eq!(output["scope"], "offline_draft_review");
     assert_eq!(output["review"], live["review"]);
     assert_eq!(fs::read_dir(&scratch).unwrap().count(), 0);
+
+    let delta = root.join("next.rvdelta");
+    let made = ok(
+        root,
+        &[
+            "project",
+            "change-set",
+            "review-delta",
+            file.to_str().unwrap(),
+            next.to_str().unwrap(),
+            "--into",
+            delta.to_str().unwrap(),
+        ],
+    );
+    assert!(made["review_delta"]["borrowed_bytes"].as_u64().unwrap() > 0);
+    assert!(delta.metadata().unwrap().len() < next.metadata().unwrap().len());
+    let expanded = root.join("expanded.ravel");
+    assert!(
+        !run(
+            root,
+            &[
+                "project",
+                "change-set",
+                "expand-review",
+                next.to_str().unwrap(),
+                delta.to_str().unwrap(),
+                "--into",
+                expanded.to_str().unwrap()
+            ]
+        )
+        .status
+        .success()
+    );
+    assert!(!expanded.exists());
+    let good = ok(
+        root,
+        &[
+            "project",
+            "change-set",
+            "expand-review",
+            file.to_str().unwrap(),
+            delta.to_str().unwrap(),
+            "--into",
+            expanded.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(good, made);
+    assert_eq!(fs::read(&expanded).unwrap(), fs::read(&next).unwrap());
+    let again = read(&expanded);
+    assert!(again.status.success());
+    let again: Value = serde_json::from_slice(&again.stdout).unwrap();
+    assert_eq!(again["review"], live_next["review"]);
+    assert_eq!(fs::read_dir(&scratch).unwrap().count(), 0);
+    let mut corrupted = fs::read(&delta).unwrap();
+    *corrupted.last_mut().unwrap() ^= 1;
+    let corrupt_delta = root.join("corrupt.rvdelta");
+    fs::write(&corrupt_delta, corrupted).unwrap();
+    let refused = root.join("refused.ravel");
+    assert!(
+        !run(
+            root,
+            &[
+                "project",
+                "change-set",
+                "expand-review",
+                file.to_str().unwrap(),
+                corrupt_delta.to_str().unwrap(),
+                "--into",
+                refused.to_str().unwrap()
+            ]
+        )
+        .status
+        .success()
+    );
+    assert!(!refused.exists());
 
     let bad = root.join("invalid.ravel");
     // Reject ordinary truncation and extra input before presenting a review.

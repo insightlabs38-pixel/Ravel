@@ -1,0 +1,98 @@
+{
+  "classification": "exact_standalone_and_thin_review_roundtrip",
+  "source_commits": 263,
+  "git_pin": "4ee6dbe422f05025a26388a8a863ba4b99e43bb7",
+  "base": "707c0cc51bc3eb4bbfd02d10b6d9f400414acf71f6385250b8b33fc0c4a3976c",
+  "results": [
+    {
+      "capsule_bytes": 28499810,
+      "first_seen_native_section_bytes": 28498394,
+      "sections": [
+        {
+          "role": "base",
+          "bytes": 18355806,
+          "sha256": "3b11091d1980b0d5a30110334bf6d9c9237514a73a6c9525215dc3111270ba97",
+          "new_exact_bytes": true
+        },
+        {
+          "role": "7c7693f9-4287-4f0c-8460-eac3aa4eefe3",
+          "bytes": 2642,
+          "sha256": "5ecbbcf6880006ebbe810f415fcf9923916b4ffae0ae6cb6922cc8f02a475fbd",
+          "new_exact_bytes": true
+        },
+        {
+          "role": "c3afaa89-a4f0-4edc-824a-ab4b6566e38c",
+          "bytes": 10139946,
+          "sha256": "39cb12fc1c1b6266627d10c3aea4a7141b680267c2cce0b6354fe43a13430ab3",
+          "new_exact_bytes": true
+        }
+      ]
+    },
+    {
+      "capsule_bytes": 28502323,
+      "first_seen_native_section_bytes": 5155,
+      "sections": [
+        {
+          "role": "base",
+          "bytes": 18355806,
+          "sha256": "3b11091d1980b0d5a30110334bf6d9c9237514a73a6c9525215dc3111270ba97",
+          "new_exact_bytes": false
+        },
+        {
+          "role": "7c7693f9-4287-4f0c-8460-eac3aa4eefe3",
+          "bytes": 5155,
+          "sha256": "2dfc22da615cdcc826da9ad175ab8d3905c640e5c7fe9fd473e85854ed09d953",
+          "new_exact_bytes": true
+        },
+        {
+          "role": "c3afaa89-a4f0-4edc-824a-ab4b6566e38c",
+          "bytes": 10139946,
+          "sha256": "39cb12fc1c1b6266627d10c3aea4a7141b680267c2cce0b6354fe43a13430ab3",
+          "new_exact_bytes": false
+        }
+      ],
+      "transport": {
+        "borrowed_bytes": 28495752,
+        "delta_bytes": 6666,
+        "literal_bytes": 5155,
+        "project": "335f19a6-f025-4e1c-a8c0-8f7922d4d6a7",
+        "selection": "6412b3ad8cde9b3a222511ca1f39c074a81333e2e951051742a67483896721be",
+        "snapshot": "707c0cc51bc3eb4bbfd02d10b6d9f400414acf71f6385250b8b33fc0c4a3976c",
+        "target_bytes": 28502323
+      }
+    },
+    {
+      "capsule_bytes": 38644653,
+      "first_seen_native_section_bytes": 20287431,
+      "sections": [
+        {
+          "role": "base",
+          "bytes": 18355806,
+          "sha256": "3b11091d1980b0d5a30110334bf6d9c9237514a73a6c9525215dc3111270ba97",
+          "new_exact_bytes": false
+        },
+        {
+          "role": "7c7693f9-4287-4f0c-8460-eac3aa4eefe3",
+          "bytes": 7668,
+          "sha256": "4c7601027459d92d63604f13c7ed7103d093859def5ed99af0900606467a436c",
+          "new_exact_bytes": true
+        },
+        {
+          "role": "c3afaa89-a4f0-4edc-824a-ab4b6566e38c",
+          "bytes": 20279763,
+          "sha256": "bed6e5208827bcec7582e408f5fc88fedcc6d0e81b9ce0453255dcd04391059c",
+          "new_exact_bytes": true
+        }
+      ],
+      "transport": {
+        "borrowed_bytes": 18355806,
+        "delta_bytes": 20288941,
+        "literal_bytes": 20287431,
+        "project": "335f19a6-f025-4e1c-a8c0-8f7922d4d6a7",
+        "selection": "6774ea747cf390f0749636d0a4c18e195666a00d6be41058c6b9021fe3dd8109",
+        "snapshot": "707c0cc51bc3eb4bbfd02d10b6d9f400414acf71f6385250b8b33fc0c4a3976c",
+        "target_bytes": 38644653
+      }
+    }
+  ]
+}

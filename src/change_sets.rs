@@ -2,6 +2,7 @@
 pub mod restack;
 mod review_capsule;
 
+pub use review_capsule::delta as review_delta;
 pub use review_capsule::{ReviewCapsuleReceipt, read_review_capsule};
 
 use crate::{

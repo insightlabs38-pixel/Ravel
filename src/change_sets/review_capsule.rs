@@ -18,6 +18,8 @@ use std::{
 };
 use uuid::Uuid;
 
+pub mod delta;
+
 const MAGIC: &[u8] = b"RAVEL-DRAFT-REVIEW\x01";
 const META_LIMIT: usize = 1 << 20;
 const MEMBER_LIMIT: usize = 32;
@@ -262,26 +264,7 @@ pub fn read_review_capsule(
         return Err(invalid("offline review exceeds the complete archive bound"));
     }
     let mut input = HashReader::new(std::io::BufReader::new(file));
-    let mut magic = [0u8; MAGIC.len()];
-    input.read_exact(&mut magic)?;
-    if magic != MAGIC {
-        return Err(invalid("unknown offline review format"));
-    }
-    let mut size = [0u8; 4];
-    input.read_exact(&mut size)?;
-    let size = u32::from_le_bytes(size) as usize;
-    if !(1..=META_LIMIT).contains(&size) {
-        return Err(invalid("offline review header exceeds 1 MiB"));
-    }
-    let mut raw = vec![0; size];
-    input.read_exact(&mut raw)?;
-    let header: Header = serde_json::from_slice(&raw).map_err(io::Error::other)?;
-    let (set, payload_bytes) = header.validate()?;
-    if length != payload_bytes + size as u64 + MAGIC.len() as u64 + 36 {
-        return Err(invalid(
-            "offline review lengths differ from the exact archive size",
-        ));
-    }
+    let (header, set, _) = read_frame(&mut input, length)?;
     let scratch = match scratch_parent {
         Some(parent) => tempfile::tempdir_in(parent)?,
         None => tempfile::tempdir()?,
@@ -319,6 +302,34 @@ pub fn read_review_capsule(
     // Both commits and all selected revision identities are independently
     // verified above. The ordinary review codec and output budgets still apply.
     project.diff_captured_change_set(set, patch, |base, item, _| check_pin(base, item))
+}
+
+fn read_frame(input: &mut impl Read, length: u64) -> io::Result<(Header, ChangeSet, Vec<u8>)> {
+    let mut magic = [0u8; MAGIC.len()];
+    input.read_exact(&mut magic)?;
+    if magic != MAGIC {
+        return Err(invalid("unknown offline review format"));
+    }
+    let mut size = [0u8; 4];
+    input.read_exact(&mut size)?;
+    let size = u32::from_le_bytes(size) as usize;
+    if !(1..=META_LIMIT).contains(&size) {
+        return Err(invalid("offline review header exceeds 1 MiB"));
+    }
+    let mut raw = vec![0; size];
+    input.read_exact(&mut raw)?;
+    let header: Header = serde_json::from_slice(&raw).map_err(io::Error::other)?;
+    let (set, payload_bytes) = header.validate()?;
+    if length != payload_bytes + size as u64 + MAGIC.len() as u64 + 36 {
+        return Err(invalid(
+            "offline review lengths differ from the exact archive size",
+        ));
+    }
+    let mut frame = Vec::with_capacity(MAGIC.len() + 4 + raw.len());
+    frame.extend_from_slice(MAGIC);
+    frame.extend_from_slice(&(raw.len() as u32).to_le_bytes());
+    frame.extend_from_slice(&raw);
+    Ok((header, set, frame))
 }
 
 fn check_pin(base: &crate::snapshot_identity::Snapshot, member: &Member) -> io::Result<()> {
