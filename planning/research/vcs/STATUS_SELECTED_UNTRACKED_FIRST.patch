@@ -1,0 +1,63 @@
+--- a/src/status.rs
++++ b/src/status.rs
+@@ -220,16 +220,18 @@
+         }
+         if untracked {
+             let mut visited = 0;
+-            let options = UntrackedScan {
+-                rules: &rules,
+-                show_ignored,
+-                scope,
+-            };
+-            if scope.is_some() {
+-                scan_untracked::<true>(&working_root, "", 0, &mut visited, &mut entries, options)?;
+-            } else {
+-                scan_untracked::<false>(&working_root, "", 0, &mut visited, &mut entries, options)?;
+-            }
++            scan_untracked(
++                &working_root,
++                "",
++                0,
++                &mut visited,
++                &mut entries,
++                UntrackedScan {
++                    rules: &rules,
++                    show_ignored,
++                    scope,
++                },
++            )?;
+         }
+         Ok((
+             tip,
+@@ -472,7 +474,7 @@
+     scope: Option<&'a PathScope>,
+ }
+ 
+-fn scan_untracked<const SCOPED: bool>(
++fn scan_untracked(
+     root: &Dir,
+     prefix: &str,
+     depth: u16,
+@@ -483,10 +485,9 @@
+     if depth >= 256 {
+         return invalid("working path exceeds depth limit");
+     }
+-    let included = !SCOPED
+-        || scan
+-            .scope
+-            .is_some_and(|scope| PathScope::covers(&scope.0, prefix));
++    let included = scan
++        .scope
++        .is_none_or(|scope| PathScope::covers(&scope.0, prefix));
+     for child in root.entries()? {
+         *visited += 1;
+         if *visited > MAX_PATHS {
+@@ -527,7 +528,7 @@
+                 entries.entry(path).or_insert((None, Some(Change::Ignored)));
+             }
+         } else if directory {
+-            scan_untracked::<SCOPED>(
++            scan_untracked(
+                 &root.open_dir_nofollow(Path::new(name))?,
+                 &joined,
+                 depth + 1,

@@ -33,3 +33,27 @@ Run `python3 scripts/basename-ignore-holdout.py OLD NEW RIPGREP_BARE SCRATCH`
 with the pinned `compat-holdout` ref. Tested Linux binaries:
 `e38e9cfd53eda424cdb8f000eff36cb1545cffe51fc3812fe28b35cbad61b753` and
 `5a9746011dc94964b2f32e69c3c1d9c25dfd9bab3a873665feaa5960e30fe9b4`.
+
+### Include untracked files in a literal status scope
+
+`ravel status --path src --path notes.txt` inspects tracked and
+untracked changes within those exact paths or directory prefixes.
+The root ignore rules still apply. Add `--ignored` to show selected
+ignored entries, or `--tracked-only` to be independent of the ignore
+file. The scan does not descend into unrelated sibling subtrees or
+symlink aliases. A clean selection is not a clean working tree.
+
+Twelve rotated ext4 runs matched the corresponding rows of full status
+including tracked edits, untracked rows and ignored roots. For the real
+Ravel file tree, median went from 14.20 ms full to 6.74 ms scoped. The
+wide grouped fixture was 24.61→5.66 ms and the larger-file control
+9.48→5.04 ms. These are narrower queries, not a speedup claim for full
+status. Ordinary full results were byte-identical; the final default
+path had no median regression in these cohorts.
+
+The first shared scan was exact but raised full-status medians on the
+real and wide trees. Specializing the scope checks away from the
+ordinary scan avoided that cost. [Final pairs](../../research/vcs/STATUS_SELECTED_UNTRACKED_PAIRS.csv),
+[first pairs](../../research/vcs/STATUS_SELECTED_UNTRACKED_FIRST.csv),
+and [first-variant source patch](../../research/vcs/STATUS_SELECTED_UNTRACKED_FIRST.patch).
+Reproduce with `python3 scripts/status-untracked-scope-holdout.py OLD NEW RAVEL_ROOT SCRATCH REV`.

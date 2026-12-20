@@ -138,8 +138,8 @@ enum LocalCommand {
         /// Report paths hidden by the root .ravelignore, without walking ignored directories.
         #[arg(long, conflicts_with = "tracked_only")]
         ignored: bool,
-        /// Inspect only exact tracked paths or literal directory prefixes.
-        #[arg(long = "path", requires = "tracked_only")]
+        /// Inspect only these exact paths or literal directory prefixes.
+        #[arg(long = "path")]
         paths: Vec<ravel::path::RepoPath>,
     },
     /// Compare working, staged, or committed files.
@@ -2357,7 +2357,11 @@ fn status(
 ) -> io::Result<()> {
     let repo = repository_at(cli)?;
     let status = if !paths.is_empty() {
-        repo.tracked_status_under(paths)?
+        if tracked_only {
+            repo.tracked_status_under(paths)?
+        } else {
+            repo.workspace_status_under(paths, show_ignored)?
+        }
     } else if show_ignored {
         repo.workspace_status_including_ignored()?
     } else {
@@ -2368,7 +2372,13 @@ fn status(
         writeln!(out, "{}", json!({"schema":1,"paths":status}))
     } else if status.is_empty() {
         let summary = if !paths.is_empty() {
-            "no tracked changes in selected paths"
+            if tracked_only {
+                "no tracked changes in selected paths"
+            } else if show_ignored {
+                "no changes or ignored entries in selected paths"
+            } else {
+                "no changes in selected paths"
+            }
         } else if tracked_only {
             "no tracked changes"
         } else {

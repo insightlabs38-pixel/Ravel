@@ -301,13 +301,113 @@ fn literal_scopes_match_exact_tracked_subset_without_exposing_other_rows() {
     assert!(literal.status.success());
     let reported: serde_json::Value = serde_json::from_slice(&literal.stdout).unwrap();
     assert_eq!(reported["paths"], expected);
-    let require = Command::new(env!("CARGO_BIN_EXE_ravel"))
-        .arg("--at")
+    let scoped = Command::new(env!("CARGO_BIN_EXE_ravel"))
+        .args(["--json", "--at"])
         .arg(root)
         .args(["status", "--path", "pkg"])
         .output()
         .unwrap();
-    assert!(!require.status.success());
+    assert!(scoped.status.success(), "{scoped:?}");
+    let scanned: serde_json::Value = serde_json::from_slice(&scoped.stdout).unwrap();
+    let complete = repo.workspace_status(true).unwrap();
+    let expected = serde_json::to_value(
+        complete
+            .iter()
+            .filter(|p| p.path.starts_with("pkg/"))
+            .collect::<Vec<_>>(),
+    )
+    .unwrap();
+    assert_eq!(scanned["paths"], expected);
+    assert!(
+        scanned["paths"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| { row["path"] == "pkg/untracked" && row["working"] == "untracked" })
+    );
+}
+
+#[test]
+fn scoped_untracked_status_preserves_literal_boundaries_and_ancestor_ignore_rules() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let repo = Repository::initialize(root).unwrap();
+    for path in [
+        "pkg/nested/file",
+        "pkg/hidden/data",
+        "pkg-other/file",
+        "pkg/nested/ignore.log",
+        "outside/data",
+    ] {
+        let target = root.join(path);
+        fs::create_dir_all(target.parent().unwrap()).unwrap();
+        fs::write(target, path).unwrap();
+    }
+    fs::write(root.join(".ravelignore"), b"/pkg/hidden/\n**/ignore.log\n").unwrap();
+    let view = |path: &str, ignored| {
+        repo.workspace_status_under(&[path.parse().unwrap()], ignored)
+            .unwrap()
+            .into_iter()
+            .map(|row| (row.path, row.working))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        view("pkg", false),
+        [("pkg/nested/file".to_owned(), Some(Change::Untracked))]
+    );
+    assert_eq!(
+        view("pkg", true),
+        [
+            ("pkg/hidden".to_owned(), Some(Change::Ignored)),
+            ("pkg/nested/file".to_owned(), Some(Change::Untracked)),
+            ("pkg/nested/ignore.log".to_owned(), Some(Change::Ignored)),
+        ]
+    );
+    assert!(view("pkg/hidden/data", true).is_empty());
+    assert_eq!(view("pkg/nested/file", true), view("pkg", false));
+    assert!(view("pkg/missing", true).is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn scoped_untracked_status_refuses_invalid_selected_paths_and_never_descends_aliases() {
+    use std::{
+        ffi::OsString,
+        os::unix::{ffi::OsStringExt, fs::symlink},
+    };
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let repo = Repository::initialize(root).unwrap();
+    fs::create_dir(root.join("good")).unwrap();
+    fs::create_dir(root.join("bad")).unwrap();
+    fs::write(root.join("good/file"), b"here").unwrap();
+    fs::write(
+        root.join("bad").join(OsString::from_vec(vec![0xff])),
+        b"elsewhere",
+    )
+    .unwrap();
+    symlink("../bad", root.join("good/alias")).unwrap();
+    let statuses = repo
+        .workspace_status_under(&["good".parse().unwrap()], false)
+        .unwrap();
+    assert_eq!(
+        statuses
+            .iter()
+            .map(|row| row.path.as_str())
+            .collect::<Vec<_>>(),
+        ["good/alias", "good/file"]
+    );
+    assert!(
+        repo.workspace_status_under(&["good/alias/nested".parse().unwrap()], false)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        repo.workspace_status_under(&["bad".parse().unwrap()], false)
+            .is_err()
+    );
+    assert!(repo.workspace_status(true).is_err());
 }
 
 #[test]

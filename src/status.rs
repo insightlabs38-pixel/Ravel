@@ -26,7 +26,7 @@ struct PathScope(BTreeSet<RepoPath>);
 impl PathScope {
     fn new(picks: &[RepoPath]) -> io::Result<Self> {
         if !(1..=32).contains(&picks.len()) {
-            return invalid("tracked status needs 1–32 literal selected paths");
+            return invalid("status needs 1–32 literal selected paths");
         }
         let mut selected = BTreeSet::new();
         let mut sorted = picks.to_vec();
@@ -44,6 +44,14 @@ impl PathScope {
             || path
                 .match_indices('/')
                 .any(|(i, _)| selected.contains(&path[..i]))
+    }
+
+    fn may_contain(&self, path: &str) -> bool {
+        self.0.iter().any(|pick| {
+            pick.as_str()
+                .strip_prefix(path)
+                .is_some_and(|suffix| suffix.starts_with('/'))
+        })
     }
 }
 
@@ -98,6 +106,19 @@ impl Repository {
     pub fn tracked_status_under(&self, paths: &[RepoPath]) -> io::Result<Vec<PathStatus>> {
         let scope = PathScope::new(paths)?;
         self.status_at(None, false, false, Some(&scope))
+            .map(|(_, rows)| rows)
+    }
+
+    /// Inspect tracked and untracked status in exact literal scopes. Root
+    /// ignore rules still apply, even when the scope begins below an ignored
+    /// directory; unselected sibling subtrees are not traversed.
+    pub fn workspace_status_under(
+        &self,
+        paths: &[RepoPath],
+        show_ignored: bool,
+    ) -> io::Result<Vec<PathStatus>> {
+        let scope = PathScope::new(paths)?;
+        self.status_at(None, true, show_ignored, Some(&scope))
             .map(|(_, rows)| rows)
     }
 
@@ -199,15 +220,16 @@ impl Repository {
         }
         if untracked {
             let mut visited = 0;
-            scan_untracked(
-                &working_root,
-                "",
-                0,
-                &mut visited,
-                &mut entries,
-                &rules,
+            let options = UntrackedScan {
+                rules: &rules,
                 show_ignored,
-            )?;
+                scope,
+            };
+            if scope.is_some() {
+                scan_untracked::<true>(&working_root, "", 0, &mut visited, &mut entries, options)?;
+            } else {
+                scan_untracked::<false>(&working_root, "", 0, &mut visited, &mut entries, options)?;
+            }
         }
         Ok((
             tip,
@@ -443,18 +465,28 @@ fn compare_file_buffered(
     )
 }
 
-fn scan_untracked(
+#[derive(Clone, Copy)]
+struct UntrackedScan<'a> {
+    rules: &'a IgnoreRules,
+    show_ignored: bool,
+    scope: Option<&'a PathScope>,
+}
+
+fn scan_untracked<const SCOPED: bool>(
     root: &Dir,
     prefix: &str,
     depth: u16,
     visited: &mut usize,
     entries: &mut BTreeMap<RepoPath, (Option<Change>, Option<Change>)>,
-    rules: &IgnoreRules,
-    show_ignored: bool,
+    scan: UntrackedScan<'_>,
 ) -> io::Result<()> {
     if depth >= 256 {
         return invalid("working path exceeds depth limit");
     }
+    let included = !SCOPED
+        || scan
+            .scope
+            .is_some_and(|scope| PathScope::covers(&scope.0, prefix));
     for child in root.entries()? {
         *visited += 1;
         if *visited > MAX_PATHS {
@@ -462,12 +494,13 @@ fn scan_untracked(
         }
         let child = child?;
         let name = child.file_name();
-        let name = name.to_str().ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                "non-UTF-8 working path cannot yet be displayed",
-            )
-        })?;
+        let Some(name) = name.to_str() else {
+            if included {
+                return invalid("non-UTF-8 working path cannot yet be displayed");
+            }
+            // Literal selectors are UTF-8; this sibling cannot match.
+            continue;
+        };
         if [".git", ".ravel", ".ravel-project"]
             .iter()
             .any(|x| name.eq_ignore_ascii_case(x))
@@ -475,28 +508,34 @@ fn scan_untracked(
             continue;
         }
         let joined = join(prefix, name);
+        let selected = included
+            || scan
+                .scope
+                .is_some_and(|scope| PathScope::covers(&scope.0, &joined));
+        if !selected && !scan.scope.is_some_and(|scope| scope.may_contain(&joined)) {
+            continue;
+        }
         let path: RepoPath = joined.parse().map_err(io::Error::other)?;
         let directory = child.file_type()?.is_dir();
-        if directory {
+        if directory && selected {
             if let Some((_, work)) = entries.get_mut(&path) {
                 *work = Some(Change::TypeChanged);
             }
         }
-        if rules.matches(path.as_str(), directory) {
-            if show_ignored {
+        if scan.rules.matches(path.as_str(), directory) {
+            if selected && scan.show_ignored {
                 entries.entry(path).or_insert((None, Some(Change::Ignored)));
             }
         } else if directory {
-            scan_untracked(
+            scan_untracked::<SCOPED>(
                 &root.open_dir_nofollow(Path::new(name))?,
                 &joined,
                 depth + 1,
                 visited,
                 entries,
-                rules,
-                show_ignored,
+                scan,
             )?;
-        } else {
+        } else if selected {
             entries
                 .entry(path)
                 .or_insert((None, Some(Change::Untracked)));
