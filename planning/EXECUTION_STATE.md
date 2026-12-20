@@ -10,15 +10,16 @@ README, install/command guides and demo belong to the release phase.
 
 ## Current checkpoint
 
-- **Portable draft review:** a verified capsule reproduces selected Change
-  Set diffs offline without importing drafts or moving refs.
+- **Portable draft review:** review exact Change Set diffs offline, reuse
+  sections from a prior capsule, or materialize a plain proposed tree.
+  None of these operations imports editable drafts or moves refs.
   [Exact real fixture](subsystems/exchange/PROJECT_EXCHANGE.md#review-a-draft-offline).
 - **Release anchors:** inspect one native tag or page by exact name; create
   a branch from `tag:NAME` or `commit:FULL_ID` without switching. The
   [263-Commit workflow](subsystems/vcs/TAG_INVENTORY.md) passed deep verification.
-- **Known-good package: `68543ef`.** Full Linux: 523 passed, zero failed,
-  66 dedicated ignores. The unpacked binary verified offline draft review
-  with two independent repositories.
+- **Known-good package: `1d7b2e5`.** Full Linux: 526 passed, zero failed,
+  66 dedicated ignores. Installed proof includes exact thin draft transport
+  and 335 files materialized from three offline repositories.
   [Exact digest and checked builds](qualification/LOCAL_PACKAGE.md).
 - **Remote workspace:** verified local/S3 plain Project workspace export
   materializes selected exact pins with optional dependencies; the

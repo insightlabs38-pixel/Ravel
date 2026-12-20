@@ -1,0 +1,73 @@
+{
+  "build": {
+    "arch": "x86_64",
+    "features": [
+      "backend",
+      "s3",
+      "signing"
+    ],
+    "os": "linux",
+    "revision": "1d7b2e5006c9a4e0a71105707f1dbedbf596156ff811220ee5fc7294c6f510f4",
+    "schema": 1,
+    "version": "0.1.0"
+  },
+  "archive": {
+    "bytes": 10160366,
+    "sha256": "008a2345649e268a5556438892160f81b3587988af6b198d4c6032812fd34544"
+  },
+  "full_linux_gate": {
+    "passed": 526,
+    "failed": 0,
+    "dedicated_ignores": 66,
+    "reported_test_groups": 74,
+    "strict_lint": true,
+    "one_mib_stack": true,
+    "protected_project_workflow": true
+  },
+  "thin_review": {
+    "source_commits": 263,
+    "git_pin": "4ee6dbe422f05025a26388a8a863ba4b99e43bb7",
+    "proof": "exact_standalone_and_thin_review_roundtrip",
+    "capsule_bytes": [
+      28541676,
+      28544189,
+      38707452
+    ],
+    "native_trials": [
+      {
+        "borrowed_bytes": 28537618,
+        "delta_bytes": 6666,
+        "literal_bytes": 5155,
+        "project": "35594393-41b1-4db7-9dc7-9eb0e8683680",
+        "selection": "a7bbbf3c4fc8962510564ed6025fce8dc7ea877c77be1db3f22094d6d4dba65d",
+        "snapshot": "141ad0387f9138edfad8536af898353f72bb1cb15e5ea9ac3b5c70bb8fab64a9",
+        "target_bytes": 28544189
+      },
+      {
+        "borrowed_bytes": 18376739,
+        "delta_bytes": 20330807,
+        "literal_bytes": 20329297,
+        "project": "35594393-41b1-4db7-9dc7-9eb0e8683680",
+        "selection": "c3394264a89d383c906cc18c35eb30d413b4406b728160d0473e81b8cc375462",
+        "snapshot": "141ad0387f9138edfad8536af898353f72bb1cb15e5ea9ac3b5c70bb8fab64a9",
+        "target_bytes": 38707452
+      }
+    ]
+  },
+  "materialized": {
+    "git_pin": "b2e5797f6ebdac9998c35459681d4671c3276e8465bbc37a7386a55e833a7428",
+    "occupied_view_unchanged": true,
+    "owners_offline": true,
+    "published": false,
+    "real_commits": 242,
+    "receipt": {
+      "components": 3,
+      "content": "12e6913582d9d21720873c0553cf9ab249e67d91bb8532b980f707b63a73b53a",
+      "files": 335,
+      "project": "3665f4a7-2775-4136-8422-9502ff31bf0e",
+      "selection": "6d12b6a13eaa2936b695e747b59089519ab574bc318f36774eae3429c909ba1d",
+      "snapshot_base": "e7fc160d74fe63cffe6d34630231966fca3e05c5ff45cd1f55732b81364d25cf"
+    },
+    "same_bytes_and_executable_modes": true
+  }
+}

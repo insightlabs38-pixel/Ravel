@@ -18,6 +18,21 @@ script from that revision rather than expect an unstamped binary to qualify.
 
 ## Current private full build
 
+Exact Linux x86-64 source `1d7b2e5006c9a4e0a71105707f1dbedbf596156ff811220ee5fc7294c6f510f4`:
+10,160,366 bytes, SHA-256 `008a2345649e268a5556438892160f81b3587988af6b198d4c6032812fd34544`.
+Full qualification passed **526 tests, zero failures**, with 66 dedicated
+ignores, strict lint and a 1 MiB main-stack check. The unpacked build repeated
+the protected Project workflow and the manifest-only bisect regression.
+With its prior capsule, a 6,666-byte draft update rebuilt the exact
+28,544,189-byte full capsule. A separate fixture materialized 335 matching
+files and executable modes across three offline repositories, including
+an unchanged component. No Snapshot or Ref was published.
+[Installed receipt](OFFLINE_VIEW_INSTALLED_PROOF.json).
+[Hosted fast CI](https://github.com/insightlabs38-pixel/Ravel/actions/runs/50561254383)
+passed. This is a private package, not a release.
+
+## Previous portable draft review build
+
 Exact Linux x86-64 source `68543efdd2137736188392c9dac1025f0d6eec0a1751d9f8e2d133a022b1cd86`:
 10,139,433 bytes, SHA-256
 `07a68832a2715130e9ffcbb1c272c8fed60f8b2db833da84a99769342949d819`.
