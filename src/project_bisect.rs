@@ -14,9 +14,9 @@ use std::{
 };
 use uuid::Uuid;
 
-#[cfg(unix)]
+#[cfg(any(unix, all(windows, feature = "windows-host")))]
 mod composition;
-#[cfg(unix)]
+#[cfg(any(unix, all(windows, feature = "windows-host")))]
 pub use composition::{CompositionExperiment, CompositionReport};
 
 pub use crate::project_manifest_delta::{
@@ -30,6 +30,8 @@ pub struct BisectReport {
     pub pipeline: String,
     pub config: String,
     pub provider: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub evidence_scope: Option<&'static str>,
     pub snapshots: usize,
     pub latest_good: Option<String>,
     pub earliest_bad: Option<String>,
@@ -96,7 +98,8 @@ impl Project {
         let range = &frozen.snapshots;
         // Continue to check actual Run evidence when it is used. Only the
         // immutable Snapshot ancestry/manifest proof is frozen for this search.
-        let evidence = read_evidence(&self.info().root.join(METADATA), task, ids, |run| {
+        let scope = EvidenceScope::project();
+        let evidence = read_evidence(&self.info().root.join(METADATA), task, ids, scope, |run| {
             let at = *frozen.positions.get(&run.history).ok_or_else(|| {
                 io::Error::other("bisect Run is outside the exact selected ancestry")
             })?;
@@ -148,6 +151,7 @@ impl Project {
             pipeline,
             config,
             provider: if docker { "docker" } else { "trusted_host" },
+            evidence_scope: scope.label(),
             snapshots: range.len(),
             latest_good: latest_good.map(|i| range[i].id.to_string()),
             earliest_bad: earliest_bad.map(|i| range[i].id.to_string()),
@@ -233,6 +237,17 @@ pub enum BisectProvider {
 
 #[cfg(any(unix, all(windows, feature = "windows-host")))]
 impl BisectProvider {
+    #[cfg(windows)]
+    fn require_windows_host(self) -> io::Result<()> {
+        if self != Self::TrustedHost {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "Windows history probes support only the native trusted-host provider",
+            ));
+        }
+        Ok(())
+    }
+
     fn name(self) -> &'static str {
         match self {
             Self::TrustedHost => "trusted_host",
@@ -241,7 +256,7 @@ impl BisectProvider {
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, all(windows, feature = "windows-host")))]
 pub struct BisectProbeSpec<'a> {
     pub component: &'a str,
     pub path: &'a crate::path::RepoPath,
@@ -257,7 +272,7 @@ pub struct BisectProbes<R = BisectReport> {
     pub stop: &'static str,
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, all(windows, feature = "windows-host")))]
 impl Project {
     /// Probe published history only, after checked endpoint evidence and explicit
     /// provider authorization. A caller resumes with the returned Run IDs.
@@ -269,6 +284,8 @@ impl Project {
         prior: &[Uuid],
         spec: BisectProbeSpec<'_>,
     ) -> io::Result<BisectProbes> {
+        #[cfg(windows)]
+        spec.provider.require_windows_host()?;
         if !(1..=12).contains(&spec.budget)
             || prior.len().saturating_add(usize::from(spec.budget)) > 256
         {
@@ -302,6 +319,7 @@ impl Project {
             let run = match run_exact_probe(
                 &metadata,
                 spec.provider,
+                EvidenceScope::project(),
                 (&report.pipeline, &report.config),
                 self.pipeline_plan(&exact, spec.component, spec.path),
                 |destination| self.materialize_snapshot(&exact, destination).map(|_| ()),
@@ -331,6 +349,7 @@ enum Probe {
 fn run_exact_probe(
     metadata: &std::path::Path,
     provider: BisectProvider,
+    _scope: EvidenceScope,
     (pipeline, config): (&str, &str),
     plan: io::Result<crate::pipeline::PipelinePlan>,
     materialize: impl FnOnce(&std::path::Path) -> io::Result<()>,
@@ -357,7 +376,10 @@ fn run_exact_probe(
         store.run_trusted_host(&plan, materialize)?
     };
     #[cfg(all(windows, feature = "windows-host"))]
-    let run = store.run_windows_trusted(&plan, None, materialize)?;
+    let run = match _scope {
+        EvidenceScope::Full => store.run_windows_trusted(&plan, None, materialize)?,
+        EvidenceScope::WindowsProject => store.run_windows_project_probe(&plan, materialize)?,
+    };
     Ok(Probe::Run(run.id))
 }
 
@@ -490,6 +512,7 @@ impl crate::repository::Repository {
             let run = match run_exact_probe(
                 &metadata,
                 spec.provider,
+                EvidenceScope::Full,
                 (&report.pipeline, &report.config),
                 self.pipeline_plan(&exact, spec.path),
                 |destination| self.materialize(&exact, destination).map(|_| ()),
@@ -534,7 +557,7 @@ fn repo_evidence(
         .enumerate()
         .map(|(i, (id, _))| (id.as_str(), i))
         .collect();
-    let evidence = read_evidence(metadata, task, ids, |run| {
+    let evidence = read_evidence(metadata, task, ids, EvidenceScope::Full, |run| {
         let at = *known
             .get(run.history.as_str())
             .ok_or_else(|| io::Error::other("bisect Run is outside the exact first-parent path"))?;
@@ -572,6 +595,85 @@ fn repo_evidence(
     })
 }
 
+#[derive(Clone, Copy)]
+enum EvidenceScope {
+    Full,
+    #[cfg(all(windows, feature = "windows-host"))]
+    WindowsProject,
+}
+
+impl EvidenceScope {
+    fn project() -> Self {
+        #[cfg(all(windows, feature = "windows-host"))]
+        return Self::WindowsProject;
+        #[cfg(not(all(windows, feature = "windows-host")))]
+        Self::Full
+    }
+
+    fn label(self) -> Option<&'static str> {
+        match self {
+            Self::Full => None,
+            #[cfg(all(windows, feature = "windows-host"))]
+            Self::WindowsProject => Some("windows_project_development"),
+        }
+    }
+
+    fn covers(self, run: &crate::run_store::RunReceipt, _docker: bool) -> bool {
+        match self {
+            Self::Full => run.full_coverage,
+            #[cfg(all(windows, feature = "windows-host"))]
+            Self::WindowsProject => checked_windows_project_observation(run, _docker),
+        }
+    }
+}
+
+#[cfg(any(test, all(windows, feature = "windows-host")))]
+fn checked_windows_project_observation(run: &crate::run_store::RunReceipt, docker: bool) -> bool {
+    !docker
+        && !run.full_coverage
+        && run.impact.as_ref().is_some_and(|impact| {
+            impact.as_object().is_some_and(|table| {
+                table.len() == 1
+                    && table
+                        .get("windows_project_snapshot")
+                        .and_then(serde_json::Value::as_str)
+                        == Some(run.history.as_str())
+            })
+        })
+}
+
+#[cfg(test)]
+#[test]
+fn windows_project_labels_require_exact_development_scope_without_authority() {
+    let history = ObjectId([7; 32]).to_string();
+    let mut receipt = crate::run_store::RunReceipt {
+        id: Uuid::new_v4(),
+        history: history.clone(),
+        content: ObjectId([9; 32]).to_string(),
+        pipeline: ObjectId([1; 32]).to_string(),
+        config: ObjectId([2; 32]).to_string(),
+        state: "succeeded".into(),
+        full_coverage: false,
+        cache_of: None,
+        retry_of: None,
+        impact: Some(serde_json::json!({"windows_project_snapshot": history})),
+        projected_inputs: None,
+        task_replays: vec![],
+        attempts: vec![],
+    };
+    assert!(checked_windows_project_observation(&receipt, false));
+    assert!(!checked_windows_project_observation(&receipt, true));
+    assert!(!EvidenceScope::Full.covers(&receipt, false));
+    receipt.full_coverage = true;
+    assert!(!checked_windows_project_observation(&receipt, false));
+    receipt.full_coverage = false;
+    receipt.impact.as_mut().unwrap()["windows_project_snapshot"] = serde_json::json!("other");
+    assert!(!checked_windows_project_observation(&receipt, false));
+    receipt.impact =
+        Some(serde_json::json!({"windows_project_snapshot": receipt.history, "focused": true}));
+    assert!(!checked_windows_project_observation(&receipt, false));
+}
+
 struct Evidence {
     pipeline: String,
     config: String,
@@ -583,6 +685,7 @@ fn read_evidence(
     metadata: &std::path::Path,
     task: &str,
     ids: &[Uuid],
+    scope: EvidenceScope,
     position: impl Fn(&crate::run_store::RunReceipt) -> io::Result<usize>,
 ) -> io::Result<Evidence> {
     let store = RunStore::open_read_only(metadata)?;
@@ -611,7 +714,11 @@ fn read_evidence(
             failed: Vec::new(),
             inconclusive: Vec::new(),
         });
-        classify(&run, task, id, docker, observation);
+        if scope.covers(&run, docker) {
+            classify_fresh(&run, task, id, docker, observation);
+        } else {
+            observation.inconclusive.push(id);
+        }
     }
     let (pipeline, config) = identity.ok_or_else(|| io::Error::other("missing bisect pipeline"))?;
     Ok(Evidence {
@@ -620,20 +727,6 @@ fn read_evidence(
         docker,
         ordered,
     })
-}
-
-fn classify(
-    run: &crate::run_store::RunReceipt,
-    task: &str,
-    id: Uuid,
-    docker: bool,
-    observation: &mut BisectObservation,
-) {
-    if !run.full_coverage {
-        observation.inconclusive.push(id);
-    } else {
-        classify_fresh(run, task, id, docker, observation);
-    }
 }
 
 fn classify_fresh(

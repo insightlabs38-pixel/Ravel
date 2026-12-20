@@ -265,6 +265,204 @@ fn windows_historical_probe_uses_exact_checkout_and_ignores_worker_launch_failur
 }
 
 #[test]
+fn windows_project_probes_and_compositions_are_exact_and_non_authoritative() {
+    use ravel::{
+        project::{ComponentSpec, Project},
+        run_store::RunStore,
+    };
+    use std::collections::BTreeMap;
+    let temp = tempfile::tempdir().unwrap();
+    let exe = fixture(temp.path());
+    let project_path = temp.path().join("project");
+    fs::create_dir(&project_path).unwrap();
+    let project = Project::initialize(&project_path, "windows-composition").unwrap();
+    let main = "main".parse().unwrap();
+    let member = |name: &str| {
+        let at = temp.path().join(name);
+        fs::create_dir(&at).unwrap();
+        let repo = Repository::initialize(&at).unwrap();
+        project
+            .add_component(
+                &repo,
+                ComponentSpec {
+                    name: name.into(),
+                    mount: name.into(),
+                    role: "source".into(),
+                    requires: vec![],
+                },
+            )
+            .unwrap();
+        (repo, at)
+    };
+    let (app, app_at) = member("app");
+    let (lib, lib_at) = member("lib");
+    let set = |repo: &Repository, at: &Path, bytes: &[u8]| {
+        fs::write(at.join("pin.txt"), bytes).unwrap();
+        repo.stage_files(vec!["pin.txt".parse().unwrap()]).unwrap();
+        repo.commit_staged(
+            &main,
+            Identity {
+                name: b"Fixture".to_vec(),
+                email: b"fixture@example.test".to_vec(),
+                seconds: 1,
+                offset_minutes: 0,
+            },
+            bytes.to_vec(),
+        )
+        .unwrap()
+    };
+    set(&app, &app_at, b"0");
+    set(&lib, &lib_at, b"0");
+    write_plan(
+        &app,
+        &app_at,
+        &format!(
+            "schema=1\nname='composition'\n[[tasks]]\nname='gate'\nargv=[{exe},'project-history-gate']\n"
+        ),
+    );
+    let reselect = BTreeMap::from([
+        ("app".to_string(), ravel::selector::Revision::Current),
+        ("lib".to_string(), ravel::selector::Revision::Current),
+    ]);
+    let snapshot = |base| {
+        let pending = project.prepare_snapshot(&main, base, &reselect).unwrap();
+        project.resume_snapshot(pending.operation).unwrap().id
+    };
+    let good = snapshot(None);
+    set(&app, &app_at, b"1");
+    let middle = snapshot(Some(good));
+    set(&lib, &lib_at, b"1");
+    let bad = snapshot(Some(middle));
+    fs::write(app_at.join("pin.txt"), b"dirty app").unwrap();
+    fs::write(lib_at.join("pin.txt"), b"dirty lib").unwrap();
+
+    let invoke = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_ravel"))
+            .arg("--at")
+            .arg(&project_path)
+            .arg("--json")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let run = |id: ravel::object::ObjectId, pass| {
+        let output = invoke(&[
+            "pipeline",
+            "run",
+            "pipeline.toml",
+            "--trusted-host",
+            "--snapshot",
+            &id.to_string(),
+            "--component",
+            "app",
+        ]);
+        assert_eq!(
+            output.status.success(),
+            pass,
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let body: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let run = &body["run"];
+        assert_eq!(run["full_coverage"], false);
+        assert_eq!(run["impact"]["windows_project_snapshot"], id.to_string());
+        run["id"].as_str().unwrap().to_owned()
+    };
+    let passed = run(good, true);
+    let failed = run(bad, false);
+    let scope = [
+        "--good",
+        &good.to_string(),
+        "--bad",
+        &bad.to_string(),
+        "--task",
+        "gate",
+        "--run",
+        &passed,
+        "--run",
+        &failed,
+        "--pipeline",
+        "pipeline.toml",
+        "--component",
+        "app",
+    ];
+    let mut bisect = vec![
+        "project",
+        "bisect",
+        "--probe",
+        "trusted-host",
+        "--probe-budget",
+        "1",
+    ];
+    bisect.extend(scope);
+    let result = invoke(&bisect);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let parsed: Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(
+        parsed["bisect"]["evidence_scope"],
+        "windows_project_development"
+    );
+    assert_eq!(parsed["bisect"]["latest_good"], middle.to_string());
+    assert_eq!(parsed["bisect"]["earliest_bad"], bad.to_string());
+    let mid = parsed["probes"]["runs"][0]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let main_store = RunStore::open_read_only(&project_path.join(".ravel-project")).unwrap();
+    assert!(!main_store.receipt(mid).unwrap().full_coverage);
+
+    let ledger = temp.path().join("experimental-ledger");
+    let mut compose = vec![
+        "project",
+        "bisect-composition",
+        "--provider",
+        "trusted-host",
+        "--repeats",
+        "1",
+        "--budget",
+        "2",
+        "--into",
+        ledger.to_str().unwrap(),
+    ];
+    compose.extend(scope);
+    let result = invoke(&compose);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let parsed: Value = serde_json::from_slice(&result.stdout).unwrap();
+    let report = &parsed["composition"];
+    assert_eq!(report["fully_observed"], true);
+    let minima = report["minimal_observed_failures"].as_array().unwrap();
+    assert_eq!(minima.len(), 1);
+    let mut contributing: Vec<_> = minima[0]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|name| name.as_str().unwrap())
+        .collect();
+    contributing.sort_unstable();
+    assert_eq!(contributing, ["app", "lib"]);
+    let sandbox = RunStore::open_read_only(&ledger).unwrap();
+    let runs = sandbox.recent(8).unwrap();
+    assert_eq!(runs.len(), 2);
+    for run in runs {
+        assert!(!run.full_coverage);
+        assert_eq!(run.impact.unwrap()["composition_experiment"], run.history);
+        assert!(main_store.receipt(run.id).is_err());
+    }
+    assert_eq!(project.snapshot_ref(&main).unwrap(), Some(bad));
+    assert_eq!(fs::read(app_at.join("pin.txt")).unwrap(), b"dirty app");
+    assert_eq!(fs::read(lib_at.join("pin.txt")).unwrap(), b"dirty lib");
+}
+
+#[test]
 fn windows_project_run_checks_exact_two_component_snapshot_without_release_authority() {
     use ravel::{
         project::{ComponentSpec, Project},

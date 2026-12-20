@@ -20,6 +20,12 @@ fn main() -> io::Result<()> {
             bytes.extend(fs::read("lib/text")?);
             fs::write("index.html", bytes)
         }
+        Some("project-history-gate") => {
+            if fs::read("app/pin.txt")? == b"1" && fs::read("lib/pin.txt")? == b"1" {
+                std::process::exit(7);
+            }
+            Ok(())
+        }
         Some("historical-gate") => {
             if fs::read("indicator.txt")?.starts_with(b"allow") {
                 Ok(())

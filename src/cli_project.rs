@@ -55,7 +55,7 @@ pub(super) struct ProjectBisectArgs {
     probe_budget: Option<u8>,
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, all(windows, feature = "windows-host")))]
 #[derive(clap::Args)]
 pub(super) struct ProjectBisectCompositionArgs {
     #[arg(long)]
@@ -232,7 +232,7 @@ pub(super) enum ProjectCommand {
     /// Find a Project regression boundary from exact Runs; execute probes only on explicit request.
     Bisect(ProjectBisectArgs),
     /// Test controlled combinations of published component pins in an independent ledger.
-    #[cfg(unix)]
+    #[cfg(any(unix, all(windows, feature = "windows-host")))]
     BisectComposition(ProjectBisectCompositionArgs),
     /// Follow exact artifact content backwards through recorded Project evidence.
     ArtifactLineage {
@@ -735,7 +735,7 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
         | ProjectCommand::ExportReleaseOutputs(ProjectExportReleaseOutputsArgs { .. })
         | ProjectCommand::PreviewReleaseArchive(ProjectPreviewReleaseArchiveArgs { .. })
         | ProjectCommand::ArtifactLineage { .. } => Err(invalid("expected an existing Project")),
-        #[cfg(unix)]
+        #[cfg(any(unix, all(windows, feature = "windows-host")))]
         ProjectCommand::BisectComposition(ProjectBisectCompositionArgs {
             good,
             bad,
@@ -860,7 +860,7 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
             probe_budget,
         }) => {
             let (report, fresh) = if let Some(provider) = probe {
-                #[cfg(unix)]
+                #[cfg(any(unix, all(windows, feature = "windows-host")))]
                 {
                     use ravel::project_bisect::BisectProbeSpec;
                     let result = project.bisect_probe(
@@ -881,7 +881,7 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
                     )?;
                     (result.report, Some((result.runs, result.stop)))
                 }
-                #[cfg(not(unix))]
+                #[cfg(not(any(unix, all(windows, feature = "windows-host"))))]
                 {
                     let _ = (provider, pipeline, component, probe_budget);
                     return Err(io::Error::new(

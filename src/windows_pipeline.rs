@@ -128,6 +128,27 @@ impl RunStore {
         )
     }
 
+    pub(crate) fn run_windows_project_probe(
+        &self,
+        plan: &PipelinePlan,
+        materialize: impl FnOnce(&Path) -> io::Result<()>,
+    ) -> io::Result<RunReceipt> {
+        self.run_windows_scoped(
+            plan,
+            RunScope::WindowsProjectSnapshot(plan.history),
+            None,
+            materialize,
+        )
+    }
+
+    pub(crate) fn run_composition(
+        &self,
+        plan: &PipelinePlan,
+        materialize: impl FnOnce(&Path) -> io::Result<()>,
+    ) -> io::Result<RunReceipt> {
+        self.run_windows_scoped(plan, RunScope::Composition(plan.history), None, materialize)
+    }
+
     pub(crate) fn run_proposal_preview(
         &self,
         plan: &PipelinePlan,

@@ -212,3 +212,15 @@ checkout; it does not switch the author's branch. Docker and protected
 Project probes are not enabled by this path. A Windows helper start or
 observation failure is inconclusive, as are older Windows failure receipts
 that did not distinguish this from an observed task exit.
+
+### Native Windows Project diagnostics
+
+With `windows-host`, Windows can also run Project history probes and
+controlled pin combinations using explicit `trusted-host` authorization.
+Anchors must be exact Windows development Runs of the same pinned
+pipeline and configuration. Each new historical probe keeps that
+development-only scope; composition probes remain isolated in their
+independent experiment ledger. Neither is sufficient for protected
+publication or release approval. Host start failures, cached results,
+older ambiguous failures and incompatible providers do not establish an
+observed bad bound. Docker stays outside the Windows probe path.

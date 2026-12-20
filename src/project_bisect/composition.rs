@@ -1,8 +1,8 @@
 //! Controlled interventions between two exact observed Project compositions.
 mod ledger;
 use super::{
-    BisectObservation, BisectProvider, check_project_evidence, classify_fresh, invalid,
-    read_evidence,
+    BisectObservation, BisectProvider, EvidenceScope, check_project_evidence, classify_fresh,
+    invalid, read_evidence,
 };
 use crate::{
     io::publish_new,
@@ -105,6 +105,8 @@ impl Project {
         adaptive: bool,
         resume: bool,
     ) -> io::Result<CompositionReport> {
+        #[cfg(windows)]
+        spec.provider.require_windows_host()?;
         check_project_evidence(spec.task, spec.anchors)?;
         if spec.budget == 0 || (!adaptive && spec.budget > 32) || !(1..=2).contains(&spec.repeats) {
             return invalid(
@@ -128,6 +130,7 @@ impl Project {
             &self.info().root.join(METADATA),
             spec.task,
             spec.anchors,
+            EvidenceScope::project(),
             |run| {
                 if run.history == good_key && run.content == good.content.to_string() {
                     Ok(0)
