@@ -33,6 +33,8 @@ use uuid::Uuid;
 pub use crate::pack_catalog::PackedInventory;
 #[cfg(unix)]
 pub use crate::pack_catalog::quarantine::{PackQuarantine, PackQuarantineRelease};
+#[cfg(unix)]
+pub use crate::pack_catalog::unseen::UnseenPackRelease;
 mod checkpoint;
 #[cfg(unix)]
 mod loose_compaction;
@@ -419,6 +421,71 @@ impl SharedPool {
             expected_pool,
             pack,
             expect_plan,
+        )
+    }
+
+    /// Retire a wholly unretained, non-overlapping pack only against
+    /// an independent verified backup. Nothing chooses candidate packs.
+    #[cfg(unix)]
+    pub fn release_unseen_pack(
+        path: &Path,
+        expected_pool: Uuid,
+        expected_roots: ObjectId,
+        pack: ObjectId,
+        backup: &Path,
+        expect_plan: Option<ObjectId>,
+    ) -> io::Result<UnseenPackRelease> {
+        let lease = maintenance::exclusive(path, expected_pool)?;
+        let pool = Self::open_with_lease(path, Some(lease.clone()))?;
+        if pool.id != expected_pool || !pool.is_maintenance_owner() {
+            return Err(invalid("guarded pool changed before packed release"));
+        }
+        let root = Dir::open_ambient_dir(&pool.root, ambient_authority())?;
+        if !lease.covers_directory(&root)? {
+            return Err(invalid("guarded pool moved before packed release"));
+        }
+        let physical = same_file::Handle::from_file(root.try_clone()?.into_std_file())?;
+        let backup = loose_quarantine::independent_path(&pool, backup)?;
+        let verify_roots = |ids: &[ObjectId]| {
+            if !lease.covers(&pool.root)? {
+                return Err(invalid("guarded pool moved during packed release"));
+            }
+            let frozen = pool.capture_frozen_roots(true, &physical, || {})?;
+            if frozen.root_set != expected_roots {
+                return Err(invalid(
+                    "packed release did not observe the expected guarded root set",
+                ));
+            }
+            let storage = pool.objects()?;
+            if storage.open_identity()? != physical {
+                return Err(invalid(
+                    "guarded object pool no longer matches its captured identity",
+                ));
+            }
+            crate::verify::walk_in_pool(
+                &storage,
+                frozen.roots,
+                |_, id| {
+                    if ids.binary_search(&id).is_ok() {
+                        return Err(invalid("selected pack contains an enrolled retained Blob"));
+                    }
+                    Ok(())
+                },
+                |id| storage.verify_blob(id),
+            )
+            .map(|_| ())
+        };
+        crate::pack_catalog::unseen::release(
+            &root,
+            &pool.root,
+            crate::pack_catalog::unseen::Selection {
+                owner: expected_pool,
+                roots: expected_roots,
+                pack,
+                expected: expect_plan,
+            },
+            &backup,
+            verify_roots,
         )
     }
 

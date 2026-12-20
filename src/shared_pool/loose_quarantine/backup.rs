@@ -40,7 +40,10 @@ pub struct LooseQuarantineRelease {
     pub released: bool,
 }
 
-fn independent_path(pool: &SharedPool, path: &Path) -> io::Result<PathBuf> {
+pub(in crate::shared_pool) fn independent_path(
+    pool: &SharedPool,
+    path: &Path,
+) -> io::Result<PathBuf> {
     let name = path
         .file_name()
         .ok_or_else(|| invalid("backup needs an explicit file name"))?;

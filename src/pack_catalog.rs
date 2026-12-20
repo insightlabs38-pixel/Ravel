@@ -18,6 +18,8 @@ use std::{
 pub(crate) mod quarantine;
 mod relayout;
 pub(crate) mod staging;
+#[cfg(unix)]
+pub(crate) mod unseen;
 pub use relayout::{PackRelayout, PackRelayoutLimits, PackRelayoutPreview};
 pub(crate) use relayout::{preview as preview_repack, relocate};
 pub use staging::StagedPacks;

@@ -3,6 +3,7 @@
 mod backup;
 use super::{SharedPool, invalid, maintenance};
 use crate::{object::ObjectId, pool::verify_blob_bytes};
+pub(super) use backup::independent_path;
 pub use backup::{LooseQuarantineBackup, LooseQuarantineRelease};
 use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
 use cap_std::{

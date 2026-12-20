@@ -3,7 +3,8 @@
 # RAVEL_TEST_QUARANTINE=1 also checks safe quarantine of a superseded pack.
 # RAVEL_TEST_RELEASE_QUARANTINE=1 additionally tests reclaiming the archive name.
 # RAVEL_TEST_QUARANTINE_UNSEEN=1 qualifies reversible quarantine of an unstaged Blob.
-# RAVEL_TEST_RELEASE_UNSEEN=1 qualifies release against an independently retained pack.
+# RAVEL_TEST_RELEASE_UNSEEN=1 qualifies release of loose archives against retained packs.
+# RAVEL_TEST_RELEASE_UNSEEN_PACK=1 qualifies retiring an independently backed packed-only cohort.
 set -euo pipefail
 if [[ "$#" != 8 ]]; then
     echo 'Usage: guarded-loose-compaction-holdout.sh NEW_RAVEL OLD_RAVEL SCRATCH RAVEL_GIT OLD_PIN NEW_PIN QOI_GIT QOI_PIN' >&2
@@ -130,6 +131,48 @@ compact() {
     run . pool compact-loose "$root/bank" --expect-pool "$pool" --expect-root-set "$roots" --expect-pack "$pack" "${flags[@]}" --apply >"$out"
     test "$(jq -er .loose_compaction.removed_loose_files "$out")" -eq "$#"
 }
+printf '%s\n' null >"$root/release-unseen-pack.json"
+if [[ "${RAVEL_TEST_RELEASE_UNSEEN_PACK:-0}" == 1 ]]; then
+    mkdir "$root/companion/projection" "$root/packed-donor-check"
+    git -C "$source" archive "$newer" src | tar -x -C "$root/companion/projection"
+    mapfile -d '' -t projection < <(cd "$root/companion" && find projection -type f -print0)
+    for path in "${projection[@]}"; do
+        printf '\nDistinct packed-only candidate path: %s\n' "$path" >>"$root/companion/$path"
+    done
+    run companion add --recursive projection >"$root/projection-stage"
+    mapfile -t projected < <(jq -r '.staged[].object' "$root/projection-stage" | sort -u)
+    test "${#projected[@]}" -gt 100
+    dead_pack=$(attach "$root/discarded-independent.pack" "${projected[@]}")
+    request=(pool release-unseen-pack "$root/bank" --expect-pool "$pool"
+             --expect-root-set "$roots" --pack "$dead_pack" --backup "$root/discarded-independent.pack")
+    staged_roots=$(run . pool audit "$root/bank" --deep --freeze-roots | jq -er .audit.frozen_root_capture.root_set)
+    pinned_staged=(pool release-unseen-pack "$root/bank" --expect-pool "$pool"
+                    --expect-root-set "$staged_roots" --pack "$dead_pack" --backup "$root/discarded-independent.pack")
+    if run . "${pinned_staged[@]}" >"$root/packed-staged-refusal" 2>&1; then
+        echo 'Packed release must not admit an enrolled staged Blob.' >&2
+        exit 1
+    fi
+    grep -q 'retained Blob' "$root/packed-staged-refusal"
+    run companion unstage "${projection[@]}" >/dev/null
+    rm -rf -- "$root/companion/projection"
+    compact "$dead_pack" "$root/packed-only-cohort" "${projected[@]}"
+    pack_path="$root/bank/packs/$dead_pack.pack"
+    test "$(stat -c %h "$pack_path")" -eq 1
+    physical=$(( $(stat -c %b "$pack_path") * 512 ))
+    plan=$(run . "${request[@]}" | jq -er .unseen_pack_release.plan)
+    test -f "$pack_path"
+    run . "${request[@]}" --expect-plan "$plan" >"$root/release-pack-raw.json"
+    test ! -e "$pack_path"
+    run packed-donor-check init >/dev/null
+    recovered=$(run packed-donor-check pack attach "$root/discarded-independent.pack")
+    test "$(jq -er .attachment.pack <<<"$recovered")" = "$dead_pack"
+    test "$(jq -er .attachment.entries <<<"$recovered")" -eq "${#projected[@]}"
+    "$previous" --at "$root/companion" verify --deep >/dev/null
+    run project project doctor --deep "$snapshot" >/dev/null
+    jq -n --argjson allocated "$physical" --slurpfile receipt "$root/release-pack-raw.json" \
+      '{local_allocated_bytes_released:$allocated,independent_receiver_verified:true,staged_refused:true,
+        previous_reader_verified:true,release:$receipt[0].unseen_pack_release}' >"$root/release-unseen-pack.json"
+fi
 printf '%s\n' null >"$root/quarantine.json"
 printf '%s\n' null >"$root/release.json"
 if [[ "${RAVEL_TEST_RELEASE_QUARANTINE:-0}" == 1 && "${RAVEL_TEST_QUARANTINE:-0}" != 1 ]]; then
@@ -205,7 +248,7 @@ run offline project verify-bundle "$root/recovery.rav" --scratch "$root/offline"
 jq -ecn --arg older "$older" --arg newer "$newer" --arg qoi "$qoi_pin" \
   --arg early "$early" --arg late "$late" --arg companion "$video" --arg snapshot "$snapshot" \
   --argjson before "$alloc_before" --argjson after "$alloc_after" --argjson reattached "$reattached" --slurpfile apply "$root/apply" --slurpfile quarantine "$root/quarantine.json" --slurpfile release "$root/release.json" \
-  --argjson archive_blocks "$archive_blocks" --slurpfile unseen "$root/unseen.json" --slurpfile released_unseen "$root/release-unseen.json" '
+  --argjson archive_blocks "$archive_blocks" --slurpfile unseen "$root/unseen.json" --slurpfile released_unseen "$root/release-unseen.json" --slurpfile released_pack "$root/release-unseen-pack.json" '
   {git_sources:{engine_old:$older,engine_new:$newer,qoi:$qoi}, native_pins:[$early,$late,$companion],
    loose_namespace_allocated_bytes:{before:$before,after:$after},
    compaction:$apply[0].loose_compaction,
@@ -216,4 +259,5 @@ jq -ecn --arg older "$older" --arg newer "$newer" --arg qoi "$qoi_pin" \
       {quarantine_release:$release[0].pack_quarantine_release,
        removed_last_archive_name_allocated_bytes:$archive_blocks} end)
    + (if $unseen[0] == null then {} else {reversible_unseen_quarantine:$unseen[0]} end)
-   + (if $released_unseen[0] == null then {} else {released_with_independent_backup:$released_unseen[0]} end)'
+   + (if $released_unseen[0] == null then {} else {released_with_independent_backup:$released_unseen[0]} end)
+   + (if $released_pack[0] == null then {} else {released_unseen_pack:$released_pack[0]} end)'

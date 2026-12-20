@@ -563,3 +563,31 @@ bytes), retaining an independent 1,273,856-byte pack. Both owners and
 the offline Snapshot verified; three process cuts covered durable release.
 [Receipt](../../research/storage/GUARDED_UNSEEN_LOOSE_BACKUP_RAVEL_QOI.json).
 Reproduce with `RAVEL_TEST_RELEASE_UNSEEN=1`.
+
+### Release a wholly unretained packed cohort
+
+On Unix, copy the exact named `BANK/packs/PACK.pack` to an independent
+backup outside the bank and every enrolled worktree. A hard link to the
+live pack isn't sufficient. Then preview `ravel pool release-unseen-pack
+BANK --expect-pool UUID --expect-root-set ROOTS --pack PACK
+--backup BACKUP`. Apply only with the exact returned `--expect-plan`.
+
+The lease fences compatible owners. Both the active and old-reader routes
+must resolve to the selected pack, no other registered pack may contain
+its records, and neither the before nor the after deep root proof may
+find any selected Blob. The complete external pack is verified before
+catalog publication and must retain the same file identity and version
+through local unlink. SQLite commits the route retirement and recovery
+intent together, before unlinking the exact old packed name. A
+reappearing pack is not removed by its previous release plan. Reattach
+the external pack to recover its contents; the operation never deletes
+that backup. This does not compact mixed packs or authorize Runtime GC.
+
+The [Ravel + QOI holdout](../../research/storage/GUARDED_UNSEEN_PACK_RAVEL_QOI.json)
+retired a 201-record pack (1,273,856 allocated bytes in the pool) after
+refusing the same pack while an owner still had those records staged.
+The independent backup retained its own copy; a second receiver verified
+all 201 records, the previous reader still verified retained roots, and
+the Project restored offline. Four process interruption sites, a
+duplicate pack, and an unrelated catalog route are covered by native tests. Reproduce with
+`RAVEL_TEST_RELEASE_UNSEEN_PACK=1`.

@@ -77,6 +77,22 @@ pub(super) enum PoolCommand {
         #[arg(long)]
         expect_plan: Option<ravel::object::ObjectId>,
     },
+    /// Retire one wholly unretained pack against an independent backup (Unix).
+    #[cfg(unix)]
+    ReleaseUnseenPack {
+        path: PathBuf,
+        #[arg(long)]
+        expect_pool: uuid::Uuid,
+        #[arg(long)]
+        expect_root_set: ravel::object::ObjectId,
+        #[arg(long)]
+        pack: ravel::object::ObjectId,
+        #[arg(long)]
+        backup: PathBuf,
+        /// Authorize this exact release; omit to preview without changing storage.
+        #[arg(long)]
+        expect_plan: Option<ravel::object::ObjectId>,
+    },
     /// Reversibly quarantine exact loose Blobs absent from every guarded root (Unix).
     #[cfg(unix)]
     QuarantineLoose {
@@ -358,6 +374,47 @@ pub(super) fn run(cli: &crate::Cli, command: &PoolCommand) -> io::Result<()> {
                 out,
                 "Exact backup {}: {} local names removed, {} still archived.",
                 receipt.backup, receipt.removed_names, receipt.archived_names
+            )
+        };
+    }
+
+    #[cfg(unix)]
+    if let PoolCommand::ReleaseUnseenPack {
+        path,
+        expect_pool,
+        expect_root_set,
+        pack,
+        backup,
+        expect_plan,
+    } = command
+    {
+        let receipt = SharedPool::release_unseen_pack(
+            path,
+            *expect_pool,
+            *expect_root_set,
+            *pack,
+            backup,
+            *expect_plan,
+        )?;
+        let mut out = io::stdout().lock();
+        return if cli.json {
+            writeln!(
+                out,
+                "{}",
+                serde_json::json!({"schema": 1, "unseen_pack_release": receipt})
+            )
+        } else {
+            writeln!(
+                out,
+                "{} pack {} ({} bytes), plan {}.",
+                if receipt.released {
+                    "Released"
+                } else {
+                    "Preview"
+                },
+                receipt.pack,
+                receipt.bytes,
+                receipt.plan
             )
         };
     }
@@ -826,6 +883,7 @@ pub(super) fn run(cli: &crate::Cli, command: &PoolCommand) -> io::Result<()> {
         PoolCommand::CompactLoose { .. }
         | PoolCommand::QuarantinePack { .. }
         | PoolCommand::ReleaseQuarantine { .. }
+        | PoolCommand::ReleaseUnseenPack { .. }
         | PoolCommand::QuarantineLoose { .. }
         | PoolCommand::RestoreLooseQuarantine { .. }
         | PoolCommand::ExportLooseQuarantine { .. }

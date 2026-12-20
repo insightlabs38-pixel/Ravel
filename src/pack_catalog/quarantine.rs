@@ -110,7 +110,7 @@ fn fresh_plan(
     }))
 }
 
-fn checked_open(dir: &Dir, pack: SurveyPack) -> io::Result<BlobPack> {
+pub(super) fn checked_input(dir: &Dir, pack: SurveyPack) -> io::Result<std::fs::File> {
     let mut options = OpenOptions::new();
     options.read(true).follow(FollowSymlinks::No);
     options.custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32);
@@ -119,7 +119,11 @@ fn checked_open(dir: &Dir, pack: SurveyPack) -> io::Result<BlobPack> {
     if !meta.is_file() || meta.len() != pack.bytes {
         return invalid("quarantine pack does not match its committed physical length");
     }
-    let answer = BlobPack::open_inventory(input.into_std())?;
+    Ok(input.into_std())
+}
+
+pub(super) fn checked_open(dir: &Dir, pack: SurveyPack) -> io::Result<BlobPack> {
+    let answer = BlobPack::open_inventory(checked_input(dir, pack)?)?;
     if answer.len() != pack.count {
         return invalid("quarantine pack does not match its committed record count");
     }

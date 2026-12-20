@@ -1,0 +1,49 @@
+{
+    "git_sources": {
+        "engine_old": "85a3066977ec224b52875b67d8b657814a92214fb35cd9ba56fb38e2a2f0ffe3",
+        "engine_new": "9783725750e4cd01ec65b090b9398d1b580dcafb152cf6fec1b7183ba699beb3",
+        "qoi": "ffb2d2cb74a1de60819b21b939f7209aa53e91c1"
+    },
+    "native_pins": [
+        "534662cccaed53fbdd157fc904dfb12d806883b68f5c49924954d6406c98acc5",
+        "cdde37cb86dc23b12b01450fe3b7ecc4c47565a741b0da3da5ad23b31075abb1",
+        "0bb80e00a0726777ea1d82477b7fabc56be436e9c178d103399faaf62b7156a3"
+    ],
+    "loose_namespace_allocated_bytes": {
+        "before": 6815744,
+        "after": 1073152
+    },
+    "compaction": {
+        "already_packed": 0,
+        "applied": true,
+        "pack": "1d833fd038d3290a4bc202b1ccbd7388110a0595106310b6067e9f6926661f5f",
+        "pool": "95c05628-9bfc-40f8-b207-3f85a4c68737",
+        "redundant_loose_bytes": 5404865,
+        "redundant_loose_files": 226,
+        "removed_loose_files": 226,
+        "root_set": "71b2df9e83c1c02ebb9cab5e1df18d6ae702485817bc8e9194ec7c351a343d94",
+        "selected": 226
+    },
+    "quarantine": null,
+    "archived_pack_compatibly_reattached": false,
+    "same_roots": true,
+    "two_readers_verified": true,
+    "old_and_new_trees_exact": true,
+    "retained_unique_staged_data": true,
+    "verified_offline_snapshot": "430a6575c49e4ca3c30fd2c0c638a45f2ecfaeebdad8019b8c454f1f517fdfef",
+    "released_unseen_pack": {
+        "local_allocated_bytes_released": 1273856,
+        "independent_receiver_verified": true,
+        "staged_refused": true,
+        "previous_reader_verified": true,
+        "release": {
+            "bytes": 1270900,
+            "live_name_removed": true,
+            "pack": "d18c3c54e1613a8eb539279194eaaa01c8db074185f7af397382cfdfb29b5fa6",
+            "plan": "bef9897d31303df56424028aeded5e0a24dc89636334bf35529916759410ccd2",
+            "records": 201,
+            "registered_before": true,
+            "released": true
+        }
+    }
+}
