@@ -280,6 +280,23 @@ advanced seven commits to 14,262 objects and 982 signed commits. A repeat
 did not move the ref; staged and dirty native work was unchanged. An
 offline Git export preserved the exact upstream tip and passed Git fsck.
 
+
+For an existing inbound tracking branch, `--reuse-boundary` can reuse
+exactly its prior verified Git/native tip. It still checks that the Git
+branch advances that tip, verifies the old Git Commit and exact local
+mapping, and re-verifies the complete new native closure before the
+ordinary guarded ref update. It does not trust arbitrary cached mappings,
+fetch missing data, or combine with a disposable `--plan`.
+
+In [four paired Ravel history handoffs](../../research/exchange/GIT_BRIDGE_BOUNDARY_REAL.jsonl),
+the full path observed 8,149 Git objects and the reused path 1,125
+(including the exact previously confirmed tip). Both reached the same
+native ID, and independent Git exports preserved the exact source tip.
+Observed local bridge times were 11.5–17.1 seconds versus 1.3–1.7 seconds.
+A separate fixture recovered a fast-forward after the earlier Git Blob
+was no longer available, using the already verified native history.
+Counts describe this translation, not the size of the retained repository.
+
 ## Explicit outbound bridge to local bare Git
 
 ```sh

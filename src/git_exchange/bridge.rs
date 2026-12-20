@@ -26,6 +26,15 @@ pub struct GitBridgeFetch {
     pub preserved_signed_commits: usize,
     pub action: &'static str,
     pub published: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reused_boundary: Option<GitBridgeBoundary>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct GitBridgeBoundary {
+    pub git_commit: String,
+    pub native_commit: String,
+    pub translated_objects: usize,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -42,6 +51,28 @@ struct Upstream {
 pub fn fetch_bridge(
     repo: &Repository,
     request: &GitBridgeRequest<'_>,
+) -> io::Result<GitBridgeFetch> {
+    fetch_bridge_mode(repo, request, false)
+}
+
+/// Reuse only the previously confirmed exact Git/native branch tip. The
+/// resulting native closure is still verified in full before publication.
+pub fn fetch_bridge_with_boundary(
+    repo: &Repository,
+    request: &GitBridgeRequest<'_>,
+) -> io::Result<GitBridgeFetch> {
+    if request.preview {
+        return Err(invalid(
+            "boundary reuse requires the existing native storage, not a scratch preview",
+        ));
+    }
+    fetch_bridge_mode(repo, request, true)
+}
+
+fn fetch_bridge_mode(
+    repo: &Repository,
+    request: &GitBridgeRequest<'_>,
+    reuse_boundary: bool,
 ) -> io::Result<GitBridgeFetch> {
     let expected = GitId::from_hex(request.expected_git.as_bytes()).map_err(git_err)?;
     if expected.to_string() != request.expected_git {
@@ -105,6 +136,7 @@ pub fn fetch_bridge(
                 preserved_signed_commits: old.signed_commits,
                 action: "unchanged",
                 published: false,
+                reused_boundary: None,
             });
         }
         if !extends_git(&source, expected, old_git)? {
@@ -114,6 +146,28 @@ pub fn fetch_bridge(
         }
     }
 
+    let boundary = if reuse_boundary {
+        prior
+            .as_ref()
+            .map(|old| {
+                let git = GitId::from_hex(old.git_tip.as_bytes()).map_err(git_err)?;
+                let native = request
+                    .expected_local
+                    .ok_or_else(|| invalid("bridge has no native boundary"))?;
+                if mapped_object(repo, &old.git_tip)? != Some((native, Kind::Commit)) {
+                    return Err(stale(
+                        "confirmed Git bridge mapping does not match the native boundary",
+                    ));
+                }
+                // Verify the immutable old Git tip itself is still available;
+                // its agreed native closure is checked with the new candidate.
+                read_git_object(&source, git, GitKind::Commit)?;
+                Ok((git, native))
+            })
+            .transpose()?
+    } else {
+        None
+    };
     // Preview imports only into disposable storage and returns the same
     // complete-closure result, without touching live refs or pools.
     let scratch = request.preview.then(tempfile::tempdir).transpose()?;
@@ -128,7 +182,18 @@ pub fn fetch_bridge(
     let mut importer = ImportReader {
         git: &source,
         pool: &mut population,
-        map: HashMap::new(),
+        map: boundary
+            .map(|(git, id)| {
+                (
+                    git,
+                    Imported {
+                        id,
+                        kind: Kind::Commit,
+                    },
+                )
+            })
+            .into_iter()
+            .collect(),
         limits: ImportLimits {
             preserve_signed: request.preserve_signed,
             ..if request.preview {
@@ -230,6 +295,11 @@ pub fn fetch_bridge(
         preserved_signed_commits,
         action,
         published: !request.preview,
+        reused_boundary: boundary.map(|(git, native)| GitBridgeBoundary {
+            git_commit: git.to_string(),
+            native_commit: native.to_string(),
+            translated_objects: map.len() - 1,
+        }),
     })
 }
 

@@ -1257,6 +1257,94 @@ fn explicit_git_signature_preservation_keeps_exact_same_format_objects() {
 }
 
 #[test]
+fn git_bridge_reuses_only_the_confirmed_native_boundary_when_old_source_data_is_offline() {
+    if !external_git() {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    for algorithm in ["sha1", "sha256"] {
+        let home = temp.path().join(algorithm);
+        fs::create_dir(&home).unwrap();
+        let source = source_with_algorithm(&home, "source", algorithm);
+        let branch = "main".parse().unwrap();
+        let tracking = "upstream".parse().unwrap();
+        let old = git(&source, &["rev-parse", "HEAD"]);
+        let missing = git(&source, &["rev-parse", "HEAD:blob"]);
+        let native = home.join("native");
+        fs::create_dir(&native).unwrap();
+        let repo = Repository::initialize(&native).unwrap();
+        let request = |expected_git, expected_local| ravel::git_exchange::GitBridgeRequest {
+            source: &source,
+            upstream: &branch,
+            expected_git,
+            tracking: &tracking,
+            expected_local,
+            preserve_signed: false,
+            preview: false,
+        };
+        let initial = ravel::git_exchange::fetch_bridge(&repo, &request(&old, None)).unwrap();
+        let old_native = initial.native_tip.parse().unwrap();
+        assert!(initial.reused_boundary.is_none());
+        fs::write(native.join("private"), b"not in any Git object").unwrap();
+        git(&source, &["rm", "blob"]);
+        fs::write(source.join("new"), b"new independently verified bytes").unwrap();
+        git(&source, &["add", "new"]);
+        git(
+            &source,
+            &["commit", "-m", "follow-up after original receipt"],
+        );
+        let head = git(&source, &["rev-parse", "HEAD"]);
+        let loose = source
+            .join(".git/objects")
+            .join(&missing[..2])
+            .join(&missing[2..]);
+        fs::rename(loose, home.join("retired-git-source-blob")).unwrap();
+        assert!(
+            ravel::git_exchange::fetch_bridge(&repo, &request(&head, Some(old_native))).is_err()
+        );
+        assert_eq!(repo.read_branch(&tracking).unwrap(), Some(old_native));
+        let invalid_cut =
+            ravel::git_exchange::fetch_bridge_with_boundary(&repo, &request(&old, None));
+        assert!(invalid_cut.is_err());
+        let update = ravel::git_exchange::fetch_bridge_with_boundary(
+            &repo,
+            &request(&head, Some(old_native)),
+        )
+        .unwrap();
+        let boundary = update.reused_boundary.unwrap();
+        assert_eq!(boundary.git_commit, old);
+        assert_eq!(boundary.native_commit, old_native.to_string());
+        assert!(boundary.translated_objects > 0);
+        assert_eq!(
+            repo.read_branch(&tracking).unwrap(),
+            Some(update.native_tip.parse().unwrap())
+        );
+        assert_eq!(
+            fs::read(native.join("private")).unwrap(),
+            b"not in any Git object"
+        );
+        cli(&native, &["verify", "--deep"]);
+        let returned = home.join("returned.git");
+        cli(
+            &native,
+            &[
+                "git",
+                "export",
+                "--from",
+                "branch:upstream",
+                "--algorithm",
+                algorithm,
+                "--into",
+                returned.to_str().unwrap(),
+            ],
+        );
+        assert_eq!(git(&returned, &["rev-parse", "HEAD"]), head);
+        assert_eq!(git(&returned, &["rev-parse", "HEAD^:blob"]), missing);
+        git(&returned, &["fsck", "--strict"]);
+    }
+}
+
+#[test]
 fn pinned_git_bridge_previews_and_advances_only_its_inactive_native_ref() {
     if !external_git() {
         eprintln!("Git executable unavailable: pinned bridge was not exercised.");

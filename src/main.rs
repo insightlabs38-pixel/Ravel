@@ -510,6 +510,9 @@ enum GitCommand {
         /// Verify the proposed transfer in scratch without changing the receiver.
         #[arg(long)]
         plan: bool,
+        /// Reuse the prior exact native tracking tip, then verify the whole new closure.
+        #[arg(long, conflicts_with = "plan")]
+        reuse_boundary: bool,
     },
     /// Preview or advance a local bare Git branch from an exact native revision.
     BridgePush {
@@ -2019,19 +2022,23 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
             expect_local,
             preserve_signed,
             plan,
+            reuse_boundary,
         } => {
-            let result = git_exchange::fetch_bridge(
-                &repository_at(cli)?,
-                &git_exchange::GitBridgeRequest {
-                    source,
-                    upstream: branch,
-                    expected_git: expect_git,
-                    tracking: into,
-                    expected_local: *expect_local,
-                    preserve_signed: *preserve_signed,
-                    preview: *plan,
-                },
-            )?;
+            let repo = repository_at(cli)?;
+            let request = git_exchange::GitBridgeRequest {
+                source,
+                upstream: branch,
+                expected_git: expect_git,
+                tracking: into,
+                expected_local: *expect_local,
+                preserve_signed: *preserve_signed,
+                preview: *plan,
+            };
+            let result = if *reuse_boundary {
+                git_exchange::fetch_bridge_with_boundary(&repo, &request)?
+            } else {
+                git_exchange::fetch_bridge(&repo, &request)?
+            };
             if cli.json {
                 writeln!(out, "{}", json!({"schema":1,"bridge":result}))
             } else {
