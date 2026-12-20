@@ -98,6 +98,17 @@ fn offline_lfs_exports_selected_exact_payloads_without_rewriting_git_history() {
     fs::write(source.join("not-lfs"), "different, not an LFS pointer").unwrap();
     git(&source, &["add", "one.bin", "nested/two.bin", "not-lfs"]);
     git(&source, &["commit", "-m", "portable opaque LFS pointers"]);
+    fs::write(
+        source.join("legacy-lfs"),
+        pointer.replace("git-lfs.github.com", "hawser.github.com"),
+    )
+    .unwrap();
+    fs::write(source.join("empty-lfs"), b"").unwrap();
+    git(&source, &["add", "legacy-lfs", "empty-lfs"]);
+    git(
+        &source,
+        &["commit", "-m", "legacy and empty pointer compatibility"],
+    );
     let head = git(&source, &["rev-parse", "HEAD"]);
     let native = home.join("native");
     cli(
@@ -156,6 +167,31 @@ fn offline_lfs_exports_selected_exact_payloads_without_rewriting_git_history() {
     assert_eq!(fs::read(target.join("nested/two.bin")).unwrap(), b"abc");
     assert!(!target.join("not-lfs").exists());
     assert_eq!(fs::read_to_string(native.join("one.bin")).unwrap(), pointer);
+    let compatibility = home.join("compatibility");
+    let compat = cli(
+        &native,
+        &[
+            "git",
+            "materialize-lfs",
+            "--path",
+            "legacy-lfs",
+            "--path",
+            "empty-lfs",
+            "--store",
+            store.to_str().unwrap(),
+            "--byte-budget",
+            "3",
+            "--into",
+            compatibility.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(compat["materialized_lfs"]["payload_bytes"], 3);
+    assert_eq!(fs::read(compatibility.join("legacy-lfs")).unwrap(), b"abc");
+    assert!(
+        fs::read(compatibility.join("empty-lfs"))
+            .unwrap()
+            .is_empty()
+    );
     let reverse = home.join("export");
     cli(
         &native,
@@ -5655,4 +5691,142 @@ fn literal_path_through_nested_gitlinks_skips_sibling_donors_and_unselected_bodi
     ] {
         assert!(!dst.join(missing).exists(), "{missing}");
     }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[test]
+fn bound_gitlink_hydrates_only_the_explicit_duplicate_lfs_path() {
+    if !external_git() {
+        return;
+    }
+    const OID: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+    let root = tempfile::tempdir().unwrap();
+    let source_path = root.path();
+    let component = source(source_path, "assets");
+    let pointer = format!("version https://git-lfs.github.com/spec/v1\noid sha256:{OID}\nsize 3\n");
+    for file in ["payload", "keep-pointer"] {
+        fs::write(component.join("nested").join(file), &pointer).unwrap();
+    }
+    fs::write(component.join("nested/empty"), b"").unwrap();
+    git(&component, &["add", "nested/empty"]);
+    git(
+        &component,
+        &["add", "nested/payload", "nested/keep-pointer"],
+    );
+    git(&component, &["commit", "-m", "two uses of one LFS pointer"]);
+    let pin = git(&component, &["rev-parse", "HEAD"]);
+    let top = source(source_path, "top");
+    git(
+        &top,
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("160000,{pin},vendor"),
+        ],
+    );
+    git(&top, &["commit", "-m", "approved pinned assets"]);
+    let native = source_path.join("native");
+    cli(
+        source_path,
+        &[
+            "git",
+            "import",
+            top.to_str().unwrap(),
+            "--preserve-gitlinks",
+            "--into",
+            native.to_str().unwrap(),
+        ],
+    );
+    let store = source_path.join("lfs-store");
+    let shard = store.join(&OID[..2]).join(&OID[2..4]);
+    fs::create_dir_all(&shard).unwrap();
+    fs::write(shard.join(OID), b"abc").unwrap();
+    let export = |output: &Path, lfs_path: &str, budget: &str| {
+        Command::new(env!("CARGO_BIN_EXE_ravel"))
+            .arg("--at")
+            .arg(&native)
+            .arg("--json")
+            .args([
+                "git",
+                "materialize",
+                "@",
+                "--path",
+                "vendor/nested/payload",
+                "--path",
+                "vendor/nested/keep-pointer",
+                "--path",
+                "blob",
+                "--literal-links",
+                "--bind",
+            ])
+            .arg(format!("vendor={}", component.display()))
+            .arg("--lfs")
+            .arg(format!("{lfs_path}={}", store.display()))
+            .args(["--lfs-byte-budget", budget, "--into"])
+            .arg(output)
+            .output()
+            .unwrap()
+    };
+    let failed = source_path.join("refused");
+    assert!(
+        !export(&failed, "vendor/nested/payload", "2")
+            .status
+            .success()
+            && !failed.exists()
+    );
+    assert!(!export(&failed, "vendor/nested/core", "3").status.success() && !failed.exists());
+    fs::write(shard.join(OID), b"xyz").unwrap();
+    assert!(
+        !export(&failed, "vendor/nested/payload", "3")
+            .status
+            .success()
+            && !failed.exists()
+    );
+    fs::write(shard.join(OID), b"abc").unwrap();
+    let output = source_path.join("selected");
+    let success = export(&output, "vendor/nested/payload", "3");
+    assert!(success.status.success(), "{success:?}");
+    let report: serde_json::Value = serde_json::from_slice(&success.stdout).unwrap();
+    assert_eq!(report["materialized"]["lfs_payload_bytes"], 3);
+    assert_eq!(report["materialized"]["bindings"][0]["git_commit"], pin);
+    assert_eq!(report["materialized"]["bindings"][0]["projected"], true);
+    assert_eq!(
+        fs::read(output.join("vendor/nested/payload")).unwrap(),
+        b"abc"
+    );
+    assert_eq!(
+        fs::read(output.join("vendor/nested/keep-pointer")).unwrap(),
+        pointer.as_bytes()
+    );
+    assert_eq!(fs::read(output.join("blob")).unwrap(), b"\0binary\r\n");
+    assert!(!output.join("vendor/nested/core").exists());
+    let empty = source_path.join("empty-result");
+    let empty_store = source_path.join("no-store-needed");
+    let no_payload = cli(
+        &native,
+        &[
+            "git",
+            "materialize",
+            "@",
+            "--path",
+            "vendor/nested/empty",
+            "--bind",
+            &format!("vendor={}", component.display()),
+            "--lfs",
+            &format!("vendor/nested/empty={}", empty_store.display()),
+            "--lfs-byte-budget",
+            "0",
+            "--into",
+            empty.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(no_payload["materialized"]["lfs_payload_bytes"], 0);
+    assert!(
+        fs::read(empty.join("vendor/nested/empty"))
+            .unwrap()
+            .is_empty()
+    );
+    assert!(!empty_store.exists());
+    assert_eq!(git(&component, &["rev-parse", "HEAD"]), pin);
 }

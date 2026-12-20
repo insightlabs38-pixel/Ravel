@@ -1136,3 +1136,22 @@ verified 3,939 decoded donor bytes for a narrow export versus 3,351,641
 for the whole ripgrep donor; an unselected QOI mount needed no donor.
 Both selected files matched Git exactly. The precise budget succeeded
 and one byte less left no output.
+
+### Hydrate a selected LFS file inside an approved donor
+
+Add `--lfs MOUNT/PATH=LOCAL_OBJECTS_DIRECTORY` to `ravel git materialize`
+for each selected pointer to hydrate. Other files with the same pointer stay
+as pointer files unless independently selected for hydration. The
+`--lfs-byte-budget` bounds verified output separately from the Git donor's
+decode budget. Ravel uses only explicitly provided local stores, not LFS
+configuration, smudge filters or a network request. The
+[Git LFS pointer spec](https://github.com/git-lfs/git-lfs/blob/main/docs/spec.md#the-pointer)
+defines ordinary and empty pointers; the nonempty payload's exact size
+and SHA-256 are checked, and the historical version marker is accepted
+without rewriting it. Extended pointers that require transformations remain
+unsupported.
+
+A [ripgrep-derived local donor](../../research/exchange/GIT_BOUND_LFS_RIPGREP.json)
+restored a 72 MiB asset after the superproject went offline, while decoding
+1,520 bytes of Git donor data. Its identical sibling remained a pointer,
+and an LFS budget one byte short left no output directory.

@@ -7,9 +7,9 @@ use cap_std::fs::OpenOptionsExt;
 use std::io::Read;
 
 #[derive(Clone, Copy)]
-struct Pointer {
-    hash: gix::ObjectId,
-    size: u64,
+pub(super) struct Pointer {
+    hash: Option<gix::ObjectId>,
+    pub(super) size: u64,
 }
 
 #[derive(Debug, Serialize)]
@@ -88,14 +88,7 @@ impl Repository {
             let pointer = match pointers.entry(id) {
                 std::collections::btree_map::Entry::Occupied(entry) => *entry.get(),
                 std::collections::btree_map::Entry::Vacant(entry) => {
-                    let mut bytes = Vec::new();
-                    self.pool().copy_framed_blob(id, &mut bytes, |length, _| {
-                        if length >= 1024 {
-                            return Err(invalid("selected file is not a bounded Git LFS pointer"));
-                        }
-                        Ok(())
-                    })?;
-                    *entry.insert(Pointer::parse(&bytes)?)
+                    *entry.insert(Pointer::read(self.pool(), id)?)
                 }
             };
             payload_bytes = payload_bytes
@@ -127,7 +120,24 @@ pub(crate) fn open_lfs_store(object_store: &Path) -> io::Result<Dir> {
 }
 
 impl Pointer {
+    pub(super) fn read(pool: &crate::pool::LoosePool, id: ObjectId) -> io::Result<Self> {
+        let mut bytes = Vec::new();
+        pool.copy_framed_blob(id, &mut bytes, |length, _| {
+            if length >= 1024 {
+                return Err(invalid("selected file is not a bounded Git LFS pointer"));
+            }
+            Ok(())
+        })?;
+        Self::parse(&bytes)
+    }
+
     fn parse(bytes: &[u8]) -> io::Result<Self> {
+        if bytes.is_empty() {
+            return Ok(Self {
+                hash: None,
+                size: 0,
+            });
+        }
         let invalid_pointer =
             || invalid("selected file is not a canonical, unextended Git LFS v1 pointer");
         let text = std::str::from_utf8(bytes).map_err(|_| invalid_pointer())?;
@@ -135,7 +145,13 @@ impl Pointer {
             .strip_suffix('\n')
             .ok_or_else(invalid_pointer)?
             .split('\n');
-        if lines.next() != Some("version https://git-lfs.github.com/spec/v1") {
+        if !matches!(
+            lines.next(),
+            Some(
+                "version https://git-lfs.github.com/spec/v1"
+                    | "version https://hawser.github.com/spec/v1"
+            )
+        ) {
             return Err(invalid_pointer());
         }
         let oid = lines
@@ -158,11 +174,24 @@ impl Pointer {
         if size == 0 || size.to_string() != length || lines.next().is_some() {
             return Err(invalid_pointer());
         }
-        Ok(Self { hash, size })
+        Ok(Self {
+            hash: Some(hash),
+            size,
+        })
     }
 
-    fn copy(&self, root: &Dir, output: &mut fs::File) -> io::Result<()> {
-        let oid = self.hash.to_string();
+    pub(super) fn copy_from_store(&self, store: &Path, output: &mut fs::File) -> io::Result<()> {
+        if self.hash.is_none() {
+            return Ok(());
+        }
+        self.copy(&open_lfs_store(store)?, output)
+    }
+
+    pub(super) fn copy(&self, root: &Dir, output: &mut fs::File) -> io::Result<()> {
+        let Some(expected) = self.hash else {
+            return Ok(());
+        };
+        let oid = expected.to_string();
         let shard = crate::restore::open_directory(root.try_clone()?, &oid[..2])?;
         let shard = crate::restore::open_directory(shard, &oid[2..4])?;
         let mut flags = OpenOptions::new();
@@ -187,7 +216,7 @@ impl Pointer {
             left -= n as u64;
         }
         if input.read(&mut buffer[..1])? != 0
-            || hash.try_finalize().map_err(io::Error::other)? != self.hash
+            || hash.try_finalize().map_err(io::Error::other)? != expected
         {
             return Err(invalid("local LFS payload differs from its exact pointer"));
         }

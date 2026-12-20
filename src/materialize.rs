@@ -29,7 +29,10 @@ pub use linked_export::MaterializedWithLinks;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod bound_gitlinks;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-pub use bound_gitlinks::{GitlinkBinding, GitlinkExportOptions, MaterializedGitlinks};
+pub use bound_gitlinks::{
+    GitlinkBinding, GitlinkExportOptions, GitlinkLfsBinding, GitlinkLfsOptions,
+    MaterializedGitlinks,
+};
 
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod lfs;
@@ -475,6 +478,18 @@ fn write_manifest(
     destination: MaterializeRoot,
     mut blob_writer: impl FnMut(ObjectId, &mut fs::File) -> io::Result<()>,
 ) -> io::Result<(usize, usize)> {
+    write_path_manifest(manifest, into, grouped, destination, |_, id, file| {
+        blob_writer(id, file)
+    })
+}
+
+fn write_path_manifest(
+    manifest: Manifest,
+    into: &Path,
+    grouped: bool,
+    destination: MaterializeRoot,
+    mut blob_writer: impl FnMut(&RepoPath, ObjectId, &mut fs::File) -> io::Result<()>,
+) -> io::Result<(usize, usize)> {
     if matches!(destination, MaterializeRoot::Create) {
         fs::create_dir(into)?;
     }
@@ -495,7 +510,7 @@ fn write_manifest(
         } else {
             open_parent(root.try_clone()?, parent)?
         };
-        install_materialized(&directory, name, entry, readable, &mut blob_writer)?;
+        install_materialized(&directory, &path, name, entry, readable, &mut blob_writer)?;
         if grouped {
             while entries
                 .peek()
@@ -504,6 +519,7 @@ fn write_manifest(
                 let (next, entry) = entries.next().expect("materialization entry was peeked");
                 install_materialized(
                     &directory,
+                    &next,
                     entry_location(&next).1,
                     entry,
                     readable,
@@ -530,10 +546,11 @@ fn write_manifest(
 
 fn install_materialized(
     directory: &Dir,
+    path: &RepoPath,
     name: &str,
     entry: (Mode, ObjectId),
     readable: bool,
-    blob_writer: &mut impl FnMut(ObjectId, &mut fs::File) -> io::Result<()>,
+    blob_writer: &mut impl FnMut(&RepoPath, ObjectId, &mut fs::File) -> io::Result<()>,
 ) -> io::Result<()> {
     let (mode, id) = entry;
     if mode == Mode::Directory {
@@ -550,7 +567,7 @@ fn install_materialized(
         )?
         .into_std();
     let install = (|| {
-        blob_writer(id, &mut file)?;
+        blob_writer(path, id, &mut file)?;
         apply_mode(&file, mode)?;
         file.sync_all()?;
         drop(file);

@@ -501,6 +501,12 @@ enum GitCommand {
         /// Bind one exact native path to its complete local Git object store (PATH=REPO).
         #[arg(long = "bind", required = true)]
         bindings: Vec<ravel::materialize::GitlinkBinding>,
+        /// Hydrate one selected LFS pointer from an explicit local store (PATH=DIR).
+        #[arg(long = "lfs")]
+        lfs_bindings: Vec<ravel::materialize::GitlinkLfsBinding>,
+        /// Bound total hydrated bytes independently of the Git donor metadata and bodies.
+        #[arg(long, requires = "lfs_bindings")]
+        lfs_byte_budget: Option<u64>,
         /// Maximum decoded bytes examined across all independent donor snapshots.
         #[arg(long, default_value_t = 512 << 20)]
         donor_budget: u64,
@@ -2069,12 +2075,14 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
             into,
             bindings,
             paths,
+            lfs_bindings,
+            lfs_byte_budget,
             donor_budget,
             large_blob_budget,
             safe_links,
             literal_links,
         } => {
-            let result = repository_at(cli)?.materialize_gitlink_paths(
+            let result = repository_at(cli)?.materialize_gitlinks_with_lfs(
                 revision,
                 bindings,
                 into,
@@ -2084,6 +2092,10 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
                     large_blob_budget: *large_blob_budget,
                     safe_links: *safe_links,
                     literal_links: *literal_links,
+                },
+                ravel::materialize::GitlinkLfsOptions {
+                    bindings: lfs_bindings,
+                    byte_budget: lfs_byte_budget.unwrap_or(512 << 20),
                 },
             )?;
             if cli.json {

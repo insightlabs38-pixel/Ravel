@@ -1,0 +1,10 @@
+{
+  "real_ripgrep_base": "3e85c6c148fdce38a99ceeb9d2780dc7b03b4a4f",
+  "donor_commit": "093fdf1d516d4cd132cb2c3ddb38f0b4931e9e37",
+  "payload_bytes": 75497472,
+  "decoded_git_donor_bytes": 1520,
+  "exact_hydrated_bytes": true,
+  "identical_unselected_pointer_kept": true,
+  "source_superproject_offline": true,
+  "one_byte_under_left_no_output": true
+}

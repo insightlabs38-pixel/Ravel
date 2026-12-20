@@ -26,6 +26,32 @@ impl std::str::FromStr for GitlinkBinding {
     }
 }
 
+#[derive(Clone, Debug)]
+pub struct GitlinkLfsBinding {
+    pub path: RepoPath,
+    pub store: PathBuf,
+}
+
+impl std::str::FromStr for GitlinkLfsBinding {
+    type Err = io::Error;
+
+    fn from_str(value: &str) -> io::Result<Self> {
+        let (path, store) = value
+            .split_once('=')
+            .filter(|(_, store)| !store.is_empty())
+            .ok_or_else(|| invalid("Gitlink LFS binding requires PATH=LOCAL_LFS_OBJECTS"))?;
+        Ok(Self {
+            path: path.parse().map_err(io::Error::other)?,
+            store: store.into(),
+        })
+    }
+}
+
+pub struct GitlinkLfsOptions<'a> {
+    pub bindings: &'a [GitlinkLfsBinding],
+    pub byte_budget: u64,
+}
+
 #[derive(Debug, Serialize)]
 pub struct MaterializedGitlink {
     pub path: String,
@@ -55,6 +81,8 @@ pub struct MaterializedGitlinks {
     pub links: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub literal_links: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lfs_payload_bytes: Option<u64>,
 }
 
 impl Repository {
@@ -111,6 +139,30 @@ impl Repository {
         into: &Path,
         paths: &[RepoPath],
         options: GitlinkExportOptions,
+    ) -> io::Result<MaterializedGitlinks> {
+        self.materialize_gitlinks_with_lfs(
+            revision,
+            bindings,
+            into,
+            paths,
+            options,
+            GitlinkLfsOptions {
+                bindings: &[],
+                byte_budget: 0,
+            },
+        )
+    }
+
+    /// Compose approved Gitlink files and per-path local LFS payloads into a
+    /// fresh export. No .gitmodules, LFS filters or network are consulted.
+    pub fn materialize_gitlinks_with_lfs(
+        &self,
+        revision: &Revision,
+        bindings: &[GitlinkBinding],
+        into: &Path,
+        paths: &[RepoPath],
+        options: GitlinkExportOptions,
+        lfs: GitlinkLfsOptions<'_>,
     ) -> io::Result<MaterializedGitlinks> {
         let picks = (!paths.is_empty())
             .then(|| selected_paths(paths))
@@ -278,7 +330,6 @@ impl Repository {
                 ),
             ));
         }
-        let literal_count = literal_links.then(|| manifest.links_as_files());
         let pool_for = |id| {
             if originals.contains(&id) {
                 self.pool()
@@ -286,6 +337,31 @@ impl Repository {
                 &pool
             }
         };
+        let mut lfs_payload_bytes = 0u64;
+        let mut hydrated = BTreeMap::new();
+        if lfs.bindings.len() > 1024 {
+            return Err(invalid("too many explicit LFS file bindings"));
+        }
+        for binding in lfs.bindings {
+            let Some(&(Mode::File | Mode::Executable, id)) = manifest.entries.get(&binding.path)
+            else {
+                return Err(invalid(
+                    "an LFS file binding must name a selected ordinary file",
+                ));
+            };
+            let pointer = super::lfs::Pointer::read(pool_for(id), id)?;
+            if hydrated
+                .insert(binding.path.clone(), (pointer, &binding.store))
+                .is_some()
+            {
+                return Err(invalid("Gitlink LFS path was bound more than once"));
+            }
+            lfs_payload_bytes = lfs_payload_bytes
+                .checked_add(pointer.size)
+                .filter(|total| *total <= lfs.byte_budget)
+                .ok_or_else(|| invalid("selected LFS payloads exceed the output byte budget"))?;
+        }
+        let literal_count = literal_links.then(|| manifest.links_as_files());
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         let verified = if safe_links {
             let mounts = receipts.iter().map(|pin| pin.path.clone()).collect();
@@ -296,14 +372,24 @@ impl Repository {
         let tree = crate::bundle::restore_new(
             &target,
             |private| {
-                let tree = write_materialized(
-                    found.id,
+                let (files, directories) = write_path_manifest(
                     manifest,
                     private,
                     true,
                     MaterializeRoot::Private,
-                    |id, file| pool_for(id).copy_blob(id, file),
+                    |path, id, file| {
+                        if let Some((pointer, store)) = hydrated.get(path) {
+                            pointer.copy_from_store(store, file)
+                        } else {
+                            pool_for(id).copy_blob(id, file)
+                        }
+                    },
                 )?;
+                let tree = Materialized {
+                    commit: found.id.to_string(),
+                    files,
+                    directories,
+                };
                 #[cfg(any(target_os = "linux", target_os = "macos"))]
                 if !verified.is_empty() {
                     super::linked_export::publish_links(private, &verified)?;
@@ -324,6 +410,7 @@ impl Repository {
             #[cfg(not(any(target_os = "linux", target_os = "macos")))]
             links: None,
             literal_links: literal_count,
+            lfs_payload_bytes: (!lfs.bindings.is_empty()).then_some(lfs_payload_bytes),
         })
     }
 }
