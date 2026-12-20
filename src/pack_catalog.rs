@@ -1,6 +1,6 @@
 //! An explicit immutable Blob catalog. Packs are installed before index publication.
 use crate::{
-    blob_pack::{BlobPack, LivePack, StreamingPack, open_pack_file},
+    blob_pack::{BlobPack, LivePack, PackEncoding, StreamingPack, open_pack_file},
     object::ObjectId,
     repository::{database, sql_error},
 };
@@ -9,7 +9,7 @@ use serde::Serialize;
 use std::{
     collections::VecDeque,
     fs,
-    io::{self, Read, Write},
+    io::{self, Read, Seek, Write},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
@@ -97,6 +97,87 @@ pub(crate) fn install(root: &Path, source: &Path) -> io::Result<Attachment> {
     let (_staging_lease, mut stage) = staging::writer(&root)?;
     let identity = hash_physical(&mut input, expected, &mut stage)?;
     publish_stage(&root, stage, expected, identity)
+}
+
+/// One committed compact pack whose index matches the whole selected Blob set.
+pub(crate) struct ExactClonePack {
+    input: fs::File,
+    identity: ObjectId,
+    bytes: u64,
+    entries: usize,
+}
+
+/// Select a complete reusable pack, not a superset or an unlisted file.
+pub(crate) fn exact_clone_pack(
+    pool: &Path,
+    wanted: impl IntoIterator<Item = ObjectId>,
+    count: usize,
+) -> io::Result<Option<ExactClonePack>> {
+    let Some(root) = directory(pool, false)? else {
+        return Ok(None);
+    };
+    match fs::symlink_metadata(root.join("state.sqlite")) {
+        Ok(meta) if meta.is_file() => (),
+        Ok(_) => return invalid("live Blob catalog index is not ordinary"),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    }
+    let db = database(&root, false)?;
+    match version(&db)? {
+        0 => return Ok(None),
+        1 => (),
+        _ => return invalid("unknown packed Blob catalog version"),
+    }
+    let mut query = db
+        .prepare("SELECT identity,bytes,entries FROM packs ORDER BY seq LIMIT 2")
+        .map_err(sql_error)?;
+    let mut rows = query.query([]).map_err(sql_error)?;
+    let Some(row) = rows.next().map_err(sql_error)? else {
+        return Ok(None);
+    };
+    let identity = ObjectId(row.get::<_, [u8; 32]>(0).map_err(sql_error)?);
+    let bytes: u64 = row.get(1).map_err(sql_error)?;
+    let entries: usize = row.get(2).map_err(sql_error)?;
+    if count != entries || rows.next().map_err(sql_error)?.is_some() {
+        return Ok(None);
+    }
+    let mut input = open_pack_file(&file(&root, identity))?;
+    if physical_size(&input)? != bytes {
+        return invalid("reusable pack differs from the committed length");
+    }
+    let pack = BlobPack::open_inventory(input.try_clone()?)?;
+    if pack.len() != count {
+        return invalid("reusable pack differs from the committed count");
+    }
+    if pack.encoding() != PackEncoding::Compact || !pack.into_ids().eq(wanted) {
+        return Ok(None);
+    }
+    input.rewind()?;
+    Ok(Some(ExactClonePack {
+        input,
+        identity,
+        bytes,
+        entries,
+    }))
+}
+
+impl ExactClonePack {
+    pub(crate) fn install(mut self, target_pool: &Path) -> io::Result<Attachment> {
+        let root = writable_directory(target_pool)?;
+        let (_lease, mut stage) = staging::writer(&root)?;
+        let identity = hash_physical(&mut self.input, self.bytes, &mut stage)?;
+        if self.identity != identity {
+            return invalid("reusable pack differs from its committed physical identity");
+        }
+        let installed = publish_stage(&root, stage, self.bytes, identity)?;
+        if !installed.new_pack
+            || installed.entries != self.entries
+            || installed.newly_registered != self.entries
+        {
+            return invalid("reused pack did not install its complete checked inventory");
+        }
+        Ok(installed)
+    }
 }
 
 /// Construct exactly one replacement stage on the pack shelf. Attached

@@ -33,6 +33,8 @@ pub struct PackedRestoreReceipt {
     pub metadata_pack: Option<GroupedMetadataStorage>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub metadata_groups: Option<usize>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub reused_blob_pack: bool,
 }
 
 /// Restore one exact full native bundle into a fresh independently verified
@@ -85,6 +87,7 @@ pub fn restore_packed(input: &Path, into: &Path) -> io::Result<PackedRestoreRece
                 minimum_repository_schema: PACKED_RESTORE_SCHEMA,
                 metadata_pack: None,
                 metadata_groups: None,
+                reused_blob_pack: false,
             })
         },
         || {},
@@ -106,6 +109,16 @@ pub(crate) fn copy_and_publish_private_packed_clone_with_budget(
     tip: ObjectId,
     byte_budget: Option<u64>,
 ) -> io::Result<PackedRestoreReceipt> {
+    copy_and_publish_private_packed_clone_with_policy(source, into, tip, byte_budget, false)
+}
+
+pub(crate) fn copy_and_publish_private_packed_clone_with_policy(
+    source: &Repository,
+    into: &Repository,
+    tip: ObjectId,
+    byte_budget: Option<u64>,
+    reuse_blob_pack: bool,
+) -> io::Result<PackedRestoreReceipt> {
     let records = super::closure_for_full_emission(source, &[tip])?;
     if records.is_empty() || records.len() > super::MAX_COUNT {
         return Err(invalid("packed clone object count exceeds bounds"));
@@ -116,12 +129,26 @@ pub(crate) fn copy_and_publish_private_packed_clone_with_budget(
         ));
     }
     let source_pool = source.pool();
-    // With an explicit budget, reject a known undersized budget before
-    // streaming bodies. Independently check the actual Blob lengths below.
+    let blobs = || {
+        records
+            .iter()
+            .filter(|(_, kind)| **kind == Kind::Blob)
+            .map(|(&id, _)| id)
+    };
+    let reusable = if reuse_blob_pack {
+        crate::pack_catalog::exact_clone_pack(source_pool.root(), blobs(), blobs().count())?
+    } else {
+        None
+    };
+    let charge_expected = byte_budget.is_some() || reusable.is_some();
     let mut reserved_blobs = 0;
-    if let Some(cap) = byte_budget {
-        for (&id, _) in records.iter().filter(|(_, kind)| **kind == Kind::Blob) {
-            charge_clone_bytes(&mut reserved_blobs, source_pool.blob_length(id)?, Some(cap))?;
+    if charge_expected {
+        for id in blobs() {
+            charge_clone_bytes(
+                &mut reserved_blobs,
+                source_pool.blob_length(id)?,
+                byte_budget,
+            )?;
         }
     }
     let mut total = reserved_blobs;
@@ -154,11 +181,22 @@ pub(crate) fn copy_and_publish_private_packed_clone_with_budget(
             super::PrivateRecordScope::Metadata,
         )?;
     }
-    let mut builder = into.pool().begin_private_restore_pack()?;
-    for (&id, &kind) in &records {
-        if kind == Kind::Blob {
+    let reused_blob_pack = reusable.is_some();
+    let attached = if let Some(pack) = reusable {
+        let installed = pack.install(into.pool().root())?;
+        for id in blobs() {
+            charge_clone_bytes(
+                &mut actual_blobs,
+                into.pool().blob_length(id)?,
+                Some(reserved_blobs),
+            )?;
+        }
+        installed
+    } else {
+        let mut builder = into.pool().begin_private_restore_pack()?;
+        for id in blobs() {
             source_pool.feed_provisional_blob(id, |len, mut body| {
-                if byte_budget.is_some() {
+                if charge_expected {
                     charge_clone_bytes(&mut actual_blobs, len, Some(reserved_blobs))?;
                 } else {
                     super::add_budget(&mut total, len)?;
@@ -166,11 +204,11 @@ pub(crate) fn copy_and_publish_private_packed_clone_with_budget(
                 builder.push(&mut body, id, len)
             })?;
         }
-    }
-    if byte_budget.is_some() && actual_blobs != reserved_blobs {
+        builder.publish()?
+    };
+    if charge_expected && actual_blobs != reserved_blobs {
         return Err(invalid("packed clone Blob bytes changed after admission"));
     }
-    let attached = builder.publish()?;
     restore_cut("packed-clone-before-verify");
     let minimum_repository_schema = fence_reader_with_layout(into, metadata_pack.as_ref())?;
     let main = "main".parse().map_err(io::Error::other)?;
@@ -194,6 +232,7 @@ pub(crate) fn copy_and_publish_private_packed_clone_with_budget(
             .as_ref()
             .map(|layout| layout.group_count())
             .filter(|&n| n > 1),
+        reused_blob_pack,
     })
 }
 

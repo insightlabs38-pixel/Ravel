@@ -92,6 +92,9 @@ pub(super) enum RemoteCommand {
         /// Verify and publish repository history without materializing working files.
         #[arg(long, requires = "packed")]
         no_checkout: bool,
+        /// Copy an exact verified source pack instead of encoding it a second time when possible.
+        #[arg(long, requires = "packed")]
+        reuse_pack: bool,
     },
     /// Export exact selected paths without cloning repository history.
     ExportPaths {
@@ -424,6 +427,7 @@ pub(super) fn run(cli: &crate::Cli, c: &RemoteCommand) -> io::Result<()> {
             packed,
             byte_budget,
             no_checkout,
+            reuse_pack,
         } => {
             let remote = LocalRemote::open(path)?;
             if *packed {
@@ -434,6 +438,7 @@ pub(super) fn run(cli: &crate::Cli, c: &RemoteCommand) -> io::Result<()> {
                     ravel::local_remote::PackedCloneOptions {
                         byte_budget: *byte_budget,
                         checkout: !*no_checkout,
+                        reuse_blob_pack: *reuse_pack,
                     },
                 )?;
                 let mut reply = json!({"schema":1,"transfer":packed.bundle,"pack":packed.pack,
@@ -443,6 +448,9 @@ pub(super) fn run(cli: &crate::Cli, c: &RemoteCommand) -> io::Result<()> {
                 }
                 if let Some(groups) = packed.metadata_groups {
                     reply["metadata_groups"] = json!(groups);
+                }
+                if *reuse_pack {
+                    reply["reused_blob_pack"] = json!(packed.reused_blob_pack);
                 }
                 reply
             } else {

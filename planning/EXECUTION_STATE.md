@@ -10,12 +10,12 @@ to repeat a prompt label; prioritize integrated gaps and their evidence.
 
 ## Qualified checkpoints and scope
 
-- **Known private Linux full build `ab33f79`:** its exact isolated source
-  gate passed 625 tests, zero failures and 85 dedicated ignores. The
+- **Known private Linux full build `1d02b1a`:** its exact isolated source
+  gate passed 627 tests, zero failures and 85 dedicated ignores. The
   installed package passed the 1 MiB stack check, protected reconciliation,
-  foreground failed-update and restart, offline preview and historical
-  rebuild with both matching and environment-dependent outputs. It is not
-  a public release and does not include the later multi-group layout.
+  and historical preview/restart. It reopened the schema 19 QEMU fixture
+  and seeded, cloned, and re-exported QOI with the original source offline.
+  It is not a public release.
 - **Audit fixes:** archived branch roles must name actual archived refs.
   Preview and static/mixed routes share the same loopback request guard.
   Release archive recipes admit the full logical serving workload against

@@ -372,3 +372,17 @@ the source went offline after seeding. A packed clone of each remote
 preserved its full selected history and passed independent Git fsck.
 An insufficient budget left no remote behind.
 Reproduce with `scripts/packed-remote-seed-holdout.sh RAVEL LOCAL_GIT EXACT_REVISION SCRATCH`.
+
+A packed filesystem clone can also opt in to `--reuse-pack`. It copies the
+physical Compact pack only when the source has one committed pack whose
+sorted identifiers match the complete selected Blob closure. Subsets and
+other layouts use ordinary streaming encoding. The receiver still charges
+the decoded-byte budget, verifies the copied pack and its object bodies,
+and proves the complete native closure before publication.
+
+In [two interleaved QEMU pairs](../../research/storage/PACK_REUSE_QEMU_PAIRS.jsonl),
+median receive wall time was 80.8 s streaming and 52.4 s reusing. Both
+independently verified 6.72 GB of decoded data, the same native tip, and the
+same physical pack. This measures warm local filesystem receipts on one
+machine; it is not a network or cold-storage claim. Reproduce with
+`python3 scripts/packed-clone-reuse-holdout.py RAVEL REMOTE NATIVE_TIP SCRATCH`.

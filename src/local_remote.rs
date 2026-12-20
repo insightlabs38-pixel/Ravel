@@ -50,12 +50,14 @@ pub struct RemoteHistoryComparison {
 pub struct PackedCloneOptions {
     pub byte_budget: Option<u64>,
     pub checkout: bool,
+    pub reuse_blob_pack: bool,
 }
 impl Default for PackedCloneOptions {
     fn default() -> Self {
         Self {
             byte_budget: None,
             checkout: true,
+            reuse_blob_pack: false,
         }
     }
 }
@@ -364,7 +366,15 @@ impl LocalRemote {
         let build = |target: &Path| {
             let mut receipt = None;
             let repo = Repository::initialize_bundle_restore(target, None, |repo| {
-                let result = if options.byte_budget.is_some() {
+                let result = if options.reuse_blob_pack {
+                    bundle::copy_and_publish_private_packed_clone_with_policy(
+                        &self.store,
+                        repo,
+                        tip,
+                        options.byte_budget,
+                        true,
+                    )?
+                } else if options.byte_budget.is_some() {
                     bundle::copy_and_publish_private_packed_clone_with_budget(
                         &self.store,
                         repo,
@@ -908,9 +918,18 @@ mod transfer_interruption_tests {
             return;
         };
         let target = std::env::var_os("RAVEL_LOCAL_PACKED_CLONE_TARGET").unwrap();
+        let reuse_blob_pack = std::env::var_os("RAVEL_LOCAL_PACKED_CLONE_REUSE").is_some();
         LocalRemote::open(Path::new(&source))
             .unwrap()
-            .clone_to_packed(&"main".parse().unwrap(), Path::new(&target))
+            .clone_to_packed_at_with_options(
+                &"main".parse().unwrap(),
+                None,
+                Path::new(&target),
+                PackedCloneOptions {
+                    reuse_blob_pack,
+                    ..Default::default()
+                },
+            )
             .unwrap();
         panic!("packed clone did not reach the requested private cut");
     }
@@ -998,6 +1017,7 @@ mod transfer_interruption_tests {
         let options = |limit| PackedCloneOptions {
             byte_budget: Some(limit),
             checkout: false,
+            reuse_blob_pack: false,
         };
         for low in [0, exact - 1] {
             assert!(
@@ -1089,7 +1109,7 @@ mod transfer_interruption_tests {
         let old = b"prior body must survive the new layout";
         let current = vec![57; 128 << 10];
         let another = b"independent file at this same tip";
-        commit(&repo, "path", old);
+        let oldest = commit(&repo, "path", old);
         commit(&repo, "path", &current);
         let tip = commit(&repo, "sibling", another);
         let src = t.path().join("remote");
@@ -1111,7 +1131,7 @@ mod transfer_interruption_tests {
             crate::blob_pack::PackEncoding::Compact,
         )
         .unwrap();
-        remote.store.pool().attach_blob_pack(&donor).unwrap();
+        let attached = remote.store.pool().attach_blob_pack(&donor).unwrap();
         for id in &ids {
             let text = id.to_string();
             fs::remove_file(
@@ -1167,7 +1187,63 @@ mod transfer_interruption_tests {
         assert_eq!(result.verify(true).unwrap().objects.blobs, 3);
         assert_eq!(fs::read(visible.join("path")).unwrap(), current);
         assert_eq!(fs::read(visible.join("sibling")).unwrap(), another);
-        assert_eq!(remote.branches().unwrap(), vec![(main, tip)]);
+        assert_eq!(remote.branches().unwrap(), vec![(main.clone(), tip)]);
+        let options = PackedCloneOptions {
+            byte_budget: Some(standard.payload_bytes),
+            checkout: false,
+            reuse_blob_pack: true,
+        };
+        let reused_path = t.path().join("reused");
+        let cut = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "local_remote::transfer_interruption_tests::packed_clone_cut_child",
+            ])
+            .env("RAVEL_LOCAL_PACKED_CLONE_REMOTE", &src)
+            .env("RAVEL_LOCAL_PACKED_CLONE_TARGET", &reused_path)
+            .env("RAVEL_LOCAL_PACKED_CLONE_REUSE", "1")
+            .env("RAVEL_TEST_LIVE_PACK_CUT", "after-catalog-commit")
+            .output()
+            .unwrap();
+        assert_eq!(cut.status.code(), Some(77), "{cut:?}");
+        assert!(!reused_path.exists());
+        assert_eq!(remote.branches().unwrap(), vec![(main.clone(), tip)]);
+        let reused = remote
+            .clone_to_packed_at_with_options(&main, Some(tip), &reused_path, options)
+            .unwrap();
+        assert!(reused.reused_blob_pack);
+        assert_eq!(reused.pack.pack, attached.pack);
+        assert_eq!(reused.bundle.payload_bytes, standard.payload_bytes);
+        assert_eq!(
+            Repository::open(&reused_path)
+                .unwrap()
+                .verify(true)
+                .unwrap()
+                .objects
+                .blobs,
+            3
+        );
+        assert!(!reused_path.join("path").exists());
+
+        let prior = "prior".parse().unwrap();
+        remote
+            .push(&repo, &Revision::Commit(oldest), &prior, None)
+            .unwrap();
+        let subset_path = t.path().join("subset");
+        let subset = remote
+            .clone_to_packed_at_with_options(&prior, Some(oldest), &subset_path, options)
+            .unwrap();
+        assert!(!subset.reused_blob_pack);
+        assert_ne!(subset.pack.pack, attached.pack);
+        assert_eq!(
+            Repository::open(&subset_path)
+                .unwrap()
+                .verify(true)
+                .unwrap()
+                .objects
+                .blobs,
+            1
+        );
     }
 
     #[test]
