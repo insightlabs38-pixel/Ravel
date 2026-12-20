@@ -123,7 +123,7 @@ impl DiskCheckpoint {
         if self.pool.is_nil()
             || !self.source.is_absolute()
             || self.members.is_empty()
-            || self.members.len() > 16
+            || self.members.len() > REGISTRY_MEMBER_LIMIT
             || self.roots.len() > 1_000_000
             || self.objects > 1_000_000
             || self
@@ -291,6 +291,49 @@ fn read_image(
 }
 
 impl SharedPool {
+    fn guarded_checkpoint_source(path: &Path, expected_pool: Uuid) -> io::Result<Self> {
+        let lease = maintenance::exclusive(path, expected_pool)?;
+        let pool = Self::open_with_lease(path, Some(lease))?;
+        if pool.id != expected_pool || !pool.is_maintenance_owner() {
+            return Err(invalid(
+                "guarded shared pool changed during checkpoint opening",
+            ));
+        }
+        Ok(pool)
+    }
+
+    /// Create a checkpoint while holding the named source pool's exclusive
+    /// compatibility lease. Its members are captured one at a time.
+    pub fn checkpoint_guarded_source(
+        path: &Path,
+        expected_pool: Uuid,
+        into: &Path,
+        expected_roots: ObjectId,
+        options: PoolCheckpointOptions,
+    ) -> io::Result<PoolCheckpoint> {
+        Self::guarded_checkpoint_source(path, expected_pool)?.checkpoint_retained_with_options(
+            into,
+            expected_roots,
+            options,
+        )
+    }
+
+    /// Check recovery coverage against the named guarded source while
+    /// keeping the compatible writers excluded for the observation.
+    pub fn check_guarded_recovery_source(
+        source: &Path,
+        expected_pool: Uuid,
+        image: &Path,
+        expected_checkpoint: ObjectId,
+        budget: Option<u64>,
+    ) -> io::Result<PoolRecoveryCheck> {
+        Self::guarded_checkpoint_source(source, expected_pool)?.check_retained_recovery_with_budget(
+            image,
+            expected_checkpoint,
+            budget,
+        )
+    }
+
     /// Export only the complete exact retained closure of the enrolled members.
     /// The output is an inert checkpoint, never a second live pool.
     pub fn checkpoint_retained(

@@ -74,6 +74,9 @@ pub(super) enum PoolCommand {
     /// Build a separate recovery image containing the exact enrolled root closure.
     Checkpoint {
         path: PathBuf,
+        /// Hold the named format-4 guarded source exclusively; supports wide enrollment.
+        #[arg(long)]
+        expect_pool: Option<uuid::Uuid>,
         #[arg(long)]
         into: PathBuf,
         #[arg(long)]
@@ -99,6 +102,9 @@ pub(super) enum PoolCommand {
     CheckRecovery {
         source: PathBuf,
         checkpoint: PathBuf,
+        /// Hold the named format-4 guarded source exclusively; supports wide enrollment.
+        #[arg(long)]
+        expect_pool: Option<uuid::Uuid>,
         #[arg(long)]
         expect_checkpoint: ravel::object::ObjectId,
         /// Independently admit this many decoded bytes before opening the image.
@@ -305,13 +311,24 @@ pub(super) fn run(cli: &crate::Cli, command: &PoolCommand) -> io::Result<()> {
         checkpoint,
         expect_checkpoint,
         byte_budget,
+        expect_pool,
     } = command
     {
-        let result = SharedPool::open(source)?.check_retained_recovery_with_budget(
-            checkpoint,
-            *expect_checkpoint,
-            *byte_budget,
-        )?;
+        let result = if let Some(pool) = expect_pool {
+            SharedPool::check_guarded_recovery_source(
+                source,
+                *pool,
+                checkpoint,
+                *expect_checkpoint,
+                *byte_budget,
+            )?
+        } else {
+            SharedPool::open(source)?.check_retained_recovery_with_budget(
+                checkpoint,
+                *expect_checkpoint,
+                *byte_budget,
+            )?
+        };
         let mut out = io::stdout().lock();
         return if cli.json {
             writeln!(out, "{}", json!({"schema":1,"recovery_check":result}))
@@ -330,18 +347,26 @@ pub(super) fn run(cli: &crate::Cli, command: &PoolCommand) -> io::Result<()> {
             path,
             into,
             expect_root_set,
+            expect_pool,
             packed,
             group_metadata,
             byte_budget,
-        } => Some(SharedPool::open(path)?.checkpoint_retained_with_options(
-            into,
-            *expect_root_set,
-            ravel::shared_pool::PoolCheckpointOptions {
+        } => {
+            let options = ravel::shared_pool::PoolCheckpointOptions {
                 packed: *packed,
                 group_metadata: *group_metadata,
                 byte_budget: *byte_budget,
-            },
-        )?),
+            };
+            Some(if let Some(pool) = expect_pool {
+                SharedPool::checkpoint_guarded_source(path, *pool, into, *expect_root_set, options)?
+            } else {
+                SharedPool::open(path)?.checkpoint_retained_with_options(
+                    into,
+                    *expect_root_set,
+                    options,
+                )?
+            })
+        }
         PoolCommand::VerifyCheckpoint { path, byte_budget } => Some(
             SharedPool::verify_retained_checkpoint_with_budget(path, *byte_budget)?,
         ),

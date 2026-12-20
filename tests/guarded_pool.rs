@@ -481,6 +481,56 @@ fn guarded_maintenance_captures_many_independent_member_roots_without_writer_res
         roots.root_set
     );
     let missing = root.join(format!("owner-{}", N - 1));
-    fs::rename(missing, root.join("offline")).unwrap();
+    fs::rename(&missing, root.join("offline")).unwrap();
     assert!(SharedPool::audit_guarded(&bank, id, roots.root_set.parse().unwrap(), 0).is_err());
+    fs::rename(root.join("offline"), &missing).unwrap();
+
+    let root_set = roots.root_set.parse().unwrap();
+    let tip = Repository::open(&missing)
+        .unwrap()
+        .read_branch(&"main".parse().unwrap())
+        .unwrap()
+        .unwrap();
+    let image = root.join("image");
+    let checkpoint = SharedPool::checkpoint_guarded_source(
+        &bank,
+        id,
+        &image,
+        root_set,
+        ravel::shared_pool::PoolCheckpointOptions {
+            packed: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(checkpoint.repositories, N);
+    assert_eq!(checkpoint.objects, N * 3 + 1);
+    assert!(checkpoint.packed);
+    let expected = checkpoint.checkpoint.parse().unwrap();
+    let projected =
+        SharedPool::check_guarded_recovery_source(&bank, id, &image, expected, None).unwrap();
+    assert!(projected.exact_root_set);
+    let recovered = root.join("recovered");
+    assert!(
+        SharedPool::recover_retained_checkpoint_guarded(&image, &recovered, expected, None)
+            .is_err()
+    );
+    assert!(!recovered.exists());
+    fs::rename(&bank, root.join("bank-offline")).unwrap();
+    let restored =
+        SharedPool::recover_retained_checkpoint_guarded(&image, &recovered, expected, None)
+            .unwrap();
+    assert_eq!(restored.checkpoint, checkpoint.checkpoint);
+    for n in 0..N {
+        Repository::rebind_shared_pool(&root.join(format!("owner-{n}")), &recovered, id).unwrap();
+    }
+    let restored_roots = SharedPool::audit_guarded(&recovered, id, root_set, 0).unwrap();
+    assert_eq!(restored_roots.retained_objects_observed, N * 3 + 1);
+    let repo = Repository::open(&missing).unwrap();
+    assert_eq!(
+        repo.read_branch(&"main".parse().unwrap()).unwrap(),
+        Some(tip)
+    );
+    let verify = repo.verify(true).unwrap();
+    assert_eq!(verify.staged, 1);
 }

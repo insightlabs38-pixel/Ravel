@@ -427,3 +427,22 @@ The native fixture covered five process exits, including before and
 after the catalog commit, with an earlier surviving legacy owner
 distinct from the current route.
 [Real receipt](../../research/storage/GUARDED_PACK_QUARANTINE_REAL.json).
+
+### Checkpoint wide guarded pools
+
+Use `ravel pool checkpoint PATH --expect-pool UUID --expect-root-set ROOT
+--into NEW_IMAGE [--packed]` to hold the source pool's exclusive lease
+through checkpointing. An ordinary advisory checkpoint retains its
+previous reservation bounds. Use `pool check-recovery SOURCE IMAGE
+--expect-pool UUID --expect-checkpoint CHECKPOINT` to verify the wide
+image against the current guarded source. The stored manifest encoding,
+root identities and decoded-byte budget do not change. Older readers
+refuse images outside their previous enrollment limit.
+
+The 128-owner trial built and verified a packed checkpoint with 385 typed
+objects and a 48-descriptor limit. Recovery refused while the original
+pool was online. After it was moved aside, a new guarded pool recovered
+all objects, all 128 rebindings and the final owner's staged Blob. The
+previous executable opened the rebound owners but refused the wider
+checkpoint rather than reading a partial closure.
+[Exact receipt](../../research/storage/GUARDED_WIDE_CHECKPOINT_RECOVERY.json).

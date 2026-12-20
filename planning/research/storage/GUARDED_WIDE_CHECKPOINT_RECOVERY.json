@@ -1,0 +1,17 @@
+{
+  "checkpoint": "bffa0a2882c0364788c4b82047d10b8f640cd8ba8b3d387fee2c49febafa7da8",
+  "file_descriptor_limit": 48,
+  "members": 128,
+  "observe_ms": 257.976,
+  "offline_source_recovery": true,
+  "old_width_refused": true,
+  "older_image_reader_refused": true,
+  "retained_objects": 385,
+  "root_set": "c277980c072aa8a55c1b25bec8f9bb36e6651c0672691204383343daf548dca3",
+  "same_small_receipt": true,
+  "small_exact_receipt": "8681fefe717e1ea295f5162607338fddd42b69f1ae8794de0211a45ba968bb61",
+  "staged_retained": true,
+  "verified_rebindings": 128,
+  "writer_reservation_us": 0,
+  "previous_reader_revision": "4c44c0d14107771485de4085a644722817d5b1401b375617d7ce0b8c09e7cbe5"
+}
