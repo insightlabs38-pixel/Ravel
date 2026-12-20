@@ -899,6 +899,9 @@ struct S3ProjectPushArgs {
     /// Explicitly admit this many decoded Project object bytes.
     #[arg(long)]
     byte_budget: Option<u64>,
+    /// Publish a paged object catalog for wider Projects; older readers refuse.
+    #[arg(long)]
+    paged_bank: bool,
 }
 
 #[cfg(feature = "s3")]
@@ -1153,6 +1156,7 @@ fn s3(cli: &crate::Cli, args: &S3Args) -> io::Result<serde_json::Value> {
             from,
             branch,
             expect,
+            paged_bank,
             ..
         })) => {
             let at = cli
@@ -1161,7 +1165,12 @@ fn s3(cli: &crate::Cli, args: &S3Args) -> io::Result<serde_json::Value> {
                 .map(Ok)
                 .unwrap_or_else(std::env::current_dir)?;
             let project = crate::cli_project::project_at(&at)?;
-            json!({"schema":1,"project_transfer":remote.push_project(&project,from,branch,*expect)?})
+            let receipt = if *paged_bank {
+                remote.push_project_with_paged_bank(&project, from, branch, *expect)?
+            } else {
+                remote.push_project(&project, from, branch, *expect)?
+            };
+            json!({"schema":1,"project_transfer":receipt})
         }
         S3Command::Project(S3ProjectCommand::Clone(S3ProjectCloneArgs {
             project,

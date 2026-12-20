@@ -75,6 +75,8 @@ pub struct ProjectFetchOptions<'a> {
     pub reuse_local_metadata: bool,
 }
 
+mod paged;
+
 const MAX_BANK_OBJECTS: usize = 131_072;
 const MAX_WITNESS: usize = 1024;
 const MAX_BANK_PARTS: usize = 65_536;
@@ -174,12 +176,17 @@ impl Descriptor {
         budget_limit: Option<u64>,
         mut visit: impl FnMut(ObjectId, Kind, &'a BankRecord),
     ) -> io::Result<u64> {
-        if !matches!(self.schema, 1 | 2)
+        if !matches!(self.schema, 1..=3)
             || self.project != project
             || self.snapshot != snapshot.to_string()
             || self.header.is_empty()
             || self.header.len() > crate::project_exchange::MAX_HEADER
-            || self.records.len() > MAX_BANK_OBJECTS
+            || self.records.len()
+                > if self.schema == 3 {
+                    paged::MAX_RECORDS
+                } else {
+                    MAX_BANK_OBJECTS
+                }
         {
             return Err(invalid(
                 "S3 Project object descriptor identity or limits differ",
@@ -189,55 +196,95 @@ impl Descriptor {
         let mut bytes = 0u64;
         let mut parts = 0;
         for row in &self.records {
-            let id: ObjectId = row.id.parse().map_err(io::Error::other)?;
-            let kind = Kind::try_from(row.kind).map_err(io::Error::other)?;
-            if !matches!(kind, Kind::Blob | Kind::Tree | Kind::Commit)
-                || previous.is_some_and(|old| old >= id)
-                || row
-                    .etag
-                    .as_ref()
-                    .is_some_and(|value| value.is_empty() || value.len() > MAX_WITNESS)
-                || row
-                    .version
-                    .as_ref()
-                    .is_some_and(|value| value.is_empty() || value.len() > MAX_WITNESS)
-            {
-                return Err(invalid("invalid S3 Project object descriptor row"));
-            }
-            if row.parts.is_empty() {
-                if row.bytes > MAX_OBJECT as u64 {
-                    return Err(invalid("S3 Project row exceeds single-object limit"));
-                }
-            } else {
-                if self.schema != 2
-                    || kind != Kind::Blob
-                    || row.bytes <= MAX_OBJECT as u64
-                    || row.bytes > MAX_TOTAL
-                    || row.etag.is_some()
-                    || row.version.is_some()
-                    || row.parts.len() as u64 != row.bytes.div_ceil(PART as u64)
-                {
-                    return Err(invalid("invalid segmented S3 Project object descriptor"));
-                }
-                parts += row.parts.len();
-                if parts > MAX_BANK_PARTS {
-                    return Err(invalid("S3 Project bank exceeds part count limit"));
-                }
-                let valid = |s: &str| !s.is_empty() && s.len() <= MAX_WITNESS;
-                for part in &row.parts {
-                    let _: ObjectId = part.id.parse().map_err(io::Error::other)?;
-                    if part.etag.as_deref().is_some_and(|e| !valid(e))
-                        || part.version.as_deref().is_some_and(|v| !valid(v))
-                    {
-                        return Err(invalid("invalid S3 Project part witness"));
-                    }
-                }
-            }
+            let (id, kind) = check_bank_row(row, self.schema, previous, &mut parts)?;
             charge_project_transfer(&mut bytes, row.bytes, budget_limit)?;
             visit(id, kind, row);
             previous = Some(id);
         }
         Ok(bytes)
+    }
+}
+
+fn check_bank_row(
+    row: &BankRecord,
+    schema: u8,
+    previous: Option<ObjectId>,
+    parts: &mut usize,
+) -> io::Result<(ObjectId, Kind)> {
+    let id: ObjectId = row.id.parse().map_err(io::Error::other)?;
+    let kind = Kind::try_from(row.kind).map_err(io::Error::other)?;
+    if !matches!(kind, Kind::Blob | Kind::Tree | Kind::Commit)
+        || previous.is_some_and(|old| old >= id)
+        || row
+            .etag
+            .as_ref()
+            .is_some_and(|value| value.is_empty() || value.len() > MAX_WITNESS)
+        || row
+            .version
+            .as_ref()
+            .is_some_and(|value| value.is_empty() || value.len() > MAX_WITNESS)
+    {
+        return Err(invalid("invalid S3 Project object descriptor row"));
+    }
+    if row.parts.is_empty() {
+        if row.bytes > MAX_OBJECT as u64 {
+            return Err(invalid("S3 Project row exceeds single-object limit"));
+        }
+    } else {
+        if schema == 1
+            || kind != Kind::Blob
+            || row.bytes <= MAX_OBJECT as u64
+            || row.bytes > MAX_TOTAL
+            || row.etag.is_some()
+            || row.version.is_some()
+            || row.parts.len() as u64 != row.bytes.div_ceil(PART as u64)
+        {
+            return Err(invalid("invalid segmented S3 Project object descriptor"));
+        }
+        *parts += row.parts.len();
+        if *parts > MAX_BANK_PARTS {
+            return Err(invalid("S3 Project bank exceeds part count limit"));
+        }
+        let valid = |s: &str| !s.is_empty() && s.len() <= MAX_WITNESS;
+        for part in &row.parts {
+            let _: ObjectId = part.id.parse().map_err(io::Error::other)?;
+            if part.etag.as_deref().is_some_and(|e| !valid(e))
+                || part.version.as_deref().is_some_and(|v| !valid(v))
+            {
+                return Err(invalid("invalid S3 Project part witness"));
+            }
+        }
+    }
+    Ok((id, kind))
+}
+
+enum ExportCatalog<'a> {
+    Ordinary(Descriptor, usize),
+    Paged(paged::SelectedCatalog<'a>),
+}
+
+impl ExportCatalog<'_> {
+    fn header(&self) -> &str {
+        match self {
+            Self::Ordinary(descriptor, _) => &descriptor.header,
+            Self::Paged(catalog) => catalog.header(),
+        }
+    }
+
+    fn bytes(&self) -> usize {
+        match self {
+            Self::Ordinary(_, size) => *size,
+            Self::Paged(catalog) => catalog.read_bytes(),
+        }
+    }
+
+    fn row(&self, id: ObjectId, kind: Kind) -> io::Result<std::borrow::Cow<'_, BankRecord>> {
+        match self {
+            Self::Ordinary(descriptor, _) => {
+                descriptor.row(id, kind).map(std::borrow::Cow::Borrowed)
+            }
+            Self::Paged(catalog) => catalog.row(id, kind).map(std::borrow::Cow::Owned),
+        }
     }
 }
 
@@ -252,12 +299,34 @@ impl S3Remote {
         self.push_project_bank_with(project, source, branch, expected, || {})
     }
 
+    pub fn push_project_with_paged_bank(
+        &self,
+        project: &Project,
+        source: &SnapshotSelector,
+        branch: &BranchName,
+        expected: Option<ObjectId>,
+    ) -> io::Result<ProjectExchangeReceipt> {
+        self.push_project_bank_with_policy(project, source, branch, expected, true, || {})
+    }
+
     pub(super) fn push_project_bank_with(
         &self,
         project: &Project,
         source: &SnapshotSelector,
         branch: &BranchName,
         expected: Option<ObjectId>,
+        before_publish: impl FnOnce(),
+    ) -> io::Result<ProjectExchangeReceipt> {
+        self.push_project_bank_with_policy(project, source, branch, expected, false, before_publish)
+    }
+
+    fn push_project_bank_with_policy(
+        &self,
+        project: &Project,
+        source: &SnapshotSelector,
+        branch: &BranchName,
+        expected: Option<ObjectId>,
+        mut paged_bank: bool,
         before_publish: impl FnOnce(),
     ) -> io::Result<ProjectExchangeReceipt> {
         let project_id = project.info().id;
@@ -284,6 +353,7 @@ impl S3Remote {
                     project_id,
                     base,
                 )?;
+                paged_bank |= descriptor.schema == 3;
                 previous_header = Some(descriptor.header);
                 for record in descriptor.records {
                     earlier.insert(
@@ -337,6 +407,26 @@ impl S3Remote {
             ));
         }
 
+        // Reject an inadmissible catalog before uploading any bodies. A
+        // repeated ID across distinct member repositories consumes one row.
+        let row_limit = if paged_bank {
+            paged::MAX_RECORDS
+        } else {
+            MAX_BANK_OBJECTS
+        };
+        if receipt.objects > row_limit {
+            let mut unique = std::collections::BTreeSet::new();
+            for id in plan.groups.iter().flat_map(|group| group.records.keys()) {
+                if unique.insert(*id) && unique.len() > row_limit {
+                    return Err(invalid(if paged_bank {
+                        "paged S3 Project inventory exceeds record limit"
+                    } else {
+                        "S3 Project inventory exceeds legacy record limit; use --paged-bank"
+                    }));
+                }
+            }
+        }
+
         let mut pending = Vec::new();
         let mut pending_bytes = 0usize;
         let mut seen: BTreeMap<ObjectId, (Kind, usize)> = BTreeMap::new();
@@ -354,9 +444,6 @@ impl S3Remote {
                         self.project_byte_budget,
                     )?;
                     continue;
-                }
-                if seen.len() == MAX_BANK_OBJECTS {
-                    return Err(invalid("S3 Project inventory exceeds record limit"));
                 }
                 let previous = earlier.get(&id).cloned();
                 if reconcile && previous.is_none() {
@@ -449,7 +536,9 @@ impl S3Remote {
         receipt.object_transfer = Some(transferred);
         if !reconcile {
             let descriptor = Descriptor {
-                schema: if admitted.values().any(|row| !row.parts.is_empty()) {
+                schema: if paged_bank {
+                    3
+                } else if admitted.values().any(|row| !row.parts.is_empty()) {
                     2
                 } else {
                     1
@@ -459,15 +548,12 @@ impl S3Remote {
                 header,
                 records: admitted.into_values().collect(),
             };
-            let payload = encode(&descriptor)?;
-            if payload.len() > MAX_OBJECT {
-                return Err(invalid("S3 Project descriptor exceeds control byte limit"));
-            }
-            let bank = blob_id(&payload);
-            let key = self
-                .transport
-                .key(&format!("project-object-banks/{bank}"))?;
-            self.transport.confirm_batch(vec![(key, payload)], false)?;
+            descriptor.validate(project_id, target, self.project_byte_budget, |_, _, _| {})?;
+            let bank = if paged_bank {
+                self.publish_paged_descriptor(descriptor)?
+            } else {
+                self.publish_bank_root(encode(&descriptor)?)?
+            };
             let pointer = self
                 .transport
                 .key(&format!("projects/{project_id}/refs/{}", branch.as_str()))?;
@@ -745,13 +831,25 @@ impl S3Remote {
         Ok(())
     }
 
+    fn publish_bank_root(&self, payload: Vec<u8>) -> io::Result<ObjectId> {
+        if payload.len() > MAX_OBJECT {
+            return Err(invalid("S3 Project descriptor exceeds control byte limit"));
+        }
+        let bank = blob_id(&payload);
+        let key = self
+            .transport
+            .key(&format!("project-object-banks/{bank}"))?;
+        self.transport.confirm_batch(vec![(key, payload)], false)?;
+        Ok(bank)
+    }
+
     fn read_bank_descriptor(
         &self,
         bank: ObjectId,
         project: Uuid,
         snapshot: ObjectId,
     ) -> io::Result<Descriptor> {
-        let (descriptor, _) = self.decode_bank_descriptor(bank)?;
+        let (descriptor, _) = self.decode_bank_descriptor(bank, project, snapshot)?;
         descriptor.validate(project, snapshot, self.project_byte_budget, |_, _, _| {})?;
         verify_project_bank_header(descriptor.header.as_bytes(), project, snapshot)?;
         Ok(descriptor)
@@ -763,16 +861,14 @@ impl S3Remote {
         project: Uuid,
         snapshot: ObjectId,
     ) -> io::Result<(Descriptor, usize)> {
-        let (descriptor, bytes) = self.decode_bank_descriptor(bank)?;
+        let (descriptor, bytes) = self.decode_bank_descriptor(bank, project, snapshot)?;
         // Description and sparse reads use their own bounded control and
         // selected-body budgets. Sibling payload totals grant no authority.
         descriptor.validate(project, snapshot, Some(u64::MAX), |_, _, _| {})?;
         Ok((descriptor, bytes))
     }
 
-    // Digest and wire canonicality are checked here. Consumers must run
-    // typed validation before consulting the inventory or writing a stage.
-    fn decode_bank_descriptor(&self, bank: ObjectId) -> io::Result<(Descriptor, usize)> {
+    fn fetch_bank_root(&self, bank: ObjectId) -> io::Result<ObjectData> {
         let key = self
             .transport
             .key(&format!("project-object-banks/{bank}"))?;
@@ -783,7 +879,19 @@ impl S3Remote {
         if blob_id(&raw.bytes) != bank {
             return Err(invalid("S3 Project bank descriptor digest changed"));
         }
-        let descriptor: Descriptor = decode(&raw.bytes)?;
+        Ok(raw)
+    }
+
+    fn decode_ordinary_bank(&self, bytes: &[u8]) -> io::Result<Descriptor> {
+        let ordinary: Descriptor = decode(bytes)?;
+        if !matches!(ordinary.schema, 1 | 2) {
+            return Err(invalid("unsupported monolithic Project bank format"));
+        }
+        self.check_bank_profile(&ordinary)?;
+        Ok(ordinary)
+    }
+
+    fn check_bank_profile(&self, descriptor: &Descriptor) -> io::Result<()> {
         if descriptor
             .records
             .iter()
@@ -791,7 +899,43 @@ impl S3Remote {
         {
             return Err(invalid("Project bank exceeds the remote Blob profile"));
         }
-        Ok((descriptor, raw.bytes.len()))
+        Ok(())
+    }
+
+    // Digest and wire canonicality are checked here. Consumers must run
+    // typed validation before consulting the inventory or writing a stage.
+    fn decode_bank_descriptor(
+        &self,
+        bank: ObjectId,
+        project: Uuid,
+        snapshot: ObjectId,
+    ) -> io::Result<(Descriptor, usize)> {
+        let raw = self.fetch_bank_root(bank)?;
+        if raw.bytes.starts_with(paged::MAGIC) {
+            let (descriptor, size) = self.read_paged_descriptor(&raw.bytes, project, snapshot)?;
+            self.check_bank_profile(&descriptor)?;
+            Ok((descriptor, size))
+        } else {
+            Ok((self.decode_ordinary_bank(&raw.bytes)?, raw.bytes.len()))
+        }
+    }
+
+    fn load_path_export_catalog(
+        &self,
+        bank: ObjectId,
+        project: Uuid,
+        snapshot: ObjectId,
+    ) -> io::Result<ExportCatalog<'_>> {
+        let raw = self.fetch_bank_root(bank)?;
+        if raw.bytes.starts_with(paged::MAGIC) {
+            Ok(ExportCatalog::Paged(paged::SelectedCatalog::open(
+                self, &raw.bytes, project, snapshot,
+            )?))
+        } else {
+            let descriptor = self.decode_ordinary_bank(&raw.bytes)?;
+            descriptor.validate(project, snapshot, Some(u64::MAX), |_, _, _| {})?;
+            Ok(ExportCatalog::Ordinary(descriptor, raw.bytes.len()))
+        }
     }
 
     fn selected_bank_head(
@@ -890,7 +1034,7 @@ impl S3Remote {
         project.tracking_bindings(&request)?;
         let (snapshot, bank) =
             self.selected_bank_head(id, branch, Some(expected_snapshot), "Project fetch")?;
-        let (descriptor, descriptor_bytes) = self.decode_bank_descriptor(bank)?;
+        let (descriptor, descriptor_bytes) = self.decode_bank_descriptor(bank, id, snapshot)?;
         let (expected, _) = descriptor.inventory(id, snapshot, self.project_byte_budget)?;
         let plan =
             ProjectReceivePlan::new(project, &request, descriptor.header.as_bytes(), snapshot)?;
@@ -1047,13 +1191,19 @@ impl S3Remote {
     ) -> io::Result<(ComponentPathExport, u64, usize)> {
         let (snapshot, bank) =
             self.selected_bank_head(project, reference, expected, "path export")?;
-        let (descriptor, descriptor_bytes) = self.load_bank_descriptor(bank, project, snapshot)?;
+        let catalog = self.load_path_export_catalog(bank, project, snapshot)?;
         let selected =
-            select_banked_component(descriptor.header.as_bytes(), project, snapshot, name)?;
+            select_banked_component(catalog.header().as_bytes(), project, snapshot, name)?;
         let budget = SparseBudget::default();
-        let result =
-            self.export_project_component(&descriptor, &budget, selected, Some(paths), into, None)?;
-        Ok((result, budget.bytes.get(), descriptor_bytes))
+        let result = self.export_project_component(
+            |id, kind| catalog.row(id, kind),
+            &budget,
+            selected,
+            Some(paths),
+            into,
+            None,
+        )?;
+        Ok((result, budget.bytes.get(), catalog.bytes()))
     }
 
     /// Export a subset of verified current working files. No Project refs are created.
@@ -1110,7 +1260,7 @@ impl S3Remote {
             .then(WorkspaceDonors::default);
         let export = export_banked_workspace(selected, into, move |component, paths, stage| {
             self.export_project_component(
-                &descriptor,
+                |id, kind| descriptor.row(id, kind).map(std::borrow::Cow::Borrowed),
                 counters,
                 component,
                 paths,
@@ -1121,9 +1271,9 @@ impl S3Remote {
         Ok((export, budget.bytes.get(), descriptor_bytes))
     }
 
-    fn export_project_component(
+    fn export_project_component<'a>(
         &self,
-        descriptor: &Descriptor,
+        lookup: impl Fn(ObjectId, Kind) -> io::Result<std::borrow::Cow<'a, BankRecord>>,
         budget: &SparseBudget,
         selected: SelectedComponent,
         paths: Option<&[crate::path::RepoPath]>,
@@ -1152,7 +1302,7 @@ impl S3Remote {
             into,
             donors.is_some(),
             |id, kind| {
-                let row = descriptor.row(id, kind)?;
+                let row = lookup(id, kind)?;
                 if row.bytes > bundle::MAX_METADATA {
                     return Err(invalid("selected Project metadata exceeds decoded limit"));
                 }
@@ -1164,7 +1314,7 @@ impl S3Remote {
                 Ok(object)
             },
             |id, output| {
-                let row = descriptor.row(id, Kind::Blob)?;
+                let row = lookup(id, Kind::Blob)?;
                 if let Some(cache) = donors.as_deref_mut() {
                     if cache.copy(id, row.bytes, output, budget)? {
                         return Ok(());
@@ -1185,7 +1335,7 @@ impl S3Remote {
                     reserve(row.bytes)?;
                     let mut hasher = blob_hasher(row.bytes);
                     let mut buffered = io::BufWriter::with_capacity(128 << 10, &mut *output);
-                    self.stream_project_parts(row, |chunk| {
+                    self.stream_project_parts(&row, |chunk| {
                         hasher.update(chunk);
                         buffered.write_all(chunk)
                     })?;
@@ -1224,7 +1374,7 @@ impl S3Remote {
     ) -> io::Result<ComponentProjection> {
         let (snapshot, bank) =
             self.selected_bank_head(project, reference, expected, "component clone")?;
-        let (descriptor, _) = self.decode_bank_descriptor(bank)?;
+        let (descriptor, _) = self.decode_bank_descriptor(bank, project, snapshot)?;
         let mut rows = BTreeMap::new();
         descriptor.validate(project, snapshot, Some(u64::MAX), |id, _, row| {
             rows.insert(id, row);
@@ -1976,6 +2126,15 @@ mod tests {
 
     #[test]
     fn project_path_export_verifies_the_pin_and_only_reads_selected_paths() {
+        qualify_project_path_export(false);
+    }
+
+    #[test]
+    fn selected_paged_path_export_checks_only_the_admitted_catalog_pages() {
+        qualify_project_path_export(true);
+    }
+
+    fn qualify_project_path_export(paged: bool) {
         use crate::{format::Identity, project::ComponentSpec};
         let temp = tempfile::tempdir().unwrap();
         let app = temp.path().join("app");
@@ -2037,9 +2196,16 @@ mod tests {
         })
         .unwrap();
         let identity = project.info().id;
-        remote
-            .push_project(&project, &SnapshotSelector::Id(snapshot.id), &branch, None)
-            .unwrap();
+        let selector = SnapshotSelector::Id(snapshot.id);
+        if paged {
+            remote
+                .push_project_with_paged_bank(&project, &selector, &branch, None)
+                .unwrap();
+        } else {
+            remote
+                .push_project(&project, &selector, &branch, None)
+                .unwrap();
+        }
         for body in [old.as_slice(), omitted.as_slice()] {
             let key = remote
                 .transport
@@ -2063,6 +2229,15 @@ mod tests {
             (1, 1)
         );
         assert!(objects < 2048 && descriptor > 0);
+        if paged {
+            let (_, bank) = remote
+                .selected_bank_head(identity, &branch, Some(snapshot.id), "test")
+                .unwrap();
+            let (_, all) = remote
+                .load_bank_descriptor(bank, identity, snapshot.id)
+                .unwrap();
+            assert!(descriptor < all, "selected {descriptor}, full {all}");
+        }
         assert_eq!(fs::read(keep.join("doc/readme")).unwrap(), wanted);
         assert!(!keep.join("omitted").exists());
         assert!(!keep.join(".ravel").exists());

@@ -59,7 +59,11 @@ if (( image_bytes >= 2 << 30 )); then
     deny_budget s3 project project-push --from "$tip" --expect "$initial"
 fi
 test "$(s3 . project-describe --project "$project" |jq -er .inventory.snapshot)" = "$initial"
-s3 project project-push --from "$tip" --expect "$initial" --byte-budget "$cap" >"$root/push.json"
+declare -a paged=()
+if [[ "${RAVEL_S3_PROJECT_PAGED_TRANSITION:-0}" == 1 ]]; then
+    paged+=(--paged-bank)
+fi
+s3 project project-push --from "$tip" --expect "$initial" --byte-budget "$cap" "${paged[@]}" >"$root/push.json"
 for label in project app lib; do mv "$root/$label" "$root/$label-offline"; done
 test "$(s3 . project-describe --project "$project" |jq -er .inventory.snapshot)" = "$tip"
 

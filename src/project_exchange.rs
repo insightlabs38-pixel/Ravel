@@ -32,7 +32,7 @@ pub use fetch::{ProjectFetchProvider, ProjectFetchReceipt};
 const MAGIC: &[u8] = b"RAVEL-PROJECT-BUNDLE\x01";
 const REF_MAGIC: &[u8] = b"RAVEL-PROJECT-BUNDLE\x02";
 pub(crate) const MAX_HEADER: usize = 16 << 20;
-const MAX_OBJECTS: usize = 1_000_000;
+pub(crate) const MAX_OBJECTS: usize = 1_000_000;
 const MAX_REPOSITORIES: usize = 1024;
 pub(super) const MAX_WIRE: u64 =
     bundle::MAX_BYTES + (MAX_HEADER + MAX_OBJECTS * 41 + MAX_REPOSITORIES * 20 + 64) as u64;

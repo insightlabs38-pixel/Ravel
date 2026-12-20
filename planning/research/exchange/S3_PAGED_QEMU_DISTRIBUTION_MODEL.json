@@ -1,0 +1,36 @@
+{
+  "added": 18439,
+  "additive_overlay_pages": 10,
+  "additive_overlay_rows": 18439,
+  "fixed_count_one_added": {
+    "current_max_rows": 2048,
+    "current_pages": 151,
+    "previous_pages": 151,
+    "unchanged_pages": 76
+  },
+  "fixed_count_whole_update": {
+    "current_max_rows": 2048,
+    "current_pages": 160,
+    "previous_pages": 151,
+    "unchanged_pages": 0
+  },
+  "fixed_prefix_one_added": {
+    "current_max_rows": 1333,
+    "current_pages": 256,
+    "previous_pages": 256,
+    "unchanged_pages": 255
+  },
+  "fixed_prefix_whole_update": {
+    "current_max_rows": 1387,
+    "current_pages": 256,
+    "previous_pages": 256,
+    "unchanged_pages": 0
+  },
+  "new": "1ab5eb4efb91a3d4569b0df6e824cc08ab4bd8ec",
+  "new_objects": 327331,
+  "old": "359c41abe32638adad503e386969fa428cecff52",
+  "old_objects": 308892,
+  "removed": 0,
+  "scope": "Git object IDs as a partitioning proxy, not native S3 timing",
+  "v1_v2_row_limit": 131072
+}

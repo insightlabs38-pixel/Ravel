@@ -1,0 +1,42 @@
+{
+  "cases": [
+    {
+      "leaf": "10c2c0c3d62137a46deee939bc5e6ad677a518c5",
+      "logical_amplification": 1032.81,
+      "metadata_payload_bytes": 5218,
+      "path": "VERSION",
+      "required_prefixes": 2,
+      "typed_metadata_objects": 2,
+      "whole_prefix_payload_bytes": 5389206
+    },
+    {
+      "leaf": "528c65ddb602e23dac77d929f75a90143b7cd713",
+      "logical_amplification": 1231.48,
+      "metadata_payload_bytes": 9132,
+      "path": "hw/arm/vexpress.c",
+      "required_prefixes": 4,
+      "typed_metadata_objects": 4,
+      "whole_prefix_payload_bytes": 11245868
+    },
+    {
+      "leaf": "9b6364a266dc18a1020db25a0620336634a73309",
+      "logical_amplification": 1149.1,
+      "metadata_payload_bytes": 6875,
+      "path": "linux-user/syscall.c",
+      "required_prefixes": 3,
+      "typed_metadata_objects": 3,
+      "whole_prefix_payload_bytes": 7900059
+    },
+    {
+      "leaf": "6855b94bbf6449734126ce6910c6de1673a794a5",
+      "logical_amplification": 1321.77,
+      "metadata_payload_bytes": 8364,
+      "path": "include/qemu/osdep.h",
+      "required_prefixes": 4,
+      "typed_metadata_objects": 4,
+      "whole_prefix_payload_bytes": 11055288
+    }
+  ],
+  "scope": "Git metadata wire model; excludes indexes, caches, transport, and timing",
+  "tip": "1ab5eb4efb91a3d4569b0df6e824cc08ab4bd8ec"
+}

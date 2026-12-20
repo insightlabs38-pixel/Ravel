@@ -664,3 +664,24 @@ restore and its single-header export still worked at defaults. Smaller
 scopes refused without publishing; the large Blob fixture repeats bytes
 and is not a network throughput benchmark.
 [Exact receipt](../../research/exchange/S3_PROJECT_WIDE_BUDGET_RUSTFS.json).
+
+### Paged Project object catalogs
+
+Use `project-push --paged-bank` for a new publication that exceeds the
+ordinary 131,072-row catalog or needs selective control reads. Later pushes
+continue the existing paged layout. Older readers refuse the new bank;
+ordinary banks retain their wire format. The catalog is bounded separately
+from decoded object transfer, and each page is verified before use. Global
+verification is still required for whole-bank operations. A single-component
+path export reads only the pages it reaches, and never fetches unrelated
+component object bodies.
+
+A real RustFS test restored a 132,003-object Project with a 131,073-Commit
+controlled history and real QOI. The exact QOI header used 278,923 control
+bytes instead of reading the full 18,678,272-byte catalog, 98.5% less.
+A [second real provider test](../../research/exchange/S3_PROJECT_PAGED_TRANSITION_RUSTFS.json)
+advanced a regular Ravel/QOI bank to paged form with a segmented 72 MiB
+Blob, then restored and tracked the exact new Snapshot. The
+[wide receipt](../../research/exchange/S3_PROJECT_PAGED_BANK_RUSTFS.json)
+and [design study](../../research/exchange/S3_PAGED_PROJECT_MODEL.md)
+separate control traffic from payload and modeled results.

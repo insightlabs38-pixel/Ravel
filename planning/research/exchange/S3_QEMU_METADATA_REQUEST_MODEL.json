@@ -1,0 +1,23 @@
+{
+  "max_metadata_prefix_payload": 3268098,
+  "median_metadata_prefix_payload": 2764288,
+  "metadata_prefix_partitions": 256,
+  "metadata_sizes": {
+    "above_4K": 64185,
+    "at_most_4K": 131638
+  },
+  "one_request_per_metadata_body": 195823,
+  "optimistic_one_request_per_metadata_prefix": 256,
+  "scope": "Git wire inventory as an S3 workload model; not native Ravel throughput",
+  "tip": "1ab5eb4efb91a3d4569b0df6e824cc08ab4bd8ec",
+  "typed_counts": {
+    "blob": 131508,
+    "commit": 55397,
+    "tree": 140426
+  },
+  "typed_logical_bytes": {
+    "blob": 5781207960,
+    "commit": 37786650,
+    "tree": 670824764
+  }
+}
