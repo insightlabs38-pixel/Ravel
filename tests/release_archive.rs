@@ -29,6 +29,23 @@ fn archive_fixture(use_s3: bool) {
     let project = Project::initialize(&root, "history").unwrap();
     let branch = "main".parse().unwrap();
     let mut sources = Vec::new();
+    // Cross the remote part boundary in the native source capsule,
+    // while both static services keep their original memory bounds.
+    // Duplicate the small output at distinct modes to test deduplication.
+    const LARGE_BYTES: usize = (8 << 20) + 137;
+    const OUTPUT_BYTES: usize = 137;
+    let payload = use_s3.then(|| {
+        let mut bytes = Vec::with_capacity(LARGE_BYTES + 7);
+        let mut state = 0x29b1_d342_6bc5_c721u64;
+        while bytes.len() < LARGE_BYTES {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            bytes.extend_from_slice(&state.to_le_bytes());
+        }
+        bytes.truncate(LARGE_BYTES);
+        bytes
+    });
     for name in ["app", "lib"] {
         let dir = d.path().join(name);
         fs::create_dir(&dir).unwrap();
@@ -36,17 +53,22 @@ fn archive_fixture(use_s3: bool) {
         fs::write(dir.join("text"), format!("old {name}\n")).unwrap();
         let mut paths = vec!["text".parse().unwrap()];
         if name == "app" {
+            let body = if let Some(bytes) = &payload {
+                fs::write(dir.join("large-source"), bytes).unwrap();
+                paths.push("large-source".parse().unwrap());
+                "cat app/text lib/text > index.html && tail -c 137 app/large-source > first.bin && cp first.bin same.bin && chmod 755 same.bin && touch empty"
+            } else {
+                "cat app/text lib/text > index.html"
+            };
+            let outputs = if use_s3 {
+                "'index.html','first.bin','same.bin','empty'"
+            } else {
+                "'index.html'"
+            };
             fs::write(
                 dir.join("pipeline.toml"),
-                r#"schema=1
-name='history'
-[[tasks]]
-name='compile'
-argv=['/bin/sh','-c','cat app/text lib/text > index.html']
-outputs=['index.html']
-"#,
-            )
-            .unwrap();
+                format!("schema=1\nname='history'\n[[tasks]]\nname='compile'\nargv=['/bin/sh','-c','{body}']\noutputs=[{outputs}]\n"),
+            ).unwrap();
             paths.push("pipeline.toml".parse().unwrap());
         }
         repo.stage_files(paths).unwrap();
@@ -144,7 +166,7 @@ outputs=['index.html']
     let receipt = &archive_receipt["release_archive"];
     assert_eq!(receipt["snapshot"], initial.to_string());
     assert_eq!(receipt["artifacts"], 1);
-    assert_eq!(receipt["files"], 1);
+    assert_eq!(receipt["files"], if use_s3 { 4 } else { 1 });
     assert_eq!(receipt["run"], first_run.to_string());
     assert_eq!(
         project.rollout_status("site").unwrap().desired,
@@ -183,13 +205,15 @@ outputs=['index.html']
         let remote = ravel::s3_remote::S3Remote::initialize(&config).unwrap();
         let id = receipt["id"].as_str().unwrap().parse().unwrap();
         let first = remote.push_static_release(&archive, id).unwrap();
-        assert!(first.descriptor_new && first.uploaded_bytes > 0);
+        assert!(first.descriptor_new && first.archive.source_bytes > (8 << 20));
+        assert!(first.uploaded_bytes >= first.archive.source_bytes);
+        assert!(first.uploaded_bytes < first.archive.source_bytes + 2 * OUTPUT_BYTES as u64);
         assert_eq!(first.archive.snapshot, initial.to_string());
         let retry = remote.push_static_release(&archive, id).unwrap();
         assert!(!retry.descriptor_new);
         assert_eq!(retry.uploaded_bytes, 0);
         assert!(remote.branches().unwrap().is_empty());
-        (remote, id)
+        (remote, id, endpoint, bucket, prefix)
     });
     #[cfg(not(feature = "s3"))]
     let _ = use_s3;
@@ -199,7 +223,7 @@ outputs=['index.html']
         fs::rename(path, d.path().join(format!("{name}-offline"))).unwrap();
     }
     #[cfg(feature = "s3")]
-    if let Some((remote, id)) = transferred {
+    if let Some((remote, id, endpoint, bucket, prefix)) = transferred {
         let held = d.path().join("archive-offline");
         fs::rename(&archive, &held).unwrap();
         let downloaded = d.path().join("downloaded");
@@ -222,6 +246,45 @@ outputs=['index.html']
                 .is_err()
         );
         assert!(!missing.exists());
+        let copied = fs::read_dir(downloaded.join("artifacts"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        for name in ["first.bin", "same.bin"] {
+            assert_eq!(
+                fs::read(copied.join(name)).unwrap(),
+                payload.as_ref().unwrap()[LARGE_BYTES - OUTPUT_BYTES..]
+            );
+        }
+        assert_eq!(fs::metadata(copied.join("empty")).unwrap().len(), 0);
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(copied.join("first.bin"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o111,
+            0
+        );
+        assert_ne!(
+            fs::metadata(copied.join("same.bin"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o111,
+            0
+        );
+        // Change exactly one part in this disposable, randomly named prefix.
+        // Keep its length unchanged so only the independently pinned body ID detects it.
+        let source = fs::read(held.join("source.rvp")).unwrap();
+        overwrite_fixture_part(&endpoint, &bucket, &prefix, &source[..(8 << 20)]);
+        let damaged = d.path().join("damaged-remote");
+        assert!(remote.fetch_static_release(id, &damaged).is_err());
+        assert!(!damaged.exists());
+        assert!(remote.fetch_static_release(id, &downloaded).is_err());
+
         fs::rename(&held, &archive).unwrap();
     }
     let revived = d.path().join("revived");
@@ -290,4 +353,26 @@ fn identity() -> Identity {
         seconds: 1,
         offset_minutes: 0,
     }
+}
+
+#[cfg(feature = "s3")]
+fn overwrite_fixture_part(endpoint: &str, bucket: &str, prefix: &str, content: &[u8]) {
+    use object_store::{ObjectStore, aws::AmazonS3Builder, path::Path};
+    let client = AmazonS3Builder::from_env()
+        .with_endpoint(endpoint)
+        .with_bucket_name(bucket)
+        .with_region("us-east-1")
+        .with_allow_http(endpoint.starts_with("http://"))
+        .build()
+        .unwrap();
+    let id = ravel::object::blob_id(content);
+    let path = Path::parse(format!("{prefix}/project-object-parts/v1/{id}")).unwrap();
+    let mut wrong = content.to_vec();
+    wrong[0] ^= 1;
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(client.put(&path, wrong.into()))
+        .unwrap();
 }
