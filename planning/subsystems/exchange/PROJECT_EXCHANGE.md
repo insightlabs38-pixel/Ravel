@@ -104,3 +104,17 @@ After edits to both owners, the delta was 20,288,941 bytes instead of
 38,644,653 bytes. Every reconstructed archive was byte-identical and
 produced the same checked review. Keep the earlier review to expand a
 delta; the complete capsule is still the standalone route.
+
+### Open the proposed files without installing a Project
+
+`ravel project change-set materialize-review review.rvreview --into NEW_DIRECTORY`
+first checks the complete capsule. It then writes the proposed files at
+their recorded mounts, alongside unchanged components from the exact base.
+The result is a plain directory, not an editable draft, a writable Project
+workspace or a published Snapshot. Existing output is never replaced.
+
+[The independent fixture](../../research/exchange/OFFLINE_REVIEW_MATERIALIZATION.json)
+checked all 335 files and executable modes with all three original
+repositories offline. It used a 242-Commit native history, an edited
+opaque asset and an unchanged configuration repository, and refused an
+occupied output directory.

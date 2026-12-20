@@ -88,8 +88,13 @@ fn detached_review_matches_mounted_live_rows_without_owners_or_publication() {
     fs::create_dir(&project).unwrap();
     let app = small_repo(&originals, "app", "old.txt", b"retain the same payload\n");
     let assets = small_repo(&originals, "assets", "sample.bin", &[0, 20, 255, 255]);
+    let config = small_repo(&originals, "config", "default", b"unchanged component");
     ok(&project, &["project", "init", "capsule"]);
-    for (name, local, mount) in [("app", &app, "source/app"), ("assets", &assets, "res")] {
+    for (name, local, mount) in [
+        ("app", &app, "source/app"),
+        ("assets", &assets, "res"),
+        ("config", &config, "defaults"),
+    ] {
         ok(
             &project,
             &[
@@ -236,6 +241,56 @@ fn detached_review_matches_mounted_live_rows_without_owners_or_publication() {
     let output: Value = serde_json::from_slice(&offline.stdout).unwrap();
     assert_eq!(output["scope"], "offline_draft_review");
     assert_eq!(output["review"], live["review"]);
+    assert_eq!(fs::read_dir(&scratch).unwrap().count(), 0);
+
+    let preview = root.join("proposed-tree");
+    let materialize = |path: &Path| {
+        run(
+            root,
+            &[
+                "project",
+                "change-set",
+                "materialize-review",
+                path.to_str().unwrap(),
+                "--scratch",
+                scratch.to_str().unwrap(),
+                "--into",
+                preview.to_str().unwrap(),
+            ],
+        )
+    };
+    let rendered = materialize(&file);
+    assert!(
+        rendered.status.success(),
+        "{}",
+        String::from_utf8_lossy(&rendered.stderr)
+    );
+    let checked: Value = serde_json::from_slice(&rendered.stdout).unwrap();
+    assert_eq!(checked["scope"], "offline_draft_materialization");
+    assert_eq!(checked["published"], false);
+    assert_eq!(
+        checked["materialization"]["selection"],
+        selected["selection"]
+    );
+    assert_eq!(checked["materialization"]["snapshot_base"], base);
+    assert_eq!(checked["materialization"]["components"], 3);
+    assert_eq!(checked["materialization"]["files"], 3);
+    assert_eq!(
+        fs::read(preview.join("source/app/new.txt")).unwrap(),
+        b"retain the same payload\n"
+    );
+    assert!(!preview.join("source/app/old.txt").exists());
+    assert_eq!(
+        fs::read(preview.join("res/sample.bin")).unwrap(),
+        [0, 31, 255, 239]
+    );
+    assert_eq!(
+        fs::read(preview.join("defaults/default")).unwrap(),
+        b"unchanged component"
+    );
+    assert!(!preview.join(".ravel-project").exists());
+    assert!(!preview.join("source/app/.ravel").exists());
+    assert!(!materialize(&file).status.success());
     assert_eq!(fs::read_dir(&scratch).unwrap().count(), 0);
 
     let delta = root.join("next.rvdelta");

@@ -57,6 +57,14 @@ pub(super) enum ChangeSetCommand {
         #[arg(long)]
         patch: bool,
     },
+    /// Materialize exact proposed files from a verified review, without publishing.
+    MaterializeReview {
+        input: std::path::PathBuf,
+        #[arg(long)]
+        into: std::path::PathBuf,
+        #[arg(long)]
+        scratch: Option<std::path::PathBuf>,
+    },
     /// Reuse byte-identical sections of an exact prior offline review.
     ReviewDelta {
         base: std::path::PathBuf,
@@ -199,9 +207,11 @@ pub(super) fn run(
             scratch,
             patch,
         } => read_offline(cli, out, input, scratch.as_deref(), *patch),
-        ChangeSetCommand::ReviewDelta { .. } | ChangeSetCommand::ExpandReview { .. } => Err(
-            invalid("offline review transport must be handled without a Project"),
-        ),
+        ChangeSetCommand::ReviewDelta { .. }
+        | ChangeSetCommand::ExpandReview { .. }
+        | ChangeSetCommand::MaterializeReview { .. } => Err(invalid(
+            "offline review transport must be handled without a Project",
+        )),
         ChangeSetCommand::RestackPlan { change_set, onto } => {
             let report = p.plan_change_set_restack(change_set, onto)?;
             if cli.json {
@@ -397,6 +407,32 @@ pub(super) fn transport(
     out: &mut impl Write,
     command: &ChangeSetCommand,
 ) -> Option<io::Result<()>> {
+    if let ChangeSetCommand::MaterializeReview {
+        input,
+        into,
+        scratch,
+    } = command
+    {
+        return Some(
+            ravel::change_sets::materialize_review_capsule(input, scratch.as_deref(), into)
+                .and_then(|receipt| {
+                    if cli.json {
+                        writeln!(
+                            out,
+                            "{}",
+                            json!({"schema":1, "scope":"offline_draft_materialization",
+                        "published":false, "materialization":receipt})
+                        )
+                    } else {
+                        writeln!(
+                            out,
+                            "Materialized {} proposed files from {} components; no ref published.",
+                            receipt.files, receipt.components
+                        )
+                    }
+                }),
+        );
+    }
     use ravel::change_sets::review_delta;
     let receipt = match command {
         ChangeSetCommand::ReviewDelta { base, target, into } => {

@@ -450,7 +450,9 @@ impl Project {
         }
         self.materialize_exact(&intent.snapshot, into)
     }
-    fn materialize_exact(
+    /// The caller may supply a verified detached composition, not a ref
+    /// publication. Verify each pin again before staging the plain output.
+    pub(crate) fn materialize_exact(
         &self,
         snapshot: &Snapshot,
         into: &Path,

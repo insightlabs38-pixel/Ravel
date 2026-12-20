@@ -258,6 +258,63 @@ pub fn read_review_capsule(
     scratch_parent: Option<&Path>,
     patch: bool,
 ) -> io::Result<ChangeSetDiff> {
+    with_checked_capsule(input, scratch_parent, |project, set, _| {
+        project.diff_captured_change_set(set, patch, |base, item, _| check_pin(base, item))
+    })
+}
+
+#[derive(Debug, Serialize)]
+pub struct DraftMaterialization {
+    pub project: Uuid,
+    pub snapshot_base: String,
+    pub selection: String,
+    pub content: String,
+    pub components: usize,
+    pub files: usize,
+}
+
+/// Materialize the exact proposed composition into a fresh plain tree.
+/// This neither publishes a Snapshot nor installs editable draft state.
+pub fn materialize_review_capsule(
+    input: &Path,
+    scratch_parent: Option<&Path>,
+    into: &Path,
+) -> io::Result<DraftMaterialization> {
+    with_checked_capsule(input, scratch_parent, |project, set, base| {
+        let manifest = project.snapshot_manifest(base.manifest)?;
+        let local = crate::project::bindings(&project.connection()?)?;
+        let mut pins = base.pins;
+        for member in &set.members {
+            let repo = bound_repository(&local, member.component, member.repository)?;
+            let proposed = crate::history::load_commit(&repo, member.proposed_commit)?;
+            let pin = pins
+                .iter_mut()
+                .find(|pin| pin.component == member.component)
+                .ok_or_else(|| invalid("verified draft component pin is missing"))?;
+            pin.commit = member.proposed_commit;
+            pin.tree = proposed.root;
+        }
+        // An in-memory composition only. It is never installed in the Project
+        // catalog, and there is no published Snapshot ID in the receipt.
+        let composed =
+            crate::snapshot_identity::Snapshot::assemble(&manifest, vec![set.base], pins)?;
+        let exact = project.materialize_exact(&composed, into)?;
+        Ok(DraftMaterialization {
+            project: project.info().id,
+            snapshot_base: set.base.to_string(),
+            selection: set.selection.to_string(),
+            content: exact.content,
+            components: exact.components,
+            files: exact.files,
+        })
+    })
+}
+
+fn with_checked_capsule<T>(
+    input: &Path,
+    scratch_parent: Option<&Path>,
+    use_verified: impl FnOnce(Project, ChangeSet, crate::snapshot_identity::Snapshot) -> io::Result<T>,
+) -> io::Result<T> {
     let file = crate::io::open_regular_nofollow(input)?;
     let length = file.metadata()?.len();
     if length > MAX_BYTES + META_LIMIT as u64 + MAGIC.len() as u64 + 36 {
@@ -301,7 +358,7 @@ pub fn read_review_capsule(
     }
     // Both commits and all selected revision identities are independently
     // verified above. The ordinary review codec and output budgets still apply.
-    project.diff_captured_change_set(set, patch, |base, item, _| check_pin(base, item))
+    use_verified(project, set, base)
 }
 
 fn read_frame(input: &mut impl Read, length: u64) -> io::Result<(Header, ChangeSet, Vec<u8>)> {
