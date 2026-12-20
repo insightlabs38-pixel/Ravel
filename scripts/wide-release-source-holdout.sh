@@ -87,6 +87,17 @@ fi
 exporter --into "$d/archive" --source-byte-budget "$budget" "${object_options[@]}" >"$d/export.json"
 archive=$(j .release_archive.id <"$d/export.json")
 wire=$(j .release_archive.source_bytes <"$d/export.json")
+admission=null
+if [[ "${RAVEL_INSPECT_RELEASE_ADMISSION:-0}" == 1 ]]; then
+    mkdir "$d/manifest-only"
+    cp "$d/archive/REPRODUCTION.json" "$d/manifest-only/REPRODUCTION.json"
+    r . project inspect-release-archive "$d/manifest-only" --expect "$archive" >"$d/admission.json"
+    jq -e --argjson wire "$wire" --arg id "$archive" '.release_admission
+      | .archive == $id and .source_wire_bytes == $wire and .expected_archive_id_checked
+        and (.bodies_verified | not) and (.publication_eligible | not)' "$d/admission.json" >/dev/null
+    if r . project verify-release-archive "$d/manifest-only" --expect "$archive" >"$d/not-verified" 2>&1; then exit 1; fi
+    admission=$(jq -c .release_admission "$d/admission.json")
+fi
 for item in app companion project; do mv "$d/$item" "$d/$item-offline"; done
 # These are disposable imported fixture copies. Reclaim their blocks before
 # retaining independent recovered source and re-materializing the old file.
@@ -183,10 +194,10 @@ fi
 jq -cn --arg a "$app_pin" --arg b "$companion_pin" --arg id "$archive" \
     --arg run "$run" --arg snapshot "$snapshot" --arg old "$old_snapshot" \
     --arg payload_hash "$payload_hash" --argjson size "$size" --argjson wire "$wire" --argjson source_objects "$source_objects" --argjson s3 "$s3" \
-    --argjson packed "$packed_details" --argjson rebuilt "$packed_rebuild" \
+    --argjson packed "$packed_details" --argjson rebuilt "$packed_rebuild" --argjson admission "$admission" \
     '{git_sources:[$a,$b],release:$id,run:$run,snapshot:$snapshot,old_snapshot:$old,
       retained_blob_bytes:$size,retained_sha256:$payload_hash,sealed_source_wire_bytes:$wire,
       admitted_source_objects:(if $source_objects == 0 then null else $source_objects end),
       checked_independent_object_budget:($source_objects > 0),
       budgets_independent:true,offline_exact_restore:true,history_materialization_exact:true,
-      active_checkout_excludes_old_blob:true,actual_s3_transfer:$s3,packed_source_repositories:$packed,packed_rebuild_matches:$rebuilt}'
+      active_checkout_excludes_old_blob:true,actual_s3_transfer:$s3,packed_source_repositories:$packed,packed_rebuild_matches:$rebuilt,manifest_admission:$admission}'

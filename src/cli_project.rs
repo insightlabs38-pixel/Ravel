@@ -311,6 +311,12 @@ pub(super) enum ProjectCommand {
         #[arg(long)]
         history: bool,
     },
+    /// Read an offline release manifest and estimate required budgets without opening its payloads.
+    InspectReleaseArchive {
+        archive: PathBuf,
+        #[arg(long)]
+        expect: Option<ObjectId>,
+    },
     /// Verify a static release archive offline and optionally restore only its native source.
     VerifyReleaseArchive {
         archive: PathBuf,
@@ -766,6 +772,37 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
         drop(out);
         return crate::cli_rollout::run(cli, &at, command);
     }
+    if let ProjectCommand::InspectReleaseArchive { archive, expect } = command {
+        let report = ravel::release_archive::inspect_release_archive_admission(archive, *expect)?;
+        if cli.json {
+            return writeln!(out, "{}", json!({"schema":1,"release_admission":report}));
+        }
+        writeln!(
+            out,
+            "Archive {}: {} services, {} output files",
+            report.archive, report.services, report.output_files
+        )?;
+        writeln!(
+            out,
+            "Source wire: {} bytes{}; logical outputs: {} bytes{}.",
+            report.source_wire_bytes,
+            if report.explicit_source_wire_budget_required {
+                " (requires --source-wire-budget)"
+            } else {
+                ""
+            },
+            report.logical_artifact_bytes,
+            if report.explicit_artifact_budget_required {
+                " (requires --artifact-budget)"
+            } else {
+                ""
+            },
+        )?;
+        return writeln!(
+            out,
+            "Manifest only. No payload, decoded source size, or source object count was verified."
+        );
+    }
     if let ProjectCommand::VerifyReleaseArchive {
         archive,
         expect,
@@ -1071,6 +1108,7 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
         | ProjectCommand::Archive(ArchiveCommand::VerifyBundleRefs { .. })
         | ProjectCommand::Archive(ArchiveCommand::VerifyBundle { .. })
         | ProjectCommand::VerifyReleaseArchive { .. }
+        | ProjectCommand::InspectReleaseArchive { .. }
         | ProjectCommand::ExportReleaseOutputs(ProjectExportReleaseOutputsArgs { .. })
         | ProjectCommand::PreviewReleaseArchive(ProjectPreviewReleaseArchiveArgs { .. })
         | ProjectCommand::ArtifactLineage { .. } => Err(invalid("expected an existing Project")),

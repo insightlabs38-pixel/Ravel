@@ -121,7 +121,7 @@ pub struct ReleaseArchiveReceipt {
 }
 
 impl Archive {
-    fn validate(&self, artifact_budget: Option<u64>, max_source_wire: u64) -> io::Result<()> {
+    fn validate(&self, artifact_budget: Option<u64>, max_source_wire: u64) -> io::Result<u64> {
         if !(1..=max_source_wire).contains(&self.source_bytes) {
             return invalid("release source archive exceeds its wire byte budget or is empty");
         }
@@ -200,7 +200,7 @@ impl Archive {
         {
             return invalid("release archive logical artifact bytes do not match the inventory");
         }
-        Ok(())
+        Ok(actual)
     }
     fn receipt(&self, bytes: &[u8]) -> ReleaseArchiveReceipt {
         let kind = match self.schema {
@@ -528,6 +528,51 @@ pub fn verify_static_generation_archive_profile(
     )
 }
 
+/// A bounded manifest-only admission estimate. Neither the source archive
+/// nor any output body is opened, even if those payloads are present.
+#[derive(Debug, Serialize)]
+pub struct ReleaseArchiveAdmissionReport {
+    pub archive: String,
+    pub project: Uuid,
+    pub snapshot: String,
+    pub services: usize,
+    pub output_files: usize,
+    pub source_wire_bytes: u64,
+    pub logical_artifact_bytes: u64,
+    pub explicit_artifact_budget_required: bool,
+    pub explicit_source_wire_budget_required: bool,
+    pub expected_archive_id_checked: bool,
+    pub source_decoded_byte_and_object_requirements_checked: bool,
+    pub bodies_verified: bool,
+    pub publication_eligible: bool,
+}
+
+pub fn inspect_release_archive_admission(
+    path: &Path,
+    expected: Option<ObjectId>,
+) -> io::Result<ReleaseArchiveAdmissionReport> {
+    let cap = Dir::open_ambient_dir(path, ambient_authority())?;
+    // This is not a restore grant: metadata alone is bounded and canonical,
+    // and the report deliberately cannot authorize publication or execution.
+    let (manifest, receipt, logical_artifact_bytes) =
+        read_archive_manifest_admitted(&cap, expected, Some(u64::MAX), u64::MAX)?;
+    Ok(ReleaseArchiveAdmissionReport {
+        archive: receipt.id,
+        project: receipt.project,
+        snapshot: receipt.snapshot,
+        services: manifest.evidence.services.len(),
+        output_files: receipt.files,
+        source_wire_bytes: manifest.source_bytes,
+        logical_artifact_bytes,
+        explicit_artifact_budget_required: logical_artifact_bytes > crate::preview::MAX_SITE,
+        explicit_source_wire_budget_required: manifest.source_bytes > MAX_SOURCE,
+        expected_archive_id_checked: expected.is_some(),
+        source_decoded_byte_and_object_requirements_checked: false,
+        bodies_verified: false,
+        publication_eligible: false,
+    })
+}
+
 fn read_archive_manifest(
     cap: &Dir,
     expected: Option<ObjectId>,
@@ -542,15 +587,25 @@ fn read_archive_manifest_bounded(
     artifact_budget: Option<u64>,
     max_source_wire: u64,
 ) -> io::Result<(Archive, ReleaseArchiveReceipt)> {
+    read_archive_manifest_admitted(cap, expected, artifact_budget, max_source_wire)
+        .map(|(manifest, receipt, _)| (manifest, receipt))
+}
+
+fn read_archive_manifest_admitted(
+    cap: &Dir,
+    expected: Option<ObjectId>,
+    artifact_budget: Option<u64>,
+    max_source_wire: u64,
+) -> io::Result<(Archive, ReleaseArchiveReceipt, u64)> {
     let raw = read_bounded(ordinary_file(cap, MANIFEST)?, MAX_MANIFEST)?;
     let manifest: Archive = serde_json::from_slice(&raw).map_err(io::Error::other)?;
     require_canonical_json(&manifest, &raw, "release archive manifest is not canonical")?;
-    manifest.validate(artifact_budget, max_source_wire)?;
+    let artifact_bytes = manifest.validate(artifact_budget, max_source_wire)?;
     let receipt = manifest.receipt(&raw);
     if expected.is_some_and(|id| id.to_string() != receipt.id) {
         return invalid("release archive does not match the independently expected ID");
     }
-    Ok((manifest, receipt))
+    Ok((manifest, receipt, artifact_bytes))
 }
 
 fn read_archive(

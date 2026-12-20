@@ -454,6 +454,51 @@ fn archive_fixture(use_s3: bool, wide: bool, body_bank: bool) {
     );
     let archive_receipt: serde_json::Value = serde_json::from_slice(&exported.stdout).unwrap();
     let receipt = &archive_receipt["release_archive"];
+    let inspection = d.path().join("only-release-manifest");
+    fs::create_dir(&inspection).unwrap();
+    fs::copy(
+        archive.join("REPRODUCTION.json"),
+        inspection.join("REPRODUCTION.json"),
+    )
+    .unwrap();
+    let expected_id = receipt["id"].as_str().unwrap();
+    let inspect = |expect: &str| {
+        call(d.path())
+            .args(["project", "inspect-release-archive"])
+            .arg(&inspection)
+            .args(["--expect", expect])
+            .output()
+            .unwrap()
+    };
+    let preview = inspect(expected_id);
+    assert!(preview.status.success(), "{preview:?}");
+    let preview: serde_json::Value = serde_json::from_slice(&preview.stdout).unwrap();
+    let preflight = &preview["release_admission"];
+    assert_eq!(preflight["archive"], expected_id);
+    assert_eq!(preflight["snapshot"], initial.to_string());
+    assert_eq!(preflight["source_wire_bytes"], receipt["source_bytes"]);
+    let expected_logical = if use_s3 || wide {
+        logical
+    } else {
+        2 * b"old app\nold lib\n".len() as u64
+    };
+    assert_eq!(preflight["logical_artifact_bytes"], expected_logical);
+    assert_eq!(preflight["explicit_artifact_budget_required"], wide);
+    assert_eq!(preflight["bodies_verified"], false);
+    assert_eq!(preflight["expected_archive_id_checked"], true);
+    assert_eq!(preflight["publication_eligible"], false);
+    assert!(!inspect(&"0".repeat(64)).status.success());
+    assert!(
+        verify_static_generation_archive_with_artifact_budget(
+            &inspection,
+            Some(expected_id.parse().unwrap()),
+            None,
+            budget,
+        )
+        .is_err()
+    );
+    assert_eq!(fs::read_dir(&inspection).unwrap().count(), 1);
+
     assert_eq!(receipt["snapshot"], initial.to_string());
     assert_eq!(receipt["artifacts"], 1);
     assert_eq!(receipt["files"], if use_s3 || wide { 4 } else { 1 });

@@ -121,6 +121,13 @@ The optional restore creates a separately owned source Project with no CI
 or deployment authority. This restores neither the external machine state
 nor a serving route. The output files are already available in the archive.
 
+Use `ravel project inspect-release-archive ARCHIVE --expect ARCHIVE_ID`
+to read only the bounded canonical manifest. It reports sealed source wire
+bytes and total logical output bytes (including repeated service routes),
+and flags when the default budgets need explicit overrides. It works from
+the manifest alone, but does not verify payloads, estimate decoded source
+objects, or authorize publication. [Real admission receipt](../../research/deployment/RELEASE_ADMISSION_RAVEL_QOI.json).
+
 Full source recovery reads the encoded capsule once and stages a single
 native Project beside the destination. The encoded seal, original Project
 and Snapshot, configuration, and every native object's identity are checked

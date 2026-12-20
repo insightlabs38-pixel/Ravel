@@ -1,0 +1,23 @@
+{
+  "git_sources": [
+    "8e84d382c52f5c51e728d262a9cc000898a55c63a0665519c6527c57ebd43718",
+    "ffb2d2cb74a1de60819b21b939f7209aa53e91c1"
+  ],
+  "release": "8cfa439cee9d10a77b539eb0f2969bc54d1da12dc49fb316c4933cdc9e9bcc7a",
+  "manifest_admission": {
+    "archive": "8cfa439cee9d10a77b539eb0f2969bc54d1da12dc49fb316c4933cdc9e9bcc7a",
+    "bodies_verified": false,
+    "expected_archive_id_checked": true,
+    "explicit_artifact_budget_required": false,
+    "explicit_source_wire_budget_required": false,
+    "logical_artifact_bytes": 82,
+    "output_files": 1,
+    "project": "614372c4-d451-49c4-9b60-8b6bd5df7702",
+    "publication_eligible": false,
+    "services": 1,
+    "snapshot": "55943e93e1b3c699c931713d0bd916e285ccede9d51ff87f65e70cafbb9d8846",
+    "source_decoded_byte_and_object_requirements_checked": false,
+    "source_wire_bytes": 11609232
+  },
+  "actual_full_restore_confirmed": true
+}
