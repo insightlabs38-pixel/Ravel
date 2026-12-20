@@ -11,7 +11,8 @@ qoi_pin=$(git -C "$qoi" rev-parse --verify "$5^{commit}")
 root=$(mktemp -d "$(realpath "$6")/ravel-packed-project.XXXXXX")
 trap 'rm -rf -- "$root"' EXIT
 pack_target=${RAVEL_PROJECT_PACK_TARGET_BYTES:-0}
-[[ "$pack_target" =~ ^[0-9]+$ ]]
+component_target=${RAVEL_PROJECT_COMPONENT_PACK_TARGET_BYTES:-0}
+[[ "$pack_target" =~ ^[0-9]+$ && "$component_target" =~ ^[0-9]+$ ]]
 mkdir "$root/project" "$root/gold"
 prefix="ravel-packed-project/$(basename "$root")"
 r() { local at=$1; shift; "$bin" --json --at "$root/$at" "$@"; }
@@ -36,6 +37,7 @@ printf 'exact segmented body' | dd of="$root/engine/asset" bs=1 seek=67123210 co
 payload=$(sha256sum "$root/engine/asset" | cut -d' ' -f1)
 r engine add asset >/dev/null
 r engine commit -m 'Exercise 72 MiB segmented Project data' --author-name Fixture --author-email fixture@example.test >/dev/null
+engine_tip=$(r engine show @ |jq -er .id)
 snapshot=$(r project project snapshot create --expect "$first" --pin engine=branch:main | jq -er .snapshot.id)
 s3 project init --wide-blobs >/dev/null
 s3 project project-push --from "$snapshot" --compact-catalog >"$root/push.json"
@@ -47,6 +49,36 @@ test ! -e "$root/refused-pin"
 if s3 . project-clone --packed --project "$project" --bank "$bank" --expect-snapshot "$snapshot" \
     --byte-budget 1048576 --into "$root/refused-budget" >"$root/rejected-budget" 2>&1; then exit 1; fi
 test ! -e "$root/refused-budget"
+if (( component_target > 0 )); then
+    if s3 . project-clone-component --project "$project" --component engine --expect-snapshot "$snapshot" \
+        --bank "$bank" --pack-target-bytes "$component_target" --into "$root/not-packed" >"$root/not-packed.log" 2>&1; then
+        exit 1
+    fi
+    test ! -e "$root/not-packed"
+    for mode in ordinary packed; do
+        options=()
+        if [[ "$mode" == packed ]]; then options+=(--packed --pack-target-bytes "$component_target"); fi
+        s3 . project-clone-component --project "$project" --component engine --expect-snapshot "$snapshot" \
+            --bank "$bank" "${options[@]}" --into "$root/$mode" >"$root/$mode.json"
+        r "$mode" verify --deep >"$root/$mode-verify.json"
+        test "$(r "$mode" show @ | jq -er .id)" = "$engine_tip"
+        r "$mode" materialize @ --into "$root/$mode-files" >/dev/null
+        cmp "$root/gold/Cargo.toml" "$root/$mode-files/Cargo.toml"
+        test "$(sha256sum "$root/$mode-files/asset" | cut -d' ' -f1)" = "$payload"
+        test ! -e "$root/$mode-files/qoi.h"
+    done
+    jq -S '.projection | del(.packed_storage)' "$root/packed.json" | cmp - <(jq -S '.projection' "$root/ordinary.json")
+    jq -e --argjson target "$component_target" '
+        .projection.packed_storage | [.pack] + .additional_packs
+        | length > 1 and any(.[]; .entries == 1 and .bytes > $target)
+    ' "$root/packed.json" >/dev/null
+    jq -cn --arg engine "$engine_pin" --arg qoi "$qoi_pin" --arg native "$engine_tip" \
+        --argjson target "$component_target" --slurpfile packed "$root/packed.json" '
+        {provider:"RustFS",ravel_git_pin:$engine,qoi_git_pin:$qoi,exact_native_tip:$native,
+         pack_target_bytes:$target,projection:$packed[0].projection,
+         exact_ordinary_comparison:true,source_offline:true,wide_body_bytes:75497472}'
+    exit 0
+fi
 for mode in ordinary packed; do
     options=()
     if [[ "$mode" == packed ]]; then

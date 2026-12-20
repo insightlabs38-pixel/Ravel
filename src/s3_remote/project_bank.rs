@@ -72,6 +72,8 @@ pub struct S3ComponentCloneOptions<'a> {
     pub packed: bool,
     pub resume_dir: Option<&'a Path>,
     pub sparse_catalog: bool,
+    /// Soft per-pack stored-data target; requires packed storage.
+    pub pack_target_bytes: Option<u64>,
     /// Exact externally retained bank; must be paired with an exact Snapshot.
     pub bank: Option<ObjectId>,
 }
@@ -1723,6 +1725,7 @@ impl S3Remote {
                 packed,
                 resume_dir: None,
                 sparse_catalog: false,
+                pack_target_bytes: None,
                 bank: None,
             },
         )
@@ -1737,6 +1740,14 @@ impl S3Remote {
         into: &Path,
         options: S3ComponentCloneOptions<'_>,
     ) -> io::Result<(ComponentProjection, Option<ResumePartStats>)> {
+        if let Some(target) = options.pack_target_bytes {
+            if !options.packed || !(1..=crate::blob_pack::MAX_BYTES).contains(&target) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "component pack target requires packed clone and must be positive and at most 16 GiB",
+                ));
+            }
+        }
         if let Some(stage) = options.resume_dir {
             if options.expected_snapshot.is_none() {
                 return Err(invalid(
@@ -1814,16 +1825,19 @@ impl S3Remote {
                 }
                 cache = open_cache()?;
                 let metadata = metadata.install(repo.pool())?;
-                let mut builder = repo.pool().begin_private_restore_pack()?;
+                let mut builder = crate::pack_catalog::RestorePackSeries::new(
+                    repo.pool().root(),
+                    options.pack_target_bytes,
+                )?;
                 self.install_bank_rows_into(
-                    BankInstall::Packed(&mut builder),
+                    BankInstall::PackedSeries(&mut builder),
                     blobs.iter().map(std::borrow::Cow::as_ref),
                     cache.as_ref(),
                 )?;
                 Ok(PackedComponentRecords {
                     records,
                     bytes,
-                    blobs: builder.publish()?,
+                    blobs: builder.finish()?,
                     metadata,
                 })
             })?
@@ -2115,14 +2129,12 @@ impl S3Remote {
 
 enum BankInstall<'a, 'pool> {
     Loose(&'a mut crate::pool::RecordPopulation<'pool>),
-    Packed(&'a mut crate::pack_catalog::RestorePack),
     PackedSeries(&'a mut crate::pack_catalog::RestorePackSeries<'pool>),
 }
 
 impl BankInstall<'_, '_> {
     fn put_blob(&mut self, mut input: impl Read, length: u64, id: ObjectId) -> io::Result<()> {
         match self {
-            Self::Packed(writer) => writer.push(&mut input, id, length)?,
             Self::PackedSeries(writer) => writer.push(&mut input, id, length)?,
             Self::Loose(pool) => {
                 if pool.put_blob(input, length, id)? != id {
@@ -2230,20 +2242,6 @@ mod tests {
     fn packed_project_body_requires_exact_eof_before_catalog_publication() {
         let temp = tempfile::tempdir().unwrap();
         let pool = crate::pool::LoosePool::open(temp.path()).unwrap();
-        {
-            let mut writer = pool.begin_private_restore_pack().unwrap();
-            assert!(
-                BankInstall::Packed(&mut writer)
-                    .put_blob(b"exact suffix".as_slice(), 5, blob_id(b"exact"))
-                    .is_err()
-            );
-        }
-        let mut writer = pool.begin_private_restore_pack().unwrap();
-        BankInstall::Packed(&mut writer)
-            .put_blob(b"exact".as_slice(), 5, blob_id(b"exact"))
-            .unwrap();
-        assert_eq!(writer.publish().unwrap().entries, 1);
-
         let id = blob_id(b"series");
         {
             let mut writer =
@@ -3062,7 +3060,7 @@ mod tests {
             }
             (repo, tip.unwrap())
         };
-        let (small, root) = repo("tiny", 1);
+        let (small, root) = repo("tiny", 2);
         let (wide, _) = repo("wide", 40);
         let project_path = t.path().join("project");
         fs::create_dir(&project_path).unwrap();
@@ -3106,6 +3104,27 @@ mod tests {
             .selected_bank_head(project_id, &branch, Some(snapshot.id), "test")
             .unwrap();
         if let Some(destination) = child_destination {
+            if std::env::var("RAVEL_TEST_BUNDLE_CUT")
+                .is_ok_and(|cut| cut.starts_with("packed-component-"))
+            {
+                remote
+                    .clone_project_component_with_options(
+                        project_id,
+                        &branch,
+                        "tiny",
+                        Path::new(&destination),
+                        S3ComponentCloneOptions {
+                            expected_snapshot: Some(snapshot.id),
+                            packed: true,
+                            pack_target_bytes: Some(1),
+                            sparse_catalog: true,
+                            bank: Some(bank),
+                            ..Default::default()
+                        },
+                    )
+                    .unwrap();
+                panic!("packed selected component process cut did not fire");
+            }
             remote
                 .clone_packed_project(
                     (project_id, snapshot.id),
@@ -3133,6 +3152,22 @@ mod tests {
                 .unwrap();
             assert_eq!(output.status.code(), Some(code), "{output:?}");
             assert!(!packed.exists(), "interrupted whole Project became visible");
+        }
+        let selected_receiver = t.path().join("cut-packed-component");
+        for cut in [
+            "packed-component-before-ready",
+            "packed-component-before-visible",
+        ] {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "s3_remote::project_bank::tests::sparse_component_clone_requires_selected_pages_but_not_unrelated_pages",
+                ])
+                .env(CHILD_DESTINATION, &selected_receiver)
+                .env("RAVEL_TEST_BUNDLE_CUT", cut)
+                .output().unwrap();
+            assert_eq!(output.status.code(), Some(81), "{output:?}");
+            assert!(!selected_receiver.exists());
         }
         let ordinary = t.path().join("entire-ordinary-project");
         let mut phases = Vec::new();
@@ -3201,7 +3236,7 @@ mod tests {
             let output = t.path().join(format!("whole-{name}"));
             repo.materialize(&Revision::Commit(native.commit), &output)
                 .unwrap();
-            let suffix = if name == "tiny" { 0 } else { 39 };
+            let suffix = if name == "tiny" { 1 } else { 39 };
             assert_eq!(
                 fs::read(output.join("payload")).unwrap(),
                 format!("{name}-{suffix}").into_bytes()
@@ -3302,8 +3337,35 @@ mod tests {
             packed: true,
             sparse_catalog: true,
             resume_dir: None,
+            pack_target_bytes: Some(1),
             bank: None,
         };
+        let refused_target = t.path().join("refused-pack-target");
+        for rejected in [
+            S3ComponentCloneOptions {
+                packed: false,
+                ..options
+            },
+            S3ComponentCloneOptions {
+                pack_target_bytes: Some(0),
+                ..options
+            },
+        ] {
+            assert_eq!(
+                remote
+                    .clone_project_component_with_options(
+                        project_id,
+                        &branch,
+                        "tiny",
+                        &refused_target,
+                        rejected
+                    )
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::InvalidInput
+            );
+            assert!(!refused_target.exists());
+        }
         let kept = t.path().join("kept");
         let (sparse, _) = remote
             .clone_project_component_with_options(project_id, &branch, "tiny", &kept, options)
@@ -3311,12 +3373,16 @@ mod tests {
         assert_eq!(sparse.commit, full.commit);
         assert_eq!(sparse.object_bytes, full.object_bytes);
         assert!(sparse.catalog_bytes.unwrap() < full.catalog_bytes.unwrap());
+        let storage = sparse.packed_storage.unwrap();
+        assert_eq!(storage.pack.entries, 1);
+        assert_eq!(storage.additional_packs.len(), 1);
+        assert_eq!(storage.additional_packs[0].entries, 1);
         let work = t.path().join("work");
         Repository::open(&kept)
             .unwrap()
             .materialize(&Revision::Current, &work)
             .unwrap();
-        assert_eq!(fs::read(work.join("payload")).unwrap(), b"tiny-0");
+        assert_eq!(fs::read(work.join("payload")).unwrap(), b"tiny-1");
         let refused = t.path().join("refused");
         assert!(
             remote

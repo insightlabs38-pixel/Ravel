@@ -28,6 +28,8 @@ pub(crate) const PACKED_RESTORE_SCHEMA: u32 = 17;
 pub struct PackedRestoreReceipt {
     pub bundle: BundleReceipt,
     pub pack: PackAttachment,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub additional_packs: Vec<PackAttachment>,
     pub minimum_repository_schema: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub metadata_pack: Option<GroupedMetadataStorage>,
@@ -84,6 +86,7 @@ pub fn restore_packed(input: &Path, into: &Path) -> io::Result<PackedRestoreRece
                     payload_bytes: total,
                 },
                 pack,
+                additional_packs: Vec::new(),
                 minimum_repository_schema: PACKED_RESTORE_SCHEMA,
                 metadata_pack: None,
                 metadata_groups: None,
@@ -247,6 +250,7 @@ pub(crate) fn copy_and_publish_private_packed_inventory(
             payload_bytes: total,
         },
         pack: attached,
+        additional_packs: Vec::new(),
         minimum_repository_schema,
         metadata_pack: metadata_pack.as_ref().map(|layout| layout.summary()),
         metadata_groups: metadata_pack

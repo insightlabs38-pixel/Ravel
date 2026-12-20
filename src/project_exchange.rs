@@ -1120,6 +1120,10 @@ pub(crate) fn restore_streamed_packed_component(
                     ));
                 }
                 bundle::restore_cut("packed-component-before-ready");
+                let mut packs = data.blobs.into_iter();
+                let pack = packs
+                    .next()
+                    .ok_or_else(|| invalid("missing packed component Blob pack"))?;
                 packed = Some(bundle::PackedRestoreReceipt {
                     bundle: bundle::BundleReceipt {
                         commit: selected.commit.to_string(),
@@ -1128,7 +1132,8 @@ pub(crate) fn restore_streamed_packed_component(
                         base: None,
                         payload_bytes: data.bytes,
                     },
-                    pack: data.blobs,
+                    pack,
+                    additional_packs: packs.collect(),
                     minimum_repository_schema: schema,
                     metadata_pack: data.metadata.as_ref().map(|layout| layout.summary()),
                     metadata_groups: data
@@ -1156,7 +1161,7 @@ pub(crate) fn restore_streamed_packed_component(
 pub(crate) struct PackedComponentRecords {
     pub(crate) records: BTreeMap<ObjectId, Kind>,
     pub(crate) bytes: u64,
-    pub(crate) blobs: crate::pool::PackAttachment,
+    pub(crate) blobs: Vec<crate::pool::PackAttachment>,
     pub(crate) metadata: Option<crate::pool::MetadataGroupLayout>,
 }
 

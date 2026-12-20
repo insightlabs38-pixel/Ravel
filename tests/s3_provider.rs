@@ -1218,6 +1218,7 @@ fn real_s3_component_projection_recovers_selected_small_or_segmented_repo() {
             packed,
             resume_dir: Some(&stage),
             sparse_catalog: true,
+            pack_target_bytes: packed.then_some(4096),
             bank: None,
         };
         let first = temp.path().join("component-first");
@@ -1289,7 +1290,17 @@ fn real_s3_component_projection_recovers_selected_small_or_segmented_repo() {
         assert_eq!(warm.reused_parts, 8);
         assert_eq!(warm.fetched_bytes + warm.reused_bytes, cold.fetched_bytes);
         assert_eq!(projection.commit, projected_asset.commit);
-        assert!(projection.packed_storage.is_some());
+        let storage = projection.packed_storage.unwrap();
+        let placements: Vec<_> = std::iter::once(&storage.pack)
+            .chain(&storage.additional_packs)
+            .collect();
+        assert!(placements.len() >= 2);
+        assert!(
+            placements
+                .iter()
+                .any(|pack| pack.entries == 1 && pack.bytes > 64 << 20)
+        );
+        assert_eq!(placements.iter().map(|pack| pack.entries).sum::<usize>(), 2);
         assert_eq!(
             Repository::open(&receiver)
                 .unwrap()

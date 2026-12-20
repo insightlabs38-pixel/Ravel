@@ -717,6 +717,14 @@ matched with the originals offline. The other component remained
 independent. These are storage figures for one real history with a
 deliberately compressible large file, not a general latency result.
 
+A selected receiver rotates at the same native limits as full Project
+recovery. Use `--pack-target-bytes` with `--packed` to place smaller packs
+without rejecting any individually admissible Blob. The first pack remains
+in `packed_storage.pack`; any remaining packs appear in
+`packed_storage.additional_packs`. An [exact RustFS component holdout](../../research/exchange/S3_PACKED_SELECTED_PLACEMENT_RUSTFS.json)
+matched the ordinary receiver with the source Project offline, including
+a 72 MiB Blob placed in its own pack.
+
 An exact selected component can also reuse checked segmented parts:
 add `--expect-snapshot ID --resume-dir PRIVATE_DIRECTORY`. Either plain
 or packed output uses the same exact Project-bank binding; the stage

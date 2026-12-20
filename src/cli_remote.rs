@@ -1008,6 +1008,9 @@ struct S3ProjectCloneComponentArgs {
     /// Stream the selected component into a verified packed native repository.
     #[arg(long)]
     packed: bool,
+    /// Soft per-pack stored-data target. One wider Blob may occupy a pack by itself.
+    #[arg(long, requires = "packed")]
+    pack_target_bytes: Option<u64>,
     /// Resume checked segmented parts in an independent private Unix directory.
     #[arg(long, requires = "expect_snapshot")]
     resume_dir: Option<PathBuf>,
@@ -1423,6 +1426,7 @@ fn s3(cli: &crate::Cli, args: &S3Args) -> io::Result<serde_json::Value> {
             resume_dir,
             sparse_catalog,
             bank,
+            pack_target_bytes,
             ..
         })) => {
             let (projection, stats) = remote.clone_project_component_with_options(
@@ -1435,6 +1439,7 @@ fn s3(cli: &crate::Cli, args: &S3Args) -> io::Result<serde_json::Value> {
                     packed: *packed,
                     resume_dir: resume_dir.as_deref(),
                     sparse_catalog: *sparse_catalog,
+                    pack_target_bytes: *pack_target_bytes,
                     bank: *bank,
                 },
             )?;
