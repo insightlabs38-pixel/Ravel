@@ -122,6 +122,7 @@ fn opaque_git_witness_is_bounded_unique_and_keeps_ordinary_commit_bytes() {
     let ordinary = MetadataObject::Commit(commit.clone()).canonical().unwrap();
     let signed = GitCommitWitness {
         source_id: vec![11; 20],
+        encoding: None,
         headers: vec![GitSignatureHeader {
             sha256: false,
             body: b"opaque\nfixture".to_vec(),
@@ -203,4 +204,42 @@ fn tag_signature_extension_is_distinct_canonical_and_limited() {
     assert!(MetadataObject::Tag(invalid).canonical().is_err());
     tag.git_signature = None;
     assert_eq!(MetadataObject::Tag(tag).canonical().unwrap(), ordinary);
+}
+
+#[test]
+fn git_encoding_witness_retains_original_bytes_and_safe_display_independently_of_signatures() {
+    use ravel::format::{GitCommitWitness, GitSignatureHeader};
+    let mut commit = Commit {
+        root: blob_id(b"root"),
+        parents: vec![],
+        author: person(),
+        committer: person(),
+        message: b"Caf\xE9 with \x80 exact Latin-1 bytes\n".to_vec(),
+        git_witness: None,
+    };
+    let ordinary = MetadataObject::Commit(commit.clone()).canonical().unwrap();
+    for signatures in [
+        Vec::new(),
+        vec![GitSignatureHeader {
+            sha256: false,
+            body: b"fixture".to_vec(),
+        }],
+    ] {
+        commit.git_witness = Some(Box::new(GitCommitWitness {
+            source_id: vec![7; 20],
+            headers: signatures,
+            encoding: Some(b"ISO-8859-1".to_vec()),
+        }));
+        let value = MetadataObject::Commit(commit.clone());
+        let encoded = value.canonical().unwrap();
+        assert_eq!(&encoded[ordinary.len()..ordinary.len() + 5], b"RGIT\x02");
+        assert_eq!(
+            MetadataObject::decode(Kind::Commit, &encoded).unwrap(),
+            value
+        );
+        assert!(MetadataObject::decode(Kind::Commit, &encoded[..encoded.len() - 1]).is_err());
+        assert!(commit.display_message().starts_with("Café with \u{80}"));
+    }
+    commit.git_witness.as_mut().unwrap().encoding = Some(b"ISO\nunsafe".to_vec());
+    assert!(MetadataObject::Commit(commit).canonical().is_err());
 }

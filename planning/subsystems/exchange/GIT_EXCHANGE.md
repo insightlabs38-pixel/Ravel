@@ -507,3 +507,21 @@ Ripgrep (2,381 Commits) recovered 5,207; its 982 signed Commit objects
 remained exact. Both used real blobless clones, byte-identical original
 pack inventories, native deep verification, exact offline re-export and
 independent strict Git verification.
+
+## Exact legacy commit-message encoding
+
+`git import --preserve-encoding` admits a declared Git message encoding
+without transcoding or losing the original message bytes. It composes
+with explicit signature preservation and keeps exact same-format reverse
+export. This uses a new witness variant only for encoded objects; ordinary
+and previously supported signed-only native Commit bytes are unchanged.
+
+`show --json` reports the original encoding and message bytes alongside
+display text. Native display understands ISO-8859-1 and otherwise falls
+back to UTF-8 replacement for unknown bytes; the stored bytes remain
+authoritative. Imported metadata makes no claim of signature trust.
+
+Both Git object formats passed exact independent Git round-trips after
+native offline archive restore. A QOI holdout retained 380 Commits,
+including 219 signed source Commits and an added Latin-1 change.
+Reproduce with `bash scripts/git-encoding-holdout.sh RAVEL QOI_BARE SCRATCH`.

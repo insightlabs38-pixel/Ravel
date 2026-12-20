@@ -96,6 +96,8 @@ pub struct GitCommitWitness {
     /// Exact original Git object name, 20 bytes for SHA-1 or 32 for SHA-256.
     pub source_id: Vec<u8>,
     pub headers: Vec<GitSignatureHeader>,
+    /// Original Git message encoding label. Message bytes are never rewritten.
+    pub encoding: Option<Vec<u8>>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -105,12 +107,58 @@ pub struct GitSignatureHeader {
 }
 
 const GIT_WITNESS: &[u8] = b"RGIT\x01";
+const GIT_WITNESS_ENCODING: &[u8] = b"RGIT\x02";
 const GIT_WITNESS_LIMIT: usize = 64 << 10;
+const GIT_ENCODING_LIMIT: usize = 128;
+
+impl Commit {
+    pub fn source_message_encoding(&self) -> Option<&str> {
+        self.git_witness
+            .as_ref()
+            .and_then(|w| w.encoding.as_deref())
+            .and_then(|label| std::str::from_utf8(label).ok())
+    }
+
+    /// A display hint, not conversion of the retained original message.
+    pub fn display_message(&self) -> std::borrow::Cow<'_, str> {
+        match self.source_message_encoding() {
+            Some(label)
+                if ["ISO-8859-1", "ISO8859-1", "latin1", "latin-1"]
+                    .iter()
+                    .any(|candidate| label.eq_ignore_ascii_case(candidate)) =>
+            {
+                if self.message.is_ascii() {
+                    String::from_utf8_lossy(&self.message)
+                } else {
+                    self.message
+                        .iter()
+                        .map(|&byte| char::from(byte))
+                        .collect::<String>()
+                        .into()
+                }
+            }
+            _ => String::from_utf8_lossy(&self.message),
+        }
+    }
+}
 
 impl GitCommitWitness {
     fn validate(&self) -> Result<()> {
-        if !matches!(self.source_id.len(), 20 | 32) || !(1..=2).contains(&self.headers.len()) {
+        if !matches!(self.source_id.len(), 20 | 32)
+            || self.headers.len() > 2
+            || (self.headers.is_empty() && self.encoding.is_none())
+        {
             return Err(FormatError("invalid Git commit witness shape"));
+        }
+        if let Some(label) = &self.encoding {
+            if !(1..=GIT_ENCODING_LIMIT).contains(&label.len())
+                || !label[0].is_ascii_alphanumeric()
+                || !label
+                    .iter()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_.:+".contains(b))
+            {
+                return Err(FormatError("invalid Git message encoding label"));
+            }
         }
         let mut seen = [false; 2];
         let mut total = 0;
@@ -250,13 +298,20 @@ impl MetadataObject {
                 out.bytes(&commit.message)?;
                 if let Some(witness) = &commit.git_witness {
                     witness.validate()?;
-                    out.push(GIT_WITNESS)?;
+                    out.push(if witness.encoding.is_some() {
+                        GIT_WITNESS_ENCODING
+                    } else {
+                        GIT_WITNESS
+                    })?;
                     out.push(&[witness.source_id.len() as u8])?;
                     out.push(&witness.source_id)?;
                     out.push(&[witness.headers.len() as u8])?;
                     for header in &witness.headers {
                         out.push(&[u8::from(header.sha256)])?;
                         out.bytes(&header.body)?;
+                    }
+                    if let Some(label) = &witness.encoding {
+                        out.bytes(label)?;
                     }
                 }
             }
@@ -417,16 +472,21 @@ struct Decoder<'a>(&'a [u8]);
 
 impl<'a> Decoder<'a> {
     fn git_witness(&mut self) -> Result<GitCommitWitness> {
-        if self.0.len() > GIT_WITNESS_LIMIT + 60 || self.take(GIT_WITNESS.len())? != GIT_WITNESS {
+        if self.0.len() > GIT_WITNESS_LIMIT + 60 + GIT_ENCODING_LIMIT + 4 {
             return Err(FormatError("invalid Git commit witness extension"));
         }
+        let encoding = match self.take(GIT_WITNESS.len())? {
+            marker if marker == GIT_WITNESS => false,
+            marker if marker == GIT_WITNESS_ENCODING => true,
+            _ => return Err(FormatError("invalid Git commit witness extension")),
+        };
         let width = usize::from(self.byte()?);
         if !matches!(width, 20 | 32) {
             return Err(FormatError("invalid Git commit witness source identity"));
         }
         let source_id = self.take(width)?.to_owned();
         let count = self.byte()?;
-        if !(1..=2).contains(&count) {
+        if count > 2 || (count == 0 && !encoding) {
             return Err(FormatError("invalid Git commit witness header count"));
         }
         let mut headers = Vec::with_capacity(count.into());
@@ -441,7 +501,16 @@ impl<'a> Decoder<'a> {
                 body: self.bytes()?.to_owned(),
             });
         }
-        let witness = GitCommitWitness { source_id, headers };
+        let encoding = if encoding {
+            Some(self.bytes()?.to_owned())
+        } else {
+            None
+        };
+        let witness = GitCommitWitness {
+            source_id,
+            headers,
+            encoding,
+        };
         witness.validate()?;
         Ok(witness)
     }

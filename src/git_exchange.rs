@@ -54,6 +54,7 @@ struct ImportLimits {
     preserve_signed: bool,
     preserve_gitlinks: bool,
     preserve_object_tags: bool,
+    preserve_encoding: bool,
 }
 const NORMAL_IMPORT: ImportLimits = ImportLimits {
     objects: MAX_OBJECTS,
@@ -62,6 +63,7 @@ const NORMAL_IMPORT: ImportLimits = ImportLimits {
     preserve_signed: false,
     preserve_gitlinks: false,
     preserve_object_tags: false,
+    preserve_encoding: false,
 };
 const DISPOSABLE_CHECK: ImportLimits = ImportLimits {
     objects: 65_536,
@@ -70,6 +72,7 @@ const DISPOSABLE_CHECK: ImportLimits = ImportLimits {
     preserve_signed: false,
     preserve_gitlinks: false,
     preserve_object_tags: false,
+    preserve_encoding: false,
 };
 
 /// Supported local Git repository object-name formats. Native IDs are independent.
@@ -143,6 +146,8 @@ pub struct GitImport {
     pub preserved_signed_commits: usize,
     #[serde(skip_serializing_if = "is_zero")]
     pub preserved_signed_tags: usize,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub preserved_encoded_commits: usize,
     #[serde(skip_serializing_if = "is_zero")]
     pub locally_recovered_objects: usize,
 }
@@ -252,8 +257,8 @@ pub fn import_preserving_signatures(
     }
 }
 
-/// Admit exact annotated Git tags of objects other than Commits.
-pub fn import_preserving_object_tags(
+/// Admit explicit Git metadata extensions without relaxing unselected ones.
+pub fn import_preserving_metadata(
     source: &Path,
     into: &Path,
     branch: Option<&BranchName>,
@@ -283,6 +288,8 @@ pub fn import_preserving_object_tags(
         || {},
     )
 }
+
+pub use import_preserving_metadata as import_preserving_object_tags;
 
 /// Stream oversized Git Blobs using the trusted local Git executable.
 /// Keep the destination private until every exact object and ref verifies.
@@ -441,6 +448,7 @@ fn import_resolved(
     let mut mapped_objects = 0;
     let mut preserved_signed_commits = 0;
     let mut preserved_signed_tags = 0;
+    let mut preserved_encoded_commits = 0;
     let mut locally_recovered_objects = 0;
     Repository::initialize_git_import(into, |local| {
         let map = local.pool().populate_provisional(|pool| {
@@ -455,6 +463,7 @@ fn import_resolved(
                 large_bytes_left: limits.large_blob_budget,
                 preserved_signed_commits: 0,
                 preserved_signed_tags: 0,
+                preserved_encoded_commits: 0,
             };
             for &commit in refs.branch.values() {
                 reader.translate(commit, GitKind::Commit)?;
@@ -474,6 +483,7 @@ fn import_resolved(
             }
             preserved_signed_commits = reader.preserved_signed_commits;
             preserved_signed_tags = reader.preserved_signed_tags;
+            preserved_encoded_commits = reader.preserved_encoded_commits;
             locally_recovered_objects = reader.locally_recovered_objects;
             Ok(reader.map)
         })?;
@@ -504,6 +514,7 @@ fn import_resolved(
         worktree_materialized: checkout,
         preserved_signed_commits,
         preserved_signed_tags,
+        preserved_encoded_commits,
         locally_recovered_objects,
     };
     Ok((report, refs))
@@ -863,6 +874,7 @@ struct ImportReader<'a, 'pool> {
     locally_recovered_objects: usize,
     preserved_signed_commits: usize,
     preserved_signed_tags: usize,
+    preserved_encoded_commits: usize,
 }
 
 impl<'a> ImportReader<'a, '_> {
@@ -972,6 +984,7 @@ impl<'a> ImportReader<'a, '_> {
                     self.limits.preserve_signed,
                     self.limits.preserve_gitlinks,
                     self.limits.preserve_object_tags,
+                    self.limits.preserve_encoding,
                 )?;
                 if pending.len() + children.len() > self.limits.objects {
                     return Err(invalid("Git dependency queue exceeds budget"));
@@ -1003,12 +1016,20 @@ impl<'a> ImportReader<'a, '_> {
             GitKind::Commit => {
                 let object = raw.try_into_commit().map_err(git_err)?;
                 let decoded = object.decode().map_err(git_err)?;
-                check_git_commit_headers(object.id, &decoded, self.limits.preserve_signed)?;
-                let git_witness = if decoded.extra_headers.is_empty() {
+                check_git_commit_headers(
+                    object.id,
+                    &decoded,
+                    self.limits.preserve_signed,
+                    self.limits.preserve_encoding,
+                )?;
+                let encoding = decoded.encoding.map(|label| label.to_vec());
+                let git_witness = if decoded.extra_headers.is_empty() && encoding.is_none() {
                     None
                 } else {
-                    self.preserved_signed_commits += 1;
+                    self.preserved_signed_commits += usize::from(!decoded.extra_headers.is_empty());
+                    self.preserved_encoded_commits += usize::from(encoding.is_some());
                     Some(Box::new(GitCommitWitness {
+                        encoding,
                         source_id: object.id.as_bytes().to_vec(),
                         headers: decoded
                             .extra_headers
@@ -1163,11 +1184,16 @@ fn check_git_commit_headers(
     id: GitId,
     decoded: &objs::CommitRef<'_>,
     preserve_signed: bool,
+    preserve_encoding: bool,
 ) -> io::Result<()> {
-    let categories = git_commit_header_categories(decoded);
-    if categories.is_empty()
-        || (preserve_signed && categories.len() == 1 && categories.contains("signature metadata"))
-    {
+    let mut categories = git_commit_header_categories(decoded);
+    if preserve_signed {
+        categories.remove("signature metadata");
+    }
+    if preserve_encoding {
+        categories.remove("encoding");
+    }
+    if categories.is_empty() {
         return Ok(());
     }
     let categories = categories.into_iter().collect::<Vec<_>>().join(", ");
@@ -1212,7 +1238,7 @@ fn git_children_with_census(
     census: Option<&mut GitBlockerCensus>,
     preserve_signed: bool,
 ) -> io::Result<Vec<(GitId, GitKind)>> {
-    git_children_profile(raw, census, preserve_signed, false, false)
+    git_children_profile(raw, census, preserve_signed, false, false, false)
 }
 
 fn git_children_profile(
@@ -1221,6 +1247,7 @@ fn git_children_profile(
     preserve_signed: bool,
     preserve_gitlinks: bool,
     preserve_object_tags: bool,
+    preserve_encoding: bool,
 ) -> io::Result<Vec<(GitId, GitKind)>> {
     match raw.kind {
         GitKind::Commit => {
@@ -1231,7 +1258,7 @@ fn git_children_profile(
                     census.observe(category, value.id);
                 }
             } else {
-                check_git_commit_headers(value.id, &commit, preserve_signed)?;
+                check_git_commit_headers(value.id, &commit, preserve_signed, preserve_encoding)?;
             }
             let mut result = vec![(commit.tree(), GitKind::Tree)];
             result.extend(commit.parents().map(|id| (id, GitKind::Commit)));
@@ -1502,7 +1529,11 @@ fn git_commit(value: &Commit, tree: GitId, parents: Vec<GitId>) -> objs::Commit 
         parents: parents.into_iter().collect(),
         author: git_signature(&value.author),
         committer: git_signature(&value.committer),
-        encoding: None,
+        encoding: value
+            .git_witness
+            .as_ref()
+            .and_then(|w| w.encoding.clone())
+            .map(Into::into),
         message: value.message.clone().into(),
         extra_headers: value
             .git_witness
@@ -2160,7 +2191,7 @@ impl ExportWriter<'_> {
                     if tree.as_bytes().len() != witness.source_id.len() {
                         return Err(io::Error::new(
                             io::ErrorKind::Unsupported,
-                            "signed Git commit requires export using its original Git object format",
+                            "preserved Git commit metadata requires export using its original Git object format",
                         ));
                     }
                 }
@@ -2175,7 +2206,7 @@ impl ExportWriter<'_> {
                     .is_some_and(|witness| written.as_bytes() != witness.source_id)
                 {
                     return Err(invalid(
-                        "preserved Git signature did not reconstruct its original commit",
+                        "preserved Git metadata did not reconstruct its original commit",
                     ));
                 }
                 Ok(written)

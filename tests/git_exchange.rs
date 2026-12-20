@@ -2820,3 +2820,123 @@ fn literal_partial_git_clones_import_offline_and_recover_only_exact_missing_obje
         git(&returned, &["fsck", "--strict"]);
     }
 }
+
+#[test]
+fn git_legacy_message_encoding_and_exact_bytes_survive_native_archive_roundtrip() {
+    if !external_git() {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    for algorithm in ["sha1", "sha256"] {
+        let home = temp.path().join(algorithm);
+        fs::create_dir(&home).unwrap();
+        let donor = source_with_algorithm(&home, "donor", algorithm);
+        let message = b"Caf\xE9: ao\xFBt\n\nExact original bytes.\n";
+        let message_path = home.join("message.txt");
+        fs::write(&message_path, message).unwrap();
+        let command = Command::new("git")
+            .current_dir(&donor)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", home.join("no-global"))
+            .env("GIT_AUTHOR_NAME", "Writer")
+            .env("GIT_AUTHOR_EMAIL", "writer@example.test")
+            .env("GIT_COMMITTER_NAME", "Reviewer")
+            .env("GIT_COMMITTER_EMAIL", "reviewer@example.test")
+            .env("GIT_AUTHOR_DATE", "1760000000 +0530")
+            .env("GIT_COMMITTER_DATE", "1760000001 -0400")
+            .args([
+                "-c",
+                "i18n.commitEncoding=ISO-8859-1",
+                "-c",
+                "commit.gpgSign=false",
+                "commit",
+                "--allow-empty",
+                "--file",
+            ])
+            .arg(&message_path)
+            .output()
+            .unwrap();
+        assert!(
+            command.status.success(),
+            "{}",
+            String::from_utf8_lossy(&command.stderr)
+        );
+        let tip = git(&donor, &["rev-parse", "HEAD"]);
+        let raw_commit = |root: &Path| {
+            let result = Command::new("git")
+                .current_dir(root)
+                .args(["cat-file", "commit", &tip])
+                .output()
+                .unwrap();
+            assert!(result.status.success());
+            result.stdout
+        };
+        let exact = raw_commit(&donor);
+        assert!(
+            exact
+                .windows(b"encoding ISO-8859-1\n".len())
+                .any(|row| row == b"encoding ISO-8859-1\n")
+        );
+        assert!(exact.ends_with(message));
+        let strict = home.join("strict");
+        let error = ravel::git_exchange::import(&donor, &strict).unwrap_err();
+        assert!(error.to_string().contains("encoding"));
+        assert!(Repository::open(&strict).is_err());
+        let native = home.join("native");
+        let report = cli(
+            &home,
+            &[
+                "git",
+                "import",
+                donor.to_str().unwrap(),
+                "--preserve-encoding",
+                "--into",
+                native.to_str().unwrap(),
+            ],
+        );
+        assert_eq!(report["import"]["preserved_encoded_commits"], 1);
+        assert!(report["import"].get("preserved_signed_commits").is_none());
+        let archive = home.join("archive");
+        cli(
+            &native,
+            &["bundle", "write-refs", "--into", archive.to_str().unwrap()],
+        );
+        fs::rename(&donor, home.join("offline-donor")).unwrap();
+        fs::rename(&native, home.join("offline-native")).unwrap();
+        let restored = home.join("restored");
+        cli(
+            &home,
+            &[
+                "bundle",
+                "restore-refs",
+                archive.to_str().unwrap(),
+                "--into",
+                restored.to_str().unwrap(),
+            ],
+        );
+        cli(&restored, &["verify", "--deep"]);
+        let show = cli(&restored, &["show", "@"]);
+        assert_eq!(show["source_encoding"], "ISO-8859-1");
+        assert_eq!(show["message_bytes"], serde_json::json!(&message[..]));
+        assert!(show["message"].as_str().unwrap().starts_with("Café: août"));
+        let returned = home.join("returned");
+        cli(
+            &restored,
+            &[
+                "git",
+                "export",
+                "--algorithm",
+                algorithm,
+                "--into",
+                returned.to_str().unwrap(),
+            ],
+        );
+        assert_eq!(git(&returned, &["rev-parse", "HEAD"]), tip);
+        assert_eq!(raw_commit(&returned), exact);
+        assert!(
+            git(&returned, &["log", "-1", "--encoding=UTF-8", "--format=%s"])
+                .starts_with("Café: août")
+        );
+        git(&returned, &["fsck", "--strict"]);
+    }
+}

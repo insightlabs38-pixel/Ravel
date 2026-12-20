@@ -406,6 +406,9 @@ enum GitCommand {
         /// Preserve annotated Git tags of Blobs, Trees and other Tags.
         #[arg(long)]
         preserve_object_tags: bool,
+        /// Retain an exact legacy message encoding declaration and original bytes.
+        #[arg(long)]
+        preserve_encoding: bool,
         /// Read a partial clone offline. Missing objects are never fetched.
         #[arg(long, conflicts_with_all = ["linked_common", "complete_donor", "from_commit"])]
         local_partial: bool,
@@ -1545,14 +1548,15 @@ fn show(cli: &Cli, revision: &ravel::selector::Revision, stat: bool) -> io::Resu
     };
     let mut out = io::stdout().lock();
     if cli.json {
-        writeln!(
-            out,
-            "{}",
-            json!({"schema":1,"id":found.id.to_string(),
+        let mut row = json!({"schema":1,"id":found.id.to_string(),
             "root":commit.root.to_string(),"parents":commit.parents.iter().map(ToString::to_string).collect::<Vec<_>>(),
             "author":identity_json(&commit.author),"committer":identity_json(&commit.committer),
-            "message":String::from_utf8_lossy(&commit.message),"tag":found.tag.as_ref().map(tag_json),"paths":rows})
-        )
+            "message":commit.display_message(),"tag":found.tag.as_ref().map(tag_json),"paths":rows});
+        if let Some(label) = commit.source_message_encoding() {
+            row["source_encoding"] = json!(label);
+            row["message_bytes"] = json!(commit.message);
+        }
+        writeln!(out, "{row}")
     } else {
         if let Some(tag) = found.tag {
             writeln!(out, "tag {} -> {}", tag.name.as_str(), tag.target)?;
@@ -1577,7 +1581,10 @@ tree {}",
             String::from_utf8_lossy(&commit.author.name).escape_debug(),
             String::from_utf8_lossy(&commit.author.email).escape_debug()
         )?;
-        for line in String::from_utf8_lossy(&commit.message).lines() {
+        if let Some(label) = commit.source_message_encoding() {
+            writeln!(out, "source encoding {label}")?;
+        }
+        for line in commit.display_message().lines() {
             writeln!(out, "  {}", line.escape_debug())?;
         }
         if let Some(rows) = rows {
@@ -1689,6 +1696,7 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
             large_blob_budget,
             preserve_gitlinks,
             preserve_object_tags,
+            preserve_encoding,
             local_partial,
             missing_from,
             from_commit,
@@ -1698,6 +1706,7 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
                 preserve_signed: *preserve_signed,
                 preserve_gitlinks: *preserve_gitlinks,
                 preserve_object_tags: *preserve_object_tags,
+                preserve_encoding: *preserve_encoding,
                 large_blob_budget: *large_blob_budget,
             };
             let report = if *local_partial {
@@ -1731,8 +1740,8 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
                     branch.as_ref(),
                     options,
                 )?
-            } else if *preserve_object_tags {
-                git_exchange::import_preserving_object_tags(source, into, branch.as_ref(), options)?
+            } else if *preserve_object_tags || *preserve_encoding {
+                git_exchange::import_preserving_metadata(source, into, branch.as_ref(), options)?
             } else if *preserve_gitlinks {
                 git_exchange::import_preserving_gitlinks(
                     source,
@@ -2657,13 +2666,17 @@ fn log(cli: &Cli, query: ravel::graph::HistoryQuery<'_>) -> io::Result<()> {
     let mut out = io::stdout().lock();
     if cli.json {
         let records: Vec<_> = history.iter().map(|(id, c)| {
-            json!({"id":id.to_string(),"parents": c.parents.iter().map(ToString::to_string).collect::<Vec<_>>(),
-                   "message_bytes":c.message,"seconds":c.author.seconds})
+            let mut row = json!({"id":id.to_string(),"parents": c.parents.iter().map(ToString::to_string).collect::<Vec<_>>(),
+                   "message_bytes":c.message,"seconds":c.author.seconds});
+            if let Some(label) = c.source_message_encoding() {
+                row["source_encoding"] = json!(label);
+            }
+            row
         }).collect();
         writeln!(out, "{}", json!({"schema":1,"commits":records}))
     } else {
         for (id, entry) in history {
-            let text = String::from_utf8_lossy(&entry.message);
+            let text = entry.display_message();
             let first = text.lines().next().unwrap_or_default();
             writeln!(out, "{id}  {}", first.escape_debug())?;
         }
