@@ -43,7 +43,7 @@ mod local_project_remote;
 pub mod local_remote;
 pub mod materialize;
 pub mod merge;
-#[cfg(any(unix, all(windows, feature = "windows-host")))]
+#[cfg(any(unix, windows))]
 pub mod merge_state;
 pub mod object;
 #[cfg(unix)]
@@ -118,7 +118,7 @@ pub mod windows_pipeline;
 pub mod workspace;
 mod worktree_ignore;
 
-#[cfg(any(unix, all(windows, feature = "windows-host")))]
+#[cfg(any(unix, windows))]
 mod checkout;
 
 pub mod text_diff;
