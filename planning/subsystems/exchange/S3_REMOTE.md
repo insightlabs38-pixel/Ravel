@@ -573,3 +573,12 @@ can share verified bytes. On an isolated endpoint, a full restore
 replayed a retained verified source part after the corresponding remote
 part was damaged; a fresh full restore still failed. An independent
 selected recovery transferred zero body bytes from the warmed stage.
+
+Artifact fetch and selected release-output fetch stream into an unpublished
+destination tree. Each Blob is verified against its native identity before
+the tree is installed. This avoids a second complete local body pool even
+for an output file larger than 512 MiB. Paths with identical content remain
+independent files and keep their own modes. The logical-byte budget still
+counts every output path; passing it does not reserve destination disk
+space. An explicitly requested resume directory may retain separate verified
+parts within its own cache limit.

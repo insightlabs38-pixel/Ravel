@@ -279,11 +279,14 @@ impl io::Read for SegmentReader<'_> {
             .first()
             .ok_or_else(|| invalid("incomplete S3 Blob part inventory"))?;
         let bytes = self.remaining.min(PART as u64) as usize;
-        // Preserve durable resume accounting per logical part, including
-        // repeated references. Do not change the behavior of v1 prefixes or
-        // of the independent Project, artifact and release readers.
+        // A wide repository or artifact may reuse a consecutive verified
+        // part in memory. Preserve the accounting of every durable-resume
+        // reader, v1 prefixes, and independent Project/release transfers.
         let can_repeat = self.remote.profile == SegmentProfile::Wide
-            && matches!(self.owner, SegmentOwner::Repository)
+            && matches!(
+                self.owner,
+                SegmentOwner::Repository | SegmentOwner::Artifact
+            )
             && self.cache.is_none();
         if can_repeat && self.current_id == Some(id) && self.current.get_ref().len() == bytes {
             self.current.set_position(0);

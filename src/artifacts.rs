@@ -568,6 +568,132 @@ pub(crate) fn materialize_from_pool(
     )
 }
 
+/// Stream one verified copy of each immutable body directly into an
+/// unpublished output tree. No second local pool holds the full download.
+#[cfg(feature = "s3")]
+pub(crate) fn materialize_from_exact_bodies(
+    value: Artifact,
+    into: &Path,
+    mut copy: impl FnMut(ObjectId, u64, &mut dyn io::Write) -> io::Result<()>,
+) -> io::Result<Artifact> {
+    use std::io::{Read, Seek, SeekFrom, Write};
+    value.validate_manifest_content()?;
+    require_output_modes(&value)?;
+    let mut bodies = BTreeMap::<ObjectId, (u64, Vec<&ArtifactEntry>)>::new();
+    for entry in &value.entries {
+        let id = entry.blob.parse().map_err(io::Error::other)?;
+        let (bytes, paths) = bodies.entry(id).or_insert((entry.bytes, Vec::new()));
+        if *bytes != entry.bytes {
+            return Err(invalid("one artifact body is assigned different lengths"));
+        }
+        paths.push(entry);
+    }
+    crate::bundle::restore_new(
+        into,
+        |private| {
+            let root = Dir::open_ambient_dir(private, ambient_authority())?;
+            #[cfg(unix)]
+            let dirs: std::collections::BTreeSet<_> = value
+                .entries
+                .iter()
+                .flat_map(|item| {
+                    item.path
+                        .match_indices('/')
+                        .map(|(index, _)| &item.path[..index])
+                })
+                .collect();
+            let open = |item: &ArtifactEntry, read: bool| -> io::Result<fs::File> {
+                let (parent, leaf) = item.path.rsplit_once('/').unwrap_or(("", &item.path));
+                Ok(artifact_parent(&root, parent)?
+                    .open_with(
+                        leaf,
+                        OpenOptions::new().write(true).read(read).create_new(true),
+                    )?
+                    .into_std())
+            };
+            for (id, (bytes, paths)) in bodies {
+                let (first, others) = paths
+                    .split_first()
+                    .ok_or_else(|| invalid("missing body path"))?;
+                let mut primary = open(first, !others.is_empty())?;
+                {
+                    let mut checked = CheckedBodyWriter {
+                        output: &mut primary,
+                        hash: crate::object::blob_hasher(bytes),
+                        remaining: bytes,
+                    };
+                    copy(id, bytes, &mut checked)?;
+                    checked.flush()?;
+                    if checked.remaining != 0 || checked.hash.finalize().as_bytes() != &id.0 {
+                        return Err(invalid(
+                            "downloaded output differs from the exact artifact Blob",
+                        ));
+                    }
+                }
+                let apply = |file: &fs::File, item: &ArtifactEntry| {
+                    crate::restore::apply_mode(
+                        file,
+                        if item.mode == 2 {
+                            Mode::Executable
+                        } else {
+                            Mode::File
+                        },
+                    )?;
+                    file.sync_all()
+                };
+                apply(&primary, first)?;
+                for item in others {
+                    let mut output = open(item, false)?;
+                    primary.seek(SeekFrom::Start(0))?;
+                    if io::copy(&mut (&mut primary).take(bytes), &mut output)? != bytes {
+                        return Err(invalid("verified staged output became shorter"));
+                    }
+                    apply(&output, item)?;
+                }
+            }
+            #[cfg(unix)]
+            {
+                for path in dirs.into_iter().rev() {
+                    crate::restore::open_parent(root.try_clone()?, path)?
+                        .open(".")?
+                        .into_std()
+                        .sync_all()?;
+                }
+                root.open(".")?.into_std().sync_all()?;
+            }
+            Ok(())
+        },
+        || {},
+    )?;
+    Ok(value)
+}
+
+#[cfg(feature = "s3")]
+struct CheckedBodyWriter<'a> {
+    output: &'a mut fs::File,
+    hash: blake3::Hasher,
+    remaining: u64,
+}
+
+#[cfg(feature = "s3")]
+impl io::Write for CheckedBodyWriter<'_> {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        if data.len() as u64 > self.remaining {
+            return Err(invalid(
+                "downloaded output exceeds its declared Blob length",
+            ));
+        }
+        let n = io::Write::write(self.output, data)?;
+        self.hash.update(&data[..n]);
+        self.remaining -= n as u64;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        io::Write::flush(self.output)
+    }
+}
+
 fn add_footprint(total: &mut u64, amount: u64) -> io::Result<()> {
     *total = total
         .checked_add(amount)
@@ -1005,5 +1131,55 @@ mod recorded_identity_tests {
             io::ErrorKind::InvalidData
         );
         assert!(artifact_key(vec![0; 31]).is_err());
+    }
+}
+
+#[cfg(all(
+    test,
+    feature = "s3",
+    any(target_os = "linux", target_os = "macos", windows)
+))]
+mod direct_output_tests {
+    use super::*;
+
+    #[test]
+    fn direct_output_requires_exact_body_before_exposing_any_independent_file() {
+        let scratch = tempfile::tempdir().unwrap();
+        let bytes = b"hello artifact";
+        let blob = crate::object::blob_id(bytes);
+        let entries: Vec<_> = ["a", "nested/b"]
+            .into_iter()
+            .map(|path| ArtifactEntry {
+                path: path.into(),
+                bytes: bytes.len() as u64,
+                mode: 1,
+                blob: blob.to_string(),
+            })
+            .collect();
+        let artifact = Artifact {
+            id: identity(&entries).unwrap().to_string(),
+            entries,
+        };
+        let dest = scratch.path().join("private-until-checked");
+        let wrong = b"hello ArtIfact";
+        assert_eq!(wrong.len(), bytes.len());
+        assert!(
+            materialize_from_exact_bodies(artifact.clone(), &dest, |_, _, file| {
+                file.write_all(wrong)
+            })
+            .is_err()
+        );
+        assert!(!dest.exists());
+        let mut reads = 0;
+        materialize_from_exact_bodies(artifact, &dest, |id, length, output| {
+            assert_eq!(id, blob);
+            assert_eq!(length, bytes.len() as u64);
+            reads += 1;
+            output.write_all(bytes)
+        })
+        .unwrap();
+        assert_eq!(reads, 1);
+        fs::write(dest.join("a"), b"replaced only by the user").unwrap();
+        assert_eq!(fs::read(dest.join("nested/b")).unwrap(), bytes);
     }
 }

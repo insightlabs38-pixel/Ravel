@@ -155,27 +155,30 @@ impl S3Remote {
         let parts = checked_parts(&descriptor, layout)?;
         let mut by_path: BTreeMap<_, _> = layout.keys().zip(parts).collect();
         let cache = self.release_resume(into, id, resume)?;
-        let parent = into
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        let scratch = tempfile::Builder::new()
-            .prefix(".ravel-release-selected-")
-            .tempdir_in(parent)?;
-        let pool = crate::pool::LoosePool::open(scratch.path())?;
-        for (body, (path, bytes)) in projection.bodies {
-            let parts = by_path.remove(&path).ok_or_else(|| {
-                invalid("selected release body is missing from the exact descriptor")
-            })?;
-            if bytes == 0 {
-                pool.put_blob_expected(io::empty(), 0, body)?;
-            } else {
-                let reader = SegmentReader::new(self, parts, bytes, SegmentOwner::Release)?
-                    .with_resume(cache.as_ref());
-                pool.put_blob_expected(reader, bytes, body)?;
-            }
-        }
-        crate::artifacts::materialize_from_pool(projection.files, &pool, into, || {})?;
+        let mut bodies = projection.bodies;
+        crate::artifacts::materialize_from_exact_bodies(
+            projection.files,
+            into,
+            |body, bytes, output| {
+                let (path, expected) = bodies.remove(&body).ok_or_else(|| {
+                    invalid("selected release body is missing from the projection")
+                })?;
+                if expected != bytes {
+                    return Err(invalid(
+                        "selected release body has a different exact length",
+                    ));
+                }
+                let parts = by_path.remove(&path).ok_or_else(|| {
+                    invalid("selected release body is missing from the exact descriptor")
+                })?;
+                if bytes != 0 {
+                    let mut reader = SegmentReader::new(self, parts, bytes, SegmentOwner::Release)?
+                        .with_resume(cache.as_ref());
+                    io::copy(&mut reader, output)?;
+                }
+                Ok(())
+            },
+        )?;
         Ok((projection.proof, cache.as_ref().map(PartStage::stats)))
     }
 

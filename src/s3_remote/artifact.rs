@@ -7,11 +7,14 @@ use super::{
 };
 use crate::{
     artifacts::{
-        Artifact, DEFAULT_ARTIFACT_BYTES, identity, materialize_from_pool, require_output_modes,
+        Artifact, DEFAULT_ARTIFACT_BYTES, identity, materialize_from_exact_bodies,
+        require_output_modes,
     },
     path::RepoPath,
     run_store::RunStore,
 };
+
+use std::collections::BTreeSet;
 
 const DESCRIPTOR_LIMIT: usize = 1 << 20;
 #[derive(Serialize, Deserialize)]
@@ -141,13 +144,16 @@ impl S3Remote {
             self.transport.require_conditional_puts()?;
         }
         let mut uploaded = 0;
+        let mut confirmed = BTreeSet::new();
         for ((blob, bytes), body) in blobs.iter().zip(&mut descriptor.blobs) {
             let mut writer = PartWriter::new(|data: Vec<u8>| {
                 let part = blob_id(&data);
-                let (_, written) = self
-                    .transport
-                    .confirm_batch(vec![(self.part_key(part)?, data)], reconcile)?;
-                uploaded += written;
+                if confirmed.insert(part) {
+                    let (_, written) = self
+                        .transport
+                        .confirm_batch(vec![(self.part_key(part)?, data)], reconcile)?;
+                    uploaded += written;
+                }
                 body.parts.push(part.to_string());
                 Ok(())
             });
@@ -327,28 +333,28 @@ impl S3Remote {
                 )
             })
             .transpose()?;
-        let parent = into
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        let scratch = tempfile::Builder::new()
-            .prefix(".ravel-s3-artifact-")
-            .tempdir_in(parent)?;
-        let pool = crate::pool::LoosePool::open(scratch.path())?;
-        for (id, bytes, parts) in parts {
-            if !selected.contains_key(&id) {
-                continue;
-            }
-            if bytes == 0 {
-                pool.put_blob_expected(io::empty(), bytes, id)?;
-            } else {
-                let reader = SegmentReader::new(self, parts, bytes, SegmentOwner::Artifact)?
-                    .with_resume(cache.as_ref());
-                pool.put_blob_expected(reader, bytes, id)?;
-            }
-        }
+        let mut by_blob: BTreeMap<_, _> = parts
+            .into_iter()
+            .filter(|(id, _, _)| selected.contains_key(id))
+            .map(|(id, bytes, parts)| (id, (bytes, parts)))
+            .collect();
         let selected_logical_bytes = value.entries.iter().map(|e| e.bytes).sum();
-        let artifact = materialize_from_pool(value, &pool, into, || {})?;
+        let artifact = materialize_from_exact_bodies(value, into, |id, bytes, output| {
+            let (exact, parts) = by_blob
+                .remove(&id)
+                .ok_or_else(|| invalid("selected artifact body is absent"))?;
+            if exact != bytes {
+                return Err(invalid(
+                    "selected artifact body has a different exact length",
+                ));
+            }
+            if bytes != 0 {
+                let mut reader = SegmentReader::new(self, parts, bytes, SegmentOwner::Artifact)?
+                    .with_resume(cache.as_ref());
+                io::copy(&mut reader, output)?;
+            }
+            Ok(())
+        })?;
         Ok((
             ArtifactProjection {
                 original_id: id.to_string(),
