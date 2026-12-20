@@ -119,7 +119,7 @@ argv=['/bin/sh','-c','test "$(cat app/pin)$(cat dep/pin)" != 11']
     );
     assert!(pass.full_coverage && fail.full_coverage);
     fs::write(components[0].1.join("pin"), b"dirty, uncommitted").unwrap();
-    let call = |into: &std::path::Path, budget: &str| {
+    let request = |into: &std::path::Path, budget: &str, resume: bool| {
         Command::new(env!("CARGO_BIN_EXE_ravel"))
             .arg("--at")
             .arg(&root)
@@ -153,9 +153,11 @@ argv=['/bin/sh','-c','test "$(cat app/pin)$(cat dep/pin)" != 11']
             } else {
                 &[][..]
             })
+            .args(if resume { &["--resume"][..] } else { &[][..] })
             .output()
             .unwrap()
     };
+    let call = |into: &std::path::Path, budget: &str| request(into, budget, false);
     assert!(!call(&root.join("existing-project"), "12").status.success());
     assert!(!root.join("existing-project").exists());
     let ledger = d.path().join("experiment");
@@ -220,11 +222,14 @@ argv=['/bin/sh','-c','test "$(cat app/pin)$(cat dep/pin)" != 11']
         assert_eq!(observations, 8);
         assert_eq!(records.len(), 12);
     }
-    for run in records {
+    for run in &records {
         assert!(!run.full_coverage);
         let synthetic: ObjectId = run.history.parse().unwrap();
         assert!(project.snapshot(synthetic).unwrap().is_none());
-        assert_eq!(run.impact.unwrap()["composition_experiment"], run.history);
+        assert_eq!(
+            run.impact.as_ref().unwrap()["composition_experiment"],
+            run.history
+        );
     }
     assert!(ledger.join("PLAN.json").is_file());
     assert!(ledger.join("REPORT.json").is_file());
@@ -235,6 +240,66 @@ argv=['/bin/sh','-c','test "$(cat app/pin)$(cat dep/pin)" != 11']
         fs::read(components[0].1.join("pin")).unwrap(),
         b"dirty, uncommitted"
     );
+    if adaptive {
+        let partial = d.path().join("resume");
+        let first = call(&partial, "3");
+        assert!(
+            first.status.success(),
+            "{}",
+            String::from_utf8_lossy(&first.stderr)
+        );
+        let first_store = RunStore::open_read_only(&partial).unwrap();
+        let initial = first_store.recent(100).unwrap();
+        assert_eq!(initial.len(), 3);
+        assert!(!request(&partial, "2", true).status.success());
+        assert_eq!(first_store.recent(100).unwrap().len(), 3);
+        let lease = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(partial.join("experiment.lock"))
+            .unwrap();
+        fs2::FileExt::try_lock_exclusive(&lease).unwrap();
+        let concurrent = request(&partial, "48", true);
+        assert!(!concurrent.status.success());
+        assert!(
+            String::from_utf8_lossy(&concurrent.stderr).contains("ledger already has a writer")
+        );
+        assert_eq!(first_store.recent(100).unwrap().len(), 3);
+        drop(lease);
+        let resumed = request(&partial, "48", true);
+        assert!(
+            resumed.status.success(),
+            "{}",
+            String::from_utf8_lossy(&resumed.stderr)
+        );
+        let resumed: serde_json::Value = serde_json::from_slice(&resumed.stdout).unwrap();
+        assert_eq!(
+            resumed["composition"]["minimal_observed_failures"],
+            report["minimal_observed_failures"]
+        );
+        let now = first_store.recent(100).unwrap();
+        assert!(
+            initial
+                .iter()
+                .all(|earlier| now.iter().any(|again| earlier.id == again.id))
+        );
+        assert_eq!(
+            now.len(),
+            records.len(),
+            "resuming must not repeat verified probes"
+        );
+        assert!(partial.join("REPORT.json").is_file());
+        assert!(partial.join("REPORT-48.json").is_file());
+        let unchanged = request(&partial, "48", true);
+        assert!(
+            unchanged.status.success(),
+            "{}",
+            String::from_utf8_lossy(&unchanged.stderr)
+        );
+        let unchanged: serde_json::Value = serde_json::from_slice(&unchanged.stdout).unwrap();
+        assert_eq!(resumed, unchanged);
+        assert_eq!(first_store.recent(100).unwrap().len(), now.len());
+    }
     let bounded = call(&d.path().join("limited"), "1");
     assert!(
         bounded.status.success(),

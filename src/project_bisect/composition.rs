@@ -1,4 +1,5 @@
 //! Controlled interventions between two exact observed Project compositions.
+mod ledger;
 use super::{
     BisectObservation, BisectProvider, check_project_evidence, classify_fresh, invalid,
     read_evidence,
@@ -79,20 +80,30 @@ impl Project {
         &self,
         spec: CompositionExperiment<'_>,
     ) -> io::Result<CompositionReport> {
-        self.bisect_composition_with(spec, false)
+        self.bisect_composition_with(spec, false, false)
     }
 
     pub fn bisect_composition_adaptive(
         &self,
         spec: CompositionExperiment<'_>,
     ) -> io::Result<CompositionReport> {
-        self.bisect_composition_with(spec, true)
+        self.bisect_composition_with(spec, true, false)
+    }
+
+    /// Continue an independently pinned adaptive experiment without replaying
+    /// completed observations or importing its Runs as validation evidence.
+    pub fn resume_bisect_composition(
+        &self,
+        spec: CompositionExperiment<'_>,
+    ) -> io::Result<CompositionReport> {
+        self.bisect_composition_with(spec, true, true)
     }
 
     fn bisect_composition_with(
         &self,
         spec: CompositionExperiment<'_>,
         adaptive: bool,
+        resume: bool,
     ) -> io::Result<CompositionReport> {
         check_project_evidence(spec.task, spec.anchors)?;
         if spec.budget == 0 || (!adaptive && spec.budget > 32) || !(1..=2).contains(&spec.repeats) {
@@ -228,7 +239,7 @@ impl Project {
                 .collect::<io::Result<Vec<_>>>()?
         };
 
-        let into = self.create_composition_ledger(spec.into, &good)?;
+        let into = self.composition_ledger(spec.into, &good, resume)?;
         let plan_rows: Vec<_> = planned
             .iter()
             .map(|row| {
@@ -238,15 +249,24 @@ impl Project {
                 })
             })
             .collect();
-        write_json(
-            &into.join("PLAN.json"),
-            &serde_json::json!({
-                "schema":1,"project":self.info().id,"good":good_key,"bad":bad_key,
-                "task":spec.task,"anchors":spec.anchors,"pipeline":evidence.pipeline,
-                "configuration":evidence.config,"provider":spec.provider.name(),
-                "repeats":spec.repeats,"budget":spec.budget,"search":search,"changes":changed,"candidates":plan_rows,
-            }),
-        )?;
+        let plan = serde_json::json!({
+            "schema":1,"resume_protocol":u8::from(adaptive),"project":self.info().id,
+            "good":good_key,"bad":bad_key,"task":spec.task,"anchors":spec.anchors,
+            "pipeline":evidence.pipeline,"configuration":evidence.config,
+            "provider":spec.provider.name(),"component":spec.component,"path":spec.path.as_str(),
+            "repeats":spec.repeats,"budget":spec.budget,"search":search,"changes":changed,
+            "candidates":plan_rows,
+        });
+        // Do not create a lock in an unrelated or mismatched directory.
+        if resume {
+            ledger::check_plan(&into, &plan, spec.budget)?;
+        }
+        let _lease = adaptive.then(|| ledger::acquire(&into)).transpose()?;
+        if resume {
+            ledger::check_plan(&into, &plan, spec.budget)?;
+        } else {
+            write_json(&into.join("PLAN.json"), &plan)?;
+        }
         let store = RunStore::open(&into, true)?;
         let mut rows = BTreeMap::new();
         rows.insert(
@@ -261,6 +281,54 @@ impl Project {
             (observation(names(all), bad_key.clone(), bad.content, b), 1),
         );
         let mut remaining = spec.budget;
+        if resume {
+            let probes = ledger::known_probes(&into, all, plan_one, names)?;
+            let mut retained = BTreeMap::new();
+            for probe in probes.values() {
+                retained.insert(
+                    probe.mask,
+                    BisectObservation {
+                        snapshot: probe.pipeline.history.to_string(),
+                        passed: Vec::new(),
+                        failed: Vec::new(),
+                        inconclusive: Vec::new(),
+                    },
+                );
+            }
+            for (mask, receipt) in ledger::retained_runs(&store, &probes, spec.budget)? {
+                remaining -= 1;
+                let entry = retained
+                    .get_mut(&mask)
+                    .ok_or_else(|| io::Error::other("unknown retained probe"))?;
+                let id = receipt.id;
+                classify_fresh(&receipt, spec.task, id, evidence.docker, entry);
+            }
+            let mut incomplete = 0;
+            for probe in probes.values() {
+                let evidence = &retained[&probe.mask];
+                let count =
+                    evidence.passed.len() + evidence.failed.len() + evidence.inconclusive.len();
+                if count > usize::from(spec.repeats) {
+                    return invalid("adaptive probe exceeded its original repetition setting");
+                }
+                incomplete += usize::from(count < usize::from(spec.repeats));
+                rows.insert(
+                    probe.mask,
+                    (
+                        observation(
+                            names(probe.mask),
+                            evidence.snapshot.clone(),
+                            probe.snapshot.content,
+                            evidence,
+                        ),
+                        spec.repeats,
+                    ),
+                );
+            }
+            if incomplete > 1 {
+                return invalid("adaptive ledger contains more than one unfinished serial probe");
+            }
+        }
         let mut planned = planned.into_iter();
         loop {
             let row = if adaptive {
@@ -271,18 +339,15 @@ impl Project {
                     .iter()
                     .map(|(&mask, (row, n))| (mask, state(row, *n)))
                     .collect();
-                let Some(mask) = adaptive_candidate(&seen) else {
+                let pending = rows.iter().find_map(|(&mask, (row, n))| {
+                    (mask != 0 && mask != all && sample_count(row) < usize::from(*n))
+                        .then_some(mask)
+                });
+                let Some(mask) = pending.or_else(|| adaptive_candidate(&seen)) else {
                     break;
                 };
                 let next = plan_one(mask)?;
-                write_json(
-                    &into.join(format!("PROBE-{mask:016x}.json")),
-                    &serde_json::json!({
-                        "schema":1,"mask":format!("{mask:016x}"),"selected":names(mask),
-                        "identity":next.pipeline.history.to_string(),
-                        "effective_content":next.pipeline.content.to_string(),
-                    }),
-                )?;
+                ledger::record_probe(&into, &next, &names(mask))?;
                 next
             } else {
                 let Some(next) = planned.next() else {
@@ -290,30 +355,25 @@ impl Project {
                 };
                 next
             };
+            let previous = rows.get(&row.mask).map(|(prior, _)| prior);
             let mut bucket = BisectObservation {
                 snapshot: row.pipeline.history.to_string(),
-                passed: Vec::new(),
-                failed: Vec::new(),
-                inconclusive: Vec::new(),
+                passed: previous
+                    .map(|prior| prior.passes.clone())
+                    .unwrap_or_default(),
+                failed: previous
+                    .map(|prior| prior.failures.clone())
+                    .unwrap_or_default(),
+                inconclusive: previous
+                    .map(|prior| prior.inconclusive.clone())
+                    .unwrap_or_default(),
             };
-            for _ in 0..remaining.min(spec.repeats) {
+            let needed = spec.repeats - previous.map_or(0, |prior| sample_count(prior) as u8);
+            for _ in 0..remaining.min(needed) {
                 remaining -= 1;
                 let receipt = store.run_composition(&row.pipeline, |dest| self.materialize_exact(&row.snapshot, dest).map(|_| ()))
                     .map_err(|error| io::Error::new(error.kind(), format!("experiment stopped; plan and recorded Runs retained at {}: {error}", into.display())))?;
-                if receipt.full_coverage
-                    || receipt.history != bucket.snapshot
-                    || receipt.content != row.pipeline.content.to_string()
-                    || receipt
-                        .impact
-                        .as_ref()
-                        .and_then(|x| x.get("composition_experiment"))
-                        .and_then(|x| x.as_str())
-                        != Some(bucket.snapshot.as_str())
-                {
-                    return Err(io::Error::other(
-                        "composition Run has an unexpected scope or identity",
-                    ));
-                }
+                ledger::verify_receipt(&row, &receipt)?;
                 classify_fresh(
                     &receipt,
                     spec.task,
@@ -373,14 +433,19 @@ impl Project {
             minimal_observed_failures,
             single_removal_witnesses,
         };
-        write_json(&into.join("REPORT.json"), &report)?;
+        if resume {
+            ledger::prove_report(&into.join(format!("REPORT-{}.json", spec.budget)), &report)?;
+        } else {
+            write_json(&into.join("REPORT.json"), &report)?;
+        }
         Ok(report)
     }
 
-    fn create_composition_ledger(
+    fn composition_ledger(
         &self,
         into: &Path,
         source: &Snapshot,
+        resume: bool,
     ) -> io::Result<std::path::PathBuf> {
         let leaf = into
             .file_name()
@@ -403,7 +468,13 @@ impl Project {
                 );
             }
         }
-        fs::create_dir(&dest)?;
+        if resume {
+            if !fs::symlink_metadata(&dest)?.is_dir() {
+                return invalid("adaptive ledger is not an ordinary directory");
+            }
+        } else {
+            fs::create_dir(&dest)?;
+        }
         Ok(dest)
     }
 }
@@ -432,12 +503,22 @@ fn observation(
         selected: names,
         identity,
         effective_content: content.to_string(),
-        passes: row.passed.clone(),
-        failures: row.failed.clone(),
-        inconclusive: row.inconclusive.clone(),
+        passes: sorted_runs(&row.passed),
+        failures: sorted_runs(&row.failed),
+        inconclusive: sorted_runs(&row.inconclusive),
         status: "untested",
     }
 }
+fn sorted_runs(runs: &[Uuid]) -> Vec<Uuid> {
+    let mut values = runs.to_vec();
+    values.sort_unstable();
+    values
+}
+
+fn sample_count(row: &CompositionObservation) -> usize {
+    row.passes.len() + row.failures.len() + row.inconclusive.len()
+}
+
 fn state(row: &CompositionObservation, repeats: u8) -> &'static str {
     if !row.passes.is_empty() && !row.failures.is_empty() {
         "unstable"

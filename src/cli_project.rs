@@ -112,6 +112,9 @@ pub(super) enum ProjectCommand {
         /// Explore a bounded frontier instead of exhaustively trying every subset.
         #[arg(long)]
         adaptive: bool,
+        /// Reuse checked observations in this exact independent ledger.
+        #[arg(long, requires = "adaptive")]
+        resume: bool,
         #[arg(long, default_value_t = 12, value_parser = clap::value_parser!(u8).range(1..))]
         budget: u8,
         #[arg(long, default_value_t = 2, value_parser = clap::value_parser!(u8).range(1..=2))]
@@ -591,6 +594,7 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
             component,
             provider,
             adaptive,
+            resume,
             budget,
             repeats,
             into,
@@ -607,7 +611,9 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
                 repeats: *repeats,
                 into,
             };
-            let report = if *adaptive {
+            let report = if *resume {
+                project.resume_bisect_composition(spec)?
+            } else if *adaptive {
                 project.bisect_composition_adaptive(spec)?
             } else {
                 project.bisect_composition(spec)?

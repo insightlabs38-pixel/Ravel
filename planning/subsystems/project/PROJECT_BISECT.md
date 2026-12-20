@@ -194,3 +194,11 @@ See [Zeller and Hildebrandt's delta debugging work](https://www.st.cs.uni-saarla
 An eight-repository fixture with independently committed changes found the
 two-component failure in 18 selected compositions (36 Runs), without
 publishing any synthetic Snapshot or changing a dirty source checkout.
+
+Continue a private adaptive ledger with the same endpoint, anchor, task,
+provider, and repetition selections plus `--adaptive --resume --into LEDGER`.
+`--budget` is the cumulative budget and can be increased. Ravel checks the
+plan independently, takes an exclusive ledger lease, reuses exact recorded
+observations, and completes any undersampled probe before planning another.
+A resumed report is retained as `REPORT-BUDGET.json` alongside the original;
+the experimental evidence never becomes protected validation.
