@@ -10,6 +10,11 @@ target="$(realpath "${6:?DISPOSABLE_TARGET_CACHE}")"
 scratch="$(realpath "${7:-/tmp}")"
 test "$(git -C "$git_repo" rev-parse "$revision")" = "$revision"
 test -x "$toolchain/bin/cargo" && test -x "$toolchain/bin/rustc"
+qoi_pin=''
+if [[ -n "${RAVEL_SELF_HOST_QOI_GIT:-}" ]]; then
+    qoi=$(realpath "$RAVEL_SELF_HOST_QOI_GIT")
+    qoi_pin=$(git -C "$qoi" rev-parse --verify "${RAVEL_SELF_HOST_QOI_PIN:?}^{commit}")
+fi
 work="$(mktemp -d "$scratch/ravel-self-host.XXXXXX")"
 trap 'rm -rf -- "$work"' EXIT
 mkdir "$work"/{engine,checker,project}
@@ -60,12 +65,40 @@ name='verify'
 needs=['build']
 directory='checker'
 argv=['/bin/sh','-ec','/bin/sh audit.sh']
-inputs=['expect.txt','audit.sh']
+inputs=['expect.txt','audit.sh','codec-control.c','qoi.h']
 outputs=['confirmation.txt']
 deterministic_host_cache=true
 """
 pathlib.Path(p).write_text(text)
 PY
+if [[ -n "$qoi_pin" ]]; then
+    git -C "$qoi" show "$qoi_pin:qoi.h" >"$work/checker/qoi.h"
+    cat >"$work/checker/codec-control.c" <<'C'
+#define QOI_IMPLEMENTATION
+#include "qoi.h"
+#include <stdio.h>
+#include <string.h>
+int main(void) {
+    unsigned char pixels[16 * 16 * 3];
+    for (size_t i = 0; i < sizeof pixels; ++i) pixels[i] = (unsigned char)(i / 6);
+    qoi_desc original = {16, 16, 3, 0}, decoded = {0};
+    int wire_bytes = 0;
+    void *wire = qoi_encode(pixels, &original, &wire_bytes);
+    if (!wire) return 1;
+    void *body = qoi_decode(wire, wire_bytes, &decoded, 3);
+    int correct = body && decoded.width == original.width && decoded.height == original.height
+        && memcmp(body, pixels, sizeof pixels) == 0;
+    free(body);
+    free(wire);
+    if (!correct) return 2;
+    printf("Independent QOI codec: %zu exact RGB bytes after round trip.\n", sizeof pixels);
+    return 0;
+}
+C
+else
+    : >"$work/checker/qoi.h"
+    : >"$work/checker/codec-control.c"
+fi
 printf '%s\nInitial companion check\n' "$revision" >"$work/checker/expect.txt"
 cat > "$work/checker/audit.sh" <<'SH'
 set -eu
@@ -73,11 +106,15 @@ revision=$(head -n 1 expect.txt)
 ../engine/ravel-engine --json build-info >confirmation.txt
 grep -F "\"revision\":\"$revision\"" confirmation.txt >/dev/null
 cat expect.txt >>confirmation.txt
+if test -s qoi.h; then
+    cc -std=c11 -O2 codec-control.c -o qoi-control
+    ./qoi-control >>confirmation.txt
+fi
 SH
 for name in engine checker; do r "$name" init >/dev/null; done
 mapfile -d '' files < <(cd "$work/engine" && find Cargo.toml Cargo.lock pipeline.toml rustc-remap.sh src tests -type f -print0)
 commit engine 'Freeze exact Ravel source plus private build configuration' "${files[@]}"
-commit checker 'Separate package verification companion' expect.txt audit.sh
+commit checker 'Separate package and codec verification companion' expect.txt audit.sh codec-control.c qoi.h
 r project project init self-host >/dev/null
 r project project component add engine --repo "$work/engine" --mount engine >/dev/null
 r project project component add checker --repo "$work/checker" --mount checker >/dev/null
@@ -120,12 +157,23 @@ assert len(rows)==1 and rows[0]["recorded_snapshot"]
 assert any(x["name"]=="acceptance" and x["phase"]=="published" for x in rows[0]["change_sets"])
 ' "$second"
 r project pipeline export-artifact "$id" --project --into "$work/exported" >/dev/null
+if [[ -n "$qoi_pin" ]]; then
+    receipt=$(r project pipeline artifacts "$update_id" --project | python3 -c 'import json,sys
+print(next(x["artifact"]["id"] for x in json.load(sys.stdin)["artifacts"] if x["task"]=="verify"))')
+    r project pipeline export-artifact "$receipt" --project --into "$work/codec-proof" >/dev/null
+    grep -F 'Independent QOI codec: 768 exact RGB bytes after round trip.' "$work/codec-proof/confirmation.txt" >/dev/null
+fi
 r project project bundle "$second" --compact --into "$work/source.rvp" >/dev/null
 for name in engine checker project; do mv "$work/$name" "$work/$name-offline"; done
 "$bin" --at "$work" project restore "$work/source.rvp" --into "$work/restored" >/dev/null
 test "$(r restored project snapshot show main | j snapshot.id)" = "$second"
 r restored project doctor main --deep >/dev/null
+if [[ -n "$qoi_pin" ]]; then
+    r restored project workspace create restored-check --from "$second" >/dev/null
+    r restored project workspace materialize restored-check --into "$work/materialized" >/dev/null
+    git -C "$qoi" show "$qoi_pin:qoi.h" | cmp - "$work/materialized/checker/qoi.h"
+fi
 identity="$("$work/exported/ravel-engine" --json build-info)"
 test "$(j revision <<<"$identity")" = "$revision"
-printf '{"git_input":"%s","source_snapshot":"%s","fresh_run":"%s","incremental_run":"%s","artifact":"%s","artifact_bytes":%s,"source_archive_bytes":%s,"replayed_tasks":["build"],"fresh_tasks":["verify"],"sender_offline":true,"recorded_managed_change":true,"checker_branch_unchanged":true}\n' \
-   "$revision" "$second" "$base_id" "$update_id" "$id" "$(stat -c %s "$work/exported/ravel-engine")" "$(stat -c %s "$work/source.rvp")"
+printf '{"git_input":"%s","source_snapshot":"%s","fresh_run":"%s","incremental_run":"%s","artifact":"%s","artifact_bytes":%s,"source_archive_bytes":%s,"replayed_tasks":["build"],"fresh_tasks":["verify"],"sender_offline":true,"recorded_managed_change":true,"checker_branch_unchanged":true,"qoi_git_pin":"%s"}\n' \
+   "$revision" "$second" "$base_id" "$update_id" "$id" "$(stat -c %s "$work/exported/ravel-engine")" "$(stat -c %s "$work/source.rvp")" "$qoi_pin"
