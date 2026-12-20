@@ -181,6 +181,22 @@ impl Repository {
         })
     }
 
+    /// The caller will atomically publish the complete clone from its
+    /// private stage. Verify each Blob during its copy, not in a separate
+    /// preflight for a destination the caller cannot see yet.
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    pub(crate) fn materialize_atomic_clone_stage(
+        &self,
+        commit: ObjectId,
+        scratch: &tempfile::TempDir,
+    ) -> io::Result<PathBuf> {
+        let found = self.inspect_revision(&Revision::Commit(commit))?;
+        let manifest = Manifest::collect(self, found.commit.root, None)?;
+        let prepared = scratch.path().join("verified-checkout");
+        self.write_materialized(found.id, manifest, &prepared, true)?;
+        Ok(prepared)
+    }
+
     pub(crate) fn materialize_verified(
         &self,
         verified: &VerifiedExport,
