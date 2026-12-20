@@ -736,3 +736,20 @@ before downloading bodies, then checks Gitlink length and identity in
 the complete private repository, before publishing. It never opens
 the referenced Git repository. A fixture with a Gitlink removed at
 the current tip verified both ordinary and packed restore offline.
+
+### Page only the selected component's catalog
+
+The optional `project-clone-component --sparse-catalog` reads and caches
+only authenticated catalog pages reached from the component's pinned
+Commit. Its output still contains the entire selected native closure
+and works offline; this is not [Git's on-demand partial clone](https://git-scm.com/docs/partial-clone).
+Missing selected pages fail closed. An independent missing sibling
+page cannot block this scoped restore, but still blocks a whole restore.
+Ordinary nonpaged banks use their existing complete control object.
+The default still batches the whole catalog for large selections.
+
+In the [RustFS cohort](../../research/exchange/S3_SPARSE_COMPONENT_RUSTFS.json),
+a three-object native component containing the real QOI header needed
+82,908 of 1,352,447 catalog bytes, with identical packed output. Selecting
+the complete 928-object real QOI history needed 1,309,150 bytes instead;
+widely spread object IDs can touch almost every page.

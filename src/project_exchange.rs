@@ -853,6 +853,8 @@ pub struct ComponentProjection {
     pub object_bytes: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub packed_storage: Option<bundle::PackedRestoreReceipt>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub catalog_bytes: Option<usize>,
 }
 
 pub(crate) struct SelectedComponent {
@@ -1537,6 +1539,7 @@ impl SelectedComponent {
             objects,
             object_bytes,
             packed_storage,
+            catalog_bytes: None,
         }
     }
 }

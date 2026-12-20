@@ -46,7 +46,17 @@ app_tip=$(r app show @ | jq -er .id)
 lib_tip=$(r lib show @ | jq -er .id)
 mkdir "$root/project"
 r project project init catalog-scale >/dev/null
-for component in app lib; do
+components=(app lib)
+if [[ "${RAVEL_S3_PAGED_SPARSE_COMPONENT:-0}" == 1 ]]; then
+    components+=(tiny)
+    mkdir "$root/tiny"
+    r tiny init >/dev/null
+    git -C "$qoi" show "$qoi_pin:qoi.h" >"$root/tiny/qoi.h"
+    r tiny add qoi.h >/dev/null
+    r tiny commit -m 'Exact real QOI header packaging component' --author-name Fixture \
+        --author-email fixture@example.test >/dev/null
+fi
+for component in "${components[@]}"; do
     r project project component add "$component" --repo "$root/$component" --mount "$component" >/dev/null
 done
 project=$(r project project show | jq -er .project.id)
@@ -60,7 +70,7 @@ if (( count >= 131072 )); then
 fi
 remote project project-push --from "$snapshot" --paged-bank >"$root/push.json"
 remote project project-push --from "$snapshot" --expect "$snapshot" >"$root/reconcile.json"
-for part in project app lib; do mv "$root/$part" "$root/$part-offline"; done
+for part in project "${components[@]}"; do mv "$root/$part" "$root/$part-offline"; done
 if "$old" --json remote s3 --endpoint "$RAVEL_S3_TEST_ENDPOINT" \
     --bucket "$RAVEL_S3_TEST_BUCKET" --region us-east-1 --prefix "$ns" \
     project-describe --project "$project" >"$root/old.out" 2>"$root/old.err"; then
@@ -78,6 +88,31 @@ if [[ "${RAVEL_S3_PAGED_COMPOSED:-0}" == 1 ]]; then
     git -C "$root/native-input.git" show "$git_tip:payload"|cmp - "$root/composed/app/payload"
     cmp "$root/qoi-only/qoi.h" "$root/composed/lib/qoi.h"
     composed_bytes=$(jq -er .transferred_descriptor_bytes "$root/composed.json")
+fi
+sparse_component=null
+if [[ "${RAVEL_S3_PAGED_SPARSE_COMPONENT:-0}" == 1 ]]; then
+    remote . project-clone-component --project "$project" --component tiny --expect-snapshot "$snapshot" \
+        --packed --into "$root/tiny-complete" >"$root/component-full.json"
+    remote . project-clone-component --project "$project" --component tiny --expect-snapshot "$snapshot" \
+        --packed --sparse-catalog --into "$root/tiny-sparse" >"$root/component-sparse.json"
+    r tiny-sparse verify --deep >/dev/null
+    r tiny-sparse materialize --into "$root/tiny-materialized" >/dev/null
+    cmp "$root/tiny-offline/qoi.h" "$root/tiny-materialized/qoi.h"
+    jq -S '.projection | del(.catalog_bytes)' "$root/component-full.json" >"$root/full-exact.json"
+    jq -S '.projection | del(.catalog_bytes)' "$root/component-sparse.json" |cmp - "$root/full-exact.json"
+    remote . project-clone-component --project "$project" --component lib --expect-snapshot "$snapshot" \
+        --sparse-catalog --into "$root/full-qoi-sparse" >"$root/full-qoi-sparse.json"
+    jq -S '.projection | del(.catalog_bytes)' "$root/selected.json" >"$root/qoi-exact.json"
+    jq -S '.projection | del(.catalog_bytes)' "$root/full-qoi-sparse.json" |cmp - "$root/qoi-exact.json"
+    r full-qoi-sparse verify --deep >/dev/null
+    sparse_component=$(jq -cn --slurpfile before "$root/component-full.json" \
+        --slurpfile after "$root/component-sparse.json" --slurpfile qoi "$root/full-qoi-sparse.json" \
+        '{full_catalog_bytes:$before[0].projection.catalog_bytes,
+          tiny_catalog_bytes:$after[0].projection.catalog_bytes, exact_selected_body:true,
+          full_history_qoi_catalog_bytes:$qoi[0].projection.catalog_bytes,
+          tiny_objects:$after[0].projection.objects, historic_qoi_objects:$qoi[0].projection.objects}')
+    jq -e '.tiny_catalog_bytes < .full_catalog_bytes and .tiny_catalog_bytes < .full_history_qoi_catalog_bytes' \
+        <<<"$sparse_component" >/dev/null
 fi
 # Independent provider read of the immutable root, not an inferred row estimate.
 get() {
@@ -102,10 +137,11 @@ test "$(jq -er .project_transfer.object_bytes "$root/cloned.json")" = "$(jq -er 
 jq -cn --arg git_tip "$git_tip" --arg qoi_pin "$qoi_pin" --arg app "$app_tip" --arg lib "$lib_tip" \
     --arg snapshot "$snapshot" --argjson commits "$count" \
     --argjson catalog_bytes "$catalog_bytes" --argjson catalog_path_bytes "$catalog_path_bytes" --argjson composed_bytes "$composed_bytes" --slurpfile push "$root/push.json" \
+    --argjson sparse_component "$sparse_component" \
     --slurpfile clone "$root/cloned.json" --slurpfile selected "$root/selected.json" \
     '{synthetic_git_commits:$commits,git_tip:$git_tip,qoi_pin:$qoi_pin,
       exact_native_tips:[$app,$lib],snapshot:$snapshot,objects:$push[0].project_transfer.objects,
       object_bytes:$push[0].project_transfer.object_bytes,cloned_objects:$clone[0].project_transfer.objects,
       selected_lib_bytes:$selected[0].projection.object_bytes,catalog_bytes:$catalog_bytes,
       selected_path_catalog_bytes:$catalog_path_bytes,composed_path_catalog_bytes:$composed_bytes,deep_qualified:true,
-      old_reader_refused:true,source_paths_offline:true,exact_qoi_header:true}'
+      old_reader_refused:true,source_paths_offline:true,exact_qoi_header:true,sparse_component:$sparse_component}'

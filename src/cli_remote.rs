@@ -975,6 +975,9 @@ struct S3ProjectCloneComponentArgs {
     /// Resume checked segmented parts in an independent private Unix directory.
     #[arg(long, requires = "expect_snapshot")]
     resume_dir: Option<PathBuf>,
+    /// Read only paged catalog ranges needed by this component, not the whole bank.
+    #[arg(long)]
+    sparse_catalog: bool,
 }
 
 #[cfg(feature = "s3")]
@@ -1254,6 +1257,7 @@ fn s3(cli: &crate::Cli, args: &S3Args) -> io::Result<serde_json::Value> {
             into,
             packed,
             resume_dir,
+            sparse_catalog,
             ..
         })) => {
             let (projection, stats) = remote.clone_project_component_with_options(
@@ -1265,6 +1269,7 @@ fn s3(cli: &crate::Cli, args: &S3Args) -> io::Result<serde_json::Value> {
                     expected_snapshot: *expect_snapshot,
                     packed: *packed,
                     resume_dir: resume_dir.as_deref(),
+                    sparse_catalog: *sparse_catalog,
                 },
             )?;
             if let Some(stats) = stats {

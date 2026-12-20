@@ -19,6 +19,7 @@ pub struct S3ComponentCloneOptions<'a> {
     pub expected_snapshot: Option<ObjectId>,
     pub packed: bool,
     pub resume_dir: Option<&'a Path>,
+    pub sparse_catalog: bool,
 }
 
 #[derive(Default)]
@@ -1410,6 +1411,7 @@ impl S3Remote {
                 expected_snapshot: expected,
                 packed,
                 resume_dir: None,
+                sparse_catalog: false,
             },
         )
         .map(|(projection, _)| projection)
@@ -1437,20 +1439,23 @@ impl S3Remote {
             options.expected_snapshot,
             "component clone",
         )?;
-        let (descriptor, _) = self.decode_bank_descriptor(bank, project, snapshot)?;
-        let mut rows = BTreeMap::new();
-        descriptor.validate(project, snapshot, Some(u64::MAX), |id, _, row| {
-            rows.insert(id, row);
-        })?;
+        let catalog = if options.sparse_catalog {
+            self.load_path_export_catalog(bank, project, snapshot)?
+        } else {
+            let (descriptor, size) = self.decode_bank_descriptor(bank, project, snapshot)?;
+            descriptor.validate(project, snapshot, Some(u64::MAX), |_, _, _| {})?;
+            ExportCatalog::Ordinary(descriptor, size)
+        };
         let selected =
-            select_banked_component(descriptor.header.as_bytes(), project, snapshot, name)?;
+            select_banked_component(catalog.header().as_bytes(), project, snapshot, name)?;
         let blob_rows = |inventory: &BTreeMap<ObjectId, Kind>| {
             inventory
                 .iter()
                 .filter(|(_, kind)| **kind == Kind::Blob)
-                .map(|(&id, &kind)| find_row(&rows, id, kind))
+                .map(|(&id, &kind)| catalog.row(id, kind))
                 .collect::<io::Result<Vec<_>>>()
         };
+        let length = |id, kind| Ok(catalog.row(id, kind)?.bytes);
         let mut cache = None;
         let open_cache = || {
             options
@@ -1460,11 +1465,11 @@ impl S3Remote {
                 })
                 .transpose()
         };
-        let projection = if options.packed {
+        let mut projection = if options.packed {
             restore_streamed_packed_component(selected, into, |repo, commit| {
                 let mut metadata = crate::pool::MetadataIngest::new(repo.pool())?;
                 let (records, bytes) = repo.pool().populate_provisional(|population| {
-                    self.fetch_component_metadata_into(&rows, commit, |id, object| {
+                    self.fetch_component_metadata_into(length, commit, |id, object| {
                         let observed = match metadata.store(object)? {
                             Some(found) => found,
                             None => population.put_metadata(object, id)?,
@@ -1488,7 +1493,7 @@ impl S3Remote {
                 let mut builder = repo.pool().begin_private_restore_pack()?;
                 self.install_bank_rows_into(
                     BankInstall::Packed(&mut builder),
-                    blobs.into_iter(),
+                    blobs.iter().map(std::borrow::Cow::as_ref),
                     cache.as_ref(),
                 )?;
                 Ok(PackedComponentRecords {
@@ -1502,7 +1507,9 @@ impl S3Remote {
             restore_component_projection(selected, into, |repo, commit| {
                 repo.pool().populate_provisional(|population| {
                     let (admitted, bytes) =
-                        self.fetch_component_metadata(population, &rows, commit)?;
+                        self.fetch_component_metadata_into(length, commit, |id, object| {
+                            install_component_metadata(population, id, object)
+                        })?;
                     // The provisional pool has metadata but no Blob bodies yet.
                     // A Gitlink is a typed pointer stored in a Blob; verify
                     // its shape with every other body after streaming them.
@@ -1519,35 +1526,34 @@ impl S3Remote {
                     cache = open_cache()?;
                     self.install_bank_rows(
                         population,
-                        blob_rows(&inventory)?.into_iter(),
+                        blob_rows(&inventory)?.iter().map(std::borrow::Cow::as_ref),
                         cache.as_ref(),
                     )?;
                     Ok((inventory, bytes))
                 })
             })?
         };
+        projection.catalog_bytes = Some(catalog.bytes());
         Ok((projection, cache.as_ref().map(PartStage::stats)))
     }
 
+    #[cfg(test)]
     fn fetch_component_metadata(
         &self,
         population: &mut crate::pool::RecordPopulation<'_>,
         rows: &BTreeMap<ObjectId, &BankRecord>,
         root: ObjectId,
     ) -> io::Result<(BTreeMap<ObjectId, Kind>, u64)> {
-        self.fetch_component_metadata_into(rows, root, |id, object| {
-            if population.put_metadata(object, id)? != id {
-                return Err(invalid(
-                    "component metadata differs from its declared identity",
-                ));
-            }
-            Ok(())
-        })
+        self.fetch_component_metadata_into(
+            |id, kind| Ok(find_row(rows, id, kind)?.bytes),
+            root,
+            |id, object| install_component_metadata(population, id, object),
+        )
     }
 
     fn fetch_component_metadata_into(
         &self,
-        rows: &BTreeMap<ObjectId, &BankRecord>,
+        length: impl Fn(ObjectId, Kind) -> io::Result<u64>,
         root: ObjectId,
         mut store: impl FnMut(ObjectId, &MetadataObject) -> io::Result<()>,
     ) -> io::Result<(BTreeMap<ObjectId, Kind>, u64)> {
@@ -1564,14 +1570,14 @@ impl S3Remote {
                     ));
                 }
                 Entry::Vacant(entry) => {
-                    let row = find_row(rows, id, kind)?;
-                    if kind != Kind::Blob && row.bytes > bundle::MAX_METADATA {
+                    let size = length(id, kind)?;
+                    if kind != Kind::Blob && size > bundle::MAX_METADATA {
                         return Err(invalid("Project metadata exceeds decoded limit"));
                     }
                     // The typed catalog bounds the number of unique rows.
                     // Verified, admitted metadata bytes already pay for every
                     // encoded edge; repeated references do not add an I/O job.
-                    charge_project_transfer(&mut bytes, row.bytes, self.project_byte_budget)?;
+                    charge_project_transfer(&mut bytes, size, self.project_byte_budget)?;
                     entry.insert(kind);
                     if kind != Kind::Blob {
                         queue.push_back((id, kind));
@@ -1588,8 +1594,7 @@ impl S3Remote {
                 let Some((id, kind)) = queue.pop_front() else {
                     break;
                 };
-                let row = find_row(rows, id, kind)?;
-                lengths.insert(id, row.bytes);
+                lengths.insert(id, length(id, kind)?);
                 requests.push((id, kind, self.transport.key(&format!("objects/{id}"))?));
             }
             self.transport.fetch_objects_checked(
@@ -1791,6 +1796,20 @@ impl BankInstall<'_, '_> {
     }
 }
 
+fn install_component_metadata(
+    population: &mut crate::pool::RecordPopulation<'_>,
+    id: ObjectId,
+    object: &MetadataObject,
+) -> io::Result<()> {
+    if population.put_metadata(object, id)? != id {
+        return Err(invalid(
+            "component metadata differs from its declared identity",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
 fn find_row<'a>(
     rows: &BTreeMap<ObjectId, &'a BankRecord>,
     id: ObjectId,
@@ -2581,6 +2600,155 @@ mod tests {
     #[test]
     fn selected_paged_path_export_checks_only_the_admitted_catalog_pages() {
         qualify_project_path_export(true);
+    }
+
+    #[test]
+    fn sparse_component_clone_requires_selected_pages_but_not_unrelated_pages() {
+        use crate::{format::Identity, project::ComponentSpec};
+        let t = tempfile::tempdir().unwrap();
+        let branch: BranchName = "main".parse().unwrap();
+        let repo = |name, revisions| {
+            let path = t.path().join(name);
+            fs::create_dir(&path).unwrap();
+            let repo = Repository::initialize(&path).unwrap();
+            let mut tip = None;
+            for i in 0..revisions {
+                fs::write(path.join("payload"), format!("{name}-{i}")).unwrap();
+                repo.stage_files(vec!["payload".parse().unwrap()]).unwrap();
+                tip = Some(
+                    repo.commit_staged(
+                        &branch,
+                        Identity {
+                            name: b"Fixture".to_vec(),
+                            email: b"fixture@example.test".to_vec(),
+                            seconds: 1,
+                            offset_minutes: 0,
+                        },
+                        b"independent object".to_vec(),
+                    )
+                    .unwrap(),
+                );
+            }
+            (repo, tip.unwrap())
+        };
+        let (small, root) = repo("tiny", 1);
+        let (wide, _) = repo("wide", 40);
+        let project_path = t.path().join("project");
+        fs::create_dir(&project_path).unwrap();
+        let project = Project::initialize(&project_path, "sparse-component").unwrap();
+        for (name, repo) in [("tiny", &small), ("wide", &wide)] {
+            project
+                .add_component(
+                    repo,
+                    ComponentSpec {
+                        name: name.into(),
+                        mount: name.into(),
+                        role: "source".into(),
+                        requires: vec![],
+                    },
+                )
+                .unwrap();
+        }
+        let prepared = project
+            .prepare_snapshot(&branch, None, &BTreeMap::new())
+            .unwrap();
+        let snapshot = project.resume_snapshot(prepared.operation).unwrap();
+        let remote = S3Remote::create(Transport {
+            store: Box::new(InMemory::new()),
+            runtime: tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap(),
+            prefix: Key::parse("fixtures/project-sparse-component").unwrap(),
+        })
+        .unwrap();
+        remote
+            .push_project_with_paged_bank(
+                &project,
+                &SnapshotSelector::Id(snapshot.id),
+                &branch,
+                None,
+            )
+            .unwrap();
+        let project_id = project.info().id;
+        let (_, bank) = remote
+            .selected_bank_head(project_id, &branch, Some(snapshot.id), "test")
+            .unwrap();
+        let full = remote
+            .clone_project_component_at(
+                project_id,
+                &branch,
+                "tiny",
+                Some(snapshot.id),
+                &t.path().join("full"),
+            )
+            .unwrap();
+        let bytes = remote.fetch_bank_root(bank).unwrap();
+        let directory: serde_json::Value =
+            serde_json::from_slice(bytes.bytes.strip_prefix(paged::MAGIC).unwrap()).unwrap();
+        let reached: Vec<_> = crate::bundle::closure_many(&small, &[root])
+            .unwrap()
+            .into_keys()
+            .map(|id| id.to_string())
+            .collect();
+        let needed = |page: &serde_json::Value| {
+            reached.iter().any(|id| {
+                let first = page["first"].as_str().unwrap();
+                let last = page["last"].as_str().unwrap();
+                (first..=last).contains(&id.as_str())
+            })
+        };
+        let pages = directory["pages"].as_array().unwrap();
+        let remove = |page: &serde_json::Value| {
+            let key = remote
+                .transport
+                .key(&format!(
+                    "project-object-pages/{}",
+                    page["id"].as_str().unwrap()
+                ))
+                .unwrap();
+            remote
+                .transport
+                .runtime
+                .block_on(remote.transport.store.delete(&key))
+                .unwrap();
+        };
+        remove(pages.iter().find(|page| !needed(page)).unwrap());
+        let options = S3ComponentCloneOptions {
+            expected_snapshot: Some(snapshot.id),
+            packed: true,
+            sparse_catalog: true,
+            resume_dir: None,
+        };
+        let kept = t.path().join("kept");
+        let (sparse, _) = remote
+            .clone_project_component_with_options(project_id, &branch, "tiny", &kept, options)
+            .unwrap();
+        assert_eq!(sparse.commit, full.commit);
+        assert_eq!(sparse.object_bytes, full.object_bytes);
+        assert!(sparse.catalog_bytes.unwrap() < full.catalog_bytes.unwrap());
+        let work = t.path().join("work");
+        Repository::open(&kept)
+            .unwrap()
+            .materialize(&Revision::Current, &work)
+            .unwrap();
+        assert_eq!(fs::read(work.join("payload")).unwrap(), b"tiny-0");
+        let refused = t.path().join("refused");
+        assert!(
+            remote
+                .clone_project(project_id, &branch, &refused, &branch)
+                .is_err()
+        );
+        assert!(!refused.exists());
+        remove(pages.iter().find(|page| needed(page)).unwrap());
+        assert!(
+            remote
+                .clone_project_component_with_options(
+                    project_id, &branch, "tiny", &refused, options,
+                )
+                .is_err()
+        );
+        assert!(!refused.exists());
     }
 
     fn qualify_project_path_export(paged: bool) {

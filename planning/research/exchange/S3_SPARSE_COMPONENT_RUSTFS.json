@@ -1,0 +1,29 @@
+{
+  "synthetic_git_commits": 8193,
+  "git_tip": "c77cc2a5132379df05fe9e6d42d66b645d869a85",
+  "qoi_pin": "97bacc86a9c4abf5a2d452102dc26546c4c670b9",
+  "exact_native_tips": [
+    "ca0df04adfea9a5c2d2cfcc5a8952be46d64c9cf5483ed6ac777a30e9f8eef3e",
+    "f16c49a6710558852c9cbc35d7d32cdc5d6fef8f49b802e6ac033b6ba90c2d51"
+  ],
+  "snapshot": "10d0aa95936f7af98a73f509b606169fce4cc3044f6fd40e7b67819d2ddb2a1f",
+  "objects": 9126,
+  "object_bytes": 4638028,
+  "cloned_objects": 9126,
+  "selected_lib_bytes": 2965540,
+  "catalog_bytes": 1352447,
+  "selected_path_catalog_bytes": 82061,
+  "composed_path_catalog_bytes": 0,
+  "deep_qualified": true,
+  "old_reader_refused": true,
+  "source_paths_offline": true,
+  "exact_qoi_header": true,
+  "sparse_component": {
+    "full_catalog_bytes": 1352447,
+    "tiny_catalog_bytes": 82908,
+    "exact_selected_body": true,
+    "full_history_qoi_catalog_bytes": 1309150,
+    "tiny_objects": 3,
+    "historic_qoi_objects": 928
+  }
+}
