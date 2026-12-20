@@ -116,3 +116,18 @@ The standalone census and attached runtime doctor returned the same
 observation. A separate fixture damaged one Blob and withheld another;
 deep census identified both without changing runtime rows.
 [Exact fixture receipt](../../research/ci/ARTIFACT_CENSUS_DOGFOOD.json).
+
+## Trace an artifact back into Project history
+
+`ravel project artifact-lineage ARTIFACT_ID` connects exact output
+content to its retained task attempts, pinned source Snapshots and
+components, locally recorded prepared/published Change Sets, reuse
+producers, and desired/last-recorded serving generations. Add
+`--history` to include inactive retained generations in the bounded
+scan. Output distinguishes unseen history from a negative result when
+it reaches a row limit. One artifact can legitimately be linked to
+several Runs and Snapshots, or to distinct deployment services.
+
+This checks provenance metadata, not a live route or fresh validation.
+For a named rollout, `project rollout trace NAME --deep` separately
+checks its retained artifact payloads.

@@ -278,6 +278,60 @@ fn latest_rollout_selects_exact_full_run_not_newer_cache_and_reuses_unchanged_pl
         rows.iter()
             .all(|row| row["services"][0]["payload"] == "verified")
     );
+    let artifact = rows[0]["services"][0]["artifact"].as_str().unwrap();
+    let query = |extra: &[&str]| {
+        let mut args = vec!["project", "artifact-lineage", artifact];
+        args.extend_from_slice(extra);
+        reply(call(&args))["artifact_lineage"].clone()
+    };
+    let lineage = query(&[]);
+    assert_eq!(lineage["artifact"], artifact);
+    let generation_links = lineage["generations"].as_array().unwrap();
+    assert_eq!(generation_links.len(), 2);
+    assert!(
+        generation_links
+            .iter()
+            .any(|row| row["desired"] == true && row["generation"] == manual.id.to_string())
+    );
+    assert!(
+        generation_links.iter().any(
+            |row| row["recorded_serving"] == true && row["generation"] == automatic.to_string()
+        )
+    );
+    assert!(
+        lineage["runs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["run"] == replay["id"]
+                && row["reuse"]["producer"] == earlier["id"]
+                && row["full_coverage"] == false)
+    );
+    assert!(
+        lineage["sources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["history"] == third
+                && row["recorded_snapshot"] == true
+                && row["pins"][0]["component"] == "app")
+    );
+    let retained = query(&["--history"]);
+    assert!(
+        retained["generations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["generation"] == first_generation
+                && row["desired"] == false
+                && row["recorded_serving"] == false)
+    );
+    let capped = query(&["--limit", "1"]);
+    assert_eq!(capped["runs"].as_array().unwrap().len(), 1);
+    assert_eq!(capped["generations"].as_array().unwrap().len(), 1);
+    assert_eq!(capped["more_run_links"], true);
+    assert_eq!(capped["more_generation_rows"], true);
+
     let historical = || {
         reply(call(&[
             "project",

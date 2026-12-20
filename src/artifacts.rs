@@ -620,7 +620,9 @@ fn store_manifest(
             "CREATE TABLE IF NOT EXISTS artifacts(id BLOB PRIMARY KEY CHECK(length(id)=32),manifest TEXT NOT NULL) WITHOUT ROWID, STRICT;
              CREATE TABLE IF NOT EXISTS artifact_provenance(run TEXT NOT NULL REFERENCES runs(id),
               task TEXT NOT NULL,attempt INTEGER NOT NULL,artifact BLOB NOT NULL REFERENCES artifacts(id),
-              PRIMARY KEY(run,task,attempt), FOREIGN KEY(run,task,attempt) REFERENCES attempts(run,task,attempt)) WITHOUT ROWID, STRICT;"
+              PRIMARY KEY(run,task,attempt), FOREIGN KEY(run,task,attempt) REFERENCES attempts(run,task,attempt)) WITHOUT ROWID, STRICT;
+             CREATE INDEX IF NOT EXISTS artifact_provenance_by_artifact
+             ON artifact_provenance(artifact,run,task,attempt);"
         ).map_err(crate::repository::sql_error)?;
     tx.execute(
         "INSERT INTO artifacts VALUES(?1,?2) ON CONFLICT DO NOTHING",

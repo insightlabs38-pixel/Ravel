@@ -264,6 +264,49 @@ outputs=['index.html']
         );
     }
     assert_eq!(store.recent(10).unwrap().len(), 1);
+
+    // Only a real fresh full Run enters the Project Runtime. Its artifact
+    // traces exactly through the planned and then published Change Set.
+    let plan = project
+        .proposal_pipeline_plan(proposal.operation, "app", &pipeline_path)
+        .unwrap();
+    let materialize = |into: &std::path::Path| {
+        project
+            .materialize_proposal(proposal.operation, into)
+            .map(|_| ())
+    };
+    let validated = if image.is_some() {
+        store.run_local_docker(&plan, materialize)
+    } else {
+        store.run_trusted_host(&plan, materialize)
+    }
+    .unwrap();
+    let artifact = store
+        .run_artifacts(validated.id)
+        .unwrap()
+        .remove(0)
+        .1
+        .id
+        .parse()
+        .unwrap();
+    let before = project.artifact_lineage(artifact, 20, false).unwrap();
+    assert!(!before.sources[0].recorded_snapshot);
+    assert_eq!(
+        before.sources[0].change_sets[0].phase,
+        ravel::change_sets::SetPhase::Prepared
+    );
+    assert_eq!(before.sources[0].change_sets[0].members.len(), 2);
+    project
+        .attest_snapshot(proposal.operation, validated.id)
+        .unwrap();
+    project.resume_snapshot(proposal.operation).unwrap();
+    let after = project.artifact_lineage(artifact, 20, false).unwrap();
+    assert!(after.sources[0].recorded_snapshot);
+    assert_eq!(
+        after.sources[0].change_sets[0].phase,
+        ravel::change_sets::SetPhase::Published
+    );
+    assert_eq!(after.runs[0].run, validated.id);
 }
 fn identity() -> Identity {
     Identity {

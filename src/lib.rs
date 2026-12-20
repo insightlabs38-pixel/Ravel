@@ -1,3 +1,4 @@
+pub mod artifact_lineage;
 pub mod artifacts;
 #[cfg(feature = "backend")]
 pub mod backend_config;

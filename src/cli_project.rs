@@ -115,6 +115,15 @@ pub(super) enum ProjectCommand {
         #[arg(long)]
         into: PathBuf,
     },
+    /// Follow exact artifact content backwards through recorded Project evidence.
+    ArtifactLineage {
+        id: ObjectId,
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+        /// Also consider inactive retained rollout generations, within a bounded scan.
+        #[arg(long)]
+        history: bool,
+    },
     /// Verify a static release archive offline and optionally restore only its native source.
     VerifyReleaseArchive {
         archive: PathBuf,
@@ -569,6 +578,45 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
         )?;
         return print_release_archive(cli, &mut out, &receipt);
     }
+    if let ProjectCommand::ArtifactLineage { id, limit, history } = command {
+        let root = Roots::discover_project(&at)?
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no enclosing Ravel Project"))?;
+        let trace = Project::open_read_only(&root)?.artifact_lineage(*id, *limit, *history)?;
+        if cli.json {
+            return writeln!(out, "{}", json!({"schema":1,"artifact_lineage":trace}));
+        }
+        writeln!(out, "Artifact {}: {} files", trace.artifact, trace.files)?;
+        for row in trace.runs {
+            writeln!(
+                out,
+                "  Run {} / {} attempt {} ({}): {}",
+                row.run, row.task, row.attempt, row.run_state, row.history
+            )?;
+            if let Some(source) = row.reuse {
+                writeln!(out, "    Reused output from Run {}", source.producer)?;
+            }
+        }
+        for source in trace.sources {
+            for set in source.change_sets {
+                writeln!(
+                    out,
+                    "  Snapshot {}: Change Set {} ({:?})",
+                    source.history, set.name, set.phase
+                )?;
+            }
+        }
+        for row in trace.generations {
+            writeln!(
+                out,
+                "  Rollout {}: generation {} / {} (desired {}, recorded serving {})",
+                row.rollout, row.generation, row.service, row.desired, row.recorded_serving
+            )?;
+        }
+        if trace.more_run_links || trace.more_generation_rows {
+            writeln!(out, "More links may exist outside the reported bounds.")?;
+        }
+        return Ok(());
+    }
     let project = project_at(&at)?;
     match command {
         ProjectCommand::Init { .. }
@@ -578,9 +626,8 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
         | ProjectCommand::RestoreRefs { .. }
         | ProjectCommand::VerifyBundleRefs { .. }
         | ProjectCommand::VerifyBundle { .. }
-        | ProjectCommand::VerifyReleaseArchive { .. } => {
-            Err(invalid("expected an existing Project"))
-        }
+        | ProjectCommand::VerifyReleaseArchive { .. }
+        | ProjectCommand::ArtifactLineage { .. } => Err(invalid("expected an existing Project")),
         #[cfg(unix)]
         ProjectCommand::BisectComposition {
             good,
