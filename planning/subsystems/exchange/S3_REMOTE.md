@@ -494,3 +494,16 @@ contract; older clients refuse the new prefix marker rather than seeing a
 partial inventory. Initialization never converts an existing prefix.
 Consecutive identical parts can replay the same verified in-process buffer
 while retaining their full logical byte charges.
+
+
+### Branch pages on large prefixes
+
+`remote s3 ... list --limit 128` returns checked branch heads and a
+`next_after` key (null at the end). Pass that key with `--after` and the
+same configuration, optional `--scope release` or `--project UUID` on the
+next call. A scope selects descendants such as `release/2026`, not
+`release` or `releases/2026`. Pages keep at most one extra key and GET
+only their selected refs. They scan that prefix's listing because provider
+ordering is not universal. A page is not a snapshot: a deletion can leave
+fewer rows, and refs inserted behind the cursor require restarting. Ordinary
+unpaged listing and direct named `head` lookup are unchanged.

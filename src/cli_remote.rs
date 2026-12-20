@@ -615,6 +615,15 @@ enum S3Command {
         /// List Snapshot heads for this exact Project ID rather than repository branches.
         #[arg(long)]
         project: Option<uuid::Uuid>,
+        /// Return up to this many sorted names, even on remotes with thousands of branches.
+        #[arg(long, value_parser = clap::value_parser!(u16).range(1..=1024))]
+        limit: Option<u16>,
+        /// Exclude this branch and all earlier names; use the preceding page's next_after.
+        #[arg(long, requires = "limit")]
+        after: Option<BranchName>,
+        /// List only descendants of this slash-separated branch namespace.
+        #[arg(long, requires = "limit")]
+        scope: Option<BranchName>,
     },
     /// Read one S3 branch ref without listing or fetching.
     Head {
@@ -955,8 +964,27 @@ fn s3(cli: &crate::Cli, args: &S3Args) -> io::Result<serde_json::Value> {
                 "transferred_descriptor_bytes":descriptor_bytes})
         }
         S3Command::Head { branch } => named_head(branch, remote.head(branch)?),
-        S3Command::List { project } => {
-            let heads = if let Some(project) = project {
+        S3Command::List {
+            project,
+            limit,
+            after,
+            scope,
+        } => {
+            let heads = if let Some(limit) = limit {
+                let page = remote.ref_page(
+                    *project,
+                    scope.as_ref(),
+                    after.as_ref(),
+                    usize::from(*limit),
+                )?;
+                let mut result = json!({"schema":1, "branches": page.heads.into_iter()
+                    .map(|(branch, head)| json!({"branch":branch.as_str(),"head":head.to_string()}))
+                    .collect::<Vec<_>>(), "next_after": page.next_after.as_ref().map(BranchName::as_str)});
+                if let Some(project) = project {
+                    result["project"] = json!(project);
+                }
+                return Ok(result);
+            } else if let Some(project) = project {
                 remote.project_branches(*project)?
             } else {
                 remote.branches()?

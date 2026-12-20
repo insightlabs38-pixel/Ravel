@@ -27,6 +27,8 @@ pub use artifact::ArtifactTransfer;
 pub use release::ReleaseTransfer;
 mod project_bank;
 pub use project_bank::ProjectFetchOptions;
+mod ref_page;
+pub use ref_page::S3RefPage;
 mod repository_segments;
 mod resume;
 pub use resume::ResumePartStats;
@@ -1104,6 +1106,14 @@ impl S3Remote {
         }
         let prefix = self.transport.key(&format!("projects/{project}/refs"))?;
         let names = self.transport.branch_names(&prefix)?;
+        self.resolve_project_refs(project, &names)
+    }
+
+    fn resolve_project_refs(
+        &self,
+        project: Uuid,
+        names: &[BranchName],
+    ) -> io::Result<Vec<(BranchName, ObjectId)>> {
         let mut rows = Vec::with_capacity(names.len());
         for batch in names.chunks(TRANSFER_BATCH_OBJECTS) {
             let responses = self
@@ -2302,6 +2312,78 @@ mod tests {
         assert_eq!(
             remote.branches().unwrap_err().to_string(),
             validated.to_string()
+        );
+    }
+
+    #[test]
+    fn keyset_pages_cover_large_and_scoped_namespaces_without_reading_other_refs() {
+        let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let remote = S3Remote::create(transport(&objects)).unwrap();
+        let head = blob_id(b"fixed-ref-test");
+        let expected = stored_branch_fixture(&remote, 1074, Uuid::new_v4(), head);
+        assert!(remote.branches().is_err());
+        let first = remote.ref_page(None, None, None, 650).unwrap();
+        assert_eq!(first.heads, expected[..650]);
+        assert_eq!(first.next_after.as_ref(), Some(&expected[649].0));
+        let last = remote
+            .ref_page(None, None, first.next_after.as_ref(), 650)
+            .unwrap();
+        assert_eq!(last.heads, expected[650..]);
+        assert!(last.next_after.is_none());
+
+        let project = Uuid::new_v4();
+        let outside = Uuid::new_v4();
+        for (id, name) in [
+            (project, "release"),
+            (project, "release/A"),
+            (project, "release/b"),
+            (project, "release/v2/c"),
+            (project, "releases/d"),
+            (outside, "release/a"),
+        ] {
+            let key = remote
+                .transport
+                .key(&format!("projects/{id}/refs/{name}"))
+                .unwrap();
+            let row = ProjectRef {
+                project: id,
+                generation: Uuid::new_v4(),
+                snapshot: head.to_string(),
+                bank: Some(head.to_string()),
+                bundle: None,
+            };
+            let body = if matches!(name, "release" | "releases/d") {
+                b"unselected non-Project ref".to_vec()
+            } else {
+                encode(&row).unwrap()
+            };
+            remote.transport.put(&key, body, PutMode::Create).unwrap();
+        }
+        let scope = "release".parse().unwrap();
+        let page = remote
+            .ref_page(Some(project), Some(&scope), None, 2)
+            .unwrap();
+        assert_eq!(
+            page.heads,
+            [
+                ("release/A".parse().unwrap(), head),
+                ("release/b".parse().unwrap(), head)
+            ]
+        );
+        let last = remote
+            .ref_page(Some(project), Some(&scope), page.next_after.as_ref(), 2)
+            .unwrap();
+        assert_eq!(last.heads, [("release/v2/c".parse().unwrap(), head)]);
+        assert!(last.next_after.is_none());
+        assert!(
+            remote
+                .ref_page(
+                    Some(project),
+                    Some(&scope),
+                    Some(&"releases/d".parse().unwrap()),
+                    2
+                )
+                .is_err()
         );
     }
 

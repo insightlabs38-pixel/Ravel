@@ -2313,3 +2313,88 @@ fn wide_prefix_streams_a_blob_above_legacy_size_without_repeating_payload() {
     receiver.pool().verify_blob(blob).unwrap();
     receiver.verify(true).unwrap();
 }
+
+#[test]
+#[ignore = "requires isolated S3-compatible fixture bucket"]
+fn actual_provider_preserves_ref_page_scope_and_cli_continuation() {
+    let endpoint = std::env::var("RAVEL_S3_TEST_ENDPOINT").unwrap();
+    let bucket = std::env::var("RAVEL_S3_TEST_BUCKET").unwrap();
+    let prefix = format!("qualified-ref-pages/{}", uuid::Uuid::new_v4());
+    let remote = S3Remote::initialize(&S3Config {
+        endpoint: &endpoint,
+        bucket: &bucket,
+        region: "us-east-1",
+        prefix: &prefix,
+    })
+    .unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = Repository::initialize(tmp.path()).unwrap();
+    fs::write(tmp.path().join("data"), b"independent ref-page control").unwrap();
+    repo.stage_files(vec!["data".parse().unwrap()]).unwrap();
+    let head = repo
+        .commit_staged(
+            &"main".parse().unwrap(),
+            Identity {
+                name: b"Fixture".to_vec(),
+                email: b"fixture@example.test".to_vec(),
+                seconds: 1,
+                offset_minutes: 0,
+            },
+            b"exact pages".to_vec(),
+        )
+        .unwrap();
+    for name in [
+        "release/v3",
+        "release",
+        "release/v1",
+        "releases/v1",
+        "release/v2",
+    ] {
+        remote
+            .push(&repo, &Revision::Commit(head), &name.parse().unwrap(), None)
+            .unwrap();
+    }
+    let page = |after: Option<&str>| {
+        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_ravel"));
+        command.args([
+            "--json",
+            "remote",
+            "s3",
+            "--endpoint",
+            &endpoint,
+            "--bucket",
+            &bucket,
+            "--prefix",
+            &prefix,
+            "list",
+            "--limit",
+            "2",
+            "--scope",
+            "release",
+        ]);
+        if let Some(after) = after {
+            command.args(["--after", after]);
+        }
+        let result = command.output().unwrap();
+        assert!(result.status.success(), "{result:?}");
+        serde_json::from_slice::<serde_json::Value>(&result.stdout).unwrap()
+    };
+    let first = page(None);
+    assert_eq!(first["branches"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        first["branches"][0],
+        serde_json::json!({"branch":"release/v1","head":head.to_string()})
+    );
+    assert_eq!(
+        first["branches"][1],
+        serde_json::json!({"branch":"release/v2","head":head.to_string()})
+    );
+    let cursor = first["next_after"].as_str().unwrap();
+    assert_eq!(cursor, "release/v2");
+    let rest = page(Some(cursor));
+    assert_eq!(
+        rest["branches"],
+        serde_json::json!([{"branch":"release/v3","head":head.to_string()}])
+    );
+    assert!(rest["next_after"].is_null());
+}
