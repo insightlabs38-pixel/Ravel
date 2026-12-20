@@ -71,6 +71,14 @@ remote . project-clone-component --project "$project" --component lib --expect-s
 test "$(r lib-only show @ | jq -er .id)" = "$lib_tip"
 remote . project-export-paths --project "$project" --component lib --expect-snapshot "$snapshot" --select qoi.h --into "$root/qoi-only" >"$root/qoi-path.json"
 git -C "$qoi" show "$qoi_pin:qoi.h"|cmp - "$root/qoi-only/qoi.h"
+composed_bytes=0
+if [[ "${RAVEL_S3_PAGED_COMPOSED:-0}" == 1 ]]; then
+    remote . project-export-workspace --project "$project" --expect-snapshot "$snapshot" \
+        --select app/payload --select lib/qoi.h --into "$root/composed" >"$root/composed.json"
+    git -C "$root/native-input.git" show "$git_tip:payload"|cmp - "$root/composed/app/payload"
+    cmp "$root/qoi-only/qoi.h" "$root/composed/lib/qoi.h"
+    composed_bytes=$(jq -er .transferred_descriptor_bytes "$root/composed.json")
+fi
 # Independent provider read of the immutable root, not an inferred row estimate.
 get() {
     curl -fsS --max-time 20 --aws-sigv4 'aws:amz:us-east-1:s3' \
@@ -82,6 +90,7 @@ get "project-object-banks/$ref_id" >"$root/catalog-root"
 catalog_bytes=$(( $(wc -c <"$root/catalog-root") + $(tail -n +2 "$root/catalog-root" | jq -er '[.pages[].bytes]|add') ))
 catalog_path_bytes=$(jq -er .transferred_descriptor_bytes "$root/qoi-path.json")
 test "$catalog_path_bytes" -lt "$catalog_bytes"
+test "$composed_bytes" -lt "$catalog_bytes"
 if (( count >= 131072 )); then
     test "$catalog_path_bytes" -lt "$((catalog_bytes / 5))"
 fi
@@ -92,11 +101,11 @@ test "$(jq -er .project_transfer.objects "$root/cloned.json")" = "$push_count"
 test "$(jq -er .project_transfer.object_bytes "$root/cloned.json")" = "$(jq -er .project_transfer.object_bytes "$root/push.json")"
 jq -cn --arg git_tip "$git_tip" --arg qoi_pin "$qoi_pin" --arg app "$app_tip" --arg lib "$lib_tip" \
     --arg snapshot "$snapshot" --argjson commits "$count" \
-    --argjson catalog_bytes "$catalog_bytes" --argjson catalog_path_bytes "$catalog_path_bytes" --slurpfile push "$root/push.json" \
+    --argjson catalog_bytes "$catalog_bytes" --argjson catalog_path_bytes "$catalog_path_bytes" --argjson composed_bytes "$composed_bytes" --slurpfile push "$root/push.json" \
     --slurpfile clone "$root/cloned.json" --slurpfile selected "$root/selected.json" \
     '{synthetic_git_commits:$commits,git_tip:$git_tip,qoi_pin:$qoi_pin,
       exact_native_tips:[$app,$lib],snapshot:$snapshot,objects:$push[0].project_transfer.objects,
       object_bytes:$push[0].project_transfer.object_bytes,cloned_objects:$clone[0].project_transfer.objects,
       selected_lib_bytes:$selected[0].projection.object_bytes,catalog_bytes:$catalog_bytes,
-      selected_path_catalog_bytes:$catalog_path_bytes,deep_qualified:true,
+      selected_path_catalog_bytes:$catalog_path_bytes,composed_path_catalog_bytes:$composed_bytes,deep_qualified:true,
       old_reader_refused:true,source_paths_offline:true,exact_qoi_header:true}'

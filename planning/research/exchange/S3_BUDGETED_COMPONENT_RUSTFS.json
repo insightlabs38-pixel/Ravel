@@ -1,0 +1,18 @@
+{
+  "source_git_pins": [
+    "566b71e04048276e7ce87585a100bfcaa4a74cedc05d2a8f38a15f9cc11387a6",
+    "97bacc86a9c4abf5a2d452102dc26546c4c670b9"
+  ],
+  "exact_snapshot": "1cf3cc12f651b2b814c247f0a1b3edf0c02ec466e7fb75ea7c6b7a9f735b1d95",
+  "large_blob_bytes": 75497472,
+  "published_project_bytes": 160014431,
+  "whole_project_bytes": 160014431,
+  "tracking_copied_bytes": 75498181,
+  "app_only_bytes": 157048891,
+  "lib_only_bytes": 2965540,
+  "sibling_path_selected_at_default_budget": true,
+  "compared_materialized_bytes": true,
+  "multiple_deep_verifications": true,
+  "originals_offline": true,
+  "under_budget_no_publication": true
+}

@@ -685,3 +685,17 @@ Blob, then restored and tracked the exact new Snapshot. The
 [wide receipt](../../research/exchange/S3_PROJECT_PAGED_BANK_RUSTFS.json)
 and [design study](../../research/exchange/S3_PAGED_PROJECT_MODEL.md)
 separate control traffic from payload and modeled results.
+
+Selected component clone admits each exact typed record once as it discovers
+the reachable graph. It reserves declared bytes before fetching metadata
+and checks the stored graph independently. A tree with many references to
+the same objects no longer hits a separate raw-edge ceiling. The decoder,
+typed catalog limits and independent byte budget still apply.
+The wide test preserved a graph with 1,024,257 edges, and
+[real RustFS](../../research/exchange/S3_BUDGETED_COMPONENT_RUSTFS.json)
+verified a paged Project transition and exact component checkout.
+
+Exact composed paths now share the lazy catalog across their selected
+mounts. A [two-mount RustFS export](../../research/exchange/S3_PAGED_COMPOSED_PATHS_RUSTFS.json)
+read 72,082 bytes of a 340,517-byte catalog and matched both selected
+files. Whole-component workspace exports retain the complete-catalog check.

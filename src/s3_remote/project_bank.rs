@@ -1251,16 +1251,22 @@ impl S3Remote {
     ) -> io::Result<(RemoteWorkspaceExport, u64, usize)> {
         let (snapshot, bank) =
             self.selected_bank_head(project, reference, expected, "workspace export")?;
-        let (descriptor, descriptor_bytes) = self.load_bank_descriptor(bank, project, snapshot)?;
+        let catalog = if matches!(&scope, BankWorkspaceScope::Paths(_)) {
+            self.load_path_export_catalog(bank, project, snapshot)?
+        } else {
+            let (descriptor, bytes) = self.load_bank_descriptor(bank, project, snapshot)?;
+            ExportCatalog::Ordinary(descriptor, bytes)
+        };
         let selected =
-            select_banked_workspace(descriptor.header.as_bytes(), project, snapshot, scope)?;
+            select_banked_workspace(catalog.header().as_bytes(), project, snapshot, scope)?;
         let budget = SparseBudget::default();
         let counters = &budget;
         let mut donors = (cfg!(target_os = "linux") && selected.can_share_full_outputs())
             .then(WorkspaceDonors::default);
+        let path_catalog = &catalog;
         let export = export_banked_workspace(selected, into, move |component, paths, stage| {
             self.export_project_component(
-                |id, kind| descriptor.row(id, kind).map(std::borrow::Cow::Borrowed),
+                |id, kind| path_catalog.row(id, kind),
                 counters,
                 component,
                 paths,
@@ -1268,7 +1274,7 @@ impl S3Remote {
                 donors.as_mut(),
             )
         })?;
-        Ok((export, budget.bytes.get(), descriptor_bytes))
+        Ok((export, budget.bytes.get(), catalog.bytes()))
     }
 
     fn export_project_component<'a>(
@@ -1383,18 +1389,19 @@ impl S3Remote {
             select_banked_component(descriptor.header.as_bytes(), project, snapshot, name)?;
         restore_component_projection(selected, into, |repo, commit| {
             repo.pool().populate_provisional(|population| {
-                self.fetch_component_metadata(population, &rows, commit)?;
+                let (admitted, bytes) = self.fetch_component_metadata(population, &rows, commit)?;
                 let inventory =
                     crate::bundle::inventory_from_pool_for_emission(repo.pool(), &[commit])?;
-                let mut blobs = Vec::new();
-                let mut bytes = 0;
-                for (&id, &kind) in &inventory {
-                    let row = find_row(&rows, id, kind)?;
-                    charge_project_transfer(&mut bytes, row.bytes, self.project_byte_budget)?;
-                    if kind == Kind::Blob {
-                        blobs.push(row);
-                    }
+                if inventory != admitted {
+                    return Err(invalid(
+                        "remote component inventory differs from its verified closure",
+                    ));
                 }
+                let blobs = inventory
+                    .iter()
+                    .filter(|(_, kind)| **kind == Kind::Blob)
+                    .map(|(&id, &kind)| find_row(&rows, id, kind))
+                    .collect::<io::Result<Vec<_>>>()?;
                 self.install_bank_rows(population, blobs.into_iter(), None)?;
                 Ok((inventory, bytes))
             })
@@ -1406,11 +1413,37 @@ impl S3Remote {
         population: &mut crate::pool::RecordPopulation<'_>,
         rows: &BTreeMap<ObjectId, &BankRecord>,
         root: ObjectId,
-    ) -> io::Result<()> {
-        const MAX_EDGES: usize = 1_000_000;
-        let mut queue = VecDeque::from([(root, Kind::Commit)]);
-        let mut typed = BTreeMap::from([(root, Kind::Commit)]);
-        let mut edges = 0;
+    ) -> io::Result<(BTreeMap<ObjectId, Kind>, u64)> {
+        let mut queue = VecDeque::new();
+        let mut typed = BTreeMap::new();
+        let mut bytes = 0;
+        let mut include = |id, kind, queue: &mut VecDeque<_>| -> io::Result<()> {
+            use std::collections::btree_map::Entry;
+            match typed.entry(id) {
+                Entry::Occupied(prior) if *prior.get() == kind => {}
+                Entry::Occupied(_) => {
+                    return Err(invalid(
+                        "remote component refers to one object with different kinds",
+                    ));
+                }
+                Entry::Vacant(entry) => {
+                    let row = find_row(rows, id, kind)?;
+                    if kind != Kind::Blob && row.bytes > bundle::MAX_METADATA {
+                        return Err(invalid("Project metadata exceeds decoded limit"));
+                    }
+                    // The typed catalog bounds the number of unique rows.
+                    // Verified, admitted metadata bytes already pay for every
+                    // encoded edge; repeated references do not add an I/O job.
+                    charge_project_transfer(&mut bytes, row.bytes, self.project_byte_budget)?;
+                    entry.insert(kind);
+                    if kind != Kind::Blob {
+                        queue.push_back((id, kind));
+                    }
+                }
+            }
+            Ok(())
+        };
+        include(root, Kind::Commit, &mut queue)?;
         while !queue.is_empty() {
             let mut requests = Vec::new();
             let mut lengths = BTreeMap::new();
@@ -1419,9 +1452,6 @@ impl S3Remote {
                     break;
                 };
                 let row = find_row(rows, id, kind)?;
-                if row.bytes > crate::bundle::MAX_METADATA {
-                    return Err(invalid("Project metadata exceeds decoded limit"));
-                }
                 lengths.insert(id, row.bytes);
                 requests.push((id, kind, self.transport.key(&format!("objects/{id}"))?));
             }
@@ -1435,31 +1465,11 @@ impl S3Remote {
                             "component metadata differs from its declared identity",
                         ));
                     }
-                    let mut include = |id, kind| -> io::Result<()> {
-                        if edges == MAX_EDGES {
-                            return Err(invalid("remote component exceeds the graph edge limit"));
-                        }
-                        edges += 1;
-                        find_row(rows, id, kind)?;
-                        if let Some(prior) = typed.get(&id) {
-                            if *prior != kind {
-                                return Err(invalid(
-                                    "remote component refers to one object with different kinds",
-                                ));
-                            }
-                        } else {
-                            typed.insert(id, kind);
-                            if kind != Kind::Blob {
-                                queue.push_back((id, kind));
-                            }
-                        }
-                        Ok(())
-                    };
                     match object {
                         MetadataObject::Commit(commit) => {
-                            include(commit.root, Kind::Tree)?;
+                            include(commit.root, Kind::Tree, &mut queue)?;
                             for parent in commit.parents {
-                                include(parent, Kind::Commit)?;
+                                include(parent, Kind::Commit, &mut queue)?;
                             }
                         }
                         MetadataObject::Tree(items) => {
@@ -1471,6 +1481,7 @@ impl S3Remote {
                                     } else {
                                         Kind::Blob
                                     },
+                                    &mut queue,
                                 )?;
                             }
                         }
@@ -1482,7 +1493,7 @@ impl S3Remote {
                 },
             )?;
         }
-        Ok(())
+        Ok((typed, bytes))
     }
 
     fn project_segment_reader<'a>(
@@ -1670,6 +1681,136 @@ impl<F: FnMut(Vec<u8>) -> io::Result<()>> io::Write for PartWriter<F> {
 mod tests {
     use super::*;
     use object_store::memory::InMemory;
+
+    fn selected_graph_fixture(budget: Option<u64>) -> S3Remote {
+        S3Remote {
+            profile: SegmentProfile::Standard,
+            repository_byte_budget: None,
+            project_byte_budget: budget,
+            transport: Transport {
+                store: Box::new(InMemory::new()),
+                runtime: tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap(),
+                prefix: Key::parse("selected-typed-frontier").unwrap(),
+            },
+            id: Uuid::new_v4(),
+        }
+    }
+
+    #[test]
+    fn selected_component_reserves_known_budget_before_metadata_request() {
+        let remote = selected_graph_fixture(Some(1));
+        let root = ObjectId([3; 32]);
+        // The provider intentionally has no body. The known declared payload
+        // must be refused by admission rather than tried and reported missing.
+        let record = BankRecord {
+            id: root.to_string(),
+            kind: Kind::Commit as u8,
+            bytes: 100,
+            etag: None,
+            version: None,
+            parts: vec![],
+        };
+        let rows = BTreeMap::from([(root, &record)]);
+        let scratch = tempfile::tempdir().unwrap();
+        let pool = crate::pool::LoosePool::open(scratch.path()).unwrap();
+        let refused = pool
+            .populate_provisional(|population| {
+                remote.fetch_component_metadata(population, &rows, root)
+            })
+            .unwrap_err();
+        assert!(refused.to_string().contains("byte budget"));
+    }
+
+    #[test]
+    #[ignore = "wide decoded graph fixture; run separately"]
+    fn repeated_project_tree_edges_are_booked_by_verified_bytes_not_raw_edge_count() {
+        use crate::format::{Commit, Identity, TreeEntry};
+        let remote = selected_graph_fixture(None);
+        let blob = b"same independently verified object";
+        let leaf = blob_id(blob);
+        let mut records = BTreeMap::new();
+        let mut put = |id: ObjectId, kind: Kind, body: Vec<u8>| {
+            let bytes = body.len() as u64;
+            let key = remote.transport.key(&format!("objects/{id}")).unwrap();
+            remote.transport.put(&key, body, PutMode::Create).unwrap();
+            records.insert(
+                id,
+                BankRecord {
+                    id: id.to_string(),
+                    kind: kind as u8,
+                    bytes,
+                    etag: None,
+                    version: None,
+                    parts: vec![],
+                },
+            );
+        };
+        put(leaf, Kind::Blob, blob.to_vec());
+        let repeating: Vec<_> = (0..8000)
+            .map(|n| TreeEntry {
+                name: format!("file{n:05}").into_bytes(),
+                mode: Mode::File,
+                child: leaf,
+            })
+            .collect();
+        let mut entries = Vec::new();
+        for directory in 0..128 {
+            let mut children = repeating.clone();
+            children.push(TreeEntry {
+                name: format!("marker{directory:03}").into_bytes(),
+                mode: Mode::File,
+                child: leaf,
+            });
+            let tree = MetadataObject::Tree(children);
+            let id = tree.id().unwrap();
+            put(id, Kind::Tree, tree.canonical().unwrap());
+            entries.push(TreeEntry {
+                name: format!("dir{directory:03}").into_bytes(),
+                mode: Mode::Directory,
+                child: id,
+            });
+        }
+        let tree = MetadataObject::Tree(entries);
+        let tree_id = tree.id().unwrap();
+        put(tree_id, Kind::Tree, tree.canonical().unwrap());
+        let who = Identity {
+            name: b"Tester".to_vec(),
+            email: b"tester@example.test".to_vec(),
+            seconds: 1,
+            offset_minutes: 0,
+        };
+        let commit = MetadataObject::Commit(Commit {
+            root: tree_id,
+            parents: vec![],
+            author: who.clone(),
+            committer: who,
+            message: b"wide repeated tree metadata".to_vec(),
+            git_witness: None,
+        });
+        let top = commit.id().unwrap();
+        put(top, Kind::Commit, commit.canonical().unwrap());
+
+        let scratch = tempfile::tempdir().unwrap();
+        let pool = crate::pool::LoosePool::open(scratch.path()).unwrap();
+        let rows = records.iter().map(|(&id, row)| (id, row)).collect();
+        let (inventory, bytes) = pool
+            .populate_provisional(|population| {
+                let admitted = remote.fetch_component_metadata(population, &rows, top)?;
+                remote.install_bank_rows(population, [&records[&leaf]].into_iter(), None)?;
+                Ok(admitted)
+            })
+            .unwrap();
+        assert_eq!(inventory.len(), 131);
+        assert_eq!(bytes, records.values().map(|row| row.bytes).sum::<u64>());
+        assert_eq!(
+            inventory,
+            crate::bundle::inventory_from_pool_for_emission(&pool, &[top]).unwrap()
+        );
+        pool.verify_blob(leaf).unwrap();
+    }
 
     #[test]
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
@@ -2241,6 +2382,29 @@ mod tests {
         assert_eq!(fs::read(keep.join("doc/readme")).unwrap(), wanted);
         assert!(!keep.join("omitted").exists());
         assert!(!keep.join(".ravel").exists());
+        if paged {
+            let workspace = temp.path().join("exact-composed");
+            let selected = ["app/doc/readme".parse().unwrap()];
+            let (_, body_bytes, catalog_bytes) = remote
+                .export_project_workspace_paths(
+                    identity,
+                    &branch,
+                    &selected,
+                    Some(snapshot.id),
+                    &workspace,
+                )
+                .unwrap();
+            let (_, bank) = remote
+                .selected_bank_head(identity, &branch, Some(snapshot.id), "test")
+                .unwrap();
+            let (_, all) = remote
+                .load_bank_descriptor(bank, identity, snapshot.id)
+                .unwrap();
+            assert!(catalog_bytes < all);
+            assert!(body_bytes < 2048);
+            assert_eq!(fs::read(workspace.join("app/doc/readme")).unwrap(), wanted);
+            assert!(!workspace.join("app/omitted").exists());
+        }
 
         let key = remote
             .transport

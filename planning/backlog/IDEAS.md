@@ -47,3 +47,11 @@ Keep storage representation research separate from logical identity. Compare imm
   A built-in delta encoder or automatic trusted Git pass is not enabled;
   justify it with realistic large-history gains, bounded memory, and equal
   exact-fsck evidence before adding another mode.
+
+- **Packed S3 metadata bodies.** Paged catalogs already avoid most control
+  traffic for narrow paths. Packing the bodies might reduce request count
+  on whole restores, but a real-history model shows several MB of
+  overfetch if a path must read all neighboring bodies. Test independent
+  verified ranges and bounded batch restore against exact object-by-object
+  transfer; preserve conditional publication and selected-path failures.
+  [QEMU controls](../research/exchange/S3_PAGED_PROJECT_MODEL.md).
