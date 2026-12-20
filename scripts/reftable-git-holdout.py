@@ -61,7 +61,14 @@ def main():
         assert refs == run("git", "-C", returned, "show-ref", "--heads", "--tags")
         assert run("git", "-C", returned, "rev-parse", "HEAD").decode().strip() == PIN
         run("git", "-C", returned, "fsck", "--strict")
+        returned_table = root / "returned-table"
+        run(binary, "--at", native, "git", "export", "--algorithm", "sha1", "--reftable", "--into", returned_table)
+        assert run("git", "-C", returned_table, "rev-parse", "--show-ref-format").strip() == b"reftable"
+        assert refs == run("git", "-C", returned_table, "show-ref", "--heads", "--tags")
+        run("git", "-C", returned_table, "fsck", "--strict")
+        run("git", "-C", returned_table, "refs", "verify", "--strict")
         print(json.dumps({
+            "independent_reftable_export": True,
             "upstream": "https://github.com/phoboslab/qoi",
             "tip": PIN,
             "verified_commits": proof["verification"]["objects"]["commits"],

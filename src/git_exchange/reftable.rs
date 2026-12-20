@@ -70,6 +70,30 @@ pub fn import_reftable(
     )
 }
 
+pub(super) fn migrate_fresh_export(bare: &Path, expected: &SourceRefs) -> io::Result<()> {
+    let exe = large_stream::absolute_git_executable()?;
+    let status = large_stream::local_git(&exe, bare)
+        .args(["refs", "migrate", "--ref-format=reftable", "--no-reflog"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()?;
+    if !status.success() {
+        return Err(invalid(
+            "trusted Git could not publish the private reftable layout",
+        ));
+    }
+    check_admin(bare)?;
+    if scalar(&exe, bare, &["rev-parse", "--show-ref-format"])? != "reftable"
+        || capture_refs(&exe, bare, expected.algorithm, None)? != *expected
+    {
+        return Err(invalid(
+            "reftable export did not preserve the exact Git refs",
+        ));
+    }
+    Ok(())
+}
+
 fn check_admin(admin: &Path) -> io::Result<Vec<u8>> {
     if !fs::symlink_metadata(admin)?.is_dir() {
         return Err(invalid("reftable administrative directory is not ordinary"));

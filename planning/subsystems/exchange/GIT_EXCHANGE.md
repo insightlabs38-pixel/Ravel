@@ -437,10 +437,19 @@ includes, rewrite refs, or import reflogs. The usual detached-HEAD
 `--branch`, signed-history and object-budget options remain available.
 The default adapter still does not execute Git to read refs.
 
+To write that physical format as well, run
+`git export --reftable --algorithm sha1 --into NEW_BARE_GIT`. The trusted
+Git conversion runs only inside Ravel's private build directory, after
+exact object and files-ref translation. Ravel rereads every head, tag
+and HEAD from the new backend before publishing the directory. The
+default files layout is unchanged. `--from`, `--durable` and the explicit
+large-Blob budget compose with reftable export.
+
 The [QOI holdout](../../research/exchange/GIT_REFTABLE_QOI.json) preserved
 379 Commits, two heads, one tag, and all source table bytes with Git 2.56.1.
-After the sender was moved aside, independent Git matched the exported
-refs and passed strict fsck. To reproduce, fetch the pinned Commit into a
+After the sender was moved aside, independent Git matched both the
+files and reftable exports, passed strict fsck, and verified the new
+reftable itself. To reproduce, fetch the pinned Commit into a
 bare SHA-1 reftable in `refs/heads/main`; set `holdout-older` at
 `main~50` and the tag `holdout-pin` at `main`.
 [Reproducer](../../../scripts/reftable-git-holdout.py) and

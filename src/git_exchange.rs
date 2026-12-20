@@ -1477,6 +1477,8 @@ pub struct GitExport {
     pub objects: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source_revision: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ref_storage: Option<&'static str>,
 }
 
 #[derive(Clone)]
@@ -1555,7 +1557,11 @@ fn export_refs_with(
         head,
         refs,
         source_revision,
-        (options, None),
+        ExportProfile {
+            options,
+            large_blob_budget: None,
+            reftable: false,
+        },
         before_publish,
     )
 }
@@ -1568,6 +1574,51 @@ pub fn export_with_large_blob_budget(
     bytes: u64,
 ) -> io::Result<GitExport> {
     large_stream::supported_platform()?;
+    export_selection_with_profile(
+        source,
+        selection,
+        into,
+        ExportProfile {
+            options,
+            large_blob_budget: Some(bytes),
+            reftable: false,
+        },
+    )
+}
+
+/// Publish an exact bare local Git reftable without modifying the native source.
+pub fn export_reftable(
+    source: &Repository,
+    selection: Option<(&Revision, &BranchName)>,
+    into: &Path,
+    options: GitExportOptions,
+    large_blob_budget: Option<u64>,
+) -> io::Result<GitExport> {
+    large_stream::supported_platform()?;
+    export_selection_with_profile(
+        source,
+        selection,
+        into,
+        ExportProfile {
+            options,
+            large_blob_budget,
+            reftable: true,
+        },
+    )
+}
+
+struct ExportProfile {
+    options: GitExportOptions,
+    large_blob_budget: Option<u64>,
+    reftable: bool,
+}
+
+fn export_selection_with_profile(
+    source: &Repository,
+    selection: Option<(&Revision, &BranchName)>,
+    into: &Path,
+    profile: ExportProfile,
+) -> io::Result<GitExport> {
     let (head, refs, pinned) = if let Some((revision, branch)) = selection {
         let pinned = source.inspect_revision(revision)?.id;
         (
@@ -1583,15 +1634,7 @@ pub fn export_with_large_blob_budget(
         let (head, refs) = read_native_refs(source)?;
         (head, refs, None)
     };
-    export_refs_budgeted(
-        source,
-        into,
-        &head,
-        refs,
-        pinned,
-        (options, Some(bytes)),
-        || {},
-    )
+    export_refs_budgeted(source, into, &head, refs, pinned, profile, || {})
 }
 
 fn export_refs_budgeted(
@@ -1600,10 +1643,14 @@ fn export_refs_budgeted(
     head: &BranchName,
     refs: Vec<NativeRef>,
     source_revision: Option<ObjectId>,
-    limits: (GitExportOptions, Option<u64>),
+    profile: ExportProfile,
     before_publish: impl FnOnce(),
 ) -> io::Result<GitExport> {
-    let (options, large_blob_budget) = limits;
+    let ExportProfile {
+        options,
+        large_blob_budget,
+        reftable,
+    } = profile;
     let roots = refs.iter().map(|row| (row.kind, row.id)).collect();
     if let Some(mut remaining) = large_blob_budget {
         crate::verify::walk_with_blob_check(
@@ -1737,14 +1784,17 @@ fn export_refs_budgeted(
             return Err(invalid("Git export loose object is not an ordinary file"));
         }
     }
-    // Gitoxide publishes object names without flushing every payload. Keep
-    // that fast default; archival callers may request a full output barrier.
-    if options.durable {
-        sync_export_tree(&bare)?;
-    }
     let count = writer.map.len();
     drop(writer);
     drop(git);
+    if reftable {
+        reftable::migrate_fresh_export(&bare, &exported)?;
+    }
+    // Keep the fast default. Archival callers may flush all Git objects
+    // and the final files or reftable layout before making them visible.
+    if options.durable {
+        sync_export_tree(&bare)?;
+    }
     before_publish();
     fs::remove_file(marker)?;
     #[cfg(unix)]
@@ -1764,6 +1814,7 @@ fn export_refs_budgeted(
         tags,
         objects: count,
         source_revision: source_revision.map(|id| id.to_string()),
+        ref_storage: reftable.then_some("reftable"),
     })
 }
 

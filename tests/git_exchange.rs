@@ -2478,5 +2478,45 @@ fn reftable_import_uses_exact_local_refs_without_rewriting_the_git_store() {
         );
         assert_eq!(git(&exported, &["show-ref", "--heads", "--tags"]), refs);
         git(&exported, &["fsck", "--strict"]);
+        let table = home.join(format!("returned-table-{algorithm}"));
+        let table_report = cli(
+            &imported,
+            &[
+                "git",
+                "export",
+                "--algorithm",
+                algorithm,
+                "--reftable",
+                "--durable",
+                "--into",
+                table.to_str().unwrap(),
+            ],
+        );
+        assert_eq!(table_report["export"]["ref_storage"], "reftable");
+        assert_eq!(git(&table, &["rev-parse", "--show-ref-format"]), "reftable");
+        assert_eq!(git(&table, &["show-ref", "--heads", "--tags"]), refs);
+        git(&table, &["fsck", "--strict"]);
+        let pinned = home.join(format!("returned-pin-{algorithm}"));
+        cli(
+            &exact,
+            &[
+                "git",
+                "export",
+                "--algorithm",
+                algorithm,
+                "--reftable",
+                "--from",
+                "@",
+                "--branch",
+                "pin",
+                "--into",
+                pinned.to_str().unwrap(),
+            ],
+        );
+        assert_eq!(git(&pinned, &["rev-parse", "HEAD"]), other);
+        assert_eq!(
+            git(&pinned, &["show-ref", "--heads", "--tags"]),
+            format!("{other} refs/heads/pin")
+        );
     }
 }

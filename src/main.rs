@@ -469,6 +469,9 @@ enum GitCommand {
         /// Also flush all exported payload files before publishing (slower).
         #[arg(long)]
         durable: bool,
+        /// Use trusted local Git to publish a bare repository with reftable refs.
+        #[arg(long)]
+        reftable: bool,
         /// Write oversized Blobs with bounded native streaming, up to this total byte budget.
         #[arg(long)]
         large_blob_budget: Option<u64>,
@@ -1883,6 +1886,7 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
             branch,
             algorithm,
             durable,
+            reftable,
             large_blob_budget,
         } => {
             let repo = repository_at(cli)?;
@@ -1890,7 +1894,13 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
                 durable: *durable,
                 algorithm: *algorithm,
             };
-            let report = if let Some(bytes) = large_blob_budget {
+            let report = if *reftable {
+                let default = "main".parse().map_err(io::Error::other)?;
+                let selection = from
+                    .as_ref()
+                    .map(|revision| (revision, branch.as_ref().unwrap_or(&default)));
+                git_exchange::export_reftable(&repo, selection, into, options, *large_blob_budget)?
+            } else if let Some(bytes) = large_blob_budget {
                 let default = "main".parse().map_err(io::Error::other)?;
                 let selection = from
                     .as_ref()

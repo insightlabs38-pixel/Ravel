@@ -20,12 +20,23 @@ over isolated optimizations. Keep `main` stable for the owner’s video merge.
 - **Release audit:** named-ref restore requires both archived branch
   roles, static and mixed routes share the same loopback Host guard, and
   a release checks its aggregate static serving budget before payload I/O.
+- **Wide static delivery:** disk-backed generations passed restart, rollback
+  and the unchanged default in-memory limit. Independently budgeted wide
+  archives recovered without their sender on both isolated ZeroS3 and
+  [hosted RustFS](https://github.com/insightlabs38-pixel/Ravel/actions/runs/50595567071/job/156118711695).
+  Both default admission and a budget one byte short refused the wide case.
+- **Windows task ownership:** [native Job proof](https://github.com/insightlabs38-pixel/Ravel/actions/runs/50596099941/job/156120369510)
+  passed clean process-tree completion, explicit cancellation and both
+  sides of the owner-exit gate. The opt-in standalone provider has its
+  own native qualification and makes no sandbox claim.
 - **Git migration:** approved linked worktrees and shallow donors, exact
   historical commits, and typed submodule pins. Espressif's 1,473-Commit
   branch restored with all 26 pins; an explicit QOI donor snapshot decoded
   53,843 bytes instead of its nearly 3 MB history. The earlier exact
   [Windows streaming test](https://github.com/insightlabs38-pixel/Ravel/actions/runs/50589808392/job/156101045523)
   passed the packed 65 MiB Blob and logical executable mode.
+  The signed zlib release tags and a 379-Commit QOI reftable also
+  round-tripped offline.
   [Git workflows](subsystems/exchange/GIT_EXCHANGE.md).
 - **Scalable exchange and recovery:** scoped S3 ref pages exceed the
   old 1,024 listing ceiling and artifacts recover only selected files.
