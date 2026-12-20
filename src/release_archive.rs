@@ -556,7 +556,21 @@ pub fn inspect_release_archive_admission(
     // and the report deliberately cannot authorize publication or execution.
     let (manifest, receipt, logical_artifact_bytes) =
         read_archive_manifest_admitted(&cap, expected, Some(u64::MAX), u64::MAX)?;
-    Ok(ReleaseArchiveAdmissionReport {
+    Ok(release_admission_report(
+        &manifest,
+        receipt,
+        logical_artifact_bytes,
+        expected.is_some(),
+    ))
+}
+
+fn release_admission_report(
+    manifest: &Archive,
+    receipt: ReleaseArchiveReceipt,
+    logical_artifact_bytes: u64,
+    expected_archive_id_checked: bool,
+) -> ReleaseArchiveAdmissionReport {
+    ReleaseArchiveAdmissionReport {
         archive: receipt.id,
         project: receipt.project,
         snapshot: receipt.snapshot,
@@ -566,11 +580,11 @@ pub fn inspect_release_archive_admission(
         logical_artifact_bytes,
         explicit_artifact_budget_required: logical_artifact_bytes > crate::preview::MAX_SITE,
         explicit_source_wire_budget_required: manifest.source_bytes > MAX_SOURCE,
-        expected_archive_id_checked: expected.is_some(),
+        expected_archive_id_checked,
         source_decoded_byte_and_object_requirements_checked: false,
         bodies_verified: false,
         publication_eligible: false,
-    })
+    }
 }
 
 fn read_archive_manifest(
@@ -948,7 +962,7 @@ fn read_wire_archive(
     expected: ObjectId,
     artifact_budget: Option<u64>,
     max_source_wire: u64,
-) -> io::Result<Archive> {
+) -> io::Result<(Archive, ReleaseArchiveReceipt, u64)> {
     if manifest.len() as u64 > MAX_MANIFEST {
         return invalid("release wire manifest exceeds its bound");
     }
@@ -958,11 +972,12 @@ fn read_wire_archive(
         manifest.as_bytes(),
         "release wire manifest is not canonical",
     )?;
-    decoded.validate(artifact_budget, max_source_wire)?;
-    if decoded.receipt(manifest.as_bytes()).id != expected.to_string() {
+    let logical = decoded.validate(artifact_budget, max_source_wire)?;
+    let receipt = decoded.receipt(manifest.as_bytes());
+    if receipt.id != expected.to_string() {
         return invalid("release wire manifest differs from the exact requested ID");
     }
-    Ok(decoded)
+    Ok((decoded, receipt, logical))
 }
 
 #[cfg(feature = "s3")]
@@ -983,7 +998,7 @@ pub(crate) fn release_wire_projection(
 ) -> io::Result<ReleaseWireProjection> {
     // Bind the complete canonical metadata to the exact archive ID; only the
     // selected logical output budget below permits downloading body parts.
-    let decoded = read_wire_archive(manifest, expected, Some(u64::MAX), u64::MAX)?;
+    let (decoded, _, _) = read_wire_archive(manifest, expected, Some(u64::MAX), u64::MAX)?;
     let projection =
         bank::select_outputs(&decoded, expected.to_string(), artifact, selected, budget)?;
     let mut bodies = BTreeMap::new();
@@ -1018,12 +1033,30 @@ pub(crate) fn release_wire_layout(
     artifact_budget: Option<u64>,
     source_budget: ReleaseSourceBudget,
 ) -> io::Result<BTreeMap<String, ReleaseWireFile>> {
-    wire_layout_for(&read_wire_archive(
+    let (decoded, _, _) = read_wire_archive(
         manifest,
         expected,
         artifact_budget,
         source_budget.wire_limit(),
-    )?)
+    )?;
+    wire_layout_for(&decoded)
+}
+
+#[cfg(feature = "s3")]
+pub(crate) fn release_wire_admission(
+    manifest: &str,
+    expected: ObjectId,
+) -> io::Result<(
+    ReleaseArchiveAdmissionReport,
+    BTreeMap<String, ReleaseWireFile>,
+)> {
+    let (decoded, receipt, logical) =
+        read_wire_archive(manifest, expected, Some(u64::MAX), u64::MAX)?;
+    let layout = wire_layout_for(&decoded)?;
+    Ok((
+        release_admission_report(&decoded, receipt, logical, true),
+        layout,
+    ))
 }
 
 #[cfg(feature = "s3")]

@@ -24,7 +24,7 @@ use uuid::Uuid;
 mod artifact;
 mod release;
 pub use artifact::{ArtifactProjection, ArtifactTransfer};
-pub use release::ReleaseTransfer;
+pub use release::{ReleaseTransfer, RemoteReleaseAdmission};
 mod project_bank;
 pub use project_bank::{
     PackedProjectProgress, S3ComponentCloneOptions, S3PackedProjectOptions, S3PinnedProjectBank,
@@ -65,6 +65,7 @@ pub struct S3Remote {
     profile: SegmentProfile,
     repository_byte_budget: Option<u64>,
     project_byte_budget: Option<u64>,
+    release_transfer_byte_budget: Option<u64>,
     resume_budget: resume::ResumeBudget,
 }
 
@@ -729,6 +730,7 @@ impl S3Remote {
             profile,
             repository_byte_budget: None,
             project_byte_budget: None,
+            release_transfer_byte_budget: None,
             resume_budget: Default::default(),
         })
     }
@@ -752,6 +754,7 @@ impl S3Remote {
             profile,
             repository_byte_budget: None,
             project_byte_budget: None,
+            release_transfer_byte_budget: None,
             resume_budget: Default::default(),
         })
     }
@@ -778,6 +781,17 @@ impl S3Remote {
     pub fn with_project_byte_budget(mut self, budget: Option<u64>) -> Self {
         self.project_byte_budget = budget;
         self
+    }
+
+    /// Bound only sealed release transport; does not grant artifact, source,
+    /// repository or Project admission. The default remains 2 GiB.
+    pub fn with_release_transfer_byte_budget(mut self, bytes: Option<u64>) -> Self {
+        self.release_transfer_byte_budget = bytes;
+        self
+    }
+
+    fn release_transfer_byte_limit(&self) -> u64 {
+        self.release_transfer_byte_budget.unwrap_or(MAX_TOTAL)
     }
 
     /// Override only private verified part retention. This never authorizes

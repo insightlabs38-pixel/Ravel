@@ -862,6 +862,27 @@ object counts and sealed repositories are still private; only
 `published` means the destination is visible. A failed transfer never
 emits that terminal phase.
 
+### Plan and independently admit release transfer
+
+`remote s3 release-inspect EXACT_ID` validates the pinned manifest and part
+inventory without downloading any body. It reports the descriptor bytes,
+cold payload and part requests, distinct part bytes, and whether the stated
+transfer budget fits. It is not a verified restore or a publication grant.
+
+Set `--transfer-byte-budget BYTES` independently on release push, full fetch,
+or selected output fetch. The default remains 2 GiB. Selective fetch charges
+only its distinct chosen bodies, not the entire release. Sealed source wire,
+decoded bytes and objects, logical artifacts, and retry cache retain their
+own admissions. `--packed-source` can verify a full upload or download using
+temporary packed source pools without changing the delivered archive bytes.
+
+The [RustFS release holdout](../../research/deployment/S3_RELEASE_INDEPENDENT_TRANSFER_RUSTFS.json)
+restored one exact 82-byte output under an 82-byte transfer budget while
+full restore correctly refused that budget. A separately admitted full fetch
+matched the original archive byte-for-byte and verified the historical
+72 MiB source file offline. Geometry beyond 2 GiB was checked without
+transferring a multi-gigabyte release.
+
 ### Size the verified retry cache for large restores
 
 Set `--resume-byte-budget BYTES` alongside `--resume-dir` on resumable

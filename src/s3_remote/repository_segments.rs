@@ -239,7 +239,7 @@ impl<'a> SegmentReader<'a> {
         // their already-verified whole transfer bound, independently of
         // the repository/Artifact profile selected for this remote.
         let limit = match owner {
-            SegmentOwner::Release => MAX_TOTAL,
+            SegmentOwner::Release => remote.release_transfer_byte_limit(),
             _ => remote.segmented_blob_budget(),
         };
         if bytes == 0 || bytes > limit || parts.len() as u64 != bytes.div_ceil(PART as u64) {
@@ -316,11 +316,45 @@ mod tests {
     use super::*;
 
     #[test]
+    fn release_segment_geometry_uses_its_own_transfer_admission() {
+        let mut remote = S3Remote {
+            profile: SegmentProfile::Standard,
+            repository_byte_budget: None,
+            project_byte_budget: None,
+            release_transfer_byte_budget: None,
+            resume_budget: Default::default(),
+            transport: Transport {
+                store: Box::new(object_store::memory::InMemory::new()),
+                runtime: tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap(),
+                prefix: Key::parse("release-budget-test").unwrap(),
+            },
+            id: Uuid::new_v4(),
+        };
+        let size = MAX_TOTAL + 1;
+        let parts =
+            vec![blob_id(b"non-reading geometry only"); size.div_ceil(PART as u64) as usize];
+        assert!(SegmentReader::new(&remote, parts.clone(), size, SegmentOwner::Release).is_err());
+        remote = remote.with_release_transfer_byte_budget(Some(size));
+        assert!(SegmentReader::new(&remote, parts.clone(), size, SegmentOwner::Release).is_ok());
+        assert!(SegmentReader::new(&remote, parts.clone(), size, SegmentOwner::Artifact).is_err());
+        assert!(
+            SegmentReader::new(&remote, parts.clone(), size, SegmentOwner::Repository).is_err()
+        );
+        assert!(SegmentReader::new(&remote, parts.clone(), size, SegmentOwner::Project).is_err());
+        remote = remote.with_release_transfer_byte_budget(Some(size - 1));
+        assert!(SegmentReader::new(&remote, parts, size, SegmentOwner::Release).is_err());
+    }
+
+    #[test]
     fn segmented_repository_checks_bounds_parts_and_reconstructed_identity_before_install() {
         let remote = S3Remote {
             profile: SegmentProfile::Standard,
             repository_byte_budget: None,
             project_byte_budget: None,
+            release_transfer_byte_budget: None,
             resume_budget: Default::default(),
             transport: Transport {
                 store: Box::new(object_store::memory::InMemory::new()),

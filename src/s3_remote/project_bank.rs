@@ -2387,6 +2387,7 @@ mod tests {
             profile: SegmentProfile::Standard,
             repository_byte_budget: None,
             project_byte_budget: budget,
+            release_transfer_byte_budget: None,
             resume_budget: Default::default(),
             transport: Transport {
                 store: Box::new(InMemory::new()),
@@ -2521,6 +2522,7 @@ mod tests {
             profile: SegmentProfile::Standard,
             repository_byte_budget: None,
             project_byte_budget: None,
+            release_transfer_byte_budget: None,
             resume_budget: Default::default(),
             transport: Transport {
                 store: Box::new(InMemory::new()),
@@ -2643,6 +2645,7 @@ mod tests {
             profile: SegmentProfile::Standard,
             repository_byte_budget: None,
             project_byte_budget: None,
+            release_transfer_byte_budget: None,
             resume_budget: Default::default(),
             transport: Transport {
                 store: Box::new(InMemory::new()),
@@ -2910,6 +2913,7 @@ mod tests {
             profile: SegmentProfile::Standard,
             repository_byte_budget: None,
             project_byte_budget: None,
+            release_transfer_byte_budget: None,
             resume_budget: Default::default(),
             transport: Transport {
                 store: Box::new(InMemory::new()),

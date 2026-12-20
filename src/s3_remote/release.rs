@@ -6,9 +6,10 @@ use super::{
     *,
 };
 use crate::release_archive::{
-    OutputProof, ReleaseArchiveReceipt, ReleaseSourceBudget, ReleaseWireFile, WIRE_MANIFEST,
-    copy_verified_wire_file, open_wire_file, read_wire_manifest, release_wire_layout,
-    release_wire_projection, verify_static_generation_archive_with_budgets,
+    OutputProof, ReleaseArchiveAdmissionReport, ReleaseArchiveReceipt, ReleaseArchiveVerification,
+    ReleaseSourceBudget, ReleaseWireFile, WIRE_MANIFEST, copy_verified_wire_file, open_wire_file,
+    read_wire_manifest, release_wire_admission, release_wire_layout, release_wire_projection,
+    verify_static_generation_archive_profile,
 };
 use cap_std::{ambient_authority, fs::Dir};
 use std::collections::BTreeSet;
@@ -35,6 +36,18 @@ pub struct ReleaseTransfer {
     pub uploaded_bytes: u64,
     pub descriptor_new: bool,
 }
+#[derive(Debug, Serialize)]
+pub struct RemoteReleaseAdmission {
+    pub manifest: ReleaseArchiveAdmissionReport,
+    pub descriptor_bytes: usize,
+    pub payload_bytes: u64,
+    pub part_requests_without_resume: usize,
+    pub distinct_parts: usize,
+    pub distinct_part_bytes: u64,
+    pub transfer_byte_budget: u64,
+    pub payload_fits_transfer_byte_budget: bool,
+}
+
 fn require_new_release_destination(into: &Path) -> io::Result<()> {
     match fs::symlink_metadata(into) {
         Ok(_) => Err(io::Error::new(
@@ -46,12 +59,12 @@ fn require_new_release_destination(into: &Path) -> io::Result<()> {
     }
 }
 
-fn wire_budget(files: &BTreeMap<String, ReleaseWireFile>) -> io::Result<()> {
-    let mut bytes = 0;
-    for file in files.values() {
-        budget(&mut bytes, file.bytes)?;
-    }
-    Ok(())
+fn wire_bytes(sizes: impl IntoIterator<Item = u64>) -> io::Result<u64> {
+    sizes.into_iter().try_fold(0u64, |total, size| {
+        total
+            .checked_add(size)
+            .ok_or_else(|| invalid("S3 release payload bytes overflow"))
+    })
 }
 
 fn checked_parts(
@@ -76,16 +89,66 @@ fn checked_parts(
 }
 
 impl S3Remote {
+    fn admit_release_transfer(&self, sizes: impl IntoIterator<Item = u64>) -> io::Result<()> {
+        if wire_bytes(sizes)? > self.release_transfer_byte_limit() {
+            return Err(invalid("S3 release transfer exceeds its byte budget"));
+        }
+        Ok(())
+    }
+
     fn release_archive_key(&self, id: ObjectId) -> io::Result<Key> {
         self.transport.key(&format!("release-archives/v1/{id}"))
     }
 
     fn read_release_descriptor(&self, id: ObjectId) -> io::Result<WireRelease> {
+        self.read_release_descriptor_with_size(id)
+            .map(|(descriptor, _)| descriptor)
+    }
+
+    fn read_release_descriptor_with_size(&self, id: ObjectId) -> io::Result<(WireRelease, usize)> {
         let remote = self
             .transport
             .get(&self.release_archive_key(id)?, MAX_WIRE_DESCRIPTOR)?
             .ok_or_else(|| missing("remote release archive is unavailable"))?;
-        decode(&remote.bytes)
+        Ok((decode(&remote.bytes)?, remote.bytes.len()))
+    }
+
+    /// Validate the independently pinned descriptor and report transfer costs.
+    /// No source or artifact part is requested and no destination is created.
+    pub fn inspect_static_release(&self, id: ObjectId) -> io::Result<RemoteReleaseAdmission> {
+        let (descriptor, descriptor_bytes) = self.read_release_descriptor_with_size(id)?;
+        let (manifest, layout) = release_wire_admission(&descriptor.manifest, id)?;
+        let part_sets = checked_parts(&descriptor, &layout)?;
+        let mut distinct = BTreeMap::new();
+        let mut requests = 0;
+        for (file, parts) in layout.values().zip(part_sets) {
+            requests += parts.len();
+            let mut left = file.bytes;
+            for part in parts {
+                let next = left.min(PART as u64);
+                if distinct
+                    .insert(part, next)
+                    .is_some_and(|prior| prior != next)
+                {
+                    return Err(invalid(
+                        "release descriptor assigns conflicting lengths to one part",
+                    ));
+                }
+                left -= next;
+            }
+        }
+        let transfer_byte_budget = self.release_transfer_byte_limit();
+        let payload_bytes = wire_bytes(layout.values().map(|file| file.bytes))?;
+        Ok(RemoteReleaseAdmission {
+            manifest,
+            descriptor_bytes,
+            payload_bytes,
+            part_requests_without_resume: requests,
+            distinct_parts: distinct.len(),
+            distinct_part_bytes: wire_bytes(distinct.into_values())?,
+            transfer_byte_budget,
+            payload_fits_transfer_byte_budget: payload_bytes <= transfer_byte_budget,
+        })
     }
 
     /// Fetch only selected exact release outputs, without retrieving the source
@@ -151,7 +214,7 @@ impl S3Remote {
             artifact_budget,
         )?;
         let layout = &projection.layout;
-        wire_budget(layout)?;
+        self.admit_release_transfer(projection.bodies.values().map(|(_, bytes)| *bytes))?;
         let parts = checked_parts(&descriptor, layout)?;
         let mut by_path: BTreeMap<_, _> = layout.keys().zip(parts).collect();
         let cache = self.release_resume(into, id, resume)?;
@@ -225,17 +288,34 @@ impl S3Remote {
         artifact_budget: Option<u64>,
         source_budget: ReleaseSourceBudget,
     ) -> io::Result<ReleaseTransfer> {
+        self.push_static_release_profile(
+            root,
+            id,
+            ReleaseArchiveVerification {
+                artifact_budget,
+                source_budget,
+                packed_source: false,
+            },
+        )
+    }
+
+    /// Verify privately with the specified source layout; keep remote bytes identical.
+    pub fn push_static_release_profile(
+        &self,
+        root: &Path,
+        id: ObjectId,
+        verification: ReleaseArchiveVerification,
+    ) -> io::Result<ReleaseTransfer> {
+        let ReleaseArchiveVerification {
+            artifact_budget,
+            source_budget,
+            ..
+        } = verification;
         let archive = Dir::open_ambient_dir(root, ambient_authority())?;
         let manifest = read_wire_manifest(&archive)?;
         let layout = release_wire_layout(&manifest, id, artifact_budget, source_budget)?;
-        wire_budget(&layout)?;
-        let receipt = verify_static_generation_archive_with_budgets(
-            root,
-            Some(id),
-            None,
-            artifact_budget,
-            source_budget,
-        )?;
+        self.admit_release_transfer(layout.values().map(|file| file.bytes))?;
+        let receipt = verify_static_generation_archive_profile(root, Some(id), None, verification)?;
         let key = self.release_archive_key(id)?;
         let reconcile = self.transport.get(&key, MAX_WIRE_DESCRIPTOR)?.is_some();
         if !reconcile {
@@ -336,6 +416,32 @@ impl S3Remote {
         source_budget: ReleaseSourceBudget,
         resume: Option<&Path>,
     ) -> io::Result<(ReleaseArchiveReceipt, Option<ResumePartStats>)> {
+        self.fetch_static_release_profile(
+            id,
+            into,
+            ReleaseArchiveVerification {
+                artifact_budget,
+                source_budget,
+                packed_source: false,
+            },
+            resume,
+        )
+    }
+
+    /// Verify the reconstructed capsule in private scratch using the chosen
+    /// source layout. Only the identical sealed capsule becomes visible.
+    pub fn fetch_static_release_profile(
+        &self,
+        id: ObjectId,
+        into: &Path,
+        verification: ReleaseArchiveVerification,
+        resume: Option<&Path>,
+    ) -> io::Result<(ReleaseArchiveReceipt, Option<ResumePartStats>)> {
+        let ReleaseArchiveVerification {
+            artifact_budget,
+            source_budget,
+            ..
+        } = verification;
         if !cfg!(any(target_os = "linux", target_os = "macos", windows)) {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
@@ -345,7 +451,7 @@ impl S3Remote {
         require_new_release_destination(into)?;
         let descriptor = self.read_release_descriptor(id)?;
         let layout = release_wire_layout(&descriptor.manifest, id, artifact_budget, source_budget)?;
-        wire_budget(&layout)?;
+        self.admit_release_transfer(layout.values().map(|file| file.bytes))?;
         let parts = checked_parts(&descriptor, &layout)?;
         let cache = self.release_resume(into, id, resume)?;
         let receipt = crate::bundle::restore_new(
@@ -377,12 +483,11 @@ impl S3Remote {
                     &private.join(WIRE_MANIFEST),
                     descriptor.manifest.as_bytes(),
                 )?;
-                let verified = verify_static_generation_archive_with_budgets(
+                let verified = verify_static_generation_archive_profile(
                     private,
                     Some(id),
                     None,
-                    artifact_budget,
-                    source_budget,
+                    verification,
                 )?;
                 #[cfg(unix)]
                 sync_output_dirs(private)?;

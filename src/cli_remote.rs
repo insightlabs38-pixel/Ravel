@@ -764,6 +764,19 @@ enum S3Command {
         artifact_budget: Option<u64>,
         #[command(flatten)]
         source_admission: crate::cli_project::ReleaseSourceAdmission,
+        /// Bound S3 payload bytes independently of source and logical artifact admission.
+        #[arg(long)]
+        transfer_byte_budget: Option<u64>,
+        /// Verify the sealed source in private packed repositories, without changing the archive.
+        #[arg(long)]
+        packed_source: bool,
+    },
+    /// Inspect an exact remote release descriptor without fetching source or output parts.
+    ReleaseInspect {
+        id: ObjectId,
+        /// Compare expected payload bytes with this transfer budget (default: 2 GiB).
+        #[arg(long)]
+        transfer_byte_budget: Option<u64>,
     },
     /// Recover a verified static release archive into a new directory.
     ReleaseFetch {
@@ -781,6 +794,12 @@ enum S3Command {
         resume_byte_budget: Option<u64>,
         #[command(flatten)]
         source_admission: crate::cli_project::ReleaseSourceAdmission,
+        /// Bound S3 payload bytes independently of source and logical artifact admission.
+        #[arg(long)]
+        transfer_byte_budget: Option<u64>,
+        /// Verify the sealed source in private packed repositories, without changing the archive.
+        #[arg(long)]
+        packed_source: bool,
     },
     /// Recover exact selected release outputs without downloading their source capsule.
     ReleaseFetchOutputs {
@@ -801,6 +820,9 @@ enum S3Command {
         /// Limit verified part cache storage; defaults to 512 MiB.
         #[arg(long, requires = "resume_dir")]
         resume_byte_budget: Option<u64>,
+        /// Bound S3 payload bytes independently of source and logical artifact admission.
+        #[arg(long)]
+        transfer_byte_budget: Option<u64>,
     },
     /// Upload one verified artifact by its complete content ID, not its Run.
     ArtifactPush {
@@ -1172,9 +1194,29 @@ fn s3(cli: &crate::Cli, args: &S3Args) -> io::Result<serde_json::Value> {
         ) => *resume_byte_budget,
         _ => None,
     };
+    let release_budget = match &args.command {
+        S3Command::ReleasePush {
+            transfer_byte_budget,
+            ..
+        }
+        | S3Command::ReleaseInspect {
+            transfer_byte_budget,
+            ..
+        }
+        | S3Command::ReleaseFetch {
+            transfer_byte_budget,
+            ..
+        }
+        | S3Command::ReleaseFetchOutputs {
+            transfer_byte_budget,
+            ..
+        } => *transfer_byte_budget,
+        _ => None,
+    };
     let remote = S3Remote::open(&config)?
         .with_repository_byte_budget(transfer_budget)
         .with_project_byte_budget(project_budget)
+        .with_release_transfer_byte_budget(release_budget)
         .with_resume_byte_budget(resume_budget);
     Ok(match &args.command {
         S3Command::Init { .. } | S3Command::ProbeConditionalWrites => unreachable!(),
@@ -1183,10 +1225,19 @@ fn s3(cli: &crate::Cli, args: &S3Args) -> io::Result<serde_json::Value> {
             expect,
             artifact_budget,
             source_admission,
+            transfer_byte_budget: _,
+            packed_source,
         } => {
-            json!({"schema":1,"release_transfer":remote.push_static_release_with_budgets(
-                archive, *expect, *artifact_budget, (*source_admission).into(),
+            json!({"schema":1,"release_transfer":remote.push_static_release_profile(
+                archive, *expect,
+                ravel::release_archive::ReleaseArchiveVerification {
+                    artifact_budget: *artifact_budget, source_budget: (*source_admission).into(),
+                    packed_source: *packed_source,
+                },
             )?})
+        }
+        S3Command::ReleaseInspect { id, .. } => {
+            json!({"schema":1,"release_admission":remote.inspect_static_release(*id)?})
         }
         S3Command::ReleaseFetch {
             id,
@@ -1195,12 +1246,17 @@ fn s3(cli: &crate::Cli, args: &S3Args) -> io::Result<serde_json::Value> {
             resume_dir,
             resume_byte_budget: _,
             source_admission,
+            transfer_byte_budget: _,
+            packed_source,
         } => {
-            let (receipt, stats) = remote.fetch_static_release_with_budgets(
+            let (receipt, stats) = remote.fetch_static_release_profile(
                 *id,
                 into,
-                *artifact_budget,
-                (*source_admission).into(),
+                ravel::release_archive::ReleaseArchiveVerification {
+                    artifact_budget: *artifact_budget,
+                    source_budget: (*source_admission).into(),
+                    packed_source: *packed_source,
+                },
                 resume_dir.as_deref(),
             )?;
             if let Some(stats) = stats {
@@ -1217,6 +1273,7 @@ fn s3(cli: &crate::Cli, args: &S3Args) -> io::Result<serde_json::Value> {
             artifact_budget,
             resume_dir,
             resume_byte_budget: _,
+            transfer_byte_budget: _,
         } => {
             if let Some(stage) = resume_dir {
                 let (receipt, stats) = remote.fetch_release_outputs_resuming(

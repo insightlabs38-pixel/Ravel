@@ -1,0 +1,48 @@
+{
+  "git_sources": [
+    "8e84d382c52f5c51e728d262a9cc000898a55c63a0665519c6527c57ebd43718",
+    "ffb2d2cb74a1de60819b21b939f7209aa53e91c1"
+  ],
+  "release": "67e4180b92c60348af28de89883e97b07673e6f00187b71376d230e14e828c9f",
+  "run": "3fb1cf4c-4bb0-47f3-9a2a-cb752ed523a3",
+  "snapshot": "cd4304d29d220aabec7730fd4d9ad46a8349ac8684674c1bd9fab8807dc8a15a",
+  "old_snapshot": "fdabe09d9aff1dd6d00c63ed45ece96a9238484cffc1800d3c4d10434e8fcda4",
+  "retained_blob_bytes": 75497472,
+  "retained_sha256": "e7fa29f0969f5d64da47cbf193c23c194410c78f040f86831f0753a1f2898f26",
+  "sealed_source_wire_bytes": 11595484,
+  "admitted_source_objects": null,
+  "checked_independent_object_budget": false,
+  "budgets_independent": true,
+  "offline_exact_restore": true,
+  "history_materialization_exact": true,
+  "active_checkout_excludes_old_blob": true,
+  "actual_s3_transfer": true,
+  "packed_source_repositories": null,
+  "packed_rebuild_matches": false,
+  "manifest_admission": null,
+  "remote_release_admission": {
+    "descriptor_bytes": 1876,
+    "distinct_part_bytes": 11595566,
+    "distinct_parts": 3,
+    "manifest": {
+      "archive": "67e4180b92c60348af28de89883e97b07673e6f00187b71376d230e14e828c9f",
+      "bodies_verified": false,
+      "expected_archive_id_checked": true,
+      "explicit_artifact_budget_required": false,
+      "explicit_source_wire_budget_required": false,
+      "logical_artifact_bytes": 82,
+      "output_files": 1,
+      "project": "ec7eff86-09ee-46fc-9bb1-b1f3a8fc85a2",
+      "publication_eligible": false,
+      "services": 1,
+      "snapshot": "cd4304d29d220aabec7730fd4d9ad46a8349ac8684674c1bd9fab8807dc8a15a",
+      "source_decoded_byte_and_object_requirements_checked": false,
+      "source_wire_bytes": 11595484
+    },
+    "part_requests_without_resume": 3,
+    "payload_bytes": 11595566,
+    "payload_fits_transfer_byte_budget": false,
+    "transfer_byte_budget": 82
+  },
+  "wire_verified_with_packed_source": true
+}

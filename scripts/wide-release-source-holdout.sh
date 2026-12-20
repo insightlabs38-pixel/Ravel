@@ -103,6 +103,8 @@ for item in app companion project; do mv "$d/$item" "$d/$item-offline"; done
 # retaining independent recovered source and re-materializing the old file.
 rm -rf -- "$d/app-offline" "$d/companion-offline" "$d/project-offline"
 s3=false
+remote_admission=null
+packed_remote_source=false
 if [[ "${RAVEL_WIDE_RELEASE_S3:-0}" == 1 ]]; then
     case "${RAVEL_S3_TEST_ENDPOINT:?}" in
         http://127.0.0.1:*|http://localhost:*) ;;
@@ -113,6 +115,8 @@ if [[ "${RAVEL_WIDE_RELEASE_S3:-0}" == 1 ]]; then
             --bucket "${RAVEL_S3_TEST_BUCKET:?}" --prefix wide-release-history "$@"
     }
     remote init >/dev/null
+    packed_options=()
+    if [[ "${RAVEL_S3_PACKED_SOURCE_VERIFICATION:-0}" == 1 ]]; then packed_options+=(--packed-source); fi
     deny 'wire byte budget' remote release-push "$d/archive" --expect "$archive" \
         --source-wire-budget 1 --source-byte-budget "$budget" >"$d/remote-export-denied"
     if (( source_objects > 0 )); then
@@ -120,9 +124,28 @@ if [[ "${RAVEL_WIDE_RELEASE_S3:-0}" == 1 ]]; then
             --source-wire-budget "$wire" --source-byte-budget "$budget" \
             --source-object-budget "$((source_objects - 1))" >"$d/remote-object-push-denied"
     fi
+    artifact=$(jq -er .artifacts[0].id "$d/archive/REPRODUCTION.json")
+    body=$(jq -er '.artifacts[0].entries[] | select(.path == "index.html") | .blob' "$d/archive/REPRODUCTION.json")
+    selected_bytes=$(jq -er '.artifacts[0].entries[] | select(.path == "index.html") | .bytes' "$d/archive/REPRODUCTION.json")
+    payload=$((wire + selected_bytes))
+    deny 'release transfer.*byte budget' remote release-push "$d/archive" --expect "$archive" \
+        --source-wire-budget "$wire" --source-byte-budget "$budget" --transfer-byte-budget 1 >"$d/transport-export-denied"
+    if remote release-inspect "$archive" >"$d/absent-descriptor" 2>&1; then exit 1; fi
     remote release-push "$d/archive" --expect "$archive" \
-        --source-wire-budget "$wire" --source-byte-budget "$budget" "${object_options[@]}" >"$d/upload.json"
+        --source-wire-budget "$wire" --source-byte-budget "$budget" --transfer-byte-budget "$payload" \
+        "${object_options[@]}" "${packed_options[@]}" >"$d/upload.json"
     mv "$d/archive" "$d/archive-offline"
+    remote release-inspect "$archive" --transfer-byte-budget "$selected_bytes" >"$d/remote-admission.json"
+    jq -e --argjson payload "$payload" --arg id "$archive" '.release_admission
+      | .payload_bytes == $payload and (.payload_fits_transfer_byte_budget | not)
+        and .manifest.archive == $id and (.manifest.bodies_verified | not)' "$d/remote-admission.json" >/dev/null
+    remote release-fetch-outputs "$archive" --artifact "$artifact" --select index.html \
+        --transfer-byte-budget "$selected_bytes" --into "$d/selected-output" >"$d/selected-output.json"
+    cmp "$d/archive-offline/blobs/$body" "$d/selected-output/index.html"
+    deny 'release transfer.*byte budget' remote release-fetch "$archive" --into "$d/transport-remote-refused" \
+        --source-wire-budget "$wire" --source-byte-budget "$budget" --transfer-byte-budget "$selected_bytes" >"$d/transport-fetch-denied"
+    test ! -e "$d/transport-remote-refused"
+    remote_admission=$(jq -c .release_admission "$d/remote-admission.json")
     deny 'wire byte budget' remote release-fetch "$archive" --into "$d/wire-remote-refused" \
         --source-wire-budget 1 --source-byte-budget "$budget" >"$d/remote-wire-denied"
     test ! -e "$d/wire-remote-refused"
@@ -133,8 +156,16 @@ if [[ "${RAVEL_WIDE_RELEASE_S3:-0}" == 1 ]]; then
         test ! -e "$d/remote-object-refused"
     fi
     remote release-fetch "$archive" --resume-dir "$d/resume" --into "$d/archive" \
-        --source-wire-budget "$wire" --source-byte-budget "$budget" "${object_options[@]}" >"$d/received.json"
+        --source-wire-budget "$wire" --source-byte-budget "$budget" --transfer-byte-budget "$payload" "${object_options[@]}" "${packed_options[@]}" >"$d/received.json"
     diff -qr "$d/archive-offline" "$d/archive"
+    if (( ${#packed_options[@]} > 0 )); then
+        jq -e --arg id "$archive" '.release_transfer.archive
+          | .id == $id and (.packed_source_repositories | length) == 2' "$d/upload.json" >/dev/null
+        jq -e --arg id "$archive" '.release_archive
+          | .id == $id and (.packed_source_repositories | length) == 2' "$d/received.json" >/dev/null
+        test -z "$(find "$TMPDIR" -name '.ravel-verify-release-*' -print -quit)"
+        packed_remote_source=true
+    fi
     s3=true
 fi
 verify() { r . project verify-release-archive "$d/archive" --expect "$archive" "$@"; }
@@ -194,10 +225,10 @@ fi
 jq -cn --arg a "$app_pin" --arg b "$companion_pin" --arg id "$archive" \
     --arg run "$run" --arg snapshot "$snapshot" --arg old "$old_snapshot" \
     --arg payload_hash "$payload_hash" --argjson size "$size" --argjson wire "$wire" --argjson source_objects "$source_objects" --argjson s3 "$s3" \
-    --argjson packed "$packed_details" --argjson rebuilt "$packed_rebuild" --argjson admission "$admission" \
+    --argjson packed "$packed_details" --argjson rebuilt "$packed_rebuild" --argjson admission "$admission" --argjson remote "$remote_admission" --argjson remote_packed "$packed_remote_source" \
     '{git_sources:[$a,$b],release:$id,run:$run,snapshot:$snapshot,old_snapshot:$old,
       retained_blob_bytes:$size,retained_sha256:$payload_hash,sealed_source_wire_bytes:$wire,
       admitted_source_objects:(if $source_objects == 0 then null else $source_objects end),
       checked_independent_object_budget:($source_objects > 0),
       budgets_independent:true,offline_exact_restore:true,history_materialization_exact:true,
-      active_checkout_excludes_old_blob:true,actual_s3_transfer:$s3,packed_source_repositories:$packed,packed_rebuild_matches:$rebuilt,manifest_admission:$admission}'
+      active_checkout_excludes_old_blob:true,actual_s3_transfer:$s3,packed_source_repositories:$packed,packed_rebuild_matches:$rebuilt,manifest_admission:$admission,remote_release_admission:$remote,wire_verified_with_packed_source:$remote_packed}'
