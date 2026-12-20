@@ -165,9 +165,24 @@ pub(super) fn read_pins(
     algorithm: GitAlgorithm,
     budget: usize,
 ) -> io::Result<SourceRefs> {
-    let input = crate::io::open_regular_nofollow(manifest)?;
+    validate_pins(read_manifest(manifest)?, algorithm, budget)
+}
+
+/// A reviewed manifest can select the algorithm for an isolated object view
+/// without reading the shared clone's original configuration or refs.
+pub(super) fn read_pins_without_config(manifest: &Path, budget: usize) -> io::Result<SourceRefs> {
+    let pins = read_manifest(manifest)?;
+    let algorithm = pins.algorithm.parse::<GitAlgorithm>()?;
+    validate_pins(pins, algorithm, budget)
+}
+
+fn read_manifest(path: &Path) -> io::Result<RefSet> {
+    let input = crate::io::open_regular_nofollow(path)?;
     let bytes = crate::io::read_bounded(input, MAX_REF_SET_BYTES)?;
-    let pins: RefSet = serde_json::from_slice(&bytes).map_err(git_err)?;
+    serde_json::from_slice(&bytes).map_err(git_err)
+}
+
+fn validate_pins(pins: RefSet, algorithm: GitAlgorithm, budget: usize) -> io::Result<SourceRefs> {
     if pins.schema != 1 || pins.algorithm != algorithm.name() {
         return Err(invalid(
             "Git ref-set schema or source algorithm does not match",

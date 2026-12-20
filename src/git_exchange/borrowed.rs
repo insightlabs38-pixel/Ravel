@@ -18,6 +18,13 @@ pub struct BorrowedGitImport {
     pub primary_files: usize,
 }
 
+/// Reviewed roots for an isolated shared-clone recovery.
+#[derive(Clone, Copy)]
+pub enum BorrowedGitSelection<'a> {
+    Commit(&'a str),
+    RefSet(&'a Path),
+}
+
 /// Use only the shared clone's own ordinary records plus this separately
 /// approved independent donor. The advertised head and alternate hint are
 /// irrelevant: the caller specifies the exact native Git Commit.
@@ -52,6 +59,26 @@ pub fn import_borrowed_from_donors(
     decoded_budget: Option<u64>,
     options: GitImportOptions,
 ) -> io::Result<BorrowedGitImport> {
+    import_borrowed_selection(
+        source,
+        donors,
+        into,
+        BorrowedGitSelection::Commit(commit),
+        copy_budget,
+        decoded_budget,
+        options,
+    )
+}
+
+pub fn import_borrowed_selection(
+    source: &Path,
+    donors: &[&Path],
+    into: &Path,
+    selection: BorrowedGitSelection<'_>,
+    copy_budget: u64,
+    decoded_budget: Option<u64>,
+    options: GitImportOptions,
+) -> io::Result<BorrowedGitImport> {
     if decoded_budget == Some(0) {
         return Err(invalid("decoded borrowed Git byte budget must be positive"));
     }
@@ -61,7 +88,7 @@ pub fn import_borrowed_from_donors(
         source,
         donors,
         into,
-        commit,
+        selection,
         copy_budget,
         limits,
         options.checkout,
@@ -73,19 +100,31 @@ pub(super) fn import_borrowed_with_limits(
     source: &Path,
     donor_paths: &[&Path],
     into: &Path,
-    commit: &str,
+    selection: BorrowedGitSelection<'_>,
     copy_budget: u64,
     limits: ImportLimits,
     checkout: bool,
 ) -> io::Result<(BorrowedGitImport, SourceRefs)> {
     large_stream::supported_platform()?;
-    let pin = GitId::from_hex(commit.as_bytes()).map_err(git_err)?;
-    if pin.is_null() || pin.to_string() != commit {
-        return Err(invalid(
-            "borrowed Git import requires a complete exact Commit ID",
-        ));
-    }
-    let algorithm = GitAlgorithm::from_hash(pin.kind())?;
+    let roots = match selection {
+        BorrowedGitSelection::Commit(commit) => {
+            let pin = GitId::from_hex(commit.as_bytes()).map_err(git_err)?;
+            if pin.is_null() || pin.to_string() != commit {
+                return Err(invalid(
+                    "borrowed Git import requires a complete exact Commit ID",
+                ));
+            }
+            SourceRefs {
+                algorithm: GitAlgorithm::from_hash(pin.kind())?,
+                head: "main".parse().map_err(io::Error::other)?,
+                branch: BTreeMap::from([("main".to_owned(), pin)]),
+                tag: BTreeMap::new(),
+                ignored: 0,
+            }
+        }
+        BorrowedGitSelection::RefSet(path) => ref_set::read_pins_without_config(path, limits.refs)?,
+    };
+    let algorithm = roots.algorithm;
     let gitdir = git_directory(source)?;
     if !(1..=64).contains(&donor_paths.len()) {
         return Err(invalid(
@@ -112,7 +151,7 @@ pub(super) fn import_borrowed_with_limits(
                 "shared clone and approved donors must be distinct local repositories",
             ));
         }
-        if donor.object_hash() != pin.kind() {
+        if donor.object_hash() != algorithm.hash() {
             return Err(invalid(
                 "borrowed import donor uses a different Git object format",
             ));
@@ -154,13 +193,6 @@ pub(super) fn import_borrowed_with_limits(
         &mut tally,
     )?;
     let git = open_local(local_view.path())?;
-    let roots = SourceRefs {
-        algorithm,
-        head: "main".parse().map_err(io::Error::other)?,
-        branch: BTreeMap::from([("main".to_owned(), pin)]),
-        tag: BTreeMap::new(),
-        ignored: 0,
-    };
     let (translated, selected) = crate::bundle::restore_new(
         into,
         |target| {
@@ -183,7 +215,7 @@ pub(super) fn import_borrowed_with_limits(
     Ok((
         BorrowedGitImport {
             translated,
-            exact_git_commit: pin.to_string(),
+            exact_git_commit: roots.branch[roots.head.as_str()].to_string(),
             primary_bytes: tally.bytes,
             primary_files: tally.files,
         },

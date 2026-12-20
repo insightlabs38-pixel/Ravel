@@ -1219,3 +1219,13 @@ The [ripgrep run](../../research/exchange/GIT_NATIVE_LINK_CHECKOUT_RIPGREP.json)
 imported 2,381 commits, created the actual `HomebrewFormula -> pkg/brew`
 directory link, and reported a clean Ravel checkout. Packed reverse
 export recovered the exact Git tip and link and passed strict Git fsck.
+
+A reviewed `--ref-set MANIFEST` can replace `--from-commit` in
+`git import-borrowed` and in `git check --borrowed-donor …`.
+The isolated reader uses the manifest's hash family and exact named
+branches and tags, not the shared store's config or advertised refs.
+The [QOI pinned-set run](../../research/exchange/GIT_BORROWED_REFSET_QOI.json)
+preserved two branches and one annotated tag after both live names moved.
+The packed rehearsal left no scratch checkout, and packed reverse export
+matched all three pins with no extra refs. An annotated tag still needs
+its original annotation name; this does not relabel a signed object.

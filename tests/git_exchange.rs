@@ -6168,3 +6168,124 @@ fn fresh_git_checkout_materializes_only_checked_native_links() {
     assert!(!run(&dangling, true, &refused).status.success());
     assert!(!refused.exists());
 }
+
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[test]
+fn borrowed_git_ref_manifest_restores_exact_branches_and_tag_after_names_move() {
+    if !external_git() {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let owner = source_with_algorithm(root, "owner", "sha256");
+    let base = git(&owner, &["rev-parse", "HEAD"]);
+    let shared = root.join("branch-source");
+    git(
+        root,
+        &[
+            "clone",
+            "--shared",
+            owner.to_str().unwrap(),
+            shared.to_str().unwrap(),
+        ],
+    );
+    git(&shared, &["switch", "-c", "dev"]);
+    fs::write(shared.join("successor"), b"reviewed local branch").unwrap();
+    git(&shared, &["add", "successor"]);
+    git(&shared, &["commit", "-m", "reviewed successor"]);
+    let dev = git(&shared, &["rev-parse", "HEAD"]);
+    git(&shared, &["tag", "-a", "frozen", "-m", "old body", &base]);
+    let tag = git(&shared, &["rev-parse", "refs/tags/frozen"]);
+    fs::write(shared.join("later"), b"excluded from the manifest").unwrap();
+    git(&shared, &["add", "later"]);
+    git(&shared, &["commit", "-m", "later live branch"]);
+    git(&shared, &["tag", "-f", "frozen"]);
+    fs::write(
+        shared.join(".git/objects/info/alternates"),
+        "does-not-exist\n",
+    )
+    .unwrap();
+    let pins = root.join("reviewed.json");
+    fs::write(
+        &pins,
+        serde_json::to_vec(&serde_json::json!({
+            "schema": 1, "algorithm": "sha256", "head": "dev",
+            "branches": [{"name": "dev", "oid": dev}, {"name": "maintenance", "oid": base}],
+            "tags": [{"name": "frozen", "oid": tag}]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let into = root.join("recovered");
+    let run = |budget: &str| {
+        Command::new(env!("CARGO_BIN_EXE_ravel"))
+            .args(["--json", "git", "import-borrowed"])
+            .arg(&shared)
+            .arg("--ref-set")
+            .arg(&pins)
+            .arg("--donor")
+            .arg(&owner)
+            .args(["--ref-budget", budget, "--checkout", "--into"])
+            .arg(&into)
+            .output()
+            .unwrap()
+    };
+    assert!(!run("2").status.success());
+    assert!(!into.exists());
+    let arrived = run("3");
+    assert!(arrived.status.success(), "{arrived:?}");
+    let receipt: serde_json::Value = serde_json::from_slice(&arrived.stdout).unwrap();
+    assert_eq!(receipt["borrowed_git_import"]["exact_git_commit"], dev);
+    assert_eq!(receipt["borrowed_git_import"]["translated"]["branches"], 2);
+    assert_eq!(receipt["borrowed_git_import"]["translated"]["tags"], 1);
+    assert_eq!(
+        fs::read(into.join("successor")).unwrap(),
+        b"reviewed local branch"
+    );
+    assert!(!into.join("later").exists());
+    let scratch = root.join("scratch");
+    fs::create_dir(&scratch).unwrap();
+    let rehearsal = cli(
+        root,
+        &[
+            "git",
+            "check",
+            shared.to_str().unwrap(),
+            "--ref-set",
+            pins.to_str().unwrap(),
+            "--borrowed-donor",
+            owner.to_str().unwrap(),
+            "--packed",
+            "--scratch",
+            scratch.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(rehearsal["check"]["exact_ref_roundtrip"], true);
+    assert_eq!(rehearsal["check"]["selection"]["head"], "dev");
+    assert!(fs::read_dir(scratch).unwrap().next().is_none());
+    fs::rename(&shared, shared.with_extension("offline")).unwrap();
+    fs::rename(&owner, owner.with_extension("offline")).unwrap();
+    let back = root.join("returned");
+    cli(
+        &into,
+        &[
+            "git",
+            "export",
+            "--packed",
+            "--algorithm",
+            "sha256",
+            "--into",
+            back.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(git(&back, &["symbolic-ref", "HEAD"]), "refs/heads/dev");
+    assert_eq!(git(&back, &["rev-parse", "refs/heads/dev"]), dev);
+    assert_eq!(git(&back, &["rev-parse", "refs/heads/maintenance"]), base);
+    assert_eq!(git(&back, &["rev-parse", "refs/tags/frozen"]), tag);
+    assert_eq!(
+        git(&back, &["for-each-ref", "--format=%(refname)"]),
+        "refs/heads/dev\nrefs/heads/maintenance\nrefs/tags/frozen"
+    );
+    git(&back, &["fsck", "--strict"]);
+}

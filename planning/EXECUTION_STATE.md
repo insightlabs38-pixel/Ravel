@@ -9,7 +9,7 @@ H12 and H33 supplement v2.2. Work from evidence, not prompt labels.
 
 ## Qualified checkpoints
 
-- **Integrated Linux checkpoint** `b8bfc82`: 699 passed, no failures,
+- **Integrated Linux checkpoint** `843ab58`: 704 passed, no failures,
   91 dedicated ignores; strict qualification, 1 MiB CLI, protected
   Project, coherent rollout, exact thin restore and last-healthy recovery.
   Later features are tracked by their focused receipts, not this count.
@@ -55,6 +55,10 @@ H12 and H33 supplement v2.2. Work from evidence, not prompt labels.
   Git with strict fsck; real shallow/partial rehearsal checked exact
   reviewed refs after the live branch moved with no network.
   [Scope and receipts](subsystems/exchange/GIT_EXCHANGE.md).
+- **Fresh Git links:** [ripgrep](research/exchange/GIT_NATIVE_LINK_CHECKOUT_RIPGREP.json)
+  imported 2,381 commits with its real directory link, then returned the
+  exact Git tip and link. Native status was clean. Windows literal export
+  remains separate from native Linux/macOS link checkout.
 - **Scoped offline edits:** detached Project data preserves each selected
   component's immutable pin. Real Ravel/QOI capture, sealed Project preflight,
   and independent writable adoption left the Project Snapshot unchanged.

@@ -30,7 +30,10 @@ use uuid::Uuid;
 mod borrowed;
 mod bridge;
 mod bridge_push;
-pub use borrowed::{BorrowedGitImport, import_borrowed_commit, import_borrowed_from_donors};
+pub use borrowed::{
+    BorrowedGitImport, BorrowedGitSelection, import_borrowed_commit, import_borrowed_from_donors,
+    import_borrowed_selection,
+};
 mod direct_pin;
 pub use direct_pin::{GitImportOptions, import_exact_commit};
 pub type GitPinImport = GitImportOptions;
@@ -678,7 +681,7 @@ pub enum GitCheckInput<'a> {
     Reftable,
     Commit(&'a str),
     Borrowed {
-        commit: &'a str,
+        selection: BorrowedGitSelection<'a>,
         donors: &'a [&'a Path],
         primary_copy_budget: u64,
     },
@@ -754,7 +757,10 @@ pub fn check_input(
     }
     let exact_input_commit = match &input {
         GitCheckInput::Commit(commit)
-        | GitCheckInput::Borrowed { commit, .. }
+        | GitCheckInput::Borrowed {
+            selection: BorrowedGitSelection::Commit(commit),
+            ..
+        }
         | GitCheckInput::Linked {
             commit: Some(commit),
             ..
@@ -777,7 +783,7 @@ pub fn check_input(
             || Ok(()),
         ),
         GitCheckInput::Borrowed {
-            commit,
+            selection,
             donors,
             primary_copy_budget,
         } => {
@@ -785,7 +791,7 @@ pub fn check_input(
                 source,
                 donors,
                 into,
-                commit,
+                selection,
                 primary_copy_budget,
                 limits,
                 false,
