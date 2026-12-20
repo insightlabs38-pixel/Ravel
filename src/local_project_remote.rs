@@ -314,10 +314,19 @@ impl LocalProjectStore {
         name: &str,
         expected: Option<ObjectId>,
         into: &Path,
+        options: crate::local_remote::ComponentCloneOptions,
     ) -> io::Result<ComponentProjection> {
         let (header, snapshot) =
             self.component_bank_header(project, branch, expected, "component clone")?;
-        restore_banked_component(&header, &self.bank(false)?, project, snapshot, name, into)
+        restore_banked_component(
+            &header,
+            &self.bank(false)?,
+            project,
+            snapshot,
+            name,
+            into,
+            options,
+        )
     }
 
     pub(crate) fn export_component_paths(
@@ -1083,6 +1092,51 @@ mod tests {
         let work = root.join("component-files");
         native.materialize(&Revision::Current, &work).unwrap();
         assert_eq!(fs::read(work.join("f")).unwrap(), b"current application");
+
+        let packed_into = root.join("packed-component-only");
+        let options = |byte_budget| crate::local_remote::ComponentCloneOptions {
+            byte_budget: Some(byte_budget),
+            packed: true,
+        };
+        let error = remote
+            .clone_project_component_with_options(
+                project_id,
+                &main,
+                "app",
+                Some(selected),
+                &packed_into,
+                options(receipt.object_bytes - 1),
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("byte budget"));
+        assert!(!packed_into.exists());
+        let packed = remote
+            .clone_project_component_with_options(
+                project_id,
+                &main,
+                "app",
+                Some(selected),
+                &packed_into,
+                options(receipt.object_bytes),
+            )
+            .unwrap();
+        assert_eq!(packed.repository, receipt.repository);
+        assert_eq!(packed.tree, receipt.tree);
+        assert_eq!(packed.commit, receipt.commit);
+        assert_eq!(packed.object_bytes, receipt.object_bytes);
+        assert_eq!(packed.objects, receipt.objects);
+        assert!(packed.packed_storage.unwrap().minimum_repository_schema > 1);
+        let packed_repo = Repository::open(&packed_into).unwrap();
+        assert_eq!(packed_repo.info().id, app_id);
+        assert_eq!(packed_repo.verify(true).unwrap().objects.commits, 2);
+        let packed_work = root.join("packed-component-files");
+        packed_repo
+            .materialize(&Revision::Current, &packed_work)
+            .unwrap();
+        assert_eq!(
+            fs::read(packed_work.join("f")).unwrap(),
+            b"current application"
+        );
 
         fs::remove_file(locate(b"older application")).unwrap();
         let sparse = root.join("selected-files");

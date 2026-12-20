@@ -52,6 +52,14 @@ pub struct PackedCloneOptions {
     pub checkout: bool,
     pub reuse_blob_pack: bool,
 }
+
+/// Admission and representation of one selected filesystem Project component.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ComponentCloneOptions {
+    pub byte_budget: Option<u64>,
+    pub packed: bool,
+}
+
 impl Default for PackedCloneOptions {
     fn default() -> Self {
         Self {
@@ -565,7 +573,27 @@ impl LocalRemote {
         expected: Option<ObjectId>,
         into: &Path,
     ) -> io::Result<crate::project_exchange::ComponentProjection> {
-        LocalProjectStore::open(&self.root).clone_component(project, branch, name, expected, into)
+        self.clone_project_component_with_options(
+            project,
+            branch,
+            name,
+            expected,
+            into,
+            ComponentCloneOptions::default(),
+        )
+    }
+
+    pub fn clone_project_component_with_options(
+        &self,
+        project: uuid::Uuid,
+        branch: &BranchName,
+        name: &str,
+        expected: Option<ObjectId>,
+        into: &Path,
+        options: ComponentCloneOptions,
+    ) -> io::Result<crate::project_exchange::ComponentProjection> {
+        LocalProjectStore::open(&self.root)
+            .clone_component(project, branch, name, expected, into, options)
     }
 
     /// Export only the selected working files of one exact published component.

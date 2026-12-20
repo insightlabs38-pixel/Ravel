@@ -213,3 +213,19 @@ published Project alone, and passed independent deep checks. The
 original inputs were offline during restore; the smaller budget
 left push, clone, and tracking publication untouched. Reproduce
 with `scripts/project-bank-wide-holdout.sh`.
+
+### Selectively restore a wide component into a packed repository
+
+A filesystem `remote project-clone-component` can receive the exact selected
+component with `--packed --byte-budget BYTES`. This exposes one independent
+native repository only after verifying its typed history and the exact
+Snapshot tree. It needs neither sibling bodies nor their original
+repositories. Ordinary and S3 component restore defaults are unchanged.
+
+In the [two-history fixture](../../research/exchange/PROJECT_COMPONENT_PACKED_WIDE_REAL.json),
+the selected Ravel history alone needed 2,237,423,676 decoded bytes.
+A packed receiver restored 8,152 objects with both source repositories
+offline, passed deep verification, and materialized a 2 GiB-plus file
+byte-for-byte. The default and smaller budgets exposed no destination.
+Reproduce with `RAVEL_SELECTED_PACKED_BYTES=2155872256` and
+`scripts/project-bank-wide-holdout.sh`.

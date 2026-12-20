@@ -229,6 +229,12 @@ pub(super) enum FileProjectCommand {
         expect_snapshot: Option<ObjectId>,
         #[arg(long)]
         into: PathBuf,
+        /// Store this exact history in an independent packed native pool.
+        #[arg(long)]
+        packed: bool,
+        /// Admit this many decoded bytes for the selected component closure.
+        #[arg(long)]
+        byte_budget: Option<u64>,
     },
     /// Export selected paths from one exact published Project component.
     #[command(name = "project-export-paths")]
@@ -377,8 +383,10 @@ pub(super) fn run(cli: &crate::Cli, c: &RemoteCommand) -> io::Result<()> {
             component,
             expect_snapshot,
             into,
+            packed,
+            byte_budget,
         }) => {
-            json!({"schema":1,"projection":LocalRemote::open(path)?.clone_project_component_at(*project,branch,component,*expect_snapshot,into)?})
+            json!({"schema":1,"projection":LocalRemote::open(path)?.clone_project_component_with_options(*project,branch,component,*expect_snapshot,into,ravel::local_remote::ComponentCloneOptions{packed:*packed,byte_budget:*byte_budget})?})
         }
         RemoteCommand::Project(FileProjectCommand::ExportPaths {
             path,

@@ -120,6 +120,28 @@ pub(crate) fn copy_and_publish_private_packed_clone_with_policy(
     reuse_blob_pack: bool,
 ) -> io::Result<PackedRestoreReceipt> {
     let records = super::closure_for_full_emission(source, &[tip])?;
+    copy_and_publish_private_packed_inventory(
+        source.pool(),
+        source.info().id,
+        into,
+        tip,
+        &records,
+        byte_budget,
+        reuse_blob_pack,
+    )
+}
+
+/// Fill and verify a private packed receiver from an exact inventory already
+/// derived from its source pool and selected Commit.
+pub(crate) fn copy_and_publish_private_packed_inventory(
+    source_pool: &crate::pool::LoosePool,
+    source_repository: uuid::Uuid,
+    into: &Repository,
+    tip: ObjectId,
+    records: &std::collections::BTreeMap<ObjectId, Kind>,
+    byte_budget: Option<u64>,
+    reuse_blob_pack: bool,
+) -> io::Result<PackedRestoreReceipt> {
     if records.is_empty() || records.len() > super::MAX_COUNT {
         return Err(invalid("packed clone object count exceeds bounds"));
     }
@@ -128,7 +150,6 @@ pub(crate) fn copy_and_publish_private_packed_clone_with_policy(
             "packed clone needs at least one Blob; use ordinary clone",
         ));
     }
-    let source_pool = source.pool();
     let blobs = || {
         records
             .iter()
@@ -155,7 +176,7 @@ pub(crate) fn copy_and_publish_private_packed_clone_with_policy(
     let mut actual_blobs = 0;
     let metadata_pack =
         into.pool()
-            .group_fresh_clone_metadata(source_pool, &records, true, |len| {
+            .group_fresh_clone_metadata(source_pool, records, true, |len| {
                 if len > super::MAX_METADATA {
                     return Err(invalid("local transfer metadata exceeds decoded limit"));
                 }
@@ -176,7 +197,7 @@ pub(crate) fn copy_and_publish_private_packed_clone_with_policy(
         super::copy_private_pool_records_scoped(
             source_pool,
             into.pool(),
-            &records,
+            records,
             &mut total,
             super::PrivateRecordScope::Metadata,
             None,
@@ -213,15 +234,14 @@ pub(crate) fn copy_and_publish_private_packed_clone_with_policy(
     restore_cut("packed-clone-before-verify");
     let minimum_repository_schema = fence_reader_with_layout(into, metadata_pack.as_ref())?;
     let main = "main".parse().map_err(io::Error::other)?;
-    if into.publish_exact_initial_inventory(&main, tip, &records)?
-        != crate::refs::RefUpdate::Applied
+    if into.publish_exact_initial_inventory(&main, tip, records)? != crate::refs::RefUpdate::Applied
     {
         return Err(invalid("packed clone ref changed before exact publication"));
     }
     Ok(PackedRestoreReceipt {
         bundle: BundleReceipt {
             commit: tip.to_string(),
-            source_repository: source.info().id,
+            source_repository,
             objects: records.len(),
             base: None,
             payload_bytes: total,

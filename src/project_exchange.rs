@@ -778,6 +778,8 @@ pub struct ComponentProjection {
     pub requires: Vec<String>,
     pub objects: usize,
     pub object_bytes: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub packed_storage: Option<bundle::PackedRestoreReceipt>,
 }
 
 pub(crate) struct SelectedComponent {
@@ -1277,14 +1279,69 @@ pub(crate) fn restore_banked_component(
     snapshot: ObjectId,
     name: &str,
     into: &Path,
+    options: crate::local_remote::ComponentCloneOptions,
 ) -> io::Result<ComponentProjection> {
     let selected = select_banked_component(header, project, snapshot, name)?;
     let records = bundle::inventory_from_pool_for_emission(bank, &[selected.commit])?;
+    if options.packed {
+        return restore_packed_component(selected, bank, records, into, options.byte_budget);
+    }
     restore_component_projection(selected, into, |repo, _| {
         let mut bytes = 0;
-        bundle::copy_private_pool_records(bank, repo.pool(), &records, &mut bytes)?;
+        bundle::copy_private_pool_records_with_budget(
+            bank,
+            repo.pool(),
+            &records,
+            &mut bytes,
+            options.byte_budget,
+        )?;
         Ok((records, bytes))
     })
+}
+
+fn restore_packed_component(
+    selected: SelectedComponent,
+    bank: &crate::pool::LoosePool,
+    records: BTreeMap<ObjectId, Kind>,
+    into: &Path,
+    budget: Option<u64>,
+) -> io::Result<ComponentProjection> {
+    if !cfg!(any(target_os = "linux", target_os = "macos", windows)) {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "packed component needs atomic publication",
+        ));
+    }
+    let mut packed = None;
+    bundle::restore_new(
+        into,
+        |target| {
+            Repository::initialize_bundle_restore(target, Some(selected.repository), |repo| {
+                let storage = bundle::copy_and_publish_private_packed_inventory(
+                    bank,
+                    selected.repository,
+                    repo,
+                    selected.commit,
+                    &records,
+                    budget,
+                    false,
+                )?;
+                if load_commit(repo, selected.commit)?.root != selected.tree {
+                    return Err(invalid(
+                        "packed component tree differs from the exact Snapshot pin",
+                    ));
+                }
+                bundle::restore_cut("packed-component-before-ready");
+                packed = Some(storage);
+                Ok(())
+            })?;
+            Ok(())
+        },
+        || bundle::restore_cut("packed-component-before-visible"),
+    )?;
+    let storage = packed.ok_or_else(|| invalid("packed component lost its receipt"))?;
+    let bytes = storage.bundle.payload_bytes;
+    Ok(selected.receipt(records.len(), bytes, Some(storage)))
 }
 
 pub(crate) fn restore_component_projection(
@@ -1320,18 +1377,30 @@ pub(crate) fn restore_component_projection(
     )?;
     let (objects, object_bytes) =
         receipt.ok_or_else(|| invalid("component restore lost its receipt"))?;
-    Ok(ComponentProjection {
-        project: selected.project,
-        snapshot: selected.snapshot.to_string(),
-        component: selected.component,
-        name: selected.name,
-        repository: selected.repository,
-        commit: selected.commit.to_string(),
-        tree: selected.tree.to_string(),
-        requires: selected.requires,
-        objects,
-        object_bytes,
-    })
+    Ok(selected.receipt(objects, object_bytes, None))
+}
+
+impl SelectedComponent {
+    fn receipt(
+        self,
+        objects: usize,
+        object_bytes: u64,
+        packed_storage: Option<bundle::PackedRestoreReceipt>,
+    ) -> ComponentProjection {
+        ComponentProjection {
+            project: self.project,
+            snapshot: self.snapshot.to_string(),
+            component: self.component,
+            name: self.name,
+            repository: self.repository,
+            commit: self.commit.to_string(),
+            tree: self.tree.to_string(),
+            requires: self.requires,
+            objects,
+            object_bytes,
+            packed_storage,
+        }
+    }
 }
 
 /// Populate the final private native pool directly when the entire selected

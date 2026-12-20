@@ -25,8 +25,8 @@ mod packed_restore;
 pub(crate) use packed_restore::{
     PACKED_RESTORE_SCHEMA, copy_and_publish_private_packed_clone,
     copy_and_publish_private_packed_clone_with_budget,
-    copy_and_publish_private_packed_clone_with_policy, fence_reader, fence_reader_with_layout,
-    read_private_packed_records,
+    copy_and_publish_private_packed_clone_with_policy, copy_and_publish_private_packed_inventory,
+    fence_reader, fence_reader_with_layout, read_private_packed_records,
 };
 pub use packed_restore::{PackedRestoreReceipt, restore_packed};
 
@@ -433,7 +433,24 @@ pub(crate) fn copy_private_pool_records(
     records: &BTreeMap<ObjectId, Kind>,
     total: &mut u64,
 ) -> io::Result<()> {
-    copy_private_pool_records_scoped(source, into, records, total, PrivateRecordScope::All, None)
+    copy_private_pool_records_with_budget(source, into, records, total, None)
+}
+
+pub(crate) fn copy_private_pool_records_with_budget(
+    source: &LoosePool,
+    into: &LoosePool,
+    records: &BTreeMap<ObjectId, Kind>,
+    total: &mut u64,
+    budget: Option<u64>,
+) -> io::Result<()> {
+    copy_private_pool_records_scoped(
+        source,
+        into,
+        records,
+        total,
+        PrivateRecordScope::All,
+        budget,
+    )
 }
 
 #[derive(Clone, Copy)]
