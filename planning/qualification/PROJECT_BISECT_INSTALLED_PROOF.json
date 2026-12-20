@@ -1,0 +1,52 @@
+{
+  "report": {
+    "changed_components": [],
+    "config": "f34dd5fe0ffab7310b3c85c48db0fbe5358e5b8c4712bd3313db394b1655c76c",
+    "earliest_bad": "35f79d6aae7c323fb51fa9a737b2e95b39889e2f41917d3427378b4e719f4889",
+    "latest_good": "a6b173864906c768de8efcbe4bfbb59337de355aac4682fa6090dfa310cbc12d",
+    "manifest_change": {
+      "after": "a39649b7fb1c6df0f2cc52ff38bde97920698468b635a3195b13318bb1c3ce2d",
+      "before": "1b4055696a1536d189c6acd08afe57500f6dd1c7c0da1a196d70074a234fe516",
+      "components": [
+        {
+          "after_mount": "support-v2",
+          "before_mount": "support",
+          "component": "ed58166c-7e2a-4598-a857-a4693bada889",
+          "fields": [
+            "mount"
+          ],
+          "kind": "modified"
+        }
+      ],
+      "project_fields": []
+    },
+    "next": null,
+    "observations": [
+      {
+        "failed": [],
+        "inconclusive": [],
+        "passed": [
+          "7644a426-6256-4c75-8be6-9483d40e524b"
+        ],
+        "snapshot": "a6b173864906c768de8efcbe4bfbb59337de355aac4682fa6090dfa310cbc12d"
+      },
+      {
+        "failed": [
+          "c90031ad-7673-43ce-bf20-ff27b379eb26"
+        ],
+        "inconclusive": [],
+        "passed": [],
+        "snapshot": "35f79d6aae7c323fb51fa9a737b2e95b39889e2f41917d3427378b4e719f4889"
+      }
+    ],
+    "pipeline": "1eef6b52e0d7f2dd7031947c10d4474a4a73c7114d5abd29f21b9b6e91d899e2",
+    "provider": "trusted_host",
+    "snapshots": 2,
+    "status": "adjacent_observed_boundary",
+    "task": "check"
+  },
+  "old_manifest": "1b4055696a1536d189c6acd08afe57500f6dd1c7c0da1a196d70074a234fe516",
+  "new_manifest": "a39649b7fb1c6df0f2cc52ff38bde97920698468b635a3195b13318bb1c3ce2d",
+  "current_manifest": "98653737141df499cc1502ad496c379efe22a175da61f44b5a9f665a52d38373",
+  "moved_component": "ed58166c-7e2a-4598-a857-a4693bada889"
+}

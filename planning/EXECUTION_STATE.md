@@ -13,10 +13,10 @@ README, install/command guides and demo belong to the release phase.
 - **Release anchors:** inspect one native tag or page by exact name; create
   a branch from `tag:NAME` or `commit:FULL_ID` without switching. The
   [263-Commit workflow](subsystems/vcs/TAG_INVENTORY.md) passed deep verification.
-- **Known-good package: `a4e31e9`.** Full Linux: 511 passed, zero failed,
-  65 dedicated ignores. Strict lint, 1 MiB, protected Project dogfood and
-  installed exact packed clone and storage observation passed.
-  Eight real hosted RustFS tests also passed. [Exact digest and earlier builds](qualification/LOCAL_PACKAGE.md).
+- **Known-good package: `3d77288`.** Full Linux: 519 passed, zero failed,
+  66 dedicated ignores. Strict lint, 1 MiB, protected Project dogfood,
+  and the unpacked layout-regression workflow passed.
+  [Exact digest and checked builds](qualification/LOCAL_PACKAGE.md).
 - **Remote workspace:** verified local/S3 plain Project workspace export
   materializes selected exact pins with optional dependencies; the
   [native matrix](https://github.com/insightlabs38-pixel/Ravel/actions/runs/50529054434)

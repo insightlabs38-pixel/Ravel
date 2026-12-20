@@ -18,6 +18,23 @@ script from that revision rather than expect an unstamped binary to qualify.
 
 ## Current private full build
 
+Exact Linux x86-64 source `3d77288511661080dd923e842fa8c9301b6dce4d4b861c6d1f125c95c2b6f969`:
+10,097,357 bytes, SHA-256
+`fed7df97bbc4a67cfa286c35c226bd8ab23b09d5c5047aed56e701ab1d43fc49`.
+Full qualification passed **519 tests, zero failed**, with 66 dedicated
+ignores; format, strict lint, no-default check, 1 MiB CLI stack and the
+protected Project workflow passed. The first run exhausted temporary
+space in simultaneous storage fixtures. The same full gate passed
+with independent tests serialized and no assertion or selection change.
+
+The extracted binary replayed the protected Project workflow and
+independently reproduced a mount-only CI regression with unchanged
+native pins. [Installed receipt](PROJECT_BISECT_INSTALLED_PROOF.json).
+[Hosted fast CI](https://github.com/insightlabs38-pixel/Ravel/actions/runs/50557435029)
+passed on the same source. No public release.
+
+## Previous storage diagnosis build
+
 Exact Linux x86-64 source `a4e31e9a5a6552d26849a177295e9d4d470ab1bfb862b5e5ae0c3f2294ccf0e4`:
 10,079,309 bytes, SHA-256
 `1cbe41d6906036247fa6b38edb0ed778d48535909b4318547adb8c21a6932b29`.
