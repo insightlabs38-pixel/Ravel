@@ -452,10 +452,10 @@ impl Repository {
         let db = database(&metadata, false)?;
         crate::journal::ensure_idle(&db)?;
         let retained = candidate.retained_object_ids(true)?;
-        // Legacy pools cannot acquire a packed-only dependency merely
-        // by changing path. A compact pool is explicitly fenced by its
-        // new pool READY/schema and all retained records were checked above.
-        if !new.compact_layout() {
+        // Format-1 pools cannot acquire a packed-only dependency merely
+        // by changing path. Compact and guarded pools fence older readers
+        // via READY/schema, and every retained record was checked above.
+        if !new.allows_packed_rebind() {
             for id in &retained {
                 if !candidate.pool().contains_loose_record(*id)? {
                     return invalid(

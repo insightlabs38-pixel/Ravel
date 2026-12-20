@@ -457,6 +457,10 @@ impl SharedPool {
     pub fn id(&self) -> Uuid {
         self.id
     }
+    pub(crate) fn allows_packed_rebind(&self) -> bool {
+        self.compact_layout() || matches!(self.layout, SharedStorage::GuardedLoose)
+    }
+
     pub(crate) fn compact_layout(&self) -> bool {
         !matches!(
             self.layout,

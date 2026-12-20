@@ -1,0 +1,21 @@
+{
+  "checkpoint": "6e3999455cf821d1a60dda15200aeaf7cffa844d6026b73859726e8656416fd1",
+  "file_descriptor_limit": 48,
+  "loose_pool_allocated_bytes": 2510848,
+  "members": 128,
+  "observe_ms": 249.412,
+  "offline_source_recovery": true,
+  "old_width_refused": true,
+  "older_image_reader_refused": true,
+  "packed_pool_allocated_bytes": 1871872,
+  "retained_objects": 385,
+  "reused_image_blob_pack": true,
+  "root_set": "d3cb817e0e9dcc1170c0a3256d5cc8265f522b9c943630b71bb325cfe99ad30e",
+  "same_guarded_format": true,
+  "same_small_receipt": true,
+  "small_exact_receipt": "83f0e3e44362569db2263bb06ba6ce7ce259297c7720e464b6b9cec6774cab91",
+  "staged_retained": true,
+  "verified_rebindings": 128,
+  "writer_reservation_us": 0,
+  "previous_reader_revision": "4c44c0d14107771485de4085a644722817d5b1401b375617d7ce0b8c09e7cbe5"
+}

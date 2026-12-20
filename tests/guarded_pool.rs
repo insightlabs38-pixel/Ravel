@@ -518,14 +518,27 @@ fn guarded_maintenance_captures_many_independent_member_roots_without_writer_res
     assert!(!recovered.exists());
     fs::rename(&bank, root.join("bank-offline")).unwrap();
     let restored =
-        SharedPool::recover_retained_checkpoint_guarded(&image, &recovered, expected, None)
+        SharedPool::recover_retained_checkpoint_guarded_packed(&image, &recovered, expected, None)
             .unwrap();
     assert_eq!(restored.checkpoint, checkpoint.checkpoint);
+    assert_eq!(restored.installed_pool_format, Some(4));
+    assert!(restored.reused_image_blob_pack);
+    let staged = ravel::object::blob_id(b"leave staged").to_string();
+    assert!(
+        !recovered
+            .join("objects")
+            .join(&staged[..2])
+            .join(&staged[2..])
+            .exists()
+    );
     for n in 0..N {
         Repository::rebind_shared_pool(&root.join(format!("owner-{n}")), &recovered, id).unwrap();
     }
     let restored_roots = SharedPool::audit_guarded(&recovered, id, root_set, 0).unwrap();
-    assert_eq!(restored_roots.retained_objects_observed, N * 3 + 1);
+    assert_eq!(restored_roots.retained_objects_observed, N * 2);
+    let packed_roots = restored_roots.packed.unwrap();
+    assert_eq!(packed_roots.retained_packed_only_observed, N + 1);
+    assert_eq!(packed_roots.distinct_retained_objects_observed, N * 3 + 1);
     let repo = Repository::open(&missing).unwrap();
     assert_eq!(
         repo.read_branch(&"main".parse().unwrap()).unwrap(),
@@ -533,4 +546,15 @@ fn guarded_maintenance_captures_many_independent_member_roots_without_writer_res
     );
     let verify = repo.verify(true).unwrap();
     assert_eq!(verify.staged, 1);
+    drop(repo);
+    // A second physical relocation also preserves the packed guard path.
+    let moved_again = root.join("moved-again");
+    fs::rename(&recovered, &moved_again).unwrap();
+    Repository::rebind_shared_pool(&missing, &moved_again, id).unwrap();
+    let repo = Repository::open(&missing).unwrap();
+    assert_eq!(
+        repo.read_branch(&"main".parse().unwrap()).unwrap(),
+        Some(tip)
+    );
+    assert_eq!(repo.verify(true).unwrap().staged, 1);
 }

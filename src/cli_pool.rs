@@ -121,9 +121,12 @@ pub(super) enum PoolCommand {
         /// Install a writable compact pool with a newer-format reader boundary.
         #[arg(long)]
         packed_live: bool,
-        /// Install the opt-in guarded loose format, preserving exact content.
+        /// Install the opt-in guarded reader format, preserving exact content.
         #[arg(long, conflicts_with = "packed_live")]
         guarded_live: bool,
+        /// Keep guarded Blob bodies in checked packs instead of rebuilding loose copies.
+        #[arg(long, requires = "guarded_live")]
+        pack_blobs: bool,
         /// Use disjoint metadata groups when the retained history needs them.
         #[arg(long, requires = "packed_live")]
         group_metadata: bool,
@@ -244,10 +247,16 @@ pub(super) fn run(cli: &crate::Cli, command: &PoolCommand) -> io::Result<()> {
                 json!({"schema":1,"maintenance_inventory":plan,"lease_retained":false})
             )
         } else {
+            let retained = plan
+                .packed
+                .as_ref()
+                .map_or(plan.retained_objects_observed, |report| {
+                    report.distinct_retained_objects_observed
+                });
             writeln!(
                 out,
                 "Guarded inventory verified {} registered repositories and observed {} retained objects.",
-                plan.registered, plan.retained_objects_observed
+                plan.registered, retained
             )?;
             if let Some(bytes) = plan.loose_file_bytes_unseen_in_observed_roots {
                 writeln!(
@@ -376,10 +385,18 @@ pub(super) fn run(cli: &crate::Cli, command: &PoolCommand) -> io::Result<()> {
             expect_checkpoint,
             packed_live,
             guarded_live,
+            pack_blobs,
             group_metadata,
             reuse_image_blob_pack,
             byte_budget,
-        } => Some(if *guarded_live {
+        } => Some(if *pack_blobs {
+            SharedPool::recover_retained_checkpoint_guarded_packed(
+                path,
+                into,
+                *expect_checkpoint,
+                *byte_budget,
+            )?
+        } else if *guarded_live {
             SharedPool::recover_retained_checkpoint_guarded(
                 path,
                 into,

@@ -665,6 +665,28 @@ impl SharedPool {
         )
     }
 
+    /// Recover a compatible guarded pool with verified Blob packs and loose
+    /// metadata. Reuse an exact complete image pack when one is available.
+    pub fn recover_retained_checkpoint_guarded_packed(
+        path: &Path,
+        into: &Path,
+        expect: ObjectId,
+        byte_budget: Option<u64>,
+    ) -> io::Result<PoolCheckpoint> {
+        Self::recover_retained_checkpoint_layout(
+            path,
+            into,
+            expect,
+            PoolRecoveryOptions {
+                packed_live: true,
+                group_metadata: false,
+                byte_budget,
+            },
+            true,
+            true,
+        )
+    }
+
     fn recover_retained_checkpoint_layout(
         path: &Path,
         into: &Path,
@@ -678,8 +700,10 @@ impl SharedPool {
             group_metadata,
             byte_budget: budget,
         } = options;
-        if group_metadata && !packed_live {
-            return Err(invalid("grouped shared metadata requires packed recovery"));
+        if group_metadata && (!packed_live || guarded) {
+            return Err(invalid(
+                "grouped shared metadata requires non-guarded compact recovery",
+            ));
         }
         if reuse_image_blob_pack && !packed_live {
             return Err(invalid("image Blob pack reuse requires packed recovery"));
@@ -728,6 +752,7 @@ impl SharedPool {
                         Some(MetadataGroupLayout::Single(group)) => {
                             SharedStorage::Compact(Some(group))
                         }
+                        None if guarded => SharedStorage::GuardedLoose,
                         None => SharedStorage::Compact(None),
                     };
                     (layout, reused)

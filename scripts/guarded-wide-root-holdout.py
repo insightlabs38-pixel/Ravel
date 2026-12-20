@@ -15,7 +15,7 @@ def low_fd():
     resource.setrlimit(resource.RLIMIT_NOFILE, (48, hard))
 
 
-def fixture(new, old, scratch, width, checkpoint):
+def fixture(new, old, scratch, width, checkpoint, pack_blobs):
     with tempfile.TemporaryDirectory(prefix="ravel-wide-root-", dir=scratch) as tmp:
         root = Path(tmp)
         pool = root / "bank"
@@ -56,7 +56,7 @@ def fixture(new, old, scratch, width, checkpoint):
         owners.extend(make(n) for n in range(8, width))
         member = owners[-1]
         (member / "index-only").write_text("staged for the last repository, not in its tip\n")
-        invoke(new, member, "add", "index-only")
+        staged_blob = invoke(new, member, "add", "index-only")["staged"][0]["object"]
         start = time.monotonic()
         wide = inventory(new)
         elapsed = (time.monotonic() - start) * 1000
@@ -91,14 +91,33 @@ def fixture(new, old, scratch, width, checkpoint):
                    "--guarded-live", "--expect-checkpoint", identity, failure="original pool path still exists")
             assert not restored.exists()
             pool.rename(root / "source-offline")
-            invoke(new, root, "pool", "recover-checkpoint", image, "--into", restored,
-                   "--guarded-live", "--expect-checkpoint", identity, reduced_fd=True)
+            packed_options = ["--pack-blobs"] if pack_blobs else []
+            restored_receipt = invoke(
+                new, root, "pool", "recover-checkpoint", image, "--into", restored,
+                "--guarded-live", "--expect-checkpoint", identity, *packed_options, reduced_fd=True,
+            )["checkpoint"]
+            if pack_blobs:
+                loose = root / "loose-control"
+                invoke(new, root, "pool", "recover-checkpoint", image, "--into", loose,
+                       "--guarded-live", "--expect-checkpoint", identity, reduced_fd=True)
+                assert restored_receipt["installed_pool_format"] == 4
+                assert restored_receipt["reused_image_blob_pack"]
+                assert not (restored / "objects" / staged_blob[:2] / staged_blob[2:]).exists()
+                before_pack = int(subprocess.check_output(["du", "-s", "-B1", loose]).split()[0])
+                after_pack = int(subprocess.check_output(["du", "-s", "-B1", restored]).split()[0])
+                result.update(reused_image_blob_pack=True, same_guarded_format=True,
+                              loose_pool_allocated_bytes=before_pack, packed_pool_allocated_bytes=after_pack)
             for owner in owners:
                 invoke(new, owner, "pool", "rebind", restored, "--expect", pool_id)
             final = invoke(new, root, "pool", "maintenance-plan", restored, "--expect-pool",
                            pool_id, "--expect-root-set", wide_receipt,
                            reduced_fd=True)["maintenance_inventory"]
-            assert final["retained_objects_observed"] == width * 3 + 1
+            if pack_blobs:
+                assert final["retained_objects_observed"] == width * 2
+                assert final["packed"]["retained_packed_only_observed"] == width + 1
+                assert final["packed"]["distinct_retained_objects_observed"] == width * 3 + 1
+            else:
+                assert final["retained_objects_observed"] == width * 3 + 1
             assert [invoke(old, owner, "show", "@")["id"] for owner in owners] == pins
             assert invoke(old, member, "verify", "--deep")["verification"]["staged"] == 1
             result.update(checkpoint=identity, verified_rebindings=width,
@@ -113,7 +132,10 @@ if __name__ == "__main__":
     ap.add_argument("scratch", type=Path)
     ap.add_argument("--members", type=int, default=128)
     ap.add_argument("--checkpoint", action="store_true", help="Verify and recover the entire wide pool offline")
+    ap.add_argument("--pack-blobs", action="store_true", help="Also compare packed-Blob guarded recovery against loose")
     ns = ap.parse_args()
+    if ns.pack_blobs and not ns.checkpoint:
+        ap.error("--pack-blobs requires --checkpoint")
     if not 17 <= ns.members <= 4096:
         ap.error("select a wider fixture within the current registry budget")
-    fixture(*(p.resolve(strict=True) for p in (ns.new, ns.old, ns.scratch)), ns.members, ns.checkpoint)
+    fixture(*(p.resolve(strict=True) for p in (ns.new, ns.old, ns.scratch)), ns.members, ns.checkpoint, ns.pack_blobs)

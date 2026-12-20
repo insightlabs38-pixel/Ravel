@@ -446,3 +446,20 @@ all objects, all 128 rebindings and the final owner's staged Blob. The
 previous executable opened the rebound owners but refused the wider
 checkpoint rather than reading a partial closure.
 [Exact receipt](../../research/storage/GUARDED_WIDE_CHECKPOINT_RECOVERY.json).
+
+Add `--guarded-live --pack-blobs` to `pool recover-checkpoint` to keep
+verified Blob bodies in a format-4 pool. When the image contains exactly
+the same complete Blob pack, Ravel verifies and copies that pack
+instead of decoding its bodies into separate files. Otherwise it
+builds a checked pack; metadata remains loose. Rebinding a guarded or
+compact pool always deep-verifies the retained closure before updating
+a member. The historical loose-only requirement for format-1 pools is
+unchanged, and the original source path must still be offline.
+
+On the same 128-owner fixture, the recovered guarded pool occupied
+1,871,872 allocated bytes instead of 2,510,848 with loose recovery
+(25% less). Both paths used the same checkpoint. All 128 rebindings
+kept exact tips and the staged Blob, including reads by the older
+compatible executable. A second move of the packed pool also kept the
+selected owner's exact root and staged bytes.
+[Paired recovery receipt](../../research/storage/GUARDED_PACKED_RECOVERY_REAL.json).
