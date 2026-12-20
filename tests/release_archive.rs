@@ -1047,6 +1047,7 @@ fn archive_fixture(use_s3: bool, wide: bool, body_bank: bool) {
         assert!(!discover(&["--plan", "--trusted-host"]).status.success());
         assert!(!discover(&["--plan", "--component", "app"]).status.success());
         assert!(!discover(&[]).status.success());
+        assert!(!discover(&["--plan", "--service", "main"]).status.success());
         let automatic = discover(&["--trusted-host"]);
         assert!(
             automatic.status.success(),

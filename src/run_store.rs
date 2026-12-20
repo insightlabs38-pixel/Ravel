@@ -29,7 +29,7 @@ pub(crate) enum RunScope<'a> {
     Composition(ObjectId),
     ProposalPreview(Uuid),
     #[cfg(any(unix, all(windows, feature = "windows-host")))]
-    ArchiveRebuild(ObjectId),
+    ArchiveRebuild(ObjectId, Option<&'a Impact>),
     #[cfg(any(test, all(windows, feature = "windows-host")))]
     WindowsProjectSnapshot(ObjectId),
 }
@@ -337,8 +337,13 @@ impl RunStore {
                 Some(serde_json::json!({"composition_experiment":id.to_string()}).to_string())
             }
             #[cfg(any(unix, all(windows, feature = "windows-host")))]
-            RunScope::ArchiveRebuild(archive) => {
-                Some(serde_json::json!({"archive_rebuild": archive.to_string()}).to_string())
+            RunScope::ArchiveRebuild(archive, selected) => {
+                let mut card = serde_json::json!({"archive_rebuild": archive.to_string()});
+                if let Some(selected) = selected {
+                    card["archived_task_selection"] =
+                        serde_json::to_value(selected).map_err(io::Error::other)?;
+                }
+                Some(card.to_string())
             }
             RunScope::ProposalPreview(operation) => {
                 Some(serde_json::json!({"proposal_preview": operation.to_string()}).to_string())

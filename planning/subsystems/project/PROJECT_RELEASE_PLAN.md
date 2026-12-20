@@ -91,3 +91,27 @@ discovery chose the nested exact path instead of a semantic decoy, and
 accepted an exact byte copy in the companion repository. The real codec
 output matched in both arms; only a build embedding its working directory
 changed. Both original Projects and their working copies were offline.
+
+### Rebuild only an archived service
+
+Add repeatable `--service NAME` to the rebuild plan or command for an
+archived **isolated** Pipeline. The plan reports the requested services
+and their exact dependency-closed task list in execution order. Omitted
+services do not contribute tasks merely because they were deployed in
+the same release. Serial shared-worktree Pipelines are refused rather
+than silently changing what their commands can see.
+
+A scoped rebuild still verifies the exact archive and pinned source.
+It evaluates only the selected build tasks with the usual independently
+verified dependency artifacts, compares only those services' outputs,
+and records the restricted task set as non-authoritative. An unavailable
+tool used only by an omitted service does not prevent the selected build.
+Execution is qualified on Unix; the read-only plan can still describe
+the requirements on Windows, where archive execution remains trusted
+and serial. The plan does not claim programs or OCI images are installed.
+
+The QOI/engine holdout removed an executable used only by the second
+service. A whole rebuild failed. The selective run verified the prep
+artifact and reproduced the codec output exactly, while the unrelated
+task stayed blocked by the selected scope. Unknown, duplicate and
+serial-pipeline selections are refused.

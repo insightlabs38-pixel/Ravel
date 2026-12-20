@@ -156,6 +156,9 @@ pub(super) struct ProjectRebuildReleaseArchiveArgs {
     /// Verify inputs and list requirements without executing a build.
     #[arg(long, conflicts_with_all = ["trusted_host", "docker", "output_budget"])]
     plan: bool,
+    /// Rebuild only these exact archived services and their task dependencies.
+    #[arg(long = "service")]
+    services: Vec<String>,
     #[arg(long, conflicts_with = "docker", required_unless_present_any = ["docker", "plan"])]
     trusted_host: bool,
     #[arg(long)]
@@ -689,6 +692,7 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
         component,
         pipeline,
         plan,
+        services,
         trusted_host: _,
         docker,
         artifact_budget,
@@ -703,6 +707,7 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
                 archive,
                 *expect,
                 location,
+                services,
                 *artifact_budget,
                 (*source_admission).into(),
             )?;
@@ -721,6 +726,12 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
                     report.location.path,
                     report.provider
                 )?;
+                if !report.execution_supported_on_platform {
+                    writeln!(
+                        out,
+                        "This archived execution profile is not supported on this platform."
+                    )?;
+                }
                 for task in report.prerequisites {
                     writeln!(
                         out,
@@ -741,6 +752,7 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
             *expect,
             ravel::release_archive::ArchiveRebuild {
                 location,
+                services,
                 docker: *docker,
                 artifact_budget: *artifact_budget,
                 output_budget: *output_budget,

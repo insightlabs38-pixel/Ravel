@@ -159,7 +159,10 @@ pub(crate) fn schedule(
                     "queued",
                     "blocked",
                     None,
-                    Some(IMPACT_SKIP_REASON),
+                    Some(match task.reason {
+                        "outside_selected_archive_services" => "outside selected archived services",
+                        _ => IMPACT_SKIP_REASON,
+                    }),
                 )?;
                 states[i] = TaskState::Skipped;
             }

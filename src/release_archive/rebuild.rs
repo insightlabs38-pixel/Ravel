@@ -4,6 +4,7 @@ use crate::{artifacts::ArtifactEntry, path::RepoPath, run_store::RunReceipt};
 
 pub struct ArchiveRebuild<'a> {
     pub location: Option<(&'a str, &'a RepoPath)>,
+    pub services: &'a [String],
     pub docker: bool,
     pub artifact_budget: Option<u64>,
     pub output_budget: Option<u64>,
@@ -113,6 +114,9 @@ pub struct ArchiveRebuildPlan {
     pub location: ArchivePipelineLocation,
     pub provider: &'static str,
     pub prerequisites: Vec<ArchiveTaskPrerequisite>,
+    /// Provider support on this platform, not an installed-tool check.
+    pub execution_supported_on_platform: bool,
+    pub selected_services: Vec<String>,
     pub publication_eligible: bool,
 }
 
@@ -120,6 +124,7 @@ pub struct ArchiveRebuildPlan {
 pub struct ArchiveTaskPrerequisite {
     pub task: String,
     pub program: String,
+    pub needs: Vec<String>,
     pub image: Option<String>,
     pub directory: Option<String>,
 }
@@ -130,6 +135,7 @@ pub struct ArchiveRebuildReceipt {
     pub location: ArchivePipelineLocation,
     pub rebuilt: RunReceipt,
     pub services: Vec<ArchiveRebuiltService>,
+    pub selected_services: Vec<String>,
     pub matches: bool,
     pub publication_eligible: bool,
 }
@@ -143,8 +149,10 @@ pub fn rebuild_static_generation_archive(
 ) -> io::Result<ArchiveRebuildReceipt> {
     platform()?;
     #[cfg(windows)]
-    if spec.docker {
-        return invalid("Windows archive rebuild supports only trusted serial native tasks");
+    if spec.docker || !spec.services.is_empty() {
+        return invalid(
+            "Windows archive execution supports only trusted serial native tasks; inspect with --plan",
+        );
     }
     let CheckedBuild {
         scratch,
@@ -154,10 +162,13 @@ pub fn rebuild_static_generation_archive(
         manifest,
         archive,
         location,
+        chosen,
+        selection,
     } = checked_build(
         path,
         expected,
         spec.location,
+        spec.services,
         spec.artifact_budget,
         spec.source_budget,
         Some(spec.docker),
@@ -165,10 +176,20 @@ pub fn rebuild_static_generation_archive(
     let ledger = scratch.path().join("ledger");
     fs::create_dir(&ledger)?;
     let store = RunStore::open(&ledger, true)?.with_artifact_byte_budget(spec.output_budget);
-    let rebuilt = store.run_archive_rebuild(&plan, expected, |into| {
+    let rebuilt = store.run_archive_rebuild(&plan, expected, selection.as_ref(), |into| {
         project.materialize_snapshot(&anchor, into).map(|_| ())
     })?;
-    if rebuilt.full_coverage
+    let expected_selection = selection
+        .as_ref()
+        .map(serde_json::to_value)
+        .transpose()
+        .map_err(io::Error::other)?;
+    let reported_selection = rebuilt
+        .impact
+        .as_ref()
+        .and_then(|scope| scope.get("archived_task_selection"));
+    if reported_selection != expected_selection.as_ref()
+        || rebuilt.full_coverage
         || rebuilt.id == archive.run
         || rebuilt.history != archive.snapshot
         || rebuilt.content != archive.content
@@ -205,6 +226,7 @@ pub fn rebuild_static_generation_archive(
         .evidence
         .services
         .into_iter()
+        .filter(|service| chosen.contains(&service.name))
         .map(|service| {
             let archived = expected.get(service.artifact.as_str()).ok_or_else(|| {
                 io::Error::other("archived release service lost its checked manifest")
@@ -234,6 +256,7 @@ pub fn rebuild_static_generation_archive(
         location,
         rebuilt,
         services,
+        selected_services: chosen.into_iter().collect(),
         matches,
         publication_eligible: false,
     })
@@ -245,6 +268,7 @@ pub fn plan_static_generation_rebuild(
     path: &Path,
     expected: ObjectId,
     location: Option<(&str, &RepoPath)>,
+    services: &[String],
     artifact_budget: Option<u64>,
     source_budget: ReleaseSourceBudget,
 ) -> io::Result<ArchiveRebuildPlan> {
@@ -252,21 +276,46 @@ pub fn plan_static_generation_rebuild(
         path,
         expected,
         location,
+        services,
         artifact_budget,
         source_budget,
         None,
     )?;
+    let task_set = checked.selection.as_ref().map(|impact| {
+        impact
+            .tasks
+            .iter()
+            .filter(|task| task.selected)
+            .map(|task| task.name.as_str())
+            .collect::<BTreeSet<_>>()
+    });
+    let execution_supported_on_platform = cfg!(unix)
+        || (!checked.plan.definition.uses_oci() && checked.plan.definition.isolated_jobs.is_none());
     let provider = if checked.plan.definition.uses_oci() {
         "pinned_oci"
     } else {
         "trusted_host"
     };
-    let prerequisites = checked
+    let mut tasks: BTreeMap<_, _> = checked
         .plan
         .definition
         .tasks
         .into_iter()
-        .map(|task| {
+        .map(|task| (task.name.clone(), task))
+        .collect();
+    let prerequisites = checked
+        .plan
+        .order
+        .iter()
+        .filter(|name| {
+            task_set
+                .as_ref()
+                .is_none_or(|set| set.contains(name.as_str()))
+        })
+        .map(|name| {
+            let task = tasks
+                .remove(name)
+                .ok_or_else(|| io::Error::other("archive plan lost a task"))?;
             let program = task
                 .argv
                 .into_iter()
@@ -275,6 +324,7 @@ pub fn plan_static_generation_rebuild(
             Ok(ArchiveTaskPrerequisite {
                 task: task.name,
                 program,
+                needs: task.needs,
                 image: task.image,
                 directory: task.directory,
             })
@@ -285,8 +335,92 @@ pub fn plan_static_generation_rebuild(
         location: checked.location,
         provider,
         prerequisites,
+        execution_supported_on_platform,
+        selected_services: checked.chosen.into_iter().collect(),
         publication_eligible: false,
     })
+}
+
+fn select_archived_services(
+    manifest: &Archive,
+    picks: &[String],
+) -> io::Result<(BTreeSet<String>, Option<crate::impact::Impact>)> {
+    use crate::impact::{Impact, ImpactTask};
+    let by_service: BTreeMap<_, _> = manifest
+        .evidence
+        .services
+        .iter()
+        .map(|row| (row.name.as_str(), row.task.as_str()))
+        .collect();
+    if picks.is_empty() {
+        return Ok((
+            by_service.keys().map(|key| (*key).to_owned()).collect(),
+            None,
+        ));
+    }
+    if manifest.pipeline.isolated_jobs.is_none() {
+        return invalid("selective archive rebuild requires isolated Pipeline task checkouts");
+    }
+    let selected: BTreeSet<_> = picks.iter().cloned().collect();
+    if selected.len() != picks.len() {
+        return invalid("archive rebuild repeats a selected service");
+    }
+    let by_name: BTreeMap<_, _> = manifest
+        .pipeline
+        .tasks
+        .iter()
+        .map(|task| (task.name.as_str(), task))
+        .collect();
+    let mut required = BTreeSet::new();
+    let mut next = picks
+        .iter()
+        .map(|name| {
+            by_service.get(name.as_str()).copied().ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("archived release does not contain service {name:?}"),
+                )
+            })
+        })
+        .collect::<io::Result<Vec<_>>>()?;
+    while let Some(name) = next.pop() {
+        if required.insert(name) {
+            let task = by_name
+                .get(name)
+                .ok_or_else(|| io::Error::other("archived task closure lost a dependency"))?;
+            next.extend(task.needs.iter().map(String::as_str));
+        }
+    }
+    let tasks = manifest
+        .pipeline
+        .order()?
+        .into_iter()
+        .map(|name| {
+            let selected = required.contains(name.as_str());
+            ImpactTask {
+                name,
+                selected,
+                reason: if selected {
+                    "selected_archived_service_dependency"
+                } else {
+                    "outside_selected_archive_services"
+                },
+                trigger: None,
+            }
+        })
+        .collect();
+    Ok((
+        selected,
+        Some(Impact {
+            baseline: None,
+            target: manifest.evidence.snapshot.clone(),
+            pipeline: manifest.evidence.pipeline.clone(),
+            full: false,
+            fallback: None,
+            changed_regions: Vec::new(),
+            tasks,
+        }),
+    ))
 }
 
 struct CheckedBuild {
@@ -297,12 +431,15 @@ struct CheckedBuild {
     manifest: Archive,
     archive: ReleaseArchiveReceipt,
     location: ArchivePipelineLocation,
+    chosen: BTreeSet<String>,
+    selection: Option<crate::impact::Impact>,
 }
 
 fn checked_build(
     path: &Path,
     expected: ObjectId,
     location: Option<(&str, &RepoPath)>,
+    services: &[String],
     artifact_budget: Option<u64>,
     source_budget: ReleaseSourceBudget,
     approved_docker: Option<bool>,
@@ -314,6 +451,7 @@ fn checked_build(
     if approved_docker.is_some_and(|docker| manifest.pipeline.uses_oci() != docker) {
         return invalid("the approved provider differs from the archived pipeline");
     }
+    let (chosen, selection) = select_archived_services(&manifest, services)?;
     if manifest.body_bank {
         bank::verify(&cap, &manifest.artifacts)?;
     } else {
@@ -326,7 +464,7 @@ fn checked_build(
     let archive = verify_archive_source(&cap, &manifest, archive, Some(&source), source_budget)?;
     let project = Project::open(&source)?;
     let anchor = SnapshotSelector::Id(archive.snapshot.parse().map_err(io::Error::other)?);
-    let (component, path, selection) = match location {
+    let (component, path, location_selection) = match location {
         Some((component, path)) => (component.to_owned(), path.clone(), "explicit"),
         None => {
             let config = manifest.evidence.config.parse().map_err(io::Error::other)?;
@@ -346,7 +484,7 @@ fn checked_build(
     let location = ArchivePipelineLocation {
         component,
         path: path.as_str().to_owned(),
-        selection,
+        selection: location_selection,
     };
     Ok(CheckedBuild {
         scratch,
@@ -356,6 +494,8 @@ fn checked_build(
         manifest,
         archive,
         location,
+        chosen,
+        selection,
     })
 }
 

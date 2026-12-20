@@ -174,11 +174,12 @@ impl RunStore {
         &self,
         plan: &PipelinePlan,
         archive: crate::object::ObjectId,
+        selected: Option<&Impact>,
         materialize: impl FnOnce(&Path) -> io::Result<()>,
     ) -> io::Result<RunReceipt> {
         self.run_tasks(
             plan,
-            RunScope::ArchiveRebuild(archive),
+            RunScope::ArchiveRebuild(archive, selected),
             None,
             None,
             None,
@@ -229,7 +230,9 @@ impl RunStore {
         materialize: impl FnOnce(&Path) -> io::Result<()>,
     ) -> io::Result<RunReceipt> {
         let impact = match scope {
-            RunScope::Focused(impact, _) => Some(impact),
+            RunScope::Focused(impact, _) | RunScope::ArchiveRebuild(_, Some(impact)) => {
+                Some(impact)
+            }
             _ => None,
         };
         let (id, run, lock) = self.begin_owned_execution(plan, scope, retry_of, watch)?;

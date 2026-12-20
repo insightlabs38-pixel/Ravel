@@ -14,7 +14,7 @@ j() { python3 -c 'import json,sys
 row=json.load(sys.stdin)
 for key in sys.argv[1].split("."): row=row[key]
 print(row)' "$1"; }
-for arm in equal varied; do
+for arm in equal varied selective; do
     mkdir "$d"/{engine,companion,project}
     mkdir -p "$d/engine/config/build"
     git -C "$engine" show "$engine_pin:Cargo.toml" >"$d/engine/Cargo.toml"
@@ -41,19 +41,38 @@ int main(void) {
     return 0;
 }
 C
-    variant='printf stable'
-    if [[ "$arm" == varied ]]; then variant='pwd'; fi
+    variant='printf stable > index.html'
+    policy=''
+    needs=''
+    gate=''
+    prefix=''
+    if [[ "$arm" == varied ]]; then variant='pwd > index.html'; fi
+    if [[ "$arm" == selective ]]; then
+        policy='isolated_jobs=2'
+        needs="needs=['prepare']"
+        prefix='test -s checked-input && '
+        gate="[[tasks]]
+name='prepare'
+argv=['/bin/sh','-ec','printf exact > checked-input']
+outputs=['checked-input']"
+        external="$d/recoverable-host-tool"
+        printf '#!/bin/sh\nprintf independent > index.html\n' >"$external"
+        chmod 700 "$external"
+        variant="$external"
+    fi
     cat >"$d/engine/config/build/exact.toml" <<TOML
 schema=1
 name='historical-build'
+$policy
+$gate
 [[tasks]]
 name='already-built'
-argv=['/bin/sh','-ec','test -s engine/Cargo.toml && cc -std=c11 -O2 -I companion engine/codec.c -o qoi-roundtrip && ./qoi-roundtrip > index.html']
+$needs
+argv=['/bin/sh','-ec','${prefix}test -s engine/Cargo.toml && cc -std=c11 -O2 -I companion engine/codec.c -o qoi-roundtrip && ./qoi-roundtrip > index.html']
 outputs=['index.html','qoi-roundtrip']
 [[tasks]]
 name='environment'
-needs=['already-built']
-argv=['/bin/sh','-ec','$variant > index.html']
+argv=['/bin/sh','-ec','$variant']
 outputs=['index.html']
 TOML
     cat >"$d/routes.toml" <<'TOML'
@@ -88,8 +107,17 @@ TOML
     generation=$(r project project rollout status local | j rollout.desired)
     archive=$(r project project rollout export-generation local --generation "$generation" --body-bank --into "$d/archive" | j release_archive.id)
     for repo in engine companion project; do mv "$d/$repo" "$d/$arm-$repo-offline"; done
-    "$bin" --json project rebuild-release-archive "$d/archive" --expect "$archive" --plan >"$d/plan.json"
-    "$bin" --json project rebuild-release-archive "$d/archive" --expect "$archive" --trusted-host >"$d/proof.json"
+    scope=()
+    if [[ "$arm" == selective ]]; then
+        mv "$external" "$external-offline"
+        "$bin" --json project rebuild-release-archive "$d/archive" --expect "$archive" --trusted-host >"$d/full.json"
+        jq -e '.archive_rebuild.matches == false and .archive_rebuild.rebuilt.state == "failed"' "$d/full.json" >/dev/null
+        scope=(--service codec)
+        if "$bin" --json project rebuild-release-archive "$d/archive" --expect "$archive" --plan --service missing >/dev/null 2>&1; then exit 1; fi
+        if "$bin" --json project rebuild-release-archive "$d/archive" --expect "$archive" --plan --service codec --service codec >/dev/null 2>&1; then exit 1; fi
+    fi
+    "$bin" --json project rebuild-release-archive "$d/archive" --expect "$archive" --plan "${scope[@]}" >"$d/plan.json"
+    "$bin" --json project rebuild-release-archive "$d/archive" --expect "$archive" --trusted-host "${scope[@]}" >"$d/proof.json"
     python3 - "$d/proof.json" "$arm" "$engine_pin" "$companion_pin" "$d/plan.json" <<'PY'
 import json, sys
 from pathlib import Path
@@ -100,30 +128,41 @@ assert plan["archive"] == report["archive"]
 assert plan["location"] == report["location"]
 assert plan["location"]["selection"] == "discovered_by_exact_config_blob"
 assert (plan["location"]["component"], plan["location"]["path"]) == (
-    ("engine", "config/build/exact.toml") if arm == "equal" else ("companion", "mirror-config.txt")
+    ("companion", "mirror-config.txt") if arm == "varied" else ("engine", "config/build/exact.toml")
 )
 assert plan["provider"] == "trusted_host" and not plan["publication_eligible"] and "rebuilt" not in plan
 services = {service["service"]: service["matches"] for service in report["services"]}
 assert report["rebuilt"]["state"] == "succeeded"
 assert not report["publication_eligible"] and not report["rebuilt"]["full_coverage"]
 assert report["rebuilt"]["id"] != report["archive"]["run"]
-assert services == {"codec": True, "environment": arm == "equal"}
-assert report["matches"] == (arm == "equal")
+if arm == "selective":
+    assert services == {"codec": True}
+    assert [task["task"] for task in plan["prerequisites"]] == ["prepare", "already-built"]
+    assert plan["prerequisites"][1]["needs"] == ["prepare"]
+    assert plan["selected_services"] == report["selected_services"] == ["codec"]
+    attempts = {task["task"]: task["state"] for task in report["rebuilt"]["attempts"]}
+    assert attempts == {"prepare": "succeeded", "already-built": "succeeded", "environment": "blocked"}
+    assert report["rebuilt"]["impact"]["archived_task_selection"]["full"] is False
+else:
+    assert services == {"codec": True, "environment": arm == "equal"}
+assert report["matches"] == (arm != "varied")
 details = {service["service"]: service["output_comparison"] for service in report["services"]}
 assert details["codec"] == {"differences": 0, "omitted": 0, "files": []}
-env = details["environment"]
-assert env["differences"] == (1 if arm == "varied" else 0) and env["omitted"] == 0
+env = details.get("environment")
+if arm != "selective":
+    assert env["differences"] == (1 if arm == "varied" else 0) and env["omitted"] == 0
 if arm == "varied":
     changed, = env["files"]
     assert (changed["path"], changed["change"]) == ("index.html", "content")
     assert changed["before"]["blob"] != changed["after"]["blob"]
     assert changed["before"]["mode"] == changed["after"]["mode"]
-else:
+elif arm == "equal":
     assert not env["files"]
 print(json.dumps({"arm": arm, "archive": report["archive"]["id"], "engine_commit": sys.argv[3],
                   "qoi_commit": sys.argv[4], "source_offline": True, "fresh_non_authoritative": True,
                   "archived_source_bytes": report["archive"]["source_bytes"],
                   "rebuilt_service_matches": services, "verified_config_location": plan["location"],
+                  "unneeded_executable_offline": arm == "selective",
                   "output_comparison": details}, sort_keys=True))
 PY
     mv "$d/archive" "$d/archive-$arm"

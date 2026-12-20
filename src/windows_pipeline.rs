@@ -184,9 +184,20 @@ impl RunStore {
         &self,
         plan: &PipelinePlan,
         archive: crate::object::ObjectId,
+        selected: Option<&crate::impact::Impact>,
         materialize: impl FnOnce(&Path) -> io::Result<()>,
     ) -> io::Result<RunReceipt> {
-        self.run_windows_scoped(plan, RunScope::ArchiveRebuild(archive), None, materialize)
+        if selected.is_some() {
+            return Err(bad(
+                "selective archive rebuild requires an isolated Unix provider",
+            ));
+        }
+        self.run_windows_scoped(
+            plan,
+            RunScope::ArchiveRebuild(archive, None),
+            None,
+            materialize,
+        )
     }
 
     fn run_windows_scoped(
