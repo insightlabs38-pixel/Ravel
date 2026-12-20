@@ -376,6 +376,9 @@ enum GitCommand {
         /// Preserve opaque Git commit signatures for exact same-format export.
         #[arg(long)]
         preserve_signed: bool,
+        /// Explicit common Git repository for an attached linked worktree.
+        #[arg(long)]
+        linked_common: Option<PathBuf>,
     },
     /// Inspect selected local Git history without creating a native repository.
     Inspect {
@@ -1529,8 +1532,18 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
             branch,
             checkout,
             preserve_signed,
+            linked_common,
         } => {
-            let report = if *preserve_signed {
+            let report = if let Some(common) = linked_common {
+                git_exchange::import_linked_worktree(
+                    source,
+                    common,
+                    into,
+                    branch.as_ref(),
+                    *checkout,
+                    *preserve_signed,
+                )?
+            } else if *preserve_signed {
                 git_exchange::import_preserving_signatures(
                     source,
                     into,

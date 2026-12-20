@@ -280,3 +280,25 @@ The 290-Commit ripgrep fixture retained its real
 exact bytes/modes or link target for all 63 leaf entries; the original
 default export still refused this tip. [Receipt](../../research/exchange/LINKED_EXPORT_RIPGREP.json)
 and [reproducer](../../../scripts/linked-export-holdout.py).
+
+### Attached linked Git branches
+
+`ravel git import LINKED_WORKTREE --linked-common PRIMARY_REPOSITORY
+--into NEW_REPOSITORY` imports the exact attached branch and its ancestry
+from the explicitly approved common Git store. With `--branch`, the
+attached branch must match that expectation. Other branches and tags are
+not implicitly imported. A fresh destination is only published after the
+common refs and the linked control relationship have been rechecked.
+Local dirty files, the Git index, advisory worktree configuration and
+concurrent Git working directories are not imported or changed. Add
+`--checkout` for a regular supported native working tree. This option does
+not change the read/write Git bridge, which still requires its independent
+ordinary/bare profiles. Detached linked worktrees can instead import an
+explicit branch from the common repository without linking.
+The checks follow Git's [repository layout](https://git-scm.com/docs/gitrepository-layout).
+
+The real SHA-256 Ravel and SHA-1 ripgrep fixtures imported 355 and 290
+commits respectively. Both common directories were then taken offline;
+independent Git checked the reverse exports, including their exact branch
+tips and full fsck. [Receipts](../../research/exchange/GIT_LINKED_HOLDOUT.jsonl)
+and [reproducer](../../../scripts/linked-git-import-holdout.sh).

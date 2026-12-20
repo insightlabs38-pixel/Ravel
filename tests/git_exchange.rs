@@ -1641,3 +1641,89 @@ fn git_links_export_only_into_a_fresh_fully_contained_tree() {
         b"independent fixture stays still"
     );
 }
+
+#[test]
+fn linked_git_import_pins_one_attached_branch_from_the_approved_common_repository() {
+    if !external_git() {
+        eprintln!("Git executable unavailable: linked checkout integration was not exercised.");
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let root = source(home, "source");
+    git(&root, &["update-index", "--chmod=-x", "nested/core"]);
+    git(&root, &["commit", "-m", "ordinary portable mode"]);
+    let linked = home.join("linked");
+    git(
+        &root,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "parallel",
+            linked.to_str().unwrap(),
+        ],
+    );
+    fs::write(linked.join("independent"), b"exact linked branch").unwrap();
+    git(&linked, &["add", "independent"]);
+    git(&linked, &["commit", "-m", "linked history"]);
+    let tip = git(&linked, &["rev-parse", "HEAD"]);
+    fs::write(linked.join("independent"), b"dirty working file").unwrap();
+    let other = source(home, "other");
+    let rejected = home.join("refused");
+    for extra in [
+        vec!["--linked-common", other.to_str().unwrap()],
+        vec![
+            "--linked-common",
+            root.to_str().unwrap(),
+            "--branch",
+            "main",
+        ],
+        vec![],
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_ravel"))
+            .args(["git", "import"])
+            .arg(&linked)
+            .arg("--into")
+            .arg(&rejected)
+            .args(extra)
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(!rejected.exists());
+    }
+    let native = home.join("imported-linked-branch");
+    let imported = cli(
+        home,
+        &[
+            "git",
+            "import",
+            linked.to_str().unwrap(),
+            "--linked-common",
+            root.to_str().unwrap(),
+            "--into",
+            native.to_str().unwrap(),
+            "--checkout",
+        ],
+    );
+    assert_eq!(imported["import"]["head"], "parallel");
+    assert_eq!(imported["import"]["branches"], 1);
+    assert_eq!(
+        fs::read(native.join("independent")).unwrap(),
+        b"exact linked branch"
+    );
+    let checked = cli(&native, &["verify", "--deep"]);
+    assert_eq!(checked["verification"]["branches"], 1);
+    assert!(cli(&native, &["git", "map", &tip])["native"].is_string());
+    let export = home.join("returned-git");
+    cli(
+        &native,
+        &["git", "export", "--into", export.to_str().unwrap()],
+    );
+    assert_eq!(git(&export, &["rev-parse", "refs/heads/parallel"]), tip);
+    assert_eq!(git(&linked, &["rev-parse", "HEAD"]), tip);
+    assert_eq!(
+        fs::read(linked.join("independent")).unwrap(),
+        b"dirty working file"
+    );
+}

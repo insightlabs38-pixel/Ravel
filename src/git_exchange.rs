@@ -234,6 +234,9 @@ pub fn import_preserving_signatures(
     }
 }
 
+mod linked;
+pub use linked::import_linked_worktree;
+
 fn select_refs(
     mut refs: SourceRefs,
     selected: Option<&BranchName>,
@@ -271,12 +274,44 @@ fn import_selection_with(
     checkout: bool,
     before_ready: impl FnOnce(),
 ) -> io::Result<(GitImport, SourceRefs)> {
-    let mut source = open_local(source)?;
+    import_preopened(
+        open_local(source)?,
+        into,
+        selected,
+        ImportSettings {
+            limits,
+            checkout,
+            precreated: checkout,
+        },
+        || Ok(()),
+        before_ready,
+    )
+}
+
+struct ImportSettings {
+    limits: ImportLimits,
+    checkout: bool,
+    precreated: bool,
+}
+
+fn import_preopened(
+    mut source: gix::Repository,
+    into: &Path,
+    selected: Option<&BranchName>,
+    settings: ImportSettings,
+    verify_context: impl FnOnce() -> io::Result<()>,
+    before_ready: impl FnOnce(),
+) -> io::Result<(GitImport, SourceRefs)> {
+    let ImportSettings {
+        limits,
+        checkout,
+        precreated,
+    } = settings;
     source.object_cache_size(8 << 20);
     let (refs, excluded) = read_selected_source_refs(&source, selected)?;
     // Git translation may leave isolated verified objects on failure, but
     // the destination itself never becomes ready before its exact ref set.
-    if !checkout {
+    if !precreated {
         fs::create_dir(into)?;
     }
     let mut mapped_objects = 0;
@@ -322,6 +357,7 @@ fn import_selection_with(
             local.materialize_pending_import(head)?;
         }
         mapped_objects = map.len();
+        verify_context()?;
         before_ready();
         Ok(())
     })?;
