@@ -750,12 +750,20 @@ impl SharedPool {
             .map_or(0, |r| r.retained_grouped_only_observed);
         let (packed, retained_packed_only_observed) = match pack_directory {
             Some(directory) => {
-                let (physical, logical) = crate::pack_catalog::inventory(
-                    &directory,
-                    &self.root.join("packs"),
-                    deep,
-                    &retained,
-                )?;
+                let (physical, logical) = if self.is_maintenance_owner() {
+                    crate::pack_catalog::inventory_guarded(
+                        &directory,
+                        &self.root.join("packs"),
+                        &retained,
+                    )?
+                } else {
+                    crate::pack_catalog::inventory(
+                        &directory,
+                        &self.root.join("packs"),
+                        deep,
+                        &retained,
+                    )?
+                };
                 (Some(physical), logical)
             }
             None => (None, 0),

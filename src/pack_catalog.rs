@@ -1007,6 +1007,25 @@ pub struct PackedInventory {
     pub relocated_blobs: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub packed_route_roles: Option<PackedRouteRoles>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub inactive_pack_routes: Option<InactivePackRoutes>,
+}
+
+/// Registered packs with no effective route during a deep guarded scan.
+/// Legacy locators can still name these files. This is not an apply list.
+#[derive(Debug, Default, Serialize)]
+pub struct InactivePackRoutes {
+    pub whole_packs: usize,
+    pub file_bytes: u64,
+    pub legacy_locators: usize,
+    pub largest: Vec<InactivePack>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct InactivePack {
+    pub id: String,
+    pub file_bytes: u64,
+    pub legacy_locators: usize,
 }
 
 /// Physical stat observations outside the captured catalog, not pack validity
@@ -1125,7 +1144,15 @@ pub(crate) fn inventory(
     deep: bool,
     retained_but_not_loose: &std::collections::HashSet<ObjectId>,
 ) -> io::Result<(PackedInventory, usize)> {
-    inventory_with(directory, root, deep, retained_but_not_loose, || {})
+    inventory_with(directory, root, deep, retained_but_not_loose, false, || {})
+}
+
+pub(crate) fn inventory_guarded(
+    directory: &cap_std::fs::Dir,
+    root: &Path,
+    retained_but_not_loose: &std::collections::HashSet<ObjectId>,
+) -> io::Result<(PackedInventory, usize)> {
+    inventory_with(directory, root, true, retained_but_not_loose, true, || {})
 }
 
 #[derive(Clone, Copy)]
@@ -1236,6 +1263,7 @@ fn inventory_with(
     root: &Path,
     deep: bool,
     retained_but_not_loose: &std::collections::HashSet<ObjectId>,
+    whole_route_census: bool,
     after_snapshot: impl FnOnce(),
 ) -> io::Result<(PackedInventory, usize)> {
     use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt};
@@ -1250,6 +1278,9 @@ fn inventory_with(
     let record_count: usize = snapshot.packs.iter().map(|pack| pack.count).sum();
     if record_count != snapshot.locators.len() || !snapshot.routes.is_empty() {
         totals.packed_route_roles = Some(PackedRouteRoles::default());
+    }
+    if whole_route_census {
+        totals.inactive_pack_routes = Some(InactivePackRoutes::default());
     }
     let mut registered = BTreeSet::new();
     let mut options = OpenOptions::new();
@@ -1276,6 +1307,8 @@ fn inventory_with(
         if deep {
             pack.verify_catalog_identity(id)?;
         }
+        let mut active_records = 0;
+        let mut legacy_records = 0;
         for (object, span) in pack.indexed_spans() {
             let Some((owner, seen)) = snapshot.locators.get_mut(&object) else {
                 return invalid("packed locator omits an indexed Blob");
@@ -1295,9 +1328,27 @@ fn inventory_with(
             } else {
                 legacy
             };
+            if whole_route_census {
+                active_records += usize::from(active);
+                legacy_records += usize::from(legacy);
+            }
             if let Some(roles) = &mut totals.packed_route_roles {
                 roles.add(legacy, active, span)?;
             }
+        }
+        if let Some(census) = totals
+            .inactive_pack_routes
+            .as_mut()
+            .filter(|_| active_records == 0)
+        {
+            census.whole_packs += 1;
+            census.file_bytes = add_bytes(census.file_bytes, bytes)?;
+            census.legacy_locators += legacy_records;
+            census.largest.push(InactivePack {
+                id: id.to_string(),
+                file_bytes: bytes,
+                legacy_locators: legacy_records,
+            });
         }
         add_blocks(&mut totals, &meta);
         totals.committed_files += 1;
@@ -1312,6 +1363,14 @@ fn inventory_with(
         return invalid("active packed route disagrees with target pack contents");
     }
     totals.relocated_blobs = snapshot.routes.len();
+    if let Some(census) = &mut totals.inactive_pack_routes {
+        census.largest.sort_unstable_by(|a, b| {
+            b.file_bytes
+                .cmp(&a.file_bytes)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        census.largest.truncate(16);
+    }
 
     for (n, entry) in directory.entries()?.enumerate() {
         if n >= INVENTORY_FILE_LIMIT * 2 {
@@ -1436,14 +1495,15 @@ mod survey_tests {
             cap_std::fs::Dir::open_ambient_dir(&path, cap_std::ambient_authority()).unwrap();
         let retained = [first, second].into_iter().collect();
         let mut late = None;
-        let (at_snapshot, count) = inventory_with(&directory, &path, true, &retained, || {
-            // Still in the scan call, but no SQLite read transaction may
-            // block this distinct writer from committing its new generation.
-            let admitted = pool.attach_blob_pack(&new).unwrap();
-            assert_eq!(admitted.newly_registered, 1);
-            late = Some(admitted);
-        })
-        .unwrap();
+        let (at_snapshot, count) =
+            inventory_with(&directory, &path, true, &retained, false, || {
+                // Still in the scan call, but no SQLite read transaction may
+                // block this distinct writer from committing its new generation.
+                let admitted = pool.attach_blob_pack(&new).unwrap();
+                assert_eq!(admitted.newly_registered, 1);
+                late = Some(admitted);
+            })
+            .unwrap();
         assert_eq!(at_snapshot.committed_files, 1);
         assert_eq!(at_snapshot.distinct_blobs, 1);
         assert_eq!(at_snapshot.unregistered_entries, 1);

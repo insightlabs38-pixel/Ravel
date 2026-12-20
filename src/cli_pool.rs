@@ -21,7 +21,7 @@ pub(super) enum PoolCommand {
         #[arg(long)]
         expect: uuid::Uuid,
     },
-    /// Deep guarded inventory of exact roots and loose storage; deletes nothing.
+    /// Deep guarded inventory of exact roots, loose objects, and pack routes; deletes nothing.
     MaintenancePlan {
         path: PathBuf,
         #[arg(long)]
@@ -145,6 +145,17 @@ pub(super) fn run(cli: &crate::Cli, command: &PoolCommand) -> io::Result<()> {
                 writeln!(
                     out,
                     "Loose bytes outside the exact retained roots: {bytes}."
+                )?;
+            }
+            if let Some(census) = plan
+                .packed
+                .as_ref()
+                .and_then(|packs| packs.physical.inactive_pack_routes.as_ref())
+            {
+                writeln!(
+                    out,
+                    "Packs with no active routes: {} ({} bytes, {} legacy locators).",
+                    census.whole_packs, census.file_bytes, census.legacy_locators
                 )?;
             }
             writeln!(

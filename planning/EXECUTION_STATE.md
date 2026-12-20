@@ -8,6 +8,15 @@ The owner controls the video merge, public releases and submission.
 H12 and H33 supplement v2.2. Work from evidence, not prompt labels.
 
 ## Qualified checkpoints
+- **SQLite replacement on Linux** `4c44c0d`: 753 passed, no failures,
+  94 dedicated ignores; 1 MiB CLI, protected Project, exact thin restore,
+  last-healthy recovery, and offline historical preview. The executable
+  reports SQLite 3.51.3. An ordinary upgrade of copied 3.48.0 state
+  preserved both saved Run receipts and verified a new successor.
+  [Upgrade evidence](qualification/SQLITE_WAL_ENGINE.md).
+- **Local transfer holdouts:** exact paired receipt parity over real
+  ripgrep (SHA-1) and Ravel (SHA-256) Git histories, with verified
+  destination closures. [Reproducer and data](research/exchange/LOCAL_TRANSFER_REAL_FRONTIERS.md).
 - **Duet integration on Linux** `1a4e82c`: 744 passed, no failures, 94
   dedicated ignores; 1 MiB CLI, protected Project, coherent rollout and
   exact thin restore. The separate 520 MiB artifact lane and 24 runner

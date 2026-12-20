@@ -305,3 +305,123 @@ fn fenced_multi_member_capture_excludes_only_unpublished_unpinned_content() {
     reopened.pool().verify_blob(staged).unwrap();
     reopened.pool().verify_blob(orphan).unwrap();
 }
+
+#[test]
+fn guarded_pack_census_distinguishes_no_active_route_from_remaining_legacy_locators() {
+    use ravel::{blob_pack::BlobPack, object::blob_id};
+    let temp = tempfile::tempdir().unwrap();
+    let at = temp.path();
+    let bank = at.join("bank");
+    let work = at.join("member");
+    fs::create_dir(&work).unwrap();
+    let pool = SharedPool::initialize_guarded(&bank).unwrap();
+    let id = pool.id();
+    let repo = Repository::initialize_shared(&work, &pool).unwrap();
+    let mut ids = Vec::new();
+    let mut packs = Vec::new();
+    for (name, body) in [("a", &b"payload A"[..]), ("b", &b"payload B"[..])] {
+        fs::write(work.join(name), body).unwrap();
+        repo.stage_files(vec![name.parse().unwrap()]).unwrap();
+        let object = blob_id(body);
+        let donor = at.join(format!("{name}.pack"));
+        BlobPack::write(repo.pool(), vec![object], &donor).unwrap();
+        let pack = repo.pool().attach_blob_pack(&donor).unwrap().pack;
+        let physical = bank.join("packs").join(format!("{pack}.pack"));
+        packs.push((pack, fs::metadata(&physical).unwrap().len()));
+        ids.push(object);
+    }
+    let branch = "main".parse().unwrap();
+    repo.commit_staged(
+        &branch,
+        Identity {
+            name: b"A".to_vec(),
+            email: b"a@example.test".to_vec(),
+            seconds: 1,
+            offset_minutes: 0,
+        },
+        b"two retained payloads".to_vec(),
+    )
+    .unwrap();
+    let repack = Command::new(env!("CARGO_BIN_EXE_ravel"))
+        .current_dir(&work)
+        .args([
+            "--json",
+            "pack",
+            "repack",
+            "--from",
+            &packs[0].0,
+            "--from",
+            &packs[1].0,
+        ])
+        .output()
+        .unwrap();
+    assert!(repack.status.success(), "{repack:?}");
+    let data: serde_json::Value = serde_json::from_slice(&repack.stdout).unwrap();
+    let selected = data["repacking"]["target"].as_str().unwrap().to_owned();
+    let before = pool.audit_frozen_roots(true).unwrap();
+    assert!(
+        before
+            .packed
+            .unwrap()
+            .physical
+            .inactive_pack_routes
+            .is_none()
+    );
+    let expected = before
+        .frozen_root_capture
+        .unwrap()
+        .root_set
+        .parse()
+        .unwrap();
+    drop(repo);
+    drop(pool);
+    let inventory = SharedPool::audit_guarded(&bank, id, expected, 0)
+        .unwrap()
+        .packed
+        .unwrap()
+        .physical;
+    assert_eq!(inventory.committed_files, 3);
+    let inactive = inventory.inactive_pack_routes.unwrap();
+    assert_eq!(inactive.whole_packs, 2);
+    assert_eq!(
+        inactive.file_bytes,
+        packs.iter().map(|pack| pack.1).sum::<u64>()
+    );
+    assert_eq!(inactive.legacy_locators, 2);
+    for (pack, _) in packs {
+        assert!(
+            inactive
+                .largest
+                .iter()
+                .any(|candidate| candidate.id == pack && candidate.legacy_locators == 1)
+        );
+        assert!(bank.join("packs").join(format!("{pack}.pack")).is_file());
+    }
+    assert!(
+        !inactive
+            .largest
+            .iter()
+            .any(|candidate| candidate.id == selected)
+    );
+    let human = Command::new(env!("CARGO_BIN_EXE_ravel"))
+        .current_dir(&work)
+        .args(["pool", "maintenance-plan"])
+        .arg(&bank)
+        .args([
+            "--expect-pool",
+            &id.to_string(),
+            "--expect-root-set",
+            &expected.to_string(),
+        ])
+        .output()
+        .unwrap();
+    assert!(human.status.success(), "{human:?}");
+    let human = String::from_utf8(human.stdout).unwrap();
+    assert!(human.contains("Packs with no active routes: 2"));
+    assert!(human.contains("2 legacy locators"));
+    assert!(human.contains("No files removed"));
+    let repo = Repository::open(&work).unwrap();
+    for object in ids {
+        repo.pool().verify_blob(object).unwrap();
+    }
+}
