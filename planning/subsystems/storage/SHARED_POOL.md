@@ -158,3 +158,42 @@ the original observation. This is the same pool moved offline, not proof
 that a replacement physical pool is complete.
 [Rehearsal receipt](../../research/storage/FROZEN_ROOT_SET_REBIND.json).
 Run `python3 scripts/frozen-root-receipt-rebind.py RAVEL RAVEL_GIT EXT4_SCRATCH`.
+
+## Retained pool checkpoint and offline recovery
+
+```sh
+ravel --json pool audit OLD_POOL --deep --freeze-roots
+ravel pool checkpoint OLD_POOL --expect-root-set ROOT_SET --into IMAGE
+ravel pool verify-checkpoint IMAGE
+# Stop every user of OLD_POOL and move it to a separately retained location.
+ravel pool recover-checkpoint IMAGE --expect-checkpoint CHECKPOINT --into NEW_POOL
+ravel --at MEMBER pool rebind NEW_POOL --expect POOL_UUID
+```
+
+The checkpoint copies one exact captured retained closure for at most 16
+enrolled repositories. It checks the root set again before publication.
+The image is not a live pool and cannot be bound to a repository. Use
+`--packed` for compact immutable checkpoint data; recovery still creates
+an ordinary loose pool for independently checked member rebinding.
+
+Recovery requires the old bound path to be absent and refuses to recreate
+it. This makes each repository's exact rebind check mandatory. In particular
+a post-checkpoint staged object or ref may make rebinding fail. Keep the old
+generation and repository metadata, and do not switch an active pool. The
+checkpoint does not archive working files or repository databases and does
+not claim those later changes can be reconstructed. No command here deletes
+an original object or changes a binding implicitly.
+
+Git likewise distinguishes reachability from safe concurrent reclamation.
+Ravel uses a fresh offline generation here, not an in-place age-based prune.
+[Git maintenance boundaries](https://git-scm.com/docs/git-gc).
+
+On the matched Ravel (355 commits) and ripgrep (290 commits) fixture, both
+layouts preserved 6,236 exact objects (53,384,858 logical bytes), including
+the staged file and excluding one intentionally unretained 8 MiB body.
+The separate image occupied 70,205,440 bytes loose or 18,747,392 bytes packed
+on tmpfs. Packed build and recovery took longer in this observation, so it
+is opt-in. The recovered live pool stayed loose, a newer local root blocked
+rebind, and the original generation remained intact.
+[Exact records](../../research/storage/RETAINED_POOL_CHECKPOINT_HOLDOUT.json)
+and [reproducer](../../../scripts/retained-pool-checkpoint-holdout.py).

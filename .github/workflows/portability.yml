@@ -70,6 +70,8 @@ on:
       - 'src/verify.rs'
       - 'tests/live_pack.rs'
       - 'src/shared_pool.rs'
+      - 'src/shared_pool/**'
+      - 'src/cli_pool.rs'
       - 'tests/shared_pool.rs'
       - 'tests/pool_root_set.rs'
       - 'src/cli_pool.rs'

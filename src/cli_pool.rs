@@ -18,6 +18,27 @@ pub(super) enum PoolCommand {
         #[arg(long)]
         expect: uuid::Uuid,
     },
+    /// Build a separate recovery image containing the exact enrolled root closure.
+    Checkpoint {
+        path: PathBuf,
+        #[arg(long)]
+        into: PathBuf,
+        #[arg(long)]
+        expect_root_set: ravel::object::ObjectId,
+        /// Use immutable packs in the checkpoint (recovery still creates a loose pool).
+        #[arg(long)]
+        packed: bool,
+    },
+    /// Deeply verify an independent retained pool checkpoint.
+    VerifyCheckpoint { path: PathBuf },
+    /// Recover an offline pool checkpoint into a fresh alternative directory.
+    RecoverCheckpoint {
+        path: PathBuf,
+        #[arg(long)]
+        into: PathBuf,
+        #[arg(long)]
+        expect_checkpoint: ravel::object::ObjectId,
+    },
     /// Inspect physical storage and observed roots, without reclaiming objects.
     Audit {
         path: PathBuf,
@@ -35,6 +56,49 @@ pub(super) enum PoolCommand {
     },
 }
 pub(super) fn run(cli: &crate::Cli, command: &PoolCommand) -> io::Result<()> {
+    let checkpoint = match command {
+        PoolCommand::Checkpoint {
+            path,
+            into,
+            expect_root_set,
+            packed,
+        } => {
+            let pool = SharedPool::open(path)?;
+            Some(if *packed {
+                pool.checkpoint_retained_packed(into, *expect_root_set)?
+            } else {
+                pool.checkpoint_retained(into, *expect_root_set)?
+            })
+        }
+        PoolCommand::VerifyCheckpoint { path } => {
+            Some(SharedPool::verify_retained_checkpoint(path)?)
+        }
+        PoolCommand::RecoverCheckpoint {
+            path,
+            into,
+            expect_checkpoint,
+        } => Some(SharedPool::recover_retained_checkpoint(
+            path,
+            into,
+            *expect_checkpoint,
+        )?),
+        _ => None,
+    };
+    if let Some(checkpoint) = checkpoint {
+        let mut out = io::stdout().lock();
+        return if cli.json {
+            writeln!(out, "{}", json!({"schema":1,"checkpoint":checkpoint}))
+        } else {
+            writeln!(
+                out,
+                "Verified checkpoint {}: {} retained objects across {} repositories ({} bytes).",
+                checkpoint.checkpoint,
+                checkpoint.objects,
+                checkpoint.repositories,
+                checkpoint.payload_bytes
+            )
+        };
+    }
     if let PoolCommand::Rebind { path, expect } = command {
         let from = cli.at.as_deref().unwrap_or_else(|| Path::new("."));
         let result = Repository::rebind_shared_pool(from, path, *expect)?;
@@ -191,7 +255,11 @@ pub(super) fn run(cli: &crate::Cli, command: &PoolCommand) -> io::Result<()> {
     let pool = match command {
         PoolCommand::Init { path } => SharedPool::initialize(path)?,
         PoolCommand::Status { path } => SharedPool::open(path)?,
-        PoolCommand::Audit { .. } | PoolCommand::Rebind { .. } => unreachable!(),
+        PoolCommand::Audit { .. }
+        | PoolCommand::Rebind { .. }
+        | PoolCommand::Checkpoint { .. }
+        | PoolCommand::VerifyCheckpoint { .. }
+        | PoolCommand::RecoverCheckpoint { .. } => unreachable!(),
     };
     let members = pool.members()?;
     let mut out = io::stdout().lock();

@@ -27,6 +27,8 @@ use std::{
 use uuid::Uuid;
 
 pub use crate::pack_catalog::PackedInventory;
+mod checkpoint;
+pub use checkpoint::PoolCheckpoint;
 
 const READY: &[u8] = b"RAVEL-SHARED-POOL 1\n";
 const BINDING: &str = "POOL_BINDING";
@@ -36,7 +38,8 @@ pub struct SharedPool {
     id: Uuid,
 }
 
-#[derive(Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct PoolMember {
     pub repository: Uuid,
     pub root: PathBuf,
@@ -115,8 +118,11 @@ pub(crate) struct Binding {
 impl SharedPool {
     pub fn initialize(into: &Path) -> io::Result<Self> {
         fs::create_dir(into)?;
+        Self::initialize_at(into, Uuid::new_v4())
+    }
+
+    fn initialize_at(into: &Path, id: Uuid) -> io::Result<Self> {
         let root = fs::canonicalize(into)?;
-        let id = Uuid::new_v4();
         publish_new(&root.join("ID"), id.to_string().as_bytes())?;
         LoosePool::open(&root)?;
         let mut c = database(&root, true)?;
@@ -618,22 +624,7 @@ impl SharedPool {
         let writer_reservation_us = started.elapsed().as_micros().try_into().unwrap_or(u64::MAX);
         let mut roots: Vec<_> = roots.into_iter().collect();
         roots.sort_unstable_by_key(|(kind, id)| (*kind as u8, *id));
-        // Membership and typed roots have already been sorted. Hash after
-        // releasing writer reservations; no path, time, or payload enters this receipt.
-        let mut scope = blake3::Hasher::new();
-        scope.update(b"RAVEL\0SHARED-POOL-OBSERVED-ROOT-SET\0");
-        scope.update(&1u16.to_le_bytes());
-        scope.update(self.id.as_bytes());
-        scope.update(&(members.len() as u64).to_le_bytes());
-        for member in &members {
-            scope.update(member.repository.as_bytes());
-        }
-        scope.update(&(roots.len() as u64).to_le_bytes());
-        for (kind, id) in &roots {
-            scope.update(&[*kind as u8]);
-            scope.update(&id.0);
-        }
-        let root_set = ObjectId(*scope.finalize().as_bytes());
+        let root_set = observed_root_identity(self.id, &members, &roots);
         let receipt = FrozenRootCapture {
             typed_roots: roots.len(),
             root_set: root_set.to_string(),
@@ -754,6 +745,26 @@ impl SharedPool {
         }
         Ok(())
     }
+}
+fn observed_root_identity(
+    pool: Uuid,
+    members: &[PoolMember],
+    roots: &[(Kind, ObjectId)],
+) -> ObjectId {
+    let mut scope = blake3::Hasher::new();
+    scope.update(b"RAVEL\0SHARED-POOL-OBSERVED-ROOT-SET\0");
+    scope.update(&1u16.to_le_bytes());
+    scope.update(pool.as_bytes());
+    scope.update(&(members.len() as u64).to_le_bytes());
+    for member in members {
+        scope.update(member.repository.as_bytes());
+    }
+    scope.update(&(roots.len() as u64).to_le_bytes());
+    for (kind, id) in roots {
+        scope.update(&[*kind as u8]);
+        scope.update(&id.0);
+    }
+    ObjectId(*scope.finalize().as_bytes())
 }
 fn root_lock_error(error: rusqlite::Error) -> io::Error {
     if let rusqlite::Error::SqliteFailure(detail, _) = &error {

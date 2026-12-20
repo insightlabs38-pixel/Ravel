@@ -1,0 +1,73 @@
+{
+  "loose": {
+    "checkpoint": {
+      "checkpoint": "d2067120e82c65e34a32f2fb5facc9336ee20cebcbd4ffff5f72a66418aa2e4d",
+      "objects": 6236,
+      "packed": false,
+      "payload_bytes": 53384858,
+      "pool": "0509d90f-f851-4183-b2e9-1ff348642458",
+      "repositories": 2,
+      "root_set": "7305aa444bc7a22939cb0498db5275f4674bec2ed4f7e00f64eb37418eac5efc",
+      "roots": 3
+    },
+    "checkpoint_ms": 919,
+    "filesystem": "tmpfs",
+    "newer_root_refused_rebind": true,
+    "original_generation_kept": true,
+    "recover_ms": 906,
+    "recovered_pool_allocated": 70225920,
+    "separate_image_allocated": 70205440,
+    "source_allocated_before_newer_edit": 78618624,
+    "sources": {
+      "engine": {
+        "commits": 355,
+        "git": "71018a3e02d402313719e7084872696acadbfc46275ba58c91722aa4f68102f9",
+        "native": "29ec3a7c2d48acd96f48a64fed9796c22d0cb62940fb329b3524f8c6090d3cf7",
+        "objects": 4807
+      },
+      "search": {
+        "commits": 290,
+        "git": "4ee6dbe422f05025a26388a8a863ba4b99e43bb7",
+        "native": "01469730ec6af4fc2333ae664dd7ad135043fc6a199084dcc3e8a1f4cf1522d4",
+        "objects": 1428
+      }
+    },
+    "unseen_objects_while_frozen": 1
+  },
+  "packed": {
+    "checkpoint": {
+      "checkpoint": "efe08b9e8d232c9040288a470b6025ffa2c51628f6b47a7db29c66dbb371b976",
+      "grouped_metadata_records": 3258,
+      "objects": 6236,
+      "packed": true,
+      "payload_bytes": 53384858,
+      "pool": "5844d4d2-7c75-40ee-9076-55d47eec22f7",
+      "repositories": 2,
+      "root_set": "cd5384706d3ab196ae23d73465e3733abcf6ba4dd40d23901b126578d65b7886",
+      "roots": 3
+    },
+    "checkpoint_ms": 2634,
+    "filesystem": "tmpfs",
+    "newer_root_refused_rebind": true,
+    "original_generation_kept": true,
+    "recover_ms": 2047,
+    "recovered_pool_allocated": 70225920,
+    "separate_image_allocated": 18747392,
+    "source_allocated_before_newer_edit": 78618624,
+    "sources": {
+      "engine": {
+        "commits": 355,
+        "git": "71018a3e02d402313719e7084872696acadbfc46275ba58c91722aa4f68102f9",
+        "native": "29ec3a7c2d48acd96f48a64fed9796c22d0cb62940fb329b3524f8c6090d3cf7",
+        "objects": 4807
+      },
+      "search": {
+        "commits": 290,
+        "git": "4ee6dbe422f05025a26388a8a863ba4b99e43bb7",
+        "native": "01469730ec6af4fc2333ae664dd7ad135043fc6a199084dcc3e8a1f4cf1522d4",
+        "objects": 1428
+      }
+    },
+    "unseen_objects_while_frozen": 1
+  }
+}
