@@ -304,6 +304,21 @@ pub(super) enum RolloutCommand {
         #[arg(long)]
         requests: Option<usize>,
     },
+    /// Run a followed static rollout and its exact trusted CI watch together.
+    #[cfg(unix)]
+    Supervise {
+        name: String,
+        path: ravel::path::RepoPath,
+        #[arg(long)]
+        component: String,
+        #[arg(long, conflicts_with = "docker", required_unless_present = "docker")]
+        trusted_host: bool,
+        #[arg(long)]
+        docker: bool,
+        /// Stop after this many HTTP requests and drain the current Run.
+        #[arg(long)]
+        requests: Option<usize>,
+    },
     /// Run all backends together behind one loopback listener.
     #[cfg(all(feature = "backend", unix))]
     ServeBackend {
@@ -808,6 +823,41 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
             RolloutCommand::Rollback { name, expect, to } => {
                 let generation = project.rollout_rollback(name, *expect, *to)?;
                 print_generation(cli, &mut out, &generation)
+            }
+            #[cfg(unix)]
+            RolloutCommand::Supervise {
+                name,
+                path,
+                component,
+                trusted_host: _,
+                docker,
+                requests,
+            } => {
+                drop(out);
+                project.supervise_static_project(
+                    ravel::project_session::StaticProjectSession {
+                        rollout:name,pipeline_path:path.clone(),component:component.clone(),
+                        docker:*docker,requests:*requests,
+                    }, |event| {
+                        let mut out=io::stdout().lock();
+                        if cli.json {
+                            writeln!(out,"{}",json!({"schema":1,"session":event}))?;
+                        } else {
+                            use ravel::project_session::SessionEvent;
+                            use ravel::project_watch::WatchEvent;
+                            match event {
+                                SessionEvent::Watch {event} => match *event {
+                                    WatchEvent::Observed{receipt,..} => writeln!(out,"Run {}: {}",receipt.id,receipt.state)?,
+                                    WatchEvent::Recovered{receipt} => writeln!(out,"Recovered Run {}.",receipt.id)?,
+                                    WatchEvent::Blocked{snapshot,reason} => writeln!(out,"Blocked Snapshot {snapshot}: {reason}")?,
+                                    WatchEvent::Waiting => writeln!(out,"Waiting for the followed Project ref.")?,
+                                },
+                                SessionEvent::WatchStopped {reason} => writeln!(out,"CI watch stopped: {reason}. Static serving has not been changed.")?,
+                            }
+                        }
+                        out.flush()
+                    },
+                )
             }
             RolloutCommand::Serve { name, requests } => {
                 drop(out);

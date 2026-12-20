@@ -189,6 +189,17 @@ impl<'a> RefWake<'a> {
         Ok(())
     }
 
+    /// In-process stop notification for an owner of this exact listener.
+    pub(crate) fn stop_notifier(&self) -> io::Result<impl FnOnce() + use<>> {
+        let port = self.socket.local_addr()?.port();
+        let token = self.token;
+        Ok(move || {
+            if let Ok(socket) = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)) {
+                let _ = socket.send_to(token.as_bytes(), (Ipv4Addr::LOCALHOST, port));
+            }
+        })
+    }
+
     fn receive_hint(&self, timeout: Duration) -> io::Result<bool> {
         let until = Instant::now() + timeout;
         let mut buf = [0u8; 64];

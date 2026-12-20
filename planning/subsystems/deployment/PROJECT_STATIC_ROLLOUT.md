@@ -56,3 +56,28 @@ existing logical budget. A new load rechecks the stored manifest. With 32
 routes from the same small Artifact, actual protected promotion used
 14.03 → 9.10 ms process CPU in all eight pairs; all served bytes and release
 identities matched. See [holdout and limits](../../research/deployment/PREVIEW_MANIFEST_REUSE.md).
+
+## A single foreground static Project session
+
+Configure a Project rollout follow rule for an exact published ref and
+pipeline. Then start the matching CI watch and loopback listener together:
+
+```sh
+ravel --at PROJECT project rollout supervise RELEASE pipeline.toml \
+  --component app --trusted-host
+```
+
+Use `--docker` instead for an explicitly trusted digest-pinned Docker
+pipeline. This runs the existing native watch and static reconciler in one
+foreground Ravel process. It reserves the listener before starting a Run
+and requires an armed, already registered follow rule. An existing watch
+of the same rule or a listener on the same port prevents a competing
+session. It does not add a daemon or grant new publication authority.
+
+Only exact successful watched Runs become eligible for the existing
+rollout policy. Failed Runs do not replace the last healthy bytes.
+`--requests N` is useful for foreground demonstrations: the listener
+stops after the requested count and drains the current CI step without
+starting another. For other interruption use the existing durable
+watch recovery behavior. Backend rollout and dev environment control
+retain their separate commands and policy.

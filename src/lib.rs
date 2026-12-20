@@ -73,6 +73,8 @@ mod project_pin;
 mod project_projection;
 pub mod project_release;
 pub mod project_rollout;
+#[cfg(unix)]
+pub mod project_session;
 pub mod project_verify;
 #[cfg(unix)]
 pub mod project_watch;

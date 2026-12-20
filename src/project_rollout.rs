@@ -357,15 +357,35 @@ impl Project {
     }
 
     pub fn rollout_serve(&self, name: &str, limit: Option<usize>) -> io::Result<()> {
+        let socket = self.bind_static_rollout(name)?;
+        self.serve_bound_static_rollout(name, limit, socket)
+    }
+
+    pub(crate) fn bind_static_rollout(&self, name: &str) -> io::Result<std::net::TcpListener> {
         let store = self.rollout_store(false)?;
-        let c = store.connection()?;
-        let initial = status(&c, name)?;
+        let initial = status(&store.connection()?, name)?;
         if initial.backend {
             return invalid(
                 "backend Project rollout requires its explicit trusted Docker supervisor",
             );
         }
-        let socket = StaticSite::listen(SocketAddr::from((Ipv4Addr::LOCALHOST, initial.port)))?;
+        StaticSite::listen(SocketAddr::from((Ipv4Addr::LOCALHOST, initial.port)))
+    }
+
+    pub(crate) fn serve_bound_static_rollout(
+        &self,
+        name: &str,
+        limit: Option<usize>,
+        socket: std::net::TcpListener,
+    ) -> io::Result<()> {
+        let store = self.rollout_store(false)?;
+        let c = store.connection()?;
+        let initial = status(&c, name)?;
+        if initial.backend
+            || socket.local_addr()? != SocketAddr::from((Ipv4Addr::LOCALHOST, initial.port))
+        {
+            return invalid("static Project rollout identity changed before serving");
+        }
         if limit == Some(0) {
             return Ok(());
         }
