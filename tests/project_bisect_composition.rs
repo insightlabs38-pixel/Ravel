@@ -12,19 +12,25 @@ use std::{collections::BTreeMap, fs, process::Command};
 
 #[test]
 fn exact_composition_probes_isolate_an_interaction_without_publishing_anything() {
-    composition_fixture(None);
+    composition_fixture(None, false);
+}
+
+#[test]
+fn adaptive_bisect_proves_an_interaction_across_eight_native_repositories() {
+    composition_fixture(None, true);
 }
 
 #[cfg(target_os = "linux")]
 #[test]
 #[ignore = "requires real Docker and the preloaded pinned fixture image"]
 fn docker_composition_probes_retain_failure_evidence_without_publishing() {
-    composition_fixture(Some(
-        std::env::var("RAVEL_OCI_TEST_IMAGE").expect("preload pinned image"),
-    ));
+    composition_fixture(
+        Some(std::env::var("RAVEL_OCI_TEST_IMAGE").expect("preload pinned image")),
+        false,
+    );
 }
 
-fn composition_fixture(image: Option<String>) {
+fn composition_fixture(image: Option<String>, adaptive: bool) {
     let provider = if image.is_some() {
         "docker"
     } else {
@@ -36,7 +42,10 @@ fn composition_fixture(image: Option<String>) {
     let project = Project::initialize(&root, "interaction").unwrap();
     let main = "main".parse().unwrap();
     let mut components = Vec::new();
-    for name in ["app", "dep", "noise"] {
+    let names = [
+        "app", "dep", "noise", "docs", "tool", "render", "style", "tests",
+    ];
+    for &name in &names[..if adaptive { 8 } else { 3 }] {
         let path = d.path().join(name);
         fs::create_dir(&path).unwrap();
         let repo = Repository::initialize(&path).unwrap();
@@ -139,13 +148,18 @@ argv=['/bin/sh','-c','test "$(cat app/pin)$(cat dep/pin)" != 11']
                 "--into",
             ])
             .arg(into)
+            .args(if adaptive {
+                &["--adaptive"][..]
+            } else {
+                &[][..]
+            })
             .output()
             .unwrap()
     };
     assert!(!call(&root.join("existing-project"), "12").status.success());
     assert!(!root.join("existing-project").exists());
     let ledger = d.path().join("experiment");
-    let result = call(&ledger, "12");
+    let result = call(&ledger, if adaptive { "48" } else { "12" });
     assert!(
         result.status.success(),
         "{}",
@@ -153,7 +167,11 @@ argv=['/bin/sh','-c','test "$(cat app/pin)$(cat dep/pin)" != 11']
     );
     let answer: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
     let report = &answer["composition"];
-    assert_eq!(report["fully_observed"], true);
+    assert_eq!(report["fully_observed"], !adaptive);
+    assert_eq!(
+        report["search"],
+        if adaptive { "adaptive" } else { "exhaustive" }
+    );
     assert_eq!(report["non_monotone"], false);
     assert_eq!(report["unstable"], false);
     let minimal = &report["minimal_observed_failures"][0];
@@ -171,10 +189,37 @@ argv=['/bin/sh','-c','test "$(cat app/pin)$(cat dep/pin)" != 11']
             .len(),
         1
     );
-    assert_eq!(report["observations"].as_array().unwrap().len(), 8);
+    let observations = report["observations"].as_array().unwrap().len();
     let probe = RunStore::open_read_only(&ledger).unwrap();
-    let records = probe.recent(20).unwrap();
-    assert_eq!(records.len(), 12);
+    let records = probe.recent(100).unwrap();
+    if adaptive {
+        assert!(observations < 30);
+        assert!(records.len() <= 48);
+        assert_eq!(
+            report["single_removal_witnesses"],
+            report["minimal_observed_failures"]
+        );
+        assert_eq!(
+            fs::read_dir(&ledger)
+                .unwrap()
+                .filter(|r| r
+                    .as_ref()
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("PROBE-"))
+                .count(),
+            observations - 2
+        );
+        println!(
+            "eight native repositories: {} exact probe Runs; {} candidate compositions plus two anchors",
+            records.len(),
+            observations - 2
+        );
+    } else {
+        assert_eq!(observations, 8);
+        assert_eq!(records.len(), 12);
+    }
     for run in records {
         assert!(!run.full_coverage);
         let synthetic: ObjectId = run.history.parse().unwrap();

@@ -38,12 +38,14 @@ pub struct CompositionReport {
     pub pipeline: String,
     pub configuration: String,
     pub provider: &'static str,
+    pub search: &'static str,
     pub changes: Vec<PinChange>,
     pub observations: Vec<CompositionObservation>,
     pub fully_observed: bool,
     pub non_monotone: bool,
     pub unstable: bool,
     pub minimal_observed_failures: Vec<Vec<String>>,
+    pub single_removal_witnesses: Vec<Vec<String>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -65,7 +67,7 @@ pub struct CompositionObservation {
 }
 
 struct Planned {
-    mask: usize,
+    mask: u64,
     snapshot: Snapshot,
     pipeline: PipelinePlan,
 }
@@ -77,12 +79,28 @@ impl Project {
         &self,
         spec: CompositionExperiment<'_>,
     ) -> io::Result<CompositionReport> {
+        self.bisect_composition_with(spec, false)
+    }
+
+    pub fn bisect_composition_adaptive(
+        &self,
+        spec: CompositionExperiment<'_>,
+    ) -> io::Result<CompositionReport> {
+        self.bisect_composition_with(spec, true)
+    }
+
+    fn bisect_composition_with(
+        &self,
+        spec: CompositionExperiment<'_>,
+        adaptive: bool,
+    ) -> io::Result<CompositionReport> {
         check_project_evidence(spec.task, spec.anchors)?;
-        if !(1..=32).contains(&spec.budget) || !(1..=2).contains(&spec.repeats) {
+        if spec.budget == 0 || (!adaptive && spec.budget > 32) || !(1..=2).contains(&spec.repeats) {
             return invalid(
-                "composition experiment needs a 1–32 Run budget and one or two repeats",
+                "composition needs a positive Run budget (at most 32 for exhaustive search) and one or two repeats",
             );
         }
+        let search = if adaptive { "adaptive" } else { "exhaustive" };
         let (good, bad) = self.snapshot_pair(spec.good, spec.bad)?;
         if good.project != self.info().id
             || bad.project != good.project
@@ -152,10 +170,12 @@ impl Project {
                 });
             }
         }
-        if !(2..=4).contains(&changed.len()) {
-            return invalid("composition experiment requires 2–4 changed component trees");
+        if !(2..=if adaptive { 64 } else { 4 }).contains(&changed.len()) {
+            return invalid(
+                "composition needs 2–4 changed trees in exhaustive mode, or 2–64 in adaptive mode",
+            );
         }
-        let names = |mask: usize| {
+        let names = |mask: u64| {
             changed
                 .iter()
                 .enumerate()
@@ -163,24 +183,18 @@ impl Project {
                 .map(|(_, row)| row.component.clone())
                 .collect::<Vec<_>>()
         };
-        let all = (1 << changed.len()) - 1;
-        let mut masks: Vec<usize> = (1..all).collect();
-        masks.sort_unstable_by_key(|mask| (mask.count_ones(), *mask));
-
-        // Every candidate's task and provider are checked before starting any
-        // probe. A changing pipeline is not an independent source intervention.
-        let mut planned = Vec::with_capacity(masks.len());
-        for mask in masks {
+        let all = u64::MAX >> (64 - changed.len());
+        let plan_one = |mask| {
             let pins = good
                 .pins
                 .iter()
                 .zip(&bad.pins)
                 .enumerate()
-                .map(|(i, (before, after))| {
+                .map(|(i, (older, newer))| {
                     if positions.get(&i).is_some_and(|bit| mask & (1 << *bit) != 0) {
-                        *after
+                        *newer
                     } else {
-                        *before
+                        *older
                     }
                 })
                 .collect();
@@ -193,12 +207,26 @@ impl Project {
                 return invalid("composition changes the exact pipeline or its provider");
             }
             pipeline.history = hypothesis_id(good.id, bad.id, snapshot.id);
-            planned.push(Planned {
+            Ok(Planned {
                 mask,
                 snapshot,
                 pipeline,
-            });
-        }
+            })
+        };
+        let planned = if adaptive {
+            // With one manifest and two fixed versions of every component,
+            // freeze both pipeline variants before launching an adaptive probe.
+            plan_one(0)?;
+            plan_one(all)?;
+            Vec::new()
+        } else {
+            let mut masks: Vec<u64> = (1..all).collect();
+            masks.sort_unstable_by_key(|mask| (mask.count_ones(), *mask));
+            masks
+                .into_iter()
+                .map(plan_one)
+                .collect::<io::Result<Vec<_>>>()?
+        };
 
         let into = self.create_composition_ledger(spec.into, &good)?;
         let plan_rows: Vec<_> = planned
@@ -216,7 +244,7 @@ impl Project {
                 "schema":1,"project":self.info().id,"good":good_key,"bad":bad_key,
                 "task":spec.task,"anchors":spec.anchors,"pipeline":evidence.pipeline,
                 "configuration":evidence.config,"provider":spec.provider.name(),
-                "repeats":spec.repeats,"budget":spec.budget,"changes":changed,"candidates":plan_rows,
+                "repeats":spec.repeats,"budget":spec.budget,"search":search,"changes":changed,"candidates":plan_rows,
             }),
         )?;
         let store = RunStore::open(&into, true)?;
@@ -233,7 +261,35 @@ impl Project {
             (observation(names(all), bad_key.clone(), bad.content, b), 1),
         );
         let mut remaining = spec.budget;
-        for row in planned {
+        let mut planned = planned.into_iter();
+        loop {
+            let row = if adaptive {
+                if remaining == 0 {
+                    break;
+                }
+                let seen = rows
+                    .iter()
+                    .map(|(&mask, (row, n))| (mask, state(row, *n)))
+                    .collect();
+                let Some(mask) = adaptive_candidate(&seen) else {
+                    break;
+                };
+                let next = plan_one(mask)?;
+                write_json(
+                    &into.join(format!("PROBE-{mask:016x}.json")),
+                    &serde_json::json!({
+                        "schema":1,"mask":format!("{mask:016x}"),"selected":names(mask),
+                        "identity":next.pipeline.history.to_string(),
+                        "effective_content":next.pipeline.content.to_string(),
+                    }),
+                )?;
+                next
+            } else {
+                let Some(next) = planned.next() else {
+                    break;
+                };
+                next
+            };
             let mut bucket = BisectObservation {
                 snapshot: row.pipeline.history.to_string(),
                 passed: Vec::new(),
@@ -280,13 +336,27 @@ impl Project {
             );
         }
 
-        let mut states = vec!["untested"; all + 1];
-        for (&mask, (row, repeats)) in &mut rows {
-            row.status = state(row, *repeats);
-            states[mask] = row.status;
-        }
-        let (fully_observed, non_monotone, unstable, minima) = classify_lattice(&states);
+        let states = rows
+            .iter_mut()
+            .map(|(&mask, (row, repeats))| {
+                row.status = state(row, *repeats);
+                (mask, row.status)
+            })
+            .collect::<BTreeMap<_, _>>();
+        let (fully_observed, non_monotone, unstable, minima) =
+            classify_sparse(&states, changed.len());
         let minimal_observed_failures = minima.into_iter().map(names).collect();
+        let single_removal_witnesses = states
+            .iter()
+            .filter(|entry| {
+                let (&mask, &observed) = *entry;
+                observed == "fail"
+                    && (0..64)
+                        .filter(|bit| mask & (1 << bit) != 0)
+                        .all(|bit| states.get(&(mask & !(1 << bit))) == Some(&"pass"))
+            })
+            .map(|(&mask, _)| names(mask))
+            .collect();
         let report = CompositionReport {
             good: good_key,
             bad: bad_key,
@@ -294,12 +364,14 @@ impl Project {
             pipeline: evidence.pipeline,
             configuration: evidence.config,
             provider: spec.provider.name(),
+            search,
             changes: changed,
             observations: rows.into_values().map(|(row, _)| row).collect(),
             fully_observed,
             non_monotone,
             unstable,
             minimal_observed_failures,
+            single_removal_witnesses,
         };
         write_json(&into.join("REPORT.json"), &report)?;
         Ok(report)
@@ -381,33 +453,110 @@ fn state(row: &CompositionObservation, repeats: u8) -> &'static str {
         "untested"
     }
 }
-fn classify_lattice(states: &[&str]) -> (bool, bool, bool, Vec<usize>) {
-    let complete = states.iter().all(|s| matches!(*s, "pass" | "fail"));
-    let flaky = states.contains(&"unstable");
-    let non_monotone = states.iter().enumerate().any(|(a, &who)| {
-        who == "fail"
-            && states
-                .iter()
-                .enumerate()
-                .any(|(b, &other)| a != b && a & b == a && other == "pass")
-    });
-    let minima = states
+// Passing sets are never evidence for an unobserved set.
+fn adaptive_candidate(seen: &BTreeMap<u64, &str>) -> Option<u64> {
+    let witness = seen
         .iter()
-        .enumerate()
-        .filter_map(|(mask, &who)| {
-            (who == "fail"
-                && states.iter().enumerate().all(|(smaller, &other)| {
-                    smaller == mask || smaller & mask != smaller || other == "pass"
-                }))
-            .then_some(mask)
+        .filter(|(_, state)| **state == "fail")
+        .map(|(&mask, _)| mask)
+        .min_by_key(|mask| (mask.count_ones(), *mask))?;
+    let bits: Vec<u64> = (0..64)
+        .map(|n| 1u64 << n)
+        .filter(|bit| bit & witness != 0)
+        .collect();
+    if bits.len() > 1 {
+        let mut groups = 2;
+        loop {
+            let width = bits.len().div_ceil(groups);
+            for chunk in bits.chunks(width) {
+                let part = chunk.iter().fold(0u64, |mask, &bit| mask | bit);
+                for next in [part, witness & !part] {
+                    if next != 0 && next != witness && !seen.contains_key(&next) {
+                        return Some(next);
+                    }
+                }
+            }
+            if width == 1 {
+                break;
+            }
+            groups *= 2;
+        }
+    }
+    // Finish checking the proper subsets of a small discovered witness.
+    if bits.len() <= 8 {
+        let mut sub = witness;
+        while sub != 0 {
+            sub = sub.wrapping_sub(1) & witness;
+            if !seen.contains_key(&sub) {
+                return Some(sub);
+            }
+        }
+    }
+    None
+}
+
+fn classify_sparse(seen: &BTreeMap<u64, &str>, width: usize) -> (bool, bool, bool, Vec<u64>) {
+    let complete = seen.len() as u128 == 1u128 << width
+        && seen.values().all(|s| matches!(*s, "pass" | "fail"));
+    let unstable = seen.values().any(|s| *s == "unstable");
+    let non_monotone = seen.iter().any(|(&a, &value)| {
+        value == "fail"
+            && seen
+                .iter()
+                .any(|(&b, &other)| a != b && a & b == a && other == "pass")
+    });
+    let minima = seen
+        .iter()
+        .filter_map(|(&mask, &value)| {
+            if value != "fail" {
+                return None;
+            }
+            // Count exact observed passing subsets without allocating the lattice.
+            let passing = seen
+                .iter()
+                .filter(|entry| {
+                    let (&before, &state) = *entry;
+                    before != mask && before & mask == before && state == "pass"
+                })
+                .count() as u128;
+            (passing == (1u128 << mask.count_ones()) - 1).then_some(mask)
         })
         .collect();
-    (complete, non_monotone, flaky, minima)
+    (complete, non_monotone, unstable, minima)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::classify_lattice;
+    use super::*;
+
+    fn classify_lattice(states: &[&'static str]) -> (bool, bool, bool, Vec<u64>) {
+        let known = states
+            .iter()
+            .enumerate()
+            .map(|(mask, &state)| (mask as u64, state))
+            .collect();
+        classify_sparse(&known, states.len().ilog2() as usize)
+    }
+
+    #[test]
+    fn adaptive_checks_an_interaction_without_enumerating_the_lattice() {
+        let all = 255u64;
+        let pair = 0b100001;
+        let mut states = BTreeMap::from([(0, "pass"), (all, "fail")]);
+        while let Some(next) = adaptive_candidate(&states) {
+            assert!(states.len() < 40);
+            assert!(!states.contains_key(&next));
+            states.insert(next, if next & pair == pair { "fail" } else { "pass" });
+        }
+        let (complete, non_monotone, unstable, minima) = classify_sparse(&states, 8);
+        assert!(!complete && !non_monotone && !unstable);
+        assert_eq!(minima, [pair]);
+        assert!(
+            classify_sparse(&BTreeMap::from([(0, "pass"), (u64::MAX, "fail")]), 64)
+                .3
+                .is_empty()
+        );
+    }
     #[test]
     fn minima_require_every_subset_and_allow_non_monotonicity() {
         assert_eq!(

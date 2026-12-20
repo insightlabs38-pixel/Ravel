@@ -174,3 +174,23 @@ pass individually but fail together. A third telemetry edit is independent.
 All six proper combinations ran twice, the sole observed minimal failure
 was the two interacting pins, and the Project retained its published head
 and its two original validation records.
+
+### Wider adaptive composition search
+
+Add `--adaptive` for up to 64 changed component trees. Instead of planning
+every subset, Ravel tries smaller parts of the current failing composition
+and their complements, checking each selected intervention against the frozen
+pipeline. Use `--budget` to admit the actual Runs; small exhaustive mode is
+unchanged. Adaptive ledgers record each exact probe before execution.
+
+A **single-removal witness** passes after dropping any one member. An
+**observed minimal failure** requires passing evidence for every proper
+subset. A bounded search neither infers unseen results nor claims a globally
+smallest cause. Repeated disagreement and observed non-monotonicity are
+reported separately.
+
+See [Zeller and Hildebrandt's delta debugging work](https://www.st.cs.uni-saarland.de/publications/details/zeller-tse-2002/) for the original partition-and-complement idea; Ravel applies adaptive reduction to exact component compositions.
+
+An eight-repository fixture with independently committed changes found the
+two-component failure in 18 selected compositions (36 Runs), without
+publishing any synthetic Snapshot or changing a dirty source checkout.

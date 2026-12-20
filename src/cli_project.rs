@@ -109,7 +109,10 @@ pub(super) enum ProjectCommand {
         /// Explicitly run the pinned pipeline using the same provider as the accepted anchors.
         #[arg(long, value_enum)]
         provider: ProbeProvider,
-        #[arg(long, default_value_t = 12, value_parser = clap::value_parser!(u8).range(1..=32))]
+        /// Explore a bounded frontier instead of exhaustively trying every subset.
+        #[arg(long)]
+        adaptive: bool,
+        #[arg(long, default_value_t = 12, value_parser = clap::value_parser!(u8).range(1..))]
         budget: u8,
         #[arg(long, default_value_t = 2, value_parser = clap::value_parser!(u8).range(1..=2))]
         repeats: u8,
@@ -587,23 +590,28 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
             pipeline,
             component,
             provider,
+            adaptive,
             budget,
             repeats,
             into,
         } => {
-            let report =
-                project.bisect_composition(ravel::project_bisect::CompositionExperiment {
-                    good,
-                    bad,
-                    task,
-                    anchors: runs,
-                    path: pipeline,
-                    component,
-                    provider: (*provider).into(),
-                    budget: *budget,
-                    repeats: *repeats,
-                    into,
-                })?;
+            let spec = ravel::project_bisect::CompositionExperiment {
+                good,
+                bad,
+                task,
+                anchors: runs,
+                path: pipeline,
+                component,
+                provider: (*provider).into(),
+                budget: *budget,
+                repeats: *repeats,
+                into,
+            };
+            let report = if *adaptive {
+                project.bisect_composition_adaptive(spec)?
+            } else {
+                project.bisect_composition(spec)?
+            };
             if cli.json {
                 writeln!(out, "{}", json!({"schema":1,"composition":report}))
             } else {
@@ -616,6 +624,17 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
                     report.non_monotone,
                     report.unstable
                 )?;
+                for failure in report
+                    .single_removal_witnesses
+                    .iter()
+                    .filter(|set| !report.minimal_observed_failures.contains(set))
+                {
+                    writeln!(
+                        out,
+                        "Single-removal witness (not fully subset-verified): {}",
+                        failure.join(", ")
+                    )?;
+                }
                 for failure in report.minimal_observed_failures {
                     writeln!(
                         out,

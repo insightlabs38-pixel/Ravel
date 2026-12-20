@@ -10,10 +10,10 @@ to repeat a prompt label; prioritize integrated gaps and their evidence.
 
 ## Qualified checkpoints and scope
 
-- **Known private Linux full build `1c4270d`:** 596 tests passed, zero
-  failed, 83 dedicated ignores. The exact unpacked build passed the 1 MiB
+- **Known private Linux full build `3274ae5`:** 601 tests passed, zero
+  failed, 85 dedicated ignores. The exact unpacked build passed the 1 MiB
   stack check, protected two-component reconciliation, offline historical
-  release recovery, and foreground failed-update/restart rehearsal.
+  release recovery and preview, and foreground failed-update/restart rehearsal.
   This is not a public release. Use its exact history for claims about
   the delivered build, not later source capabilities.
 - **Audit fixes:** archived branch roles must name actual archived refs.
@@ -26,8 +26,9 @@ to repeat a prompt label; prioritize integrated gaps and their evidence.
   recovered selected outputs even with a damaged source capsule. Full
   recovery still refused it. A projection grants no source or Run authority.
 - **Build outputs:** local capture and export passed at 520 MiB logical;
-  real S3 restored a 528 MiB artifact from 8.25 MiB of distinct uploaded
-  body data. Capture, local export, remote push and remote fetch each
+  real S3 restored a 528 MiB fixture from 8.25 MiB of distinct uploaded
+  body data, and a single 513 MiB Blob directly into its output tree without
+  a second full temporary copy. Capture, local export, remote push and remote fetch each
   have independent byte budgets. Defaults and separate provider/profile
   limits are intact. [Hosted S3](https://github.com/insightlabs38-pixel/Ravel/actions/runs/50599451242)
   and [native Windows](https://github.com/insightlabs38-pixel/Ravel/actions/runs/50599451230)
@@ -43,6 +44,8 @@ to repeat a prompt label; prioritize integrated gaps and their evidence.
   a segmented layout ID. Subsequent exact range reads fetch only touched
   checked parts, under an independent body-read budget. The real S3 fixture
   recovered a cross-part range despite damage to a separate final part.
+  An optional pinned witness reduced the same 17-byte read from 16 MiB
+  to 128 KiB on verified S3-compatible fixtures.
 - **Project history:** exact continuation IDs reconstructed 4,203
   Snapshots across a moving ref. A two-component path filter passed an
   empty page and matched the full-query result. Scoped query behavior
@@ -54,7 +57,9 @@ to repeat a prompt label; prioritize integrated gaps and their evidence.
 - **Windows:** native trusted-host serial pipelines verify pinned source
   and artifacts, bound logs, and contain task lifetime with Windows Jobs.
   Timeout, cancellation, and abrupt-owner recovery passed on a native
-  runner. This is not filesystem/network isolation or protected Project CI.
+  runner. Native Windows passed guarded regular-file pull and an exact
+  two-component Project development Run, whose results cannot authorize
+  a protected publication or release. Trusted execution is not isolation.
   The corrected [six-job package matrix](https://github.com/insightlabs38-pixel/Ravel/actions/runs/50597895124)
   passed, including Windows x64 core/full and ARM64 core.
 - **Integrated demonstration:** exact pinned Projects and Change Sets,
