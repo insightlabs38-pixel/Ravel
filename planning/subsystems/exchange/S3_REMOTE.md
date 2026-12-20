@@ -507,3 +507,10 @@ only their selected refs. They scan that prefix's listing because provider
 ordering is not universal. A page is not a snapshot: a deletion can leave
 fewer rows, and refs inserted behind the cursor require restarting. Ordinary
 unpaged listing and direct named `head` lookup are unchanged.
+
+
+`artifact-fetch ID --select FILE --into NEW` verifies the complete
+descriptor and downloads only the exact requested file bodies. Repeat
+`--select` for more files. The receipt relates a new projection identity
+to the original content ID; it confers no Run or deployment authority.
+Unrelated payloads are not fetched or declared verified.

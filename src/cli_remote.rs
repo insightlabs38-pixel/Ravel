@@ -608,6 +608,9 @@ enum S3Command {
         id: ObjectId,
         #[arg(long)]
         into: PathBuf,
+        /// Recover only this exact file; repeat for several paths.
+        #[arg(long = "select")]
+        paths: Vec<ravel::path::RepoPath>,
     },
     #[command(flatten)]
     Project(S3ProjectCommand),
@@ -837,8 +840,12 @@ fn s3(cli: &crate::Cli, args: &S3Args) -> io::Result<serde_json::Value> {
             let store = ravel::run_store::RunStore::open_read_only(&context.metadata())?;
             json!({"schema":1,"artifact_transfer":remote.push_artifact(&store,*id)?})
         }
-        S3Command::ArtifactFetch { id, into } => {
-            json!({"schema":1,"artifact":remote.fetch_artifact(*id,into)?})
+        S3Command::ArtifactFetch { id, into, paths } => {
+            if paths.is_empty() {
+                json!({"schema":1,"artifact":remote.fetch_artifact(*id,into)?})
+            } else {
+                json!({"schema":1,"projection":remote.fetch_artifact_paths(*id,into,paths)?})
+            }
         }
         S3Command::Project(S3ProjectCommand::Push {
             from,

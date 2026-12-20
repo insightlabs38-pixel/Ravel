@@ -5,7 +5,8 @@ use super::{
     *,
 };
 use crate::{
-    artifacts::{Artifact, materialize_from_pool, require_output_modes},
+    artifacts::{Artifact, identity, materialize_from_pool, require_output_modes},
+    path::RepoPath,
     run_store::RunStore,
 };
 
@@ -35,6 +36,16 @@ pub struct ArtifactTransfer {
     pub unique_body_bytes: u64,
     pub uploaded_body_bytes: u64,
     pub descriptor_new: bool,
+}
+
+/// A plain verified projection of content, never a Run or a full restoration
+/// receipt. The projected content has its own identity.
+#[derive(Debug, Serialize)]
+pub struct ArtifactProjection {
+    pub original_id: String,
+    pub artifact: Artifact,
+    pub selected_logical_bytes: u64,
+    pub selected_unique_blob_bytes: u64,
 }
 
 fn inventory(artifact: &Artifact, expected: ObjectId) -> io::Result<BTreeMap<ObjectId, u64>> {
@@ -127,6 +138,36 @@ impl S3Remote {
     /// Restore into a new ordinary directory, without importing Run receipts,
     /// attestation, a cache entry, a release, or any reference.
     pub fn fetch_artifact(&self, id: ObjectId, into: &Path) -> io::Result<Artifact> {
+        Ok(self.fetch_artifact_parts(id, into, None)?.artifact)
+    }
+
+    /// Verify the complete descriptor but read only the Blobs for selected
+    /// exact file paths; unrelated missing bodies do not become authoritative.
+    pub fn fetch_artifact_paths(
+        &self,
+        id: ObjectId,
+        into: &Path,
+        paths: &[RepoPath],
+    ) -> io::Result<ArtifactProjection> {
+        let selected = paths
+            .iter()
+            .map(RepoPath::as_str)
+            .collect::<std::collections::BTreeSet<_>>();
+        if selected.is_empty() || selected.len() != paths.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "artifact selection requires distinct paths",
+            ));
+        }
+        self.fetch_artifact_parts(id, into, Some(&selected))
+    }
+
+    fn fetch_artifact_parts(
+        &self,
+        id: ObjectId,
+        into: &Path,
+        selected: Option<&std::collections::BTreeSet<&str>>,
+    ) -> io::Result<ArtifactProjection> {
         if !cfg!(any(target_os = "linux", target_os = "macos", windows)) {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
@@ -149,7 +190,6 @@ impl S3Remote {
             .ok_or_else(|| missing("remote artifact is unavailable"))?;
         let descriptor: Descriptor = decode(&raw.bytes)?;
         let exact = inventory(&descriptor.artifact, id)?;
-        require_output_modes(&descriptor.artifact)?;
         if descriptor.schema != 1 || exact.len() != descriptor.blobs.len() {
             return Err(invalid(
                 "remote artifact inventory does not match its manifest",
@@ -172,6 +212,27 @@ impl S3Remote {
                 ))
             })
             .collect::<io::Result<Vec<_>>>()?;
+        let value = if let Some(selected) = selected {
+            let entries: Vec<_> = descriptor
+                .artifact
+                .entries
+                .into_iter()
+                .filter(|file| selected.contains(file.path.as_str()))
+                .collect();
+            if entries.len() != selected.len() {
+                return Err(missing(
+                    "one or more selected artifact paths are unavailable",
+                ));
+            }
+            Artifact {
+                id: identity(&entries)?.to_string(),
+                entries,
+            }
+        } else {
+            descriptor.artifact
+        };
+        require_output_modes(&value)?;
+        let selected = inventory(&value, value.id.parse().map_err(io::Error::other)?)?;
         let parent = into
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
@@ -181,6 +242,9 @@ impl S3Remote {
             .tempdir_in(parent)?;
         let pool = crate::pool::LoosePool::open(scratch.path())?;
         for (id, bytes, parts) in parts {
+            if !selected.contains_key(&id) {
+                continue;
+            }
             if bytes == 0 {
                 pool.put_blob_expected(io::empty(), bytes, id)?;
             } else {
@@ -188,7 +252,14 @@ impl S3Remote {
                 pool.put_blob_expected(reader, bytes, id)?;
             }
         }
-        materialize_from_pool(descriptor.artifact, &pool, into, || {})
+        let selected_logical_bytes = value.entries.iter().map(|e| e.bytes).sum();
+        let artifact = materialize_from_pool(value, &pool, into, || {})?;
+        Ok(ArtifactProjection {
+            original_id: id.to_string(),
+            artifact,
+            selected_logical_bytes,
+            selected_unique_blob_bytes: selected.values().sum(),
+        })
     }
 }
 
@@ -286,6 +357,25 @@ mod tests {
         let absent = local.path().join("absent");
         assert!(remote.fetch_artifact(id, &absent).is_err());
         assert!(!absent.exists());
+
+        let choice = local.path().join("selected");
+        let projection = remote
+            .fetch_artifact_paths(id, &choice, &["zero".parse().unwrap()])
+            .unwrap();
+        assert_eq!(projection.original_id, id.to_string());
+        assert_ne!(projection.artifact.id, projection.original_id);
+        assert_eq!(projection.selected_unique_blob_bytes, 0);
+        assert_eq!(projection.artifact.entries.len(), 1);
+        assert_eq!(fs::read(choice.join("zero")).unwrap(), b"");
+        assert!(!choice.join("a.bin").exists());
+        for name in ["missing", "a.bin"] {
+            assert!(
+                remote
+                    .fetch_artifact_paths(id, &absent, &[name.parse().unwrap()])
+                    .is_err()
+            );
+            assert!(!absent.exists());
+        }
         assert!(!fs::read_dir(local.path()).unwrap().flatten().any(|entry| {
             entry
                 .file_name()

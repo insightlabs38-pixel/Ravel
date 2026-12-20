@@ -23,7 +23,7 @@ use uuid::Uuid;
 
 mod artifact;
 mod release;
-pub use artifact::ArtifactTransfer;
+pub use artifact::{ArtifactProjection, ArtifactTransfer};
 pub use release::ReleaseTransfer;
 mod project_bank;
 pub use project_bank::ProjectFetchOptions;

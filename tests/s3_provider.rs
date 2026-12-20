@@ -2133,7 +2133,8 @@ fn actual_s3_artifact_restores_exact_bytes_without_local_run_or_source() {
     let source = temp.path().join("sender");
     fs::create_dir(&source).unwrap();
     let repo = Repository::initialize(&source).unwrap();
-    let task = "schema=1\nname='fixture'\n[[tasks]]\nname='artifact'\nargv=['/bin/sh','-c','cp data output.bin; cp data duplicate.bin; touch empty']\noutputs=['output.bin','duplicate.bin','empty']\n";
+    let report = b"verified-report";
+    let task = "schema=1\nname='fixture'\n[[tasks]]\nname='artifact'\nargv=['/bin/sh','-c','cp data output.bin; cp data duplicate.bin; touch empty; printf verified-report > report.txt']\noutputs=['output.bin','duplicate.bin','empty','report.txt']\n";
     let mut x = 10991u32;
     let bytes: Vec<u8> = (0..(9 * 1024 * 1024 + 13))
         .map(|_| {
@@ -2196,13 +2197,13 @@ fn actual_s3_artifact_restores_exact_bytes_without_local_run_or_source() {
     let receipt: serde_json::Value = serde_json::from_slice(&publish.stdout).unwrap();
     assert_eq!(
         receipt["artifact_transfer"]["uploaded_body_bytes"],
-        bytes.len()
+        bytes.len() + report.len()
     );
     assert_eq!(
         receipt["artifact_transfer"]["logical_bytes"],
-        bytes.len() * 2
+        bytes.len() * 2 + report.len()
     );
-    assert_eq!(receipt["artifact_transfer"]["distinct_blobs"], 2);
+    assert_eq!(receipt["artifact_transfer"]["distinct_blobs"], 3);
     let repeat = remote
         .push_artifact(&store, artifact.id.parse().unwrap())
         .unwrap();
@@ -2224,6 +2225,33 @@ fn actual_s3_artifact_restores_exact_bytes_without_local_run_or_source() {
     assert_eq!(fs::read(dest.join("output.bin")).unwrap(), bytes);
     assert_eq!(fs::read(dest.join("duplicate.bin")).unwrap(), bytes);
     assert_eq!(fs::read(dest.join("empty")).unwrap(), b"");
+    assert_eq!(fs::read(dest.join("report.txt")).unwrap(), report);
+    let selected = temp.path().join("selected-report");
+    let result = command()
+        .args([
+            "artifact-fetch",
+            &artifact.id,
+            "--select",
+            "empty",
+            "--select",
+            "report.txt",
+            "--into",
+        ])
+        .arg(&selected)
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{result:?}");
+    let projection: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(projection["projection"]["original_id"], artifact.id);
+    assert_ne!(projection["projection"]["artifact"]["id"], artifact.id);
+    assert_eq!(
+        projection["projection"]["selected_unique_blob_bytes"],
+        report.len()
+    );
+    assert_eq!(fs::read(selected.join("empty")).unwrap(), b"");
+    assert_eq!(fs::read(selected.join("report.txt")).unwrap(), report);
+    assert!(!selected.join("output.bin").exists());
+    assert!(!selected.join("duplicate.bin").exists());
     assert!(remote.branches().unwrap().is_empty());
 }
 
