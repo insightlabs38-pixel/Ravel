@@ -762,6 +762,15 @@ The [Ravel SHA-256 and QOI SHA-1 holdouts](../../research/vcs/GIT_BRIDGE_INBOUND
 retained the exact 72 MiB input after a later Git commit removed it.
 Both matched the historical bytes with the sender offline.
 
+For an approved reftable source add `git bridge-fetch --reftable`.
+Ravel reads just the exact named branch through trusted local Git,
+rechecks its administrative identity and ref before committing, and never
+edits the Git store. Other branches and tags are not included.
+The [real Ravel and QOI reftable bridge](../../research/vcs/GIT_BRIDGE_REFTABLE_RAVEL_QOI.json)
+advanced both tracking refs after earlier exact imports, refused stale
+pins, and recreated independent reftables with identical tips and strict
+Git fsck after the sender went offline.
+
 `ravel git bridge-push ... --large-blob-budget BYTES` admits the aggregate
 decoded size of large Blobs in the entire proposed branch closure. It
 keeps the exact native-tip and expected Git-ref guards. Oversized Blobs

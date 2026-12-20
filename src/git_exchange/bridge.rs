@@ -22,6 +22,8 @@ pub struct GitBridgeFetchOptions {
     pub large_blob_budget: Option<u64>,
     /// Exact decoded Git bytes admitted for the translated (non-reused) portion.
     pub decoded_byte_budget: Option<u64>,
+    /// Require the selected read-only Git reftable profile.
+    pub reftable: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -90,6 +92,7 @@ pub fn fetch_bridge_with_options(
         reuse_boundary,
         large_blob_budget,
         decoded_byte_budget,
+        reftable: approved_table,
     } = options;
     if decoded_byte_budget == Some(0) {
         return Err(invalid("decoded Git bridge byte budget must be positive"));
@@ -132,7 +135,28 @@ pub fn fetch_bridge_with_options(
             "native bridge name belongs to another Git source, branch, or import mode",
         ));
     }
-    let frozen = read_selected_source_refs(&source, Some(request.upstream))?.0;
+    let table = if approved_table {
+        Some(reftable::SelectedRefs::open(request.source, &source)?)
+    } else {
+        if reftable::uses_reftable(&source) {
+            return Err(invalid(
+                "inbound Git reftable bridge requires explicit --reftable",
+            ));
+        }
+        None
+    };
+    let selected = BTreeSet::from([request.upstream.as_str()]);
+    let read_selected = || -> io::Result<SourceRefs> {
+        if let Some(observer) = &table {
+            let algorithm = GitAlgorithm::from_hash(source.object_hash())?;
+            let found =
+                observer.observe(algorithm, request.upstream, &selected, &BTreeSet::new())?;
+            Ok(select_refs(found, Some(request.upstream))?.0)
+        } else {
+            Ok(read_selected_source_refs(&source, Some(request.upstream))?.0)
+        }
+    };
+    let frozen = read_selected()?;
     if frozen.branch[request.upstream.as_str()] != expected {
         return Err(stale(
             "Git branch does not match the exact expected object name",
@@ -146,9 +170,7 @@ pub fn fetch_bridge_with_options(
                 .expected_local
                 .ok_or_else(|| invalid("bridge ref has no exact native tip"))?;
             verify_bridge_source(repo, tip, large_blob_budget)?;
-            if read_selected_source_refs(&source, Some(request.upstream))?.0 != frozen
-                || local_expectation(&db, request)? != prior
-            {
+            if read_selected()? != frozen || local_expectation(&db, request)? != prior {
                 return Err(stale(
                     "exact Git or native bridge ref changed during verification",
                 ));
@@ -268,7 +290,7 @@ pub fn fetch_bridge_with_options(
     } else {
         "create"
     };
-    if read_selected_source_refs(&source, Some(request.upstream))?.0 != frozen {
+    if read_selected()? != frozen {
         return Err(stale("Git source ref changed during bridge verification"));
     }
     if request.preview && local_expectation(&db, request)? != prior {

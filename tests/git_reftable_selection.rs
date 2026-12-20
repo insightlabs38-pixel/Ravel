@@ -150,6 +150,62 @@ fn roundtrip(algorithm: &str) {
             String::from_utf8_lossy(&old).trim(),
         ],
     );
+    let bridge = home.join("bridge-receiver");
+    fs::create_dir(&bridge).unwrap();
+    ok(ravel(&bridge, &["init"]));
+    fs::write(bridge.join("local-note"), b"leave this untouched").unwrap();
+    let old_git = std::str::from_utf8(&old).unwrap().trim();
+    let current_git = std::str::from_utf8(&current).unwrap().trim();
+    let attempt = |git_tip: &str, extra: &[&str]| {
+        let mut args = vec![
+            "--json",
+            "git",
+            "bridge-fetch",
+            source.to_str().unwrap(),
+            "--branch",
+            "trunk",
+            "--expect-git",
+            git_tip,
+            "--into",
+            "tracking",
+        ];
+        args.extend_from_slice(extra);
+        ravel(&bridge, &args)
+    };
+    let before_bridge = inventory();
+    assert!(!attempt(old_git, &["--plan"]).status.success());
+    let preview: Value =
+        serde_json::from_slice(&ok(attempt(old_git, &["--reftable", "--plan"]))).unwrap();
+    assert_eq!(preview["bridge"]["published"], false);
+    let accepted: Value = serde_json::from_slice(&ok(attempt(old_git, &["--reftable"]))).unwrap();
+    assert_eq!(
+        accepted["bridge"]["native_tip"],
+        preview["bridge"]["native_tip"]
+    );
+    assert_eq!(accepted["bridge"]["published"], true);
+    assert_eq!(inventory(), before_bridge);
+    let tracked = accepted["bridge"]["native_tip"].as_str().unwrap();
+    git(&source, &["update-ref", "refs/heads/trunk", current_git]);
+    let after_move = inventory();
+    assert!(
+        !attempt(old_git, &["--reftable", "--expect-local", tracked])
+            .status
+            .success()
+    );
+    let next: Value = serde_json::from_slice(&ok(attempt(
+        current_git,
+        &["--reftable", "--expect-local", tracked, "--reuse-boundary"],
+    )))
+    .unwrap();
+    assert_eq!(next["bridge"]["git_tip"], current_git);
+    assert_eq!(next["bridge"]["reused_boundary"]["git_commit"], old_git);
+    assert_eq!(inventory(), after_move);
+    assert_eq!(
+        fs::read(bridge.join("local-note")).unwrap(),
+        b"leave this untouched"
+    );
+    git(&source, &["update-ref", "refs/heads/trunk", old_git]);
+
     ok(ravel(
         home,
         &[
