@@ -1,8 +1,9 @@
 //! Read-only coherent Project release plans. This never promotes any deployment.
 use crate::{
-    project::{METADATA, Project},
+    project::{METADATA, ManifestVersion, Project},
     project_manifest::valid_name,
     run_store::RunStore,
+    snapshot_identity::{Pin, Snapshot},
     snapshots::SnapshotSelector,
 };
 use serde::{Deserialize, Serialize};
@@ -82,6 +83,8 @@ pub struct ReleaseComparison {
     pub before: ReleaseAnchor,
     pub after: ReleaseAnchor,
     pub source_changed: bool,
+    pub manifest_changed: bool,
+    pub components: Vec<ReleaseComponentChange>,
     pub pipeline_changed: bool,
     pub pipeline_config_changed: bool,
     pub migration_before: Migration,
@@ -104,6 +107,84 @@ pub struct ReleaseServiceChange {
     pub after_artifact: Option<String>,
     pub changed: Vec<&'static str>,
     pub affected_by: Vec<String>,
+    pub affected_before: Vec<String>,
+    pub affected_after: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ReleaseComponentChange {
+    pub component: Uuid,
+    pub before: Option<ReleaseComponentAnchor>,
+    pub after: Option<ReleaseComponentAnchor>,
+    pub changed: Vec<&'static str>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ReleaseComponentAnchor {
+    pub repository: Uuid,
+    pub name: String,
+    pub mount: String,
+    pub commit: String,
+    pub tree: String,
+}
+
+fn compare_components(
+    before: &Snapshot,
+    after: &Snapshot,
+    old_manifest: &ManifestVersion,
+    new_manifest: &ManifestVersion,
+) -> Vec<ReleaseComponentChange> {
+    let old: BTreeMap<_, _> = old_manifest
+        .manifest
+        .components
+        .iter()
+        .zip(&before.pins)
+        .map(|(c, p)| (c.id, (c, p)))
+        .collect();
+    let new: BTreeMap<_, _> = new_manifest
+        .manifest
+        .components
+        .iter()
+        .zip(&after.pins)
+        .map(|(c, p)| (c.id, (c, p)))
+        .collect();
+    let ids: BTreeSet<_> = old.keys().chain(new.keys()).copied().collect();
+    let anchor =
+        |(component, pin): &(&crate::project_manifest::Component, &Pin)| ReleaseComponentAnchor {
+            repository: pin.repository,
+            name: component.name.clone(),
+            mount: component.mount.clone(),
+            commit: pin.commit.to_string(),
+            tree: pin.tree.to_string(),
+        };
+    ids.into_iter()
+        .filter_map(|component| {
+            let (a, b) = (old.get(&component), new.get(&component));
+            let mut changed = Vec::new();
+            match (a, b) {
+                (Some((a, ap)), Some((b, bp))) => {
+                    if ap.commit != bp.commit {
+                        changed.push("commit");
+                    }
+                    if ap.tree != bp.tree {
+                        changed.push("tree");
+                    }
+                    if a != b {
+                        changed.push("manifest_component");
+                    }
+                }
+                (None, Some(_)) => changed.push("added"),
+                (Some(_), None) => changed.push("removed"),
+                (None, None) => unreachable!("id comes from one exact manifest"),
+            }
+            (!changed.is_empty()).then(|| ReleaseComponentChange {
+                component,
+                before: a.map(anchor),
+                after: b.map(anchor),
+                changed,
+            })
+        })
+        .collect()
 }
 
 fn compare_plans(before: &ReleasePlan, after: &ReleasePlan) -> ReleaseComparison {
@@ -168,35 +249,49 @@ fn compare_plans(before: &ReleasePlan, after: &ReleasePlan) -> ReleaseComparison
             after_artifact: b.map(|s| s.artifact.clone()),
             changed: changes,
             affected_by: Vec::new(),
+            affected_before: Vec::new(),
+            affected_after: Vec::new(),
         });
     }
-    let mut inverse: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
-    for service in before
-        .evidence
-        .services
-        .iter()
-        .chain(&after.evidence.services)
-    {
-        for dependency in &service.requires {
-            inverse.entry(dependency).or_default().insert(&service.name);
+    // Evaluate reachability inside each verified endpoint. Taking the union
+    // of edges first can invent paths no running deployment ever had.
+    for (plan, previous) in [(before, true), (after, false)] {
+        let mut inverse: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+        for service in &plan.evidence.services {
+            for dependency in &service.requires {
+                inverse.entry(dependency).or_default().push(&service.name);
+            }
+        }
+        for &direct in &directly_affected {
+            let mut visited = BTreeSet::from([direct]);
+            let mut pending = vec![direct];
+            while let Some(name) = pending.pop() {
+                if let Some(dependents) = inverse.get(name) {
+                    pending.extend(dependents.iter().copied().filter(|n| visited.insert(*n)));
+                }
+            }
+            for other in visited.into_iter().filter(|&name| name != direct) {
+                let i = services
+                    .binary_search_by(|s| s.name.as_str().cmp(other))
+                    .expect("an endpoint path contains only checked services");
+                let affected = if previous {
+                    &mut services[i].affected_before
+                } else {
+                    &mut services[i].affected_after
+                };
+                affected.push(direct.into());
+            }
         }
     }
-    // Use both endpoint dependency graphs. A removed or retargeted edge
-    // still explains impact from the old generation. Union can contain a
-    // cycle although the two plans are each DAGs, so visit each node once.
-    for direct in directly_affected {
-        let mut visited = BTreeSet::from([direct]);
-        let mut pending = vec![direct];
-        while let Some(name) = pending.pop() {
-            if let Some(dependents) = inverse.get(name) {
-                pending.extend(dependents.iter().copied().filter(|n| visited.insert(*n)));
-            }
-        }
-        for other in visited.into_iter().filter(|&name| name != direct) {
-            if let Ok(i) = services.binary_search_by(|s| s.name.as_str().cmp(other)) {
-                services[i].affected_by.push(direct.into());
-            }
-        }
+    for service in &mut services {
+        service.affected_by = service
+            .affected_before
+            .iter()
+            .chain(&service.affected_after)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .cloned()
+            .collect();
     }
     let anchor = |plan: &ReleasePlan| ReleaseAnchor {
         plan: plan.id.clone(),
@@ -207,6 +302,8 @@ fn compare_plans(before: &ReleasePlan, after: &ReleasePlan) -> ReleaseComparison
         before: anchor(before),
         after: anchor(after),
         source_changed: before.evidence.content != after.evidence.content,
+        manifest_changed: false,
+        components: Vec::new(),
         pipeline_changed: before.evidence.pipeline != after.evidence.pipeline,
         pipeline_config_changed: before.evidence.config != after.evidence.config,
         migration_before: before.evidence.migration,
@@ -297,9 +394,23 @@ impl Project {
         after: ReleaseSelection<'_>,
     ) -> io::Result<ReleaseComparison> {
         let store = RunStore::open_read_only(&self.info().root.join(METADATA))?;
-        let before = self.plan_recorded_with(&store, before.snapshot, before.run, before.spec)?;
-        let after = self.plan_recorded_with(&store, after.snapshot, after.run, after.spec)?;
-        Ok(compare_plans(&before, &after))
+        let (old_snapshot, new_snapshot) = self.snapshot_pair(before.snapshot, after.snapshot)?;
+        let old = self.plan_recorded_snapshot(&store, &old_snapshot, before.run, before.spec)?;
+        let new = self.plan_recorded_snapshot(&store, &new_snapshot, after.run, after.spec)?;
+        let mut result = compare_plans(&old, &new);
+        result.manifest_changed = old_snapshot.manifest != new_snapshot.manifest;
+        let old_manifest = self.snapshot_manifest(old_snapshot.manifest)?;
+        let new_manifest = result
+            .manifest_changed
+            .then(|| self.snapshot_manifest(new_snapshot.manifest))
+            .transpose()?;
+        result.components = compare_components(
+            &old_snapshot,
+            &new_snapshot,
+            &old_manifest,
+            new_manifest.as_ref().unwrap_or(&old_manifest),
+        );
+        Ok(result)
     }
 
     pub fn release_plan(
@@ -363,8 +474,17 @@ impl Project {
         run: Uuid,
         spec: &ReleaseSpec,
     ) -> io::Result<ReleasePlan> {
+        self.plan_recorded_snapshot(store, &self.resolve_snapshot(selector)?, run, spec)
+    }
+
+    fn plan_recorded_snapshot(
+        &self,
+        store: &RunStore,
+        snapshot: &Snapshot,
+        run: Uuid,
+        spec: &ReleaseSpec,
+    ) -> io::Result<ReleasePlan> {
         let ordered = spec.ordered()?;
-        let snapshot = self.resolve_snapshot(selector)?;
         let receipt = store.receipt(run)?;
         let id = snapshot.id.to_string();
         let content = snapshot.content.to_string();
@@ -572,5 +692,38 @@ mod comparison_tests {
         assert_eq!(compared.services[0].changed, ["dependencies"]);
         assert_eq!(compared.services[0].affected_by, ["b"]);
         assert_eq!(compared.services[1].affected_by, ["a"]);
+    }
+    #[test]
+    fn comparison_never_stitches_a_dependency_path_across_generations() {
+        let project = Uuid::new_v4();
+        let before = plan(
+            project,
+            "before",
+            Migration::None,
+            vec![
+                service("app", "first", "app", &[]),
+                service("middle", "same", "middle", &["app"]),
+                service("edge", "same", "edge", &[]),
+            ],
+        );
+        let after = plan(
+            project,
+            "after",
+            Migration::None,
+            vec![
+                service("app", "second", "app", &[]),
+                service("middle", "same", "middle", &[]),
+                service("edge", "same", "edge", &["middle"]),
+            ],
+        );
+        let result = compare_plans(&before, &after);
+        let edge = &result.services[1];
+        let middle = &result.services[2];
+        assert_eq!(edge.name, "edge");
+        assert_eq!(edge.affected_by, ["middle"]);
+        assert_eq!(edge.affected_after, ["middle"]);
+        assert!(edge.affected_before.is_empty());
+        assert_eq!(middle.affected_before, ["app"]);
+        assert!(middle.affected_after.is_empty());
     }
 }

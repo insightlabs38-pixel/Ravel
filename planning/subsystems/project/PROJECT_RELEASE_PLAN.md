@@ -39,10 +39,13 @@ Manual promotion or rollback fences the policy when it changes desired state. Re
 published Snapshot and successful full Run pairs. It reads authority and
 artifact identities, not payload bodies or backend environment values.
 The report distinguishes producer changes from changed service artifacts
-and follows both dependency graphs to report downstream effects. It
-does not authorize promotion, start a provider, or change a route.
+and reports affected dependents in each generation separately. It never
+combines edges from different generations into a path. It also reports
+which exact component pins or manifest bindings changed, independently
+of whether an artifact changed. It does not authorize promotion, start
+a provider, or change a route.
 
 `RAVEL_RELEASE_COMPARISON_PROOF=1 bash scripts/project-static-session-dogfood.sh`
-verifies a changed service, its affected unchanged dependent, an unrelated
-service, and refusal of a failed Run. The same session checks that the
+verifies exact pins from two independent repositories, a changed service,
+its affected unchanged dependent, an unrelated service, and refusal of a failed Run. The same session checks that the
 last healthy deployment survives failure and restart.

@@ -31,7 +31,7 @@ if [[ "${RAVEL_RELEASE_COMPARISON_PROOF:-0}" == 1 ]]; then
     cat >>"$d/app/pipeline.toml" <<'TOML'
 [[tasks]]
 name='fixed'
-argv=['/bin/sh','-c','printf fixed > policy.txt']
+argv=['/bin/sh','-c','cp lib/policy policy.txt']
 outputs=['policy.txt']
 TOML
 fi
@@ -47,6 +47,15 @@ r app init >/dev/null
 commit page pipeline.toml
 r project project init session-fixture >/dev/null
 r project project component add app --repo "$d/app" --mount app >/dev/null
+if [[ "${RAVEL_RELEASE_COMPARISON_PROOF:-0}" == 1 ]]; then
+    mkdir "$d/lib"
+    r lib init >/dev/null
+    printf 'stable policy\n' >"$d/lib/policy"
+    printf 'first notes\n' >"$d/lib/notes"
+    r lib add policy notes >/dev/null
+    r lib commit -m 'initial companion' --author-name Fixture --author-email fixture@example.test >/dev/null
+    r project project component add lib --repo "$d/lib" --mount lib >/dev/null
+fi
 pipeline="$(r app pipeline validate pipeline.toml | j pipeline)"
 first="$(r project project snapshot create | j snapshot.id)"
 r project project rollout init local --port "$port" >/dev/null
@@ -101,7 +110,14 @@ test "$(get)" = first
 if r project project rollout supervise local pipeline.toml --component app --trusted-host --requests 1 >"$d/duplicate" 2>&1; then exit 1; fi
 printf 'second\n' >"$d/app/page"
 commit page
-second="$(r project project snapshot create --expect "$first" --pin app=@ | j snapshot.id)"
+second_pins=(--pin app=@)
+if [[ "${RAVEL_RELEASE_COMPARISON_PROOF:-0}" == 1 ]]; then
+    printf 'second notes\n' >"$d/lib/notes"
+    r lib add notes >/dev/null
+    r lib commit -m 'edit non-artifact companion input' --author-name Fixture --author-email fixture@example.test >/dev/null
+    second_pins+=(--pin lib=@)
+fi
+second="$(r project project snapshot create --expect "$first" "${second_pins[@]}" | j snapshot.id)"
 second_run="$(await_run "$second" succeeded)"
 await_promotion "$second_run"
 test "$(get)" = second
@@ -127,9 +143,15 @@ x=json.load(open(sys.argv[1]))
 assert x["deployed"] is False and x["payload_read"] is False
 comp=x["release_compare"]
 assert comp["source_changed"] is True and comp["pipeline_changed"] is False
+assert comp["manifest_changed"] is False
+by_mount={row["before"]["mount"]:row for row in comp["components"]}
+assert set(by_mount) == {"app", "lib"}
+assert all(row["changed"] == ["commit", "tree"] for row in by_mount.values())
+assert len({row["before"]["repository"] for row in by_mount.values()}) == 2
 rows={row["name"]:row for row in comp["services"]}
 assert rows["site"]["changed"] == ["artifact"]
 assert rows["policy"]["status"] == "unchanged" and rows["policy"]["affected_by"] == ["site"]
+assert rows["policy"]["affected_before"] == rows["policy"]["affected_after"] == ["site"]
 assert rows["help"]["status"] == "unchanged" and not rows["help"]["affected_by"]
 print(json.dumps(x, sort_keys=True))
 PY_COMPARE
