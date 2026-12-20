@@ -59,7 +59,7 @@ pub fn import_pinned_ref_set(
     )
 }
 
-fn read_pins(manifest: &Path, algorithm: GitAlgorithm) -> io::Result<SourceRefs> {
+pub(super) fn read_pins(manifest: &Path, algorithm: GitAlgorithm) -> io::Result<SourceRefs> {
     let input = crate::io::open_regular_nofollow(manifest)?;
     let bytes = crate::io::read_bounded(input, MAX_REF_SET_BYTES)?;
     let pins: RefSet = serde_json::from_slice(&bytes).map_err(git_err)?;

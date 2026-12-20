@@ -3288,6 +3288,72 @@ fn shallow_partial_git_recovers_exact_parents_and_blobs_from_offline_stores() {
         assert_eq!(git(&returned, &["rev-list", "HEAD"]), expected);
         assert_eq!(git(&returned, &["show", "HEAD:new"]), "shallow tip content");
         git(&returned, &["fsck", "--strict"]);
+
+        // Now remove the only advertised local branch and recover two
+        // explicit rooted histories together from those same offline stores.
+        let ref_set = home.join("approved.json");
+        fs::write(
+            &ref_set,
+            serde_json::json!({
+                "schema": 1, "algorithm": algorithm, "head": "approved",
+                "branches": [{"name": "approved", "oid": tip}, {"name": "before", "oid": old}]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        git(&source, &["update-ref", "-d", "refs/heads/main"]);
+        assert!(git(&source, &["for-each-ref", "refs/heads"]).is_empty());
+        let pinned = home.join("pinned");
+        let output = import(
+            &pinned,
+            &[
+                "--local-partial",
+                "--ref-set",
+                ref_set.to_str().unwrap(),
+                "--missing-from",
+                tip_donor.to_str().unwrap(),
+                "--missing-from",
+                parent_donor.to_str().unwrap(),
+                "--compact-blobs",
+                "--group-metadata",
+            ],
+        );
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(result["import"]["branches"], 2);
+        assert_eq!(result["import"]["head"], "approved");
+        assert!(
+            result["import"]["locally_recovered_objects"]
+                .as_u64()
+                .unwrap()
+                >= 2
+        );
+        cli(&pinned, &["verify", "--deep"]);
+        let reverse = home.join("pinned.git");
+        cli(
+            &pinned,
+            &[
+                "git",
+                "export",
+                "--algorithm",
+                algorithm,
+                "--into",
+                reverse.to_str().unwrap(),
+            ],
+        );
+        assert_eq!(git(&reverse, &["rev-parse", "HEAD"]), tip);
+        assert_eq!(git(&reverse, &["rev-parse", "refs/heads/before"]), old);
+        assert_eq!(git(&reverse, &["rev-list", "HEAD"]), expected);
+        assert_eq!(
+            fs::read(source.join(".git/shallow")).unwrap(),
+            before_boundary
+        );
+        assert_eq!(fs::read(source.join(".git/config")).unwrap(), before_config);
+        git(&reverse, &["fsck", "--strict"]);
     }
 }
 

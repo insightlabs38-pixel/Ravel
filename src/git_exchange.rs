@@ -358,7 +358,10 @@ mod partial;
 mod reftable;
 mod shallow;
 pub use linked::import_linked_worktree;
-pub use partial::{GitPartialOptions, import_local_partial, import_local_partial_with_donors};
+pub use partial::{
+    GitPartialOptions, import_local_partial, import_local_partial_with_donors,
+    import_pinned_ref_set_with_donors,
+};
 pub use reftable::import_reftable;
 pub use shallow::import_shallow_from_donor;
 

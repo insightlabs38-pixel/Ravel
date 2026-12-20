@@ -287,6 +287,18 @@ object store after its refs were removed. The source was offline for
 reverse export. Exact refs, ordered parents, deep native validation
 and strict Git fsck matched. Reproduce with `scripts/git-ref-set-holdout.py`.
 
+Combine the manifest with `--local-partial` and repeated
+`--missing-from LOCAL_GIT` to restore approved roots from complementary
+offline stores. The source can have no local branches. Only the manifest
+chooses branches and tags; donors provide missing exact objects, and no
+promisor remote is consulted. The source shallow boundary and config
+stay unchanged.
+
+[Real Ravel and QOI receipts](../../research/exchange/GIT_PARTIAL_PINNED_REF_SET.jsonl)
+recovered 597 and 379 exact Git Commits, with two refs each. A depth-four
+blobless source and either donor alone were insufficient. Reproduce with
+`RAVEL_REF_SET=1 bash scripts/git-shallow-partial-holdout.sh RAVEL REPO COMMIT`.
+
 ## Pinned inbound Git bridge
 
 Create an inactive branch with a preview, then repeat without `--plan`:

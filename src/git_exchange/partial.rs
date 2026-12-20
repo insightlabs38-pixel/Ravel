@@ -36,6 +36,48 @@ pub fn import_local_partial_with_donors(
     reftable: bool,
     donor_paths: &[&Path],
 ) -> io::Result<GitImport> {
+    import_local_partial_roots(
+        directory,
+        into,
+        PartialRoots::Advertised { branch, reftable },
+        options,
+        donor_paths,
+    )
+}
+
+/// Restore exactly the roots of a reviewed ref set using only the approved
+/// local partial source and donor object stores.
+pub fn import_pinned_ref_set_with_donors(
+    directory: &Path,
+    into: &Path,
+    manifest: &Path,
+    options: GitImportOptions,
+    donor_paths: &[&Path],
+) -> io::Result<GitImport> {
+    import_local_partial_roots(
+        directory,
+        into,
+        PartialRoots::Pinned(manifest),
+        options,
+        donor_paths,
+    )
+}
+
+enum PartialRoots<'a> {
+    Advertised {
+        branch: Option<&'a BranchName>,
+        reftable: bool,
+    },
+    Pinned(&'a Path),
+}
+
+fn import_local_partial_roots(
+    directory: &Path,
+    into: &Path,
+    roots: PartialRoots<'_>,
+    options: GitImportOptions,
+    donor_paths: &[&Path],
+) -> io::Result<GitImport> {
     large_stream::supported_platform()?;
     if donor_paths.len() > 64 {
         return Err(invalid(
@@ -45,6 +87,12 @@ pub fn import_local_partial_with_donors(
     let git = open_local_layout(directory, shallow::Layout::Optional, true)?;
     let git_dir = git.git_dir().to_owned();
     let format = git.object_hash();
+    let pinned = match roots {
+        PartialRoots::Advertised { .. } => None,
+        PartialRoots::Pinned(path) => {
+            Some(ref_set::read_pins(path, GitAlgorithm::from_hash(format)?)?)
+        }
+    };
     let boundary = shallow::optional_boundary_seal(&git_dir, format)?;
     let check_boundary = || {
         if shallow::optional_boundary_seal(&git_dir, format)? != boundary {
@@ -76,7 +124,11 @@ pub fn import_local_partial_with_donors(
         donors.push(donor);
     }
     let partial_bodies = Some(PartialBodies { donors: &donors });
-    if reftable {
+    if let PartialRoots::Advertised {
+        branch,
+        reftable: true,
+    } = roots
+    {
         return reftable::import_reftable_with(
             directory,
             git,
@@ -87,19 +139,29 @@ pub fn import_local_partial_with_donors(
             check_boundary,
         );
     }
+    let branch = match roots {
+        PartialRoots::Advertised { branch, .. } => branch,
+        PartialRoots::Pinned(_) => None,
+    };
     let limits = options.limits()?;
     crate::bundle::restore_new(
         into,
         |target| {
-            Ok(import_preopened(
+            Ok(import_resolved(
                 git,
                 target,
-                branch,
                 ImportSettings {
                     limits,
                     checkout: options.checkout,
                     precreated: true,
                     partial_bodies,
+                },
+                |git| {
+                    if let Some(r) = &pinned {
+                        Ok((r.clone(), 0))
+                    } else {
+                        read_selected_source_refs(git, branch)
+                    }
                 },
                 check_boundary,
                 || {},

@@ -386,7 +386,7 @@ enum GitCommand {
         #[arg(long, conflicts_with_all = ["branch", "linked_common", "complete_donor", "reftable"])]
         from_commit: Option<String>,
         /// Restore a manifest of exact local Git branch and tag object IDs.
-        #[arg(long, conflicts_with_all = ["branch", "from_commit", "local_partial", "linked_common", "complete_donor", "reftable"])]
+        #[arg(long, conflicts_with_all = ["branch", "from_commit", "linked_common", "complete_donor", "reftable"])]
         ref_set: Option<PathBuf>,
         /// Also materialize the imported active branch before publishing the new repository.
         #[arg(long)]
@@ -1751,17 +1751,24 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
                 large_blob_budget: *large_blob_budget,
             };
             let report = if *local_partial {
-                git_exchange::import_local_partial_with_donors(
-                    source,
-                    into,
-                    branch.as_ref(),
-                    options,
-                    *reftable,
-                    &missing_from
-                        .iter()
-                        .map(PathBuf::as_path)
-                        .collect::<Vec<_>>(),
-                )?
+                let donors = missing_from
+                    .iter()
+                    .map(PathBuf::as_path)
+                    .collect::<Vec<_>>();
+                if let Some(manifest) = ref_set {
+                    git_exchange::import_pinned_ref_set_with_donors(
+                        source, into, manifest, options, &donors,
+                    )?
+                } else {
+                    git_exchange::import_local_partial_with_donors(
+                        source,
+                        into,
+                        branch.as_ref(),
+                        options,
+                        *reftable,
+                        &donors,
+                    )?
+                }
             } else if let Some(manifest) = ref_set {
                 git_exchange::import_pinned_ref_set(source, into, manifest, options)?
             } else if let Some(pin) = from_commit {
