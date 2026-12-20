@@ -1896,6 +1896,77 @@ fn selected_gitlinks_round_trip_as_typed_independent_pins_without_donor_files() 
         assert!(!refused.status.success());
         assert!(!plain.exists());
 
+        let nested_donor = home.join("donor-offline");
+        // The explicitly authorized donor's branch and working bytes no
+        // longer match what the native superproject recorded.
+        fs::write(
+            nested_donor.join("nested/core"),
+            b"newly committed successor",
+        )
+        .unwrap();
+        git(&nested_donor, &["add", "nested/core"]);
+        git(
+            &nested_donor,
+            &["commit", "-m", "successor after the pinned input"],
+        );
+        fs::write(
+            nested_donor.join("nested/core"),
+            b"dirty donor must not be imported",
+        )
+        .unwrap();
+        let correct = format!("deps/tool={}", nested_donor.display());
+        // A different repository can legitimately hold the same immutable
+        // commit. Use an empty same-format donor to prove an actually missing pin.
+        let missing_donor = home.join("empty-donor");
+        fs::create_dir(&missing_donor).unwrap();
+        git(
+            &missing_donor,
+            &["init", "--bare", &format!("--object-format={algorithm}")],
+        );
+        let wrong = format!("deps/tool={}", missing_donor.display());
+        let misplaced = format!("deps/unbound={}", nested_donor.display());
+        let absent = home.join("not-published");
+        for extra in [
+            vec!["--bind", wrong.as_str()],
+            vec!["--bind", misplaced.as_str()],
+            vec!["--bind", correct.as_str(), "--donor-budget", "1"],
+            vec!["--bind", correct.as_str(), "--bind", correct.as_str()],
+        ] {
+            let refusal = Command::new(env!("CARGO_BIN_EXE_ravel"))
+                .arg("--at")
+                .arg(&native)
+                .args(["git", "materialize", "--into"])
+                .arg(&absent)
+                .args(&extra)
+                .output()
+                .unwrap();
+            assert!(!refusal.status.success(), "{extra:?}: {refusal:?}");
+            assert!(!absent.exists());
+        }
+        let bound = home.join("explicit-bound-export");
+        let result = cli(
+            &native,
+            &[
+                "git",
+                "materialize",
+                "--into",
+                bound.to_str().unwrap(),
+                "--bind",
+                &correct,
+            ],
+        );
+        assert_eq!(result["materialized"]["bindings"][0]["git_commit"], pin);
+        assert_eq!(
+            fs::read(bound.join("deps/tool/nested/core")).unwrap(),
+            b"original text\n"
+        );
+        assert_eq!(
+            fs::read(bound.join(".gitmodules")).unwrap(),
+            b"[submodule \"tool\"]\n\tpath = deps/tool\n\turl = ../independent-tool\n"
+        );
+        assert!(!bound.join("deps/tool/.git").exists());
+        assert!(!native.join("deps/tool").exists());
+
         let bundle = home.join("refs.bundle");
         cli(
             &native,

@@ -45,7 +45,7 @@ pub fn import_preserving_gitlinks(
     )
 }
 
-pub(super) fn read_gitlink(repo: &Repository, id: ObjectId) -> io::Result<GitId> {
+pub(crate) fn read_gitlink(repo: &Repository, id: ObjectId) -> io::Result<GitId> {
     read_pin(repo.pool(), id)
 }
 
@@ -87,4 +87,47 @@ pub fn gitlink_pins(
         }
     }
     Ok((id.to_string(), pins))
+}
+
+/// Decode only the exact donor snapshot. Neither the parent's history nor a
+/// source branch is needed when no ref is being created.
+pub(crate) fn translate_bound_tree(
+    source: &Path,
+    id: GitId,
+    pool: &crate::pool::LoosePool,
+    remaining: &mut u64,
+) -> io::Result<ObjectId> {
+    let mut git = open_local(source)?;
+    if id.kind() != git.object_hash() || id.is_null() {
+        return Err(invalid(
+            "Gitlink and approved donor use different object formats",
+        ));
+    }
+    git.object_cache_size(8 << 20);
+    let commit = read_git_object(&git, id, GitKind::Commit)?
+        .try_into_commit()
+        .map_err(git_err)?;
+    let used_before_tree = commit.data.len() as u64;
+    let tree = commit.decode().map_err(git_err)?.tree();
+    let tree_budget = remaining
+        .checked_sub(used_before_tree)
+        .ok_or_else(|| invalid("bound Git tree exceeds decoded input budget"))?;
+    let (native, used) = pool.populate_provisional(|pool| {
+        let mut reader = ImportReader {
+            git: &git,
+            pool,
+            map: HashMap::new(),
+            limits: ImportLimits {
+                total_bytes: Some(tree_budget),
+                ..NORMAL_IMPORT
+            },
+            bytes: 0,
+            large_bytes_left: None,
+            preserved_signed_commits: 0,
+        };
+        let native = reader.translate(tree, GitKind::Tree)?;
+        Ok((native.id, reader.bytes))
+    })?;
+    *remaining -= used_before_tree + used;
+    Ok(native)
 }

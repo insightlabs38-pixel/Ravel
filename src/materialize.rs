@@ -26,6 +26,11 @@ mod linked_export;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use linked_export::MaterializedWithLinks;
 
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+mod bound_gitlinks;
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+pub use bound_gitlinks::{GitlinkBinding, MaterializedGitlinks};
+
 const MARKER: &str = ".ravel";
 const MAX_ENTRIES: usize = 1_000_000;
 const PATH_BUDGET: usize = 64 << 20;
@@ -495,8 +500,18 @@ impl Manifest {
     fn collect_with_links(
         tree: ObjectId,
         selection: Option<&BTreeSet<String>>,
+        reader: impl FnMut(ObjectId) -> io::Result<MetadataObject>,
+        allow_links: bool,
+    ) -> io::Result<Self> {
+        Self::collect_policy(tree, selection, reader, allow_links, false)
+    }
+
+    fn collect_policy(
+        tree: ObjectId,
+        selection: Option<&BTreeSet<String>>,
         mut reader: impl FnMut(ObjectId) -> io::Result<MetadataObject>,
         allow_links: bool,
+        allow_gitlinks: bool,
     ) -> io::Result<Self> {
         let mut entries = BTreeMap::new();
         let mut pending = vec![(String::new(), tree, 0u16)];
@@ -557,6 +572,7 @@ impl Manifest {
                     Mode::File => files += 1,
                     Mode::Executable if cfg!(any(unix, windows)) => files += 1,
                     Mode::Symlink if allow_links => (),
+                    Mode::Gitlink if allow_gitlinks => (),
                     mode => {
                         let unavailable = match mode {
                             Mode::Executable => "executable permissions",

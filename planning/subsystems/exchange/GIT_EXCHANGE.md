@@ -385,3 +385,19 @@ with an independent app. Its nine materialized files excluded a later
 dirty library edit; Git separately verified the exact historical export.
 [Receipt](../../research/exchange/GIT_PIN_PROJECT_HOLDOUT.json) and
 [reproducer](../../../scripts/git-pin-project-holdout.sh).
+
+Use `ravel git materialize --bind deps/tool=/local/tool --into FRESH`
+from the native superproject when you have an explicitly approved local
+Git donor for each recorded pin. The donor's current branch is irrelevant:
+Ravel verifies only the exact pinned Commit and its snapshot contents,
+not the donor's history. A combined new plain directory is published only
+after verifying both original and bound content; no working copy or ref
+is changed. Repeat the binding for every Gitlink in the selected revision.
+Set `--donor-budget BYTES` to change the total decoded donor budget;
+ordinary Git object bounds still apply in this command. Nested Gitlinks and donor symlinks still require separate support.
+
+The QOI holdout exported ten exact files from the plain parent plus bound
+donor, with the parent's Git source offline. It decoded 53,843 donor
+bytes from the historical Commit and current tree, not the donor's complete
+history. [Receipt](../../research/exchange/GIT_BOUND_TREE_HOLDOUT.json)
+and [reproducer](../../../scripts/git-bound-tree-holdout.sh).

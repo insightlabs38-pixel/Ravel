@@ -283,8 +283,8 @@ pub fn import_with_large_blob_budget(
 }
 
 mod gitlinks;
-pub(crate) use gitlinks::verify_gitlink_blob;
 pub use gitlinks::{GitlinkPin, gitlink_pins, import_preserving_gitlinks};
+pub(crate) use gitlinks::{read_gitlink, translate_bound_tree, verify_gitlink_blob};
 mod linked;
 mod shallow;
 pub use linked::import_linked_worktree;

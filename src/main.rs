@@ -397,6 +397,20 @@ enum GitCommand {
         #[arg(default_value = "@")]
         revision: ravel::selector::Revision,
     },
+    /// Export one native tree with every Gitlink bound to an explicit local donor.
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    Materialize {
+        #[arg(default_value = "@")]
+        revision: ravel::selector::Revision,
+        #[arg(long)]
+        into: PathBuf,
+        /// Bind one exact native path to its complete local Git object store (PATH=REPO).
+        #[arg(long = "bind", required = true)]
+        bindings: Vec<ravel::materialize::GitlinkBinding>,
+        /// Maximum decoded bytes examined across all independent donor snapshots.
+        #[arg(long, default_value_t = 512 << 20)]
+        donor_budget: u64,
+    },
     /// Inspect selected local Git history without creating a native repository.
     Inspect {
         source: PathBuf,
@@ -1637,6 +1651,31 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
                     } else {
                         "Working files were not checked out."
                     }
+                )
+            }
+        }
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        GitCommand::Materialize {
+            revision,
+            into,
+            bindings,
+            donor_budget,
+        } => {
+            let result = repository_at(cli)?.materialize_bound_gitlinks(
+                revision,
+                bindings,
+                into,
+                *donor_budget,
+            )?;
+            if cli.json {
+                writeln!(out, "{}", json!({"schema":1, "materialized":result}))
+            } else {
+                writeln!(
+                    out,
+                    "{}: materialized {} files with {} explicitly bound Gitlinks.",
+                    result.tree.commit,
+                    result.tree.files,
+                    result.bindings.len()
                 )
             }
         }
