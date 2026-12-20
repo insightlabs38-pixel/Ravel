@@ -33,7 +33,7 @@ mod host_task_timing;
 pub mod impact;
 pub mod index;
 pub mod io;
-#[cfg(unix)]
+#[cfg(any(unix, all(windows, feature = "windows-host")))]
 mod isolated_tasks;
 pub mod journal;
 pub mod json_diff;

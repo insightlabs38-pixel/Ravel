@@ -1,8 +1,10 @@
 //! Private task checkouts and verified DAG artifact handoff for trusted host CI.
+#[cfg(unix)]
+use crate::object::blob_hasher;
 use crate::{
     artifacts::{Artifact, ArtifactEntry},
     format::Mode,
-    object::{ObjectId, blob_hasher},
+    object::ObjectId,
     path::{RepoPath, portable_spelling},
     pipeline::Task,
     pool::LoosePool,
@@ -10,15 +12,17 @@ use crate::{
     run_store::RunStore,
 };
 use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt};
+#[cfg(unix)]
 use cap_std::fs::PermissionsExt as CapPermissionsExt;
 use cap_std::{
     ambient_authority,
     fs::{Dir, OpenOptions},
 };
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use std::{
     collections::{BTreeMap, BTreeSet},
     io::{self, Read, Write},
-    os::unix::fs::PermissionsExt,
     path::Path,
     time::{Duration, Instant},
 };
@@ -55,10 +59,21 @@ pub(crate) fn prepare(
         }
         Ok(())
     };
+    #[cfg(unix)]
     let projection = if task.deterministic_host_cache {
         project_sources(task, &exact, &output, &mut bounds, &mut buffer, &mut check)?;
         Some(projection_identity(&output, &mut buffer, &mut check)?)
     } else {
+        copy_sources(&exact, &output, 0, &mut bounds, &mut buffer, &mut check)?;
+        None
+    };
+    #[cfg(windows)]
+    let projection = {
+        if task.deterministic_host_cache {
+            return Err(invalid(
+                "Windows isolated tasks do not claim trusted cache identities",
+            ));
+        }
         copy_sources(&exact, &output, 0, &mut bounds, &mut buffer, &mut check)?;
         None
     };
@@ -170,12 +185,14 @@ fn copy_regular(
     {
         return Err(invalid("isolated task source changed while being copied"));
     }
+    #[cfg(unix)]
     if initial.permissions().mode() & 0o111 != 0 {
         apply_mode(&stage, Mode::Executable)?;
     }
     Ok(())
 }
 
+#[cfg(unix)]
 fn project_sources(
     task: &Task,
     source: &Dir,
@@ -240,6 +257,7 @@ fn project_sources(
     Ok(())
 }
 
+#[cfg(unix)]
 fn projection_identity(
     dir: &Dir,
     buffer: &mut [u8],
@@ -445,6 +463,7 @@ fn invalid(message: &'static str) -> io::Error {
 
 // Compute the same selected-input identity before creating a private writable
 // checkout. The caller may only skip that checkout on a verified cache replay.
+#[cfg(unix)]
 pub(crate) fn replay_projection(
     source: &Path,
     task: &Task,
@@ -628,7 +647,7 @@ pub(crate) fn replay_projection(
     Ok(ObjectId(*proof.hash.finalize().as_bytes()))
 }
 
-#[cfg(test)]
+#[cfg(all(unix, test))]
 mod direct_projection_tests {
     use super::*;
     use crate::pipeline::Pipeline;

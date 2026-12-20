@@ -3,7 +3,7 @@ use std::{
     env, fs,
     io::{self, Write},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 fn main() -> io::Result<()> {
@@ -25,6 +25,39 @@ fn main() -> io::Result<()> {
                 std::process::exit(7);
             }
             Ok(())
+        }
+        Some("isolated-fanout") => {
+            let own = env::args().nth(2).ok_or_else(|| io::Error::other("missing fanout name"))?;
+            let arrived = env::var_os("RAVEL_FANOUT_READY")
+                .ok_or_else(|| io::Error::other("missing fanout marker"))?;
+            let sibling = env::var_os("RAVEL_FANOUT_PEER")
+                .ok_or_else(|| io::Error::other("missing sibling marker"))?;
+            fs::write("private.tmp", own.as_bytes())?;
+            let temp = std::path::PathBuf::from(env::var_os("TEMP").unwrap());
+            fs::write(temp.join("task.txt"), own.as_bytes())?;
+            fs::write(arrived, b"started")?;
+            let deadline = Instant::now() + Duration::from_secs(8);
+            while !std::path::Path::new(&sibling).is_file() {
+                if Instant::now() > deadline {
+                    return Err(io::Error::other("fanout task did not overlap its sibling"));
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            if fs::read("private.tmp")? != own.as_bytes()
+                || fs::read(temp.join("task.txt"))? != own.as_bytes()
+            {
+                return Err(io::Error::other("independent task workspace or temp was shared"));
+            }
+            fs::write(format!("{own}.part"), own.as_bytes())
+        }
+        Some("isolated-join") => {
+            if std::path::Path::new("private.tmp").exists() {
+                return Err(io::Error::other("undeclared private input crossed task boundary"));
+            }
+            let mut once = fs::read("left.part")?;
+            once.extend_from_slice(b"+");
+            once.extend(fs::read("right.part")?);
+            fs::write("result.txt", once)
         }
         Some("historical-gate") => {
             if fs::read("indicator.txt")?.starts_with(b"allow") {

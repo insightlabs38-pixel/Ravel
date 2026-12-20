@@ -464,6 +464,15 @@ fn windows_project_probes_and_compositions_are_exact_and_non_authoritative() {
 
 #[test]
 fn windows_project_run_checks_exact_two_component_snapshot_without_release_authority() {
+    windows_project_scope(false);
+}
+
+#[test]
+fn windows_isolated_project_run_keeps_the_same_nonauthoritative_scope() {
+    windows_project_scope(true);
+}
+
+fn windows_project_scope(isolated: bool) {
     use ravel::{
         project::{ComponentSpec, Project},
         snapshots::SnapshotSelector,
@@ -475,6 +484,7 @@ fn windows_project_run_checks_exact_two_component_snapshot_without_release_autho
     fs::create_dir(&project_dir).unwrap();
     let project = Project::initialize(&project_dir, "windows-project").unwrap();
     let main = "main".parse().unwrap();
+    let mode = if isolated { "isolated_jobs=2\n" } else { "" };
     for name in ["app", "lib"] {
         let local = root.path().join(name);
         fs::create_dir(&local).unwrap();
@@ -486,7 +496,7 @@ fn windows_project_run_checks_exact_two_component_snapshot_without_release_autho
             &repo,
             &local,
             &format!(
-                "schema=1\nname='windows-project'\n[[tasks]]\nname='build'\nargv=[{exe},'compose']\noutputs=['result.txt']\n"
+                "schema=1\nname='windows-project'\n{mode}[[tasks]]\nname='build'\nargv=[{exe},'compose']\noutputs=['result.txt']\n"
             ),
         );
         project
@@ -672,28 +682,93 @@ fn windows_timeout_is_not_success_even_if_termination_exit_code_is_zero() {
 }
 
 #[test]
+fn windows_isolated_dag_overlaps_independent_tasks_and_hands_off_only_verified_outputs() {
+    let root = tempfile::tempdir().unwrap();
+    let repo = Repository::initialize(root.path()).unwrap();
+    let exe = fixture(root.path());
+    let left = toml::Value::String(root.path().join("left-started").to_str().unwrap().into());
+    let right = toml::Value::String(root.path().join("right-started").to_str().unwrap().into());
+    let definition = format!(
+        "schema=1\nname='windows-isolated'\nisolated_jobs=2\n         [[tasks]]\nname='left'\nargv=[{exe},'isolated-fanout','left']\noutputs=['left.part']\n         [tasks.environment]\nRAVEL_FANOUT_READY={left}\nRAVEL_FANOUT_PEER={right}\n         [[tasks]]\nname='right'\nargv=[{exe},'isolated-fanout','right']\noutputs=['right.part']\n         [tasks.environment]\nRAVEL_FANOUT_READY={right}\nRAVEL_FANOUT_PEER={left}\n         [[tasks]]\nname='join'\nneeds=['left','right']\nargv=[{exe},'isolated-join']\noutputs=['result.txt']\n"
+    );
+    write_plan(&repo, root.path(), &definition);
+    let receipt = run(root.path(), true);
+    assert_eq!(receipt["state"], "succeeded");
+    assert_eq!(receipt["attempts"].as_array().unwrap().len(), 3);
+    let id = receipt["id"].as_str().unwrap().parse().unwrap();
+    let store = ravel::run_store::RunStore::open_read_only(&root.path().join(".ravel")).unwrap();
+    let outputs = store.run_artifacts(id).unwrap();
+    let join = outputs.iter().find(|(task, _)| task == "join").unwrap();
+    let output = root.path().join("verified-join");
+    store
+        .materialize_artifact(join.1.id.parse().unwrap(), &output)
+        .unwrap();
+    assert_eq!(fs::read(output.join("result.txt")).unwrap(), b"left+right");
+    assert!(!root.path().join("private.tmp").exists());
+
+    write_plan(
+        &repo,
+        root.path(),
+        &format!(
+            "schema=1\nname='windows-isolated-with-failure'\nisolated_jobs=2\n         [[tasks]]\nname='fails'\nargv=[{exe},'historical-gate']\n         [[tasks]]\nname='blocked'\nneeds=['fails']\nargv=[{exe},'write']\n         [[tasks]]\nname='independent'\nargv=[{exe},'write']\noutputs=['result.txt']\n"
+        ),
+    );
+    let failed = run(root.path(), false);
+    let attempts: std::collections::BTreeMap<_, _> = failed["attempts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|task| {
+            (
+                task["task"].as_str().unwrap(),
+                task["state"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        attempts,
+        std::collections::BTreeMap::from([
+            ("blocked", "blocked"),
+            ("fails", "failed"),
+            ("independent", "succeeded"),
+        ])
+    );
+    let id = failed["id"].as_str().unwrap().parse().unwrap();
+    let artifacts = store.run_artifacts(id).unwrap();
+    assert_eq!(artifacts.len(), 1);
+    assert_eq!(artifacts[0].0, "independent");
+}
+
+#[test]
 fn windows_cancellation_and_owner_exit_leave_exact_terminal_receipts() {
     use std::{
         process::Stdio,
         thread,
         time::{Duration, Instant},
     };
-    for interrupted in [false, true] {
+    for (isolated, interrupted) in [(false, false), (false, true), (true, false), (true, true)] {
         let root = tempfile::tempdir().unwrap();
         let repo = Repository::initialize(root.path()).unwrap();
-        let began = root.path().join("task-started");
-        let ended = root.path().join("task-ended");
+        let tasks = if isolated { 2 } else { 1 };
+        let began: Vec<_> = (0..tasks)
+            .map(|i| root.path().join(format!("task-{i}-started")))
+            .collect();
+        let ended: Vec<_> = (0..tasks)
+            .map(|i| root.path().join(format!("task-{i}-ended")))
+            .collect();
         let quoted = |p: &Path| toml::Value::String(p.to_str().unwrap().to_owned()).to_string();
         let exe = fixture(root.path());
-        write_plan(
-            &repo,
-            root.path(),
-            &format!(
-                "schema=1\nname='windows-lifecycle'\n[[tasks]]\nname='gate'\nargv=[{exe},'lifecycle']\n[tasks.environment]\nRAVEL_FIXTURE_READY={}\nRAVEL_FIXTURE_ENDED={}\n",
-                quoted(&began),
-                quoted(&ended),
-            ),
-        );
+        let mut definition = "schema=1\nname='windows-lifecycle'\n".to_owned();
+        if isolated {
+            definition.push_str("isolated_jobs=2\n");
+        }
+        for i in 0..tasks {
+            definition.push_str(&format!(
+                "[[tasks]]\nname='gate{i}'\nargv=[{exe},'lifecycle']\n[tasks.environment]\nRAVEL_FIXTURE_READY={}\nRAVEL_FIXTURE_ENDED={}\n",
+                quoted(&began[i]), quoted(&ended[i]),
+            ));
+        }
+        write_plan(&repo, root.path(), &definition);
         struct Owned(std::process::Child);
         impl Drop for Owned {
             fn drop(&mut self) {
@@ -720,7 +795,7 @@ fn windows_cancellation_and_owner_exit_leave_exact_terminal_receipts() {
                 .unwrap(),
         );
         let deadline = Instant::now() + Duration::from_secs(12);
-        while !began.is_file() {
+        while began.iter().any(|marker| !marker.is_file()) {
             assert!(
                 owner.0.try_wait().unwrap().is_none(),
                 "owner exited before task announced readiness: {}",
@@ -781,7 +856,7 @@ fn windows_cancellation_and_owner_exit_leave_exact_terminal_receipts() {
             (cutoff + Duration::from_millis(4300)).saturating_duration_since(Instant::now()),
         );
         assert!(
-            !ended.exists(),
+            ended.iter().all(|marker| !marker.exists()),
             "a terminated Windows task wrote a successful completion marker"
         );
     }

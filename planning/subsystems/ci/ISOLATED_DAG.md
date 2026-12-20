@@ -176,3 +176,24 @@ input validation; [Bazel's cache documentation](https://bazel.build/remote/cachi
 separates action results from output bodies. Ravel applies the same
 separation to verified Project inputs and local Run receipts without
 weakening their authority gates.
+
+### Windows trusted native profile
+
+Windows can dispatch pinned standalone and Project development tasks in
+independent writable checkouts with the same verified dependency handoff.
+Choose `isolated_jobs` in the committed pipeline; the default remains
+serial. Each task gets its own Job, temporary directory and bounded
+logs. Dependencies only see declared verified artifacts. A failed task
+blocks its dependants, while independent work can finish.
+
+This is not a security sandbox. Windows Project development Runs still
+grant neither protected validation nor release authority. OCI and task
+cache claims remain outside this Windows profile; previews and archive
+rebuilds on Windows retain their explicitly qualified serial behavior.
+
+Initial evidence includes Windows GNU cross-links of the real runner and
+tests, plus the unchanged Linux serial/parallel controls. Native Windows
+runtime qualification is separate and must pass the hosted test before
+making portability or timing claims. The process-tree contract uses
+[Windows Job Objects](https://learn.microsoft.com/en-us/windows/win32/procthread/job-objects),
+not input or network isolation.

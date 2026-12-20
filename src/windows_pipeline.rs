@@ -70,8 +70,29 @@ fn is_executable(path: &Path) -> bool {
         .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
 }
 
+mod parallel;
+
+fn admit_windows_definition(plan: &PipelinePlan, scope: RunScope<'_>) -> io::Result<()> {
+    if plan.definition.uses_oci() {
+        return Err(bad("Windows trusted execution does not run OCI tasks"));
+    }
+    if plan.definition.isolated_jobs.is_some()
+        && (!matches!(scope, RunScope::Full | RunScope::WindowsProjectSnapshot(_))
+            || plan
+                .definition
+                .tasks
+                .iter()
+                .any(|task| task.deterministic_host_cache))
+    {
+        return Err(bad(
+            "Windows isolated tasks support standalone or pinned development Runs without cache reuse",
+        ));
+    }
+    Ok(())
+}
+
 impl RunStore {
-    /// Run a frozen, serial native Windows pipeline. The caller must select
+    /// Run a frozen native Windows pipeline. The caller must select
     /// the trusted-host provider explicitly and materialize its exact source.
     pub fn run_windows_trusted(
         &self,
@@ -112,11 +133,7 @@ impl RunStore {
         retry_of: Option<Uuid>,
     ) -> io::Result<RunReceipt> {
         let plan = project.pipeline_plan(selector, component, pipeline)?;
-        if plan.definition.uses_oci() || plan.definition.isolated_jobs.is_some() {
-            return Err(bad(
-                "Windows trusted execution supports serial native tasks only",
-            ));
-        }
+        admit_windows_definition(&plan, RunScope::WindowsProjectSnapshot(plan.history))?;
         let store = Self::open(&project.info().root.join(crate::project::METADATA), true)?
             .with_artifact_byte_budget(output_budget);
         let exact = crate::snapshots::SnapshotSelector::Id(plan.history);
@@ -179,11 +196,7 @@ impl RunStore {
         retry_of: Option<Uuid>,
         materialize: impl FnOnce(&Path) -> io::Result<()>,
     ) -> io::Result<RunReceipt> {
-        if plan.definition.uses_oci() || plan.definition.isolated_jobs.is_some() {
-            return Err(bad(
-                "Windows trusted execution supports serial native tasks only",
-            ));
-        }
+        admit_windows_definition(plan, scope)?;
         let system_root = env::var_os("SystemRoot")
             .map(PathBuf::from)
             .filter(|p| p.is_absolute())
@@ -206,9 +219,23 @@ impl RunStore {
             return Err(io::Error::new(error.kind(), format!("Run {id}: {error}")));
         }
         let frozen = self.definition(id)?;
-        let source = Dir::open_ambient_dir(&captured, ambient_authority())?;
         let scratch = run.join("temp");
         fs::create_dir(&scratch)?;
+        if let Some(jobs) = frozen.isolated_jobs {
+            return parallel::schedule(
+                self,
+                plan,
+                &frozen,
+                parallel::ScheduleInput {
+                    captured: &captured,
+                    run: &run,
+                    system_root: &system_root,
+                    id,
+                    jobs,
+                },
+            );
+        }
+        let source = Dir::open_ambient_dir(&captured, ambient_authority())?;
         let mut passed = BTreeSet::new();
         for (index, name) in plan.order.iter().enumerate() {
             if self.cancellation_requested(id)? {
@@ -233,77 +260,26 @@ impl RunStore {
                 continue;
             }
             attempt(&db, id, name, "queued", "running", None, None)?;
-            let result = run_task(task, &source, &run, &system_root, index, || {
-                self.cancellation_requested(id)
-            });
-            match result {
-                Ok((status, Stop::Completed)) if status.success() => {
-                    match self.capture_outputs(id, task, &captured) {
-                        Ok(Some(_)) => {
-                            passed.insert(name.clone());
-                        }
-                        Ok(None) => {
-                            attempt(&db, id, name, "running", "succeeded", status.code(), None)?;
-                            passed.insert(name.clone());
-                        }
-                        Err(error) => {
-                            attempt(
-                                &db,
-                                id,
-                                name,
-                                "running",
-                                "failed",
-                                status.code(),
-                                Some(&error.to_string()),
-                            )?;
-                        }
-                    }
+            let result = run_task(
+                task,
+                &source,
+                Work {
+                    source: &captured,
+                    logs: &run,
+                    scratch: &scratch,
+                    system_root: &system_root,
+                    index,
+                },
+                || self.cancellation_requested(id),
+            );
+            match record_attempt(self, &db, id, task, &captured, result)? {
+                Recorded::Succeeded(_) => {
+                    passed.insert(name.clone());
                 }
-                Ok((_, Stop::Cancelled)) => {
-                    attempt(
-                        &db,
-                        id,
-                        name,
-                        "running",
-                        "cancelled",
-                        None,
-                        Some("cancelled by request"),
-                    )?;
+                Recorded::Failed => (),
+                Recorded::Cancelled => {
                     finish(self, id, "cancelled", Some("cancelled by request"))?;
                     return self.receipt(id);
-                }
-                Ok((_, Stop::Deadline)) => {
-                    attempt(
-                        &db,
-                        id,
-                        name,
-                        "running",
-                        "failed",
-                        None,
-                        Some("task deadline exceeded"),
-                    )?;
-                }
-                Ok((status, Stop::Completed)) => {
-                    let (code, reason) = if status.code() == Some(WORKER_START_FAILURE) {
-                        (
-                            None,
-                            "owned Windows worker could not start or observe the task",
-                        )
-                    } else {
-                        (status.code(), VERIFIED_WINDOWS_FAILURE)
-                    };
-                    attempt(&db, id, name, "running", "failed", code, Some(reason))?;
-                }
-                Err(error) => {
-                    attempt(
-                        &db,
-                        id,
-                        name,
-                        "running",
-                        "failed",
-                        None,
-                        Some(&error.to_string()),
-                    )?;
                 }
             }
         }
@@ -320,7 +296,7 @@ impl RunStore {
         self.receipt(id)
     }
 
-    /// Mark a stopped serial Windows Run without repeating its commands.
+    /// Mark a stopped Windows Run without repeating its commands.
     pub fn recover_interrupted(&self, id: Uuid) -> io::Result<RunReceipt> {
         let current = self.receipt(id)?;
         if !matches!(current.state.as_str(), "planned" | "running")
@@ -362,13 +338,79 @@ enum Stop {
     Cancelled,
 }
 
+enum Recorded {
+    Succeeded(Option<crate::artifacts::Artifact>),
+    Failed,
+    Cancelled,
+}
+
+fn record_attempt(
+    store: &RunStore,
+    db: &rusqlite::Connection,
+    id: Uuid,
+    task: &Task,
+    source: &Path,
+    result: io::Result<(ExitStatus, Stop)>,
+) -> io::Result<Recorded> {
+    let name = &task.name;
+    let (state, code, reason, outcome) = match result {
+        Ok((status, Stop::Completed)) if status.success() => {
+            match store.capture_outputs(id, task, source) {
+                Ok(Some(artifact)) => return Ok(Recorded::Succeeded(Some(artifact))),
+                Ok(None) => ("succeeded", status.code(), None, Recorded::Succeeded(None)),
+                Err(error) => (
+                    "failed",
+                    status.code(),
+                    Some(error.to_string()),
+                    Recorded::Failed,
+                ),
+            }
+        }
+        Ok((_, Stop::Cancelled)) => (
+            "cancelled",
+            None,
+            Some("cancelled by request".into()),
+            Recorded::Cancelled,
+        ),
+        Ok((_, Stop::Deadline)) => (
+            "failed",
+            None,
+            Some("task deadline exceeded".into()),
+            Recorded::Failed,
+        ),
+        Ok((status, Stop::Completed)) if status.code() == Some(WORKER_START_FAILURE) => (
+            "failed",
+            None,
+            Some("owned Windows worker could not start or observe the task".into()),
+            Recorded::Failed,
+        ),
+        Ok((status, Stop::Completed)) => (
+            "failed",
+            status.code(),
+            Some(VERIFIED_WINDOWS_FAILURE.into()),
+            Recorded::Failed,
+        ),
+        Err(error) => ("failed", None, Some(error.to_string()), Recorded::Failed),
+    };
+    attempt(db, id, name, "running", state, code, reason.as_deref())?;
+    Ok(outcome)
+}
+
+struct Work<'a> {
+    source: &'a Path,
+    logs: &'a Path,
+    scratch: &'a Path,
+    system_root: &'a Path,
+    index: usize,
+}
+
 fn task_path(
     task: &Task,
     source: &Dir,
-    run: &Path,
+    captured: &Path,
     system_root: &Path,
 ) -> io::Result<(PathBuf, PathBuf, OsString)> {
-    let captured = fs::canonicalize(run.join("source"))?;
+    let captured = fs::canonicalize(captured)?;
     let (directory, cap) = if let Some(directory) = &task.directory {
         let cap = crate::restore::open_parent(source.try_clone()?, directory)?;
         (captured.join(directory), cap)
@@ -442,12 +484,17 @@ fn task_path(
 fn run_task(
     task: &Task,
     source: &Dir,
-    run: &Path,
-    system_root: &Path,
-    index: usize,
+    work: Work<'_>,
     cancel: impl Fn() -> io::Result<bool>,
 ) -> io::Result<(ExitStatus, Stop)> {
-    let (program, directory, path) = task_path(task, source, run, system_root)?;
+    let Work {
+        source: captured,
+        logs,
+        scratch,
+        system_root,
+        index,
+    } = work;
+    let (program, directory, path) = task_path(task, source, captured, system_root)?;
     let mut keys = BTreeSet::new();
     for key in task.environment.keys() {
         let folded = key.to_ascii_uppercase();
@@ -461,8 +508,8 @@ fn run_task(
             ));
         }
     }
-    let out = File::create_new(run.join(format!("{index}.stdout")))?;
-    let err = File::create_new(run.join(format!("{index}.stderr")))?;
+    let out = File::create_new(logs.join(format!("{index}.stdout")))?;
+    let err = File::create_new(logs.join(format!("{index}.stderr")))?;
     let mut limits = ExtendedLimitInfo::new();
     limits.limit_kill_on_job_close();
     let job = Job::create_with_limit_info(&limits).map_err(io::Error::other)?;
@@ -476,8 +523,8 @@ fn run_task(
         .env("SystemRoot", system_root)
         .env("WINDIR", system_root)
         .env("PATH", path)
-        .env("TEMP", run.join("temp"))
-        .env("TMP", run.join("temp"))
+        .env("TEMP", scratch)
+        .env("TMP", scratch)
         .envs(&task.environment)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

@@ -807,7 +807,7 @@ pub(super) fn run(cli: &crate::Cli, c: &PipelineCommand) -> io::Result<()> {
                     || host_cache_from_project.is_some()
                 {
                     return Err(bad(
-                        "Windows trusted execution supports serial standalone or exact Project tasks, without reuse or protected proposals",
+                        "Windows trusted execution supports standalone or exact Project tasks, without reuse or protected proposals",
                     ));
                 }
                 let context = Source::context(cli, source.snapshot.is_some())?;
