@@ -1,0 +1,12 @@
+{
+  "applied_after_explicit_continue": true,
+  "delete_modify_refused": true,
+  "deleted_index": 13,
+  "exact_result": "1c0be1f06e7e25153bdde37201d74d182df32f89e16c01597d221f0e7d892b7c",
+  "ordinary_defaults_unchanged": true,
+  "original_rows": 35,
+  "side_swap_equal": true,
+  "source_blob": "b5afeb3c0f2f9a4fe49890ab718c565962ad57ca",
+  "source_commit": "c331e9ca30b539cb5104150cabd654b6d6cd011c",
+  "previous_reader_revision": "4c44c0d14107771485de4085a644722817d5b1401b375617d7ce0b8c09e7cbe5"
+}

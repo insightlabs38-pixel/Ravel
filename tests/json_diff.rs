@@ -544,17 +544,52 @@ fn ordered_keyed_json_rows_resolve_disjoint_fields_without_hiding_conflicts() {
         }
     }
 
+    let drop_row = |value: &mut Value, number| {
+        value
+            .pointer_mut(rows)
+            .unwrap()
+            .as_array_mut()
+            .unwrap()
+            .remove(number);
+    };
+    let mut drop_api = base_value.clone();
+    drop_row(&mut drop_api, 1);
+    let omit = Revision::Commit(make(&drop_api, vec![base]));
+    let mut expected_after_removal = ours_value.clone();
+    drop_row(&mut expected_after_removal, 1);
+    for (left, right) in [(&omit, &b), (&b, &omit)] {
+        let plan = repo
+            .plan_json_merge_keyed(&a, left, right, &path, Some(&rule))
+            .unwrap();
+        assert_eq!(plan.merged.as_ref(), Some(&expected_after_removal));
+        assert!(plan.conflicts.is_empty());
+    }
+    let conflict = repo
+        .plan_json_merge_keyed(&a, &omit, &c, &path, Some(&rule))
+        .unwrap();
+    assert!(conflict.merged.is_none());
+    assert_eq!(conflict.conflicts[0].pointer, "/route~1sets/~0prod/1");
+    assert_eq!(conflict.conflicts[0].reason, "delete_modify");
+    let mut drop_front = base_value.clone();
+    drop_row(&mut drop_front, 0);
+    let other_omission = Revision::Commit(make(&drop_front, vec![base]));
+    let both = repo
+        .plan_json_merge_keyed(&a, &omit, &other_omission, &path, Some(&rule))
+        .unwrap();
+    assert_eq!(both.merged.unwrap().pointer(rows), Some(&json!([])));
+    assert!(
+        repo.plan_json_merge_keyed(&a, &omit, &added, &path, Some(&rule))
+            .is_err()
+    );
+
     for invalid in ["route/sets", "/route~4sets", "/route~", "/route\n"] {
         assert!(JsonArrayRule::new(invalid, "name").is_err());
     }
-    for kind in ["reordered", "removed", "duplicate", "renamed", "non-object"] {
+    for kind in ["reordered", "duplicate", "renamed", "non-object"] {
         let mut incorrect = theirs_value.clone();
         let list = incorrect.pointer_mut(rows).unwrap().as_array_mut().unwrap();
         match kind {
             "reordered" => list.reverse(),
-            "removed" => {
-                list.pop();
-            }
             "duplicate" => list[1]["name"] = json!("frontend"),
             "renamed" => list[1]["name"] = json!("backend"),
             "non-object" => list[1] = json!(3),

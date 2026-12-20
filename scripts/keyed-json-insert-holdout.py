@@ -10,8 +10,11 @@ import tempfile
 
 args = sys.argv[1:]
 disjoint = "--disjoint" in args
-if disjoint:
-    args.remove("--disjoint")
+deletion = "--delete" in args
+assert not (disjoint and deletion)
+for flag in ["--disjoint", "--delete"]:
+    if flag in args:
+        args.remove(flag)
 stock, candidate, preset, scratch = [pathlib.Path(x).resolve(strict=True) for x in args]
 pin = "c331e9ca30b539cb5104150cabd654b6d6cd011c"
 blob = "b5afeb3c0f2f9a4fe49890ab718c565962ad57ca"
@@ -22,10 +25,29 @@ ours = copy.deepcopy(original)
 theirs = copy.deepcopy(original)
 our_table = ours["configurePresets"]
 their_table = theirs["configurePresets"]
+def references(preset):
+    if isinstance(preset, dict):
+        for key, item in preset.items():
+            if key in {"inherits", "configurePreset"}:
+                yield from [item] if isinstance(item, str) else item
+            else:
+                yield from references(item)
+    elif isinstance(preset, list):
+        for item in preset:
+            yield from references(item)
+
+
 place = next(i for i, row in enumerate(their_table) if row["name"] == "x64-linux-gcc-release")
+if deletion:
+    used = set(references(original))
+    place = next(i for i, row in enumerate(their_table)
+                 if row["name"] not in used and row["name"] != "x64-linux-gcc-debug")
 new = {"name": "ravel-fixture-ci", "inherits": their_table[place]["name"],
        "displayName": "Pinned synthetic CI preset"}
-their_table.insert(place, new)
+if deletion:
+    their_table.pop(place)
+else:
+    their_table.insert(place, new)
 anchor = next(row for row in our_table if row["name"] == "x64-linux-gcc-debug")
 anchor.setdefault("cacheVariables", {})["GGML_NATIVE"] = "OFF"
 expected = copy.deepcopy(theirs)
@@ -36,7 +58,10 @@ if disjoint:
     our_table.insert(0, prefix)
     expected["configurePresets"].insert(0, prefix)
 bad_order = copy.deepcopy(original)
-bad_order["configurePresets"].insert(place, {"name": "other-position", "hidden": True})
+if deletion:
+    bad_order["configurePresets"][place]["displayName"] = "Independently edited before removal"
+else:
+    bad_order["configurePresets"].insert(place, {"name": "other-position", "hidden": True})
 
 with tempfile.TemporaryDirectory(dir=scratch, prefix="ravel-keyed-insert-holdout-") as t:
     root = pathlib.Path(t)
@@ -88,7 +113,13 @@ with tempfile.TemporaryDirectory(dir=scratch, prefix="ravel-keyed-insert-holdout
         result = run(candidate, *args, "--ours", a, "--theirs", b, *rule)
         assert result["applied"] is False
         assert result["plan"]["merged"] == expected and not result["plan"]["conflicts"]
-    run(candidate, *args, "--ours", ambiguous, "--theirs", right, *rule, failure=b"changed ambiguously")
+    if deletion:
+        failed = run(candidate, *args, "--ours", ambiguous, "--theirs", right, *rule)["plan"]
+        assert failed["merged"] is None
+        assert failed["conflicts"][0]["reason"] == "delete_modify"
+        assert failed["conflicts"][0]["pointer"] == f"/configurePresets/{place}"
+    else:
+        run(candidate, *args, "--ours", ambiguous, "--theirs", right, *rule, failure=b"changed ambiguously")
     assert run(candidate, "show", "@") == before
     assert run(candidate, "verify", "--deep")["verification"]["objects"]["commits"] == 4
     original_worktree = (repo / "CMakePresets.json").read_bytes()
@@ -107,8 +138,11 @@ with tempfile.TemporaryDirectory(dir=scratch, prefix="ravel-keyed-insert-holdout
         "source_commit": pin, "source_blob": blob,
         "original_rows": len(original["configurePresets"]),
         "exact_result": hashlib.sha256(json.dumps(expected, sort_keys=True).encode()).hexdigest(),
-        **({"insertion_base_gaps": [0, place]} if disjoint else {"inserted_index": place}),
+        **({"insertion_base_gaps": [0, place]} if disjoint else
+           {"deleted_index": place, "delete_modify_refused": True} if deletion else
+           {"inserted_index": place}),
         "side_swap_equal": True,
-        "competing_order_refused": True, "ordinary_defaults_unchanged": True,
+        **({} if deletion else {"competing_order_refused": True}),
+        "ordinary_defaults_unchanged": True,
         "applied_after_explicit_continue": True,
     }, sort_keys=True))

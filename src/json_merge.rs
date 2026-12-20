@@ -111,13 +111,17 @@ impl JsonArrayRule {
             &theirs
         } else if same_keys(&base, &theirs) && extends_keys(&base, &ours) {
             &ours
-        } else {
-            disjoint = merge_disjoint_insertions(&base, &ours, &theirs).ok_or_else(|| {
-                self.invalid(
-                    "membership or order changed ambiguously; use ordinary file resolution",
-                )
-            })?;
+        } else if let Some(ordered) = merge_disjoint_insertions(&base, &ours, &theirs) {
+            disjoint = ordered;
             &disjoint
+        } else if let Some(rows) = align_base_subsets(&base, &ours, &theirs) {
+            return Ok(ArrayAlignment {
+                pointer: &self.pointer,
+                rows,
+            });
+        } else {
+            return Err(self
+                .invalid("membership or order changed ambiguously; use ordinary file resolution"));
         };
         // Every chosen position comes from an unchanged base anchor or a
         // single established insertion sequence between two such anchors.
@@ -211,6 +215,35 @@ fn merge_disjoint_insertions<'a>(
         }
     }
     Some(result)
+}
+
+/// Each side must contain only base keys in their original order. Record
+/// absent rows explicitly so a deletion and an independent edit can merge,
+/// but a deletion of an edited row still has two competing intents.
+fn align_base_subsets<'a>(
+    base: &[Row<'a>],
+    ours: &[Row<'a>],
+    theirs: &[Row<'a>],
+) -> Option<Vec<[Option<&'a Value>; 3]>> {
+    let mut ours = ours.iter().peekable();
+    let mut theirs = theirs.iter().peekable();
+    let rows = base
+        .iter()
+        .map(|(key, value)| {
+            let left = if ours.peek().is_some_and(|row| &row.0 == key) {
+                ours.next().map(|row| row.1)
+            } else {
+                None
+            };
+            let right = if theirs.peek().is_some_and(|row| &row.0 == key) {
+                theirs.next().map(|row| row.1)
+            } else {
+                None
+            };
+            [Some(*value), left, right]
+        })
+        .collect();
+    (ours.next().is_none() && theirs.next().is_none()).then_some(rows)
 }
 
 struct ArrayAlignment<'rule, 'value> {
@@ -456,8 +489,16 @@ fn merge(
     if let Some(alignment) = alignment.filter(|rows| rows.pointer == path) {
         // Nested unselected arrays still use the ordinary atomic behavior.
         let mut merged = Vec::with_capacity(alignment.rows.len());
-        for (index, [a, b, c]) in alignment.rows.iter().copied().enumerate() {
+        let mut index = 0;
+        for [a, b, c] in alignment.rows.iter().copied() {
+            // Drop only settled deletions. Keep the projected row number
+            // for an unresolved delete/modify just as for other conflicts.
+            if a.is_some() && ((b.is_none() && (c.is_none() || c == a)) || (c.is_none() && b == a))
+            {
+                continue;
+            }
             let pointer = format!("{path}/{index}");
+            index += 1;
             let previous = conflicts.len();
             match merge(a, b, c, &pointer, conflicts, None)? {
                 Some(value) => merged.push(value),

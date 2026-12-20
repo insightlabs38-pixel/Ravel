@@ -32,13 +32,17 @@ the same inserted key appearing in two gaps are refused. Different
 values in the same new row remain an add/add conflict.
 
 The pointer uses JSON Pointer escapes and traverses only object properties
-before reaching the array; an empty pointer selects a root array. Deletions,
-reordering, competing insertion orders, malformed or duplicate rows
-refuse rather than guessing. Ravel does not sort rows, infer schema or merge
-nested unselected arrays. Conflicts inside a validated row report its
-numeric JSON pointer in the chosen order and suppress the merged value. With no rule, the ordinary array
-behavior is unchanged; a clean explicitly recorded resolution still needs
-`merge --continue` and the usual dirty-file checks.
+before reaching the array; an empty pointer selects a root array. If
+both sides only retain ordered subsets of the original keys, a deletion
+merges when the other side leaves that row unchanged or also deletes it.
+An attempted deletion of an edited row reports a delete/modify conflict.
+Reordering, mixed insertion and deletion, competing insertion orders,
+and malformed or duplicate rows refuse rather than guessing. Ravel does
+not sort rows, infer schema or merge nested unselected arrays. Conflicts
+inside a validated row report its numeric JSON pointer in the projected
+order and suppress the merged value. With no rule, ordinary array
+behavior is unchanged. A clean explicitly recorded resolution still
+needs `merge --continue` and the usual dirty-file checks.
 
 The optimized holdout used all 35 ordered records in the original
 [whisper.cpp CMake presets](https://github.com/ggml-org/whisper.cpp/blob/c331e9ca30b539cb5104150cabd654b6d6cd011c/CMakePresets.json),
@@ -72,3 +76,11 @@ so it does not establish a speed claim or a regression. [First](../../research/v
 and [reversed](../../research/vcs/KEYED_JSON_EXISTING_ORDER_REPEAT.csv)
 receipts; reproduce with
 `python3 scripts/keyed-json-stable-order-holdout.py OLD NEW EXACT_CMakePresets.json SCRATCH [--reverse]`.
+
+In the same 35-row preset file, a distinct fixture removed an
+unreferenced preset while the other side edited a retained preset. The
+result was identical with the sides exchanged. Editing the row that
+the opposite side removed remained a delete/modify conflict. The
+native draft applied the clean choice only on explicit continuation.
+[Deletion receipt](../../research/vcs/KEYED_JSON_DELETE_WHISPER.json);
+run the holdout with `--delete`.
