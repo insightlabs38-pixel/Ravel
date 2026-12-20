@@ -986,3 +986,152 @@ fn populated_migration(algorithm: &str) {
     assert_eq!(fs::read(from.join("nested/core")).unwrap(), b"dirty\n");
     assert_eq!(fs::read(from.join("untracked")).unwrap(), b"private\n");
 }
+
+#[test]
+fn blocker_census_counts_objects_not_references_and_follows_local_history() {
+    use std::{io::Write, process::Stdio};
+    if !external_git() {
+        eprintln!("Git executable unavailable: blocker census fixture was not exercised.");
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let from = source(temp.path(), "blocker-census");
+    let root = git(&from, &["rev-parse", "HEAD"]);
+    let tree = git(&from, &["rev-parse", "HEAD^{tree}"]);
+    let blob = git(&from, &["rev-parse", "HEAD:blob"]);
+
+    let write = |kind: &str, body: &str| {
+        let mut child = Command::new("git")
+            .current_dir(&from)
+            .args(["hash-object", "-t", kind, "-w", "--stdin"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(body.as_bytes())
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    };
+    let metadata = "author Fixture <fixture@example.test> 1760000000 +0000\ncommitter Fixture <fixture@example.test> 1760000001 +0000\n";
+    let signed = write(
+        "commit",
+        &format!(
+            "tree {tree}\nparent {root}\n{metadata}gpgsig fake-value-one\ngpgsig-sha256 fake-value-two\n\nfirst\n"
+        ),
+    );
+    let missing_gitlink = "13".repeat(root.len() / 2);
+    git(
+        &from,
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("160000,{missing_gitlink},linked"),
+        ],
+    );
+    let gitlink_tree = git(&from, &["write-tree"]);
+    let tip = write(
+        "commit",
+        &format!(
+            "tree {gitlink_tree}\nparent {signed}\n{metadata}encoding UTF-8\ngpgsig fixture-secret\nunknown-header dont-show-this\n\nsecond\n"
+        ),
+    );
+    git(&from, &["update-ref", "refs/heads/main", &tip]);
+    git(&from, &["update-ref", "refs/heads/second", &tip]);
+    assert_eq!(git(&from, &["cat-file", "-t", &blob]), "blob");
+    let tag = write(
+        "tag",
+        &format!(
+            "object {blob}\ntype blob\ntag against-content\ntagger Fixture <fixture@example.test> 1760000000 +0000\n\nBody\n"
+        ),
+    );
+    git(&from, &["update-ref", "refs/tags/against-content", &tag]);
+    let ref_before = git(&from, &["show-ref"]);
+    let report = cli(
+        temp.path(),
+        &[
+            "git",
+            "inspect",
+            from.to_str().unwrap(),
+            "--summarize-blockers",
+        ],
+    );
+    let scan = &report["inspection"];
+    assert_eq!(scan["result"], "unsupported_git_metadata");
+    assert_eq!(scan["native_import_verified"], false);
+    assert_eq!(scan["blockers"]["complete"], true);
+    let categories = &scan["blockers"]["categories"];
+    for (name, count, first) in [
+        ("signature metadata", 2, &tip),
+        ("encoding", 1, &tip),
+        ("other extra metadata", 1, &tip),
+        ("submodule entries", 1, &gitlink_tree),
+        ("tag non-commit targets", 1, &tag),
+    ] {
+        assert_eq!(categories[name]["affected_objects"], count, "{scan}");
+        assert_eq!(categories[name]["first_object"], *first);
+    }
+    let serialized = report.to_string();
+    for forbidden in [
+        "fixture-secret",
+        "fake-value-one",
+        "unknown-header",
+        "dont-show-this",
+        &missing_gitlink,
+    ] {
+        assert!(!serialized.contains(forbidden), "{serialized}");
+    }
+    assert_eq!(git(&from, &["show-ref"]), ref_before);
+    let old = cli(
+        temp.path(),
+        &["git", "inspect", from.to_str().unwrap(), "--branch", "main"],
+    );
+    assert!(old["inspection"].get("blockers").is_none());
+    assert_eq!(old["inspection"]["blocker"]["object"], tip);
+    let selected = cli(
+        temp.path(),
+        &[
+            "git",
+            "inspect",
+            from.to_str().unwrap(),
+            "--branch",
+            "main",
+            "--summarize-blockers",
+        ],
+    );
+    assert!(
+        selected["inspection"]["blockers"]["categories"]
+            .get("tag non-commit targets")
+            .is_none()
+    );
+
+    let missing_local_tree = "24".repeat(root.len() / 2);
+    let malformed = write(
+        "commit",
+        &format!(
+            "tree {missing_local_tree}\nparent {tip}\n{metadata}gpgsig another-fixture\n\nmissing local tree\n"
+        ),
+    );
+    git(
+        &from,
+        &["update-ref", "refs/heads/missing-local-tree", &malformed],
+    );
+    let branch = "missing-local-tree".parse().unwrap();
+    assert!(
+        ravel::git_exchange::inspect_source(&from, Some(&branch))
+            .unwrap()
+            .blocker
+            .is_some()
+    );
+    assert!(ravel::git_exchange::inspect_source_blockers(&from, Some(&branch)).is_err());
+}

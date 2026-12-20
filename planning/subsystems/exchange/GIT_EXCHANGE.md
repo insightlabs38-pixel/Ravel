@@ -154,3 +154,25 @@ re-export of the selected 290-Commit history while the source HEAD
 remains detached at a different signed history. No Git ref or working
 file was moved by Ravel. Reproduce with
 `python3 scripts/git-detached-selection-holdout.py RAVEL RIPGREP_BARE SCRATCH`.
+
+### Count known migration blockers
+
+For planning, add `--summarize-blockers` to `git inspect`. The usual
+inspection stops at the first unsupported object. The census continues
+over the selected local graph and counts distinct affected objects by
+category, with one exact example object ID per category. A Commit can
+appear in more than one category; multiple signature headers on one
+Commit do not increase its count in that category. Gitlinks count once
+per affected Tree, and their external repository contents are never opened.
+
+The selected ref set is checked again before reporting. A partial budget
+result marks its counts incomplete; malformed or missing required local
+metadata still fails. This neither reads Blob bodies nor checks
+signatures, and it does not predict losses or claim a verified native
+conversion. Use `git check` for the exact isolated conversion.
+
+On the complete selected ripgrep history, an independent Git header
+walk counted 982 Commits with signature metadata among 2,381 exact
+Commits. The census matched that count across 14,262 metadata objects
+and Blob headers; the separate compatible prefix reported none. The
+full tip still refused native conversion. [Exact diagnostic receipt](../../research/exchange/GIT_BLOCKER_CENSUS_RIPGREP.json).

@@ -1,11 +1,15 @@
 //! Read-only Git closure preflight, deliberately not a native round trip.
 use super::{
-    DISPOSABLE_CHECK, GitId, GitKind, MAX_OBJECT_BYTES, git_children, git_err, invalid, open_local,
-    read_git_object, read_selected_source_refs,
+    DISPOSABLE_CHECK, GitId, GitKind, MAX_OBJECT_BYTES, git_children_with_census, git_err, invalid,
+    open_local, read_git_object, read_selected_source_refs,
 };
 use crate::refs::BranchName;
 use serde::Serialize;
-use std::{collections::HashMap, io, path::Path};
+use std::{
+    collections::{BTreeMap, HashMap},
+    io,
+    path::Path,
+};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -29,6 +33,32 @@ pub struct GitInspection {
     pub blob_headers: usize,
     pub declared_blob_bytes: u64,
     pub blocker: Option<GitSourceBlocker>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub blockers: Option<GitBlockerCensus>,
+}
+
+#[derive(Debug, Default, Serialize)]
+pub struct GitBlockerCensus {
+    pub complete: bool,
+    pub categories: BTreeMap<&'static str, GitBlockerCount>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct GitBlockerCount {
+    pub affected_objects: usize,
+    pub first_object: String,
+}
+
+impl GitBlockerCensus {
+    pub(super) fn observe(&mut self, category: &'static str, id: GitId) {
+        self.categories
+            .entry(category)
+            .or_insert_with(|| GitBlockerCount {
+                affected_objects: 0,
+                first_object: id.to_string(),
+            })
+            .affected_objects += 1;
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -45,7 +75,16 @@ pub struct GitSourceBlocker {
 }
 
 pub fn inspect_source(source: &Path, branch: Option<&BranchName>) -> io::Result<GitInspection> {
-    inspect_limited(source, branch, DISPOSABLE_CHECK.objects, 512 << 20)
+    inspect_limited(source, branch, DISPOSABLE_CHECK.objects, 512 << 20, false)
+}
+
+/// Count known translation blockers without importing, reading Blob bodies
+/// or checking signatures. The report marks bounded partial observations.
+pub fn inspect_source_blockers(
+    source: &Path,
+    branch: Option<&BranchName>,
+) -> io::Result<GitInspection> {
+    inspect_limited(source, branch, DISPOSABLE_CHECK.objects, 512 << 20, true)
 }
 
 fn inspect_limited(
@@ -53,6 +92,7 @@ fn inspect_limited(
     branch: Option<&BranchName>,
     max_objects: usize,
     max_metadata: u64,
+    census: bool,
 ) -> io::Result<GitInspection> {
     let mut git = open_local(source)?;
     git.object_cache_size(8 << 20);
@@ -71,6 +111,7 @@ fn inspect_limited(
         blob_headers: 0,
         declared_blob_bytes: 0,
         blocker: None,
+        blockers: census.then(GitBlockerCensus::default),
     };
     for (name, &id) in &refs.branch {
         report.selected_refs.push(InspectedGitRef {
@@ -133,7 +174,7 @@ fn inspect_limited(
                 return Err(invalid("Git metadata length changed during inspection"));
             }
             report.checked_metadata_bytes = bytes;
-            match git_children(raw) {
+            match git_children_with_census(raw, report.blockers.as_mut()) {
                 Ok(children) => {
                     if children.len() + pending.len() > max_objects {
                         report.result = GitInspectionResult::InspectionBudgetReached;
@@ -159,6 +200,12 @@ fn inspect_limited(
             }
         }
         report.checked_objects += 1;
+    }
+    if let Some(census) = &mut report.blockers {
+        census.complete = report.result != GitInspectionResult::InspectionBudgetReached;
+        if census.complete && !census.categories.is_empty() {
+            report.result = GitInspectionResult::UnsupportedGitMetadata;
+        }
     }
     if read_selected_source_refs(&git, branch)?.0 != refs {
         return Err(io::Error::new(
@@ -210,12 +257,16 @@ mod tests {
         );
         assert!(!clean.native_import_verified && clean.blocker.is_none());
 
-        let short = inspect_limited(&donor, Some(&main), 2, u64::MAX).unwrap();
+        let short = inspect_limited(&donor, Some(&main), 2, u64::MAX, false).unwrap();
         assert_eq!(short.result, GitInspectionResult::InspectionBudgetReached);
         assert_eq!(short.checked_objects, 2);
         assert_eq!(short.blob_headers, 0);
         assert!(!short.native_import_verified);
-        let no_bytes = inspect_limited(&donor, None, 1_000, 0).unwrap();
+        let partial = inspect_limited(&donor, Some(&main), 2, u64::MAX, true).unwrap();
+        assert_eq!(partial.result, GitInspectionResult::InspectionBudgetReached);
+        assert!(!partial.blockers.unwrap().complete);
+
+        let no_bytes = inspect_limited(&donor, None, 1_000, 0, false).unwrap();
         assert_eq!(
             no_bytes.result,
             GitInspectionResult::InspectionBudgetReached

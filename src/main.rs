@@ -369,6 +369,9 @@ enum GitCommand {
         source: PathBuf,
         #[arg(long)]
         branch: Option<ravel::refs::BranchName>,
+        /// Count supported diagnostic blocker categories instead of stopping at the first.
+        #[arg(long)]
+        summarize_blockers: bool,
     },
     /// Check exact Git round-trip compatibility in disposable scratch.
     Check {
@@ -1444,10 +1447,37 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
                 )
             }
         }
-        GitCommand::Inspect { source, branch } => {
-            let report = git_exchange::inspect_source(source, branch.as_ref())?;
+        GitCommand::Inspect {
+            source,
+            branch,
+            summarize_blockers,
+        } => {
+            let report = if *summarize_blockers {
+                git_exchange::inspect_source_blockers(source, branch.as_ref())?
+            } else {
+                git_exchange::inspect_source(source, branch.as_ref())?
+            };
             if cli.json {
                 writeln!(out, "{}", json!({"schema":1,"inspection":report}))
+            } else if let Some(census) = report.blockers {
+                writeln!(
+                    out,
+                    "{} metadata census: {} checked objects. Not a verified round trip.",
+                    if census.complete {
+                        "Complete"
+                    } else {
+                        "Partial"
+                    },
+                    report.checked_objects
+                )?;
+                for (category, row) in census.categories {
+                    writeln!(
+                        out,
+                        "{}: {} (first: {})",
+                        category, row.affected_objects, row.first_object
+                    )?;
+                }
+                Ok(())
             } else if let Some(blocker) = report.blocker {
                 writeln!(out, "Unsupported {}: {}", blocker.kind, blocker.reason)
             } else if report.result == git_exchange::GitInspectionResult::InspectionBudgetReached {

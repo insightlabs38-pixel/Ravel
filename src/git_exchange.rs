@@ -25,7 +25,8 @@ use uuid::Uuid;
 
 mod inspect;
 pub use inspect::{
-    GitInspection, GitInspectionResult, GitSourceBlocker, InspectedGitRef, inspect_source,
+    GitBlockerCensus, GitBlockerCount, GitInspection, GitInspectionResult, GitSourceBlocker,
+    InspectedGitRef, inspect_source, inspect_source_blockers,
 };
 
 const MAX_OBJECT_BYTES: u64 = 64 << 20;
@@ -768,10 +769,7 @@ impl ImportReader<'_, '_> {
     }
 }
 
-fn check_git_commit_headers(id: GitId, decoded: &objs::CommitRef<'_>) -> io::Result<()> {
-    if decoded.encoding.is_none() && decoded.extra_headers.is_empty() {
-        return Ok(());
-    }
+fn git_commit_header_categories(decoded: &objs::CommitRef<'_>) -> BTreeSet<&'static str> {
     let mut categories = BTreeSet::new();
     if decoded.encoding.is_some() {
         categories.insert("encoding");
@@ -783,6 +781,14 @@ fn check_git_commit_headers(id: GitId, decoded: &objs::CommitRef<'_>) -> io::Res
             b"mergetag" => "embedded merge tag",
             _ => "other extra metadata",
         });
+    }
+    categories
+}
+
+fn check_git_commit_headers(id: GitId, decoded: &objs::CommitRef<'_>) -> io::Result<()> {
+    let categories = git_commit_header_categories(decoded);
+    if categories.is_empty() {
+        return Ok(());
     }
     let categories = categories.into_iter().collect::<Vec<_>>().join(", ");
     Err(io::Error::new(
@@ -805,42 +811,74 @@ fn check_git_tag_target(id: GitId, target: GitKind, has_signature: bool) -> io::
 }
 
 fn git_children(raw: gix::Object<'_>) -> io::Result<Vec<(GitId, GitKind)>> {
+    git_children_with_census(raw, None)
+}
+
+// Both walks decode the same Git graph. Only the explicit read-only census
+// may follow Git edges past a translation blocker; the importer remains strict.
+fn git_children_with_census(
+    raw: gix::Object<'_>,
+    census: Option<&mut GitBlockerCensus>,
+) -> io::Result<Vec<(GitId, GitKind)>> {
     match raw.kind {
         GitKind::Commit => {
             let value = raw.try_into_commit().map_err(git_err)?;
             let commit = value.decode().map_err(git_err)?;
-            check_git_commit_headers(value.id, &commit)?;
+            if let Some(census) = census {
+                for category in git_commit_header_categories(&commit) {
+                    census.observe(category, value.id);
+                }
+            } else {
+                check_git_commit_headers(value.id, &commit)?;
+            }
             let mut result = vec![(commit.tree(), GitKind::Tree)];
             result.extend(commit.parents().map(|id| (id, GitKind::Commit)));
             Ok(result)
         }
         GitKind::Tree => {
             let value = raw.try_into_tree().map_err(git_err)?;
-            value
-                .decode()
-                .map_err(git_err)?
-                .entries
-                .into_iter()
-                .map(|entry| {
-                    let mode = from_git_mode(entry.mode.kind())?;
-                    Ok((
-                        entry.oid.to_owned(),
-                        if mode == Mode::Directory {
-                            GitKind::Tree
-                        } else {
-                            GitKind::Blob
-                        },
-                    ))
-                })
-                .collect()
+            let tree = value.decode().map_err(git_err)?;
+            let mut result = Vec::with_capacity(tree.entries.len());
+            let mut has_gitlink = false;
+            for entry in tree.entries {
+                let kind = entry.mode.kind();
+                if kind == EntryKind::Commit && census.is_some() {
+                    // Gitlinks refer to external repositories, not objects
+                    // required in the locally observed closure.
+                    has_gitlink = true;
+                    continue;
+                }
+                let mode = from_git_mode(kind)?;
+                result.push((
+                    entry.oid.to_owned(),
+                    if mode == Mode::Directory {
+                        GitKind::Tree
+                    } else {
+                        GitKind::Blob
+                    },
+                ));
+            }
+            if let Some(census) = census.filter(|_| has_gitlink) {
+                census.observe("submodule entries", value.id);
+            }
+            Ok(result)
         }
         GitKind::Tag => {
             let value = raw.try_into_tag().map_err(git_err)?;
             let tag = value.decode().map_err(git_err)?;
-            check_git_tag_target(value.id, tag.target_kind, tag.pgp_signature.is_some())?;
+            if let Some(census) = census {
+                if tag.pgp_signature.is_some() {
+                    census.observe("tag signature metadata", value.id);
+                }
+                if tag.target_kind != GitKind::Commit {
+                    census.observe("tag non-commit targets", value.id);
+                }
+            } else {
+                check_git_tag_target(value.id, tag.target_kind, tag.pgp_signature.is_some())?;
+            }
             Ok(vec![(
                 GitId::from_hex(tag.target).map_err(git_err)?,
-                GitKind::Commit,
+                tag.target_kind,
             )])
         }
         GitKind::Blob => Ok(Vec::new()),

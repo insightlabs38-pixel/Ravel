@@ -26,9 +26,9 @@ with tempfile.TemporaryDirectory(dir=scratch, prefix="ravel-git-inspect-") as d:
                     sha.update(hashlib.file_digest(body, "sha256").digest())
         return sha.hexdigest()
 
-    def cli(cmd, branch):
+    def cli(cmd, branch, *flags):
         result = subprocess.run([tool, "--json", "--at", root, "git", cmd, git,
-                                 "--branch", branch], capture_output=True,
+                                 "--branch", branch, *flags], capture_output=True,
                                 env={**os.environ, "TMPDIR": str(root)})
         return result
 
@@ -59,10 +59,48 @@ with tempfile.TemporaryDirectory(dir=scratch, prefix="ravel-git-inspect-") as d:
     assert rejected.returncode and blocked["blocker"]["object"].encode() in rejected.stderr
     assert b"signature metadata" in rejected.stderr
     assert not list(root.iterdir()) and source_fingerprint() == start
+    all_headers = json.loads(cli("inspect", "full-holdout", "--summarize-blockers").stdout)["inspection"]
+    commit_ids = subprocess.check_output([*invoke_git, "rev-list", full]).splitlines()
+    counts = {}
+    payloads = subprocess.check_output([*invoke_git, "cat-file", "--batch"], input=b"\n".join(commit_ids) + b"\n")
+    cursor = 0
+    for id_ in commit_ids:
+        end = payloads.index(b"\n", cursor)
+        header_id, kind, bytes_ = payloads[cursor:end].split()
+        assert header_id == id_ and kind == b"commit"
+        cursor = end + 1
+        raw = payloads[cursor:cursor + int(bytes_)]
+        cursor += int(bytes_) + 1
+        categories = set()
+        for line in raw.split(b"\n\n", 1)[0].split(b"\n"):
+            if line.startswith(b" "):
+                continue
+            key = line.split(b" ", 1)[0]
+            if key == b"encoding":
+                categories.add("encoding")
+            elif key in (b"gpgsig", b"gpgsig-sha256"):
+                categories.add("signature metadata")
+            elif key == b"mergetag":
+                categories.add("embedded merge tag")
+            elif key not in (b"tree", b"parent", b"author", b"committer"):
+                categories.add("other extra metadata")
+        for category in categories:
+            counts[category] = counts.get(category, 0) + 1
+    assert cursor == len(payloads)
+    assert all_headers["blockers"]["complete"] and counts["signature metadata"] > 0
+    assert {k: v["affected_objects"] for k, v in all_headers["blockers"]["categories"].items()} == counts
+    clean = json.loads(cli("inspect", "compat-holdout", "--summarize-blockers").stdout)["inspection"]
+    assert clean["blockers"] == {"complete": True, "categories": {}}
+    assert clean["checked_objects"] == supported["checked_objects"]
+    assert not list(root.iterdir()) and source_fingerprint() == start
     print(json.dumps({"compatible_tip": compat, "full_tip": full,
                       "inspected_objects": supported["checked_objects"],
                       "declared_blob_bytes": supported["declared_blob_bytes"],
                       "blob_headers": supported["blob_headers"],
                       "first_blocking_commit": blocked["blocker"]["object"],
+                      "independently_counted_full_tip_commits": len(commit_ids),
+                      "full_tip_census": counts,
+                      "full_tip_metadata_and_blob_header_objects": all_headers["checked_objects"],
+                      "compatible_tip_census_empty": True,
                       "full_roundtrip_separately_checked": True,
                       "no_scratch_or_source_writes": True}, sort_keys=True))
