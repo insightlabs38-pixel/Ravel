@@ -213,3 +213,46 @@ mod canonical_wire_tests {
         );
     }
 }
+
+/// Text as a terminal should show it: tabs, quotes and backslashes stay
+/// readable, while control characters and invisible bidirectional
+/// formatting characters (which can reorder what a reviewer sees) are
+/// written as `\u{..}` escapes. A line feed is escaped too, since callers
+/// print one logical line at a time.
+pub fn terminal_text(text: &str) -> std::borrow::Cow<'_, str> {
+    fn hidden(c: char) -> bool {
+        (c.is_control() && c != '\t')
+            || matches!(
+                c,
+                '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}' | '\u{2029}'
+                    | '\u{202a}'..='\u{202e}'
+                    | '\u{2066}'..='\u{2069}'
+            )
+    }
+    if !text.chars().any(hidden) {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len() + 8);
+    for c in text.chars() {
+        if hidden(c) {
+            out.push_str(&format!("\\u{{{:x}}}", u32::from(c)));
+        } else {
+            out.push(c);
+        }
+    }
+    std::borrow::Cow::Owned(out)
+}
+
+#[cfg(test)]
+mod terminal_tests {
+    #[test]
+    fn readable_text_is_unchanged_and_controls_are_visible() {
+        let plain = "a\tb \"q\" \\ café";
+        assert!(matches!(
+            super::terminal_text(plain),
+            std::borrow::Cow::Borrowed(_)
+        ));
+        assert_eq!(super::terminal_text("x\u{1b}[2Jy"), "x\\u{1b}[2Jy");
+        assert_eq!(super::terminal_text("a\u{202e}b\r"), "a\\u{202e}b\\u{d}");
+    }
+}

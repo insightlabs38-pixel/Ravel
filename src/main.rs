@@ -1693,7 +1693,7 @@ fn tag(cli: &Cli, args: &TagArgs) -> io::Result<()> {
                         String::from_utf8_lossy(&annotation.tagger.email).escape_debug(),
                     )?;
                     for line in String::from_utf8_lossy(&annotation.message).lines() {
-                        writeln!(out, "{}", line.escape_debug())?;
+                        writeln!(out, "{}", ravel::io::terminal_text(line))?;
                     }
                 }
             }
@@ -1807,17 +1807,8 @@ fn blame(
 }
 
 fn print_blame_text(out: &mut impl Write, text: &str) -> io::Result<()> {
-    for c in text.chars() {
-        if c.is_control() && !matches!(c, '\n' | '\t') {
-            write!(out, "\\u{{{:x}}}", u32::from(c))?;
-        } else {
-            write!(out, "{c}")?;
-        }
-    }
-    if !text.ends_with('\n') {
-        writeln!(out)?;
-    }
-    Ok(())
+    let line = text.strip_suffix('\n').unwrap_or(text);
+    writeln!(out, "{}", ravel::io::terminal_text(line))
 }
 
 fn show(cli: &Cli, revision: &ravel::selector::Revision, stat: bool) -> io::Result<()> {
@@ -1853,7 +1844,7 @@ fn show(cli: &Cli, revision: &ravel::selector::Revision, stat: bool) -> io::Resu
             writeln!(out, "tag {} -> {}", tag.name.as_str(), tag.target)?;
             if let Some(annotation) = tag.annotation {
                 for line in String::from_utf8_lossy(&annotation.message).lines() {
-                    writeln!(out, "  {}", line.escape_debug())?;
+                    writeln!(out, "  {}", ravel::io::terminal_text(line))?;
                 }
             }
         }
@@ -1876,7 +1867,7 @@ tree {}",
             writeln!(out, "source encoding {label}")?;
         }
         for line in commit.display_message().lines() {
-            writeln!(out, "  {}", line.escape_debug())?;
+            writeln!(out, "  {}", ravel::io::terminal_text(line))?;
         }
         if let Some(rows) = rows {
             for row in rows {
@@ -3377,7 +3368,7 @@ fn log(
         for (id, entry) in history {
             let text = entry.display_message();
             let first = text.lines().next().unwrap_or_default();
-            writeln!(out, "{id}  {}", first.escape_debug())?;
+            writeln!(out, "{id}  {}", ravel::io::terminal_text(first))?;
         }
         if let Some((_, _, Some(next))) = page {
             writeln!(out, "Continue with --from {next} and the same path filter.")?;
@@ -3572,7 +3563,12 @@ pub(crate) fn print_diff_rows(
                 } else {
                     ""
                 };
-                writeln!(out, "{sign}{} {}{eol}", edit.line, bytes.escape_debug())?;
+                writeln!(
+                    out,
+                    "{sign}{} {}{eol}",
+                    edit.line,
+                    ravel::io::terminal_text(bytes)
+                )?;
             }
         } else {
             writeln!(

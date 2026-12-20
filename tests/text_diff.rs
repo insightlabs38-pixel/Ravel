@@ -58,3 +58,54 @@ fn line_output_budget_preserves_exact_counts_without_partial_edit_lists() {
     assert!(report.edits.is_empty());
     assert!(report.edits_omitted);
 }
+
+#[test]
+fn cli_shows_readable_text_and_marks_hidden_controls() {
+    use std::{fs, process::Command};
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let run = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_ravel"))
+            .args(args)
+            .current_dir(root)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}: {:?}", out);
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let plain = "key\t\"quoted\" \\ path";
+    let payload = format!("{plain}\u{202e}tail");
+    let displayed = format!("{plain}\\u{{202e}}tail");
+    run(&["init"]);
+    fs::write(root.join("text"), format!("{payload}\n")).unwrap();
+    run(&["add", "text"]);
+    run(&[
+        "commit",
+        "-m",
+        &payload,
+        "--author-name",
+        "A",
+        "--author-email",
+        "a@example.test",
+    ]);
+    for args in [&["log"][..], &["show", "@"][..], &["blame", "text"][..]] {
+        let output = run(args);
+        assert!(output.contains(&displayed), "{output:?}");
+        assert!(!output.contains('\u{202e}'), "{output:?}");
+    }
+    fs::write(root.join("text"), format!("{plain}\u{1b}tail")).unwrap();
+    let output = run(&["diff"]);
+    assert!(output.contains(&displayed), "{output:?}");
+    assert!(
+        output.contains(&format!("{plain}\\u{{1b}}tail")),
+        "{output:?}"
+    );
+    assert!(output.contains("[no final newline]"), "{output:?}");
+    assert!(!output.contains('\u{1b}'), "{output:?}");
+    let json = run(&["--json", "diff"]);
+    let rows: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(
+        rows["paths"][0]["text"]["edits"][0]["text"],
+        format!("{payload}\n")
+    );
+}
