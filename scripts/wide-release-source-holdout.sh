@@ -152,12 +152,41 @@ test -n "$repo"
 "$bin" --at "$repo" materialize "$old_commit" --path old-input.bin --into "$d/recovered-old" >/dev/null
 test "$(stat -c %s "$d/recovered-old/old-input.bin")" -eq "$size"
 test "$(sha256sum "$d/recovered-old/old-input.bin" |cut -d' ' -f1)" = "$payload_hash"
+packed_details=null
+packed_rebuild=false
+if [[ "${RAVEL_COMPARE_PACKED_RELEASE_SOURCE:-0}" == 1 ]]; then
+    verify --source-byte-budget "$budget" --source-wire-budget "$wire" "${object_options[@]}" \
+        --packed-source --restore-project "$d/packed" >"$d/packed.json"
+    jq -S 'del(.release_archive.packed_source_repositories)' "$d/packed.json" | cmp - <(jq -S . "$d/verify.json")
+    jq -e '.release_archive.packed_source_repositories | length == 2' "$d/packed.json" >/dev/null
+    test ! -e "$d/packed/.ravel-project/runtime"
+    r packed project doctor "$snapshot" --deep >"$d/packed-doctor.json"
+    repo=''
+    for item in "$d/packed/.ravel-project/repositories"/*; do
+        if "$bin" --json --at "$item" show "$old_commit" >/dev/null 2>&1; then repo=$item; break; fi
+    done
+    test -n "$repo"
+    "$bin" --at "$repo" materialize "$old_commit" --path old-input.bin --into "$d/packed-old" >/dev/null
+    cmp "$d/recovered-old/old-input.bin" "$d/packed-old/old-input.bin"
+    packed_details=$(jq -c .release_archive.packed_source_repositories "$d/packed.json")
+    rebuild() { r . project rebuild-release-archive "$d/archive" --expect "$archive" \
+        --source-byte-budget "$budget" --source-wire-budget "$wire" "${object_options[@]}" --packed-source "$@"; }
+    rebuild --plan >"$d/packed-plan.json"
+    jq -e --arg id "$archive" '.archive_rebuild_plan
+        | .archive.id == $id and (.archive.packed_source_repositories | length) == 2
+          and .publication_eligible == false' "$d/packed-plan.json" >/dev/null
+    rebuild --trusted-host >"$d/packed-rebuild.json"
+    jq -e --arg id "$archive" '.archive_rebuild
+        | .archive.id == $id and .matches and .publication_eligible == false' "$d/packed-rebuild.json" >/dev/null
+    packed_rebuild=true
+fi
 jq -cn --arg a "$app_pin" --arg b "$companion_pin" --arg id "$archive" \
     --arg run "$run" --arg snapshot "$snapshot" --arg old "$old_snapshot" \
     --arg payload_hash "$payload_hash" --argjson size "$size" --argjson wire "$wire" --argjson source_objects "$source_objects" --argjson s3 "$s3" \
+    --argjson packed "$packed_details" --argjson rebuilt "$packed_rebuild" \
     '{git_sources:[$a,$b],release:$id,run:$run,snapshot:$snapshot,old_snapshot:$old,
       retained_blob_bytes:$size,retained_sha256:$payload_hash,sealed_source_wire_bytes:$wire,
       admitted_source_objects:(if $source_objects == 0 then null else $source_objects end),
       checked_independent_object_budget:($source_objects > 0),
       budgets_independent:true,offline_exact_restore:true,history_materialization_exact:true,
-      active_checkout_excludes_old_blob:true,actual_s3_transfer:$s3}'
+      active_checkout_excludes_old_blob:true,actual_s3_transfer:$s3,packed_source_repositories:$packed,packed_rebuild_matches:$rebuilt}'

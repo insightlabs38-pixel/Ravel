@@ -1,0 +1,49 @@
+{
+  "git_sources": [
+    "8e84d382c52f5c51e728d262a9cc000898a55c63a0665519c6527c57ebd43718",
+    "ffb2d2cb74a1de60819b21b939f7209aa53e91c1"
+  ],
+  "release": "002c9a1634bec991bd77e6c6df88e91b7680e681f9af109299cfffa733c2e318",
+  "run": "98db7176-6439-4dae-9214-1e4c22865f9d",
+  "snapshot": "bbb36fd95c6be0c9bbf8f81efc868733f9061e8300e220635113068625079a39",
+  "old_snapshot": "c3dc20f9f52cf9e07e75211b32b732ca05af48e0e8dd9f0238b1eaba14a902af",
+  "retained_blob_bytes": 75497472,
+  "retained_sha256": "e7fa29f0969f5d64da47cbf193c23c194410c78f040f86831f0753a1f2898f26",
+  "sealed_source_wire_bytes": 11585581,
+  "admitted_source_objects": 10525,
+  "checked_independent_object_budget": true,
+  "budgets_independent": true,
+  "offline_exact_restore": true,
+  "history_materialization_exact": true,
+  "active_checkout_excludes_old_blob": true,
+  "actual_s3_transfer": false,
+  "packed_source_repositories": [
+    {
+      "minimum_repository_schema": 17,
+      "packs": [
+        {
+          "bytes": 103911465,
+          "entries": 4443,
+          "new_pack": true,
+          "newly_registered": 4443,
+          "pack": "c52a99c286900d1de02b72b2be7982cd8a72cc07bd80f0874310d03c61419862"
+        }
+      ],
+      "repository": "2565ca4d-e57c-4b2a-9c1c-a19f884c90c6"
+    },
+    {
+      "minimum_repository_schema": 17,
+      "packs": [
+        {
+          "bytes": 1047877,
+          "entries": 278,
+          "new_pack": true,
+          "newly_registered": 278,
+          "pack": "ac9aa86907ef41bbc8c6f28c716cdd68c684a18ef2dc8e6a816b5e5ea753ff37"
+        }
+      ],
+      "repository": "4d140fdc-d538-4634-98f4-0bc2b4cb0f02"
+    }
+  ],
+  "packed_rebuild_matches": true
+}

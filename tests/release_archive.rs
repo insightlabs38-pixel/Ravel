@@ -1079,8 +1079,61 @@ fn archive_fixture(use_s3: bool, wide: bool, body_bank: bool) {
 
     let expected: ObjectId = receipt["id"].as_str().unwrap().parse().unwrap();
     if !wide {
+        let packed = d.path().join("packed-release-project");
+        let scratch = d.path().join("packed-release-temporary");
+        fs::create_dir(&scratch).unwrap();
+        let packed_verify = |destination: Option<&std::path::Path>| {
+            let mut command = call(d.path());
+            command
+                .env("TMPDIR", &scratch)
+                .args(["project", "verify-release-archive"])
+                .arg(&archive)
+                .args([
+                    "--expect",
+                    receipt["id"].as_str().unwrap(),
+                    "--packed-source",
+                ]);
+            if let Some(destination) = destination {
+                command.arg("--restore-project").arg(destination);
+            }
+            command.output().unwrap()
+        };
+        for destination in [Some(packed.as_path()), None] {
+            let out = packed_verify(destination);
+            assert!(out.status.success(), "{out:?}");
+            let mut proof: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+            let placements = proof["release_archive"]
+                .as_object_mut()
+                .unwrap()
+                .remove("packed_source_repositories")
+                .unwrap();
+            assert_eq!(placements.as_array().unwrap().len(), 2);
+            assert_eq!(&proof["release_archive"], receipt);
+            assert!(fs::read_dir(&scratch).unwrap().next().is_none());
+        }
+        let packed_files = d.path().join("packed-release-source");
+        Project::open(&packed)
+            .unwrap()
+            .materialize_snapshot(&SnapshotSelector::Id(initial), &packed_files)
+            .unwrap();
+        for path in ["app/text", "lib/text"] {
+            assert_eq!(
+                fs::read(packed_files.join(path)).unwrap(),
+                fs::read(text.join(path)).unwrap()
+            );
+        }
+        assert!(!packed.join(".ravel-project/runtime").exists());
+
         let before_manifest = fs::read(archive.join("REPRODUCTION.json")).unwrap();
-        let before_source = fs::read(archive.join("source.rvp")).unwrap();
+        let source_path = archive.join("source.rvp");
+        let before_source = fs::read(&source_path).unwrap();
+        let mut bad_source = before_source.clone();
+        *bad_source.last_mut().unwrap() ^= 1;
+        fs::write(&source_path, bad_source).unwrap();
+        let denied = d.path().join("packed-release-refused");
+        assert!(!packed_verify(Some(&denied)).status.success());
+        assert!(!denied.exists());
+        fs::write(&source_path, &before_source).unwrap();
         let rebuild = |expected: &str, component: &str, trust: bool, output_budget: &str| {
             let mut command = call(d.path());
             command
@@ -1173,6 +1226,26 @@ fn archive_fixture(use_s3: bool, wide: bool, body_bank: bool) {
             assert_eq!(service["matches"], true);
             assert_eq!(service["expected_artifact"], service["rebuilt_artifact"]);
         }
+        let packed_plan = discover(&["--plan", "--packed-source"]);
+        assert!(packed_plan.status.success(), "{packed_plan:?}");
+        let packed_plan: serde_json::Value = serde_json::from_slice(&packed_plan.stdout).unwrap();
+        let packed_plan = &packed_plan["archive_rebuild_plan"];
+        assert_eq!(packed_plan["archive"]["id"], exact);
+        assert_eq!(
+            packed_plan["archive"]["packed_source_repositories"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        let packed_run = discover(&["--trusted-host", "--packed-source"]);
+        assert!(packed_run.status.success(), "{packed_run:?}");
+        let packed_run: serde_json::Value = serde_json::from_slice(&packed_run.stdout).unwrap();
+        let packed_run = &packed_run["archive_rebuild"];
+        assert_eq!(packed_run["archive"]["id"], exact);
+        assert_eq!(packed_run["matches"], true);
+        assert_eq!(packed_run["publication_eligible"], false);
+        assert_eq!(packed_run["services"], proof["services"]);
         let too_small = rebuild(&exact, "app", true, "1");
         assert!(too_small.status.success());
         let failed: serde_json::Value = serde_json::from_slice(&too_small.stdout).unwrap();

@@ -128,6 +128,16 @@ before the destination becomes visible. No second recovered Project or
 copy of the encoded capsule is kept. The verify-only command uses a disposable
 native Project and leaves no recovered source behind.
 
+Use `--packed-source` on offline verification or historical rebuild to
+stream the same sealed source directly into independent packed repository
+pools. It retains the release ID, archive bytes and exact admission rules;
+only the physical receiver changes. The optional receipt records that
+placement. Planning still does not execute tasks; a rebuild still needs
+an explicitly chosen provider and grants no publication authority.
+A [real Ravel/QOI release](../../research/deployment/PACKED_RELEASE_SOURCE_RAVEL_QOI.json)
+restored 10,525 exact objects, matched a retained 72 MiB historical input
+byte for byte, and rebuilt the original output with the sender offline.
+
 The [two-repository holdout](../../../scripts/release-source-restore-holdout.sh)
 used exact Ravel and QOI source plus an existing 11 MiB package. Across
 three interleaved runs per arm, median local restore fell from 199 to

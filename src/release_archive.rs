@@ -5,7 +5,9 @@ use crate::{
     object::{ObjectId, blob_hasher},
     pipeline::Pipeline,
     project::{METADATA, Project},
-    project_exchange::{ProjectArchiveBudget, restore_verified_snapshot_input},
+    project_exchange::{
+        PackedArchiveRepository, ProjectArchiveBudget, restore_verified_snapshot_input,
+    },
     project_release::{Migration, ReleaseEvidence},
     project_rollout::{generation, status},
     repository::sql_error,
@@ -37,7 +39,7 @@ pub use rebuild::{
     ArchiveOutputComparison, ArchiveOutputDifference, ArchiveOutputIdentity,
     ArchivePipelineLocation, ArchiveRebuild, ArchiveRebuildPlan, ArchiveRebuildReceipt,
     ArchiveRebuiltService, ArchiveTaskPrerequisite, plan_static_generation_rebuild,
-    rebuild_static_generation_archive,
+    plan_static_generation_rebuild_profile, rebuild_static_generation_archive,
 };
 
 const MANIFEST: &str = "REPRODUCTION.json";
@@ -114,6 +116,8 @@ pub struct ReleaseArchiveReceipt {
     pub logical_artifact_bytes: Option<u64>,
     #[serde(skip_serializing_if = "is_false")]
     pub body_bank: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub packed_source_repositories: Vec<PackedArchiveRepository>,
 }
 
 impl Archive {
@@ -219,6 +223,7 @@ impl Archive {
             source_bytes: self.source_bytes,
             logical_artifact_bytes: self.logical_artifact_bytes,
             body_bank: self.body_bank,
+            packed_source_repositories: Vec::new(),
         }
     }
 }
@@ -442,6 +447,15 @@ pub fn verify_static_generation_archive_with_artifact_budget(
     )
 }
 
+/// Local receipt and restore policy. Packing does not change the release ID,
+/// admitted source, archive bytes, or exact closure verification.
+#[derive(Clone, Copy, Default)]
+pub struct ReleaseArchiveVerification {
+    pub artifact_budget: Option<u64>,
+    pub source_budget: ReleaseSourceBudget,
+    pub packed_source: bool,
+}
+
 pub fn verify_static_generation_archive_with_budgets(
     path: &Path,
     expected: Option<ObjectId>,
@@ -449,6 +463,29 @@ pub fn verify_static_generation_archive_with_budgets(
     artifact_budget: Option<u64>,
     source_budget: ReleaseSourceBudget,
 ) -> io::Result<ReleaseArchiveReceipt> {
+    verify_static_generation_archive_profile(
+        path,
+        expected,
+        restore,
+        ReleaseArchiveVerification {
+            artifact_budget,
+            source_budget,
+            packed_source: false,
+        },
+    )
+}
+
+pub fn verify_static_generation_archive_profile(
+    path: &Path,
+    expected: Option<ObjectId>,
+    restore: Option<&Path>,
+    options: ReleaseArchiveVerification,
+) -> io::Result<ReleaseArchiveReceipt> {
+    let ReleaseArchiveVerification {
+        artifact_budget,
+        source_budget,
+        packed_source,
+    } = options;
     platform()?;
     let root = fs::canonicalize(path)?;
     if let Some(into) = restore {
@@ -481,7 +518,14 @@ pub fn verify_static_generation_archive_with_budgets(
     } else {
         verify_artifacts(&cap, &manifest.artifacts)?;
     }
-    verify_archive_source(&cap, &manifest, receipt, restore, source_budget)
+    verify_archive_source(
+        &cap,
+        &manifest,
+        receipt,
+        restore,
+        source_budget,
+        packed_source,
+    )
 }
 
 fn read_archive_manifest(
@@ -546,9 +590,10 @@ fn read_archive(
 fn verify_archive_source(
     cap: &Dir,
     manifest: &Archive,
-    receipt: ReleaseArchiveReceipt,
+    mut receipt: ReleaseArchiveReceipt,
     restore: Option<&Path>,
     source_budget: ReleaseSourceBudget,
+    packed_source: bool,
 ) -> io::Result<ReleaseArchiveReceipt> {
     let reference = "main".parse().map_err(io::Error::other)?;
     let ephemeral = if restore.is_none() {
@@ -576,13 +621,13 @@ fn verify_archive_source(
     };
     let id = receipt.snapshot.parse().map_err(io::Error::other)?;
     let config = manifest.evidence.config.parse().map_err(io::Error::other)?;
-    restore_verified_snapshot_input(
+    let restored = restore_verified_snapshot_input(
         &mut source,
         destination,
         &reference,
         receipt.project,
         id,
-        source_budget.project_admission(),
+        (source_budget.project_admission(), packed_source),
         |snapshot, repositories| {
             if snapshot.content.to_string() != receipt.content {
                 return invalid("release archive effective source identity differs");
@@ -606,6 +651,10 @@ fn verify_archive_source(
             invalid("release archive does not retain the recorded pipeline configuration")
         },
     )?;
+    receipt.packed_source_repositories = restored.packed_repositories;
+    if let Some(scratch) = ephemeral {
+        scratch.close()?;
+    }
     Ok(receipt)
 }
 

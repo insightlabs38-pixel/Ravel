@@ -2148,7 +2148,7 @@ pub(crate) fn restore_verified_snapshot_input(
     reference: &BranchName,
     project: Uuid,
     snapshot: ObjectId,
-    admission: ProjectArchiveBudget,
+    (admission, packed): (ProjectArchiveBudget, bool),
     check_members: impl FnOnce(&Snapshot, &BTreeMap<Uuid, Repository>) -> io::Result<()>,
 ) -> io::Result<ProjectExchangeReceipt> {
     let object_limit = admission.objects()?;
@@ -2159,7 +2159,7 @@ pub(crate) fn restore_verified_snapshot_input(
         FullArchiveRestore {
             byte_budget: admission.payload_bytes,
             object_limit,
-            packed: false,
+            packed,
         },
         |actual, head| {
             if (actual, head) != (project, snapshot) {

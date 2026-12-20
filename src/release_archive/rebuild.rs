@@ -9,6 +9,7 @@ pub struct ArchiveRebuild<'a> {
     pub artifact_budget: Option<u64>,
     pub output_budget: Option<u64>,
     pub source_budget: ReleaseSourceBudget,
+    pub packed_source: bool,
     /// Maximum number of detailed path rows across all services; counts remain exact.
     pub max_output_differences: usize,
 }
@@ -169,8 +170,11 @@ pub fn rebuild_static_generation_archive(
         expected,
         spec.location,
         spec.services,
-        spec.artifact_budget,
-        spec.source_budget,
+        ReleaseArchiveVerification {
+            artifact_budget: spec.artifact_budget,
+            source_budget: spec.source_budget,
+            packed_source: spec.packed_source,
+        },
         Some(spec.docker),
     )?;
     let ledger = scratch.path().join("ledger");
@@ -272,15 +276,27 @@ pub fn plan_static_generation_rebuild(
     artifact_budget: Option<u64>,
     source_budget: ReleaseSourceBudget,
 ) -> io::Result<ArchiveRebuildPlan> {
-    let checked = checked_build(
+    plan_static_generation_rebuild_profile(
         path,
         expected,
         location,
         services,
-        artifact_budget,
-        source_budget,
-        None,
-    )?;
+        ReleaseArchiveVerification {
+            artifact_budget,
+            source_budget,
+            packed_source: false,
+        },
+    )
+}
+
+pub fn plan_static_generation_rebuild_profile(
+    path: &Path,
+    expected: ObjectId,
+    location: Option<(&str, &RepoPath)>,
+    services: &[String],
+    verification: ReleaseArchiveVerification,
+) -> io::Result<ArchiveRebuildPlan> {
+    let checked = checked_build(path, expected, location, services, verification, None)?;
     let task_set = checked.selection.as_ref().map(|impact| {
         impact
             .tasks
@@ -403,10 +419,14 @@ fn checked_build(
     expected: ObjectId,
     location: Option<(&str, &RepoPath)>,
     services: &[String],
-    artifact_budget: Option<u64>,
-    source_budget: ReleaseSourceBudget,
+    verification: ReleaseArchiveVerification,
     approved_docker: Option<bool>,
 ) -> io::Result<CheckedBuild> {
+    let ReleaseArchiveVerification {
+        artifact_budget,
+        source_budget,
+        packed_source,
+    } = verification;
     platform()?;
     let root = fs::canonicalize(path)?;
     let cap = Dir::open_ambient_dir(&root, ambient_authority())?;
@@ -424,7 +444,14 @@ fn checked_build(
         .prefix(".ravel-archive-rebuild-")
         .tempdir()?;
     let source = scratch.path().join("source");
-    let archive = verify_archive_source(&cap, &manifest, archive, Some(&source), source_budget)?;
+    let archive = verify_archive_source(
+        &cap,
+        &manifest,
+        archive,
+        Some(&source),
+        source_budget,
+        packed_source,
+    )?;
     let project = Project::open(&source)?;
     let anchor = SnapshotSelector::Id(archive.snapshot.parse().map_err(io::Error::other)?);
     let (component, path, location_selection) = match location {

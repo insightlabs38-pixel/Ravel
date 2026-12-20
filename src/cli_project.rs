@@ -178,6 +178,9 @@ pub(super) struct ProjectRebuildReleaseArchiveArgs {
     output_budget: Option<u64>,
     #[command(flatten)]
     source_admission: ReleaseSourceAdmission,
+    /// Reconstruct the archived source in private packed repository pools.
+    #[arg(long)]
+    packed_source: bool,
     /// Limit detailed changed-path rows across all services (counts remain exact).
     #[arg(long, default_value_t = 128, value_parser = clap::value_parser!(u16).range(0..=16_384))]
     max_output_differences: u16,
@@ -315,6 +318,9 @@ pub(super) enum ProjectCommand {
         expect: Option<ObjectId>,
         #[arg(long)]
         restore_project: Option<PathBuf>,
+        /// Stream verified source directly into packed independent repository pools.
+        #[arg(long)]
+        packed_source: bool,
         /// Explicit logical artifact admission for a large archive.
         #[arg(long)]
         artifact_budget: Option<u64>,
@@ -764,16 +770,20 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
         archive,
         expect,
         restore_project,
+        packed_source,
         artifact_budget,
         source_admission,
     } = command
     {
-        let receipt = ravel::release_archive::verify_static_generation_archive_with_budgets(
+        let receipt = ravel::release_archive::verify_static_generation_archive_profile(
             archive,
             *expect,
             restore_project.as_deref(),
-            *artifact_budget,
-            (*source_admission).into(),
+            ravel::release_archive::ReleaseArchiveVerification {
+                artifact_budget: *artifact_budget,
+                source_budget: (*source_admission).into(),
+                packed_source: *packed_source,
+            },
         )?;
         return crate::cli_rollout::print_release_archive(cli, &mut out, &receipt);
     }
@@ -790,18 +800,22 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
         artifact_budget,
         output_budget,
         source_admission,
+        packed_source,
         max_output_differences,
     }) = command
     {
         let location = component.as_deref().zip(pipeline.as_ref());
         if *plan {
-            let report = ravel::release_archive::plan_static_generation_rebuild(
+            let report = ravel::release_archive::plan_static_generation_rebuild_profile(
                 archive,
                 *expect,
                 location,
                 services,
-                *artifact_budget,
-                (*source_admission).into(),
+                ravel::release_archive::ReleaseArchiveVerification {
+                    artifact_budget: *artifact_budget,
+                    source_budget: (*source_admission).into(),
+                    packed_source: *packed_source,
+                },
             )?;
             if cli.json {
                 writeln!(
@@ -849,6 +863,7 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
                 artifact_budget: *artifact_budget,
                 output_budget: *output_budget,
                 source_budget: (*source_admission).into(),
+                packed_source: *packed_source,
                 max_output_differences: *max_output_differences as usize,
             },
         )?;
