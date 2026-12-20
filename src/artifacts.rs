@@ -33,6 +33,17 @@ pub struct Artifact {
     pub id: String,
     pub entries: Vec<ArtifactEntry>,
 }
+
+#[derive(Debug, Serialize)]
+pub struct RunOutputPin {
+    pub run: Uuid,
+    pub history: String,
+    pub content: String,
+    pub task: String,
+    pub attempt: u32,
+    pub artifact: String,
+    pub retry_of: Option<Uuid>,
+}
 #[derive(Debug, Serialize)]
 pub struct ArtifactUsage {
     pub artifact_links: usize,
@@ -271,6 +282,66 @@ impl RunStore {
             Ok((task, decode_record(artifact_key(raw)?, &text)?))
         })
         .collect()
+    }
+
+    /// Verify the exact input provenance for a local preview. This does not
+    /// attest the Run, grant release authority, or read the artifact bodies.
+    pub fn preview_output_pin(
+        &self,
+        run: Uuid,
+        task: &str,
+        expected: ObjectId,
+    ) -> io::Result<RunOutputPin> {
+        let mut c = self.connection()?;
+        let tx = c.transaction().map_err(crate::repository::sql_error)?;
+        let receipt = Self::receipt_in(&tx, crate::run_store::version(&tx)?, run)?;
+        if receipt.state != "succeeded" || !schema(&tx)? {
+            return Err(invalid(
+                "preview needs a successful Run with retained outputs",
+            ));
+        }
+        let mut query = tx
+            .prepare(
+                "SELECT p.attempt,p.artifact,a.manifest FROM artifact_provenance p
+                 LEFT JOIN artifacts a ON a.id=p.artifact
+                 WHERE p.run=?1 AND p.task=?2 ORDER BY p.attempt LIMIT 2",
+            )
+            .map_err(crate::repository::sql_error)?;
+        let mut rows = query
+            .query(rusqlite::params![run.to_string(), task])
+            .map_err(crate::repository::sql_error)?;
+        let row = rows
+            .next()
+            .map_err(crate::repository::sql_error)?
+            .ok_or_else(|| invalid("preview found no output for the exact Run task"))?;
+        let attempt: u32 = row.get(0).map_err(crate::repository::sql_error)?;
+        let raw: Vec<u8> = row.get(1).map_err(crate::repository::sql_error)?;
+        let id = artifact_key(raw)?;
+        let text: Option<String> = row.get(2).map_err(crate::repository::sql_error)?;
+        if id != expected
+            || !receipt
+                .attempts
+                .iter()
+                .any(|a| a.task == task && a.attempt == attempt && a.state == "succeeded")
+            || rows.next().map_err(crate::repository::sql_error)?.is_some()
+        {
+            return Err(invalid(
+                "preview output differs from the pinned Run, task, or artifact",
+            ));
+        }
+        decode_record(
+            id,
+            &text.ok_or_else(|| invalid("preview output lacks its artifact manifest"))?,
+        )?;
+        Ok(RunOutputPin {
+            run,
+            history: receipt.history,
+            content: receipt.content,
+            task: task.into(),
+            attempt,
+            artifact: id.to_string(),
+            retry_of: receipt.retry_of,
+        })
     }
     /// Report named loose artifact files for one Run. This is an observation,
     /// not a physical ownership or exclusive-retention estimate.

@@ -19,6 +19,8 @@ ulimit -s 1024
 "$binary" project snapshot blame --help >/dev/null
 "$binary" project workspace materialize --help >/dev/null
 "$binary" pipeline run --help >/dev/null
+"$binary" pipeline preview --help >/dev/null
+"$binary" project rollout trace-artifact --help >/dev/null
 "$binary" dev status --help >/dev/null
 "$binary" git import --help >/dev/null
 "$binary" git compare --help >/dev/null

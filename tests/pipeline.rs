@@ -393,6 +393,10 @@ fn running_attempts_can_be_cancelled_by_an_independent_cli() {
 }
 
 #[cfg(unix)]
+#[path = "common/pinned_preview.rs"]
+mod pinned_preview;
+
+#[cfg(unix)]
 #[test]
 fn identical_artifacts_reuse_content_but_keep_each_run_provenance() {
     let t = tempfile::tempdir().unwrap();
@@ -436,6 +440,32 @@ fn identical_artifacts_reuse_content_but_keep_each_run_provenance() {
     assert_eq!(first_artifact.1.entries[0].path, "index.html");
     let out = root.join("export");
     let parsed = first_artifact.1.id.parse().unwrap();
+    let readonly = ravel::run_store::RunStore::open_read_only(&root.join(".ravel")).unwrap();
+    assert!(
+        readonly
+            .preview_output_pin(first.id, "other-task", parsed)
+            .is_err()
+    );
+    let unrelated = "01".repeat(32).parse().unwrap();
+    assert!(
+        readonly
+            .preview_output_pin(first.id, "page", unrelated)
+            .is_err()
+    );
+    let (preview, body) = pinned_preview::fetch(
+        root,
+        false,
+        &second.id.to_string(),
+        "page",
+        &second_artifact.1.id,
+        b"<h1>verified</h1>".len() as u64,
+        "/",
+    );
+    assert_eq!(body, "<h1>verified</h1>");
+    assert_eq!(preview["output"]["history"], id.to_string());
+    assert_eq!(preview["output"]["run"], second.id.to_string());
+    assert_eq!(preview["output"]["attempt"], 1);
+    assert_eq!(readonly.recent(10).unwrap().len(), 2);
     {
         use ravel::preview::StaticSite;
         use std::io::{Read, Write};

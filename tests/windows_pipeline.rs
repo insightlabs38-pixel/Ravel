@@ -4,6 +4,9 @@ use ravel::{format::Identity, repository::Repository};
 use serde_json::Value;
 use std::{fs, path::Path, process::Command};
 
+#[path = "common/pinned_preview.rs"]
+mod pinned_preview;
+
 fn fixture(root: &Path) -> String {
     let file =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/windows-pipeline-task.rs");
@@ -289,6 +292,30 @@ fn windows_project_run_checks_exact_two_component_snapshot_without_release_autho
         fs::read(result.join("result.txt")).unwrap(),
         b"pinned app\r\npinned lib\r\n"
     );
+    let (preview, served) = pinned_preview::fetch(
+        &project_dir,
+        true,
+        run_id,
+        "build",
+        &artifact.id,
+        b"pinned app\r\npinned lib\r\n".len() as u64,
+        "/result.txt",
+    );
+    assert_eq!(served, "pinned app\r\npinned lib\r\n");
+    assert_eq!(preview["output"]["retry_of"], prior);
+    assert_eq!(preview["output"]["run"], run_id);
+    assert_eq!(store.recent(10).unwrap().len(), 2);
+    let unavailable = call(&[
+        "pipeline",
+        "preview",
+        &artifact.id,
+        "--project",
+        "--run",
+        prior,
+        "--task",
+        "build",
+    ]);
+    assert!(!unavailable.status.success() && unavailable.stdout.is_empty());
     let rollout = ravel::project_release::ReleaseSpec::parse(
         "schema=1\nmigration='none'\n[[services]]\nname='site'\ntask='build'\n",
     )

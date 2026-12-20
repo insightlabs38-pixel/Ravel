@@ -209,6 +209,12 @@ pub(super) enum PipelineCommand {
     /// Serve a verified static artifact on a loopback listener.
     Preview {
         id: ravel::object::ObjectId,
+        /// Require the artifact to belong to one exact successful Run.
+        #[arg(long, requires = "task")]
+        run: Option<Uuid>,
+        /// Verify this exact task's recorded output before opening the preview.
+        #[arg(long, requires = "run")]
+        task: Option<String>,
         #[arg(long, default_value_t = 0)]
         port: u16,
         #[arg(long)]
@@ -1151,13 +1157,20 @@ pub(super) fn run(cli: &crate::Cli, c: &PipelineCommand) -> io::Result<()> {
         }
         PipelineCommand::Preview {
             id,
+            run,
+            task,
             port,
             project,
             requests,
             spool_budget,
         } => {
             let context = Source::context(cli, *project)?;
-            let store = RunStore::open(&context.metadata(), false)?;
+            let store = RunStore::open_read_only(&context.metadata())?;
+            let output = match (run, task) {
+                (Some(run), Some(task)) => Some(store.preview_output_pin(*run, task, *id)?),
+                (None, None) => None,
+                _ => return Err(bad("preview requires both --run and --task")),
+            };
             let serve: Box<dyn FnOnce(std::net::TcpListener) -> io::Result<()>> =
                 if let Some(bytes) = spool_budget {
                     let mut site = ravel::preview::SpooledStaticSite::load(&store, *id, *bytes)?;
@@ -1175,13 +1188,20 @@ pub(super) fn run(cli: &crate::Cli, c: &PipelineCommand) -> io::Result<()> {
             {
                 let mut out = io::stdout().lock();
                 if cli.json {
-                    writeln!(
-                        out,
-                        "{}",
-                        json!({"schema":1,"url":format!("http://{}",listener.local_addr()?),"artifact":id.to_string()})
-                    )?;
+                    let mut ready = json!({"schema":1,"url":format!("http://{}",listener.local_addr()?),"artifact":id.to_string()});
+                    if let Some(output) = &output {
+                        ready["output"] = json!(output);
+                    }
+                    writeln!(out, "{}", ready)?;
                 } else {
                     writeln!(out, "Preview at http://{}", listener.local_addr()?)?;
+                    if let Some(output) = &output {
+                        writeln!(
+                            out,
+                            "Run {} / {} attempt {}. No publication.",
+                            output.run, output.task, output.attempt
+                        )?;
+                    }
                 }
                 out.flush()?;
             }

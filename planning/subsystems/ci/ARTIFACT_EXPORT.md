@@ -124,6 +124,13 @@ deep census identified both without changing runtime rows.
 
 ## Trace an artifact back into Project history
 
+Use `ravel pipeline preview ARTIFACT_ID --run RUN_ID --task TASK`
+to serve an already verified task's exact output, optionally with
+`--project`. The Run must have succeeded and its task must name the
+artifact. `--spool-budget` admits larger outputs through private temporary
+storage before the loopback listener opens. No task is rerun, and a
+development-only Run still cannot authorize a release.
+
 `ravel project artifact-lineage ARTIFACT_ID` connects exact output
 content to its retained task attempts, pinned source Snapshots and
 components, locally recorded prepared/published Change Sets, reuse
