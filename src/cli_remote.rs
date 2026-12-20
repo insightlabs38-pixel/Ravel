@@ -77,6 +77,12 @@ pub(super) enum RemoteCommand {
         /// Publish a fresh packed layout that requires the packed repository reader.
         #[arg(long)]
         packed: bool,
+        /// Admit this many decoded local transfer bytes instead of the usual 2 GiB.
+        #[arg(long, requires = "packed")]
+        byte_budget: Option<u64>,
+        /// Verify and publish repository history without materializing working files.
+        #[arg(long, requires = "packed")]
+        no_checkout: bool,
     },
     /// Export exact selected paths without cloning repository history.
     ExportPaths {
@@ -396,14 +402,27 @@ pub(super) fn run(cli: &crate::Cli, c: &RemoteCommand) -> io::Result<()> {
             expect_head,
             into,
             packed,
+            byte_budget,
+            no_checkout,
         } => {
             let remote = LocalRemote::open(path)?;
             if *packed {
-                let packed = remote.clone_to_packed_at(branch, *expect_head, into)?;
+                let packed = remote.clone_to_packed_at_with_options(
+                    branch,
+                    *expect_head,
+                    into,
+                    ravel::local_remote::PackedCloneOptions {
+                        byte_budget: *byte_budget,
+                        checkout: !*no_checkout,
+                    },
+                )?;
                 let mut reply = json!({"schema":1,"transfer":packed.bundle,"pack":packed.pack,
                     "minimum_repository_schema":packed.minimum_repository_schema});
                 if let Some(metadata) = packed.metadata_pack {
                     reply["metadata_pack"] = json!(metadata);
+                }
+                if let Some(groups) = packed.metadata_groups {
+                    reply["metadata_groups"] = json!(groups);
                 }
                 reply
             } else {

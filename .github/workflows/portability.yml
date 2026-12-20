@@ -77,6 +77,7 @@ on:
       - 'src/preview.rs'
       - 'src/pack_catalog.rs'
       - 'src/pool.rs'
+      - 'src/pool/**'
       - 'tests/pool_small.rs'
       - 'src/pack_catalog/**'
       - 'src/blob_pack.rs'

@@ -1,0 +1,1 @@
+{"all_object_kinds_exact": {"blobs": 131639, "commits": 55397, "tags": 0, "trees": 140426}, "decoded_bytes": 6722267804, "history_only": true, "logical_objects": 327462, "metadata_groups": 3, "native_tip": "e230295895208751e57c8870f001734ee72f0ad86ec8a63695f2dc714bd02316", "pool_allocated_bytes": 2137686016, "reader_floor": 19, "undersized_target_unpublished": true}

@@ -462,8 +462,8 @@ fn pack_image(
     records: &Inventory,
     bytes: &mut u64,
 ) -> io::Result<Option<crate::pool::GroupedMetadataStorage>> {
-    let grouped =
-        target.group_fresh_clone_metadata(source, records, |n| bundle::add_budget(bytes, n))?;
+    let grouped = target
+        .group_fresh_clone_metadata(source, records, false, |n| bundle::add_budget(bytes, n))?;
     if grouped.is_none() {
         target.populate_provisional(|population| {
             bundle::copy_local_records(
@@ -486,7 +486,7 @@ fn pack_image(
         }
         writer.publish()?;
     }
-    Ok(grouped)
+    Ok(grouped.map(|layout| layout.summary()))
 }
 
 fn require_source_offline(source: &Path) -> io::Result<()> {

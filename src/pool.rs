@@ -9,7 +9,7 @@ use crate::{
     pack_catalog::{self, Catalog},
 };
 pub use metadata_pack::GroupedMetadataStorage;
-pub(crate) use metadata_pack::MetadataIngest;
+pub(crate) use metadata_pack::{MAX_METADATA_GROUPS, MetadataGroupLayout, MetadataIngest};
 use std::{
     fs::{self, File},
     io::{self, Read, Seek, Write},
@@ -30,7 +30,7 @@ const ZSTD: u8 = 1;
 pub struct LoosePool {
     objects: PathBuf,
     catalog: Catalog,
-    metadata_pack: std::sync::OnceLock<metadata_pack::MetadataPack>,
+    metadata_pack: std::sync::OnceLock<metadata_pack::MetadataPacks>,
 }
 
 #[cfg(all(feature = "s3", target_os = "linux"))]

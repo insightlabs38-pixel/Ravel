@@ -10,13 +10,12 @@ to repeat a prompt label; prioritize integrated gaps and their evidence.
 
 ## Qualified checkpoints and scope
 
-- **Known private Linux full build `714c9aa`:** the unpacked build passed the
-  1 MiB stack check, protected two-component reconciliation, offline
-  historical release recovery and preview, and foreground failed-update/restart
-  rehearsal. The latest isolated combined source gate at `5d2cb47` passed
-  608 tests with zero failures and 85 dedicated ignores.
-  This is not a public release. Do not attribute later source capabilities
-  to the installed build.
+- **Known private Linux full build `ab33f79`:** its exact isolated source
+  gate passed 625 tests, zero failures and 85 dedicated ignores. The
+  installed package passed the 1 MiB stack check, protected reconciliation,
+  foreground failed-update and restart, offline preview and historical
+  rebuild with both matching and environment-dependent outputs. It is not
+  a public release and does not include the later multi-group layout.
 - **Audit fixes:** archived branch roles must name actual archived refs.
   Preview and static/mixed routes share the same loopback request guard.
   Release archive recipes admit the full logical serving workload against
@@ -47,6 +46,10 @@ to repeat a prompt label; prioritize integrated gaps and their evidence.
   327,331 Git objects and used 2.50 GB native allocation. Deep native
   verification, exact offline reverse ancestry and strict Git fsck passed.
   [Exact QEMU receipt](research/exchange/GIT_QEMU_V210_EXACT.json).
+  The schema 19 rerun matched the same native and Git ancestry with
+  138 pool files versus 130,423. Exact native packed local clone covered
+  6.72 GB of decoded content with no working tree.
+  [Wide clone receipt](research/storage/WIDE_NATIVE_CLONE_QEMU.json).
   [Git workflows](subsystems/exchange/GIT_EXCHANGE.md).
 - **Remote large Blobs:** verify or compare the complete Blob once to pin
   a segmented layout ID. Subsequent exact range reads fetch only touched

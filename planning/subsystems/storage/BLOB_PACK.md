@@ -325,3 +325,37 @@ before registration leaves one recognized unpublished file, which staging
 cleanup can remove without touching the old routes. The 140 MiB repack
 matched the ordinary pack builder byte-for-byte and kept both original
 packs exact. No live reclamation is enabled.
+
+### Wider packed local receives
+
+`ravel remote clone REMOTE --into NEW --packed --byte-budget BYTES
+--no-checkout` verifies and installs the exact history without creating
+working files. The ordinary 2 GiB decoded budget and checkout behavior
+are unchanged when the new flags are omitted. An explicitly budgeted
+receive checks the aggregate declared Blob lengths before streaming
+bodies, accounts for all decoded metadata, and verifies the actual
+installed closure before publishing. The resulting allocation can be
+much smaller than the decoded byte budget.
+
+The packed receiver also uses a disjoint metadata-group catalog when the
+selected closure exceeds one group. Existing singleton groups still
+use schema 18; multiple groups require schema 19. The source pool and
+ordinary live publication behavior are unchanged.
+
+The range catalog is narrower than [Git's multi-pack index](https://git-scm.com/docs/multi-pack-index):
+these groups are disjoint, so a complete global object-to-pack table is
+unnecessary. Like a [Borg forward compaction transaction](https://borgbackup.readthedocs.io/en/1.4-maint/internals/data-structures.html#compaction),
+the new files are prepared before committed state refers to them. Ravel
+keeps this path confined to fresh destinations; no live segment or loose
+file is retired by the operation.
+
+The explicit receive budget applies to this local filesystem workflow.
+It does not raise archive wire limits or provider limits on other commands.
+
+The [QEMU packed clone](../../research/storage/WIDE_NATIVE_CLONE_QEMU.json)
+received 6,722,267,804 decoded bytes from the verified filesystem remote
+under an explicit 8 GiB budget, wrote a 2.14 GB native pool, and reopened
+with all 327,462 native objects verified. An explicit 2 GiB budget left
+no destination. The exact clone contained repository history only. The
+Windows GNU test binary cross-linked; native Windows execution of this
+wide case is not claimed.

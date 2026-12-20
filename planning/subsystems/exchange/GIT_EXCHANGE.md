@@ -675,10 +675,12 @@ Add `--group-metadata` to write Trees and Commits directly into the
 existing native metadata-group format. It works by itself or with
 `--compact-blobs`. The new repository stays private until the group
 index and full retained history verify. Small histories keep loose
-metadata. The established format allows one group per pool; if the
-group's record or byte budget fills, additional objects stay loose.
-Annotations, source Git IDs and native logical IDs are unchanged.
-A grouped destination needs a reader that understands schema 18.
+metadata. One group holds up to 65,536 records and keeps the existing
+schema 18 layout. Larger selected histories can use several disjoint,
+independently checked groups under schema 19. The total spool budget
+still applies; records outside it stay loose. Annotations, Git IDs
+and native logical IDs are unchanged. A schema 18 reader refuses a
+multi-group repository instead of treating packed objects as absent.
 
 Reproduce the exact physical layout comparison with
 `RAVEL_INCLUDE_GROUPED=1 bash scripts/git-compact-import-holdout.sh RAVEL
@@ -736,3 +738,9 @@ the Ravel manifest matched independent Git for all three selected
 branches. After removing the source refs, import and offline reverse
 export preserved all 383 Commits. Reproduce with the ref-set holdout's
 `--ravel-capture` option.
+
+With the multi-group reader, the same QEMU native tip used three metadata
+groups covering all 195,823 Trees and Commits. The file inventory fell
+from 130,423 to 138, and pool allocation from 2.50 to 2.14 GB.
+[Paired exact receipts](../../research/storage/MULTIGROUP_QEMU.json). An older
+schema 18 executable explicitly refused the new destination.

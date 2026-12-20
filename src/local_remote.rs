@@ -46,6 +46,20 @@ pub struct RemoteHistoryComparison {
     pub scope: &'static str,
 }
 
+#[derive(Clone, Copy)]
+pub struct PackedCloneOptions {
+    pub byte_budget: Option<u64>,
+    pub checkout: bool,
+}
+impl Default for PackedCloneOptions {
+    fn default() -> Self {
+        Self {
+            byte_budget: None,
+            checkout: true,
+        }
+    }
+}
+
 pub struct LocalRemote {
     root: PathBuf,
     store: Repository,
@@ -272,6 +286,18 @@ impl LocalRemote {
         expected: Option<ObjectId>,
         into: &Path,
     ) -> io::Result<bundle::PackedRestoreReceipt> {
+        self.clone_to_packed_at_with_options(branch, expected, into, PackedCloneOptions::default())
+    }
+
+    /// Explicit decoded budget for a local streaming packed clone. Defaults
+    /// to the ordinary 2 GiB transfer limit when no budget is supplied.
+    pub fn clone_to_packed_at_with_options(
+        &self,
+        branch: &BranchName,
+        expected: Option<ObjectId>,
+        into: &Path,
+        options: PackedCloneOptions,
+    ) -> io::Result<bundle::PackedRestoreReceipt> {
         if !cfg!(any(target_os = "linux", target_os = "macos", windows)) {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
@@ -290,20 +316,46 @@ impl LocalRemote {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error),
         }
+        let build = |target: &Path| {
+            let mut receipt = None;
+            let repo = Repository::initialize_bundle_restore(target, None, |repo| {
+                let result = if options.byte_budget.is_some() {
+                    bundle::copy_and_publish_private_packed_clone_with_budget(
+                        &self.store,
+                        repo,
+                        tip,
+                        options.byte_budget,
+                    )?
+                } else {
+                    bundle::copy_and_publish_private_packed_clone(&self.store, repo, tip)?
+                };
+                bundle::restore_cut("packed-clone-before-ready");
+                receipt = Some(result);
+                Ok(())
+            })?;
+            let result =
+                receipt.ok_or_else(|| invalid("packed clone lost its transfer receipt"))?;
+            Ok::<_, io::Error>((repo, result))
+        };
+        if !options.checkout {
+            return bundle::restore_new(
+                into,
+                |target| {
+                    let (repo, receipt) = build(target)?;
+                    drop(repo);
+                    Ok(receipt)
+                },
+                || bundle::restore_cut("packed-clone-before-visible"),
+            );
+        }
         let scratch = clone_stage(into)?;
         let native = scratch.path().join("native");
         fs::create_dir(&native)?;
-        let mut receipt = None;
-        let repo = Repository::initialize_bundle_restore(&native, None, |repo| {
-            let result = bundle::copy_and_publish_private_packed_clone(&self.store, repo, tip)?;
-            bundle::restore_cut("packed-clone-before-ready");
-            receipt = Some(result);
-            Ok(())
-        })?;
+        let (repo, receipt) = build(&native)?;
         publish_complete_clone(repo, tip, &scratch, into, || {
             bundle::restore_cut("packed-clone-before-visible");
         })?;
-        receipt.ok_or_else(|| invalid("packed clone completed without a transfer receipt"))
+        Ok(receipt)
     }
 
     fn clone_with(
@@ -831,6 +883,30 @@ mod transfer_interruption_tests {
         assert_eq!(receipt.metadata_pack.unwrap().records, 514);
         assert_eq!(receipt.bundle.commit, tip.to_string());
         assert_eq!(receipt.pack.entries, 1);
+        let exact = receipt.bundle.payload_bytes;
+        let mirror = t.path().join("history-only");
+        let options = |limit| PackedCloneOptions {
+            byte_budget: Some(limit),
+            checkout: false,
+        };
+        for low in [0, exact - 1] {
+            assert!(
+                remote
+                    .clone_to_packed_at_with_options(&main, Some(tip), &mirror, options(low))
+                    .unwrap_err()
+                    .to_string()
+                    .contains("decoded byte budget")
+            );
+            assert!(!mirror.exists());
+        }
+        let copied = remote
+            .clone_to_packed_at_with_options(&main, Some(tip), &mirror, options(exact))
+            .unwrap();
+        assert_eq!(copied.bundle.payload_bytes, exact);
+        let mirror_repo = Repository::open(&mirror).unwrap();
+        assert_eq!(mirror_repo.read_branch(&main).unwrap(), Some(tip));
+        assert_eq!(mirror_repo.verify(true).unwrap().objects.commits, 513);
+        assert!(!mirror.join("path").exists());
         let packed = Repository::open(&visible).unwrap();
         assert_eq!(packed.read_branch(&main).unwrap(), Some(tip));
         assert_eq!(packed.verify(true).unwrap().objects.commits, 513);

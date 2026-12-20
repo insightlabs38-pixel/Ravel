@@ -10,7 +10,9 @@ use crate::{
     format::Kind,
     pack_catalog::RestorePack,
     pool::{GroupedMetadataStorage, PackAttachment},
-    repository::{GROUPED_METADATA_SCHEMA, Repository, database, sql_error},
+    repository::{
+        GROUPED_METADATA_CATALOG_SCHEMA, GROUPED_METADATA_SCHEMA, Repository, database, sql_error,
+    },
 };
 use rusqlite::{TransactionBehavior, params};
 use serde::Serialize;
@@ -29,6 +31,8 @@ pub struct PackedRestoreReceipt {
     pub minimum_repository_schema: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub metadata_pack: Option<GroupedMetadataStorage>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub metadata_groups: Option<usize>,
 }
 
 /// Restore one exact full native bundle into a fresh independently verified
@@ -80,6 +84,7 @@ pub fn restore_packed(input: &Path, into: &Path) -> io::Result<PackedRestoreRece
                 pack,
                 minimum_repository_schema: PACKED_RESTORE_SCHEMA,
                 metadata_pack: None,
+                metadata_groups: None,
             })
         },
         || {},
@@ -92,6 +97,15 @@ pub(crate) fn copy_and_publish_private_packed_clone(
     into: &Repository,
     tip: ObjectId,
 ) -> io::Result<PackedRestoreReceipt> {
+    copy_and_publish_private_packed_clone_with_budget(source, into, tip, None)
+}
+
+pub(crate) fn copy_and_publish_private_packed_clone_with_budget(
+    source: &Repository,
+    into: &Repository,
+    tip: ObjectId,
+    byte_budget: Option<u64>,
+) -> io::Result<PackedRestoreReceipt> {
     let records = super::closure_for_full_emission(source, &[tip])?;
     if records.is_empty() || records.len() > super::MAX_COUNT {
         return Err(invalid("packed clone object count exceeds bounds"));
@@ -101,18 +115,36 @@ pub(crate) fn copy_and_publish_private_packed_clone(
             "packed clone needs at least one Blob; use ordinary clone",
         ));
     }
-    let mut total = 0;
     let source_pool = source.pool();
-    let metadata_pack = into
-        .pool()
-        .group_fresh_clone_metadata(source_pool, &records, |len| {
-            if len > super::MAX_METADATA {
-                return Err(invalid("local transfer metadata exceeds decoded limit"));
-            }
-            super::add_budget(&mut total, len)
-        })?;
+    // With an explicit budget, reject a known undersized budget before
+    // streaming bodies. Independently check the actual Blob lengths below.
+    let mut reserved_blobs = 0;
+    if let Some(cap) = byte_budget {
+        for (&id, _) in records.iter().filter(|(_, kind)| **kind == Kind::Blob) {
+            charge_clone_bytes(&mut reserved_blobs, source_pool.blob_length(id)?, Some(cap))?;
+        }
+    }
+    let mut total = reserved_blobs;
+    let mut actual_blobs = 0;
+    let metadata_pack =
+        into.pool()
+            .group_fresh_clone_metadata(source_pool, &records, true, |len| {
+                if len > super::MAX_METADATA {
+                    return Err(invalid("local transfer metadata exceeds decoded limit"));
+                }
+                charge_clone_bytes(&mut total, len, byte_budget)
+            })?;
     if metadata_pack.is_some() {
         restore_cut("packed-clone-after-metadata-storage");
+    } else if byte_budget.is_some() {
+        into.pool().populate_provisional(|population| {
+            super::copy_local_records(
+                source_pool,
+                population,
+                records.iter().filter(|(_, kind)| **kind != Kind::Blob),
+                |n| charge_clone_bytes(&mut total, n, byte_budget),
+            )
+        })?;
     } else {
         super::copy_private_pool_records_scoped(
             source_pool,
@@ -126,14 +158,21 @@ pub(crate) fn copy_and_publish_private_packed_clone(
     for (&id, &kind) in &records {
         if kind == Kind::Blob {
             source_pool.feed_provisional_blob(id, |len, mut body| {
-                super::add_budget(&mut total, len)?;
+                if byte_budget.is_some() {
+                    charge_clone_bytes(&mut actual_blobs, len, Some(reserved_blobs))?;
+                } else {
+                    super::add_budget(&mut total, len)?;
+                }
                 builder.push(&mut body, id, len)
             })?;
         }
     }
+    if byte_budget.is_some() && actual_blobs != reserved_blobs {
+        return Err(invalid("packed clone Blob bytes changed after admission"));
+    }
     let attached = builder.publish()?;
     restore_cut("packed-clone-before-verify");
-    let minimum_repository_schema = fence_reader_with(into, metadata_pack)?;
+    let minimum_repository_schema = fence_reader_with_layout(into, metadata_pack.as_ref())?;
     let main = "main".parse().map_err(io::Error::other)?;
     if into.publish_exact_initial_inventory(&main, tip, &records)?
         != crate::refs::RefUpdate::Applied
@@ -150,8 +189,26 @@ pub(crate) fn copy_and_publish_private_packed_clone(
         },
         pack: attached,
         minimum_repository_schema,
-        metadata_pack,
+        metadata_pack: metadata_pack.as_ref().map(|layout| layout.summary()),
+        metadata_groups: metadata_pack
+            .as_ref()
+            .map(|layout| layout.group_count())
+            .filter(|&n| n > 1),
     })
+}
+
+fn charge_clone_bytes(total: &mut u64, bytes: u64, cap: Option<u64>) -> io::Result<()> {
+    let Some(cap) = cap else {
+        return super::add_budget(total, bytes);
+    };
+    let after = total
+        .checked_add(bytes)
+        .ok_or_else(|| invalid("packed clone decoded byte count overflow"))?;
+    if after > cap {
+        return Err(invalid("packed clone exceeds the decoded byte budget"));
+    }
+    *total = after;
+    Ok(())
 }
 
 pub(crate) fn read_private_packed_records(
@@ -174,36 +231,59 @@ pub(crate) fn read_private_packed_records(
 }
 
 pub(crate) fn fence_reader(repo: &Repository) -> io::Result<()> {
-    fence_reader_with(repo, None).map(|_| ())
+    fence_reader_with_layout(repo, None).map(|_| ())
 }
 
-pub(crate) fn fence_reader_with(
+pub(crate) fn fence_reader_with_layout(
     repo: &Repository,
-    metadata_pack: Option<GroupedMetadataStorage>,
+    metadata_pack: Option<&crate::pool::MetadataGroupLayout>,
 ) -> io::Result<u32> {
+    use crate::pool::MetadataGroupLayout;
     let mut db = database(&repo.info().root.join(".ravel"), false)?;
     let tx = db
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(sql_error)?;
     crate::rebase::ensure_schema(&tx)?;
     // Never raise the floor on an existing repository via this operation.
-    let floor = if let Some(storage) = metadata_pack {
-        tx.execute_batch(
-            "CREATE TABLE packed_metadata_storage(
+    let floor = match metadata_pack {
+        Some(MetadataGroupLayout::Single(storage)) => {
+            tx.execute_batch(
+                "CREATE TABLE packed_metadata_storage(
                  singleton INTEGER PRIMARY KEY CHECK(singleton=1),
                  records INTEGER NOT NULL CHECK(records BETWEEN 512 AND 65536),
                  bytes INTEGER NOT NULL CHECK(bytes>24)
              ) WITHOUT ROWID, STRICT;",
-        )
-        .map_err(sql_error)?;
-        tx.execute(
-            "INSERT INTO packed_metadata_storage(singleton,records,bytes) VALUES(1,?1,?2)",
-            params![storage.records, storage.bytes],
-        )
-        .map_err(sql_error)?;
-        GROUPED_METADATA_SCHEMA
-    } else {
-        PACKED_RESTORE_SCHEMA
+            )
+            .map_err(sql_error)?;
+            tx.execute(
+                "INSERT INTO packed_metadata_storage(singleton,records,bytes) VALUES(1,?1,?2)",
+                params![storage.records, storage.bytes],
+            )
+            .map_err(sql_error)?;
+            GROUPED_METADATA_SCHEMA
+        }
+        Some(MetadataGroupLayout::Multiple(groups)) => {
+            tx.execute_batch(
+                "CREATE TABLE packed_metadata_groups(
+                    ordinal INTEGER PRIMARY KEY CHECK(ordinal>=0),
+                    records INTEGER NOT NULL CHECK(records BETWEEN 1 AND 65536),
+                    bytes INTEGER NOT NULL CHECK(bytes>24)
+                ) WITHOUT ROWID, STRICT;",
+            )
+            .map_err(sql_error)?;
+            {
+                let mut insert = tx.prepare(
+                    "INSERT INTO packed_metadata_groups(ordinal,records,bytes) VALUES(?1,?2,?3)",
+                ).map_err(sql_error)?;
+                for (ordinal, group) in groups.iter().enumerate() {
+                    insert
+                        .execute(params![ordinal, group.records, group.bytes])
+                        .map_err(sql_error)?;
+                }
+            }
+            GROUPED_METADATA_CATALOG_SCHEMA
+        }
+        None => PACKED_RESTORE_SCHEMA,
     };
     tx.pragma_update(None, "user_version", floor)
         .map_err(sql_error)?;

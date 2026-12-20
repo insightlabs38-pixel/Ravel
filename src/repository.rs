@@ -12,7 +12,8 @@ use uuid::Uuid;
 
 const READY: &[u8] = b"RAVEL-REPOSITORY 1\n";
 pub(crate) const GROUPED_METADATA_SCHEMA: u32 = 18;
-pub(crate) const MAX_REPOSITORY_SCHEMA: u32 = GROUPED_METADATA_SCHEMA;
+pub(crate) const GROUPED_METADATA_CATALOG_SCHEMA: u32 = 19;
+pub(crate) const MAX_REPOSITORY_SCHEMA: u32 = GROUPED_METADATA_CATALOG_SCHEMA;
 const DB: &str = "state.sqlite";
 const LOCK: &str = "init.lock";
 const DEFAULT_BRANCH: &str = "main";
@@ -352,6 +353,28 @@ impl Repository {
                 )
                 .map_err(sql_error)?;
             pool.attach_declared_metadata_group(storage)?;
+        }
+        if version == GROUPED_METADATA_CATALOG_SCHEMA {
+            if shared.is_some() {
+                return invalid("grouped metadata requires a private repository pool");
+            }
+            let mut query = connection.prepare(
+                "SELECT ordinal, records, bytes FROM packed_metadata_groups ORDER BY ordinal LIMIT ?1",
+            ).map_err(sql_error)?;
+            let mut rows = query
+                .query([crate::pool::MAX_METADATA_GROUPS + 1])
+                .map_err(sql_error)?;
+            let mut storage = Vec::new();
+            while let Some(row) = rows.next().map_err(sql_error)? {
+                if row.get::<_, usize>(0).map_err(sql_error)? != storage.len() {
+                    return invalid("metadata group catalog ordinals must be contiguous");
+                }
+                storage.push(crate::pool::GroupedMetadataStorage {
+                    records: row.get(1).map_err(sql_error)?,
+                    bytes: row.get(2).map_err(sql_error)?,
+                });
+            }
+            pool.attach_declared_metadata_groups(&storage)?;
         }
         let info = load_info(&connection, root, pool_id)?;
         if let Some(shared) = shared {

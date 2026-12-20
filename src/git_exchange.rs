@@ -168,6 +168,8 @@ pub struct GitImport {
     pub compact_packs: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub grouped_metadata: Option<crate::pool::GroupedMetadataStorage>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub metadata_groups: Option<usize>,
     #[serde(skip_serializing_if = "is_zero")]
     pub locally_recovered_objects: usize,
 }
@@ -476,6 +478,7 @@ fn import_resolved(
     let mut preserved_device_names = 0;
     let mut compact_packs = 0;
     let mut grouped_metadata = None;
+    let mut metadata_groups = None;
     let mut locally_recovered_objects = 0;
     Repository::initialize_git_import(into, |local| {
         let mut ingest = limits
@@ -533,13 +536,20 @@ fn import_resolved(
             compact_packs = ingest.install(local.pool())?;
             crate::bundle::restore_cut("git-compact-before-fence");
         }
-        if let Some(ingest) = metadata_ingest {
+        let metadata_layout = if let Some(ingest) = metadata_ingest {
             local.require_pending_git_import()?;
-            grouped_metadata = ingest.install(local.pool())?;
+            let layout = ingest.install(local.pool())?;
             crate::bundle::restore_cut("git-grouped-before-fence");
+            layout
+        } else {
+            None
+        };
+        if let Some(layout) = &metadata_layout {
+            grouped_metadata = Some(layout.summary());
+            metadata_groups = Some(layout.group_count()).filter(|&n| n > 1);
         }
-        if compact_packs != 0 || grouped_metadata.is_some() {
-            crate::bundle::fence_reader_with(local, grouped_metadata)?;
+        if compact_packs != 0 || metadata_layout.is_some() {
+            crate::bundle::fence_reader_with_layout(local, metadata_layout.as_ref())?;
         }
         if read_selection(&source)?.0 != refs {
             return Err(io::Error::new(
@@ -573,6 +583,7 @@ fn import_resolved(
         preserved_device_names,
         compact_packs,
         grouped_metadata,
+        metadata_groups,
         locally_recovered_objects,
     };
     Ok((report, refs))

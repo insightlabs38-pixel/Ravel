@@ -44,7 +44,7 @@ impl LoosePool {
             .get()
             .map(|pack| pack.observe())
             .transpose()?;
-        let loose = observe_loose(&objects, grouped_metadata.is_some())?;
+        let loose = observe_loose(&objects, self.metadata_pack.get())?;
         let blob_packs = match pool.symlink_metadata("packs") {
             Ok(meta) if meta.is_dir() => {
                 let packs = pool.open_dir_nofollow("packs")?;
@@ -70,7 +70,10 @@ impl LoosePool {
     }
 }
 
-fn observe_loose(objects: &Dir, have_group: bool) -> io::Result<LooseStorageObservation> {
+fn observe_loose(
+    objects: &Dir,
+    groups: Option<&super::metadata_pack::MetadataPacks>,
+) -> io::Result<LooseStorageObservation> {
     let mut report = LooseStorageObservation {
         ordinary_files: 0,
         file_bytes: 0,
@@ -89,7 +92,7 @@ fn observe_loose(objects: &Dir, have_group: bool) -> io::Result<LooseStorageObse
         let shard = shard?;
         charge()?;
         let name = shard.file_name();
-        if have_group && name == "metadata-v1.pack" {
+        if groups.is_some_and(|catalog| catalog.declared_name(&name)) {
             // The already-declared exact pack is measured from its anchored handle.
             continue;
         }

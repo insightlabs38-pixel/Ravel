@@ -12,6 +12,9 @@ const MAGIC: &[u8; 8] = b"RVMETA1\0";
 const PACK_HEADER: u64 = 24;
 const ROW: u64 = 48;
 const MAX_ROWS: usize = 65_536;
+pub(crate) const MAX_METADATA_GROUPS: usize = 16;
+const MAX_GROUP_ROWS: usize = MAX_METADATA_GROUPS * MAX_ROWS;
+const LEGACY_NAME: &str = "metadata-v1.pack";
 // Bundle admission charges decoded content, not its native wire envelopes.
 // Preserve every previously eligible payload; add only bounded framing bytes.
 fn within_data_budget(count: usize, data: u64) -> bool {
@@ -204,6 +207,105 @@ impl MetadataPack {
     }
 }
 
+/// A legacy group or one catalog of disjoint sorted groups, opened together.
+pub(super) struct MetadataPacks {
+    packs: Vec<MetadataPack>,
+}
+
+impl MetadataPacks {
+    fn single(pack: MetadataPack) -> Self {
+        Self { packs: vec![pack] }
+    }
+
+    fn disjoint(packs: Vec<MetadataPack>) -> io::Result<Self> {
+        let mut previous = None;
+        for part in &packs {
+            let first = part
+                .entries
+                .first()
+                .ok_or_else(|| io::Error::other("empty metadata group"))?
+                .id;
+            if previous.is_some_and(|last| last >= first) {
+                return invalid("metadata groups overlap or are not in canonical order");
+            }
+            previous = part.entries.last().map(|last| last.id);
+        }
+        Ok(Self { packs })
+    }
+
+    fn find(&self, id: ObjectId) -> Option<&MetadataPack> {
+        let i = self
+            .packs
+            .partition_point(|pack| pack.entries.last().is_some_and(|last| last.id < id));
+        self.packs.get(i)
+    }
+
+    pub(super) fn declared_name(&self, name: &std::ffi::OsStr) -> bool {
+        if self.packs.len() == 1 {
+            name == LEGACY_NAME
+        } else {
+            (0..self.packs.len()).any(|i| name == numbered_name(i).as_str())
+        }
+    }
+
+    pub(super) fn kind(&self, id: ObjectId) -> Option<Kind> {
+        self.find(id).and_then(|pack| pack.kind(id))
+    }
+
+    fn required(&self, id: ObjectId) -> io::Result<&MetadataPack> {
+        self.find(id)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "metadata absent from groups"))
+    }
+
+    pub(super) fn get(
+        &self,
+        id: ObjectId,
+        kind: Kind,
+        decoder: Option<&mut MetadataWalkDecoder>,
+    ) -> io::Result<MetadataObject> {
+        self.required(id)?.get(id, kind, decoder)
+    }
+
+    pub(super) fn get_sized(
+        &self,
+        id: ObjectId,
+        kind: Kind,
+        decoder: Option<&mut MetadataWalkDecoder>,
+    ) -> io::Result<(MetadataObject, u64)> {
+        self.required(id)?.get_sized(id, kind, decoder)
+    }
+
+    fn exact_wire(&self, id: ObjectId, kind: Kind) -> io::Result<Vec<u8>> {
+        self.required(id)?.exact_wire(id, kind)
+    }
+
+    fn entries(&self) -> impl Iterator<Item = &Entry> {
+        self.packs.iter().flat_map(|pack| &pack.entries)
+    }
+
+    pub(super) fn observe(&self) -> io::Result<super::GroupedMetadataObservation> {
+        let mut report = super::GroupedMetadataObservation {
+            records: 0,
+            file_bytes: 0,
+            allocated_bytes: cfg!(unix).then_some(0),
+        };
+        for group in &self.packs {
+            let part = group.observe()?;
+            report.records += part.records;
+            report.file_bytes += part.file_bytes;
+            report.allocated_bytes = report
+                .allocated_bytes
+                .zip(part.allocated_bytes)
+                .and_then(|(previous, bytes)| previous.checked_add(bytes));
+        }
+        Ok(report)
+    }
+}
+
+fn numbered_name(index: usize) -> String {
+    format!("metadata-v1-{index:02}.pack")
+}
+
 struct Range<'a> {
     pack: &'a MetadataPack,
     at: u64,
@@ -229,6 +331,30 @@ pub struct GroupedMetadataStorage {
     pub bytes: u64,
 }
 
+pub(crate) enum MetadataGroupLayout {
+    Single(GroupedMetadataStorage),
+    Multiple(Vec<GroupedMetadataStorage>),
+}
+
+impl MetadataGroupLayout {
+    pub(crate) fn summary(&self) -> GroupedMetadataStorage {
+        match self {
+            Self::Single(single) => *single,
+            Self::Multiple(groups) => GroupedMetadataStorage {
+                records: groups.iter().map(|group| group.records).sum(),
+                bytes: groups.iter().map(|group| group.bytes).sum(),
+            },
+        }
+    }
+
+    pub(crate) fn group_count(&self) -> usize {
+        match self {
+            Self::Single(_) => 1,
+            Self::Multiple(groups) => groups.len(),
+        }
+    }
+}
+
 impl LoosePool {
     pub(crate) fn observe_grouped_metadata(
         &self,
@@ -239,8 +365,7 @@ impl LoosePool {
             .map(|pack| {
                 let physical = pack.observe()?;
                 let retained = pack
-                    .entries
-                    .iter()
+                    .entries()
                     .filter(|entry| retained_only(entry.id))
                     .count();
                 Ok((physical, retained))
@@ -248,17 +373,21 @@ impl LoosePool {
             .transpose()
     }
 
+    /// Write a private clone's fresh layout. Offline shared-pool checkpoint
+    /// v1 separately keeps its legacy singleton representation.
     pub(crate) fn group_fresh_clone_metadata(
         &self,
         source: &LoosePool,
         paths: &BTreeMap<ObjectId, Kind>,
+        multiple: bool,
         charge: impl FnMut(u64) -> io::Result<()>,
-    ) -> io::Result<Option<GroupedMetadataStorage>> {
+    ) -> io::Result<Option<MetadataGroupLayout>> {
         let count = paths.values().filter(|&&kind| kind != Kind::Blob).count();
-        if !(512..=MAX_ROWS).contains(&count) {
+        let max = if multiple { MAX_GROUP_ROWS } else { MAX_ROWS };
+        if !(512..=max).contains(&count) {
             return Ok(None);
         }
-        self.write_sorted_metadata_group(
+        self.write_metadata_layout(
             count,
             paths
                 .iter()
@@ -286,16 +415,76 @@ impl LoosePool {
         .map(Some)
     }
 
-    fn write_sorted_metadata_group(
+    fn write_metadata_layout(
         &self,
         count: usize,
         objects: impl IntoIterator<Item = (ObjectId, Kind)>,
         mut wire_record: impl FnMut(ObjectId, Kind) -> io::Result<Vec<u8>>,
         mut charge: impl FnMut(u64) -> io::Result<()>,
+    ) -> io::Result<MetadataGroupLayout> {
+        if !(512..=MAX_GROUP_ROWS).contains(&count) || self.metadata_pack.get().is_some() {
+            return invalid("fresh metadata layout count or state differs");
+        }
+        if count <= MAX_ROWS {
+            return self
+                .write_sorted_metadata_group(count, objects, wire_record, charge)
+                .map(MetadataGroupLayout::Single);
+        }
+
+        let group_count = count.div_ceil(MAX_ROWS);
+        let mut layout = Vec::with_capacity(group_count);
+        let mut packs = Vec::with_capacity(group_count);
+        let mut inventory = objects.into_iter();
+        let mut remaining = count;
+        while remaining != 0 {
+            let part = remaining.min(MAX_ROWS);
+            let (storage, open) = self.write_metadata_group(
+                &numbered_name(layout.len()),
+                part,
+                inventory.by_ref().take(part),
+                &mut wire_record,
+                &mut charge,
+            )?;
+            layout.push(storage);
+            packs.push(open);
+            remaining -= part;
+        }
+        if inventory.next().is_some() {
+            return invalid("metadata layout retains records beyond its inventory");
+        }
+        check_group_catalog(&layout)?;
+        self.metadata_pack
+            .set(MetadataPacks::disjoint(packs)?)
+            .map_err(|_| io::Error::other("metadata packs already attached"))?;
+        Ok(MetadataGroupLayout::Multiple(layout))
+    }
+
+    fn write_sorted_metadata_group(
+        &self,
+        count: usize,
+        objects: impl IntoIterator<Item = (ObjectId, Kind)>,
+        wire_record: impl FnMut(ObjectId, Kind) -> io::Result<Vec<u8>>,
+        charge: impl FnMut(u64) -> io::Result<()>,
     ) -> io::Result<GroupedMetadataStorage> {
         if self.metadata_pack.get().is_some() {
             return invalid("fresh clone already has a metadata pack");
         }
+        let (storage, pack) =
+            self.write_metadata_group(LEGACY_NAME, count, objects, wire_record, charge)?;
+        self.metadata_pack
+            .set(MetadataPacks::single(pack))
+            .map_err(|_| io::Error::other("metadata pack already attached"))?;
+        Ok(storage)
+    }
+
+    fn write_metadata_group(
+        &self,
+        name: &str,
+        count: usize,
+        objects: impl IntoIterator<Item = (ObjectId, Kind)>,
+        mut wire_record: impl FnMut(ObjectId, Kind) -> io::Result<Vec<u8>>,
+        mut charge: impl FnMut(u64) -> io::Result<()>,
+    ) -> io::Result<(GroupedMetadataStorage, MetadataPack)> {
         let mut tmp = NamedTempFile::new_in(&self.objects)?;
         let mut entries = Vec::with_capacity(count);
         let mut offset = PACK_HEADER;
@@ -336,7 +525,7 @@ impl LoosePool {
         tmp.write_all(&[0; 4])?;
         tmp.write_all(&(offset - PACK_HEADER).to_le_bytes())?;
         tmp.as_file_mut().sync_all()?;
-        let final_path = self.objects.join("metadata-v1.pack");
+        let final_path = self.objects.join(name);
         let size = offset + entries.len() as u64 * ROW;
         tmp.persist_noclobber(&final_path).map_err(|e| e.error)?;
         sync_dir(&self.objects)?;
@@ -344,23 +533,63 @@ impl LoosePool {
             records: count,
             bytes: size,
         };
-        self.attach_declared_metadata_group(storage)?;
-        Ok(storage)
+        let pack = MetadataPack::open(&final_path, storage)?;
+        Ok((storage, pack))
     }
 
     pub(crate) fn attach_declared_metadata_group(
         &self,
         storage: GroupedMetadataStorage,
     ) -> io::Result<()> {
-        let pack = MetadataPack::open(&self.objects.join("metadata-v1.pack"), storage)?;
+        let pack = MetadataPack::open(&self.objects.join(LEGACY_NAME), storage)?;
         self.metadata_pack
-            .set(pack)
+            .set(MetadataPacks::single(pack))
+            .map_err(|_| io::Error::other("metadata pack already attached"))
+    }
+
+    pub(crate) fn attach_declared_metadata_groups(
+        &self,
+        storage: &[GroupedMetadataStorage],
+    ) -> io::Result<()> {
+        check_group_catalog(storage)?;
+        let packs = storage
+            .iter()
+            .enumerate()
+            .map(|(i, &entry)| MetadataPack::open(&self.objects.join(numbered_name(i)), entry))
+            .collect::<io::Result<Vec<_>>>()?;
+        self.metadata_pack
+            .set(MetadataPacks::disjoint(packs)?)
             .map_err(|_| io::Error::other("metadata pack already attached"))
     }
 }
 
-/// One bounded direct-ingest group. Overflow records can remain loose;
-/// the existing one-group reader and all native object IDs stay unchanged.
+fn check_group_catalog(storage: &[GroupedMetadataStorage]) -> io::Result<()> {
+    if !(2..=MAX_METADATA_GROUPS).contains(&storage.len()) {
+        return invalid("metadata group catalog has an invalid group count");
+    }
+    let mut records = 0usize;
+    let mut bytes = 0u64;
+    for entry in storage {
+        if !(1..=MAX_ROWS).contains(&entry.records) {
+            return invalid("metadata group catalog has an invalid record count");
+        }
+        records += entry.records;
+        bytes = bytes
+            .checked_add(entry.bytes)
+            .ok_or_else(|| io::Error::other("metadata group byte total overflow"))?;
+    }
+    if bytes
+        > crate::bundle::MAX_BYTES
+            + records as u64 * (HEADER as u64 + ROW)
+            + storage.len() as u64 * PACK_HEADER
+    {
+        return invalid("metadata group catalog exceeds its data budget");
+    }
+    Ok(())
+}
+
+/// Direct metadata staging is bounded independently of the number of groups.
+/// Large sorted inventories are divided into the existing pack record format.
 pub(crate) struct MetadataIngest {
     spool: NamedTempFile,
     output: BufWriter<File>,
@@ -391,7 +620,7 @@ impl MetadataIngest {
         if self.records.contains_key(&id) {
             return Ok(Some(id));
         }
-        if self.records.len() == MAX_ROWS {
+        if self.records.len() == MAX_GROUP_ROWS {
             return Ok(None);
         }
         let (codec, stored) = metadata_payload_encoding(&payload)?;
@@ -399,7 +628,7 @@ impl MetadataIngest {
         let after = self.next.checked_add(wire).ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidData, "metadata spool length overflow")
         })?;
-        if !within_data_budget(self.records.len() + 1, after) {
+        if after > crate::bundle::MAX_BYTES + (self.records.len() + 1) as u64 * HEADER as u64 {
             return Ok(None);
         }
         self.output.write_all(&header(
@@ -422,10 +651,7 @@ impl MetadataIngest {
         Ok(Some(id))
     }
 
-    pub(crate) fn install(
-        mut self,
-        pool: &LoosePool,
-    ) -> io::Result<Option<GroupedMetadataStorage>> {
+    pub(crate) fn install(mut self, pool: &LoosePool) -> io::Result<Option<MetadataGroupLayout>> {
         self.output.flush()?;
         if self.output.get_ref().metadata()?.len() != self.next {
             return invalid("metadata spool length disagrees with written records");
@@ -468,7 +694,7 @@ impl MetadataIngest {
             })?;
             return Ok(None);
         }
-        pool.write_sorted_metadata_group(
+        pool.write_metadata_layout(
             self.records.len(),
             self.records.iter().map(|(&id, entry)| (id, entry.kind)),
             read_wire,
@@ -503,7 +729,7 @@ mod budget_tests {
     }
 
     #[test]
-    fn direct_metadata_group_overflow_can_stay_readable_as_loose() {
+    fn direct_metadata_group_splits_at_65536_and_reopens_both_ranges() {
         fn tree(i: usize) -> MetadataObject {
             MetadataObject::Tree(vec![crate::format::TreeEntry {
                 name: format!("tree-{i}").into_bytes(),
@@ -512,32 +738,173 @@ mod budget_tests {
             }])
         }
         let dir = tempfile::tempdir().unwrap();
-        let pool = LoosePool::open(dir.path()).unwrap();
-        let mut spool = MetadataIngest::new(&pool).unwrap();
-        let first = spool.store(&tree(0)).unwrap().unwrap();
-        for i in 1..MAX_ROWS {
-            assert!(spool.store(&tree(i)).unwrap().is_some());
-        }
-        assert_eq!(spool.store(&tree(0)).unwrap(), Some(first));
+        let mut first = None;
+        let mut extra_id = None;
+        let mut loose_id = None;
+        let mut catalog = Vec::new();
+        let mut tip = None;
+        let mut all_trees = Vec::with_capacity(MAX_ROWS + 1);
         let extra = tree(MAX_ROWS);
-        assert!(spool.store(&extra).unwrap().is_none());
-        let extra_id = pool.put_metadata(&extra).unwrap();
-        let storage = spool.install(&pool).unwrap().unwrap();
-        assert_eq!(storage.records, MAX_ROWS);
+        let loose = tree(MAX_ROWS + 1);
+        let repo = crate::repository::Repository::initialize_git_import(dir.path(), |repo| {
+            let pool = repo.pool();
+            let mut spool = MetadataIngest::new(pool)?;
+            first = spool.store(&tree(0))?;
+            all_trees.push(first.unwrap());
+            for i in 1..MAX_ROWS {
+                all_trees.push(spool.store(&tree(i))?.unwrap());
+            }
+            assert_eq!(spool.store(&tree(0))?, first);
+            extra_id = spool.store(&extra)?;
+            all_trees.push(extra_id.unwrap());
+            loose_id = Some(pool.put_metadata(&loose)?);
+            let layout = spool.install(pool)?.unwrap();
+            assert_eq!(layout.summary().records, MAX_ROWS + 1);
+            assert_eq!(layout.group_count(), 2);
+            assert_eq!(
+                crate::bundle::fence_reader_with_layout(repo, Some(&layout))?,
+                crate::repository::GROUPED_METADATA_CATALOG_SCHEMA,
+            );
+            let MetadataGroupLayout::Multiple(groups) = layout else {
+                panic!("expected two numbered ranges")
+            };
+            catalog = groups;
+            assert!(crate::repository::Repository::open(dir.path()).is_err());
+            let blob = pool.put_blob(&b"shared body"[..], 11)?;
+            let packs = &pool.metadata_pack.get().unwrap().packs;
+            let left = packs[0].entries.first().unwrap().id;
+            let right = packs[1].entries.first().unwrap().id;
+            let root = pool.put_metadata(&MetadataObject::Tree(vec![
+                crate::format::TreeEntry {
+                    name: b"left".to_vec(),
+                    mode: crate::format::Mode::Directory,
+                    child: left,
+                },
+                crate::format::TreeEntry {
+                    name: b"right".to_vec(),
+                    mode: crate::format::Mode::Directory,
+                    child: right,
+                },
+            ]))?;
+            let identity = crate::format::Identity {
+                name: b"Group fixture".to_vec(),
+                email: b"group@example.test".to_vec(),
+                seconds: 1,
+                offset_minutes: 0,
+            };
+            let commit = pool.put_metadata(&MetadataObject::Commit(crate::format::Commit {
+                root,
+                parents: Vec::new(),
+                author: identity.clone(),
+                committer: identity,
+                message: b"verify both group ranges".to_vec(),
+                git_witness: None,
+            }))?;
+            let expected = BTreeMap::from([
+                (left, Kind::Tree),
+                (right, Kind::Tree),
+                (root, Kind::Tree),
+                (blob, Kind::Blob),
+                (commit, Kind::Commit),
+            ]);
+            assert_eq!(
+                repo.publish_exact_initial_inventory(&"main".parse().unwrap(), commit, &expected)?,
+                crate::refs::RefUpdate::Applied,
+            );
+            tip = Some(commit);
+            Ok(())
+        })
+        .unwrap();
+        let pool = repo.pool();
+        let first = first.unwrap();
+        let extra_id = extra_id.unwrap();
+        let loose_id = loose_id.unwrap();
+        assert!(!pool.objects.join(LEGACY_NAME).exists());
+        assert!(pool.objects.join(numbered_name(0)).exists());
+        assert!(pool.objects.join(numbered_name(1)).exists());
+        let read = |pool: &LoosePool| {
+            for (id, expected) in [
+                (first, tree(0)),
+                (extra_id, extra.clone()),
+                (loose_id, loose.clone()),
+            ] {
+                assert_eq!(
+                    pool.get_metadata(id, Kind::Tree)
+                        .unwrap()
+                        .canonical()
+                        .unwrap(),
+                    expected.canonical().unwrap(),
+                );
+            }
+            let observed = pool.observe_bound_storage().unwrap();
+            assert_eq!(observed.grouped_metadata.unwrap().records, MAX_ROWS + 1);
+            assert_eq!(observed.loose.ordinary_files, 4);
+            assert_eq!(observed.loose.other_entries, 0);
+        };
+        read(pool);
+        let reopened = crate::repository::Repository::open(dir.path()).unwrap();
+        read(reopened.pool());
+        assert_eq!(reopened.read_branch(&"main".parse().unwrap()).unwrap(), tip);
+        reopened.verify(true).unwrap();
+        for part in [vec![catalog[0]], vec![catalog[1], catalog[0]]] {
+            let invalid = LoosePool::open_existing(pool.root()).unwrap();
+            assert!(invalid.attach_declared_metadata_groups(&part).is_err());
+        }
+        // A fresh packed filesystem clone must also keep the large layout.
+        let wide_root = reopened
+            .pool()
+            .put_metadata(&MetadataObject::Tree(
+                all_trees
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &child)| crate::format::TreeEntry {
+                        name: format!("tree-{i:06}").into_bytes(),
+                        mode: crate::format::Mode::Directory,
+                        child,
+                    })
+                    .collect(),
+            ))
+            .unwrap();
+        let current = reopened
+            .inspect_revision(&crate::selector::Revision::Commit(tip.unwrap()))
+            .unwrap();
+        let mut wide_commit = current.commit;
+        wide_commit.root = wide_root;
+        let wide = reopened
+            .pool()
+            .put_metadata(&MetadataObject::Commit(wide_commit))
+            .unwrap();
+        let clone_path = tempfile::tempdir().unwrap();
+        let cloned = crate::repository::Repository::initialize_bundle_restore(
+            clone_path.path(),
+            None,
+            |target| {
+                let receipt =
+                    crate::bundle::copy_and_publish_private_packed_clone(&reopened, target, wide)?;
+                assert_eq!(receipt.metadata_groups, Some(2));
+                assert_eq!(receipt.metadata_pack.unwrap().records, MAX_ROWS + 3);
+                assert_eq!(
+                    receipt.minimum_repository_schema,
+                    crate::repository::GROUPED_METADATA_CATALOG_SCHEMA
+                );
+                Ok(())
+            },
+        )
+        .unwrap();
         assert_eq!(
-            pool.get_metadata(first, Kind::Tree)
-                .unwrap()
-                .canonical()
-                .unwrap(),
-            tree(0).canonical().unwrap(),
+            cloned.read_branch(&"main".parse().unwrap()).unwrap(),
+            Some(wide)
         );
-        assert_eq!(
-            pool.get_metadata(extra_id, Kind::Tree)
-                .unwrap()
-                .canonical()
-                .unwrap(),
-            extra.canonical().unwrap(),
-        );
+        crate::repository::Repository::open(clone_path.path())
+            .unwrap()
+            .verify(true)
+            .unwrap();
+
+        let database = crate::repository::database(&dir.path().join(".ravel"), false).unwrap();
+        database
+            .execute("DELETE FROM packed_metadata_groups WHERE ordinal=0", [])
+            .unwrap();
+        assert!(crate::repository::Repository::open(dir.path()).is_err());
     }
 
     #[test]
