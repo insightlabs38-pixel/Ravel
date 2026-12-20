@@ -2,11 +2,28 @@
 use super::*;
 
 #[derive(Default)]
-pub struct GitPinImport {
+pub struct GitImportOptions {
     pub checkout: bool,
     pub preserve_signed: bool,
     pub preserve_gitlinks: bool,
     pub large_blob_budget: Option<u64>,
+}
+
+/// Source-independent import policy; the donor/ref selection stays separate.
+impl GitImportOptions {
+    pub(super) fn limits(&self) -> io::Result<ImportLimits> {
+        if self.checkout && self.preserve_gitlinks {
+            return Err(invalid(
+                "checkout does not materialize independent Git submodule pins",
+            ));
+        }
+        Ok(ImportLimits {
+            preserve_gitlinks: self.preserve_gitlinks,
+            preserve_signed: self.preserve_signed,
+            large_blob_budget: self.large_blob_budget,
+            ..NORMAL_IMPORT
+        })
+    }
 }
 
 /// A local Git submodule donor (or any ordinary complete Git repository)
@@ -15,14 +32,10 @@ pub fn import_exact_commit(
     source: &Path,
     into: &Path,
     commit: &str,
-    options: GitPinImport,
+    options: GitImportOptions,
 ) -> io::Result<GitImport> {
     large_stream::supported_platform()?;
-    if options.checkout && options.preserve_gitlinks {
-        return Err(invalid(
-            "checkout does not materialize independent Git submodule pins",
-        ));
-    }
+    let limits = options.limits()?;
     let pin = GitId::from_hex(commit.as_bytes()).map_err(git_err)?;
     let git = open_local(source)?;
     if pin.is_null() || pin.kind() != git.object_hash() {
@@ -40,12 +53,6 @@ pub fn import_exact_commit(
         branch: BTreeMap::from([(branch.as_str().to_owned(), pin)]),
         tag: BTreeMap::new(),
         ignored: 0,
-    };
-    let limits = ImportLimits {
-        preserve_gitlinks: options.preserve_gitlinks,
-        preserve_signed: options.preserve_signed,
-        large_blob_budget: options.large_blob_budget,
-        ..NORMAL_IMPORT
     };
     crate::bundle::restore_new(
         into,

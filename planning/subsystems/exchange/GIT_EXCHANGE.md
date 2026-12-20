@@ -363,6 +363,11 @@ do not know the new native Tree mode reject the affected graphs. For the
 meaning of the original pointer, see
 [Git's submodule specification](https://git-scm.com/docs/gitsubmodules).
 
+The same explicit switch works with `--linked-common` and
+`--complete-donor`. These bounded import profiles still use only their
+selected branch and approved Git store. Neither opens submodule donors,
+and the switch remains incompatible with `--checkout`.
+
 A real Espressif components migration preserved 1,473 Commits and all
 26 Gitlinks at the selected tip across an offline reverse export. Git
 independently matched the original tip, typed entries and target IDs,

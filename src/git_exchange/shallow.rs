@@ -9,9 +9,7 @@ pub fn import_shallow_from_donor(
     donor: &Path,
     into: &Path,
     branch: Option<&BranchName>,
-    checkout: bool,
-    preserve_signed: bool,
-    large_blob_budget: Option<u64>,
+    options: GitImportOptions,
 ) -> io::Result<GitImport> {
     large_stream::supported_platform()?;
     let source = open_local_for(shallow, true)?;
@@ -28,11 +26,7 @@ pub fn import_shallow_from_donor(
         Some(branch) => branch.clone(),
         None => attached(&source)?,
     };
-    let limits = ImportLimits {
-        preserve_signed,
-        large_blob_budget,
-        ..NORMAL_IMPORT
-    };
+    let limits = options.limits()?;
     crate::bundle::restore_new(
         into,
         |target| {
@@ -41,7 +35,7 @@ pub fn import_shallow_from_donor(
                 target,
                 ImportSettings {
                     limits,
-                    checkout,
+                    checkout: options.checkout,
                     precreated: true,
                 },
                 |_| read_selected_source_refs(&source, Some(&selected)),

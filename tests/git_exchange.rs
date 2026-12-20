@@ -2092,3 +2092,108 @@ fn independent_git_donor_resolves_an_exact_detached_commit_not_the_donor_tip() {
         git(&back, &["fsck", "--strict"]);
     }
 }
+
+#[test]
+fn scoped_git_sources_preserve_gitlinks_without_opening_submodule_donors() {
+    if !external_git() {
+        return;
+    }
+    for algorithm in ["sha1", "sha256"] {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let submodule = source_with_algorithm(home, "submodule", algorithm);
+        let pin = git(&submodule, &["rev-parse", "HEAD"]);
+        let root = source_with_algorithm(home, "superproject", algorithm);
+        let linked = home.join("linked");
+        git(
+            &root,
+            &["worktree", "add", "-b", "pins", linked.to_str().unwrap()],
+        );
+        git(
+            &linked,
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("160000,{pin},modules/pin"),
+            ],
+        );
+        git(
+            &linked,
+            &["commit", "-m", "pin independently stored module"],
+        );
+        let expected = git(&linked, &["rev-parse", "HEAD"]);
+        let shallow = home.join("shallow");
+        git(
+            home,
+            &[
+                "clone",
+                "--quiet",
+                "--no-local",
+                "--depth",
+                "1",
+                "--branch",
+                "pins",
+                root.to_str().unwrap(),
+                shallow.to_str().unwrap(),
+            ],
+        );
+        git(&root, &["gc", "--prune=now"]);
+        fs::rename(&submodule, home.join("offline-module")).unwrap();
+        let admissions = [(&linked, "--linked-common"), (&shallow, "--complete-donor")];
+        let mut saved = Vec::new();
+        for (i, (source, authority)) in admissions.into_iter().enumerate() {
+            let native = home.join(format!("native-{i}"));
+            let args = [
+                "git",
+                "import",
+                source.to_str().unwrap(),
+                authority,
+                root.to_str().unwrap(),
+                "--into",
+                native.to_str().unwrap(),
+            ];
+            for refused_args in [vec![], vec!["--preserve-gitlinks", "--checkout"]] {
+                let out = Command::new(env!("CARGO_BIN_EXE_ravel"))
+                    .args(args)
+                    .args(refused_args)
+                    .output()
+                    .unwrap();
+                assert!(!out.status.success());
+                assert!(!native.exists());
+            }
+            let report = cli(home, &[args.as_slice(), &["--preserve-gitlinks"]].concat());
+            assert_eq!(report["import"]["head"], "pins");
+            assert_eq!(report["import"]["branches"], 1);
+            assert_eq!(report["import"]["worktree_materialized"], false);
+            saved.push(native);
+        }
+        fs::rename(&root, home.join("offline-superproject")).unwrap();
+        fs::rename(&linked, home.join("offline-linked")).unwrap();
+        fs::rename(&shallow, home.join("offline-shallow")).unwrap();
+        for (i, native) in saved.iter().enumerate() {
+            assert_eq!(
+                cli(native, &["verify", "--deep"])["verification"]["objects"]["commits"],
+                2
+            );
+            let pins = cli(native, &["git", "gitlinks"]);
+            assert_eq!(pins["gitlinks"].as_array().unwrap().len(), 1);
+            assert_eq!(pins["gitlinks"][0]["commit"], pin);
+            assert_eq!(pins["gitlinks"][0]["algorithm"], algorithm);
+            let returned = home.join(format!("returned-{i}"));
+            cli(
+                native,
+                &[
+                    "git",
+                    "export",
+                    "--into",
+                    returned.to_str().unwrap(),
+                    "--algorithm",
+                    algorithm,
+                ],
+            );
+            assert_eq!(git(&returned, &["rev-parse", "refs/heads/pins"]), expected);
+            git(&returned, &["fsck", "--strict"]);
+        }
+    }
+}

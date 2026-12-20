@@ -398,7 +398,7 @@ enum GitCommand {
         #[arg(long)]
         large_blob_budget: Option<u64>,
         /// Preserve exact independent Git submodule pins without fetching or checking them out.
-        #[arg(long, conflicts_with_all = ["checkout", "linked_common", "complete_donor"])]
+        #[arg(long, conflicts_with = "checkout")]
         preserve_gitlinks: bool,
     },
     /// Show the exact independent Git submodule pins in a native revision.
@@ -1626,35 +1626,21 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
             preserve_gitlinks,
             from_commit,
         } => {
+            let options = git_exchange::GitImportOptions {
+                checkout: *checkout,
+                preserve_signed: *preserve_signed,
+                preserve_gitlinks: *preserve_gitlinks,
+                large_blob_budget: *large_blob_budget,
+            };
             let report = if let Some(pin) = from_commit {
-                git_exchange::import_exact_commit(
-                    source,
-                    into,
-                    pin,
-                    git_exchange::GitPinImport {
-                        checkout: *checkout,
-                        preserve_signed: *preserve_signed,
-                        preserve_gitlinks: *preserve_gitlinks,
-                        large_blob_budget: *large_blob_budget,
-                    },
-                )?
-            } else if *preserve_gitlinks {
-                git_exchange::import_preserving_gitlinks(
-                    source,
-                    into,
-                    branch.as_ref(),
-                    *preserve_signed,
-                    *large_blob_budget,
-                )?
+                git_exchange::import_exact_commit(source, into, pin, options)?
             } else if let Some(common) = linked_common {
                 git_exchange::import_linked_worktree(
                     source,
                     common,
                     into,
                     branch.as_ref(),
-                    *checkout,
-                    *preserve_signed,
-                    *large_blob_budget,
+                    options,
                 )?
             } else if let Some(donor) = complete_donor {
                 git_exchange::import_shallow_from_donor(
@@ -1662,7 +1648,13 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
                     donor,
                     into,
                     branch.as_ref(),
-                    *checkout,
+                    options,
+                )?
+            } else if *preserve_gitlinks {
+                git_exchange::import_preserving_gitlinks(
+                    source,
+                    into,
+                    branch.as_ref(),
                     *preserve_signed,
                     *large_blob_budget,
                 )?

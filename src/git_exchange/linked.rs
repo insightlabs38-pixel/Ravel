@@ -18,9 +18,7 @@ pub fn import_linked_worktree(
     common: &Path,
     into: &Path,
     branch: Option<&BranchName>,
-    checkout: bool,
-    preserve_signed: bool,
-    large_blob_budget: Option<u64>,
+    options: GitImportOptions,
 ) -> io::Result<GitImport> {
     if !cfg!(any(target_os = "linux", target_os = "macos", windows)) {
         return Err(io::Error::new(
@@ -36,11 +34,7 @@ pub fn import_linked_worktree(
             "linked worktree HEAD differs from the expected branch",
         ));
     }
-    let limits = ImportLimits {
-        preserve_signed,
-        large_blob_budget,
-        ..NORMAL_IMPORT
-    };
+    let limits = options.limits()?;
     crate::bundle::restore_new(
         into,
         |target| {
@@ -50,7 +44,7 @@ pub fn import_linked_worktree(
                 Some(&control.head),
                 ImportSettings {
                     limits,
-                    checkout,
+                    checkout: options.checkout,
                     precreated: true,
                 },
                 || {
