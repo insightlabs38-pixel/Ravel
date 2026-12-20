@@ -826,3 +826,13 @@ offline. Allocated repository storage was 202.8 MB ordinary versus
 not a general speed claim. On an independent ref-free Garage mirror,
 packed whole recovery also verified 75,516,242 decoded bytes; a wrong
 pin and a missing page did not publish a destination.
+
+The [full packed QEMU + QOI holdout](../../research/exchange/S3_PACKED_QEMU_QOI_WHOLE.json)
+recovered both independent repositories from a compact RustFS bank with
+the original Project offline. Deep verification found all 328,390 objects
+and both exact pins. The independent Git control matched all 13 current
+QEMU Gitlinks and the recovered workspace paths matched both sources.
+The output used 2.14 GB of allocated repository storage for 6.73 GB of
+decoded objects. For the same native histories, the compact bank catalog
+used 18.01 MB versus 46.74 MB in the earlier plain-catalog run. These
+are exact byte results, not end-to-end timing comparisons.

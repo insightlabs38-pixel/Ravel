@@ -16,6 +16,9 @@ qoi_pin=97bacc86a9c4abf5a2d452102dc26546c4c670b9
 root=$(mktemp -d "$(realpath "$8")/ravel-qemu-s3-catalog.XXXXXX")
 trap 'rm -rf -- "$root"' EXIT
 full_component=${RAVEL_S3_QEMU_FULL_COMPONENT:-0}
+whole_packed=${RAVEL_S3_QEMU_WHOLE_PACKED:-0}
+flag=--paged-bank
+if [[ "$whole_packed" == 1 ]]; then flag=--compact-catalog; fi
 required_gib=11
 available=$(df -PB1 "$root" | awk 'NR==2 {print $4}')
 if ! [[ "$available" =~ ^[0-9]+$ ]] || (( available < required_gib << 30 )); then
@@ -40,7 +43,7 @@ r project project component add qoi --repo "$lib" --mount qoi >/dev/null
 project=$(r project project show | jq -er .project.id)
 snapshot=$(r project project snapshot create --pin "qemu=commit:$app_tip" --pin qoi=@ | jq -er .snapshot.id)
 remote project init --wide-blobs >/dev/null
-remote project project-push --from "$snapshot" --paged-bank --byte-budget "$cap" >"$root/push.json"
+remote project project-push --from "$snapshot" "$flag" --byte-budget "$cap" >"$root/push.json"
 mv "$root/project" "$root/original-project-offline"
 remote consumer project-describe --project "$project" >"$root/described.json"
 test "$(jq -er .inventory.snapshot "$root/described.json")" = "$snapshot"
@@ -93,6 +96,44 @@ if [[ "$full_component" == 1 ]]; then
         done
     fi
 fi
+if [[ "$whole_packed" == 1 ]]; then
+    available=$(df -PB1 "$root" | awk 'NR==2 {print $4}')
+    if ! [[ "$available" =~ ^[0-9]+$ ]] || (( available < 8 << 30 )); then
+        echo 'The verified bank needs 8 GiB of scratch for whole packed recovery.' >&2
+        exit 2
+    fi
+    bank=$(remote consumer project-bank-pin --project "$project" --expect-snapshot "$snapshot" |
+        jq -er .project_bank_pin.bank)
+    remote consumer project-clone --packed --project "$project" --expect-snapshot "$snapshot" --bank "$bank" \
+        --byte-budget "$cap" --into "$root/whole" >"$root/whole.json"
+    jq -e '.project_transfer.repositories == 2 and .storage == "packed_independent_repositories"' "$root/whole.json" >/dev/null
+    r whole project doctor "$snapshot" --deep >"$root/whole-verified.json"
+    r whole project snapshot show "$snapshot" >"$root/whole-snapshot.json"
+    for component in qemu qoi; do
+        id=$(jq -er --arg component "$component" '.inventory.components[] | select(.name==$component).repository' "$root/described.json")
+        jq -e --arg owner "$id" '.snapshot.pins[] | select(.repository==$owner)' "$root/whole-snapshot.json" >"$root/whole-$component-pin.json"
+    done
+    test "$(jq -er .commit "$root/whole-qemu-pin.json")" = "$app_tip"
+    expected_qoi=$("$bin" --json --at "$lib" show @ | jq -er .id)
+    test "$(jq -er .commit "$root/whole-qoi-pin.json")" = "$expected_qoi"
+    qemu_owner=$(jq -er .repository "$root/whole-qemu-pin.json")
+    r "whole/.ravel-project/repositories/$qemu_owner" git gitlinks "commit:$app_tip" >"$root/whole-gitlinks.json"
+    git -C "$qemu_git" ls-tree -r "$qemu_pin" | awk '$1 == "160000" {print $4 " " $3}' |
+        LC_ALL=C sort >"$root/qemu-expected-links"
+    jq -r '.gitlinks[] | [.path,.commit] | join(" ")' "$root/whole-gitlinks.json" |
+        LC_ALL=C sort | cmp - "$root/qemu-expected-links"
+    test "$(wc -l <"$root/qemu-expected-links")" -gt 0
+    r whole project workspace create exact --from "$snapshot" >/dev/null
+    r whole project workspace materialize exact --select qemu/VERSION --select qoi/qoi.h --into "$root/whole-paths" >/dev/null
+    cmp "$root/composed/qemu/VERSION" "$root/whole-paths/qemu/VERSION"
+    cmp "$root/composed/qoi/qoi.h" "$root/whole-paths/qoi/qoi.h"
+    if [[ -n "${RAVEL_REAL_S3_RECEIPTS_DIR:-}" ]]; then
+        for receipt in whole whole-snapshot whole-verified whole-gitlinks whole-qemu-pin whole-qoi-pin; do
+            cp -- "$root/$receipt.json" "$receipts/$receipt.json"
+        done
+        du -sB1 "$root/whole/.ravel-project/repositories" | awk '{print $1}' >"$receipts/whole.repository.alloc"
+    fi
+fi
 get() {
     curl -fsS --max-time 20 --aws-sigv4 'aws:amz:us-east-1:s3' \
         --user "$AWS_ACCESS_KEY_ID:$AWS_SECRET_ACCESS_KEY" \
@@ -106,7 +147,7 @@ for row in "$root/qemu.json" "$root/qoi.json" "$root/composed.json"; do
     test "$(jq -er .transferred_descriptor_bytes "$row")" -lt "$((headers / 5))"
 done
 jq -cn --arg qemu "$qemu_pin" --arg tip "$app_tip" --arg qoi "$qoi_pin" --arg snapshot "$snapshot" \
-    --argjson entire_catalog "$headers" --argjson full_component "$full_component" --slurpfile push "$root/push.json" \
+    --argjson entire_catalog "$headers" --argjson full_component "$full_component" --argjson whole_packed "$whole_packed" --slurpfile push "$root/push.json" \
     --slurpfile qemu_result "$root/qemu.json" --slurpfile qoi_result "$root/qoi.json" \
     --slurpfile composed "$root/composed.json" \
     '{qemu_git_tip:$qemu,qemu_native_tip:$tip,qoi_git_pin:$qoi,snapshot:$snapshot,
@@ -118,5 +159,5 @@ jq -cn --arg qemu "$qemu_pin" --arg tip "$app_tip" --arg qoi "$qoi_pin" --arg sn
       selected_qemu_bytes:$qemu_result[0].transferred_object_bytes,
       selected_qoi_bytes:$qoi_result[0].transferred_object_bytes,
       original_project_offline:true,independent_s3_only_consumer:true,
-      exact_git_paths:4,full_catalog_described:true,full_project_clone:false,
+      exact_git_paths:4,full_catalog_described:true,full_project_clone:($whole_packed == 1),
       full_qemu_component_verified:($full_component == 1)}'
