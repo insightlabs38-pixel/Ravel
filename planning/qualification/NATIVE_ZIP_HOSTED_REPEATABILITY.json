@@ -1,0 +1,88 @@
+{
+  "workflow": 50566714241,
+  "revision": "4ae83247b4e39c747465f83ee59b51c85f19f7d9a71e8de172fcaf27cdeb8d43",
+  "jobs": [
+    {
+      "job_id": 156029167730,
+      "offline_project_checks": 2,
+      "repeat": {
+        "archive_bytes": [
+          5382047,
+          5382047
+        ],
+        "archive_sha256": [
+          "6212ba791393f7a2aa45eb9e24d3d29462442266c01200fa415d8a3cac14c6a2",
+          "6212ba791393f7a2aa45eb9e24d3d29462442266c01200fa415d8a3cac14c6a2"
+        ],
+        "compiler": "rustc 1.85.1 (4eb161250 2025-03-15)",
+        "different_payload_members": [],
+        "features": [],
+        "identical": true,
+        "pe_coff_timestamps": [
+          3090526515,
+          3090526515
+        ],
+        "profile": "release-core",
+        "revision": "4ae83247b4e39c747465f83ee59b51c85f19f7d9a71e8de172fcaf27cdeb8d43",
+        "target": "x86_64-pc-windows-msvc"
+      },
+      "archives": [
+        {
+          "bytes": 5382047,
+          "sha256": "6212ba791393f7a2aa45eb9e24d3d29462442266c01200fa415d8a3cac14c6a2",
+          "revision": "4ae83247b4e39c747465f83ee59b51c85f19f7d9a71e8de172fcaf27cdeb8d43"
+        },
+        {
+          "bytes": 5382047,
+          "sha256": "6212ba791393f7a2aa45eb9e24d3d29462442266c01200fa415d8a3cac14c6a2",
+          "revision": "4ae83247b4e39c747465f83ee59b51c85f19f7d9a71e8de172fcaf27cdeb8d43"
+        }
+      ]
+    },
+    {
+      "job_id": 156029167904,
+      "offline_project_checks": 2,
+      "repeat": {
+        "archive_bytes": [
+          5823545,
+          5823545
+        ],
+        "archive_sha256": [
+          "24d735017c151b358d8d8a4a2e3fc84f4b67f3944aecf3d3f4daebb1913d5fcc",
+          "24d735017c151b358d8d8a4a2e3fc84f4b67f3944aecf3d3f4daebb1913d5fcc"
+        ],
+        "compiler": "rustc 1.85.1 (4eb161250 2025-03-15)",
+        "different_payload_members": [],
+        "features": [],
+        "identical": true,
+        "profile": "release-core",
+        "revision": "4ae83247b4e39c747465f83ee59b51c85f19f7d9a71e8de172fcaf27cdeb8d43",
+        "target": "aarch64-apple-darwin"
+      },
+      "archives": [
+        {
+          "bytes": 5823545,
+          "sha256": "24d735017c151b358d8d8a4a2e3fc84f4b67f3944aecf3d3f4daebb1913d5fcc",
+          "revision": "4ae83247b4e39c747465f83ee59b51c85f19f7d9a71e8de172fcaf27cdeb8d43"
+        },
+        {
+          "bytes": 5823545,
+          "sha256": "24d735017c151b358d8d8a4a2e3fc84f4b67f3944aecf3d3f4daebb1913d5fcc",
+          "revision": "4ae83247b4e39c747465f83ee59b51c85f19f7d9a71e8de172fcaf27cdeb8d43"
+        }
+      ]
+    },
+    {
+      "job_id": 156029167954,
+      "offline_project_checks": 1,
+      "repeat": null,
+      "archives": [
+        {
+          "bytes": 8149538,
+          "sha256": "8c065d55aeb012a7b211f1234ac20868a639c13a82047c4e0012f138b43d9c7b",
+          "revision": "4ae83247b4e39c747465f83ee59b51c85f19f7d9a71e8de172fcaf27cdeb8d43"
+        }
+      ]
+    }
+  ]
+}

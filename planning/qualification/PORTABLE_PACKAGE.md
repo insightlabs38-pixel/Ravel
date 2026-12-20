@@ -54,3 +54,14 @@ the [COFF timestamp field](https://learn.microsoft.com/en-us/windows/win32/debug
 in addition to the exact byte check. The prior failure remains recorded;
 the linker setting is not evidence of Windows equality until a new
 independent pair passes.
+
+The [follow-up Windows core pair](https://github.com/insightlabs38-pixel/Ravel/actions/runs/50566714241/job/156029167730)
+matched end to end: both independently built ZIPs were 5,382,047 bytes,
+SHA-256 `6212ba791393f7a2aa45eb9e24d3d29462442266c01200fa415d8a3cac14c6a2`,
+with identical COFF timestamp fields and successful unpacked restores.
+The [same-source macOS core pair](https://github.com/insightlabs38-pixel/Ravel/actions/runs/50566714241/job/156029167904)
+also matched, with 5,823,545 bytes and SHA-256
+`24d735017c151b358d8d8a4a2e3fc84f4b67f3944aecf3d3f4daebb1913d5fcc`.
+[Windows full](https://github.com/insightlabs38-pixel/Ravel/actions/runs/50566714241/job/156029167954)
+passed the unpacked workflow in its single build; no repeatability
+claim is made for the full ZIP. [Exact hosted receipts](NATIVE_ZIP_HOSTED_REPEATABILITY.json).
