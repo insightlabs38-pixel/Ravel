@@ -1,0 +1,20 @@
+{
+  "git_sources": [
+    "8e84d382c52f5c51e728d262a9cc000898a55c63a0665519c6527c57ebd43718",
+    "ffb2d2cb74a1de60819b21b939f7209aa53e91c1"
+  ],
+  "release": "9ef3cdf6ab42a48b85aff295dc8ca2adb770d09d7b76e0cdc77367b3781e1695",
+  "run": "0ba77b20-0bbc-4350-b67b-9a3c89f51adf",
+  "snapshot": "858a9952c2a8c1714afcb31b03e7a2320d565ba1364f191b7a785981b842bc6c",
+  "old_snapshot": "9dddbb7be2886f44a82b0dca931a814663c79ac18b94217a60df5cf2d02d7edb",
+  "retained_blob_bytes": 8388608,
+  "retained_sha256": "8013fc994211838535036313318fc14d12b8cf30188e660d1caba1778839ba44",
+  "sealed_source_wire_bytes": 11561311,
+  "admitted_source_objects": 10525,
+  "checked_independent_object_budget": true,
+  "budgets_independent": true,
+  "offline_exact_restore": true,
+  "history_materialization_exact": true,
+  "active_checkout_excludes_old_blob": true,
+  "actual_s3_transfer": true
+}

@@ -2143,14 +2143,19 @@ pub(crate) fn restore_verified_snapshot_input(
     reference: &BranchName,
     project: Uuid,
     snapshot: ObjectId,
-    byte_budget: Option<u64>,
+    admission: ProjectArchiveBudget,
     check_members: impl FnOnce(&Snapshot, &BTreeMap<Uuid, Repository>) -> io::Result<()>,
 ) -> io::Result<ProjectExchangeReceipt> {
+    let object_limit = admission.objects()?;
     restore_from(
-        bundle::compact::Input::from_stream(input, archive_compact_limits(byte_budget)?)?,
+        bundle::compact::Input::from_stream(input, admission.compact_limits(object_limit)?)?,
         into,
         Some(reference),
-        byte_budget.into(),
+        FullArchiveRestore {
+            byte_budget: admission.payload_bytes,
+            object_limit,
+            packed: false,
+        },
         |actual, head| {
             if (actual, head) != (project, snapshot) {
                 return Err(invalid(

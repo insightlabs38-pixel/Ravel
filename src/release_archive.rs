@@ -5,7 +5,7 @@ use crate::{
     object::{ObjectId, blob_hasher},
     pipeline::Pipeline,
     project::{METADATA, Project},
-    project_exchange::restore_verified_snapshot_input,
+    project_exchange::{ProjectArchiveBudget, restore_verified_snapshot_input},
     project_release::{Migration, ReleaseEvidence},
     project_rollout::{generation, status},
     repository::sql_error,
@@ -56,17 +56,25 @@ pub struct ReleaseArchiveOptions {
     pub source: ReleaseSourceBudget,
 }
 
-/// Each receiver admits decoded Project content and sealed source wire bytes
-/// independently, before its respective check. The archive grants neither.
+/// Each receiver admits sealed source bytes, decoded Project bytes and typed
+/// source objects independently. An archive never grants itself more work.
 #[derive(Clone, Copy, Default)]
 pub struct ReleaseSourceBudget {
     pub decoded: Option<u64>,
     pub wire: Option<u64>,
+    pub objects: Option<usize>,
 }
 
 impl ReleaseSourceBudget {
     fn wire_limit(self) -> u64 {
         self.wire.unwrap_or(MAX_SOURCE)
+    }
+
+    fn project_admission(self) -> ProjectArchiveBudget {
+        ProjectArchiveBudget {
+            payload_bytes: self.decoded,
+            objects: self.objects,
+        }
     }
 }
 const MAX_MANIFEST: u64 = 4 << 20;
@@ -348,11 +356,11 @@ impl Project {
             into,
             |stage| {
                 let source_path = stage.join(SOURCE);
-                let source = self.write_snapshot_bundle_with_budget(
+                let source = self.write_snapshot_bundle_with_admission(
                     &selected,
                     &source_path,
                     true,
-                    source_budget.decoded,
+                    source_budget.project_admission(),
                 )?;
                 if source.project != evidence.project || source.snapshot != evidence.snapshot {
                     return invalid("archived source differs from the recorded release");
@@ -574,7 +582,7 @@ fn verify_archive_source(
         &reference,
         receipt.project,
         id,
-        source_budget.decoded,
+        source_budget.project_admission(),
         |snapshot, repositories| {
             if snapshot.content.to_string() != receipt.content {
                 return invalid("release archive effective source identity differs");

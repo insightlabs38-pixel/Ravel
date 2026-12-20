@@ -75,7 +75,16 @@ if (( size > 2 << 30 )); then
     test ! -e "$d/default-archive"
 fi
 budget=$((4 << 30))
-exporter --into "$d/archive" --source-byte-budget "$budget" >"$d/export.json"
+object_options=()
+source_objects=0
+if [[ "${RAVEL_RELEASE_COMPARE_SOURCE_OBJECT_BUDGET:-0}" == 1 ]]; then
+    source_objects=$(r project project doctor "$snapshot" --deep | j '[.verification.objects[]] | add')
+    object_options=(--source-object-budget "$source_objects")
+    deny 'object budget|verification.*budget' exporter --into "$d/object-refused-export" \
+        --source-byte-budget "$budget" --source-object-budget "$((source_objects - 1))" >"$d/object-export-denied"
+    test ! -e "$d/object-refused-export"
+fi
+exporter --into "$d/archive" --source-byte-budget "$budget" "${object_options[@]}" >"$d/export.json"
 archive=$(j .release_archive.id <"$d/export.json")
 wire=$(j .release_archive.source_bytes <"$d/export.json")
 for item in app companion project; do mv "$d/$item" "$d/$item-offline"; done
@@ -95,14 +104,25 @@ if [[ "${RAVEL_WIDE_RELEASE_S3:-0}" == 1 ]]; then
     remote init >/dev/null
     deny 'wire byte budget' remote release-push "$d/archive" --expect "$archive" \
         --source-wire-budget 1 --source-byte-budget "$budget" >"$d/remote-export-denied"
+    if (( source_objects > 0 )); then
+        deny 'object budget|verification.*budget' remote release-push "$d/archive" --expect "$archive" \
+            --source-wire-budget "$wire" --source-byte-budget "$budget" \
+            --source-object-budget "$((source_objects - 1))" >"$d/remote-object-push-denied"
+    fi
     remote release-push "$d/archive" --expect "$archive" \
-        --source-wire-budget "$wire" --source-byte-budget "$budget" >"$d/upload.json"
+        --source-wire-budget "$wire" --source-byte-budget "$budget" "${object_options[@]}" >"$d/upload.json"
     mv "$d/archive" "$d/archive-offline"
     deny 'wire byte budget' remote release-fetch "$archive" --into "$d/wire-remote-refused" \
         --source-wire-budget 1 --source-byte-budget "$budget" >"$d/remote-wire-denied"
     test ! -e "$d/wire-remote-refused"
+    if (( source_objects > 0 )); then
+        deny 'object budget|verification.*budget' remote release-fetch "$archive" --into "$d/remote-object-refused" \
+            --source-wire-budget "$wire" --source-byte-budget "$budget" \
+            --source-object-budget "$((source_objects - 1))" >"$d/remote-object-fetch-denied"
+        test ! -e "$d/remote-object-refused"
+    fi
     remote release-fetch "$archive" --resume-dir "$d/resume" --into "$d/archive" \
-        --source-wire-budget "$wire" --source-byte-budget "$budget" >"$d/received.json"
+        --source-wire-budget "$wire" --source-byte-budget "$budget" "${object_options[@]}" >"$d/received.json"
     diff -qr "$d/archive-offline" "$d/archive"
     s3=true
 fi
@@ -115,7 +135,12 @@ if (( size > 2 << 30 )); then low_decoded=$((2 << 30)); fi
 deny "$over" verify --source-byte-budget "$low_decoded" --source-wire-budget "$wire" \
     --restore-project "$d/decoded-refused" >"$d/decoded-denied"
 test ! -e "$d/decoded-refused"
-verify --source-byte-budget "$budget" --source-wire-budget "$wire" --restore-project "$d/recovered" >"$d/verify.json"
+if (( source_objects > 0 )); then
+    deny 'object budget|verification.*budget' verify --source-byte-budget "$budget" --source-wire-budget "$wire" \
+        --source-object-budget "$((source_objects - 1))" --restore-project "$d/source-object-refused" >"$d/objects-denied"
+    test ! -e "$d/source-object-refused"
+fi
+verify --source-byte-budget "$budget" --source-wire-budget "$wire" "${object_options[@]}" --restore-project "$d/recovered" >"$d/verify.json"
 cmp "$d/export.json" "$d/verify.json"
 test ! -e "$d/recovered/.ravel-project/runtime"
 r recovered project doctor "$snapshot" --deep >"$d/doctor.json"
@@ -129,8 +154,10 @@ test "$(stat -c %s "$d/recovered-old/old-input.bin")" -eq "$size"
 test "$(sha256sum "$d/recovered-old/old-input.bin" |cut -d' ' -f1)" = "$payload_hash"
 jq -cn --arg a "$app_pin" --arg b "$companion_pin" --arg id "$archive" \
     --arg run "$run" --arg snapshot "$snapshot" --arg old "$old_snapshot" \
-    --arg payload_hash "$payload_hash" --argjson size "$size" --argjson wire "$wire" --argjson s3 "$s3" \
+    --arg payload_hash "$payload_hash" --argjson size "$size" --argjson wire "$wire" --argjson source_objects "$source_objects" --argjson s3 "$s3" \
     '{git_sources:[$a,$b],release:$id,run:$run,snapshot:$snapshot,old_snapshot:$old,
       retained_blob_bytes:$size,retained_sha256:$payload_hash,sealed_source_wire_bytes:$wire,
+      admitted_source_objects:(if $source_objects == 0 then null else $source_objects end),
+      checked_independent_object_budget:($source_objects > 0),
       budgets_independent:true,offline_exact_restore:true,history_materialization_exact:true,
       active_checkout_excludes_old_blob:true,actual_s3_transfer:$s3}'

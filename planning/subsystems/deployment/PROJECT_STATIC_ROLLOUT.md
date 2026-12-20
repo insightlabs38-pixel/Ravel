@@ -312,10 +312,19 @@ Reproduce with `scripts/release-rebuild-holdout.sh`.
 ### Wide historical source in a release archive
 
 Full export, verification, rebuild, S3 upload and S3 fetch each accept
-`--source-byte-budget` for decoded native Project objects and
-`--source-wire-budget` for the sealed source file. Their defaults remain
-2 GiB and 3 GiB respectively. These flags do not change logical artifact
-budgets, output-only export or preview, or the S3 aggregate transport cap.
+`--source-byte-budget` for decoded native Project data,
+`--source-wire-budget` for the sealed source file, and
+`--source-object-budget` for the typed object count. Defaults remain
+2 GiB, 3 GiB and one million objects. The object budget is enforced when
+verifying the source rather than inferred from the compressed wire size.
+These flags do not change artifact budgets, output-only export or preview,
+or the S3 aggregate transport cap.
+
+The [typed-budget RustFS check](../../research/deployment/WIDE_RELEASE_SOURCE_OBJECT_LIMITS_RUSTFS.json)
+admitted exactly 10,525 objects from two actual histories. A lower
+admission refused local publication, upload verification and fetched
+archive publication. The exact recovery returned the retained historical
+Blob bytes without including that Blob in the active checkout.
 
 A [real Ravel/QOI release](../../research/exchange/WIDE_RELEASE_SOURCE_RAVEL_QOI.json)
 recovered through RustFS after both imported source repositories, the

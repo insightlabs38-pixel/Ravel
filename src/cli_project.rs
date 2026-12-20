@@ -136,6 +136,9 @@ pub(super) struct ReleaseSourceAdmission {
     /// Admit this many encoded sealed source archive bytes (default: 3 GiB).
     #[arg(long)]
     source_wire_budget: Option<u64>,
+    /// Independently admit typed source objects across all pinned repositories.
+    #[arg(long)]
+    source_object_budget: Option<usize>,
 }
 
 impl From<ReleaseSourceAdmission> for ravel::release_archive::ReleaseSourceBudget {
@@ -143,6 +146,7 @@ impl From<ReleaseSourceAdmission> for ravel::release_archive::ReleaseSourceBudge
         Self {
             decoded: value.source_byte_budget,
             wire: value.source_wire_budget,
+            objects: value.source_object_budget,
         }
     }
 }

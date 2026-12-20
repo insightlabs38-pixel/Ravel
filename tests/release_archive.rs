@@ -457,6 +457,50 @@ fn archive_fixture(use_s3: bool, wide: bool, body_bank: bool) {
     assert_eq!(receipt["snapshot"], initial.to_string());
     assert_eq!(receipt["artifacts"], 1);
     assert_eq!(receipt["files"], if use_s3 || wide { 4 } else { 1 });
+    let source_object_count = if !use_s3 && !wide {
+        let objects = project
+            .verify_snapshot(&SnapshotSelector::Id(initial), true)
+            .unwrap()
+            .objects;
+        let count = objects.commits + objects.trees + objects.blobs;
+        let limited_export = |out: &std::path::Path, count: usize| {
+            call(&root)
+                .args([
+                    "project",
+                    "rollout",
+                    "export-generation",
+                    "site",
+                    "--generation",
+                    &historical.id.to_string(),
+                    "--source-object-budget",
+                    &count.to_string(),
+                    "--into",
+                ])
+                .arg(out)
+                .output()
+                .unwrap()
+        };
+        let bounded = d.path().join("source-object-admission");
+        let denied = limited_export(&bounded, count - 1);
+        assert!(!denied.status.success());
+        assert!(String::from_utf8_lossy(&denied.stderr).contains("budget"));
+        assert!(!bounded.exists());
+        let exact = limited_export(&bounded, count);
+        assert!(exact.status.success(), "{exact:?}");
+        assert_eq!(
+            archive_receipt,
+            serde_json::from_slice::<serde_json::Value>(&exact.stdout).unwrap()
+        );
+        for name in ["source.rvp", "REPRODUCTION.json"] {
+            assert_eq!(
+                fs::read(archive.join(name)).unwrap(),
+                fs::read(bounded.join(name)).unwrap()
+            );
+        }
+        Some(count)
+    } else {
+        None
+    };
     if body_bank {
         let expected: ObjectId = receipt["id"].as_str().unwrap().parse().unwrap();
         let same = d.path().join("files-layout");
@@ -828,6 +872,48 @@ fn archive_fixture(use_s3: bool, wide: bool, body_bank: bool) {
         // Discard its own sender before recovery, which rules out fallbacks
         // and keeps its duplicated independent histories off the test disk.
         fs::remove_dir_all(sender_offline).unwrap();
+    }
+    if let Some(count) = source_object_count {
+        let bounded = d.path().join("restored-source-object-admission");
+        let verify = |count: usize| {
+            call(d.path())
+                .args(["project", "verify-release-archive"])
+                .arg(&archive)
+                .args([
+                    "--expect",
+                    receipt["id"].as_str().unwrap(),
+                    "--source-object-budget",
+                    &count.to_string(),
+                    "--restore-project",
+                ])
+                .arg(&bounded)
+                .output()
+                .unwrap()
+        };
+        let denied = verify(count - 1);
+        assert!(!denied.status.success());
+        assert!(String::from_utf8_lossy(&denied.stderr).contains("budget"));
+        assert!(!bounded.exists());
+        let exact = verify(count);
+        assert!(exact.status.success(), "{exact:?}");
+        let recovered = Project::open(&bounded).unwrap();
+        assert_eq!(recovered.snapshot_ref(&branch).unwrap(), Some(initial));
+        let plan = call(d.path())
+            .args(["project", "rebuild-release-archive"])
+            .arg(&archive)
+            .args([
+                "--expect",
+                receipt["id"].as_str().unwrap(),
+                "--source-object-budget",
+                &count.to_string(),
+                "--plan",
+            ])
+            .output()
+            .unwrap();
+        assert!(plan.status.success(), "{plan:?}");
+        let plan: serde_json::Value = serde_json::from_slice(&plan.stdout).unwrap();
+        assert_eq!(plan["archive_rebuild_plan"]["archive"]["id"], receipt["id"]);
+        assert_eq!(plan["archive_rebuild_plan"]["publication_eligible"], false);
     }
     #[cfg(feature = "s3")]
     if let Some((remote, id, endpoint, bucket, prefix)) = transferred {
