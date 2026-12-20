@@ -1,10 +1,10 @@
 # Local Linux build candidate
 
-`bash scripts/package-local.sh REV NEW_ARCHIVE.tar.gz [core|full]` builds the selected profile from the exact committed source, never from dirty checkout bytes. It records source revision, host target, compiler and per-file checksums, normalizes archive metadata, extracts the archive into scratch, rechecks those bytes and runs the protected two-repository Change Set, static rollout and restore dogfood using the extracted binary. Only after those checks does it publish the new local file without overwriting any destination.
+`bash scripts/package-local.sh REV NEW_ARCHIVE.tar.gz [core|full] [--static-musl]` builds the selected profile from the exact committed source, never from dirty checkout bytes. It records source revision, host target, compiler and per-file checksums, normalizes archive metadata, extracts the archive into scratch, rechecks those bytes and runs the protected two-repository Change Set, static rollout and restore dogfood using the extracted binary. Only after those checks does it publish the new local file without overwriting any destination.
 
 The default `core` profile does not enable optional features. `full` includes backend, S3, and signing; the extracted executable must expose all three command families as well as passing the core dogfood. Installed providers, credentials, and trust inputs still belong to their individual workflows.
 
-The driver uses Linux, Rust/Cargo, Bash, Python 3, curl, and GNU tar/coreutils. It builds the native host target, not a cross target. This makes a local candidate only. It does not tag, upload, open a release, or submit anything.
+The driver uses Linux, Rust/Cargo, Bash, Python 3, curl, and GNU tar/coreutils. It defaults to the native host target. This makes a local candidate only. It does not tag, upload, open a release, or submit anything.
 
 
 The package script now requires the executable itself to report the selected
@@ -16,7 +16,37 @@ unstamped build reports no package revision. The embedded revision is not a
 signature. For a historical revision that predates this check, use the package
 script from that revision rather than expect an unstamped binary to qualify.
 
+## Linux x86-64 without a glibc requirement
+
+On a Linux x86-64 build host with `musl-gcc`, `readelf`, and the
+`x86_64-unknown-linux-musl` Rust target installed, run:
+
+```sh
+bash scripts/package-local.sh REV NEW_ARCHIVE.tar.gz core --static-musl
+```
+
+Set `RAVEL_MUSL_CC` if the musl compiler is not named `musl-gcc`. Both
+the compiled and independently unpacked ELF must lack a dynamic
+interpreter and shared-library dependencies. The manifest records the
+target and `static-musl` linkage. The package still runs the extracted
+Project dogfood. Individual workflows may require external tools.
+
+Exact core source `0419d9f`: archive 8,507,453 bytes, SHA-256
+`23eab94efa6dc77fb8ed23043eb9e504860dc1ad427a5aaeec5ec9bb5adb0bf5`.
+An independent extraction repeated the ELF and exact revision checks,
+1 MiB gate, protected Project reconciliation and offline historical
+preview. Core does not include backend, S3, or signing. The default
+package and the exact optional-provider qualification remain separate.
+
 ## Current private full build
+
+Exact Linux x86-64 source `c117053`; archive 12,421,129 bytes, SHA-256
+`7bd54670d8c7294b8214bd10752d8919385101f5d9ab6f190066e13a0e73645c`.
+The executable needs glibc 2.39 or later. Its source passed 767 tests
+with no failures, and the unpacked package independently recovered and
+rebound a packed 32-owner pool. No public artifact or release.
+
+## Earlier private full build
 
 Linux x86-64, exact source `8e84d382c52f5c51e728d262a9cc000898a55c63a0665519c6527c57ebd43718`.
 The archive has 11,899,361 bytes and SHA-256

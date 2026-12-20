@@ -8,6 +8,15 @@ The owner controls the video merge, public releases and submission.
 H12 and H33 supplement v2.2. Work from evidence, not prompt labels.
 
 ## Qualified checkpoints
+- **Integrated Linux** `0419d9f`: 769 passed, zero failures, 94 dedicated
+  ignores; all three dogfoods and 1 MiB CLI passed. Optional guarded format
+  5 used 19.6% less allocated disk than guarded format 4 on the same
+  15,199-object Ripgrep + QOI recovery. Both verified exact.
+- **Linux package paths:** the private full `c117053` demo remains pinned.
+  The independently unpacked `0419d9f` static musl core has no shared
+  ELF interpreter or dependencies. [Exact packages](qualification/LOCAL_PACKAGE.md).
+- **Native Windows:** read-only S3 seed and trusted isolated DAG timing
+  dispatch passed on their respective exact sources. [Qualification](qualification/QUALIFICATION_MAP.md).
 - **Integrated Linux** `ed7f01f`: 766 passed, no failures, 94 dedicated
   ignores. Protected Project, coherent rollout, exact thin restore,
   offline historical preview and 1 MiB CLI passed. GNU Windows exact
