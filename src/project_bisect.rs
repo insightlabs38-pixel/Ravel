@@ -2,7 +2,8 @@
 use crate::{
     object::ObjectId,
     project::{METADATA, ManifestVersion, Project},
-    project_manifest::{Component, valid_name},
+    project_manifest::valid_name,
+    project_manifest_delta::describe_manifest_change,
     run_store::{RunStore, VERIFIED_OCI_FAILURE},
     snapshots::SnapshotSelector,
 };
@@ -12,6 +13,10 @@ use std::{
     io,
 };
 use uuid::Uuid;
+
+pub use crate::project_manifest_delta::{
+    ManifestComponentDelta as BisectComponentChange, ManifestDelta as BisectManifestChange,
+};
 
 #[derive(Debug, Serialize)]
 pub struct BisectReport {
@@ -28,23 +33,6 @@ pub struct BisectReport {
     pub changed_components: Vec<Uuid>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub manifest_change: Option<BisectManifestChange>,
-}
-
-#[derive(Debug, Serialize)]
-pub struct BisectManifestChange {
-    pub before: String,
-    pub after: String,
-    pub project_fields: Vec<&'static str>,
-    pub components: Vec<BisectComponentChange>,
-}
-
-#[derive(Debug, Serialize)]
-pub struct BisectComponentChange {
-    pub component: Uuid,
-    pub kind: &'static str,
-    pub fields: Vec<&'static str>,
-    pub before_mount: Option<String>,
-    pub after_mount: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -166,72 +154,10 @@ impl Project {
     }
 }
 
-fn describe_manifest_change(
-    before: &ManifestVersion,
-    after: &ManifestVersion,
-) -> BisectManifestChange {
-    let mut project_fields = Vec::new();
-    if before.manifest.name != after.manifest.name {
-        project_fields.push("name");
-    }
-    if before.manifest.required_pipeline != after.manifest.required_pipeline {
-        project_fields.push("required_pipeline");
-    }
-    fn by_id(input: &[Component]) -> BTreeMap<Uuid, &Component> {
-        input.iter().map(|row| (row.id, row)).collect()
-    }
-    let old = by_id(&before.manifest.components);
-    let new = by_id(&after.manifest.components);
-    let keys: BTreeSet<_> = old.keys().chain(new.keys()).copied().collect();
-    let components = keys
-        .into_iter()
-        .filter_map(|component| {
-            let (a, b) = (old.get(&component).copied(), new.get(&component).copied());
-            let (kind, fields) = match (a, b) {
-                (Some(a), Some(b)) if a == b => return None,
-                (Some(a), Some(b)) => {
-                    let pairs = [
-                        ("repository", a.repository != b.repository),
-                        ("name", a.name != b.name),
-                        ("mount", a.mount != b.mount),
-                        ("role", a.role != b.role),
-                        ("requires", a.requires != b.requires),
-                        ("pipeline", a.pipeline != b.pipeline),
-                        ("deployment", a.deployment != b.deployment),
-                    ];
-                    (
-                        "modified",
-                        pairs
-                            .into_iter()
-                            .filter_map(|(key, diff)| diff.then_some(key))
-                            .collect(),
-                    )
-                }
-                (Some(_), None) => ("removed", Vec::new()),
-                (None, Some(_)) => ("added", Vec::new()),
-                (None, None) => return None,
-            };
-            Some(BisectComponentChange {
-                component,
-                kind,
-                fields,
-                before_mount: a.map(|row| row.mount.clone()),
-                after_mount: b.map(|row| row.mount.clone()),
-            })
-        })
-        .collect();
-    BisectManifestChange {
-        before: before.id.to_string(),
-        after: after.id.to_string(),
-        project_fields,
-        components,
-    }
-}
-
 #[cfg(test)]
 mod manifest_change_tests {
     use super::*;
-    use crate::project_manifest::Manifest;
+    use crate::project_manifest::{Component, Manifest};
 
     #[test]
     fn reports_exact_membership_and_definition_fields_in_component_order() {

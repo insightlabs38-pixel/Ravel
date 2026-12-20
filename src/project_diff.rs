@@ -4,6 +4,7 @@ use crate::{
     history::load_commit,
     path::RepoPath,
     project::{ManifestVersion, Project},
+    project_manifest_delta::{ManifestDelta, describe_manifest_change},
     repository::Repository,
     snapshot_identity::{Pin, Snapshot},
     snapshots::{SnapshotSelector, bound_repository},
@@ -12,7 +13,7 @@ use crate::{
 };
 use serde::Serialize;
 use std::{
-    collections::{BTreeMap, btree_map::Entry},
+    collections::{BTreeMap, BTreeSet, btree_map::Entry},
     io,
     path::PathBuf,
 };
@@ -45,6 +46,46 @@ pub struct SnapshotDiff {
     pub paths: Vec<DiffRow>,
 }
 
+#[derive(Clone, Copy)]
+pub enum WorkspaceCompareScope {
+    Layout,
+    Files { patch: bool },
+}
+
+#[derive(Debug, Serialize)]
+pub struct WorkspaceComparison {
+    pub project: Uuid,
+    pub from: WorkspaceEndpoint,
+    pub to: WorkspaceEndpoint,
+    pub manifest_change: Option<ManifestDelta>,
+    pub pins: Vec<WorkspacePinDelta>,
+    /// None means native files were not inspected, not that there were no changes.
+    pub files: Option<SnapshotDiff>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct WorkspaceEndpoint {
+    pub id: Uuid,
+    pub name: String,
+    pub snapshot: String,
+    pub manifest: String,
+    pub content: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct WorkspacePinDelta {
+    pub component: Uuid,
+    pub before: Option<WorkspacePinIdentity>,
+    pub after: Option<WorkspacePinIdentity>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct WorkspacePinIdentity {
+    pub repository: Uuid,
+    pub commit: String,
+    pub tree: String,
+}
+
 impl Project {
     pub fn diff_snapshots(
         &self,
@@ -53,6 +94,75 @@ impl Project {
         patch: bool,
     ) -> io::Result<SnapshotDiff> {
         let selection = self.snapshot_comparison(before, after)?;
+        self.diff_composition(&selection, patch)
+    }
+
+    /// Anchor both workspace names and their published layouts together.
+    /// Existing independent checkout HEADs, index and working files are excluded.
+    pub fn compare_pinned_workspaces(
+        &self,
+        from: &str,
+        to: &str,
+        scope: WorkspaceCompareScope,
+    ) -> io::Result<WorkspaceComparison> {
+        let (before, after, selection) = self.workspace_snapshot_comparison(
+            from,
+            to,
+            matches!(scope, WorkspaceCompareScope::Files { .. }),
+        )?;
+        let endpoint = |view: crate::project_workspace::WorkspaceView, snapshot: &Snapshot| {
+            WorkspaceEndpoint {
+                id: view.id,
+                name: view.name,
+                snapshot: snapshot.id.to_string(),
+                manifest: snapshot.manifest.to_string(),
+                content: snapshot.content.to_string(),
+            }
+        };
+        let pins = |snapshot: &Snapshot| -> BTreeMap<_, _> {
+            snapshot
+                .pins
+                .iter()
+                .map(|row| (row.component, *row))
+                .collect()
+        };
+        let identity = |pin: &Pin| WorkspacePinIdentity {
+            repository: pin.repository,
+            commit: pin.commit.to_string(),
+            tree: pin.tree.to_string(),
+        };
+        let (old, new) = (pins(&selection.before), pins(&selection.after));
+        let ids: BTreeSet<_> = old.keys().chain(new.keys()).copied().collect();
+        let pin_changes = ids
+            .into_iter()
+            .filter_map(|component| {
+                let (a, b) = (old.get(&component), new.get(&component));
+                (a != b).then(|| WorkspacePinDelta {
+                    component,
+                    before: a.map(identity),
+                    after: b.map(identity),
+                })
+            })
+            .collect();
+        let manifest_change = (selection.old_manifest.id != selection.new_manifest.id)
+            .then(|| describe_manifest_change(&selection.old_manifest, &selection.new_manifest));
+        let files = match scope {
+            WorkspaceCompareScope::Layout => None,
+            WorkspaceCompareScope::Files { patch } => {
+                Some(self.diff_composition(&selection, patch)?)
+            }
+        };
+        Ok(WorkspaceComparison {
+            project: self.info().id,
+            from: endpoint(before, &selection.before),
+            to: endpoint(after, &selection.after),
+            manifest_change,
+            pins: pin_changes,
+            files,
+        })
+    }
+
+    fn diff_composition(&self, selection: &Comparison, patch: bool) -> io::Result<SnapshotDiff> {
         let a = mounts(&selection.before, &selection.old_manifest);
         let b = mounts(&selection.after, &selection.new_manifest);
         let mut repos = Repositories::new();

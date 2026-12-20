@@ -252,24 +252,31 @@ impl Project {
     ) -> io::Result<crate::project_diff::Comparison> {
         let mut c = self.connection()?;
         let tx = c.transaction().map_err(sql_error)?;
-        let before = resolve_snapshot(&tx, before)?;
-        let after = resolve_snapshot(&tx, after)?;
-        let old_manifest = load_manifest(&tx, before.manifest)?;
-        let new_manifest = if before.manifest == after.manifest {
-            ManifestVersion {
-                id: old_manifest.id,
-                manifest: old_manifest.manifest.clone(),
-            }
-        } else {
-            load_manifest(&tx, after.manifest)?
-        };
-        Ok(crate::project_diff::Comparison {
-            before,
-            after,
-            old_manifest,
-            new_manifest,
-            bindings: bindings(&tx)?,
-        })
+        comparison_at(&tx, before, after, true)
+    }
+
+    pub(crate) fn workspace_snapshot_comparison(
+        &self,
+        from: &str,
+        to: &str,
+        include_bindings: bool,
+    ) -> io::Result<(
+        crate::project_workspace::WorkspaceView,
+        crate::project_workspace::WorkspaceView,
+        crate::project_diff::Comparison,
+    )> {
+        use crate::project_workspace::read_view;
+        let mut c = self.connection()?;
+        let tx = c.transaction().map_err(sql_error)?;
+        let before = read_view(&tx, Some(from))?;
+        let after = read_view(&tx, Some(to))?;
+        let comparison = comparison_at(
+            &tx,
+            &SnapshotSelector::Id(before.snapshot),
+            &SnapshotSelector::Id(after.snapshot),
+            include_bindings,
+        )?;
+        Ok((before, after, comparison))
     }
 
     pub(crate) fn exchange_selection(
@@ -1408,6 +1415,36 @@ fn load_manifest(c: &Connection, id: ObjectId) -> io::Result<ManifestVersion> {
         return Err(invalid("Snapshot manifest is corrupt"));
     }
     Ok(ManifestVersion { id, manifest })
+}
+
+fn comparison_at(
+    tx: &Connection,
+    old: &SnapshotSelector,
+    new: &SnapshotSelector,
+    include_bindings: bool,
+) -> io::Result<crate::project_diff::Comparison> {
+    let before = resolve_snapshot(tx, old)?;
+    let after = resolve_snapshot(tx, new)?;
+    let old_manifest = load_manifest(tx, before.manifest)?;
+    let new_manifest = if before.manifest == after.manifest {
+        ManifestVersion {
+            id: old_manifest.id,
+            manifest: old_manifest.manifest.clone(),
+        }
+    } else {
+        load_manifest(tx, after.manifest)?
+    };
+    Ok(crate::project_diff::Comparison {
+        before,
+        after,
+        old_manifest,
+        new_manifest,
+        bindings: if include_bindings {
+            bindings(tx)?
+        } else {
+            BTreeMap::new()
+        },
+    })
 }
 
 pub(crate) fn bound_repository(

@@ -21,6 +21,17 @@ pub(super) enum WorkspaceCommand {
     Status {
         name: Option<String>,
     },
+    /// Compare the published Snapshots pinned by two workspace names.
+    Compare {
+        from: String,
+        to: String,
+        /// Report the exact configuration and pin changes without reading component storage.
+        #[arg(long, conflicts_with = "patch")]
+        layout_only: bool,
+        /// Include changed lines in the mounted file comparison.
+        #[arg(long)]
+        patch: bool,
+    },
     /// List local Project workspace views in case-insensitive name order.
     List {
         /// Return one page of 1–1000 views.
@@ -157,6 +168,73 @@ pub(super) fn run(
                     "Closed Project workspace {name}; component files were not changed."
                 )
             }
+        }
+        WorkspaceCommand::Compare {
+            from,
+            to,
+            layout_only,
+            patch,
+        } => {
+            use ravel::project_diff::{WorkspaceCompareScope, WorkspaceComparison};
+            let scope = if *layout_only {
+                WorkspaceCompareScope::Layout
+            } else {
+                WorkspaceCompareScope::Files { patch: *patch }
+            };
+            let result = p.compare_pinned_workspaces(from, to, scope)?;
+            if cli.json {
+                #[derive(serde::Serialize)]
+                struct Output {
+                    schema: u8,
+                    workspace_diff: WorkspaceComparison,
+                }
+                serde_json::to_writer(
+                    &mut *out,
+                    &Output {
+                        schema: 1,
+                        workspace_diff: result,
+                    },
+                )
+                .map_err(io::Error::other)?;
+                return writeln!(out);
+            }
+            writeln!(
+                out,
+                "{} ({}) -> {} ({}); {} changed pins",
+                result.from.name,
+                result.from.snapshot,
+                result.to.name,
+                result.to.snapshot,
+                result.pins.len()
+            )?;
+            if let Some(config) = result.manifest_change {
+                writeln!(out, "  Manifest {} -> {}", config.before, config.after)?;
+                if !config.project_fields.is_empty() {
+                    writeln!(
+                        out,
+                        "    Project fields: {}",
+                        config.project_fields.join(", ")
+                    )?;
+                }
+                for row in config.components {
+                    writeln!(
+                        out,
+                        "    {} {}: {}",
+                        row.component,
+                        row.kind,
+                        row.fields.join(", ")
+                    )?;
+                }
+            }
+            if let Some(files) = result.files {
+                crate::print_diff_rows(out, files.paths)?;
+            } else {
+                writeln!(
+                    out,
+                    "  Layout only; component file contents were not inspected."
+                )?;
+            }
+            Ok(())
         }
         WorkspaceCommand::List { limit, after } => {
             let (rows, next_after) = match limit {

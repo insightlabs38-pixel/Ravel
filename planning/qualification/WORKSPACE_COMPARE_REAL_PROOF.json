@@ -1,0 +1,58 @@
+{
+    "git_pin": "b2e5797f6ebdac9998c35459681d4671c3276e8465bbc37a7386a55e833a7428",
+    "source_commits": 242,
+    "from": "563607b0091d326177c21d04c19c29893f83e1ec496c1db32cd4bb274d00672b",
+    "to": "efc829585ef6825db0ada827ad9a6dfd67e7d9d78e8a11bc7a4eebb7e6067685",
+    "distinct_writable_checkouts": true,
+    "dirty_preserved": true,
+    "mounted_diff_equals_exact_snapshot_diff": true,
+    "offline_layout": {
+        "project": "32c44acc-36c3-4b2f-9688-9e2b3542e6fd",
+        "from": {
+            "id": "3e1ede5c-7c86-410a-ba1b-a7f887169c9c",
+            "name": "Early",
+            "snapshot": "563607b0091d326177c21d04c19c29893f83e1ec496c1db32cd4bb274d00672b",
+            "manifest": "e2182fb397bfe64cfea519b13de7134b53aaecd0df6a412dc6c337acae1f6b37",
+            "content": "8c73ae185324d5e4a204b520f0fe43ee0f545637f1c1d8fca90073708ebc8f2c"
+        },
+        "to": {
+            "id": "b354cebc-6493-4084-a4c8-b441d726fe3a",
+            "name": "Later",
+            "snapshot": "efc829585ef6825db0ada827ad9a6dfd67e7d9d78e8a11bc7a4eebb7e6067685",
+            "manifest": "af5590ceb76aaa39ca230c6a66a10d160d6439a83680a395e6e22aa1a969bfa6",
+            "content": "7522469c1a7522d6f9b3f182961402a111fff0b3cc9b22379af92147e3cb720b"
+        },
+        "manifest_change": {
+            "before": "e2182fb397bfe64cfea519b13de7134b53aaecd0df6a412dc6c337acae1f6b37",
+            "after": "af5590ceb76aaa39ca230c6a66a10d160d6439a83680a395e6e22aa1a969bfa6",
+            "project_fields": [],
+            "components": [
+                {
+                    "component": "13418788-a0e6-4b35-a806-6843da8c312f",
+                    "kind": "modified",
+                    "fields": [
+                        "mount"
+                    ],
+                    "before_mount": "product/config",
+                    "after_mount": "settings"
+                }
+            ]
+        },
+        "pins": [
+            {
+                "component": "2c937401-31a2-4a7e-89d0-d30952b84e32",
+                "before": {
+                    "repository": "fea2fa83-1d0f-4672-a6d6-5b6124a4e700",
+                    "commit": "b121b9abfff8579a7f95ad11d78c6353f98e87e3719987279bea22228c9f941b",
+                    "tree": "c350c33d8929f6fb694de06dd4259ae1199e43a0a1618c8ad5d584f878842b59"
+                },
+                "after": {
+                    "repository": "fea2fa83-1d0f-4672-a6d6-5b6124a4e700",
+                    "commit": "9b2f9233223c32b406b7fbced8b51433413fc54ec9a98f23cf8a1ba6411333e3",
+                    "tree": "fa2583372d25b607141ff28360be0aa9cb040c9c3b54ee7937240b675405f228"
+                }
+            }
+        ],
+        "files": null
+    }
+}
