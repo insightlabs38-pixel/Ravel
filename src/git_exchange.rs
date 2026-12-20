@@ -826,6 +826,7 @@ pub fn compare_branch(
             .map(|id| id.to_string())
             .collect(),
     };
+    drop(imported);
     temp.close()?;
     Ok(result)
 }
@@ -870,6 +871,8 @@ fn check_limited_via(
     } else {
         export_with_options(&repo, &exported, options)?;
     }
+    // On Windows, open native pack readers prevent removal of scratch.
+    drop(repo);
     let (observed, _) =
         read_selected_source_refs_with_budget(&open_local(&exported)?, None, limits.refs)?;
     if observed.algorithm != refs.algorithm

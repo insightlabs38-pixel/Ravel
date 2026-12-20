@@ -24,6 +24,7 @@ pub fn verify_repository_archive(input: &Path, parent: Option<&Path>) -> io::Res
     let receipt = restore(input, &destination)?;
     let repo = Repository::open(&destination)?;
     repo.verify(true)?;
+    drop(repo);
     temp.close()?;
     Ok(receipt)
 }
@@ -77,6 +78,7 @@ pub fn verify_repository_chain(
             format!("final verification of restored archive chain at {expected}: {error}"),
         )
     })?;
+    drop(repo);
     temp.close()?;
     Ok(VerifiedArchiveChain {
         base: root,

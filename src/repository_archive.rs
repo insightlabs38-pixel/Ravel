@@ -890,6 +890,8 @@ fn verify_refs_layout(
             "independently opened named-ref archive differs from the verified receipt",
         ));
     }
+    // Pack index readers keep file handles open until the pool is dropped.
+    drop(repo);
     temp.close()?;
     Ok(receipt)
 }
@@ -960,8 +962,11 @@ mod packed_tests {
             assert_eq!(result.archive.objects, 3);
             assert_eq!(result.pack.entries, 1);
             assert!(result.additional_packs.is_empty());
-            let proof = verify_packed_refs_with_admission(&admitted, None, exact).unwrap();
+            let scratch = tempfile::tempdir_in(temp.path()).unwrap();
+            let proof =
+                verify_packed_refs_with_admission(&admitted, Some(scratch.path()), exact).unwrap();
             assert_eq!(proof.refs[0].id, tip.to_string());
+            assert!(fs::read_dir(scratch.path()).unwrap().next().is_none());
         }
     }
 
