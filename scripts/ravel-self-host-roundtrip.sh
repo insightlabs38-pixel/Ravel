@@ -1,0 +1,107 @@
+#!/usr/bin/env bash
+# Two independent native repos, actual Ravel sources, pinned offline toolchain.
+set -euo pipefail
+bin="$(realpath "${1:?RAVEL_DRIVER}")"
+git_repo="$(realpath "${2:?GIT_REPO}")"
+revision="${3:?REVISION}"
+toolchain="$(realpath "${4:?RUST_TOOLCHAIN}")"
+cargo_home="$(realpath "${5:?CARGO_HOME}")"
+target="$(realpath "${6:?DISPOSABLE_TARGET_CACHE}")"
+scratch="$(realpath "${7:-/tmp}")"
+test "$(git -C "$git_repo" rev-parse "$revision")" = "$revision"
+test -x "$toolchain/bin/cargo" && test -x "$toolchain/bin/rustc"
+work="$(mktemp -d "$scratch/ravel-self-host.XXXXXX")"
+trap 'rm -rf -- "$work"' EXIT
+mkdir "$work"/{engine,checker,project}
+r() { local context="$1"; shift; "$bin" --at "$work/$context" --json "$@"; }
+j() { python3 -c 'import json,sys; x=json.load(sys.stdin)
+for part in sys.argv[1].split("."): x=x[int(part)] if isinstance(x,list) else x[part]
+print(x)' "$1"; }
+commit() {
+  local name="$1"; local message="$2"; shift 2
+  r "$name" add "$@" >/dev/null
+  r "$name" commit -m "$message" --author-name Fixture --author-email fixture@example.test >/dev/null
+}
+git -C "$git_repo" archive "$revision" Cargo.toml Cargo.lock src tests | tar xf - -C "$work/engine"
+python3 - "$work/engine/pipeline.toml" "$toolchain" "$cargo_home" "$target" "$revision" <<'PY'
+import json,sys,pathlib
+p,tools,home,target,rev=sys.argv[1:]
+def env(k,v): return f"{k}={json.dumps(str(v))}\n"
+text="""schema=1
+name='native-self-host'
+isolated_jobs=2
+
+[[tasks]]
+name='build'
+directory='engine'
+argv=['/bin/sh','-ec','"$PINNED_CARGO" build --locked --offline --no-default-features --bin ravel && "$PINNED_CARGO" test --locked --offline --no-default-features --test build_info --test change && cp "$CARGO_TARGET_DIR/debug/ravel" ravel-engine']
+inputs=['Cargo.toml','Cargo.lock','src','tests']
+outputs=['ravel-engine']
+timeout_seconds=600
+deterministic_host_cache=true
+[tasks.environment]
+"""
+settings={"PINNED_CARGO":f"{tools}/bin/cargo","RUSTC":f"{tools}/bin/rustc","RUSTDOC":f"{tools}/bin/rustdoc",
+          "CARGO_HOME":home,"CARGO_TARGET_DIR":target,"CARGO_NET_OFFLINE":"true","CARGO_BUILD_JOBS":"2",
+          "CARGO_INCREMENTAL":"0","CARGO_PROFILE_DEV_DEBUG":"0","CARGO_PROFILE_TEST_DEBUG":"0",
+          "RAVEL_PACKAGE_REVISION":rev}
+text+=''.join(env(k,v) for k,v in settings.items())
+text+="""
+[[tasks]]
+name='verify'
+needs=['build']
+directory='checker'
+argv=['/bin/sh','-ec','/bin/sh audit.sh']
+inputs=['expect.txt','audit.sh']
+outputs=['confirmation.txt']
+deterministic_host_cache=true
+"""
+pathlib.Path(p).write_text(text)
+PY
+printf '%s\nInitial companion check\n' "$revision" >"$work/checker/expect.txt"
+cat > "$work/checker/audit.sh" <<'SH'
+set -eu
+revision=$(head -n 1 expect.txt)
+../engine/ravel-engine --json build-info >confirmation.txt
+grep -F "\"revision\":\"$revision\"" confirmation.txt >/dev/null
+cat expect.txt >>confirmation.txt
+SH
+for name in engine checker; do r "$name" init >/dev/null; done
+mapfile -d '' files < <(cd "$work/engine" && find Cargo.toml Cargo.lock pipeline.toml src tests -type f -print0)
+commit engine 'Freeze exact Ravel source plus private build configuration' "${files[@]}"
+commit checker 'Separate package verification companion' expect.txt audit.sh
+r project project init self-host >/dev/null
+r project project component add engine --repo "$work/engine" --mount engine >/dev/null
+r project project component add checker --repo "$work/checker" --mount checker >/dev/null
+first="$(r project project snapshot create | j snapshot.id)"
+scope="ravel-self-host-$revision"
+base="$(r project pipeline run pipeline.toml --snapshot "$first" --component engine --trusted-host --host-cache-scope "$scope")"
+base_id="$(j run.id <<<"$base")"
+test "$(j run.full_coverage <<<"$base")" = True
+test "$(j run.state <<<"$base")" = succeeded
+printf '%s\nIndependent companion acceptance changed\n' "$revision" >"$work/checker/expect.txt"
+commit checker 'Advance only the acceptance companion' expect.txt
+second="$(r project project snapshot create --expect "$first" --pin checker=@ | j snapshot.id)"
+update="$(r project pipeline run pipeline.toml --snapshot "$second" --component engine --trusted-host --host-cache-scope "$scope")"
+update_id="$(j run.id <<<"$update")"
+test "$(j run.full_coverage <<<"$update")" = False
+python3 -c 'import json,sys
+r=json.load(sys.stdin)["run"]
+assert r["history"]==sys.argv[1]
+assert [(x["task"],x["producer"]) for x in r["task_replays"]]==[("build",sys.argv[2])]
+assert [(x["task"],x["state"],x["exit_code"]) for x in r["attempts"] if x["task"]=="verify"]==[("verify","succeeded",0)]
+' "$second" "$base_id" <<<"$update"
+artifact() { r project pipeline artifacts "$1" --project | python3 -c 'import json,sys
+print(next(x["artifact"]["id"] for x in json.load(sys.stdin)["artifacts"] if x["task"]=="build"))'; }
+id="$(artifact "$base_id")"
+test "$(artifact "$update_id")" = "$id"
+r project pipeline export-artifact "$id" --project --into "$work/exported" >/dev/null
+r project project bundle "$second" --compact --into "$work/source.rvp" >/dev/null
+for name in engine checker project; do mv "$work/$name" "$work/$name-offline"; done
+"$bin" --at "$work" project restore "$work/source.rvp" --into "$work/restored" >/dev/null
+test "$(r restored project snapshot show main | j snapshot.id)" = "$second"
+r restored project doctor main --deep >/dev/null
+identity="$("$work/exported/ravel-engine" --json build-info)"
+test "$(j revision <<<"$identity")" = "$revision"
+printf '{"git_input":"%s","source_snapshot":"%s","fresh_run":"%s","incremental_run":"%s","artifact":"%s","artifact_bytes":%s,"source_archive_bytes":%s,"replayed_tasks":["build"],"fresh_tasks":["verify"],"sender_offline":true}\n' \
+   "$revision" "$second" "$base_id" "$update_id" "$id" "$(stat -c %s "$work/exported/ravel-engine")" "$(stat -c %s "$work/source.rvp")"

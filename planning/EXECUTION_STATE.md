@@ -12,6 +12,15 @@ over isolated optimizations. Keep `main` stable for the owner’s video merge.
 
 ## Current checkpoint
 
+- **Self-hosted fixture:** an exact Ravel revision built through native
+  two-component Project CI, passing its own selected tests. The second Run
+  replayed only the 44 MB build artifact and freshly ran companion
+  verification; the independent Project backup restored with the sender
+  offline. [Reproducer and receipt](qualification/SELF_HOSTING.md).
+- **Controlled reviews:** causal pin combinations have their own non-full
+  Run ledger. Private preview serves a prepared Change Set without moving
+  refs; artifact lineage joins that output content back through recorded
+  source, reuse and rollout history.
 - **Followed rollout and exact provenance:** one foreground process runs
   Project CI and serves the configured static or explicitly trusted OCI
   rollout. The local static rehearsal kept the prior deployment after a
