@@ -370,11 +370,8 @@ fn scoped_untracked_status_preserves_literal_boundaries_and_ancestor_ignore_rule
 
 #[cfg(unix)]
 #[test]
-fn scoped_untracked_status_refuses_invalid_selected_paths_and_never_descends_aliases() {
-    use std::{
-        ffi::OsString,
-        os::unix::{ffi::OsStringExt, fs::symlink},
-    };
+fn scoped_untracked_status_never_descends_aliases() {
+    use std::os::unix::fs::symlink;
 
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
@@ -382,11 +379,7 @@ fn scoped_untracked_status_refuses_invalid_selected_paths_and_never_descends_ali
     fs::create_dir(root.join("good")).unwrap();
     fs::create_dir(root.join("bad")).unwrap();
     fs::write(root.join("good/file"), b"here").unwrap();
-    fs::write(
-        root.join("bad").join(OsString::from_vec(vec![0xff])),
-        b"elsewhere",
-    )
-    .unwrap();
+    fs::write(root.join("bad/nested"), b"elsewhere").unwrap();
     symlink("../bad", root.join("good/alias")).unwrap();
     let statuses = repo
         .workspace_status_under(&["good".parse().unwrap()], false)
@@ -403,6 +396,29 @@ fn scoped_untracked_status_refuses_invalid_selected_paths_and_never_descends_ali
             .unwrap()
             .is_empty()
     );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn scoped_untracked_status_refuses_invalid_selected_paths() {
+    use std::{ffi::OsString, os::unix::ffi::OsStringExt};
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let repo = Repository::initialize(root).unwrap();
+    fs::create_dir(root.join("good")).unwrap();
+    fs::create_dir(root.join("bad")).unwrap();
+    fs::write(root.join("good/file"), b"here").unwrap();
+    fs::write(
+        root.join("bad").join(OsString::from_vec(vec![0xff])),
+        b"elsewhere",
+    )
+    .unwrap();
+    let rows = repo
+        .workspace_status_under(&["good".parse().unwrap()], false)
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].path, "good/file");
     assert!(
         repo.workspace_status_under(&["bad".parse().unwrap()], false)
             .is_err()
