@@ -282,18 +282,20 @@ impl Project {
         collect_exchange::<true>(&tx, [id])
     }
 
-    /// Read both bisect refs and the exact ancestry from one catalog snapshot.
+    /// Read both bisect refs and verify the inclusive bracket in one
+    /// catalog snapshot. Ancestry before its verified good bound is not
+    /// part of the question being asked.
     pub(crate) fn bisect_exchange_history(
         &self,
         good: &SnapshotSelector,
         bad: &SnapshotSelector,
-    ) -> io::Result<(ObjectId, Vec<Snapshot>)> {
+    ) -> io::Result<Vec<Snapshot>> {
         let mut c = self.connection()?;
         let tx = c.transaction().map_err(sql_error)?;
         let target = snapshot_selection_id(&tx, bad)?;
-        let (history, _, _) = collect_exchange::<true>(&tx, [target])?;
-        let from = resolve_snapshot(&tx, good)?.id;
-        Ok((from, history))
+        let from = snapshot_selection_id(&tx, good)?;
+        let (history, _, _) = collect_exchange_through::<true>(&tx, [target], Some(from))?;
+        Ok(history)
     }
 
     pub(crate) fn exchange_ref_selection(&self) -> io::Result<(ExchangeRefs, ExchangeSelection)> {
@@ -1702,6 +1704,59 @@ mod tests {
         assert!(query(Some(middle.id)).is_err());
         damage(head.id);
         assert!(query(Some(head.id)).is_err());
+    }
+
+    #[test]
+    fn bisect_bracket_verifies_both_bounds_and_every_row_only_through_good() {
+        let root = tempfile::tempdir().unwrap();
+        let (project, app, _, pending) = fixture(root.path());
+        let first = project.resume_snapshot(pending.operation).unwrap();
+        let main = "main".parse().unwrap();
+        let publish = |name, expected| {
+            let draft = project
+                .prepare_snapshot(name, expected, &BTreeMap::new())
+                .unwrap();
+            project.resume_snapshot(draft.operation).unwrap()
+        };
+        let good = publish(&main, Some(first.id));
+        let middle = publish(&main, Some(good.id));
+        let bad = publish(&main, Some(middle.id));
+        commit(&app, b"unrelated root");
+        let other = publish(&"other".parse().unwrap(), None);
+        let named_tip = SnapshotSelector::Ref(main);
+        let check = |from| project.bisect_exchange_history(&SnapshotSelector::Id(from), &named_tip);
+        let exact = || {
+            assert_eq!(
+                check(good.id)
+                    .unwrap()
+                    .iter()
+                    .map(|row| row.id)
+                    .collect::<Vec<_>>(),
+                [good.id, middle.id, bad.id]
+            )
+        };
+        assert!(check(other.id).is_err());
+        exact();
+        let connection = project.connection().unwrap();
+        let damage = |id: ObjectId| {
+            connection
+                .execute(
+                    "UPDATE snapshot_pins SET tree_id=?2 WHERE snapshot=?1",
+                    params![&id.0[..], &[0x47u8; 32][..]],
+                )
+                .unwrap();
+        };
+        damage(first.id);
+        exact();
+        assert!(check(first.id).is_err());
+        damage(middle.id);
+        assert!(check(good.id).is_err());
+        assert!(check(middle.id).is_err());
+        // An undamaged selected bad bound alone remains verifiable; the
+        // higher-level bisect command still refuses same-bound searches.
+        assert_eq!(check(bad.id).unwrap()[0].id, bad.id);
+        damage(bad.id);
+        assert!(check(bad.id).is_err());
     }
 
     #[test]

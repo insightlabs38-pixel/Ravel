@@ -94,3 +94,28 @@ two in the first budget-limited invocation. A final repeated report started
 nothing and preserved a dirty local file. Reproduce with
 `python3 scripts/repository-bisect-dogfood.py RAVEL RIPGREP_BARE SCRATCH`
 using the pinned `compat-holdout` branch.
+
+### Verify only the selected Project bracket
+
+The Project search now verifies each Snapshot from the recorded bad tip
+through the exact good bound, including both endpoints. Both named refs
+still come from one catalog view. An invalid good bound, missing or
+altered intermediate Snapshot, and unrelated ancestry still refuse.
+Rows before a verified good bound are outside this search; use Project
+doctor for complete ancestry. Run evidence and probes stay exact.
+
+Eight paired optimized trials on ext4 took the final seven of 320
+published Snapshots. The exact same two fresh probes reached the same
+boundary in every pair. Median wall was 73.01→67.39 ms and CPU
+30.19→25.83 ms; both improved in all eight pairs. The eight-Snapshot
+control was mixed. In the full 320-Snapshot comparison, median wall
+improved but only three of six pairs won, and one candidate was a clear
+outlier. This is not a claim about full-history performance.
+
+[Late pairs](../../research/project/BISECT_CLOSED_LATE.csv) and
+[full controls](../../research/project/BISECT_CLOSED_FULL.csv).
+Use the frozen holdout above with `--late-window 7 --rounds 8`, then
+repeat without `--late-window` for the full-history control.
+Stock exact `889a041` binary SHA-256
+`34a557919d7aa90d3183409c08b12e7bcfebbb17521071cb6e7f68ab8fc3aac6`;
+trial `3e0568c712d930ed83150a9980b90c9b0d6f9efb8028c31a46e069d8a6c2f35b`.

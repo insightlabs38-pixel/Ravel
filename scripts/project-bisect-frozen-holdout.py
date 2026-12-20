@@ -14,7 +14,10 @@ p = argparse.ArgumentParser(description=__doc__)
 for key in ("stock", "candidate", "ripgrep_bare", "scratch"):
     p.add_argument(key, type=lambda s: Path(s).resolve(strict=True))
 p.add_argument("--rounds", type=int, default=6)
+p.add_argument("--late-window", type=int, help="begin at this many Snapshots from the tip")
 a = p.parse_args()
+if a.late_window is not None and not 4 <= a.late_window <= 320:
+    p.error("--late-window must be 4–320")
 pin = "4ee6dbe422f05025a26388a8a863ba4b99e43bb7"
 git = ["git", "--git-dir", str(a.ripgrep_bare)]
 assert subprocess.check_output([*git, "rev-parse", "compat-holdout"]).decode().strip() == pin
@@ -62,7 +65,8 @@ def fixture(top, count):
         command(project, "project", "component", "add", path.name, "--repo", path,
                 "--mount", path.name)
     ids = []
-    first_bad = count * 5 // 8
+    start = max(0, count - (a.late_window or count))
+    first_bad = start + (count - start) * 5 // 8
     for i in range(count):
         if i == first_bad:
             (app / "build-recipe.toml").write_bytes(assets["Cargo.toml"] + b"\n# changed\n")
@@ -74,18 +78,18 @@ def fixture(top, count):
         run = command(project, "pipeline", "run", "pipeline.toml", "--snapshot", id,
                       "--component", "app", "--trusted-host", expected=0 if good else 1)["run"]
         return run["id"]
-    endpoint_evidence = (observe(ids[0], True), observe(ids[-1], False))
-    return project, app, ids, first_bad, endpoint_evidence
+    endpoint_evidence = (observe(ids[start], True), observe(ids[-1], False))
+    return project, app, ids, start, first_bad, endpoint_evidence
 
 writer = csv.writer(sys.stdout, lineterminator="\n")
 writer.writerow(("snapshots", "pair", "order", "variant", "probes", "wall_ns", "cpu_s"))
 with tempfile.TemporaryDirectory(dir=a.scratch, prefix="ravel-frozen-project-") as tmp:
     for count in (8, 320):
-        project, app, ids, bad_at, evidence = fixture(Path(tmp) / str(count), count)
+        project, app, ids, start, bad_at, evidence = fixture(Path(tmp) / str(count), count)
         healthy = ids[bad_at - 1]
         bad = ids[bad_at]
         run_flags = [field for id in evidence for field in ("--run", id)]
-        observe = ("project", "bisect", "--good", ids[0], "--bad", "main",
+        observe = ("project", "bisect", "--good", ids[start], "--bad", "main",
                    "--task", "check", *run_flags)
         baseline = call(a.stock, project, *observe)
         assert baseline == call(a.candidate, project, *observe)

@@ -46,14 +46,10 @@ impl Project {
         good: &SnapshotSelector,
         bad: &SnapshotSelector,
     ) -> io::Result<ProjectBisectRange> {
-        let (from, mut history) = self.bisect_exchange_history(good, bad)?;
-        let start = history.iter().position(|s| s.id == from).ok_or_else(|| {
-            io::Error::other("Project bisect good bound is not an ancestor of the bad bound")
-        })?;
-        if start + 1 == history.len() {
+        let snapshots = self.bisect_exchange_history(good, bad)?;
+        if snapshots.len() < 2 {
             return invalid("Project bisect needs distinct good and bad bounds");
         }
-        let snapshots = history.split_off(start);
         let positions = snapshots
             .iter()
             .enumerate()
