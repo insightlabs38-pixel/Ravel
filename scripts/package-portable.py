@@ -51,6 +51,13 @@ fn main() {
     let args: Vec<_> = arguments.collect();
     let mut command = Command::new(compiler);
     command.args(&args);
+    if cfg!(all(target_os = "windows", target_env = "msvc"))
+        && args.windows(2).any(|pair| pair[0] == "--crate-name" && pair[1] == "ravel")
+        && args.windows(2).any(|pair| pair[0] == "--crate-type" && pair[1] == "bin")
+    {
+        // Request a reproducible PE link, not a post-link header rewrite.
+        command.arg("-Clink-arg=/Brepro");
+    }
     if args.iter().any(|arg| arg == "--crate-name") {
         for (variable, normalized) in [
             ("RAVEL_ZIP_SOURCE", "/ravel/build/source"),

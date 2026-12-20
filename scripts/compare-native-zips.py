@@ -4,11 +4,25 @@ import argparse
 import filecmp
 import hashlib
 import json
+import struct
 from pathlib import Path
 import zipfile
 
 MAX_ARCHIVE = 128 << 20
 MAX_MANIFEST = 16 << 10
+
+
+def pe_timestamp(archive: zipfile.ZipFile, entry: zipfile.ZipInfo) -> int | None:
+    with archive.open(entry) as handle:
+        dos = handle.read(64)
+        if len(dos) != 64 or dos[:2] != b"MZ":
+            return None
+        offset = struct.unpack_from("<I", dos, 60)[0]
+        if not 64 <= offset <= 1 << 20 or offset + 12 > entry.file_size:
+            return None
+        handle.seek(offset)
+        coff = handle.read(12)
+    return struct.unpack_from("<I", coff, 8)[0] if len(coff) == 12 and coff[:4] == b"PE\0\0" else None
 
 
 def describe(path: Path) -> dict:
@@ -35,6 +49,7 @@ def describe(path: Path) -> dict:
                 or set(table) != {prefix + item for item in (*files, "manifest.json")}):
             raise ValueError("unexpected native ZIP manifest")
         observed = {}
+        pe = None
         for name, expected in files.items():
             if not isinstance(expected, dict):
                 raise ValueError(f"invalid manifest entry: {name}")
@@ -46,6 +61,8 @@ def describe(path: Path) -> dict:
             if digest != expected.get("sha256"):
                 raise ValueError(f"invalid digest for manifest entry: {name}")
             observed[name] = digest
+            if name == "ravel.exe":
+                pe = pe_timestamp(archive, entry)
     return {
         "revision": manifest["revision"],
         "target": manifest["target"],
@@ -55,6 +72,7 @@ def describe(path: Path) -> dict:
         "archive_sha256": archive_hash,
         "archive_bytes": path.stat().st_size,
         "members": observed,
+        "pe_coff_timestamp": pe,
     }
 
 
@@ -78,6 +96,8 @@ if __name__ == "__main__":
             "archive_bytes": [a["archive_bytes"], b["archive_bytes"]],
             "different_payload_members": sorted(k for k, v in a["members"].items() if b["members"].get(k) != v),
         }
+        if any(v["pe_coff_timestamp"] is not None for v in (a, b)):
+            output["pe_coff_timestamps"] = [a["pe_coff_timestamp"], b["pe_coff_timestamp"]]
         print(json.dumps(output, sort_keys=True))
         if not output["identical"]:
             parser.exit(1, "native ZIPs are not byte-identical\n")

@@ -45,3 +45,12 @@ payload fail it. [Exact before-and-after receipts](NATIVE_ZIP_REPEATABILITY.json
 The native-package lane now repeats independent core builds on Windows
 and macOS. The Linux measurement does not imply equality between
 platforms, across different toolchains, or for a profile not tested.
+
+The first [normalized Windows core repeat](https://github.com/insightlabs38-pixel/Ravel/actions/runs/50566140436/job/156027391413)
+passed both unpacked restores but rejected differing archive bytes.
+The next pass requests a deterministic PE link from MSVC instead of
+rewriting executable headers after verification. Its comparator records
+the [COFF timestamp field](https://learn.microsoft.com/en-us/windows/win32/debug/pe-format)
+in addition to the exact byte check. The prior failure remains recorded;
+the linker setting is not evidence of Windows equality until a new
+independent pair passes.
