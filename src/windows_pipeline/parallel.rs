@@ -19,6 +19,7 @@ enum State {
     Queued,
     Running,
     Unavailable,
+    Skipped,
     Succeeded(Option<Artifact>),
 }
 
@@ -41,6 +42,7 @@ pub(super) struct ScheduleInput<'a> {
     pub system_root: &'a Path,
     pub id: Uuid,
     pub jobs: u8,
+    pub focus: Option<&'a crate::impact::Impact>,
 }
 
 pub(super) fn schedule(
@@ -55,6 +57,7 @@ pub(super) fn schedule(
         system_root,
         id,
         jobs,
+        focus,
     } = input;
     let tasks = plan
         .order
@@ -88,6 +91,40 @@ pub(super) fn schedule(
     let db = store.connection()?;
     let abort = AtomicBool::new(false);
     let mut state: Vec<_> = tasks.iter().map(|_| State::Queued).collect();
+    if let Some(focus) = focus {
+        if focus
+            .tasks
+            .iter()
+            .map(|task| &task.name)
+            .ne(plan.order.iter())
+            || focus.target != plan.history.to_string()
+            || focus.pipeline != plan.pipeline.to_string()
+            || focus.tasks.iter().enumerate().any(|(i, task)| {
+                task.selected
+                    && dependencies[i]
+                        .iter()
+                        .any(|&dep| !focus.tasks[dep].selected)
+            })
+        {
+            return Err(bad(
+                "selected Windows tasks do not match the exact pinned dependency graph",
+            ));
+        }
+        for (row, status) in focus.tasks.iter().zip(&mut state) {
+            if !row.selected {
+                attempt(
+                    &db,
+                    id,
+                    &row.name,
+                    "queued",
+                    "blocked",
+                    None,
+                    Some(crate::run_store::PREVIEW_SKIP_REASON),
+                )?;
+                *status = State::Skipped;
+            }
+        }
+    }
     thread::scope(|scope| {
         let _guard = AbortOnDrop(&abort);
         let (tx, rx) = mpsc::channel();
@@ -250,7 +287,7 @@ pub(super) fn schedule(
                 "cancelled"
             } else if state
                 .iter()
-                .all(|state| matches!(state, State::Succeeded(_)))
+                .all(|state| matches!(state, State::Succeeded(_) | State::Skipped))
             {
                 "succeeded"
             } else {

@@ -22,17 +22,23 @@ use std::{
 
 #[test]
 fn prepared_change_set_previews_exact_pins_without_giving_qualification() {
-    preview_fixture(None);
+    preview_fixture(None, false);
 }
+
+#[test]
+fn focused_preview_runs_only_declared_prerequisites_and_never_qualifies() {
+    preview_fixture(None, true);
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 #[ignore = "requires real Docker and the preloaded pinned fixture image"]
 fn docker_previews_exact_prepared_change_set_on_loopback() {
-    preview_fixture(Some(
-        std::env::var("RAVEL_OCI_TEST_IMAGE").expect("preload pinned image"),
-    ));
+    let image = std::env::var("RAVEL_OCI_TEST_IMAGE").expect("preload pinned image");
+    preview_fixture(Some(image.clone()), false);
+    preview_fixture(Some(image), true);
 }
-fn preview_fixture(image: Option<String>) {
+fn preview_fixture(image: Option<String>, focused: bool) {
     let d = tempfile::tempdir().unwrap();
     let root = d.path().join("project");
     fs::create_dir(&root).unwrap();
@@ -41,7 +47,7 @@ fn preview_fixture(image: Option<String>) {
     let pipeline_path: ravel::path::RepoPath = "pipeline.toml".parse().unwrap();
     let mut sources = Vec::new();
     #[cfg(windows)]
-    let task = {
+    let (task, prepare, other) = {
         let exe = d.path().join("preview native task.exe");
         let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests/fixtures/windows-pipeline-task.rs");
@@ -63,10 +69,27 @@ fn preview_fixture(image: Option<String>) {
             String::from_utf8_lossy(&built.stderr)
         );
         let program = toml::Value::String(exe.to_str().unwrap().to_owned());
-        format!("argv=[{program},'preview']")
+        let mode = if focused {
+            "preview-focused"
+        } else {
+            "preview"
+        };
+        (
+            format!("argv=[{program},'{mode}']"),
+            format!("argv=[{program},'preview-prepare']"),
+            format!("argv=[{program},'preview-other']"),
+        )
     };
     #[cfg(unix)]
-    let task = "argv=['/bin/sh','-c','cat app/text lib/text > index.html']";
+    let (task, prepare, other) = (
+        if focused {
+            "argv=['/bin/sh','-ec','test -s preview-input && cat app/text lib/text > index.html']"
+        } else {
+            "argv=['/bin/sh','-c','cat app/text lib/text > index.html']"
+        },
+        "argv=['/bin/sh','-ec','printf exact > preview-input']",
+        r#"argv=['/bin/sh','-ec','grep -q "^base app$" app/text']"#,
+    );
     for name in ["app", "lib"] {
         let path = d.path().join(name);
         fs::create_dir(&path).unwrap();
@@ -74,11 +97,20 @@ fn preview_fixture(image: Option<String>) {
         fs::write(path.join("text"), format!("base {name}\n")).unwrap();
         let mut paths = vec!["text".parse().unwrap()];
         if name == "app" {
-            let mut pipeline = format!(
-                "schema=1\nname='preview'\n[[tasks]]\nname='compose'\n{task}\noutputs=['index.html']\n"
-            );
-            if let Some(image) = &image {
-                pipeline.push_str(&format!("image='{image}'\n"));
+            let image_field = image
+                .as_ref()
+                .map_or_else(String::new, |image| format!("image='{image}'\n"));
+            let mut pipeline = String::from("schema=1\nname='preview'\n");
+            if focused {
+                pipeline.push_str(&format!(
+                    "isolated_jobs=2\n[[tasks]]\nname='prepare'\n{prepare}\noutputs=['preview-input']\n{image_field}\n[[tasks]]\nname='independent'\n{other}\n{image_field}"
+                ));
+            }
+            pipeline.push_str(&format!(
+                "[[tasks]]\nname='compose'\n{task}\noutputs=['index.html']\n{image_field}"
+            ));
+            if focused {
+                pipeline.push_str("needs=['prepare']\n");
             }
             fs::write(path.join("pipeline.toml"), pipeline).unwrap();
             paths.push(pipeline_path.clone());
@@ -188,32 +220,55 @@ fn preview_fixture(image: Option<String>) {
     assert_eq!(pending.snapshot, proposal.snapshot.id.to_string());
     assert!(pending.runs.is_empty() && pending.generations.is_empty());
     let ledger = d.path().join("preview-evidence");
-    let command = |operation: uuid::Uuid, requests: &str, budget: &str| {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_ravel"));
-        cmd.args(["--json", "--at"]).arg(&root).args([
-            "project",
-            "preview-proposal",
-            &operation.to_string(),
-            "--pipeline",
-            "pipeline.toml",
-            "--component",
-            "app",
-            "--task",
-            "compose",
-            if image.is_some() {
-                "--docker"
-            } else {
-                "--trusted-host"
-            },
-            "--requests",
-            requests,
-            "--output-budget",
-            "256",
-            "--spool-budget",
-            budget,
-        ]);
-        cmd
-    };
+    let command_with_focus =
+        |operation: uuid::Uuid, requests: &str, budget: &str, focused: bool| {
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_ravel"));
+            cmd.args(["--json", "--at"]).arg(&root).args([
+                "project",
+                "preview-proposal",
+                &operation.to_string(),
+                "--pipeline",
+                "pipeline.toml",
+                "--component",
+                "app",
+                "--task",
+                "compose",
+                if image.is_some() {
+                    "--docker"
+                } else {
+                    "--trusted-host"
+                },
+                "--requests",
+                requests,
+                "--output-budget",
+                "256",
+                "--spool-budget",
+                budget,
+            ]);
+            if focused {
+                cmd.arg("--focused");
+            }
+            cmd
+        };
+    let command =
+        |operation, requests, budget| command_with_focus(operation, requests, budget, focused);
+    if focused {
+        let full = command_with_focus(proposal.operation, "1", "256", false)
+            .output()
+            .unwrap();
+        assert!(
+            !full.status.success(),
+            "full preview must run independent validator"
+        );
+        assert!(full.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&full.stderr).contains("independent"));
+    } else {
+        let denied = command_with_focus(proposal.operation, "1", "256", true)
+            .output()
+            .unwrap();
+        assert!(!denied.status.success());
+        assert!(String::from_utf8_lossy(&denied.stderr).contains("isolated Pipeline"));
+    }
     assert!(
         !command(proposal.operation, "1", "256")
             .arg("--evidence")
@@ -286,10 +341,33 @@ fn preview_fixture(image: Option<String>) {
         .unwrap()
         .receipt(preview_run)
         .unwrap();
-    assert_eq!(
-        retained.impact.unwrap()["proposal_preview"],
-        proposal.operation.to_string()
-    );
+    let scope = retained.impact.unwrap();
+    assert_eq!(scope["proposal_preview"], proposal.operation.to_string());
+    if focused {
+        assert_eq!(
+            ready["selected_tasks"],
+            serde_json::json!(["prepare", "compose"])
+        );
+        assert_eq!(scope["preview_task_selection"]["full"], false);
+        for (name, state) in [
+            ("prepare", "succeeded"),
+            ("compose", "succeeded"),
+            ("independent", "skipped"),
+        ] {
+            assert_eq!(
+                retained
+                    .attempts
+                    .iter()
+                    .find(|row| row.task == name)
+                    .unwrap()
+                    .state,
+                state
+            );
+        }
+    } else {
+        assert!(ready.get("selected_tasks").is_none());
+        assert!(scope.get("preview_task_selection").is_none());
+    }
     assert!(!retained.full_coverage);
     assert!(ledger.join("PREVIEW.json").is_file());
     assert!(
@@ -377,6 +455,9 @@ fn preview_fixture(image: Option<String>) {
     #[cfg(unix)]
     {
         assert_eq!(store.recent(10).unwrap().len(), 1);
+        if focused {
+            return;
+        }
 
         // Only a real fresh full Run enters the Project Runtime. Its artifact
         // traces exactly through the planned and then published Change Set.

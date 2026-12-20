@@ -54,6 +54,69 @@ pub struct ImpactTask {
     pub trigger: Option<String>,
 }
 
+/// Select only explicitly approved roots and their declared transitive
+/// dependencies. Safe task isolation needs a fresh checkout for each task.
+#[cfg(any(unix, all(windows, feature = "windows-host")))]
+pub(crate) fn required_tasks<'a>(
+    definition: &'a crate::pipeline::Pipeline,
+    history: String,
+    pipeline: String,
+    roots: impl IntoIterator<Item = &'a str>,
+    selected_reason: &'static str,
+    skipped_reason: &'static str,
+) -> io::Result<Impact> {
+    if definition.isolated_jobs.is_none() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "selected task execution requires isolated Pipeline task checkouts",
+        ));
+    }
+    let by_name: BTreeMap<_, _> = definition
+        .tasks
+        .iter()
+        .map(|task| (task.name.as_str(), task))
+        .collect();
+    let mut next: Vec<_> = roots.into_iter().collect();
+    let mut required = std::collections::BTreeSet::new();
+    while let Some(name) = next.pop() {
+        if required.insert(name) {
+            let task = by_name.get(name).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("unknown selected task {name:?}"),
+                )
+            })?;
+            next.extend(task.needs.iter().map(String::as_str));
+        }
+    }
+    let tasks = definition
+        .order()?
+        .into_iter()
+        .map(|name| {
+            let selected = required.contains(name.as_str());
+            ImpactTask {
+                name,
+                selected,
+                reason: if selected {
+                    selected_reason
+                } else {
+                    skipped_reason
+                },
+                trigger: None,
+            }
+        })
+        .collect();
+    Ok(Impact {
+        baseline: None,
+        target: history,
+        pipeline,
+        full: false,
+        fallback: None,
+        changed_regions: Vec::new(),
+        tasks,
+    })
+}
+
 #[cfg(unix)]
 impl Impact {
     /// Widen an exact baseline comparison using verified positive compiler observations.

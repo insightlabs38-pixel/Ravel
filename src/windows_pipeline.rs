@@ -77,15 +77,17 @@ fn admit_windows_definition(plan: &PipelinePlan, scope: RunScope<'_>) -> io::Res
         return Err(bad("Windows trusted execution does not run OCI tasks"));
     }
     if plan.definition.isolated_jobs.is_some()
-        && (!matches!(scope, RunScope::Full | RunScope::WindowsProjectSnapshot(_))
-            || plan
-                .definition
-                .tasks
-                .iter()
-                .any(|task| task.deterministic_host_cache))
+        && (!matches!(
+            scope,
+            RunScope::Full | RunScope::WindowsProjectSnapshot(_) | RunScope::ProposalPreview(..)
+        ) || plan
+            .definition
+            .tasks
+            .iter()
+            .any(|task| task.deterministic_host_cache))
     {
         return Err(bad(
-            "Windows isolated tasks support standalone or pinned development Runs without cache reuse",
+            "Windows isolated tasks require standalone, development or preview scope without cache reuse",
         ));
     }
     Ok(())
@@ -170,11 +172,12 @@ impl RunStore {
         &self,
         plan: &PipelinePlan,
         operation: Uuid,
+        selected: Option<&crate::impact::Impact>,
         materialize: impl FnOnce(&Path) -> io::Result<()>,
     ) -> io::Result<RunReceipt> {
         self.run_windows_scoped(
             plan,
-            RunScope::ProposalPreview(operation),
+            RunScope::ProposalPreview(operation, selected),
             None,
             materialize,
         )
@@ -243,6 +246,7 @@ impl RunStore {
                     system_root: &system_root,
                     id,
                     jobs,
+                    focus: scope.task_selection(),
                 },
             );
         }

@@ -184,6 +184,9 @@ pub(super) struct ProjectPreviewProposalArgs {
     component: String,
     #[arg(long)]
     task: String,
+    /// Run only this output task and its declared dependencies in isolated checkouts.
+    #[arg(long)]
+    focused: bool,
     #[arg(long, conflicts_with = "docker", required_unless_present = "docker")]
     trusted_host: bool,
     #[arg(long)]
@@ -1047,6 +1050,7 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
             pipeline,
             component,
             task,
+            focused,
             trusted_host: _,
             docker,
             port,
@@ -1062,6 +1066,7 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
                     path: pipeline,
                     component,
                     task,
+                    focused: *focused,
                     docker: *docker,
                     port: *port,
                     requests: *requests,

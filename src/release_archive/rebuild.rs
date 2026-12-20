@@ -345,7 +345,6 @@ fn select_archived_services(
     manifest: &Archive,
     picks: &[String],
 ) -> io::Result<(BTreeSet<String>, Option<crate::impact::Impact>)> {
-    use crate::impact::{Impact, ImpactTask};
     let by_service: BTreeMap<_, _> = manifest
         .evidence
         .services
@@ -365,14 +364,7 @@ fn select_archived_services(
     if selected.len() != picks.len() {
         return invalid("archive rebuild repeats a selected service");
     }
-    let by_name: BTreeMap<_, _> = manifest
-        .pipeline
-        .tasks
-        .iter()
-        .map(|task| (task.name.as_str(), task))
-        .collect();
-    let mut required = BTreeSet::new();
-    let mut next = picks
+    let roots = picks
         .iter()
         .map(|name| {
             by_service.get(name.as_str()).copied().ok_or_else(|| {
@@ -383,44 +375,15 @@ fn select_archived_services(
             })
         })
         .collect::<io::Result<Vec<_>>>()?;
-    while let Some(name) = next.pop() {
-        if required.insert(name) {
-            let task = by_name
-                .get(name)
-                .ok_or_else(|| io::Error::other("archived task closure lost a dependency"))?;
-            next.extend(task.needs.iter().map(String::as_str));
-        }
-    }
-    let tasks = manifest
-        .pipeline
-        .order()?
-        .into_iter()
-        .map(|name| {
-            let selected = required.contains(name.as_str());
-            ImpactTask {
-                name,
-                selected,
-                reason: if selected {
-                    "selected_archived_service_dependency"
-                } else {
-                    "outside_selected_archive_services"
-                },
-                trigger: None,
-            }
-        })
-        .collect();
-    Ok((
-        selected,
-        Some(Impact {
-            baseline: None,
-            target: manifest.evidence.snapshot.clone(),
-            pipeline: manifest.evidence.pipeline.clone(),
-            full: false,
-            fallback: None,
-            changed_regions: Vec::new(),
-            tasks,
-        }),
-    ))
+    let impact = crate::impact::required_tasks(
+        &manifest.pipeline,
+        manifest.evidence.snapshot.clone(),
+        manifest.evidence.pipeline.clone(),
+        roots,
+        "selected_archived_service_dependency",
+        "outside_selected_archive_services",
+    )?;
+    Ok((selected, Some(impact)))
 }
 
 struct CheckedBuild {

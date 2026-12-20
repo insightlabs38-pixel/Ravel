@@ -158,11 +158,12 @@ impl RunStore {
         &self,
         plan: &PipelinePlan,
         operation: Uuid,
+        selected: Option<&Impact>,
         materialize: impl FnOnce(&Path) -> io::Result<()>,
     ) -> io::Result<RunReceipt> {
         self.run_tasks(
             plan,
-            RunScope::ProposalPreview(operation),
+            RunScope::ProposalPreview(operation, selected),
             None,
             None,
             None,
@@ -229,12 +230,7 @@ impl RunStore {
         cache_scope: Option<&str>,
         materialize: impl FnOnce(&Path) -> io::Result<()>,
     ) -> io::Result<RunReceipt> {
-        let impact = match scope {
-            RunScope::Focused(impact, _) | RunScope::ArchiveRebuild(_, Some(impact)) => {
-                Some(impact)
-            }
-            _ => None,
-        };
+        let impact = scope.task_selection();
         let (id, run, lock) = self.begin_owned_execution(plan, scope, retry_of, watch)?;
         #[cfg(test)]
         if std::env::var_os("RAVEL_TEST_RUN_BEFORE_START").is_some() {

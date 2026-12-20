@@ -1,0 +1,16 @@
+{
+  "engine_pin": "8e84d382c52f5c51e728d262a9cc000898a55c63a0665519c6527c57ebd43718",
+  "qoi_pin": "ffb2d2cb74a1de60819b21b939f7209aa53e91c1",
+  "snapshot": "c2a101cf27c30e53f0fb17e82204e5c391939a408dc66ab270b6a71a2fac3614",
+  "matching_artifact": "a2250a20bcde325d7da0721eae7a96a71311e7d322df4124e385f3224ec0ec25",
+  "executed_tasks": [
+    "compile",
+    "serve"
+  ],
+  "exact_http_bytes": 69,
+  "independent_executable_offline": true,
+  "full_preview_refused": true,
+  "working_source_edit_excluded": true,
+  "published_refs_unchanged": true,
+  "publication_eligible": false
+}

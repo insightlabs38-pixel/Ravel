@@ -15,7 +15,20 @@ fn main() -> io::Result<()> {
             bytes.extend(fs::read("lib/input.txt")?);
             fs::write("result.txt", bytes)
         }
-        Some("preview") => {
+        Some("preview-prepare") => fs::write("preview-input", b"exact prerequisite"),
+        Some("preview-other") => {
+            if fs::read("app/text")? == b"base app\n" {
+                Ok(())
+            } else {
+                Err(io::Error::other("independent validator unavailable for candidate"))
+            }
+        }
+        Some("preview" | "preview-focused") => {
+            if env::args().nth(1).as_deref() == Some("preview-focused")
+                && fs::read("preview-input")? != b"exact prerequisite"
+            {
+                return Err(io::Error::other("preview lost its prerequisite output"));
+            }
             let mut bytes = fs::read("app/text")?;
             bytes.extend(fs::read("lib/text")?);
             fs::write("index.html", bytes)

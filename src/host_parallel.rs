@@ -161,6 +161,7 @@ pub(crate) fn schedule(
                     None,
                     Some(match task.reason {
                         "outside_selected_archive_services" => "outside selected archived services",
+                        "outside_selected_preview_task" => crate::run_store::PREVIEW_SKIP_REASON,
                         _ => IMPACT_SKIP_REASON,
                     }),
                 )?;

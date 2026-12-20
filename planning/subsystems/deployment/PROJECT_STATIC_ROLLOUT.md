@@ -168,9 +168,20 @@ only after verifying the selected static artifact. The candidate is fixed
 for that session; neither dirty worktrees nor later ref changes supply
 inputs. A failed Run opens no site.
 
-The preview never provides protected CI evidence or moves/project-publishes
-a ref. This also works with the `windows-host` feature for explicitly
-trusted native serial tasks; Windows does not gain Docker or isolation.
+The preview never provides protected CI evidence or moves a Project ref.
+With an isolated-task Pipeline, add `--focused` to run only the selected
+output task and its declared transitive inputs. The retained preview ledger
+records the selected tasks and any skipped attempts; a failed required task
+still prevents serving. Ordinary preview continues to run the whole graph.
+Windows trusted host can use isolated task checkouts without cache reuse;
+this separates working copies, not host security privileges. Windows does
+not run Docker tasks.
+
+In a [Ravel/QOI preview](../../research/deployment/FOCUSED_PROPOSAL_PREVIEW_QOI.json),
+the focused build compiled actual QOI and served the same verified artifact
+as the full preview. Removing an unrelated tool blocked the full preview,
+not the codec site. A dirty source edit was excluded and no ref moved.
+
 On supported hosts add `--spool-budget BYTES` to verify and serve from a
 private file instead of retaining asset bodies in memory. Use
 `--output-budget BYTES` separately for task artifact capture.

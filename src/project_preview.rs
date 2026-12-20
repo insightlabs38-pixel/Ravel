@@ -20,6 +20,7 @@ pub struct ProposalPreview<'a> {
     pub path: &'a RepoPath,
     pub component: &'a str,
     pub task: &'a str,
+    pub focused: bool,
     pub docker: bool,
     pub port: u16,
     pub requests: Option<usize>,
@@ -37,6 +38,8 @@ pub struct ProposalPreviewReady {
     pub pipeline: String,
     pub run: Uuid,
     pub task: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub selected_tasks: Vec<String>,
     pub artifact: String,
     pub url: String,
     pub full_coverage: bool,
@@ -81,6 +84,32 @@ impl Project {
                 "preview requires a matching trusted provider and a task declaring outputs",
             ));
         }
+        let selection = spec
+            .focused
+            .then(|| {
+                crate::impact::required_tasks(
+                    &plan.definition,
+                    plan.history.to_string(),
+                    plan.pipeline.to_string(),
+                    [spec.task],
+                    "selected_preview_task_dependency",
+                    "outside_selected_preview_task",
+                )
+            })
+            .transpose()?;
+        let selected_tasks = selection.as_ref().map_or_else(Vec::new, |selection| {
+            selection
+                .tasks
+                .iter()
+                .filter(|task| task.selected)
+                .map(|task| task.name.clone())
+                .collect()
+        });
+        let reported_selection = selection
+            .as_ref()
+            .map(serde_json::to_value)
+            .transpose()
+            .map_err(io::Error::other)?;
         let listener = StaticSite::listen(SocketAddr::from((Ipv4Addr::LOCALHOST, spec.port)))?;
         let address = listener.local_addr()?;
         let evidence = spec
@@ -96,12 +125,20 @@ impl Project {
             .or_else(|| temp.as_ref().map(tempfile::TempDir::path))
             .ok_or_else(|| io::Error::other("preview workspace unavailable"))?;
         let store = RunStore::open(ledger, true)?.with_artifact_byte_budget(spec.output_budget);
-        let run = store.run_proposal_preview(&plan, spec.operation, |into| {
-            self.materialize_exact(&proposal.snapshot, into).map(|_| ())
-        })?;
+        let run =
+            store.run_proposal_preview(&plan, spec.operation, selection.as_ref(), |into| {
+                self.materialize_exact(&proposal.snapshot, into).map(|_| ())
+            })?;
         if run.state != "succeeded"
             || run.full_coverage
             || run.history != proposal.snapshot.id.to_string()
+            || run.content != proposal.snapshot.content.to_string()
+            || run.pipeline != plan.pipeline.to_string()
+            || run
+                .impact
+                .as_ref()
+                .and_then(|scope| scope.get("preview_task_selection"))
+                != reported_selection.as_ref()
             || run
                 .impact
                 .as_ref()
@@ -147,6 +184,7 @@ impl Project {
             pipeline: plan.pipeline.to_string(),
             run: run.id,
             task: spec.task.into(),
+            selected_tasks,
             artifact: id.to_string(),
             url: format!("http://{address}"),
             full_coverage: false,

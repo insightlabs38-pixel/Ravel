@@ -18,6 +18,7 @@ pub(crate) const VERIFIED_OCI_FAILURE: &str = "verified Docker task exited nonze
 /// The owned Windows helper started a task and observed its exit.
 pub(crate) const VERIFIED_WINDOWS_FAILURE: &str = "verified Windows command failure";
 
+pub(crate) const PREVIEW_SKIP_REASON: &str = "outside selected preview task dependencies";
 pub(crate) const IMPACT_SKIP_REASON: &str = "outside declared path impact";
 
 #[derive(Clone, Copy)]
@@ -27,11 +28,22 @@ pub(crate) enum RunScope<'a> {
     Focused(&'a Impact, &'a [CompilerObservation]),
     Projected(ObjectId),
     Composition(ObjectId),
-    ProposalPreview(Uuid),
+    ProposalPreview(Uuid, Option<&'a Impact>),
     #[cfg(any(unix, all(windows, feature = "windows-host")))]
     ArchiveRebuild(ObjectId, Option<&'a Impact>),
     #[cfg(any(test, all(windows, feature = "windows-host")))]
     WindowsProjectSnapshot(ObjectId),
+}
+
+#[cfg(any(unix, all(windows, feature = "windows-host")))]
+impl<'a> RunScope<'a> {
+    pub(crate) fn task_selection(self) -> Option<&'a Impact> {
+        match self {
+            Self::Focused(impact, _) => Some(impact),
+            Self::ArchiveRebuild(_, selected) | Self::ProposalPreview(_, selected) => selected,
+            _ => None,
+        }
+    }
 }
 
 pub(crate) fn projected_scope(id: ObjectId) -> serde_json::Value {
@@ -345,8 +357,13 @@ impl RunStore {
                 }
                 Some(card.to_string())
             }
-            RunScope::ProposalPreview(operation) => {
-                Some(serde_json::json!({"proposal_preview": operation.to_string()}).to_string())
+            RunScope::ProposalPreview(operation, selected) => {
+                let mut scope = serde_json::json!({"proposal_preview": operation.to_string()});
+                if let Some(selected) = selected {
+                    scope["preview_task_selection"] =
+                        serde_json::to_value(selected).map_err(io::Error::other)?;
+                }
+                Some(scope.to_string())
             }
             #[cfg(any(test, all(windows, feature = "windows-host")))]
             RunScope::WindowsProjectSnapshot(snapshot) => Some(
@@ -462,8 +479,10 @@ impl RunStore {
                 let reason: Option<String> = r.get(4)?;
                 let state = if impact.is_some()
                     && state == "blocked"
-                    && reason.as_deref() == Some(IMPACT_SKIP_REASON)
-                {
+                    && matches!(
+                        reason.as_deref(),
+                        Some(IMPACT_SKIP_REASON | PREVIEW_SKIP_REASON)
+                    ) {
                     "skipped".into()
                 } else {
                     state
