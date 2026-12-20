@@ -26,6 +26,9 @@ pub(super) enum PoolCommand {
         /// Capture registered repository roots while reserving their metadata writers.
         #[arg(long)]
         freeze_roots: bool,
+        /// Refuse if the newly captured registered root set differs from this receipt.
+        #[arg(long, requires = "freeze_roots")]
+        expect_root_set: Option<ravel::object::ObjectId>,
         /// List at most N loose files unseen from the captured roots; never remove them.
         #[arg(long, requires_all = ["deep", "freeze_roots"])]
         top_unseen: Option<usize>,
@@ -57,12 +60,15 @@ pub(super) fn run(cli: &crate::Cli, command: &PoolCommand) -> io::Result<()> {
         path,
         deep,
         freeze_roots,
+        expect_root_set,
         top_unseen,
     } = command
     {
         let pool = SharedPool::open(path)?;
         let audit = if let Some(limit) = top_unseen {
-            pool.audit_frozen_largest_unseen(*limit)?
+            pool.audit_frozen_largest_unseen_at(*limit, *expect_root_set)?
+        } else if let Some(expected) = expect_root_set {
+            pool.audit_frozen_roots_at(*deep, *expected)?
         } else if *freeze_roots {
             pool.audit_frozen_roots(*deep)?
         } else {
@@ -98,8 +104,8 @@ pub(super) fn run(cli: &crate::Cli, command: &PoolCommand) -> io::Result<()> {
         if let Some(roots) = &audit.frozen_root_capture {
             writeln!(
                 out,
-                "Captured {} typed roots while reserving registered writers ({} μs); the physical scan ran after release.",
-                roots.typed_roots, roots.writer_reservation_us
+                "Captured {} typed roots ({}) while reserving registered writers ({} μs); the physical scan ran after release.",
+                roots.typed_roots, roots.root_set, roots.writer_reservation_us
             )?;
         }
         if let Some(files) = &audit.largest_unseen_loose_files {

@@ -11,6 +11,7 @@ import time
 parser = argparse.ArgumentParser(description=__doc__)
 for item in ("ravel", "ravel_git", "scratch"):
     parser.add_argument(item, type=lambda x: Path(x).resolve(strict=True))
+parser.add_argument("--check-root-receipt",action="store_true")
 args = parser.parse_args()
 pin = "b2e5797f6ebdac9998c35459681d4671c3276e8465bbc37a7386a55e833a7428"
 
@@ -93,6 +94,25 @@ for overlap in (True,False):
         evidence=cli(project,"project","bundle",published,"--compact","--into",bundle)
         combined={**stat(bundle),"write_ns":time.perf_counter_ns()-now,"sha256":sha(bundle)}
         assert sha(original_archive)==combined["sha256"], "staging changed portable Project archive"
+        root_receipt=None
+        if args.check_root_receipt:
+            initial=clean["frozen_root_capture"]["root_set"]
+            changed=staged["frozen_root_capture"]["root_set"]
+            assert initial!=changed
+            latest=cli(owners,*flags,"--expect-root-set",changed)["audit"]
+            assert latest["frozen_root_capture"]["root_set"]==changed
+            stale=subprocess.run([args.ravel,"--json","--at",owners,*map(str,flags),
+                                  "--expect-root-set",initial],capture_output=True)
+            assert stale.returncode!=0 and not stale.stdout and b"root set changed" in stale.stderr
+            for repo in repos.values():
+                cli(repo,"unstage","staged-only")
+            regular=cli(owners,*flags,"--expect-root-set",initial,"--top-unseen",4)["audit"]
+            assert regular["frozen_root_capture"]["root_set"]==initial
+            assert regular["physical_objects"]==staged["physical_objects"]
+            assert regular["physical_objects"]>clean["physical_objects"]
+            root_receipt={"before_stage":initial,"while_staged":changed,"after_unstage":initial,
+                          "stale_receipt_refused":True,"physical_objects_after_unstage":regular["physical_objects"],
+                          "physical_objects_before_stage":clean["physical_objects"]}
         owners.rename(root/"owners-offline")
         into=root/"restored"
         cli(root,"project","restore",bundle,"--into",into)
@@ -112,5 +132,6 @@ for overlap in (True,False):
             "observed_retained_with_stage":staged["retained_objects_observed"],"repo_only_archives":own,
             "project_archive":combined,"archived_project_receipt":evidence,
             "verified_project_repositories":checked["repositories"],"matched_materialized_files":len(expected),
-            "stage_not_archived":True,"original_owners_offline":True,"destructive_operations":False},
+            "stage_not_archived":True,"original_owners_offline":True,"destructive_operations":False,
+            "optional_root_receipt":root_receipt},
             sort_keys=True),flush=True)

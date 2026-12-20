@@ -85,12 +85,14 @@ struct RankedLooseFile {
 #[derive(Debug, Serialize)]
 pub struct FrozenRootCapture {
     pub typed_roots: usize,
+    pub root_set: String,
     pub writer_reservation_us: u64,
 }
 
 struct FrozenRoots {
     members: Vec<PoolMember>,
     roots: Vec<(Kind, ObjectId)>,
+    root_set: ObjectId,
     receipt: FrozenRootCapture,
 }
 
@@ -215,24 +217,38 @@ impl SharedPool {
     }
 
     fn audit_with(&self, deep: bool, verified_read: impl FnMut()) -> io::Result<PoolAudit> {
-        self.audit_observed(deep, false, 0, verified_read)
+        self.audit_observed(deep, false, 0, None, verified_read)
     }
 
     /// Capture one advisory root set across cooperating registered writers.
     /// Neither the later physical scan nor any reclamation is fenced.
     pub fn audit_frozen_roots(&self, deep: bool) -> io::Result<PoolAudit> {
-        self.audit_observed(deep, true, 0, || {})
+        self.audit_observed(deep, true, 0, None, || {})
     }
 
     /// Advisory ranking of loose files unseen in one completed deep frozen
     /// root observation. It is not a deletion or reclamation decision.
     pub fn audit_frozen_largest_unseen(&self, limit: usize) -> io::Result<PoolAudit> {
+        self.audit_frozen_largest_unseen_at(limit, None)
+    }
+
+    pub fn audit_frozen_largest_unseen_at(
+        &self,
+        limit: usize,
+        expected: Option<ObjectId>,
+    ) -> io::Result<PoolAudit> {
         if !(1..=64).contains(&limit) {
             return Err(invalid(
                 "the unseen loose-file detail limit must be between 1 and 64",
             ));
         }
-        self.audit_observed(true, true, limit, || {})
+        self.audit_observed(true, true, limit, expected, || {})
+    }
+
+    /// Refuse a different captured root set before walking object payloads.
+    /// A matching receipt is only about the bounded metadata observation.
+    pub fn audit_frozen_roots_at(&self, deep: bool, expected: ObjectId) -> io::Result<PoolAudit> {
+        self.audit_observed(deep, true, 0, Some(expected), || {})
     }
 
     fn audit_observed(
@@ -240,6 +256,7 @@ impl SharedPool {
         deep: bool,
         freeze: bool,
         limit: usize,
+        expected: Option<ObjectId>,
         mut verified_read: impl FnMut(),
     ) -> io::Result<PoolAudit> {
         const VERIFIED_BLOB_MEMO: usize = 65_536;
@@ -277,6 +294,15 @@ impl SharedPool {
         let identity = same_file::Handle::from_file(root.try_clone()?.into_std_file())?;
         let (members, uncertain, mut retained, frozen) = if freeze {
             let frozen = self.capture_frozen_roots(deep, &identity, || {})?;
+            if let Some(expected) = expected.filter(|expected| *expected != frozen.root_set) {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    format!(
+                        "captured shared pool root set changed: expected {expected}, observed {}",
+                        frozen.receipt.root_set,
+                    ),
+                ));
+            }
             let pool = self.objects()?;
             if pool.open_identity()? != identity {
                 return Err(invalid(
@@ -592,13 +618,31 @@ impl SharedPool {
         let writer_reservation_us = started.elapsed().as_micros().try_into().unwrap_or(u64::MAX);
         let mut roots: Vec<_> = roots.into_iter().collect();
         roots.sort_unstable_by_key(|(kind, id)| (*kind as u8, *id));
+        // Membership and typed roots have already been sorted. Hash after
+        // releasing writer reservations; no path, time, or payload enters this receipt.
+        let mut scope = blake3::Hasher::new();
+        scope.update(b"RAVEL\0SHARED-POOL-OBSERVED-ROOT-SET\0");
+        scope.update(&1u16.to_le_bytes());
+        scope.update(self.id.as_bytes());
+        scope.update(&(members.len() as u64).to_le_bytes());
+        for member in &members {
+            scope.update(member.repository.as_bytes());
+        }
+        scope.update(&(roots.len() as u64).to_le_bytes());
+        for (kind, id) in &roots {
+            scope.update(&[*kind as u8]);
+            scope.update(&id.0);
+        }
+        let root_set = ObjectId(*scope.finalize().as_bytes());
         let receipt = FrozenRootCapture {
             typed_roots: roots.len(),
+            root_set: root_set.to_string(),
             writer_reservation_us,
         };
         Ok(FrozenRoots {
             members,
             roots,
+            root_set,
             receipt,
         })
     }
@@ -868,7 +912,7 @@ mod audit_names {
         let late_id = crate::object::blob_id(&late_body);
         let mut changed = false;
         let advisory = pool
-            .audit_observed(true, true, 1, || {
+            .audit_observed(true, true, 1, None, || {
                 if !changed {
                     // Frozen root reservations ended before these reads.
                     changed = true;

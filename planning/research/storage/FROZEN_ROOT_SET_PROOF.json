@@ -1,0 +1,112 @@
+[
+  {
+    "archived_project_receipt": {
+      "exchange": {
+        "object_bytes": 3676203,
+        "objects": 102,
+        "project": "583cbf33-5e51-4fe8-9417-e26b0172ab0a",
+        "repositories": 2,
+        "snapshot": "1eea712a4165a503a05ab88b0c22d2339fea8698111c3eb5be298d6f954dfa36",
+        "snapshots": 1
+      },
+      "schema": 1
+    },
+    "available_owners_before_archive": 2,
+    "destructive_operations": false,
+    "exact_published_snapshot": "1eea712a4165a503a05ab88b0c22d2339fea8698111c3eb5be298d6f954dfa36",
+    "fixture": "overlap",
+    "matched_materialized_files": 98,
+    "observed_loose_allocated_before_stage": 3039232,
+    "observed_retained_before_stage": 54,
+    "observed_retained_with_stage": 56,
+    "optional_root_receipt": {
+      "after_unstage": "78f5589f4a2d27be3619d3a43493f671dd65bc9d8e629a91e469591d16fc0a48",
+      "before_stage": "78f5589f4a2d27be3619d3a43493f671dd65bc9d8e629a91e469591d16fc0a48",
+      "physical_objects_after_unstage": 56,
+      "physical_objects_before_stage": 54,
+      "stale_receipt_refused": true,
+      "while_staged": "25a80a7478574eae8a2df2d9869eabae966fb09c3b450c28611b78722f36dd1e"
+    },
+    "original_owners_offline": true,
+    "pin": "b2e5797f6ebdac9998c35459681d4671c3276e8465bbc37a7386a55e833a7428",
+    "project_archive": {
+      "allocated_bytes": 2277376,
+      "bytes": 2274344,
+      "sha256": "6ecbc3158ed287a628ccbe4c14670f084c20b76cb5d7e5e405930d88e3f13fe1",
+      "write_ns": 43647632
+    },
+    "repo_only_archives": {
+      "app": {
+        "allocated_bytes": 1224704,
+        "bytes": 1223750,
+        "sha256": "917d761b718a7baf1433a2f8bfb24f20109a4c9d8e144b29296744756e5bffcf",
+        "write_ns": 27498968
+      },
+      "dependency": {
+        "allocated_bytes": 1228800,
+        "bytes": 1225433,
+        "sha256": "50fe318e75e69c10776529a59ab790c7cc437a64c71662b5ffa2a39c5ec303c0",
+        "write_ns": 28639859
+      }
+    },
+    "stage_not_archived": true,
+    "typed_roots_before_stage": 2,
+    "typed_roots_with_stage": 4,
+    "verified_project_repositories": 2
+  },
+  {
+    "archived_project_receipt": {
+      "exchange": {
+        "object_bytes": 3742434,
+        "objects": 102,
+        "project": "e000d645-4827-4fd0-ad70-017389ebb60e",
+        "repositories": 2,
+        "snapshot": "dcd401648d0bcf166fd26ff77e26eac44447555268c311f38fdf628e1aa42da7",
+        "snapshots": 1
+      },
+      "schema": 1
+    },
+    "available_owners_before_archive": 2,
+    "destructive_operations": false,
+    "exact_published_snapshot": "dcd401648d0bcf166fd26ff77e26eac44447555268c311f38fdf628e1aa42da7",
+    "fixture": "disjoint",
+    "matched_materialized_files": 98,
+    "observed_loose_allocated_before_stage": 4001792,
+    "observed_retained_before_stage": 102,
+    "observed_retained_with_stage": 104,
+    "optional_root_receipt": {
+      "after_unstage": "c9ec7ace9204916d11f0d4702dfbd42fb4ae2617223a5c4a88d8becb5596beb5",
+      "before_stage": "c9ec7ace9204916d11f0d4702dfbd42fb4ae2617223a5c4a88d8becb5596beb5",
+      "physical_objects_after_unstage": 104,
+      "physical_objects_before_stage": 102,
+      "stale_receipt_refused": true,
+      "while_staged": "2c376e0f8bc1cc370378ec520266fa7f840faccd75b31272c4b3ca1dca71a2a1"
+    },
+    "original_owners_offline": true,
+    "pin": "b2e5797f6ebdac9998c35459681d4671c3276e8465bbc37a7386a55e833a7428",
+    "project_archive": {
+      "allocated_bytes": 2461696,
+      "bytes": 2457637,
+      "sha256": "297aaa8ca029c18e759efdd83ad37f280d6df4d518878e19f04c3ce40a2cebb6",
+      "write_ns": 53476767
+    },
+    "repo_only_archives": {
+      "app": {
+        "allocated_bytes": 1224704,
+        "bytes": 1223754,
+        "sha256": "cd95af8f2158bece76ad6a733962a9f573ddc830e44a4cad8b5f635b0fdfa573",
+        "write_ns": 30573137
+      },
+      "dependency": {
+        "allocated_bytes": 1245184,
+        "bytes": 1241912,
+        "sha256": "38b1b70aeceba5634d2cee041cc353ae1fb72ca890bd5102e5778a62754c5e30",
+        "write_ns": 35860203
+      }
+    },
+    "stage_not_archived": true,
+    "typed_roots_before_stage": 2,
+    "typed_roots_with_stage": 4,
+    "verified_project_repositories": 2
+  }
+]

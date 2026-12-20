@@ -66,6 +66,8 @@ on:
       - 'tests/live_pack.rs'
       - 'src/shared_pool.rs'
       - 'tests/shared_pool.rs'
+      - 'tests/pool_root_set.rs'
+      - 'src/cli_pool.rs'
       - 'tests/merge_portable.rs'
       - 'src/pipeline/merge.rs'
       - 'src/run_store.rs'

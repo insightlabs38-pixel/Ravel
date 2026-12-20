@@ -126,3 +126,26 @@ pack was never made available through the recipient catalog. This is
 diagnostic coverage, not a latency claim. See the
 [raw rows](../../research/storage/PACKED_UNLISTED_OBSERVATION_EXT4.csv)
 and `python3 scripts/packed-unlisted-observation-holdout.py BASE TRIAL ASSET SCRATCH`.
+
+### Confirm the same captured registered root set
+
+Frozen audits report `frozen_root_capture.root_set`: a deterministic
+identity of the pool UUID, registered repository IDs, and sorted typed
+root union. It omits paths, writer timings, per-member root attribution
+and physical files. The digest is computed after writer reservations
+are released. `--freeze-roots --expect-root-set ID` refuses a different
+new capture before the retained payload walk, including when the two
+root sets have the same count. It also works with `--deep --top-unseen`.
+
+A matching report is not a lease: a writer can publish after capture,
+and a different physical representation or an unreferenced loose
+object can hold the same root set. The option cannot authorize removal
+or infer unchanged physical inventory. Two real Ravel source fixtures
+showed staged roots changing the identity, then restoring it on
+unstage while the extra physical files remained. Both the four-member
+overlap and eight-member spread controls matched ordinary audit
+observations and refused a live SQLite writer without a busy wait.
+[Exact source fixtures](../../research/storage/FROZEN_ROOT_SET_PROOF.json)
+and [four interleaved rounds](../../research/storage/FROZEN_ROOT_SET_4WAY.csv).
+Reproduce with `scripts/published-archive-retention-scope.py` and
+`--check-root-receipt`.
