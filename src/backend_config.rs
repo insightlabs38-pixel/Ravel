@@ -230,6 +230,7 @@ impl RunStore {
         crate::deployment_events::backend_committed(&c, name);
         Ok(result)
     }
+    #[cfg(unix)]
     pub(crate) fn mark_backend(
         &self,
         owner: Uuid,
