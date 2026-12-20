@@ -6,8 +6,8 @@ pub use evidence::{
     SnapshotRunEvidence, SnapshotServiceEvidence,
 };
 pub use release_pins::{
-    RolloutArtifactMatch, RolloutArtifactPage, RolloutArtifactQuery, RolloutPinMatch,
-    RolloutPinPage, RolloutPinQuery,
+    RolloutArtifactMatch, RolloutArtifactPage, RolloutArtifactQuery, RolloutChangeSetMatch,
+    RolloutChangeSetPage, RolloutChangeSetQuery, RolloutPinMatch, RolloutPinPage, RolloutPinQuery,
 };
 mod sets;
 pub use sets::{SnapshotSetResult, SnapshotSetRow};

@@ -110,64 +110,7 @@ impl Project {
         let (set, snapshot) = {
             let mut db = self.connection_read_only()?;
             let tx = db.transaction().map_err(sql_error)?;
-            let set = crate::change_sets::read(&tx, self.info().id, selector)?;
-            let snapshot = if let Some(operation) = set.operation {
-                let intent = read_intent(&tx, operation)?.ok_or_else(|| {
-                    invalid("Change Set evidence has no recorded Snapshot intent")
-                })?;
-                let base = read_snapshot(&tx, set.base)?
-                    .ok_or_else(|| invalid("Change Set evidence has no exact base Snapshot"))?;
-                let wanted_phase = match set.phase {
-                    SetPhase::Prepared => SnapshotPhase::Prepared,
-                    SetPhase::Published => SnapshotPhase::Published,
-                    SetPhase::Aborted => SnapshotPhase::Aborted,
-                    SetPhase::Draft => {
-                        return Err(invalid("draft Change Set has a Snapshot intent"));
-                    }
-                };
-                if intent.phase != wanted_phase
-                    || intent.expected != Some(base.id)
-                    || intent.snapshot.parents != [base.id]
-                    || intent.snapshot.manifest != base.manifest
-                    || intent.snapshot.pins.len() != base.pins.len()
-                {
-                    return Err(invalid("Change Set intent does not match its frozen base"));
-                }
-                let mut changed = set.members.iter().peekable();
-                for (old, new) in base.pins.iter().zip(&intent.snapshot.pins) {
-                    if changed.peek().is_some_and(|m| m.component == old.component) {
-                        let member = changed
-                            .next()
-                            .ok_or_else(|| invalid("missing exact Change Set member"))?;
-                        if new.component != old.component
-                            || new.repository != old.repository
-                            || member.repository != old.repository
-                            || member.old_commit != old.commit
-                            || new.commit != member.proposed_commit
-                        {
-                            return Err(invalid("Change Set intent differs from its exact member"));
-                        }
-                    } else if old != new {
-                        return Err(invalid("Change Set intent changed an unselected component"));
-                    }
-                }
-                if changed.next().is_some() {
-                    return Err(invalid("Change Set intent omits a frozen member"));
-                }
-                if let Some(published) = set.published {
-                    if published != intent.snapshot.id
-                        || read_snapshot(&tx, published)?.as_ref() != Some(&intent.snapshot)
-                    {
-                        return Err(invalid(
-                            "Change Set publication differs from its exact intent",
-                        ));
-                    }
-                }
-                Some(intent.snapshot)
-            } else {
-                None
-            };
-            (set, snapshot)
+            read_change_set_source(&tx, self.info().id, selector)?
         };
         let evidence = snapshot
             .as_ref()
@@ -241,6 +184,70 @@ impl Project {
         report.more_generations = more_generations;
         Ok(report)
     }
+}
+
+pub(super) fn read_change_set_source(
+    tx: &Connection,
+    project: Uuid,
+    selector: &str,
+) -> io::Result<(crate::change_sets::ChangeSet, Option<Snapshot>)> {
+    let set = crate::change_sets::read(tx, project, selector)?;
+    let snapshot = if let Some(operation) = set.operation {
+        let intent = read_intent(tx, operation)?
+            .ok_or_else(|| invalid("Change Set evidence has no recorded Snapshot intent"))?;
+        let base = read_snapshot(tx, set.base)?
+            .ok_or_else(|| invalid("Change Set evidence has no exact base Snapshot"))?;
+        let wanted_phase = match set.phase {
+            SetPhase::Prepared => SnapshotPhase::Prepared,
+            SetPhase::Published => SnapshotPhase::Published,
+            SetPhase::Aborted => SnapshotPhase::Aborted,
+            SetPhase::Draft => {
+                return Err(invalid("draft Change Set has a Snapshot intent"));
+            }
+        };
+        if intent.phase != wanted_phase
+            || intent.expected != Some(base.id)
+            || intent.snapshot.parents != [base.id]
+            || intent.snapshot.manifest != base.manifest
+            || intent.snapshot.pins.len() != base.pins.len()
+        {
+            return Err(invalid("Change Set intent does not match its frozen base"));
+        }
+        let mut changed = set.members.iter().peekable();
+        for (old, new) in base.pins.iter().zip(&intent.snapshot.pins) {
+            if changed.peek().is_some_and(|m| m.component == old.component) {
+                let member = changed
+                    .next()
+                    .ok_or_else(|| invalid("missing exact Change Set member"))?;
+                if new.component != old.component
+                    || new.repository != old.repository
+                    || member.repository != old.repository
+                    || member.old_commit != old.commit
+                    || new.commit != member.proposed_commit
+                {
+                    return Err(invalid("Change Set intent differs from its exact member"));
+                }
+            } else if old != new {
+                return Err(invalid("Change Set intent changed an unselected component"));
+            }
+        }
+        if changed.next().is_some() {
+            return Err(invalid("Change Set intent omits a frozen member"));
+        }
+        if let Some(published) = set.published {
+            if published != intent.snapshot.id
+                || read_snapshot(tx, published)?.as_ref() != Some(&intent.snapshot)
+            {
+                return Err(invalid(
+                    "Change Set publication differs from its exact intent",
+                ));
+            }
+        }
+        Some(intent.snapshot)
+    } else {
+        None
+    };
+    Ok((set, snapshot))
 }
 
 fn check_limit(limit: usize) -> io::Result<()> {

@@ -47,6 +47,18 @@ pub(super) enum RolloutRead {
         #[arg(long, default_value_t = 20)]
         limit: usize,
     },
+    /// Find recorded generations containing every exact pin from a published Change Set.
+    TraceChangeSet {
+        change_set: String,
+        #[arg(long)]
+        retained: bool,
+        #[arg(long)]
+        after: Option<uuid::Uuid>,
+        #[arg(long, default_value_t = 128)]
+        scan: usize,
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
     /// Page through recorded deployment generations that use an exact artifact ID.
     TraceArtifact {
         artifact: ObjectId,
@@ -239,6 +251,58 @@ fn run_read(cli: &crate::Cli, at: &Path, command: &RolloutRead) -> io::Result<()
                     service.name, service.task, service.attempt, service.artifact, service.payload
                 )?;
             }
+        }
+        return Ok(());
+    }
+    if let RolloutRead::TraceChangeSet {
+        change_set,
+        retained,
+        after,
+        scan,
+        limit,
+    } = command
+    {
+        let root = Roots::discover_project(at)?
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no enclosing Ravel Project"))?;
+        let page = Project::open_read_only(&root)?.rollout_change_set_evidence(
+            &ravel::project_history::RolloutChangeSetQuery {
+                change_set,
+                retained: *retained,
+                after: *after,
+                scan: *scan,
+                limit: *limit,
+            },
+        )?;
+        if cli.json {
+            return writeln!(
+                out,
+                "{}",
+                json!({"schema":1,"rollout_change_set_evidence":page})
+            );
+        }
+        writeln!(
+            out,
+            "{} exact-pin matches ({} inspected).",
+            page.matches.len(),
+            page.scanned
+        )?;
+        for row in page.matches {
+            writeln!(
+                out,
+                "{} {}: Snapshot {} / Run {} ({})",
+                row.generation.rollout,
+                row.generation.id,
+                row.snapshot,
+                row.generation.run,
+                if row.exact_publication {
+                    "exact publication"
+                } else {
+                    "same selected pins"
+                },
+            )?;
+        }
+        if let Some(next) = page.next {
+            writeln!(out, "Continue with --after {next}.")?;
         }
         return Ok(());
     }

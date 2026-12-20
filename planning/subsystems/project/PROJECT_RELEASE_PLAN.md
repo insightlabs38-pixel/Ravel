@@ -59,3 +59,10 @@ published rollout generations. A draft has no candidate; a prepared
 candidate can have Runs but cannot inherit release evidence. Separate
 preview ledgers, equal-content Snapshots and later descendants are not
 substitutes. This reads metadata only and does not infer live health.
+
+`ravel project rollout trace-change-set NAME --retained` pages recorded
+generations whose Snapshot carries **every** exact selected repository,
+Commit and Tree pin from that published Change Set. It distinguishes the
+direct publication from another Snapshot containing those same pins.
+This is evidence of pinned inputs, not proof of ancestry, causation or
+live service health; a generation matching only some pins is not a match.

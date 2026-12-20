@@ -2,6 +2,7 @@
 //! Project deployments. Neither the runtime's live endpoints nor the original
 //! repositories are opened to answer this metadata query.
 use crate::{
+    change_sets::SetPhase,
     object::ObjectId,
     project::{METADATA, Project},
     project_release::ReleaseEvidence,
@@ -41,6 +42,35 @@ pub struct RolloutPinPage {
 pub struct RolloutPinMatch {
     pub snapshot: String,
     pub components: Vec<Uuid>,
+    #[serde(flatten)]
+    pub generation: SnapshotGenerationEvidence,
+}
+
+pub struct RolloutChangeSetQuery<'a> {
+    pub change_set: &'a str,
+    pub after: Option<Uuid>,
+    pub scan: usize,
+    pub limit: usize,
+    pub retained: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct RolloutChangeSetPage {
+    pub project: Uuid,
+    pub change_set: Uuid,
+    pub selection: String,
+    pub publication: String,
+    pub retained: bool,
+    pub runtime_present: bool,
+    pub scanned: usize,
+    pub next: Option<Uuid>,
+    pub matches: Vec<RolloutChangeSetMatch>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct RolloutChangeSetMatch {
+    pub snapshot: String,
+    pub exact_publication: bool,
     #[serde(flatten)]
     pub generation: SnapshotGenerationEvidence,
 }
@@ -194,6 +224,80 @@ impl Project {
             project: owner,
             repository: query.repository,
             commit: query.commit.to_string(),
+            retained: query.retained,
+            runtime_present: page.runtime_present,
+            scanned: page.scanned,
+            next: page.next,
+            matches: page.matches,
+        })
+    }
+
+    /// Evidence of coincident exact selected pins, not a claim that the
+    /// Change Set caused a rollout or that another Snapshot is its descendant.
+    pub fn rollout_change_set_evidence(
+        &self,
+        query: &RolloutChangeSetQuery<'_>,
+    ) -> io::Result<RolloutChangeSetPage> {
+        let owner = self.info().id;
+        let mut native = self.connection_read_only()?;
+        let snapshots = native.transaction().map_err(sql_error)?;
+        let (set, publication) =
+            super::evidence::read_change_set_source(&snapshots, owner, query.change_set)?;
+        let publication = publication
+            .filter(|_| set.phase == SetPhase::Published)
+            .ok_or_else(|| invalid("rollout Change Set trace requires a published set"))?;
+        let mut exact = Vec::with_capacity(set.members.len());
+        for member in &set.members {
+            let i = publication
+                .pins
+                .binary_search_by_key(&member.component, |pin| pin.component)
+                .map_err(|_| invalid("published Change Set member has no verified pin"))?;
+            exact.push(publication.pins[i]);
+        }
+        let bounds = PageBounds {
+            after: query.after,
+            scan: query.scan,
+            limit: query.limit,
+            retained: query.retained,
+        };
+        let mut resolved = BTreeMap::<ObjectId, (ObjectId, bool)>::new();
+        let page = walk(self, bounds, |row| {
+            let id = row.snapshot_id()?;
+            if !resolved.contains_key(&id) && resolved.len() == 64 {
+                resolved.clear();
+            }
+            let (content, matched) = match resolved.entry(id) {
+                std::collections::btree_map::Entry::Occupied(prior) => *prior.get(),
+                std::collections::btree_map::Entry::Vacant(place) => {
+                    let snapshot = read_snapshot(&snapshots, id)?.ok_or_else(|| {
+                        invalid("recorded generation Snapshot is not available locally")
+                    })?;
+                    if snapshot.project != owner {
+                        return Err(invalid(
+                            "recorded generation Snapshot belongs to another Project",
+                        ));
+                    }
+                    let matched = exact.iter().all(|want| {
+                        snapshot
+                            .pins
+                            .binary_search_by_key(&want.component, |pin| pin.component)
+                            .is_ok_and(|index| &snapshot.pins[index] == want)
+                    });
+                    *place.insert((snapshot.content, matched))
+                }
+            };
+            row.project_content(content)?;
+            Ok(matched.then(|| RolloutChangeSetMatch {
+                snapshot: row.evidence.snapshot.clone(),
+                exact_publication: id == publication.id,
+                generation: row.project(None),
+            }))
+        })?;
+        Ok(RolloutChangeSetPage {
+            project: owner,
+            change_set: set.id,
+            selection: set.selection.to_string(),
+            publication: publication.id.to_string(),
             retained: query.retained,
             runtime_present: page.runtime_present,
             scanned: page.scanned,

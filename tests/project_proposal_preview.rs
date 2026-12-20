@@ -477,6 +477,112 @@ fn preview_fixture(image: Option<String>) {
             report["snapshot"]["generations"][0]["recorded_serving"],
             false
         );
+        let promote = |prior_generation, prior_snapshot, overrides| {
+            let pending = project
+                .prepare_snapshot(&main, Some(prior_snapshot), &overrides)
+                .unwrap();
+            let plan = project
+                .proposal_pipeline_plan(pending.operation, "app", &pipeline_path)
+                .unwrap();
+            let materialize = |into: &std::path::Path| {
+                project
+                    .materialize_proposal(pending.operation, into)
+                    .map(|_| ())
+            };
+            let run = if image.is_some() {
+                store.run_local_docker(&plan, materialize)
+            } else {
+                store.run_trusted_host(&plan, materialize)
+            }
+            .unwrap();
+            project.attest_snapshot(pending.operation, run.id).unwrap();
+            let next = project.resume_snapshot(pending.operation).unwrap();
+            let rollout = project
+                .rollout_promote(
+                    "site",
+                    Some(prior_generation),
+                    &ravel::snapshots::SnapshotSelector::Id(next.id),
+                    run.id,
+                    &spec,
+                )
+                .unwrap();
+            (next, rollout)
+        };
+        let (same, carried) = promote(generation.id, proposal.snapshot.id, BTreeMap::new());
+        assert_ne!(same.id, proposal.snapshot.id);
+        let manifest = project.manifest().unwrap();
+        let app = manifest
+            .manifest
+            .components
+            .iter()
+            .find(|c| c.name == "app")
+            .unwrap();
+        let initial = project
+            .resolve_snapshot(&ravel::snapshots::SnapshotSelector::Id(published))
+            .unwrap();
+        let original_app = initial
+            .pins
+            .iter()
+            .find(|pin| pin.component == app.id)
+            .unwrap();
+        let (_, unrelated) = promote(
+            carried.id,
+            same.id,
+            BTreeMap::from([("app".to_owned(), Revision::Commit(original_app.commit))]),
+        );
+        assert_ne!(unrelated.id, generation.id);
+        let mut query = ravel::project_history::RolloutChangeSetQuery {
+            change_set: "review",
+            after: None,
+            scan: 1,
+            limit: 1,
+            retained: false,
+        };
+        let page = project.rollout_change_set_evidence(&query).unwrap();
+        assert_eq!(page.scanned, 1);
+        assert!(page.matches.is_empty());
+        query.retained = true;
+        let mut matched = BTreeMap::new();
+        loop {
+            let page = project.rollout_change_set_evidence(&query).unwrap();
+            assert!(page.scanned <= 1);
+            for row in page.matches {
+                assert!(
+                    matched
+                        .insert(row.generation.id, row.exact_publication)
+                        .is_none()
+                );
+            }
+            let Some(next) = page.next else {
+                break;
+            };
+            query.after = Some(next);
+        }
+        assert_eq!(
+            matched,
+            BTreeMap::from([(generation.id, true), (carried.id, false)])
+        );
+        let cli = Command::new(env!("CARGO_BIN_EXE_ravel"))
+            .args(["--json", "--at"])
+            .arg(&root)
+            .args([
+                "project",
+                "rollout",
+                "trace-change-set",
+                "review",
+                "--retained",
+            ])
+            .output()
+            .unwrap();
+        assert!(cli.status.success(), "{cli:?}");
+        let page: serde_json::Value = serde_json::from_slice(&cli.stdout).unwrap();
+        assert_eq!(
+            page["rollout_change_set_evidence"]["matches"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
     }
 }
 fn identity() -> Identity {
