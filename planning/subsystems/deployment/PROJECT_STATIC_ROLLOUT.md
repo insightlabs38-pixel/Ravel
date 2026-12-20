@@ -326,3 +326,33 @@ the codec and its outputs matched after both repositories went offline.
 The environment-sensitive service differed only in the content of
 `index.html`; its mode was unchanged. Both builds were fresh,
 non-authoritative Runs and could not promote a release.
+
+### Conditional byte ranges for static assets
+
+Pure static previews, static deployments and archived static previews
+serve one HTTP byte range per GET over the currently verified asset.
+Open-ended and suffix ranges are supported. A 206 identifies the
+interval and complete length; a valid unsatisfiable request gets an
+empty 416 and the complete length. HEAD describes the whole asset.
+Unknown units, multipart and ambiguous repeated ranges fall back to a
+normal whole response.
+
+The strong ETag binds the verified body. A matching strong `If-Range`
+resumes the same representation; a different or weak validator falls
+back to the full current body. `If-None-Match` can avoid a redundant
+read, and `If-Match` can require the expected representation.
+The disk spool seeks and streams only the selected bytes. These headers
+do not change admission of loopback host, port, headers or origin path
+and do not alter archive/rollout trust. Backend-backed routes retain
+their existing protocol.
+
+The [HTTP semantics specification](https://www.rfc-editor.org/rfc/rfc9110.html#section-14)
+defines these ranges. Reproduce exact full and conditional partial
+replies against an actual immutable binary with
+`python3 scripts/spooled-preview-holdout.py RAVEL REAL_BINARY`.
+
+The large-asset run served a real 76,886,112-byte binary from a checked
+two-route spool. Two partial responses delivered exactly 12,288 bytes;
+a stale validator fell back to the exact full binary, HEAD stayed
+bodyless, and 304/416 returned no payload. The body-bank archive test
+also checks conditional partial reads with the original source offline.

@@ -14,6 +14,7 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
+mod range;
 mod spool;
 pub use spool::SpooledStaticSite;
 
@@ -23,7 +24,18 @@ const SHARE_STATIC_BODY: u64 = 64 << 10;
 
 pub struct StaticSite {
     pub artifact: ObjectId,
-    files: BTreeMap<String, StaticBody>,
+    files: BTreeMap<String, StaticAsset>,
+}
+
+struct StaticAsset {
+    id: ObjectId,
+    storage: StaticBody,
+}
+
+impl StaticAsset {
+    fn bytes(&self) -> &[u8] {
+        self.storage.bytes()
+    }
 }
 
 enum StaticBody {
@@ -102,6 +114,7 @@ impl StaticSite {
         self.files.contains_key("index.html")
     }
 
+    #[cfg(any(test, all(feature = "backend", unix)))]
     pub(crate) fn response_body(&self, url: &str) -> Option<(&[u8], &'static str)> {
         let path = request_path(url)?;
         self.files
@@ -125,13 +138,32 @@ impl StaticSite {
 
     pub(crate) fn respond(&self, stream: &mut TcpStream) -> io::Result<()> {
         let mut raw = [0; MAX_REQUEST];
-        let Some((url, head)) = read_request(stream, &mut raw)? else {
+        let Some(request) = read_request(stream, &mut raw)? else {
             return Ok(());
         };
-        match self.response_body(url) {
-            Some((bytes, content_type)) => reply(stream, 200, "OK", content_type, bytes, head),
-            None => reply(stream, 404, "Not Found", "text/plain", b"not found\n", head),
+        let Some((asset, content)) = request_path(request.url)
+            .and_then(|path| self.files.get(&path).map(|body| (body, mime(&path))))
+        else {
+            return reply(
+                stream,
+                404,
+                "Not Found",
+                "text/plain",
+                b"not found\n",
+                request.head,
+            );
+        };
+        let bytes = asset.bytes();
+        if let Some((start, length)) =
+            request
+                .entity
+                .respond(stream, request.head, content, bytes.len() as u64, asset.id)?
+        {
+            let start = start as usize;
+            let end = start + length as usize;
+            stream.write_all(&bytes[start..end])?;
         }
+        stream.flush()
     }
 }
 
@@ -160,10 +192,16 @@ fn serve_connections(
     Ok(())
 }
 
+struct ReadRequest<'a> {
+    url: &'a str,
+    head: bool,
+    entity: range::EntityHeaders<'a>,
+}
+
 fn read_request<'a>(
     stream: &mut TcpStream,
     raw: &'a mut [u8; MAX_REQUEST],
-) -> io::Result<Option<(&'a str, bool)>> {
+) -> io::Result<Option<ReadRequest<'a>>> {
     stream.set_write_timeout(Some(Duration::from_secs(2)))?;
     let deadline = Instant::now() + Duration::from_secs(2);
     let (len, total) = match read_header(raw, |chunk| {
@@ -189,7 +227,7 @@ fn read_request<'a>(
         }
     };
     let parsed = parse_read_headers(&raw[..len], stream.local_addr()?.port());
-    let Some((method, url)) = parsed.filter(|_| len == total) else {
+    let Some((method, url, entity)) = parsed.filter(|_| len == total) else {
         reply(
             stream,
             400,
@@ -212,7 +250,7 @@ fn read_request<'a>(
         )?;
         return Ok(None);
     }
-    Ok(Some((url, head)))
+    Ok(Some(ReadRequest { url, head, entity }))
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -222,7 +260,7 @@ enum Header {
     Limit,
 }
 
-fn parse_read_headers(raw: &[u8], port: u16) -> Option<(&str, &str)> {
+fn parse_read_headers(raw: &[u8], port: u16) -> Option<(&str, &str, range::EntityHeaders<'_>)> {
     let raw = raw.strip_suffix(b"\r\n\r\n")?;
     let mut lines = raw.split(|&byte| byte == b'\n').peekable();
     let first = lines.next()?;
@@ -244,6 +282,7 @@ fn parse_read_headers(raw: &[u8], port: u16) -> Option<(&str, &str)> {
         return None;
     }
     let mut headers = LocalHeaders::default();
+    let mut entity = range::EntityHeaders::default();
     while let Some(line) = lines.next() {
         let line = if lines.peek().is_some() {
             line.strip_suffix(b"\r")?
@@ -255,9 +294,10 @@ fn parse_read_headers(raw: &[u8], port: u16) -> Option<(&str, &str)> {
         if !headers.observe(name, &line[colon + 1..], port) {
             return None;
         }
+        entity.observe(name, &line[colon + 1..]);
     }
 
-    headers.finish().then_some((method, url))
+    headers.finish().then_some((method, url, entity))
 }
 
 fn read_header(
@@ -371,7 +411,7 @@ fn mount_files(
     pool: &LoosePool,
     artifact: &Artifact,
     mount: &str,
-    files: &mut BTreeMap<String, StaticBody>,
+    files: &mut BTreeMap<String, StaticAsset>,
     mut verified: Option<&mut BTreeMap<ObjectId, Arc<Vec<u8>>>>,
 ) -> io::Result<()> {
     for entry in &artifact.entries {
@@ -388,14 +428,14 @@ fn load_body(
     blob: &str,
     size: u64,
     verified: Option<&mut BTreeMap<ObjectId, Arc<Vec<u8>>>>,
-) -> io::Result<StaticBody> {
+) -> io::Result<StaticAsset> {
     let digest = blob.parse().map_err(io::Error::other)?;
     let read_body = || {
         let mut bytes = Vec::with_capacity(size as usize);
         pool.copy_blob_sized(digest, size, &mut bytes)?;
         Ok::<_, io::Error>(bytes)
     };
-    Ok(match verified.filter(|_| size >= SHARE_STATIC_BODY) {
+    let storage = match verified.filter(|_| size >= SHARE_STATIC_BODY) {
         // Retain only exact verified bytes within one composition. The
         // manifest's logical byte charge and each declared length remain
         // independent even when two routes use the same physical bytes.
@@ -414,6 +454,10 @@ fn load_body(
             }
         },
         None => StaticBody::Inline(read_body()?),
+    };
+    Ok(StaticAsset {
+        id: digest,
+        storage,
     })
 }
 
@@ -480,6 +524,9 @@ fn mime(path: &str) -> &'static str {
         Some("png") => "image/png",
         Some("jpg" | "jpeg") => "image/jpeg",
         Some("webp") => "image/webp",
+        Some("mp4") => "video/mp4",
+        Some("webm") => "video/webm",
+        Some("wav") => "audio/wav",
         Some("woff2") => "font/woff2",
         Some("txt") => "text/plain; charset=utf-8",
         _ => "application/octet-stream",
@@ -853,7 +900,7 @@ mod limits {
                 let mut counted = std::collections::BTreeSet::new();
                 site.files
                     .values()
-                    .map(StaticBody::bytes)
+                    .map(StaticAsset::bytes)
                     .filter(|bytes| counted.insert(bytes.as_ptr()))
                     .map(<[u8]>::len)
                     .sum::<usize>()
@@ -908,7 +955,10 @@ mod limits {
             artifact: ObjectId([0; 32]),
             files: BTreeMap::from([(
                 "index.html".into(),
-                StaticBody::Inline(b"exact page".to_vec()),
+                StaticAsset {
+                    id: crate::object::blob_id(b"exact page"),
+                    storage: StaticBody::Inline(b"exact page".to_vec()),
+                },
             )]),
         };
         let server = tiny_http::Server::http("127.0.0.1:0").unwrap();

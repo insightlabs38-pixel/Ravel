@@ -5,7 +5,7 @@ use std::{
     io::{Seek, SeekFrom},
 };
 
-type SpoolPaths = BTreeMap<String, (u64, u64)>;
+type SpoolPaths = BTreeMap<String, (u64, u64, ObjectId)>;
 
 pub struct SpooledStaticSite {
     file: File,
@@ -183,7 +183,7 @@ impl SpooledStaticSite {
                     part
                 }
             };
-            if files.insert(path, part).is_some() {
+            if files.insert(path, (part.0, part.1, id)).is_some() {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "duplicate spooled preview path",
@@ -214,25 +214,39 @@ impl SpooledStaticSite {
 
     pub(crate) fn respond(&mut self, stream: &mut TcpStream) -> io::Result<()> {
         let mut header = [0; MAX_REQUEST];
-        let Some((url, head)) = read_request(stream, &mut header)? else {
+        let Some(request) = read_request(stream, &mut header)? else {
             return Ok(());
         };
-        let Some((offset, length, content)) = self.asset_path(url).and_then(|path| {
-            self.files
-                .get(&path)
-                .map(|&(offset, length)| (offset, length, mime(&path)))
-        }) else {
-            return reply(stream, 404, "Not Found", "text/plain", b"not found\n", head);
+        let Some(((offset, length, id), content)) = self
+            .asset_path(request.url)
+            .and_then(|path| self.files.get(&path).map(|&part| (part, mime(&path))))
+        else {
+            return reply(
+                stream,
+                404,
+                "Not Found",
+                "text/plain",
+                b"not found\n",
+                request.head,
+            );
         };
-        if !head {
-            self.file.seek(SeekFrom::Start(offset))?;
-        }
-        reply_header(stream, 200, "OK", content, length)?;
-        if !head && io::copy(&mut (&mut self.file).take(length), stream)? != length {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "verified preview spool ended early",
-            ));
+        if let Some((start, bytes)) =
+            request
+                .entity
+                .respond(stream, request.head, content, length, id)?
+        {
+            let offset = offset
+                .checked_add(start)
+                .ok_or_else(|| io::Error::other("preview range offset overflow"))?;
+            if bytes != 0 {
+                self.file.seek(SeekFrom::Start(offset))?;
+                if io::copy(&mut (&mut self.file).take(bytes), stream)? != bytes {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "verified preview spool ended early",
+                    ));
+                }
+            }
         }
         stream.flush()
     }

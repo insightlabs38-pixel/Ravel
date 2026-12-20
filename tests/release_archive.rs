@@ -1190,28 +1190,42 @@ fn verify_historical_preview(archive: &std::path::Path, exact: ObjectId) {
     assert!(preview.proof.distinct_spool_bytes < preview.proof.logical_bytes);
     let listener = ravel::preview::StaticSite::listen(([127, 0, 0, 1], 0).into()).unwrap();
     let address = listener.local_addr().unwrap();
-    let server = std::thread::spawn(move || preview.serve(listener, Some(2)));
-    let request = |path: &str| {
+    let server = std::thread::spawn(move || preview.serve(listener, Some(3)));
+    let request = |path: &str, headers: &str| {
         let mut socket = TcpStream::connect(address).unwrap();
         socket
             .set_read_timeout(Some(Duration::from_secs(3)))
             .unwrap();
         write!(
             socket,
-            "GET {path} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n"
+            "GET {path} HTTP/1.1\r\nHost: {address}\r\n{headers}Connection: close\r\n\r\n"
         )
         .unwrap();
         let mut reply = String::new();
         socket.read_to_string(&mut reply).unwrap();
         reply
     };
-    let selected = request("/main/index.html");
-    let excluded = request("/mirror/index.html");
+    let selected = request("/main/index.html", "");
+    let etag = selected
+        .lines()
+        .find_map(|line| line.strip_prefix("ETag: "))
+        .unwrap();
+    let ranged = request(
+        "/main/index.html",
+        &format!("Range: bytes=4-10\r\nIf-Range: {etag}\r\n"),
+    );
+    let excluded = request("/mirror/index.html", "Range: bytes=4-10\r\n");
     server.join().unwrap().unwrap();
     assert!(
         selected.starts_with("HTTP/1.1 200") && selected.ends_with("old app\nold lib\n"),
         "{selected}"
     );
+    assert!(ranged.starts_with("HTTP/1.1 206"), "{ranged}");
+    assert!(
+        ranged.contains("Content-Range: bytes 4-10/16\r\n"),
+        "{ranged}"
+    );
+    assert!(ranged.ends_with("app\nold"), "{ranged}");
     assert!(excluded.starts_with("HTTP/1.1 404"), "{excluded}");
 }
 

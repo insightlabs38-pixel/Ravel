@@ -40,7 +40,7 @@ outputs=['left.bin','right.bin']
     run("pipeline", "preview", artifact, "--requests", "0", okay=False)
     run("pipeline", "preview", artifact, "--spool-budget", str(2*size-1), "--requests", "0", okay=False)
     worker = subprocess.Popen([*base, "pipeline", "preview", artifact, "--spool-budget", str(2*size),
-                               "--requests", "2"], stdout=subprocess.PIPE, text=True)
+                               "--requests", "7"], stdout=subprocess.PIPE, text=True)
     try:
         assert worker.stdout is not None
         address = json.loads(worker.stdout.readline())["url"]
@@ -55,6 +55,41 @@ outputs=['left.bin','right.bin']
         with urllib.request.urlopen(request, timeout=10) as response:
             assert response.headers["Content-Length"] == str(size)
             assert not response.read()
+            tag = response.headers["ETag"]
+            assert response.headers["Accept-Ranges"] == "bytes"
+        start = size // 2 + 39
+        requested = 8192
+        with payload.open("rb") as asset:
+            asset.seek(start)
+            exact = asset.read(requested)
+            asset.seek(size-4096)
+            suffix = asset.read(4096)
+        for selector, content, value in ((f"bytes={start}-{start+requested-1}", exact,
+                                          f"bytes {start}-{start+requested-1}/{size}"),
+                                         ("bytes=-4096", suffix, f"bytes {size-4096}-{size-1}/{size}")):
+            request = urllib.request.Request(address + "/right.bin",
+                                              headers={"Range": selector, "If-Range": tag})
+            with urllib.request.urlopen(request, timeout=10) as response:
+                assert response.status == 206
+                assert response.headers["ETag"] == tag
+                assert response.headers["Content-Range"] == value
+                assert response.read() == content
+        for extra, code in (({"If-None-Match": "W/" + tag, "Range": "bytes=0-9"}, 304),
+                            ({"Range": f"bytes={size}-"}, 416)):
+            try:
+                urllib.request.urlopen(urllib.request.Request(address + "/right.bin", headers=extra),
+                                       timeout=10)
+            except urllib.error.HTTPError as response:
+                assert response.code == code and not response.read()
+                if code == 416:
+                    assert response.headers["Content-Range"] == f"bytes */{size}"
+            else:
+                raise AssertionError(f"expected HTTP {code}")
+        request = urllib.request.Request(address + "/left.bin",
+                                          headers={"Range":"bytes=0-9", "If-Range": '"old-version"'})
+        with urllib.request.urlopen(request, timeout=10) as response:
+            assert response.status == 200
+            assert hashlib.file_digest(response, "sha256").hexdigest() == expected
         with urllib.request.urlopen(address + "/left.bin", timeout=10) as response:
             assert response.headers["Content-Length"] == str(size)
             assert hashlib.file_digest(response, "sha256").hexdigest() == expected
@@ -65,5 +100,6 @@ outputs=['left.bin','right.bin']
             worker.wait()
     print(json.dumps({"artifact":artifact,"logical_bytes":2*size,"asset_bytes":size,
                       "exact_sample_sha256":expected,"resident_bytes_at_listener_ready":observed_rss,
+                      "conditional_ranges_verified":True,"range_response_bytes":requested+4096,
                       "under_budget_refused":True,
                       "unbudgeted_refused":True},sort_keys=True))
