@@ -193,6 +193,11 @@ impl SpooledStaticSite {
         Ok((files, offset))
     }
 
+    #[cfg(any(unix, all(windows, feature = "windows-host")))]
+    pub(crate) fn has_index(&self) -> bool {
+        self.files.contains_key("index.html")
+    }
+
     fn asset_path(&self, url: &str) -> Option<String> {
         if self.mounted {
             let route = url.split('?').next()?;

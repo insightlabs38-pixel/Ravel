@@ -825,7 +825,10 @@ impl UnlistedNamedPacks {
             .allocated_bytes
             .zip(allocated)
             .and_then(|(a, b)| a.checked_add(b));
+        #[cfg(unix)]
         let size = allocated.unwrap_or(meta.len());
+        #[cfg(not(unix))]
+        let size = meta.len();
         if self.largest.as_ref().is_none_or(|current| {
             size > current.size_for_rank()
                 || (size == current.size_for_rank() && name < current.name.as_str())

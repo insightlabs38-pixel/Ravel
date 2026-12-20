@@ -169,7 +169,12 @@ for that session; neither dirty worktrees nor later ref changes supply
 inputs. A failed Run opens no site.
 
 The preview never provides protected CI evidence or moves/project-publishes
-a ref. Its Runtime is disposable on normal exit; use `--evidence NEW_DIR`
+a ref. This also works with the `windows-host` feature for explicitly
+trusted native serial tasks; Windows does not gain Docker or isolation.
+On supported hosts add `--spool-budget BYTES` to verify and serve from a
+private file instead of retaining asset bodies in memory. Use
+`--output-budget BYTES` separately for task artifact capture.
+Its Runtime is disposable on normal exit; use `--evidence NEW_DIR`
 for an independent retained preview ledger or `--requests N` for a finite
 rehearsal. Abrupt process exits can leave private scratch. Leave public or
 protected promotion to the separate exact fresh validation workflow.

@@ -1,4 +1,4 @@
-#![cfg(unix)]
+#![cfg(any(unix, all(windows, feature = "windows-host")))]
 use ravel::{
     change_sets::ChangeSelection,
     changes::RevisionCapture,
@@ -40,6 +40,33 @@ fn preview_fixture(image: Option<String>) {
     let main = "main".parse().unwrap();
     let pipeline_path: ravel::path::RepoPath = "pipeline.toml".parse().unwrap();
     let mut sources = Vec::new();
+    #[cfg(windows)]
+    let task = {
+        let exe = d.path().join("preview native task.exe");
+        let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/windows-pipeline-task.rs");
+        let built = Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))
+            .args([
+                "--edition",
+                "2024",
+                "--crate-name",
+                "ravel_preview_native_task",
+            ])
+            .arg(source)
+            .arg("-o")
+            .arg(&exe)
+            .output()
+            .unwrap();
+        assert!(
+            built.status.success(),
+            "{}",
+            String::from_utf8_lossy(&built.stderr)
+        );
+        let program = toml::Value::String(exe.to_str().unwrap().to_owned());
+        format!("argv=[{program},'preview']")
+    };
+    #[cfg(unix)]
+    let task = "argv=['/bin/sh','-c','cat app/text lib/text > index.html']";
     for name in ["app", "lib"] {
         let path = d.path().join(name);
         fs::create_dir(&path).unwrap();
@@ -47,14 +74,8 @@ fn preview_fixture(image: Option<String>) {
         fs::write(path.join("text"), format!("base {name}\n")).unwrap();
         let mut paths = vec!["text".parse().unwrap()];
         if name == "app" {
-            let mut pipeline = String::from(
-                r#"schema=1
-name='preview'
-[[tasks]]
-name='compose'
-argv=['/bin/sh','-c','cat app/text lib/text > index.html']
-outputs=['index.html']
-"#,
+            let mut pipeline = format!(
+                "schema=1\nname='preview'\n[[tasks]]\nname='compose'\n{task}\noutputs=['index.html']\n"
             );
             if let Some(image) = &image {
                 pipeline.push_str(&format!("image='{image}'\n"));
@@ -84,32 +105,44 @@ outputs=['index.html']
         .pipeline_plan(&Revision::Current, &pipeline_path)
         .unwrap()
         .pipeline;
-    let saved = project.manifest().unwrap();
-    let mut model = saved.manifest;
-    model.required_pipeline = Some(pipeline.to_string());
-    project.apply_manifest(saved.id, model).unwrap();
+    let protect = || {
+        let saved = project.manifest().unwrap();
+        let mut model = saved.manifest;
+        model.required_pipeline = Some(pipeline.to_string());
+        project.apply_manifest(saved.id, model).unwrap();
+    };
+    #[cfg(unix)]
+    protect();
     let initial = project
         .prepare_snapshot(&main, None, &BTreeMap::new())
         .unwrap();
-    let plan = project
-        .proposal_pipeline_plan(initial.operation, "app", &pipeline_path)
-        .unwrap();
+    #[cfg(unix)]
     let store = RunStore::open(&root.join(".ravel-project"), true).unwrap();
-    let materialize = |into: &std::path::Path| {
-        project
-            .materialize_proposal(initial.operation, into)
-            .map(|_| ())
-    };
-    let receipt = if image.is_some() {
-        store.run_local_docker(&plan, materialize)
-    } else {
-        store.run_trusted_host(&plan, materialize)
-    }
-    .unwrap();
-    project
-        .attest_snapshot(initial.operation, receipt.id)
+    #[cfg(unix)]
+    {
+        let plan = project
+            .proposal_pipeline_plan(initial.operation, "app", &pipeline_path)
+            .unwrap();
+        let materialize = |into: &std::path::Path| {
+            project
+                .materialize_proposal(initial.operation, into)
+                .map(|_| ())
+        };
+        let receipt = if image.is_some() {
+            store.run_local_docker(&plan, materialize)
+        } else {
+            store.run_trusted_host(&plan, materialize)
+        }
         .unwrap();
+        project
+            .attest_snapshot(initial.operation, receipt.id)
+            .unwrap();
+    }
     let published = project.resume_snapshot(initial.operation).unwrap().id;
+    // Windows runs in this test are always non-authoritative. Establish the
+    // base without protection and then enable it before preparing the edit.
+    #[cfg(windows)]
+    protect();
 
     let mut selected = BTreeMap::new();
     for (name, dir, repo, base) in &sources {
@@ -148,7 +181,7 @@ outputs=['index.html']
         .unwrap();
     let proposal = project.prepare_change_set("review", &main).unwrap();
     let ledger = d.path().join("preview-evidence");
-    let command = || {
+    let command = |budget: &str| {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_ravel"));
         cmd.args(["--json", "--at"]).arg(&root).args([
             "project",
@@ -167,11 +200,15 @@ outputs=['index.html']
             },
             "--requests",
             "1",
+            "--output-budget",
+            "256",
+            "--spool-budget",
+            budget,
         ]);
         cmd
     };
     assert!(
-        !command()
+        !command("256")
             .arg("--evidence")
             .arg(root.join("unapproved"))
             .output()
@@ -180,6 +217,13 @@ outputs=['index.html']
             .success()
     );
     assert!(!root.join("unapproved").exists());
+    let too_small = command("1").output().unwrap();
+    assert!(!too_small.status.success());
+    assert!(
+        too_small.stdout.is_empty(),
+        "must not announce an unverified site"
+    );
+    assert!(String::from_utf8_lossy(&too_small.stderr).contains("preview byte budget"));
     struct Guard(Child);
     impl Drop for Guard {
         fn drop(&mut self) {
@@ -188,7 +232,7 @@ outputs=['index.html']
         }
     }
     let mut child = Guard(
-        command()
+        command("256")
             .arg("--evidence")
             .arg(&ledger)
             .stdout(Stdio::piped())
@@ -263,50 +307,57 @@ outputs=['index.html']
             format!("uncommitted {name}\n")
         );
     }
-    assert_eq!(store.recent(10).unwrap().len(), 1);
-
-    // Only a real fresh full Run enters the Project Runtime. Its artifact
-    // traces exactly through the planned and then published Change Set.
-    let plan = project
-        .proposal_pipeline_plan(proposal.operation, "app", &pipeline_path)
-        .unwrap();
-    let materialize = |into: &std::path::Path| {
-        project
-            .materialize_proposal(proposal.operation, into)
-            .map(|_| ())
-    };
-    let validated = if image.is_some() {
-        store.run_local_docker(&plan, materialize)
-    } else {
-        store.run_trusted_host(&plan, materialize)
+    #[cfg(windows)]
+    if let Ok(runtime) = RunStore::open_read_only(&root.join(".ravel-project")) {
+        assert!(runtime.recent(10).unwrap().is_empty());
     }
-    .unwrap();
-    let artifact = store
-        .run_artifacts(validated.id)
-        .unwrap()
-        .remove(0)
-        .1
-        .id
-        .parse()
+    #[cfg(unix)]
+    {
+        assert_eq!(store.recent(10).unwrap().len(), 1);
+
+        // Only a real fresh full Run enters the Project Runtime. Its artifact
+        // traces exactly through the planned and then published Change Set.
+        let plan = project
+            .proposal_pipeline_plan(proposal.operation, "app", &pipeline_path)
+            .unwrap();
+        let materialize = |into: &std::path::Path| {
+            project
+                .materialize_proposal(proposal.operation, into)
+                .map(|_| ())
+        };
+        let validated = if image.is_some() {
+            store.run_local_docker(&plan, materialize)
+        } else {
+            store.run_trusted_host(&plan, materialize)
+        }
         .unwrap();
-    let before = project.artifact_lineage(artifact, 20, false).unwrap();
-    assert!(!before.sources[0].recorded_snapshot);
-    assert_eq!(
-        before.sources[0].change_sets[0].phase,
-        ravel::change_sets::SetPhase::Prepared
-    );
-    assert_eq!(before.sources[0].change_sets[0].members.len(), 2);
-    project
-        .attest_snapshot(proposal.operation, validated.id)
-        .unwrap();
-    project.resume_snapshot(proposal.operation).unwrap();
-    let after = project.artifact_lineage(artifact, 20, false).unwrap();
-    assert!(after.sources[0].recorded_snapshot);
-    assert_eq!(
-        after.sources[0].change_sets[0].phase,
-        ravel::change_sets::SetPhase::Published
-    );
-    assert_eq!(after.runs[0].run, validated.id);
+        let artifact = store
+            .run_artifacts(validated.id)
+            .unwrap()
+            .remove(0)
+            .1
+            .id
+            .parse()
+            .unwrap();
+        let before = project.artifact_lineage(artifact, 20, false).unwrap();
+        assert!(!before.sources[0].recorded_snapshot);
+        assert_eq!(
+            before.sources[0].change_sets[0].phase,
+            ravel::change_sets::SetPhase::Prepared
+        );
+        assert_eq!(before.sources[0].change_sets[0].members.len(), 2);
+        project
+            .attest_snapshot(proposal.operation, validated.id)
+            .unwrap();
+        project.resume_snapshot(proposal.operation).unwrap();
+        let after = project.artifact_lineage(artifact, 20, false).unwrap();
+        assert!(after.sources[0].recorded_snapshot);
+        assert_eq!(
+            after.sources[0].change_sets[0].phase,
+            ravel::change_sets::SetPhase::Published
+        );
+        assert_eq!(after.runs[0].run, validated.id);
+    }
 }
 fn identity() -> Identity {
     Identity {

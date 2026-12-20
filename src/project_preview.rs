@@ -2,7 +2,7 @@
 use crate::{
     object::ObjectId,
     path::RepoPath,
-    preview::StaticSite,
+    preview::{SpooledStaticSite, StaticSite},
     project::{Project, bindings},
     run_store::RunStore,
     snapshots::{SnapshotPhase, bound_repository},
@@ -24,6 +24,8 @@ pub struct ProposalPreview<'a> {
     pub port: u16,
     pub requests: Option<usize>,
     pub evidence: Option<&'a Path>,
+    pub output_budget: Option<u64>,
+    pub spool_budget: Option<u64>,
 }
 
 #[derive(Debug, Serialize)]
@@ -58,6 +60,12 @@ impl Project {
                     "preview requires one exact prepared Project proposal",
                 )
             })?;
+        #[cfg(windows)]
+        if spec.docker {
+            return Err(invalid(
+                "Windows proposal preview supports only trusted native tasks",
+            ));
+        }
         let base = proposal.expected;
         let plan = self.pipeline_from_snapshot(&proposal.snapshot, spec.component, spec.path)?;
         if plan.definition.uses_oci() != spec.docker
@@ -87,7 +95,7 @@ impl Project {
             .as_deref()
             .or_else(|| temp.as_ref().map(tempfile::TempDir::path))
             .ok_or_else(|| io::Error::other("preview workspace unavailable"))?;
-        let store = RunStore::open(ledger, true)?;
+        let store = RunStore::open(ledger, true)?.with_artifact_byte_budget(spec.output_budget);
         let run = store.run_proposal_preview(&plan, spec.operation, |into| {
             self.materialize_exact(&proposal.snapshot, into).map(|_| ())
         })?;
@@ -118,10 +126,19 @@ impl Project {
             .filter(|_| found.next().is_none())
             .ok_or_else(|| invalid("preview task did not yield one artifact"))?;
         let id: ObjectId = output.id.parse().map_err(io::Error::other)?;
-        let site = StaticSite::load(&store, id)?;
-        if !site.has_index() {
-            return Err(invalid("preview artifact needs an ordinary index.html"));
-        }
+        let site = if let Some(bytes) = spec.spool_budget {
+            let site = SpooledStaticSite::load(&store, id, bytes)?;
+            if !site.has_index() {
+                return Err(invalid("preview artifact needs an ordinary index.html"));
+            }
+            ProposalSite::Spooled(site)
+        } else {
+            let site = StaticSite::load(&store, id)?;
+            if !site.has_index() {
+                return Err(invalid("preview artifact needs an ordinary index.html"));
+            }
+            ProposalSite::Resident(site)
+        };
         let ready = ProposalPreviewReady {
             operation: spec.operation,
             base: base.map(|id| id.to_string()),
@@ -143,7 +160,10 @@ impl Project {
             )?;
         }
         announce(ready)?;
-        site.serve(listener, spec.requests)
+        match site {
+            ProposalSite::Resident(site) => site.serve(listener, spec.requests),
+            ProposalSite::Spooled(mut site) => site.serve(listener, spec.requests),
+        }
     }
 
     fn preview_ledger(
@@ -178,6 +198,11 @@ impl Project {
         Ok(target)
     }
 }
+enum ProposalSite {
+    Resident(StaticSite),
+    Spooled(SpooledStaticSite),
+}
+
 fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message)
 }

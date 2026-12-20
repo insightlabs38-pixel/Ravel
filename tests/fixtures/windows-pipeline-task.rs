@@ -15,6 +15,11 @@ fn main() -> io::Result<()> {
             bytes.extend(fs::read("lib/input.txt")?);
             fs::write("result.txt", bytes)
         }
+        Some("preview") => {
+            let mut bytes = fs::read("app/text")?;
+            bytes.extend(fs::read("lib/text")?);
+            fs::write("index.html", bytes)
+        }
         Some("logger") => {
             io::stdout().write_all(&vec![b'x'; 1_100_000])?;
             io::stderr().write_all(b"bounded stderr")

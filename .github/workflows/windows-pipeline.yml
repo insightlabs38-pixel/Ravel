@@ -10,6 +10,10 @@ on:
       - 'src/owned_run.rs'
       - 'src/artifacts.rs'
       - 'src/cli_pipeline.rs'
+      - 'src/cli_project.rs'
+      - 'src/project_preview.rs'
+      - 'src/preview/**'
+      - 'tests/project_proposal_preview.rs'
       - 'src/deployment_events.rs'
       - 'src/run_store.rs'
       - 'src/io.rs'
@@ -34,4 +38,4 @@ jobs:
           persist-credentials: false
       - run: rustup toolchain install 1.85.1 --profile minimal
       - name: Check exact tasks, artifacts, logs and owner recovery
-        run: cargo +1.85.1 test --locked --features windows-host --test windows_pipeline --test build_info
+        run: cargo +1.85.1 test --locked --features windows-host --test windows_pipeline --test project_proposal_preview --test build_info

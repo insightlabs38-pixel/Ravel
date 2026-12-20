@@ -69,6 +69,7 @@ impl Artifact {
         self.checked_identity().map(|_| ())
     }
 
+    #[cfg(any(unix, feature = "signing"))]
     pub(crate) fn validate_manifest(&self) -> io::Result<()> {
         self.validate_manifest_content()?;
         self.require_byte_budget(DEFAULT_ARTIFACT_BYTES)

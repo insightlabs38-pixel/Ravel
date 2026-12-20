@@ -125,6 +125,20 @@ impl RunStore {
         )
     }
 
+    pub(crate) fn run_proposal_preview(
+        &self,
+        plan: &PipelinePlan,
+        operation: Uuid,
+        materialize: impl FnOnce(&Path) -> io::Result<()>,
+    ) -> io::Result<RunReceipt> {
+        self.run_windows_scoped(
+            plan,
+            RunScope::ProposalPreview(operation),
+            None,
+            materialize,
+        )
+    }
+
     fn run_windows_scoped(
         &self,
         plan: &PipelinePlan,

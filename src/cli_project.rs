@@ -174,7 +174,7 @@ pub(super) enum ProjectCommand {
         artifact_budget: Option<u64>,
     },
     /// Build and serve a private preview of an exact prepared proposal.
-    #[cfg(unix)]
+    #[cfg(any(unix, all(windows, feature = "windows-host")))]
     PreviewProposal {
         operation: uuid::Uuid,
         #[arg(long)]
@@ -194,6 +194,12 @@ pub(super) enum ProjectCommand {
         /// Keep the non-authoritative preview ledger in a new independent directory.
         #[arg(long)]
         evidence: Option<PathBuf>,
+        /// Maximum captured artifact bytes for each task.
+        #[arg(long)]
+        output_budget: Option<u64>,
+        /// Keep verified preview bodies on disk under this logical byte budget.
+        #[arg(long)]
+        spool_budget: Option<u64>,
     },
     /// Verify one published Snapshot ancestry, its bindings and exact native retention.
     Doctor {
@@ -655,7 +661,7 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
                 )
             }
         }
-        #[cfg(unix)]
+        #[cfg(any(unix, all(windows, feature = "windows-host")))]
         ProjectCommand::PreviewProposal {
             operation,
             pipeline,
@@ -666,6 +672,8 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
             port,
             requests,
             evidence,
+            output_budget,
+            spool_budget,
         } => {
             drop(out);
             project.preview_proposal(
@@ -678,6 +686,8 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
                     port: *port,
                     requests: *requests,
                     evidence: evidence.as_deref(),
+                    output_budget: *output_budget,
+                    spool_budget: *spool_budget,
                 },
                 |ready| {
                     let mut out = io::stdout().lock();

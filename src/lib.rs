@@ -73,7 +73,7 @@ pub mod project_history;
 pub mod project_manifest;
 pub mod project_manifest_delta;
 mod project_pin;
-#[cfg(unix)]
+#[cfg(any(unix, all(windows, feature = "windows-host")))]
 pub mod project_preview;
 #[cfg(unix)]
 mod project_projection;

@@ -539,8 +539,12 @@ impl SharedPool {
                     }
                 }
                 if !observed && limit != 0 {
+                    #[cfg(unix)]
+                    let rank_bytes = physical.unwrap_or_else(|| meta.len());
+                    #[cfg(not(unix))]
+                    let rank_bytes = meta.len();
                     let candidate = RankedLooseFile {
-                        rank_bytes: physical.unwrap_or_else(|| meta.len()),
+                        rank_bytes,
                         object: Reverse(id),
                         file_bytes: meta.len(),
                         allocated_bytes: physical,
