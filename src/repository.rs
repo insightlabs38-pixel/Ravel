@@ -394,13 +394,16 @@ impl Repository {
         let db = database(&metadata, false)?;
         crate::journal::ensure_idle(&db)?;
         let retained = candidate.retained_object_ids(true)?;
-        // Rebinding changes a pathname, not the storage format floor. An
-        // older reader must not inherit packed-only refs through this route.
-        for id in &retained {
-            if !candidate.pool().contains_record(*id)? {
-                return invalid(
-                    "relocated pool lacks a retained loose object; packed-only relocation is not enabled",
-                );
+        // Legacy pools cannot acquire a packed-only dependency merely
+        // by changing path. A compact pool is explicitly fenced by its
+        // new pool READY/schema and all retained records were checked above.
+        if !new.compact_layout() {
+            for id in &retained {
+                if !candidate.pool().contains_loose_record(*id)? {
+                    return invalid(
+                        "relocated pool lacks a retained loose object; packed-only relocation is not enabled",
+                    );
+                }
             }
         }
         let verified_retained_objects = retained.len();
@@ -412,7 +415,10 @@ impl Repository {
         if changed {
             prior_pool_must_be_unavailable(&old.path)?;
             let current_pool = SharedPool::open(new.root())?;
-            if current_pool.id() != expected || current_pool.root() != new.root() {
+            if current_pool.id() != expected
+                || current_pool.root() != new.root()
+                || !current_pool.same_storage_layout(&new)
+            {
                 return invalid("relocated pool marker changed during verification");
             }
             current_pool.require_member(candidate.info.id, &candidate.info.root)?;

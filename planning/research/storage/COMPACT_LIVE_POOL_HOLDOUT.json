@@ -1,0 +1,87 @@
+{
+  "compact": {
+    "checkpoint": {
+      "checkpoint": "28c974dc71ba11e796018c03ed1e4af22da03e21bb94e7eb1e93fe7cd2c010da",
+      "grouped_metadata_records": 3258,
+      "objects": 6236,
+      "packed": true,
+      "payload_bytes": 53384858,
+      "pool": "d86a154a-a553-4821-a060-f93e33335c36",
+      "repositories": 2,
+      "root_set": "a1b6e3a6edb08427ae1ead90941da0d8301e73c90b38dea40962d6569220046d",
+      "roots": 3
+    },
+    "checkpoint_ms": 2960,
+    "combined_rebind_and_verify_ms": 1081,
+    "commits_parented_by_packed_base": 1,
+    "filesystem": "ext4",
+    "new_commits_verified": 2,
+    "newer_root_refused_rebind": true,
+    "old_reader": "refused at pool boundary",
+    "original_generation_kept": true,
+    "recover_ms": 3193,
+    "recovered_pool_allocated": 18776064,
+    "recovery_layout": "compact",
+    "separate_image_allocated": 18751488,
+    "source_allocated_before_newer_edit": 78622720,
+    "sources": {
+      "engine": {
+        "commits": 355,
+        "git": "71018a3e02d402313719e7084872696acadbfc46275ba58c91722aa4f68102f9",
+        "native": "29ec3a7c2d48acd96f48a64fed9796c22d0cb62940fb329b3524f8c6090d3cf7",
+        "objects": 4807
+      },
+      "search": {
+        "commits": 290,
+        "git": "4ee6dbe422f05025a26388a8a863ba4b99e43bb7",
+        "native": "01469730ec6af4fc2333ae664dd7ad135043fc6a199084dcc3e8a1f4cf1522d4",
+        "objects": 1428
+      }
+    },
+    "unseen_objects_while_frozen": 1
+  },
+  "comparison": "Two independent matched disposable Ravel+Ripgrep shared pools on ext4; one observation per layout. Both inputs used packed checkpoint images.",
+  "legacy_binary_sha256": "cd01afee15c982eae76d62cbb638b77c58d12e39bed746909332d1fb330c5463",
+  "ordinary": {
+    "checkpoint": {
+      "checkpoint": "72ad92d3b13721b5a25ca789adfe5fdc7945d666d462d2918e4cf0e35f9c2780",
+      "grouped_metadata_records": 3258,
+      "objects": 6236,
+      "packed": true,
+      "payload_bytes": 53384858,
+      "pool": "dc5fc245-8671-424c-8a7d-fb25d1acd39f",
+      "repositories": 2,
+      "root_set": "bb99337144422d88b2b138b2fa369531351fa824c4a3ff7bcf2ec7615f0b8cb0",
+      "roots": 3
+    },
+    "checkpoint_ms": 2750,
+    "combined_rebind_and_verify_ms": 459,
+    "commits_parented_by_packed_base": 0,
+    "filesystem": "ext4",
+    "new_commits_verified": 2,
+    "newer_root_refused_rebind": true,
+    "old_reader": "opened ordinary pool",
+    "original_generation_kept": true,
+    "recover_ms": 5077,
+    "recovered_pool_allocated": 70225920,
+    "recovery_layout": "ordinary",
+    "separate_image_allocated": 18751488,
+    "source_allocated_before_newer_edit": 78622720,
+    "sources": {
+      "engine": {
+        "commits": 355,
+        "git": "71018a3e02d402313719e7084872696acadbfc46275ba58c91722aa4f68102f9",
+        "native": "29ec3a7c2d48acd96f48a64fed9796c22d0cb62940fb329b3524f8c6090d3cf7",
+        "objects": 4807
+      },
+      "search": {
+        "commits": 290,
+        "git": "4ee6dbe422f05025a26388a8a863ba4b99e43bb7",
+        "native": "01469730ec6af4fc2333ae664dd7ad135043fc6a199084dcc3e8a1f4cf1522d4",
+        "objects": 1428
+      }
+    },
+    "unseen_objects_while_frozen": 1
+  },
+  "schema": 1
+}

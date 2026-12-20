@@ -40,7 +40,7 @@ A six-pair optimized ext4 CLI survey of two enrolled Ravel histories counted 183
 Quiesce clients before moving a shared pool. After moving it, use
 `ravel --at REPOSITORY pool rebind NEW_POOL_PATH --expect EXACT_POOL_UUID` separately for each enrolled repository. The old configured path must be absent. The destination must be a physically stable, independent pool with the same identity and the exact repository's existing enrollment. The command will not join a different pool, copy data, move repository refs, or strip old registration. It verifies the exact retained closure (including staged data and Project roots) against the destination while holding the worktree lock and refuses a pending worktree operation. Only then does it atomically replace that repository's binding pointer. A verified repeat is harmless.
 
-A different pool identity, an old location that still exists, or missing/damaged retained bytes refuses without changing the pointer. Retained loose files must still be present even if a matching pack is attached; a pathname move does not raise the repository’s storage format floor. A failure between member rebindings is safe: each peer retains its own pointer until it is individually rebound. The focused process-cut tests cover both sides of pointer publication; the offline move itself is an operator action, not an online migration protocol or permission to retire storage. Unix syncs the new binding's parent directory before returning success; process-cut evidence is not a Windows power-loss proof.
+A different pool identity, an old location that still exists, or missing/damaged retained bytes refuses without changing the pointer. For an ordinary v1 pool, retained loose files must still be present even if a matching pack is attached. An explicitly recovered compact v2 pool has a distinct reader floor and can retain exact objects only in its packs. A failure between member rebindings is safe: each peer retains its own pointer until it is individually rebound. The focused process-cut tests cover both sides of pointer publication; the offline move itself is an operator action, not an online migration protocol or permission to retire storage. Unix syncs the new binding's parent directory before returning success; process-cut evidence is not a Windows power-loss proof.
 
 At `04cfcf5`, the hosted native Windows job 155702122674 passed both relocation pointer process cuts, the two-member CLI/API test with exact Project pins, and the packed census concurrent writer test. The other three portability jobs also passed.
 
@@ -173,7 +173,7 @@ ravel --at MEMBER pool rebind NEW_POOL --expect POOL_UUID
 The checkpoint copies one exact captured retained closure for at most 16
 enrolled repositories. It checks the root set again before publication.
 The image is not a live pool and cannot be bound to a repository. Use
-`--packed` for compact immutable checkpoint data; recovery still creates
+`--packed` for compact immutable checkpoint data; ordinary recovery creates
 an ordinary loose pool for independently checked member rebinding.
 
 Recovery requires the old bound path to be absent and refuses to recreate
@@ -197,3 +197,31 @@ is opt-in. The recovered live pool stayed loose, a newer local root blocked
 rebind, and the original generation remained intact.
 [Exact records](../../research/storage/RETAINED_POOL_CHECKPOINT_HOLDOUT.json)
 and [reproducer](../../../scripts/retained-pool-checkpoint-holdout.py).
+
+### Writable compact recovery
+
+Add `--packed-live` to `pool recover-checkpoint` to keep the recovered
+retained base grouped/packed rather than expanding it all into loose
+records. This creates a separate pool with its own explicit v2 READY
+and registry floor. Older Ravel readers reject the pool; ordinary v1
+recovery remains available. Enrolled repositories still rebind one at
+a time, after the original location is unavailable and every current
+retained Blob and metadata record has passed deep verification.
+
+The existing pools and checkpoint images are not changed. Once rebound,
+ordinary new writes remain loose beside the immutable base and retain
+the same native IDs. A deep audit distinguishes retained grouped
+metadata, packed-only Blobs and loose records. An older displaced
+generation is not reclaimed or automatically deleted. New writes made
+after checkpointing can block rebinding if they are absent from the image.
+
+On the same two real histories on ext4, both installed layouts preserved
+6,236 objects and could accept fresh native commits. Ordinary recovery
+allocated **70,225,920 bytes** versus **18,776,064 bytes** compact.
+The one-pair recovery took 5.08 s loose versus 3.19 s compact, while
+combined member rebind and verification was slower (0.46 vs 1.08 s).
+These timings are observations, not universal throughput claims. An
+independent older reader opened the ordinary recovery and refused the
+compact one at the pool marker. The user-visible scope does not include
+retirement, live replacement, or changing the default layout.
+[Paired receipts](../../research/storage/COMPACT_LIVE_POOL_HOLDOUT.json).

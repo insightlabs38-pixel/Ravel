@@ -4,7 +4,7 @@ use crate::{
     format::Kind,
     io::{publish_new, read_bounded},
     object::ObjectId,
-    pool::LoosePool,
+    pool::{GroupedMetadataObservation, GroupedMetadataStorage, LoosePool},
     repository::{Repository, database, read_pool_id, sql_error},
 };
 use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
@@ -31,11 +31,37 @@ mod checkpoint;
 pub use checkpoint::PoolCheckpoint;
 
 const READY: &[u8] = b"RAVEL-SHARED-POOL 1\n";
+const READY_COMPACT: &[u8] = b"RAVEL-SHARED-POOL 2\n";
 const BINDING: &str = "POOL_BINDING";
 
 pub struct SharedPool {
     root: PathBuf,
     id: Uuid,
+    layout: SharedStorage,
+}
+
+// The independent pool, not any attached repository database, declares
+// whether its immutable base may contain the only copy of a retained object.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SharedStorage {
+    Ordinary,
+    Compact(Option<GroupedMetadataStorage>),
+}
+
+impl SharedStorage {
+    fn ready(self) -> &'static [u8] {
+        match self {
+            Self::Ordinary => READY,
+            Self::Compact(_) => READY_COMPACT,
+        }
+    }
+
+    fn grouped(self) -> Option<GroupedMetadataStorage> {
+        match self {
+            Self::Ordinary => None,
+            Self::Compact(grouped) => grouped,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
@@ -58,6 +84,8 @@ pub struct PoolAudit {
     pub packed_layout_present: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub packed: Option<PackedPoolAudit>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub grouped_metadata: Option<GroupedPoolAudit>,
     pub retained_objects_observed: usize,
     pub retained_loose_file_bytes_observed: u64,
     pub allocated_retained_loose_bytes_observed: Option<u64>,
@@ -100,6 +128,13 @@ struct FrozenRoots {
 }
 
 #[derive(Debug, Serialize)]
+pub struct GroupedPoolAudit {
+    #[serde(flatten)]
+    pub physical: GroupedMetadataObservation,
+    pub retained_grouped_only_observed: usize,
+}
+
+#[derive(Debug, Serialize)]
 pub struct PackedPoolAudit {
     #[serde(flatten)]
     pub physical: PackedInventory,
@@ -118,10 +153,10 @@ pub(crate) struct Binding {
 impl SharedPool {
     pub fn initialize(into: &Path) -> io::Result<Self> {
         fs::create_dir(into)?;
-        Self::initialize_at(into, Uuid::new_v4())
+        Self::initialize_at(into, Uuid::new_v4(), SharedStorage::Ordinary)
     }
 
-    fn initialize_at(into: &Path, id: Uuid) -> io::Result<Self> {
+    fn initialize_at(into: &Path, id: Uuid, layout: SharedStorage) -> io::Result<Self> {
         let root = fs::canonicalize(into)?;
         publish_new(&root.join("ID"), id.to_string().as_bytes())?;
         LoosePool::open(&root)?;
@@ -143,18 +178,37 @@ impl SharedPool {
         .map_err(sql_error)?;
         tx.execute("INSERT INTO shared_pool VALUES(1,?1)", [id.to_string()])
             .map_err(sql_error)?;
+        if let SharedStorage::Compact(grouped) = layout {
+            tx.execute_batch(
+                "CREATE TABLE compact_storage(
+                     singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+                     records INTEGER, bytes INTEGER,
+                     CHECK((records IS NULL AND bytes IS NULL) OR
+                           (records IS NOT NULL AND bytes IS NOT NULL AND records > 0 AND bytes > 0))
+                 ) STRICT;
+                 PRAGMA user_version=2;",
+            )
+            .map_err(sql_error)?;
+            tx.execute(
+                "INSERT INTO compact_storage VALUES(1,?1,?2)",
+                params![grouped.map(|g| g.records), grouped.map(|g| g.bytes),],
+            )
+            .map_err(sql_error)?;
+        }
         tx.commit().map_err(sql_error)?;
-        publish_new(&root.join("READY"), READY)?;
+        publish_new(&root.join("READY"), layout.ready())?;
         #[cfg(unix)]
         File::open(nonempty_parent(into))?.sync_all()?;
-        Ok(Self { root, id })
+        Ok(Self { root, id, layout })
     }
     pub fn open(path: &Path) -> io::Result<Self> {
         let root = fs::canonicalize(path)?;
         let ready = root.join("READY");
-        if !fs::symlink_metadata(&ready)?.is_file()
-            || read_bounded(File::open(ready)?, READY.len() as u64)? != READY
-        {
+        if !fs::symlink_metadata(&ready)?.is_file() {
+            return Err(invalid("not a ready Ravel shared pool"));
+        }
+        let ready = read_bounded(File::open(ready)?, READY.len() as u64)?;
+        if ready != READY && ready != READY_COMPACT {
             return Err(invalid("not a ready Ravel shared pool"));
         }
         let id = read_pool_id(&root)?;
@@ -163,9 +217,36 @@ impl SharedPool {
         let version: u32 = c
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .map_err(sql_error)?;
-        if version != 1 {
-            return Err(invalid("unsupported shared pool registry version"));
-        }
+        let layout = match (version, ready.as_slice()) {
+            (1, READY) => SharedStorage::Ordinary,
+            (2, READY_COMPACT) => {
+                let (records, bytes) = c
+                    .query_row(
+                        "SELECT records, bytes FROM compact_storage WHERE singleton=1",
+                        [],
+                        |row| {
+                            Ok((
+                                row.get::<_, Option<usize>>(0)?,
+                                row.get::<_, Option<u64>>(1)?,
+                            ))
+                        },
+                    )
+                    .map_err(sql_error)?;
+                let grouped = match (records, bytes) {
+                    (None, None) => None,
+                    (Some(records), Some(bytes)) if records > 0 && bytes > 0 => {
+                        Some(GroupedMetadataStorage { records, bytes })
+                    }
+                    _ => {
+                        return Err(invalid(
+                            "inconsistent compact shared pool metadata declaration",
+                        ));
+                    }
+                };
+                SharedStorage::Compact(grouped)
+            }
+            _ => return Err(invalid("unknown or mismatched shared pool format floor")),
+        };
         let recorded: String = c
             .query_row("SELECT uid FROM shared_pool WHERE singleton=1", [], |r| {
                 r.get(0)
@@ -174,13 +255,19 @@ impl SharedPool {
         if recorded != id.to_string() {
             return Err(invalid("shared pool registry does not match its identity"));
         }
-        Ok(Self { root, id })
+        Ok(Self { root, id, layout })
     }
     pub fn root(&self) -> &Path {
         &self.root
     }
     pub fn id(&self) -> Uuid {
         self.id
+    }
+    pub(crate) fn compact_layout(&self) -> bool {
+        matches!(self.layout, SharedStorage::Compact(_))
+    }
+    pub(crate) fn same_storage_layout(&self, other: &Self) -> bool {
+        self.layout == other.layout
     }
     pub fn members(&self) -> io::Result<Vec<PoolMember>> {
         self.read_members(&database(&self.root, false)?, 4096)
@@ -286,7 +373,7 @@ impl SharedPool {
             Err(error) => return Err(error),
         };
         let packed_layout_present = pack_directory.is_some();
-        if limit != 0 && packed_layout_present {
+        if limit != 0 && (packed_layout_present || self.compact_layout()) {
             return Err(invalid(
                 "unseen file details are limited to loose-only pools",
             ));
@@ -388,6 +475,9 @@ impl SharedPool {
                 return Err(invalid("shared pool inventory exceeds its budget"));
             }
             let shard_name = shard.file_name();
+            if shard_name == "metadata-v1.pack" && self.layout.grouped().is_some() {
+                continue;
+            }
             let Some(prefix) = shard_name
                 .to_str()
                 .and_then(|name| hex_byte(name.as_bytes()))
@@ -468,6 +558,7 @@ impl SharedPool {
         let all_observed = uncertain.is_empty()
             && !members.is_empty()
             && !packed_layout_present
+            && !self.compact_layout()
             && unexpected == 0
             && retained_present == retained_root_count;
         if limit != 0 && !all_observed {
@@ -489,6 +580,26 @@ impl SharedPool {
         // The loose scan removed only its in-memory membership probes
         // for IDs seen there. Match remaining exact roots while the packed
         // snapshot is alive, without retaining a second full locator table.
+        let grouped_metadata = if self.layout.grouped().is_some() {
+            let pool = self.objects()?;
+            if pool.open_identity()? != identity {
+                return Err(invalid(
+                    "shared pool changed during grouped storage observation",
+                ));
+            }
+            pool.observe_grouped_metadata(|id| retained.remove(&id))?
+                .map(
+                    |(physical, retained_grouped_only_observed)| GroupedPoolAudit {
+                        physical,
+                        retained_grouped_only_observed,
+                    },
+                )
+        } else {
+            None
+        };
+        let grouped_retained = grouped_metadata
+            .as_ref()
+            .map_or(0, |r| r.retained_grouped_only_observed);
         let (packed, retained_packed_only_observed) = match pack_directory {
             Some(directory) => {
                 let (physical, logical) = crate::pack_catalog::inventory(
@@ -516,8 +627,10 @@ impl SharedPool {
                 physical,
                 retained_packed_only_observed,
                 distinct_retained_objects_observed: retained_present
-                    + retained_packed_only_observed,
+                    + retained_packed_only_observed
+                    + grouped_retained,
             }),
+            grouped_metadata,
             retained_objects_observed: retained_present,
             retained_loose_file_bytes_observed: retained_file_bytes,
             allocated_retained_loose_bytes_observed: allocated_retained,
@@ -639,7 +752,11 @@ impl SharedPool {
     }
 
     pub(crate) fn objects(&self) -> io::Result<LoosePool> {
-        LoosePool::open_existing(&self.root)
+        let pool = LoosePool::open_existing(&self.root)?;
+        if let Some(group) = self.layout.grouped() {
+            pool.attach_declared_metadata_group(group)?;
+        }
+        Ok(pool)
     }
     pub(crate) fn enroll(&self, repository: Uuid, root: &Path) -> io::Result<()> {
         let root = member_path(root)?;

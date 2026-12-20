@@ -40,6 +40,8 @@ pub struct PoolCheckpoint {
     pub payload_bytes: u64,
     pub packed: bool,
     pub grouped_metadata_records: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub installed_pool_format: Option<u8>,
 }
 
 impl DiskCheckpoint {
@@ -56,6 +58,7 @@ impl DiskCheckpoint {
             payload_bytes: self.payload_bytes,
             packed: self.packed,
             grouped_metadata_records: self.grouped.map_or(0, |g| g.records),
+            installed_pool_format: None,
         }
     }
 
@@ -316,6 +319,25 @@ impl SharedPool {
         into: &Path,
         expect: ObjectId,
     ) -> io::Result<PoolCheckpoint> {
+        Self::recover_checkpoint_layout(path, into, expect, false)
+    }
+
+    /// Install a new compact-format pool from an inert exact checkpoint.
+    /// Legacy binaries reject its independent pool marker before touching refs.
+    pub fn recover_retained_checkpoint_compact(
+        path: &Path,
+        into: &Path,
+        expect: ObjectId,
+    ) -> io::Result<PoolCheckpoint> {
+        Self::recover_checkpoint_layout(path, into, expect, true)
+    }
+
+    fn recover_checkpoint_layout(
+        path: &Path,
+        into: &Path,
+        expect: ObjectId,
+        packed_live: bool,
+    ) -> io::Result<PoolCheckpoint> {
         let image_path = fs::canonicalize(path)?;
         if !cfg!(any(target_os = "linux", target_os = "macos", windows)) {
             return Err(io::Error::new(
@@ -325,7 +347,7 @@ impl SharedPool {
         }
         let into = destination(into)?;
         independent(&image_path, &into)?;
-        let (manifest, receipt, image) = read_image(&image_path)?;
+        let (manifest, mut receipt, image) = read_image(&image_path)?;
         if receipt.checkpoint != expect.to_string() {
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
@@ -343,19 +365,28 @@ impl SharedPool {
             |staged| {
                 let target = LoosePool::open(staged)?;
                 let mut written = 0;
-                bundle::copy_private_pool_records(&image, &target, &objects, &mut written)?;
+                let layout = if packed_live {
+                    SharedStorage::Compact(pack_image(&image, &target, &objects, &mut written)?)
+                } else {
+                    bundle::copy_private_pool_records(&image, &target, &objects, &mut written)?;
+                    SharedStorage::Ordinary
+                };
                 if inventory(&target, &roots, true)? != (objects, manifest.payload_bytes)
                     || written != manifest.payload_bytes
                 {
                     return Err(invalid("recovered shared pool retained closure differs"));
                 }
-                let recovered = Self::initialize_at(staged, manifest.pool)?;
+                let recovered = Self::initialize_at(staged, manifest.pool, layout)?;
                 for member in &manifest.members {
                     recovered.enroll(member.repository, &member.root)?;
                 }
                 #[cfg(unix)]
                 File::open(staged)?.sync_all()?;
                 require_source_offline(&manifest.source)?;
+                if packed_live {
+                    receipt.installed_pool_format = Some(2);
+                    crate::bundle::restore_cut("compact-pool-recovery-before-publication");
+                }
                 Ok(receipt)
             },
             || {},
@@ -576,5 +607,204 @@ mod tests {
         );
         assert_eq!(b.verify(true).unwrap().staged, 1);
         a.verify(true).unwrap();
+    }
+    #[test]
+    fn compact_cut_child() {
+        let Some(image) = std::env::var_os("RAVEL_COMPACT_TEST_IMAGE") else {
+            return;
+        };
+        let into = std::env::var_os("RAVEL_COMPACT_TEST_INTO").unwrap();
+        let expected = std::env::var("RAVEL_COMPACT_TEST_EXPECT")
+            .unwrap()
+            .parse()
+            .unwrap();
+        SharedPool::recover_retained_checkpoint_compact(
+            Path::new(&image),
+            Path::new(&into),
+            expected,
+        )
+        .unwrap();
+        panic!("compact pool recovery cut did not stop");
+    }
+
+    #[test]
+    fn compact_recovery_preserves_canonical_roots_and_remains_writable() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let original = root.join("original");
+        let offline = root.join("offline");
+        let restored = root.join("compact");
+        let image = root.join("image");
+        let first = root.join("first");
+        let second = root.join("second");
+        fs::create_dir(&first).unwrap();
+        fs::create_dir(&second).unwrap();
+        let old = SharedPool::initialize(&original).unwrap();
+        let id = old.id();
+        let a = Repository::initialize_shared(&first, &old).unwrap();
+        let b = Repository::initialize_shared(&second, &old).unwrap();
+        let shared = b"a deliberately shared original blob";
+        let blob = crate::object::blob_id(shared);
+        let mut paths = Vec::new();
+        for n in 0..512 {
+            let dir = format!("dir-{n:04}");
+            fs::create_dir(first.join(&dir)).unwrap();
+            let path = format!("{dir}/unique-{n:04}");
+            fs::write(first.join(&path), shared).unwrap();
+            paths.push(path.parse().unwrap());
+        }
+        a.stage_files(paths).unwrap();
+        let first_tip = commit(&a, "root-a", shared);
+        let second_tip = commit(&b, "root-b", shared);
+        let roots = old
+            .audit_frozen_roots(true)
+            .unwrap()
+            .frozen_root_capture
+            .unwrap()
+            .root_set
+            .parse()
+            .unwrap();
+        let checkpoint = old.checkpoint_retained_packed(&image, roots).unwrap();
+        let exact = checkpoint.checkpoint.parse().unwrap();
+        assert!(SharedPool::recover_retained_checkpoint_compact(&image, &restored, exact).is_err());
+        fs::write(first.join("unavailable"), b"newly staged after checkpoint").unwrap();
+        a.stage_files(vec!["unavailable".parse().unwrap()]).unwrap();
+        drop((a, b, old));
+        fs::rename(&original, &offline).unwrap();
+
+        let cut = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "shared_pool::checkpoint::tests::compact_cut_child",
+            ])
+            .env("RAVEL_COMPACT_TEST_IMAGE", &image)
+            .env("RAVEL_COMPACT_TEST_INTO", &restored)
+            .env("RAVEL_COMPACT_TEST_EXPECT", exact.to_string())
+            .env(
+                "RAVEL_TEST_BUNDLE_CUT",
+                "compact-pool-recovery-before-publication",
+            )
+            .status()
+            .unwrap();
+        assert_eq!(cut.code(), Some(81));
+        assert!(!restored.exists());
+        let recovered =
+            SharedPool::recover_retained_checkpoint_compact(&image, &restored, exact).unwrap();
+        assert_eq!(recovered.installed_pool_format, Some(2));
+        assert_eq!(recovered.checkpoint, checkpoint.checkpoint);
+        assert_eq!(fs::read(restored.join("READY")).unwrap(), READY_COMPACT);
+        let compact = SharedPool::open(&restored).unwrap();
+        let objects = compact.objects().unwrap();
+        assert_eq!(compact.id(), id);
+        assert!(!objects.contains_loose_record(blob).unwrap());
+        objects.verify_blob(blob).unwrap();
+        assert!(!objects.contains_loose_record(first_tip).unwrap());
+        objects.get_metadata(first_tip, Kind::Commit).unwrap();
+        drop(objects);
+
+        let binding = first.join(".ravel/POOL_BINDING");
+        let before = fs::read(&binding).unwrap();
+        assert!(Repository::rebind_shared_pool(&first, &restored, id).is_err());
+        assert_eq!(fs::read(&binding).unwrap(), before);
+        fs::rename(&offline, &original).unwrap();
+        Repository::open(&first)
+            .unwrap()
+            .unstage(vec!["unavailable".parse().unwrap()])
+            .unwrap();
+        fs::rename(&original, &offline).unwrap();
+        for (path, tip) in [(&first, first_tip), (&second, second_tip)] {
+            Repository::rebind_shared_pool(path, &restored, id).unwrap();
+            let repo = Repository::open(path).unwrap();
+            assert_eq!(
+                repo.read_branch(&"main".parse().unwrap()).unwrap(),
+                Some(tip)
+            );
+            repo.verify(true).unwrap();
+        }
+        let audit = compact.audit_frozen_roots(true).unwrap();
+        assert_eq!(audit.observed, 2);
+        assert_eq!(audit.unexpected_entries, 0);
+        let packed = audit.packed.unwrap();
+        assert_eq!(packed.distinct_retained_objects_observed, recovered.objects);
+        assert!(packed.retained_packed_only_observed > 0);
+        assert!(
+            audit
+                .grouped_metadata
+                .unwrap()
+                .retained_grouped_only_observed
+                > 512
+        );
+        assert!(audit.objects_unseen_in_observed_roots.is_none());
+        assert!(compact.audit_frozen_largest_unseen(1).is_err());
+
+        let repo = Repository::open(&second).unwrap();
+        let next = commit(&repo, "fresh", b"live pool now stores this new blob");
+        assert_ne!(next, second_tip);
+        drop(repo);
+        let reopen = Repository::open(&second).unwrap();
+        assert_eq!(
+            reopen.read_branch(&"main".parse().unwrap()).unwrap(),
+            Some(next)
+        );
+        assert!(reopen.pool().contains_loose_record(next).unwrap());
+        reopen.verify(true).unwrap();
+        Repository::open(&first).unwrap().verify(true).unwrap();
+        assert!(offline.is_dir());
+
+        // A legacy marker with the newer registry must not be accepted.
+        fs::write(restored.join("READY"), READY).unwrap();
+        assert!(SharedPool::open(&restored).is_err());
+        fs::write(restored.join("READY"), READY_COMPACT).unwrap();
+        let meta = restored.join("objects/metadata-v1.pack");
+        fs::rename(&meta, restored.join("group-held")).unwrap();
+        assert!(Repository::open(&first).is_err());
+    }
+    #[test]
+    fn compact_recovery_from_a_small_loose_checkpoint_uses_no_metadata_group() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let original = root.join("source");
+        let offline = root.join("held");
+        let restored = root.join("compact");
+        let image = root.join("loose-checkpoint");
+        let member = root.join("member");
+        fs::create_dir(&member).unwrap();
+        let old = SharedPool::initialize(&original).unwrap();
+        let repo = Repository::initialize_shared(&member, &old).unwrap();
+        let tip = commit(&repo, "small", b"body");
+        let id = old.id();
+        let expected = old
+            .audit_frozen_roots(true)
+            .unwrap()
+            .frozen_root_capture
+            .unwrap()
+            .root_set
+            .parse()
+            .unwrap();
+        let checkpoint = old.checkpoint_retained(&image, expected).unwrap();
+        assert!(!checkpoint.packed);
+        drop((old, repo));
+        fs::rename(&original, &offline).unwrap();
+        SharedPool::recover_retained_checkpoint_compact(
+            &image,
+            &restored,
+            checkpoint.checkpoint.parse().unwrap(),
+        )
+        .unwrap();
+        let pool = SharedPool::open(&restored).unwrap();
+        assert_eq!(pool.layout, SharedStorage::Compact(None));
+        Repository::rebind_shared_pool(&member, &restored, id).unwrap();
+        let repo = Repository::open(&member).unwrap();
+        assert_eq!(
+            repo.read_branch(&"main".parse().unwrap()).unwrap(),
+            Some(tip)
+        );
+        repo.verify(true).unwrap();
+        let audit = pool.audit_frozen_roots(true).unwrap();
+        assert!(audit.grouped_metadata.is_none());
+        assert_eq!(
+            audit.packed.unwrap().distinct_retained_objects_observed,
+            checkpoint.objects
+        );
     }
 }

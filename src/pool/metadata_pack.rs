@@ -215,13 +215,31 @@ impl Read for Range<'_> {
     }
 }
 
-#[derive(Clone, Copy, Debug, serde::Serialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
 pub struct GroupedMetadataStorage {
     pub records: usize,
     pub bytes: u64,
 }
 
 impl LoosePool {
+    pub(crate) fn observe_grouped_metadata(
+        &self,
+        mut retained_only: impl FnMut(ObjectId) -> bool,
+    ) -> io::Result<Option<(super::GroupedMetadataObservation, usize)>> {
+        self.metadata_pack
+            .get()
+            .map(|pack| {
+                let physical = pack.observe()?;
+                let retained = pack
+                    .entries
+                    .iter()
+                    .filter(|entry| retained_only(entry.id))
+                    .count();
+                Ok((physical, retained))
+            })
+            .transpose()
+    }
+
     pub(crate) fn group_fresh_clone_metadata(
         &self,
         source: &LoosePool,

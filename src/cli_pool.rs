@@ -25,7 +25,7 @@ pub(super) enum PoolCommand {
         into: PathBuf,
         #[arg(long)]
         expect_root_set: ravel::object::ObjectId,
-        /// Use immutable packs in the checkpoint (recovery still creates a loose pool).
+        /// Use immutable packs in the inert checkpoint.
         #[arg(long)]
         packed: bool,
     },
@@ -38,6 +38,9 @@ pub(super) enum PoolCommand {
         into: PathBuf,
         #[arg(long)]
         expect_checkpoint: ravel::object::ObjectId,
+        /// Install a writable compact pool with a newer-format reader boundary.
+        #[arg(long)]
+        packed_live: bool,
     },
     /// Inspect physical storage and observed roots, without reclaiming objects.
     Audit {
@@ -77,11 +80,12 @@ pub(super) fn run(cli: &crate::Cli, command: &PoolCommand) -> io::Result<()> {
             path,
             into,
             expect_checkpoint,
-        } => Some(SharedPool::recover_retained_checkpoint(
-            path,
-            into,
-            *expect_checkpoint,
-        )?),
+            packed_live,
+        } => Some(if *packed_live {
+            SharedPool::recover_retained_checkpoint_compact(path, into, *expect_checkpoint)?
+        } else {
+            SharedPool::recover_retained_checkpoint(path, into, *expect_checkpoint)?
+        }),
         _ => None,
     };
     if let Some(checkpoint) = checkpoint {
@@ -89,6 +93,12 @@ pub(super) fn run(cli: &crate::Cli, command: &PoolCommand) -> io::Result<()> {
         return if cli.json {
             writeln!(out, "{}", json!({"schema":1,"checkpoint":checkpoint}))
         } else {
+            if checkpoint.installed_pool_format == Some(2) {
+                writeln!(
+                    out,
+                    "Installed compact shared-pool format 2; rebind each repository explicitly."
+                )?;
+            }
             writeln!(
                 out,
                 "Verified checkpoint {}: {} retained objects across {} repositories ({} bytes).",
@@ -188,6 +198,15 @@ pub(super) fn run(cli: &crate::Cli, command: &PoolCommand) -> io::Result<()> {
                     writeln!(out, "  {}: {} file bytes", file.object, file.file_bytes)?;
                 }
             }
+        }
+        if let Some(group) = &audit.grouped_metadata {
+            writeln!(
+                out,
+                "Grouped metadata: {} records ({} bytes), {} retained only in the group.",
+                group.physical.records,
+                group.physical.file_bytes,
+                group.retained_grouped_only_observed
+            )?;
         }
         if let Some(packed) = &audit.packed {
             writeln!(
