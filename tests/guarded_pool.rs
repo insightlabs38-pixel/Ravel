@@ -425,3 +425,62 @@ fn guarded_pack_census_distinguishes_no_active_route_from_remaining_legacy_locat
         repo.pool().verify_blob(object).unwrap();
     }
 }
+
+#[test]
+fn guarded_maintenance_captures_many_independent_member_roots_without_writer_reservations() {
+    const N: usize = 64;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let bank = root.join("bank");
+    let pool = SharedPool::initialize_guarded(&bank).unwrap();
+    let id = pool.id();
+    let who = Identity {
+        name: b"Fixture".to_vec(),
+        email: b"fixture@example.test".to_vec(),
+        seconds: 1,
+        offset_minutes: 0,
+    };
+    for n in 0..N {
+        let work = root.join(format!("owner-{n}"));
+        fs::create_dir(&work).unwrap();
+        let repo = Repository::initialize_shared(&work, &pool).unwrap();
+        fs::write(work.join("file"), format!("independent payload {n}")).unwrap();
+        repo.stage_files(vec!["file".parse().unwrap()]).unwrap();
+        repo.commit_staged(
+            &"main".parse().unwrap(),
+            who.clone(),
+            b"independent".to_vec(),
+        )
+        .unwrap();
+        if n == N - 1 {
+            fs::write(work.join("stage"), b"leave staged").unwrap();
+            repo.stage_files(vec!["stage".parse().unwrap()]).unwrap();
+        }
+    }
+    // The advisory freeze still reserves every participating database and
+    // retains its old bound. The compatible exclusive reader does not.
+    assert!(pool.audit_frozen_roots(true).is_err());
+    assert_eq!(
+        SharedPool::inspect_guarded(&bank, id, None, 0)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::WouldBlock
+    );
+    drop(pool);
+    let capture = SharedPool::inspect_guarded(&bank, id, None, 0).unwrap();
+    assert_eq!(capture.registered, N);
+    assert_eq!(capture.observed, N);
+    assert_eq!(capture.retained_objects_observed, N * 3 + 1);
+    let roots = capture.frozen_root_capture.unwrap();
+    assert_eq!(roots.typed_roots, N + 1);
+    assert_eq!(roots.writer_reservation_us, 0);
+    let verified =
+        SharedPool::audit_guarded(&bank, id, roots.root_set.parse().unwrap(), 0).unwrap();
+    assert_eq!(
+        verified.frozen_root_capture.unwrap().root_set,
+        roots.root_set
+    );
+    let missing = root.join(format!("owner-{}", N - 1));
+    fs::rename(missing, root.join("offline")).unwrap();
+    assert!(SharedPool::audit_guarded(&bank, id, roots.root_set.parse().unwrap(), 0).is_err());
+}

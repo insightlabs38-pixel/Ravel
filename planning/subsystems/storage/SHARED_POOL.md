@@ -355,13 +355,22 @@ without changing the pool or member. The ordinary format remains the default.
 With the recorded identity and frozen root receipt, use
 `ravel pool maintenance-plan PATH --expect-pool UUID --expect-root-set ID`
 for deep inventory under the exclusive format-4 lease. It refuses active
-compatible handles and stale roots. The internal member reader borrows only
-the physical pool's existing exclusive lease. `--top-unseen` remains
+compatible handles and stale roots. Omit `--expect-root-set` to capture
+a new read-only receipt; changing storage still requires an exact root
+receipt. The internal member reader borrows only the physical pool's
+existing exclusive lease. Guarded capture scans one read-only member
+snapshot at a time, with the existing registry budget, rather than
+reserving every metadata writer at once. The ordinary advisory freeze
+retains its narrower simultaneous-reservation bound. `--top-unseen` remains
 limited to completely observed loose-only storage. The lease is released
 before the response returns, and the report is not an apply token.
 In the three-owner test, a staged Blob and published Project Snapshot
 remained retained, the one unrelated Blob was reported, and its bytes
-were left intact.
+were left intact. A 128-member Linux fixture verified 385 retained
+objects with a 48-descriptor process limit and no SQL writer reservation.
+The old release refused the wide case; both returned the same exact
+eight-member control receipt.
+[Wide-root receipt](../../research/storage/GUARDED_WIDE_ROOT_CAPTURE.json).
 
 ### Compact exact duplicate loose Blobs
 

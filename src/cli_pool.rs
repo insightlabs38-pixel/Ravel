@@ -26,8 +26,9 @@ pub(super) enum PoolCommand {
         path: PathBuf,
         #[arg(long)]
         expect_pool: uuid::Uuid,
+        /// Require this frozen root-set receipt instead of just reporting the current one.
         #[arg(long)]
-        expect_root_set: ravel::object::ObjectId,
+        expect_root_set: Option<ravel::object::ObjectId>,
         /// Optional maximum number of loose unseen objects to describe.
         #[arg(long, default_value_t = 0)]
         top_unseen: usize,
@@ -228,7 +229,7 @@ pub(super) fn run(cli: &crate::Cli, command: &PoolCommand) -> io::Result<()> {
         top_unseen,
     } = command
     {
-        let plan = SharedPool::audit_guarded(path, *expect_pool, *expect_root_set, *top_unseen)?;
+        let plan = SharedPool::inspect_guarded(path, *expect_pool, *expect_root_set, *top_unseen)?;
         let mut out = io::stdout().lock();
         return if cli.json {
             writeln!(

@@ -1,0 +1,12 @@
+{
+  "file_descriptor_limit": 48,
+  "members": 128,
+  "observe_ms": 238.825,
+  "old_width_refused": true,
+  "retained_objects": 385,
+  "root_set": "5233e46471113866a7f778c157fd50950936fe2c4008448e81ca52ce28991136",
+  "same_small_receipt": true,
+  "small_exact_receipt": "c4430eac15b17cf1859e3dc2725304dcef8c58ef4ac9ba235d105287c1832825",
+  "writer_reservation_us": 0,
+  "previous_reader_revision": "4c44c0d14107771485de4085a644722817d5b1401b375617d7ce0b8c09e7cbe5"
+}

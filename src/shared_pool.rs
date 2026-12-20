@@ -8,7 +8,7 @@ use crate::{
         GroupedMetadataObservation, GroupedMetadataStorage, LoosePool, MAX_METADATA_GROUPS,
         check_metadata_group_catalog, metadata_group_name,
     },
-    repository::{Repository, database, read_pool_id, sql_error},
+    repository::{Repository, database, database_read_only, read_pool_id, sql_error},
 };
 use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
 #[cfg(unix)]
@@ -48,6 +48,8 @@ const READY_COMPACT: &[u8] = b"RAVEL-SHARED-POOL 2\n";
 const READY_GROUPS: &[u8] = b"RAVEL-SHARED-POOL 3\n";
 const READY_GUARDED: &[u8] = b"RAVEL-SHARED-POOL 4\n";
 const BINDING: &str = "POOL_BINDING";
+const REGISTRY_MEMBER_LIMIT: usize = 4096;
+const FROZEN_TYPED_ROOT_LIMIT: usize = 1_000_000;
 
 pub struct SharedPool {
     root: PathBuf,
@@ -284,6 +286,17 @@ impl SharedPool {
         expected_roots: ObjectId,
         limit: usize,
     ) -> io::Result<PoolAudit> {
+        Self::inspect_guarded(path, expected_pool, Some(expected_roots), limit)
+    }
+
+    /// Capture the current root-set receipt or verify an independently pinned
+    /// one. This read-only observation is not authority for an apply.
+    pub fn inspect_guarded(
+        path: &Path,
+        expected_pool: Uuid,
+        expected_roots: Option<ObjectId>,
+        limit: usize,
+    ) -> io::Result<PoolAudit> {
         let lease = maintenance::exclusive(path, expected_pool)?;
         let pool = Self::open_with_lease(path, Some(lease))?;
         if pool.id != expected_pool || !pool.is_maintenance_owner() {
@@ -292,9 +305,9 @@ impl SharedPool {
             ));
         }
         if limit == 0 {
-            pool.audit_frozen_roots_at(true, expected_roots)
+            pool.audit_observed(true, true, 0, expected_roots, || {})
         } else {
-            pool.audit_frozen_largest_unseen_at(limit, Some(expected_roots))
+            pool.audit_frozen_largest_unseen_at(limit, expected_roots)
         }
     }
 
@@ -454,7 +467,7 @@ impl SharedPool {
         self.layout == other.layout
     }
     pub fn members(&self) -> io::Result<Vec<PoolMember>> {
-        self.read_members(&database(&self.root, false)?, 4096)
+        self.read_members(&database(&self.root, false)?, REGISTRY_MEMBER_LIMIT)
     }
 
     fn read_members(&self, c: &Connection, limit: usize) -> io::Result<Vec<PoolMember>> {
@@ -865,8 +878,10 @@ impl SharedPool {
         physical: &same_file::Handle,
         captured: impl FnOnce(),
     ) -> io::Result<FrozenRoots> {
+        if self.is_maintenance_owner() {
+            return self.capture_guarded_roots(deep, physical, captured);
+        }
         const MAX_MEMBERS: usize = 16;
-        const MAX_TYPED_ROOTS: usize = 1_000_000;
         const CAPTURE_CHECK: Duration = Duration::from_millis(250);
         let mut registry = database(&self.root, false)?;
         registry.busy_timeout(Duration::ZERO).map_err(sql_error)?;
@@ -922,19 +937,56 @@ impl SharedPool {
             check_time()?;
             crate::journal::ensure_idle(c)?;
             let (member_roots, _) = repo.capture_verification_roots(c, deep)?;
-            for root in member_roots {
-                if roots.insert(root) && roots.len() > MAX_TYPED_ROOTS {
-                    return Err(invalid(
-                        "frozen shared root capture exceeds its typed-root budget",
-                    ));
-                }
-            }
+            extend_frozen_roots(&mut roots, member_roots)?;
         }
         captured();
         check_time()?;
         drop(reservations);
         drop(membership);
         let writer_reservation_us = started.elapsed().as_micros().try_into().unwrap_or(u64::MAX);
+        Ok(self.frozen_capture(roots, members, writer_reservation_us))
+    }
+
+    /// The already-held exclusive pool lease excludes both metadata writers
+    /// and new enrollments for all cooperating repositories. Unlike the
+    /// advisory freeze, it does not need a simultaneous SQLite reservation
+    /// and open repository handle for every member.
+    fn capture_guarded_roots(
+        &self,
+        deep: bool,
+        physical: &same_file::Handle,
+        captured: impl FnOnce(),
+    ) -> io::Result<FrozenRoots> {
+        let mut registry = database_read_only(&self.root)?;
+        let snapshot = registry.transaction().map_err(sql_error)?;
+        let members = self.read_members(&snapshot, REGISTRY_MEMBER_LIMIT)?;
+        if members.is_empty() {
+            return Err(invalid(
+                "a frozen root capture requires registered repositories",
+            ));
+        }
+        let mut roots = HashSet::new();
+        for member in &members {
+            let repo = Repository::open_for_guarded_audit(&member.root, self)?;
+            self.verify_observed_member(&repo, member, physical)?;
+            let mut database = database_read_only(&repo.info().root.join(".ravel"))?;
+            let selected = database.transaction().map_err(sql_error)?;
+            crate::journal::ensure_idle(&selected)?;
+            let (member_roots, _) = repo.capture_verification_roots(&selected, deep)?;
+            extend_frozen_roots(&mut roots, member_roots)?;
+            selected.commit().map_err(sql_error)?;
+        }
+        captured();
+        snapshot.commit().map_err(sql_error)?;
+        Ok(self.frozen_capture(roots, members, 0))
+    }
+
+    fn frozen_capture(
+        &self,
+        roots: HashSet<(Kind, ObjectId)>,
+        members: Vec<PoolMember>,
+        writer_reservation_us: u64,
+    ) -> FrozenRoots {
         let mut roots: Vec<_> = roots.into_iter().collect();
         roots.sort_unstable_by_key(|(kind, id)| (*kind as u8, *id));
         let root_set = observed_root_identity(self.id, &members, &roots);
@@ -943,12 +995,12 @@ impl SharedPool {
             root_set: root_set.to_string(),
             writer_reservation_us,
         };
-        Ok(FrozenRoots {
+        FrozenRoots {
             members,
             roots,
             root_set,
             receipt,
-        })
+        }
     }
 
     pub(crate) fn objects(&self) -> io::Result<LoosePool> {
@@ -1179,6 +1231,20 @@ fn nonempty_parent(into: &Path) -> &Path {
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."))
 }
+fn extend_frozen_roots(
+    roots: &mut HashSet<(Kind, ObjectId)>,
+    entries: Vec<(Kind, ObjectId)>,
+) -> io::Result<()> {
+    for entry in entries {
+        if roots.insert(entry) && roots.len() > FROZEN_TYPED_ROOT_LIMIT {
+            return Err(invalid(
+                "frozen shared root capture exceeds its typed-root budget",
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn invalid(s: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, s)
 }
