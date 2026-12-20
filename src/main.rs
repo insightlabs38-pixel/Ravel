@@ -406,6 +406,12 @@ enum GitCommand {
         /// Preserve annotated Git tags of Blobs, Trees and other Tags.
         #[arg(long)]
         preserve_object_tags: bool,
+        /// Read a partial clone offline. Missing objects are never fetched.
+        #[arg(long, conflicts_with_all = ["linked_common", "complete_donor", "from_commit"])]
+        local_partial: bool,
+        /// Supply missing exact objects from this approved complete offline local repository.
+        #[arg(long, requires = "local_partial")]
+        missing_from: Option<PathBuf>,
     },
     /// Show the exact independent Git submodule pins in a native revision.
     Gitlinks {
@@ -1683,6 +1689,8 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
             large_blob_budget,
             preserve_gitlinks,
             preserve_object_tags,
+            local_partial,
+            missing_from,
             from_commit,
         } => {
             let options = git_exchange::GitImportOptions {
@@ -1692,7 +1700,18 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
                 preserve_object_tags: *preserve_object_tags,
                 large_blob_budget: *large_blob_budget,
             };
-            let report = if let Some(pin) = from_commit {
+            let report = if *local_partial {
+                git_exchange::import_local_partial(
+                    source,
+                    into,
+                    branch.as_ref(),
+                    options,
+                    git_exchange::GitPartialOptions {
+                        reftable: *reftable,
+                        donor: missing_from.as_deref(),
+                    },
+                )?
+            } else if let Some(pin) = from_commit {
                 git_exchange::import_exact_commit(source, into, pin, options)?
             } else if *reftable {
                 git_exchange::import_reftable(source, into, branch.as_ref(), options)?

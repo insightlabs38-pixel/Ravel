@@ -2661,3 +2661,162 @@ fn annotated_object_tags_roundtrip_and_extract_after_offline_archive_restore() {
         git(&returned, &["fsck", "--strict"]);
     }
 }
+
+#[test]
+fn literal_partial_git_clones_import_offline_and_recover_only_exact_missing_objects() {
+    if !external_git() {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    for algorithm in ["sha1", "sha256"] {
+        let home = temp.path().join(algorithm);
+        fs::create_dir(&home).unwrap();
+        let donor = source_with_algorithm(&home, "donor", algorithm);
+        git(&donor, &["config", "uploadpack.allowFilter", "true"]);
+        git(&donor, &["checkout", "-b", "incomplete"]);
+        fs::write(donor.join("missing-bytes"), b"only in secondary branch\n").unwrap();
+        git(&donor, &["add", "missing-bytes"]);
+        git(&donor, &["commit", "-m", "independent work"]);
+        let missing = git(&donor, &["rev-parse", "HEAD:missing-bytes"]);
+        git(&donor, &["checkout", "main"]);
+        git(&donor, &["tag", "-a", "-m", "stable", "stable", "main"]);
+        let refs = git(&donor, &["show-ref", "--heads", "--tags"]);
+        git(
+            &home,
+            &[
+                "clone",
+                "--no-local",
+                "--no-checkout",
+                "--filter=blob:none",
+                donor.to_str().unwrap(),
+                "partial",
+            ],
+        );
+        let partial = home.join("partial");
+        git(&partial, &["branch", "incomplete", "origin/incomplete"]);
+        assert!(
+            fs::read_dir(partial.join(".git/objects/pack"))
+                .unwrap()
+                .any(|row| {
+                    row.unwrap()
+                        .path()
+                        .extension()
+                        .is_some_and(|ext| ext == "promisor")
+                })
+        );
+        // Supply only the healthy main branch's two Bodies, not any other ref's data.
+        for (path, expected) in [
+            ("blob", &b"\0binary\r\n"[..]),
+            ("nested/core", &b"original text\n"[..]),
+        ] {
+            let staged = home.join("manual-hydration");
+            fs::write(&staged, expected).unwrap();
+            assert_eq!(
+                git(&partial, &["hash-object", "-w", staged.to_str().unwrap()]),
+                git(&donor, &["rev-parse", &format!("main:{path}")])
+            );
+        }
+        let remote = home.join("approved-donor");
+        fs::rename(&donor, &remote).unwrap(); // Configured origin can no longer serve the clone.
+        let pack_snapshot = |root: &Path| {
+            let mut entries: Vec<_> = fs::read_dir(root.join(".git/objects/pack"))
+                .unwrap()
+                .map(|entry| {
+                    let entry = entry.unwrap();
+                    (entry.file_name(), fs::read(entry.path()).unwrap())
+                })
+                .collect();
+            entries.sort();
+            entries
+        };
+        let packs = pack_snapshot(&partial);
+        let config = fs::read(partial.join(".git/config")).unwrap();
+        let attempted = |target: &Path, extra: &[&str]| {
+            Command::new(env!("CARGO_BIN_EXE_ravel"))
+                .args(["--json", "git", "import"])
+                .arg(&partial)
+                .arg("--into")
+                .arg(target)
+                .args(extra)
+                .output()
+                .unwrap()
+        };
+        let strict = home.join("strict");
+        let denied = attempted(&strict, &[]);
+        assert!(!denied.status.success() && !strict.exists());
+        let full = home.join("full");
+        let incomplete = attempted(&full, &["--local-partial"]);
+        assert!(!incomplete.status.success() && !full.exists());
+        let error = String::from_utf8_lossy(&incomplete.stderr);
+        assert!(
+            error.contains(&missing) && error.contains("no promisor remote"),
+            "{error}"
+        );
+
+        let scoped = home.join("scoped");
+        let local = attempted(&scoped, &["--local-partial", "--branch", "main"]);
+        assert!(
+            local.status.success(),
+            "{}",
+            String::from_utf8_lossy(&local.stderr)
+        );
+        let report: serde_json::Value = serde_json::from_slice(&local.stdout).unwrap();
+        assert_eq!(report["import"]["branches"], 1);
+        assert_eq!(report["import"]["excluded_local_refs"], 2);
+        assert!(report["import"].get("locally_recovered_objects").is_none());
+        cli(&scoped, &["verify", "--deep"]);
+
+        let empty = home.join("empty.git");
+        git(
+            &home,
+            &[
+                "init",
+                "--bare",
+                &format!("--object-format={algorithm}"),
+                empty.to_str().unwrap(),
+            ],
+        );
+        let insufficient = attempted(
+            &full,
+            &["--local-partial", "--missing-from", empty.to_str().unwrap()],
+        );
+        assert!(!insufficient.status.success() && !full.exists());
+        let recovered = attempted(
+            &full,
+            &[
+                "--local-partial",
+                "--missing-from",
+                remote.to_str().unwrap(),
+            ],
+        );
+        assert!(
+            recovered.status.success(),
+            "{}",
+            String::from_utf8_lossy(&recovered.stderr)
+        );
+        let report: serde_json::Value = serde_json::from_slice(&recovered.stdout).unwrap();
+        assert_eq!(report["import"]["locally_recovered_objects"], 1);
+        assert_eq!(report["import"]["branches"], 2);
+        assert_eq!(report["import"]["tags"], 1);
+        assert_eq!(pack_snapshot(&partial), packs);
+        assert_eq!(fs::read(partial.join(".git/config")).unwrap(), config);
+        assert!(!donor.exists());
+        fs::rename(&partial, home.join("offline-partial")).unwrap();
+        fs::rename(&remote, home.join("offline-donor")).unwrap();
+        cli(&full, &["verify", "--deep"]);
+        let returned = home.join("returned");
+        cli(
+            &full,
+            &[
+                "git",
+                "export",
+                "--algorithm",
+                algorithm,
+                "--into",
+                returned.to_str().unwrap(),
+            ],
+        );
+        assert_eq!(git(&returned, &["show-ref", "--heads", "--tags"]), refs);
+        git(&returned, &["fsck", "--strict"]);
+    }
+}

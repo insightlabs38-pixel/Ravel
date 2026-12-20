@@ -143,6 +143,8 @@ pub struct GitImport {
     pub preserved_signed_commits: usize,
     #[serde(skip_serializing_if = "is_zero")]
     pub preserved_signed_tags: usize,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub locally_recovered_objects: usize,
 }
 
 #[derive(Debug, Serialize)]
@@ -271,6 +273,7 @@ pub fn import_preserving_object_tags(
                     limits,
                     checkout: options.checkout,
                     precreated: true,
+                    partial_bodies: None,
                 },
                 || Ok(()),
                 || {},
@@ -309,6 +312,7 @@ pub fn import_with_large_blob_budget(
                     limits,
                     checkout,
                     precreated: true,
+                    partial_bodies: None,
                 },
                 || Ok(()),
                 || {},
@@ -323,9 +327,11 @@ mod gitlinks;
 pub use gitlinks::{GitlinkPin, gitlink_pins, import_preserving_gitlinks};
 pub(crate) use gitlinks::{read_gitlink, translate_bound_tree, verify_gitlink_blob};
 mod linked;
+mod partial;
 mod reftable;
 mod shallow;
 pub use linked::import_linked_worktree;
+pub use partial::{GitPartialOptions, import_local_partial};
 pub use reftable::import_reftable;
 pub use shallow::import_shallow_from_donor;
 
@@ -374,23 +380,30 @@ fn import_selection_with(
             limits,
             checkout,
             precreated: checkout,
+            partial_bodies: None,
         },
         || Ok(()),
         before_ready,
     )
 }
 
-struct ImportSettings {
+#[derive(Clone, Copy)]
+struct PartialBodies<'a> {
+    donor: Option<&'a gix::Repository>,
+}
+
+struct ImportSettings<'a> {
     limits: ImportLimits,
     checkout: bool,
     precreated: bool,
+    partial_bodies: Option<PartialBodies<'a>>,
 }
 
 fn import_preopened(
     source: gix::Repository,
     into: &Path,
     selected: Option<&BranchName>,
-    settings: ImportSettings,
+    settings: ImportSettings<'_>,
     verify_context: impl FnOnce() -> io::Result<()>,
     before_ready: impl FnOnce(),
 ) -> io::Result<(GitImport, SourceRefs)> {
@@ -407,7 +420,7 @@ fn import_preopened(
 fn import_resolved(
     mut source: gix::Repository,
     into: &Path,
-    settings: ImportSettings,
+    settings: ImportSettings<'_>,
     read_selection: impl Fn(&gix::Repository) -> io::Result<(SourceRefs, usize)>,
     verify_context: impl FnOnce() -> io::Result<()>,
     before_ready: impl FnOnce(),
@@ -416,6 +429,7 @@ fn import_resolved(
         limits,
         checkout,
         precreated,
+        partial_bodies,
     } = settings;
     source.object_cache_size(8 << 20);
     let (refs, excluded) = read_selection(&source)?;
@@ -427,11 +441,14 @@ fn import_resolved(
     let mut mapped_objects = 0;
     let mut preserved_signed_commits = 0;
     let mut preserved_signed_tags = 0;
+    let mut locally_recovered_objects = 0;
     Repository::initialize_git_import(into, |local| {
         let map = local.pool().populate_provisional(|pool| {
             let mut reader = ImportReader {
                 git: &source,
                 pool,
+                partial_bodies,
+                locally_recovered_objects: 0,
                 map: HashMap::new(),
                 limits,
                 bytes: 0,
@@ -443,7 +460,7 @@ fn import_resolved(
                 reader.translate(commit, GitKind::Commit)?;
             }
             for (name, &tag) in &refs.tag {
-                let kind = source.find_header(tag).map_err(git_err)?.kind();
+                let kind = reader.object_source(tag)?.1.kind();
                 if !matches!(kind, GitKind::Commit | GitKind::Tag) {
                     return Err(invalid("tag target is not a commit or annotation"));
                 }
@@ -457,6 +474,7 @@ fn import_resolved(
             }
             preserved_signed_commits = reader.preserved_signed_commits;
             preserved_signed_tags = reader.preserved_signed_tags;
+            locally_recovered_objects = reader.locally_recovered_objects;
             Ok(reader.map)
         })?;
         if read_selection(&source)?.0 != refs {
@@ -486,6 +504,7 @@ fn import_resolved(
         worktree_materialized: checkout,
         preserved_signed_commits,
         preserved_signed_tags,
+        locally_recovered_objects,
     };
     Ok((report, refs))
 }
@@ -626,6 +645,14 @@ fn git_directory(path: &Path) -> io::Result<PathBuf> {
 }
 
 fn open_local_for(path: &Path, shallow_refs: bool) -> io::Result<gix::Repository> {
+    open_local_layout(path, shallow_refs, false)
+}
+
+fn open_local_layout(
+    path: &Path,
+    shallow_refs: bool,
+    partial: bool,
+) -> io::Result<gix::Repository> {
     let gitdir = git_directory(path)?;
     for name in [
         EXPORT_INCOMPLETE,
@@ -664,8 +691,8 @@ fn open_local_for(path: &Path, shallow_refs: bool) -> io::Result<gix::Repository
             Err(e) => return Err(e),
         }
     }
-    check_git_nodes(gitdir.join("objects"))?;
-    check_git_nodes(gitdir.join("refs"))?;
+    check_git_nodes(gitdir.join("objects"), partial)?;
+    check_git_nodes(gitdir.join("refs"), false)?;
     let repo = gix::open_opts(
         gitdir,
         gix::open::Options::isolated()
@@ -685,10 +712,11 @@ fn open_local_for(path: &Path, shallow_refs: bool) -> io::Result<gix::Repository
         ));
     }
     if (!shallow_refs && repo.is_shallow())
-        || repo
-            .config_snapshot()
-            .string("extensions.partialClone")
-            .is_some()
+        || (!partial
+            && repo
+                .config_snapshot()
+                .string("extensions.partialClone")
+                .is_some())
     {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
@@ -698,7 +726,7 @@ fn open_local_for(path: &Path, shallow_refs: bool) -> io::Result<gix::Repository
     Ok(repo)
 }
 
-fn check_git_nodes(root: PathBuf) -> io::Result<()> {
+fn check_git_nodes(root: PathBuf, allow_promisor: bool) -> io::Result<()> {
     match fs::symlink_metadata(&root) {
         Ok(m) if m.is_dir() => (),
         Ok(_) => return Err(invalid("Git data directory is not ordinary")),
@@ -722,10 +750,11 @@ fn check_git_nodes(root: PathBuf) -> io::Result<()> {
                 pending.push((child.path(), depth + 1));
             } else if !ty.is_file() {
                 return Err(invalid("Git data contains a symlink or special file"));
-            } else if child
-                .path()
-                .extension()
-                .is_some_and(|value| value == "promisor")
+            } else if !allow_promisor
+                && child
+                    .path()
+                    .extension()
+                    .is_some_and(|value| value == "promisor")
             {
                 return Err(io::Error::new(
                     io::ErrorKind::Unsupported,
@@ -830,11 +859,36 @@ struct ImportReader<'a, 'pool> {
     limits: ImportLimits,
     bytes: u64,
     large_bytes_left: Option<u64>,
+    partial_bodies: Option<PartialBodies<'a>>,
+    locally_recovered_objects: usize,
     preserved_signed_commits: usize,
     preserved_signed_tags: usize,
 }
 
-impl ImportReader<'_, '_> {
+impl<'a> ImportReader<'a, '_> {
+    fn object_source(
+        &self,
+        id: GitId,
+    ) -> io::Result<(&'a gix::Repository, gix::odb::find::Header, bool)> {
+        let Some(partial) = self.partial_bodies else {
+            return Ok((self.git, self.git.find_header(id).map_err(git_err)?, false));
+        };
+        if let Some(header) = self.git.try_find_header(id).map_err(git_err)? {
+            return Ok((self.git, header, false));
+        }
+        if let Some(donor) = partial.donor {
+            if let Some(header) = donor.try_find_header(id).map_err(git_err)? {
+                return Ok((donor, header, true));
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!(
+                "Git object {id} is absent from the selected local object stores; no promisor remote was queried"
+            ),
+        ))
+    }
+
     fn translate(&mut self, start: GitId, kind: GitKind) -> io::Result<Imported> {
         let mut pending = vec![(start, kind, false)];
         let mut active = HashSet::new();
@@ -850,8 +904,8 @@ impl ImportReader<'_, '_> {
             {
                 return Err(invalid("Git graph exceeds import work budget"));
             }
+            let (git, header, from_donor) = Self::object_source(self, id)?;
             if expected == GitKind::Blob && self.large_bytes_left.is_some() {
-                let header = self.git.find_header(id).map_err(git_err)?;
                 if header.kind() != expected {
                     return Err(invalid("Git Blob header disagrees with its tree entry"));
                 }
@@ -863,7 +917,8 @@ impl ImportReader<'_, '_> {
                     *remaining = remaining.checked_sub(header.size()).ok_or_else(|| {
                         invalid("Git large-Blob import exceeds the approved byte budget")
                     })?;
-                    let native = large_stream::import_blob(self.git, self.pool, id, header.size())?;
+                    let native = large_stream::import_blob(git, self.pool, id, header.size())?;
+                    self.locally_recovered_objects += usize::from(from_donor);
                     self.map.insert(
                         id,
                         Imported {
@@ -874,7 +929,8 @@ impl ImportReader<'_, '_> {
                     continue;
                 }
             }
-            let raw = read_git_object(self.git, id, expected)?;
+            let raw = read_git_object_with_header(git, id, expected, header)?;
+            self.locally_recovered_objects += usize::from(from_donor && !finalizing);
             if let Some(limit) = self.limits.total_bytes.filter(|_| !finalizing) {
                 self.bytes = self
                     .bytes
@@ -1245,6 +1301,15 @@ fn read_git_object(
     expected: GitKind,
 ) -> io::Result<gix::Object<'_>> {
     let header = git.find_header(id).map_err(git_err)?;
+    read_git_object_with_header(git, id, expected, header)
+}
+
+fn read_git_object_with_header(
+    git: &gix::Repository,
+    id: GitId,
+    expected: GitKind,
+    header: gix::odb::find::Header,
+) -> io::Result<gix::Object<'_>> {
     if header.kind() != expected || header.size() > MAX_OBJECT_BYTES {
         return Err(invalid(
             "Git object has the wrong kind or exceeds the decoded size bound",

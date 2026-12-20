@@ -37,6 +37,7 @@ pub fn import_shallow_from_donor(
                     limits,
                     checkout: options.checkout,
                     precreated: true,
+                    partial_bodies: None,
                 },
                 |_| read_selected_source_refs(&source, Some(&selected)),
                 || {

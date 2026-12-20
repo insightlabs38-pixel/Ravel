@@ -19,11 +19,22 @@ pub fn import_reftable(
     branch: Option<&BranchName>,
     options: GitImportOptions,
 ) -> io::Result<GitImport> {
+    let git = open_local(directory)?;
+    import_reftable_with(directory, git, into, branch, options, None)
+}
+
+pub(super) fn import_reftable_with(
+    directory: &Path,
+    git: gix::Repository,
+    into: &Path,
+    branch: Option<&BranchName>,
+    options: GitImportOptions,
+    partial_bodies: Option<PartialBodies<'_>>,
+) -> io::Result<GitImport> {
     large_stream::supported_platform()?;
     let limits = options.limits()?;
     let admin = git_directory(directory)?;
     let config = check_admin(&admin)?;
-    let git = open_local(directory)?;
     if git.git_dir() != admin || !uses_reftable(&git) {
         return Err(invalid(
             "expected the approved local Git reftable directory",
@@ -47,6 +58,7 @@ pub fn import_reftable(
                     limits,
                     checkout: options.checkout,
                     precreated: true,
+                    partial_bodies,
                 },
                 |_| {
                     // The explicit repository and config must be stable before
@@ -103,7 +115,7 @@ fn check_admin(admin: &Path) -> io::Result<Vec<u8>> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => (),
         Err(e) => return Err(e),
     }
-    check_git_nodes(admin.join("reftable"))?;
+    check_git_nodes(admin.join("reftable"), false)?;
     if !admin.join("reftable").is_dir() {
         return Err(invalid("approved Git repository has no reftable directory"));
     }

@@ -35,6 +35,7 @@ pub fn import_preserving_gitlinks(
                     limits,
                     checkout: false,
                     precreated: true,
+                    partial_bodies: None,
                 },
                 || Ok(()),
                 || {},
@@ -125,6 +126,8 @@ pub(crate) fn translate_bound_tree(
             large_bytes_left: None,
             preserved_signed_commits: 0,
             preserved_signed_tags: 0,
+            partial_bodies: None,
+            locally_recovered_objects: 0,
         };
         let native = reader.translate(tree, GitKind::Tree)?;
         Ok((native.id, reader.bytes))

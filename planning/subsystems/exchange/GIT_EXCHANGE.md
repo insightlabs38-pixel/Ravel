@@ -476,3 +476,34 @@ independent strict `git fsck`.
 Reproduce with `bash scripts/git-object-tags-holdout.sh RAVEL QOI_BARE SCRATCH`
 using main at `97bacc86a9c4abf5a2d452102dc26546c4c670b9`, the known
 older holdout head and the original lightweight pin.
+
+## Offline migration from partial clones
+
+Use `git import PARTIAL --local-partial --into NEW` to import exact local
+data from a Git partial clone. `--branch NAME` can succeed offline even
+when other refs have missing objects. This does not fetch from a promisor
+remote. A missing selected object reports its exact Git ID and does not
+publish the destination.
+
+If you have a verified local copy, add `--missing-from COMPLETE_GIT`.
+The selected source still supplies authoritative refs and locally
+available objects. The donor supplies only objects absent from that
+source, with exact type, size and content verification. A damaged local
+object is not replaced by the donor. The native repository stands on
+its own after import; it does not retain a donor or remote dependency.
+This composes with `--reftable`, `--preserve-signed`, and the ordinary
+object checks and resource budgets.
+
+The integration fixture uses real Git blobless clones in both object
+formats, with the configured origin offline. See also the [Git
+partial-clone design](https://git-scm.com/docs/partial-clone); Ravel
+does not treat Git's promises as permission to retrieve missing bodies.
+Reproduce the larger checks with
+`bash scripts/git-partial-local-holdout.sh RAVEL COMPLETE_GIT SCRATCH files`
+(or `reftable` with recent Git).
+
+QOI (379 Commits) recovered 276 absent Blobs through a reftable source.
+Ripgrep (2,381 Commits) recovered 5,207; its 982 signed Commit objects
+remained exact. Both used real blobless clones, byte-identical original
+pack inventories, native deep verification, exact offline re-export and
+independent strict Git verification.

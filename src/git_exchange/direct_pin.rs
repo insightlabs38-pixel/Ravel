@@ -66,6 +66,7 @@ pub fn import_exact_commit(
                     limits,
                     checkout: options.checkout,
                     precreated: true,
+                    partial_bodies: None,
                 },
                 |_| Ok((selected.clone(), 0)),
                 || Ok(()),

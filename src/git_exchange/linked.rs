@@ -46,6 +46,7 @@ pub fn import_linked_worktree(
                     limits,
                     checkout: options.checkout,
                     precreated: true,
+                    partial_bodies: None,
                 },
                 || {
                     if LinkedControl::capture(source, &common)? != control {
