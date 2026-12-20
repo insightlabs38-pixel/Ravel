@@ -113,6 +113,35 @@ impl StreamingPack {
         // The catalog syncs the same file after independently verifying it.
         Ok((self.temp, count))
     }
+
+    /// Copy a bounded encoded frame from a private import spool. The
+    /// eventual catalog install verifies every logical body and frame again.
+    pub(crate) fn push_preframed(
+        &mut self,
+        input: &mut impl Read,
+        id: ObjectId,
+        len: u64,
+    ) -> io::Result<()> {
+        if self.index.len() >= MAX_ROWS || self.index.last().is_some_and(|entry| entry.id >= id) {
+            return invalid("streaming pack Blob records are not strictly sorted or exceed bounds");
+        }
+        let frame = Frame::read(input, ENCODING)?;
+        if frame.id != id || frame.decoded != len {
+            return invalid("compact import frame differs from its staged identity");
+        }
+        add_decoded(&mut self.decoded_total, len)?;
+        let next = record_end(self.next, frame.stored, ENCODING)?;
+        frame.write(&mut self.writer, ENCODING)?;
+        if io::copy(&mut input.take(frame.stored), &mut self.writer)? != frame.stored {
+            return invalid("truncated compact import frame");
+        }
+        self.index.push(Entry {
+            id,
+            offset: self.next,
+        });
+        self.next = next;
+        Ok(())
+    }
 }
 
 #[cfg(test)]

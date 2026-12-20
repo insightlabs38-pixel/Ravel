@@ -58,6 +58,7 @@ struct ImportLimits {
     preserve_object_tags: bool,
     preserve_encoding: bool,
     preserve_device_names: bool,
+    compact_blobs: bool,
 }
 const NORMAL_IMPORT: ImportLimits = ImportLimits {
     objects: MAX_OBJECTS,
@@ -68,6 +69,7 @@ const NORMAL_IMPORT: ImportLimits = ImportLimits {
     preserve_object_tags: false,
     preserve_encoding: false,
     preserve_device_names: false,
+    compact_blobs: false,
 };
 const DISPOSABLE_CHECK: ImportLimits = ImportLimits {
     objects: 65_536,
@@ -78,6 +80,7 @@ const DISPOSABLE_CHECK: ImportLimits = ImportLimits {
     preserve_object_tags: false,
     preserve_encoding: false,
     preserve_device_names: false,
+    compact_blobs: false,
 };
 
 /// Supported local Git repository object-name formats. Native IDs are independent.
@@ -155,6 +158,7 @@ pub struct GitImport {
     pub preserved_encoded_commits: usize,
     pub preserved_merge_tags: usize,
     pub preserved_device_names: usize,
+    pub compact_packs: usize,
     #[serde(skip_serializing_if = "is_zero")]
     pub locally_recovered_objects: usize,
 }
@@ -458,12 +462,18 @@ fn import_resolved(
     let mut preserved_encoded_commits = 0;
     let mut preserved_merge_tags = 0;
     let mut preserved_device_names = 0;
+    let mut compact_packs = 0;
     let mut locally_recovered_objects = 0;
     Repository::initialize_git_import(into, |local| {
+        let mut ingest = limits
+            .compact_blobs
+            .then(|| crate::blob_pack::CompactIngest::new(local.pool()))
+            .transpose()?;
         let map = local.pool().populate_provisional(|pool| {
             let mut reader = ImportReader {
                 git: &source,
                 pool,
+                blob_ingest: ingest.as_mut(),
                 partial_bodies,
                 locally_recovered_objects: 0,
                 map: HashMap::new(),
@@ -500,6 +510,14 @@ fn import_resolved(
             locally_recovered_objects = reader.locally_recovered_objects;
             Ok(reader.map)
         })?;
+        if let Some(ingest) = ingest {
+            local.require_pending_git_import()?;
+            compact_packs = ingest.install(local.pool())?;
+            crate::bundle::restore_cut("git-compact-before-fence");
+            if compact_packs != 0 {
+                crate::bundle::fence_reader(local)?;
+            }
+        }
         if read_selection(&source)?.0 != refs {
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
@@ -530,6 +548,7 @@ fn import_resolved(
         preserved_encoded_commits,
         preserved_merge_tags,
         preserved_device_names,
+        compact_packs,
         locally_recovered_objects,
     };
     Ok((report, refs))
@@ -910,6 +929,7 @@ fn insert_ref(
 struct ImportReader<'a, 'pool> {
     git: &'a gix::Repository,
     pool: &'a mut crate::pool::RecordPopulation<'pool>,
+    blob_ingest: Option<&'a mut crate::blob_pack::CompactIngest>,
     map: HashMap<GitId, Imported>,
     limits: ImportLimits,
     bytes: u64,
@@ -997,9 +1017,12 @@ impl<'a> ImportReader<'a, '_> {
                     .ok_or_else(|| invalid("Git check exceeds its decoded input budget"))?;
             }
             if expected == GitKind::Blob {
-                let native = self
-                    .pool
-                    .store_imported_blob(raw.data.as_slice(), raw.data.len() as u64)?;
+                let native = if let Some(ingest) = self.blob_ingest.as_deref_mut() {
+                    ingest.store(raw.data.as_slice())?
+                } else {
+                    self.pool
+                        .store_imported_blob(raw.data.as_slice(), raw.data.len() as u64)?
+                };
                 self.map.insert(
                     id,
                     Imported {
@@ -2499,7 +2522,21 @@ mod unpublished_import_tests {
             return;
         };
         let into = std::env::var_os("RAVEL_GIT_POPULATED_DESTINATION").unwrap();
-        import_checkout(Path::new(&source), Path::new(&into), None).unwrap();
+        if std::env::var("RAVEL_GIT_TEST_PACKED").as_deref() == Ok("1") {
+            import_preserving_metadata(
+                Path::new(&source),
+                Path::new(&into),
+                None,
+                GitImportOptions {
+                    checkout: true,
+                    compact_blobs: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        } else {
+            import_checkout(Path::new(&source), Path::new(&into), None).unwrap();
+        }
         panic!("populated import did not reach its process cut");
     }
 
@@ -2528,9 +2565,11 @@ mod unpublished_import_tests {
         let git = t.path().join("bare.git");
         export(&repo, &git).unwrap();
         let into = t.path().join("recovered");
-        for (env, value, code) in [
-            ("RAVEL_MATERIALIZE_TEST_CUT", "1", 91),
-            ("RAVEL_TEST_BUNDLE_CUT", "before-directory", 81),
+        for (packed, env, value, code) in [
+            ("0", "RAVEL_MATERIALIZE_TEST_CUT", "1", 91),
+            ("0", "RAVEL_TEST_BUNDLE_CUT", "before-directory", 81),
+            ("1", "RAVEL_TEST_BUNDLE_CUT", "git-compact-before-fence", 81),
+            ("1", "RAVEL_TEST_BUNDLE_CUT", "before-directory", 81),
         ] {
             let status = Command::new(std::env::current_exe().unwrap())
                 .args([
@@ -2539,6 +2578,7 @@ mod unpublished_import_tests {
                 ])
                 .env("RAVEL_GIT_POPULATED_SOURCE", &git)
                 .env("RAVEL_GIT_POPULATED_DESTINATION", &into)
+                .env("RAVEL_GIT_TEST_PACKED", packed)
                 .env(env, value)
                 .status()
                 .unwrap();

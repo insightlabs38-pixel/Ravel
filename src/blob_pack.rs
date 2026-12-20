@@ -17,8 +17,10 @@ use std::{
 use tempfile::NamedTempFile;
 
 mod codec;
+mod ingest;
 mod live;
 mod streaming;
+pub(crate) use ingest::CompactIngest;
 pub(crate) use live::LivePack;
 pub(crate) use streaming::StreamingPack;
 

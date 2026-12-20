@@ -412,6 +412,9 @@ enum GitCommand {
         /// Preserve Windows device basenames as history only, never working files.
         #[arg(long, conflicts_with = "checkout")]
         preserve_device_names: bool,
+        /// Store ordinary history Blobs directly in verified compact packs.
+        #[arg(long)]
+        compact_blobs: bool,
         /// Read shallow or partial local history offline. Missing objects are never fetched.
         #[arg(long, conflicts_with_all = ["linked_common", "complete_donor", "from_commit"])]
         local_partial: bool,
@@ -1715,6 +1718,7 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
             preserve_object_tags,
             preserve_encoding,
             preserve_device_names,
+            compact_blobs,
             local_partial,
             missing_from,
             from_commit,
@@ -1726,6 +1730,7 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
                 preserve_object_tags: *preserve_object_tags,
                 preserve_encoding: *preserve_encoding,
                 preserve_device_names: *preserve_device_names,
+                compact_blobs: *compact_blobs,
                 large_blob_budget: *large_blob_budget,
             };
             let report = if *local_partial {
@@ -1760,7 +1765,11 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
                     branch.as_ref(),
                     options,
                 )?
-            } else if *preserve_object_tags || *preserve_encoding || *preserve_device_names {
+            } else if *preserve_object_tags
+                || *preserve_encoding
+                || *preserve_device_names
+                || *compact_blobs
+            {
                 git_exchange::import_preserving_metadata(source, into, branch.as_ref(), options)?
             } else if *preserve_gitlinks {
                 git_exchange::import_preserving_gitlinks(

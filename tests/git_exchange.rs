@@ -2287,6 +2287,75 @@ fn scoped_git_sources_preserve_gitlinks_without_opening_submodule_donors() {
 }
 
 #[test]
+fn compact_git_import_packs_history_directly_and_preserves_exact_native_and_git_ids() {
+    if !external_git() {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    for algorithm in ["sha1", "sha256"] {
+        let home = temp.path().join(algorithm);
+        fs::create_dir(&home).unwrap();
+        let source = source_with_algorithm(&home, "source", algorithm);
+        let expected = b"compressed retained Git input\n".repeat(512);
+        fs::write(source.join("content"), &expected).unwrap();
+        git(&source, &["add", "content"]);
+        git(&source, &["commit", "-m", "new content"]);
+        let tip = git(&source, &["rev-parse", "HEAD"]);
+        let blob = git(&source, &["rev-parse", "HEAD:content"]);
+        let plain = home.join("plain");
+        ravel::git_exchange::import(&source, &plain).unwrap();
+        fs::write(source.join("content"), b"uncommitted source bytes").unwrap();
+        let compact = home.join("compact");
+        let report = cli(
+            &home,
+            &[
+                "git",
+                "import",
+                source.to_str().unwrap(),
+                "--compact-blobs",
+                "--checkout",
+                "--into",
+                compact.to_str().unwrap(),
+            ],
+        );
+        assert_eq!(report["import"]["compact_packs"], 1);
+        assert_eq!(fs::read(compact.join("content")).unwrap(), expected);
+        let native_tip = cli(&plain, &["git", "map", &tip])["native"].clone();
+        assert_eq!(cli(&compact, &["git", "map", &tip])["native"], native_tip);
+        let mapped = cli(&compact, &["git", "map", &blob]);
+        let id = mapped["native"].as_str().unwrap();
+        assert!(
+            !compact
+                .join(".ravel/pool/objects")
+                .join(&id[..2])
+                .join(&id[2..])
+                .exists()
+        );
+        let metadata = rusqlite::Connection::open(compact.join(".ravel/state.sqlite")).unwrap();
+        let floor: u32 = metadata
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(floor, 17);
+        cli(&compact, &["verify", "--deep"]);
+        let returned = home.join("returned.git");
+        cli(
+            &compact,
+            &[
+                "git",
+                "export",
+                "--algorithm",
+                algorithm,
+                "--into",
+                returned.to_str().unwrap(),
+            ],
+        );
+        assert_eq!(git(&returned, &["rev-parse", "HEAD"]), tip);
+        assert_eq!(git(&returned, &["rev-parse", "HEAD:content"]), blob);
+        git(&returned, &["fsck", "--strict"]);
+    }
+}
+
+#[test]
 fn reserved_windows_devices_can_roundtrip_only_as_bare_git_history() {
     use std::{io::Write, process::Stdio};
     if !external_git() {

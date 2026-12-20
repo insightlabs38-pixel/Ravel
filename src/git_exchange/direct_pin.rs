@@ -9,12 +9,16 @@ pub struct GitImportOptions {
     pub preserve_object_tags: bool,
     pub preserve_encoding: bool,
     pub preserve_device_names: bool,
+    pub compact_blobs: bool,
     pub large_blob_budget: Option<u64>,
 }
 
 /// Source-independent import policy; the donor/ref selection stays separate.
 impl GitImportOptions {
     pub(super) fn limits(&self) -> io::Result<ImportLimits> {
+        if self.compact_blobs {
+            large_stream::supported_platform()?;
+        }
         if self.checkout && self.preserve_gitlinks {
             return Err(invalid(
                 "checkout does not materialize independent Git submodule pins",
@@ -30,6 +34,7 @@ impl GitImportOptions {
             preserve_object_tags: self.preserve_object_tags,
             preserve_encoding: self.preserve_encoding,
             preserve_device_names: self.preserve_device_names,
+            compact_blobs: self.compact_blobs,
             preserve_signed: self.preserve_signed,
             large_blob_budget: self.large_blob_budget,
             ..NORMAL_IMPORT

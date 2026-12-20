@@ -117,6 +117,7 @@ pub(crate) fn translate_bound_tree(
         let mut reader = ImportReader {
             git: &git,
             pool,
+            blob_ingest: None,
             map: HashMap::new(),
             limits: ImportLimits {
                 total_bytes: Some(tree_budget),

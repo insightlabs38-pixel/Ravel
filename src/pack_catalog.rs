@@ -136,6 +136,15 @@ impl RestorePack {
         self.writer.push(input, id, len)
     }
 
+    pub(crate) fn push_preframed(
+        &mut self,
+        input: &mut impl Read,
+        id: ObjectId,
+        len: u64,
+    ) -> io::Result<()> {
+        self.writer.push_preframed(input, id, len)
+    }
+
     pub(crate) fn publish(self) -> io::Result<Attachment> {
         let (stage, count) = self.writer.finish()?;
         let expected = physical_size(stage.as_file())?;

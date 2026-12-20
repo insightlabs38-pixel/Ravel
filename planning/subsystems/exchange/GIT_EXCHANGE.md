@@ -588,6 +588,23 @@ Reproduce with `bash scripts/git-encoding-holdout.sh RAVEL QOI_BARE SCRATCH`.
 
 ### Larger packed interoperability holdout
 
+Use `--compact-blobs` to import ordinary Git history directly into the
+existing verified native Blob pack format. Small encoded records are
+spooled privately, and only object identities and offsets are sorted in
+memory. The importer does not first write a loose copy of every Blob.
+Existing pack bounds split the input into verified packs automatically.
+Explicit oversized streaming inputs and tiny Gitlink witnesses stay
+loose. Neither Git nor native IDs change; native packs require an
+existing pack-aware reader.
+
+The [paired Ravel and QOI runs](../../research/exchange/GIT_COMPACT_IMPORT_REAL.jsonl)
+reproduced the same Git and native histories. Allocated pool storage
+fell from 102.43 to 42.00 MB for Ravel (597 Commits), and from 5.89
+to 3.74 MB for QOI (379 Commits). Independent Git strict checks passed.
+These are final pool sizes, not peak temporary space or benchmark claims
+about every filesystem. Reproduce with
+`scripts/git-compact-import-holdout.sh RAVEL GIT_REPOSITORY REVISION SCRATCH`.
+
 The explicit large-Blob path round-tripped one real 544,122,880-byte Rust
 toolchain tar in both SHA-1 and SHA-256 repositories. The packed inputs were
 about 189 MB; a fresh reverse Git export reproduced the exact tip and Blob

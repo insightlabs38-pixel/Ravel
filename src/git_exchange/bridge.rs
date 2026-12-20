@@ -182,6 +182,7 @@ fn fetch_bridge_mode(
     let mut importer = ImportReader {
         git: &source,
         pool: &mut population,
+        blob_ingest: None,
         map: boundary
             .map(|(git, id)| {
                 (
