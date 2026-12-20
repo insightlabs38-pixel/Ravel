@@ -646,6 +646,12 @@ enum GitCommand {
         /// Reuse the prior exact native tracking tip, then verify the whole new closure.
         #[arg(long, conflicts_with = "plan")]
         reuse_boundary: bool,
+        /// Admit this many decoded bytes of oversized Blobs in the exact retained source.
+        #[arg(long)]
+        large_blob_budget: Option<u64>,
+        /// Admit this many decoded bytes of newly translated Git objects.
+        #[arg(long)]
+        decoded_byte_budget: Option<u64>,
     },
     /// Preview or advance a local bare Git branch from an exact native revision.
     BridgePush {
@@ -2372,6 +2378,8 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
             preserve_signed,
             plan,
             reuse_boundary,
+            large_blob_budget,
+            decoded_byte_budget,
         } => {
             let repo = repository_at(cli)?;
             let request = git_exchange::GitBridgeRequest {
@@ -2383,11 +2391,15 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
                 preserve_signed: *preserve_signed,
                 preview: *plan,
             };
-            let result = if *reuse_boundary {
-                git_exchange::fetch_bridge_with_boundary(&repo, &request)?
-            } else {
-                git_exchange::fetch_bridge(&repo, &request)?
-            };
+            let result = git_exchange::fetch_bridge_with_options(
+                &repo,
+                &request,
+                git_exchange::GitBridgeFetchOptions {
+                    reuse_boundary: *reuse_boundary,
+                    large_blob_budget: *large_blob_budget,
+                    decoded_byte_budget: *decoded_byte_budget,
+                },
+            )?;
             if cli.json {
                 writeln!(out, "{}", json!({"schema":1,"bridge":result}))
             } else {

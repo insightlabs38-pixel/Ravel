@@ -752,6 +752,16 @@ physical allocation comparisons, not an import throughput claim.
 
 ### Large Blobs in local outbound handoffs
 
+The inbound `git bridge-fetch --large-blob-budget BYTES` streams
+oversized objects from approved local Git. An optional `--decoded-byte-budget`
+independently bounds newly translated Git bytes and can widen the default
+scratch byte admission for `--plan`. Boundary reuse does not waive the
+explicit large-Blob budget on retained history. A rejected operation
+does not move the tracking ref or alter the active working tree.
+The [Ravel SHA-256 and QOI SHA-1 holdouts](../../research/vcs/GIT_BRIDGE_INBOUND_LARGE_RAVEL_QOI.json)
+retained the exact 72 MiB input after a later Git commit removed it.
+Both matched the historical bytes with the sender offline.
+
 `ravel git bridge-push ... --large-blob-budget BYTES` admits the aggregate
 decoded size of large Blobs in the entire proposed branch closure. It
 keeps the exact native-tip and expected Git-ref guards. Oversized Blobs

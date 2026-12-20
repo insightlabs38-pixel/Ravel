@@ -38,7 +38,8 @@ pub use ref_set::{RefSet, capture_ref_set, capture_ref_set_with_reftable, import
 mod large_stream;
 mod packed_export;
 pub use bridge::{
-    GitBridgeBoundary, GitBridgeFetch, GitBridgeRequest, fetch_bridge, fetch_bridge_with_boundary,
+    GitBridgeBoundary, GitBridgeFetch, GitBridgeFetchOptions, GitBridgeRequest, fetch_bridge,
+    fetch_bridge_with_boundary, fetch_bridge_with_options,
 };
 pub use bridge_push::{
     GitBridgePush, GitBridgePushOptions, GitBridgePushRequest, push_bridge,
@@ -1254,7 +1255,7 @@ impl<'a> ImportReader<'a, '_> {
                 .bytes
                 .checked_add(length)
                 .filter(|bytes| *bytes <= limit)
-                .ok_or_else(|| invalid("Git check exceeds its decoded input budget"))?;
+                .ok_or_else(|| invalid("Git import exceeds its decoded input budget"))?;
         }
         Ok(())
     }

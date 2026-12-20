@@ -14,6 +14,16 @@ pub struct GitBridgeRequest<'a> {
     pub preview: bool,
 }
 
+#[derive(Clone, Copy, Default)]
+pub struct GitBridgeFetchOptions {
+    /// Reuse the exact prior tracking tip; independently verify its retained closure.
+    pub reuse_boundary: bool,
+    /// Logical bytes of all oversized Blobs in the resulting exact source closure.
+    pub large_blob_budget: Option<u64>,
+    /// Exact decoded Git bytes admitted for the translated (non-reused) portion.
+    pub decoded_byte_budget: Option<u64>,
+}
+
 #[derive(Debug, Serialize)]
 pub struct GitBridgeFetch {
     pub algorithm: &'static str,
@@ -52,7 +62,7 @@ pub fn fetch_bridge(
     repo: &Repository,
     request: &GitBridgeRequest<'_>,
 ) -> io::Result<GitBridgeFetch> {
-    fetch_bridge_mode(repo, request, false)
+    fetch_bridge_with_options(repo, request, GitBridgeFetchOptions::default())
 }
 
 /// Reuse only the previously confirmed exact Git/native branch tip. The
@@ -61,19 +71,37 @@ pub fn fetch_bridge_with_boundary(
     repo: &Repository,
     request: &GitBridgeRequest<'_>,
 ) -> io::Result<GitBridgeFetch> {
-    if request.preview {
+    fetch_bridge_with_options(
+        repo,
+        request,
+        GitBridgeFetchOptions {
+            reuse_boundary: true,
+            ..Default::default()
+        },
+    )
+}
+
+pub fn fetch_bridge_with_options(
+    repo: &Repository,
+    request: &GitBridgeRequest<'_>,
+    options: GitBridgeFetchOptions,
+) -> io::Result<GitBridgeFetch> {
+    let GitBridgeFetchOptions {
+        reuse_boundary,
+        large_blob_budget,
+        decoded_byte_budget,
+    } = options;
+    if decoded_byte_budget == Some(0) {
+        return Err(invalid("decoded Git bridge byte budget must be positive"));
+    }
+    if reuse_boundary && request.preview {
         return Err(invalid(
             "boundary reuse requires the existing native storage, not a scratch preview",
         ));
     }
-    fetch_bridge_mode(repo, request, true)
-}
-
-fn fetch_bridge_mode(
-    repo: &Repository,
-    request: &GitBridgeRequest<'_>,
-    reuse_boundary: bool,
-) -> io::Result<GitBridgeFetch> {
+    if large_blob_budget.is_some() {
+        large_stream::supported_platform()?;
+    }
     let expected = GitId::from_hex(request.expected_git.as_bytes()).map_err(git_err)?;
     if expected.to_string() != request.expected_git {
         return Err(invalid("an exact canonical Git object name is required"));
@@ -117,7 +145,7 @@ fn fetch_bridge_mode(
             let tip = request
                 .expected_local
                 .ok_or_else(|| invalid("bridge ref has no exact native tip"))?;
-            repo.verify_commit_closure(tip)?;
+            verify_bridge_source(repo, tip, large_blob_budget)?;
             if read_selected_source_refs(&source, Some(request.upstream))?.0 != frozen
                 || local_expectation(&db, request)? != prior
             {
@@ -179,6 +207,11 @@ fn fetch_bridge_mode(
         repo
     };
     let mut population = target.pool().record_population();
+    let defaults = if request.preview {
+        DISPOSABLE_CHECK
+    } else {
+        NORMAL_IMPORT
+    };
     let mut importer = ImportReader {
         git: &source,
         pool: &mut population,
@@ -198,14 +231,12 @@ fn fetch_bridge_mode(
             .collect(),
         limits: ImportLimits {
             preserve_signed: request.preserve_signed,
-            ..if request.preview {
-                DISPOSABLE_CHECK
-            } else {
-                NORMAL_IMPORT
-            }
+            large_blob_budget,
+            total_bytes: decoded_byte_budget.or(defaults.total_bytes),
+            ..defaults
         },
         bytes: 0,
-        large_bytes_left: None,
+        large_bytes_left: large_blob_budget,
         preserved_signed_commits: 0,
         preserved_signed_tags: 0,
         preserved_encoded_commits: 0,
@@ -225,7 +256,7 @@ fn fetch_bridge_mode(
             ));
         }
     }
-    target.verify_commit_closure(tip.id)?;
+    verify_bridge_source(target, tip.id, large_blob_budget)?;
     let (map, preserved_signed_commits) = (importer.map, importer.preserved_signed_commits);
     if request.expected_local == Some(tip.id) {
         return Err(invalid(
@@ -303,6 +334,31 @@ fn fetch_bridge_mode(
             translated_objects: map.len() - 1,
         }),
     })
+}
+
+fn verify_bridge_source(
+    repo: &Repository,
+    tip: ObjectId,
+    large_blob_budget: Option<u64>,
+) -> io::Result<()> {
+    let Some(mut left) = large_blob_budget else {
+        return repo.verify_commit_closure(tip);
+    };
+    crate::verify::walk_with_blob_check(
+        repo,
+        vec![(Kind::Commit, tip)],
+        |_, _| Ok(()),
+        |id| {
+            let length = repo.pool().blob_length(id)?;
+            if length > MAX_OBJECT_BYTES {
+                left = left.checked_sub(length).ok_or_else(|| {
+                    invalid("verified Git bridge closure exceeds the approved large-Blob budget")
+                })?;
+            }
+            repo.pool().verify_blob(id)
+        },
+    )?;
+    Ok(())
 }
 
 fn extends_git(source: &gix::Repository, tip: GitId, ancestor: GitId) -> io::Result<bool> {

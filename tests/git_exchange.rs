@@ -5129,3 +5129,129 @@ fn disposable_packed_git_check_keeps_budgets_and_extended_git_semantics_independ
         assert_eq!(git(&source, &["rev-parse", "HEAD"]), prior);
     }
 }
+
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[test]
+fn inbound_git_bridge_streams_wide_history_and_charges_a_reused_boundary() {
+    use std::io::{Read, Seek, SeekFrom, Write};
+    if !external_git() {
+        return;
+    }
+    const BYTES: u64 = (64 << 20) + 17;
+    let temp = tempfile::tempdir().unwrap();
+    let source = source_with_algorithm(temp.path(), "wide-sender", "sha256");
+    let mut file = fs::File::create(source.join("payload.bin")).unwrap();
+    file.set_len(BYTES).unwrap();
+    file.seek(SeekFrom::End(-5)).unwrap();
+    file.write_all(b"exact").unwrap();
+    drop(file);
+    git(&source, &["add", "payload.bin"]);
+    git(&source, &["commit", "-m", "retain a wide input"]);
+    let first = git(&source, &["rev-parse", "HEAD"]);
+    let target = temp.path().join("wide-receiver");
+    fs::create_dir(&target).unwrap();
+    let repo = Repository::initialize(&target).unwrap();
+    fs::write(target.join("untouched"), b"local working bytes").unwrap();
+    let branch = "incoming".parse().unwrap();
+    let attempt = |tip: &str, extra: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_ravel"))
+            .arg("--json")
+            .arg("--at")
+            .arg(&target)
+            .args(["git", "bridge-fetch"])
+            .arg(&source)
+            .args([
+                "--branch",
+                "main",
+                "--expect-git",
+                tip,
+                "--into",
+                "incoming",
+            ])
+            .args(extra)
+            .output()
+            .unwrap()
+    };
+    let accept = |out: std::process::Output| -> serde_json::Value {
+        assert!(out.status.success(), "{out:?}");
+        serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap()["bridge"].clone()
+    };
+    assert!(!attempt(&first, &["--plan"]).status.success());
+    let exact = BYTES.to_string();
+    let low = (BYTES - 1).to_string();
+    let refused = attempt(&first, &["--large-blob-budget", &low]);
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("budget"));
+    let plan = accept(attempt(&first, &["--plan", "--large-blob-budget", &exact]));
+    assert_eq!(plan["published"], false);
+    assert_eq!(repo.read_branch(&branch).unwrap(), None);
+    let denied_decoded = attempt(
+        &first,
+        &["--large-blob-budget", &exact, "--decoded-byte-budget", &low],
+    );
+    assert!(!denied_decoded.status.success());
+    assert!(String::from_utf8_lossy(&denied_decoded.stderr).contains("decoded input budget"));
+    assert_eq!(repo.read_branch(&branch).unwrap(), None);
+    let transfer_budget = (BYTES + (1 << 20)).to_string();
+    let initial = accept(attempt(
+        &first,
+        &[
+            "--large-blob-budget",
+            &exact,
+            "--decoded-byte-budget",
+            &transfer_budget,
+        ],
+    ));
+
+    assert_eq!(initial["native_tip"], plan["native_tip"]);
+    assert_eq!(initial["published"], true);
+    let previous = initial["native_tip"].as_str().unwrap();
+    git(&source, &["rm", "payload.bin"]);
+    git(
+        &source,
+        &["commit", "-m", "remove the wide file from the current tree"],
+    );
+    let second = git(&source, &["rev-parse", "HEAD"]);
+    let with_boundary = |budget: &str| {
+        attempt(
+            &second,
+            &[
+                "--expect-local",
+                previous,
+                "--reuse-boundary",
+                "--large-blob-budget",
+                budget,
+            ],
+        )
+    };
+    let denied = with_boundary(&low);
+    assert!(!denied.status.success());
+    assert!(String::from_utf8_lossy(&denied.stderr).contains("verified Git bridge closure"));
+    assert_eq!(
+        repo.read_branch(&branch).unwrap(),
+        Some(previous.parse().unwrap())
+    );
+    let advanced = accept(with_boundary(&exact));
+    assert_eq!(advanced["published"], true);
+    assert_eq!(advanced["reused_boundary"]["git_commit"], first);
+    assert_eq!(advanced["git_tip"], second);
+    fs::rename(&source, temp.path().join("sender-offline")).unwrap();
+    let exported = temp.path().join("old-input");
+    repo.materialize_paths(
+        &ravel::selector::Revision::Commit(previous.parse().unwrap()),
+        &exported,
+        &["payload.bin".parse().unwrap()],
+    )
+    .unwrap();
+    let mut retained = fs::File::open(exported.join("payload.bin")).unwrap();
+    assert_eq!(retained.metadata().unwrap().len(), BYTES);
+    retained.seek(SeekFrom::End(-5)).unwrap();
+    let mut tail = [0; 5];
+    retained.read_exact(&mut tail).unwrap();
+    assert_eq!(&tail, b"exact");
+    assert_eq!(repo.current_branch().unwrap().as_str(), "main");
+    assert_eq!(
+        fs::read(target.join("untouched")).unwrap(),
+        b"local working bytes"
+    );
+}
