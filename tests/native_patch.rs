@@ -628,3 +628,116 @@ fn sparse_edit_slice_captures_exact_add_edit_and_opted_in_removal_without_touchi
         b"elsewhere"
     );
 }
+
+#[test]
+fn portable_edit_slice_captures_without_original_and_matches_online_patch() {
+    let scratch = tempfile::tempdir().unwrap();
+    let root = scratch.path();
+    let (source, repo, _) = ready(root, "source");
+    let main = "main".parse().unwrap();
+    let initial = [
+        ("nested/a/old", "identical subtree original ordinary body"),
+        ("nested/b/old", "identical subtree original ordinary body"),
+        (
+            "private-metadata/sibling",
+            "NEVER COPY THIS INDEPENDENT FILE BODY",
+        ),
+    ];
+    for (file, body) in initial {
+        fs::create_dir_all(source.join(file).parent().unwrap()).unwrap();
+        fs::write(source.join(file), body).unwrap();
+    }
+    repo.stage_files(
+        initial
+            .iter()
+            .map(|(name, _)| name.parse().unwrap())
+            .collect(),
+    )
+    .unwrap();
+    let base = repo
+        .commit_staged(&main, who(), b"nested selections".to_vec())
+        .unwrap();
+    let slice = root.join("slice");
+    let receipt = json(cli(
+        &source,
+        &[
+            "patch",
+            "slice",
+            "--from",
+            &base.to_string(),
+            "--path",
+            "nested/a",
+            "--path",
+            "nested/b",
+            "--into",
+            slice.to_str().unwrap(),
+            "--portable",
+        ],
+    ));
+    let id = receipt["edit_slice"]["id"].as_str().unwrap();
+    assert!(!slice.join("files/private-metadata").exists());
+    let proof = slice.join("base-metadata.rvs");
+    let exact_proof = fs::read(&proof).unwrap();
+    for body in initial.map(|(_, body)| body) {
+        assert!(
+            !exact_proof
+                .windows(body.len())
+                .any(|window| window == body.as_bytes())
+        );
+    }
+    assert_eq!(
+        receipt["edit_slice"]["portable_metadata_bytes"],
+        exact_proof.len()
+    );
+    fs::write(
+        slice.join("files/nested/a/old"),
+        b"updated on a repository-free machine",
+    )
+    .unwrap();
+    fs::rename(
+        slice.join("files/nested/b/old"),
+        slice.join("files/nested/b/renamed"),
+    )
+    .unwrap();
+    let captured = |at: &Path, out: &Path, offline: bool| {
+        let mut args = vec![
+            "patch",
+            "capture-slice",
+            slice.to_str().unwrap(),
+            "--expect-slice",
+            id,
+            "--include-removals",
+            "--compact",
+            "--into",
+            out.to_str().unwrap(),
+        ];
+        if offline {
+            args.push("--offline");
+        }
+        cli(at, &args)
+    };
+    let online = root.join("online.rvp");
+    let expected = json(captured(&source, &online, false));
+    assert_eq!(expected["patch"]["paths"], 3);
+    assert_eq!(expected["patch"]["bodies"], 1);
+    drop(repo);
+    fs::rename(&source, root.join("detached-original")).unwrap();
+    let disconnected = root.join("disconnected");
+    fs::create_dir(&disconnected).unwrap();
+    let result = root.join("offline.rvp");
+    assert!(!captured(&disconnected, &result, false).status.success());
+    let mut tampered = exact_proof.clone();
+    tampered[16] ^= 1;
+    for failed in [&tampered[..], &exact_proof[..exact_proof.len() - 1]] {
+        fs::write(&proof, failed).unwrap();
+        assert!(!captured(&disconnected, &result, true).status.success() && !result.exists());
+    }
+    let mut extra = exact_proof.clone();
+    extra.push(0);
+    fs::write(&proof, extra).unwrap();
+    assert!(!captured(&disconnected, &result, true).status.success() && !result.exists());
+    fs::write(&proof, exact_proof).unwrap();
+    assert_eq!(json(captured(&disconnected, &result, true)), expected);
+    assert_eq!(fs::read(result).unwrap(), fs::read(online).unwrap());
+    assert_eq!(fs::read_dir(disconnected).unwrap().count(), 0);
+}

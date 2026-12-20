@@ -31,6 +31,10 @@ pub(super) enum PatchCommand {
         path: Vec<ravel::path::RepoPath>,
         #[arg(long)]
         into: PathBuf,
+        /// Include exact base metadata for capture without the original repository.
+        /// Ancestor trees can reveal names outside the selection, but not their content.
+        #[arg(long)]
+        portable: bool,
     },
     /// Turn edits in a slice into an exact native patch without staging or publishing.
     CaptureSlice {
@@ -45,6 +49,9 @@ pub(super) enum PatchCommand {
         include_removals: bool,
         #[arg(long)]
         compact: bool,
+        /// Use the retained base witness without opening any source repository.
+        #[arg(long)]
+        offline: bool,
     },
     /// Verify and stage a patch against the exact active tip; leave files untouched.
     Stage {
@@ -58,7 +65,6 @@ pub(super) enum PatchCommand {
 }
 
 pub(super) fn run(cli: &crate::Cli, command: &PatchCommand) -> io::Result<()> {
-    let repo = crate::repository_at(cli)?;
     let mut out = io::stdout().lock();
     match command {
         PatchCommand::Create {
@@ -68,6 +74,7 @@ pub(super) fn run(cli: &crate::Cli, command: &PatchCommand) -> io::Result<()> {
             compact,
             paths,
         } => {
+            let repo = crate::repository_at(cli)?;
             let result = if !paths.is_empty() {
                 repo.write_patch_under(from, to, into, paths, *compact)?
             } else if *compact {
@@ -86,8 +93,14 @@ pub(super) fn run(cli: &crate::Cli, command: &PatchCommand) -> io::Result<()> {
                 )
             }
         }
-        PatchCommand::Slice { from, path, into } => {
-            let result = repo.create_edit_slice(from, path, into)?;
+        PatchCommand::Slice {
+            from,
+            path,
+            into,
+            portable,
+        } => {
+            let repo = crate::repository_at(cli)?;
+            let result = repo.create_edit_slice(from, path, into, *portable)?;
             if cli.json {
                 writeln!(out, "{}", json!({"schema":1,"edit_slice":result}))
             } else {
@@ -106,9 +119,25 @@ pub(super) fn run(cli: &crate::Cli, command: &PatchCommand) -> io::Result<()> {
             into,
             include_removals,
             compact,
+            offline,
         } => {
-            let result =
-                repo.capture_edit_slice(slice, *expect_slice, into, *include_removals, *compact)?;
+            let result = if *offline {
+                ravel::repository::Repository::capture_portable_slice(
+                    slice,
+                    *expect_slice,
+                    into,
+                    *include_removals,
+                    *compact,
+                )?
+            } else {
+                crate::repository_at(cli)?.capture_edit_slice(
+                    slice,
+                    *expect_slice,
+                    into,
+                    *include_removals,
+                    *compact,
+                )?
+            };
             if cli.json {
                 writeln!(
                     out,
@@ -128,7 +157,7 @@ pub(super) fn run(cli: &crate::Cli, command: &PatchCommand) -> io::Result<()> {
             expect,
             check,
         } => {
-            let result = repo.stage_patch(file, expect, *check)?;
+            let result = crate::repository_at(cli)?.stage_patch(file, expect, *check)?;
             if cli.json {
                 writeln!(out, "{}", json!({"schema":1,"result":result}))
             } else if *check {

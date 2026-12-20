@@ -15,6 +15,8 @@ use cap_std::{
 use std::{fs, path::PathBuf};
 use uuid::Uuid;
 
+mod proof;
+
 const MARKER: &str = "selection.json";
 const WORK: &str = "files";
 const MAX_SCANNED: usize = 1_000_000;
@@ -27,6 +29,7 @@ pub struct EditSlice {
     pub repository: Uuid,
     pub base: String,
     pub paths: Vec<String>,
+    pub portable_metadata_bytes: Option<u64>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -45,6 +48,7 @@ impl Repository {
         revision: &Revision,
         paths: &[RepoPath],
         into: &Path,
+        portable: bool,
     ) -> io::Result<EditSlice> {
         if !cfg!(any(target_os = "linux", target_os = "macos", windows)) {
             return invalid("edit slices require atomic new-directory publication");
@@ -72,12 +76,14 @@ impl Repository {
         };
         let raw = serde_json::to_vec(&selected_marker).map_err(io::Error::other)?;
         let id = crate::object::blob_id(&raw);
-        bundle::restore_new(
+        let portable_metadata_bytes = bundle::restore_new(
             &path,
             |private| {
                 self.materialize_paths(&Revision::Commit(base), &private.join(WORK), &selected)?;
                 crate::io::publish_new(&private.join(MARKER), &raw)?;
-                Ok(())
+                portable
+                    .then(|| proof::write(self, base, &scope, private))
+                    .transpose()
             },
             || {},
         )?;
@@ -86,6 +92,7 @@ impl Repository {
             repository: selected_marker.repository,
             base: selected_marker.base,
             paths: selected_marker.paths,
+            portable_metadata_bytes,
         })
     }
 
@@ -100,13 +107,50 @@ impl Repository {
         include_removals: bool,
         compressed: bool,
     ) -> io::Result<PatchReceipt> {
+        Self::capture_slice(
+            Some(self),
+            slice,
+            expected_slice,
+            into,
+            include_removals,
+            compressed,
+        )
+    }
+
+    /// Capture from an independently pinned slice and its exact metadata witness.
+    /// No original repository, working copy, or network is needed.
+    pub fn capture_portable_slice(
+        slice: &Path,
+        expected_slice: ObjectId,
+        into: &Path,
+        include_removals: bool,
+        compressed: bool,
+    ) -> io::Result<PatchReceipt> {
+        Self::capture_slice(
+            None,
+            slice,
+            expected_slice,
+            into,
+            include_removals,
+            compressed,
+        )
+    }
+
+    fn capture_slice(
+        source: Option<&Self>,
+        slice: &Path,
+        expected_slice: ObjectId,
+        into: &Path,
+        include_removals: bool,
+        compressed: bool,
+    ) -> io::Result<PatchReceipt> {
         let capsule = fs::canonicalize(slice)?;
-        if capsule.starts_with(&self.info().root) {
+        if source.is_some_and(|repo| capsule.starts_with(&repo.info().root)) {
             return invalid("edit slice must be outside the source worktree");
         }
         let destination = private_destination(into)?;
         if destination.starts_with(&capsule)
-            || destination.starts_with(self.info().root.join(".ravel"))
+            || source.is_some_and(|repo| destination.starts_with(repo.info().root.join(".ravel")))
         {
             return invalid("captured patch must be outside the slice and repository metadata");
         }
@@ -125,7 +169,7 @@ impl Repository {
         }
         let marker: Selection = serde_json::from_slice(&raw).map_err(io::Error::other)?;
         crate::io::require_canonical_json(&marker, &raw, "edit slice selection is not canonical")?;
-        if marker.schema != 1 || marker.repository != self.info().id {
+        if marker.schema != 1 || source.is_some_and(|repo| marker.repository != repo.info().id) {
             return invalid("edit slice belongs to another source repository");
         }
         let base = marker.base.parse::<ObjectId>().map_err(io::Error::other)?;
@@ -141,8 +185,15 @@ impl Repository {
         if !scope.roots().iter().eq(paths.iter()) {
             return invalid("edit slice path roots are not canonical");
         }
-        let baseline = crate::history::load_commit(self, base)?;
-        let before = self.commit_files_under(Some(base), scope.roots())?;
+        let witness;
+        let baseline_repo = if let Some(source) = source {
+            source
+        } else {
+            witness = tempfile::tempdir()?;
+            &proof::read(&root, base, &scope, witness.path())?
+        };
+        let baseline = crate::history::load_commit(baseline_repo, base)?;
+        let before = baseline_repo.commit_files_under(Some(base), scope.roots())?;
         if before.is_empty()
             || !before
                 .values()
@@ -202,7 +253,8 @@ impl Repository {
         if changes.is_empty() && removed.is_empty() {
             return invalid("edit slice contains no changes");
         }
-        let root = self.edit_tree_in(stage.pool(), Some(baseline.root), changes, removed)?;
+        let root =
+            baseline_repo.edit_tree_in(stage.pool(), Some(baseline.root), changes, removed)?;
         let identity = Identity {
             name: b"Ravel edit slice".to_vec(),
             email: b"edit-slice@ravel.invalid".to_vec(),
@@ -224,8 +276,8 @@ impl Repository {
                 Transition::Remove { old } => (Some(old), None),
                 Transition::Replace { old, new } => (Some(old), Some(new)),
             };
-            if let Some((_, id)) = previous {
-                self.pool().verify_blob(id)?;
+            if let (Some(source), Some((_, id))) = (source, previous) {
+                source.pool().verify_blob(id)?;
             }
             rows.push(Row {
                 path: path.as_str().to_owned(),
@@ -243,7 +295,7 @@ impl Repository {
             compressed,
         )?;
         drop(stage);
-        scratch.close()?;
+        drop(scratch);
         Ok(patch)
     }
 }

@@ -1,0 +1,53 @@
+[
+  {
+    "profile": "ravel",
+    "git_revision": "8f9351f43523a2488f304ee66bd23d594efbc5571e0e5b07075b5e63226efd99",
+    "slice": {
+      "base": "133476e6f4bb7cf74786ad84682ffd6e22d2bc15d52e8520019dfdcdff94d7f6",
+      "id": "b944bc21247dcae88117a21ca85ab13949c1cc9318c9c619019500e5bf238108",
+      "paths": [
+        "examples/static"
+      ],
+      "portable_metadata_bytes": 1011,
+      "repository": "fc565b92-d643-418f-9178-4de458ae0385"
+    },
+    "patch": {
+      "bodies": 2,
+      "paths": 3,
+      "payload_bytes": 298,
+      "source_from": "133476e6f4bb7cf74786ad84682ffd6e22d2bc15d52e8520019dfdcdff94d7f6",
+      "source_to": "885662808802765ade8d73e21eca5af1d0529892d55fcacf9d2500d801bd8898"
+    },
+    "patch_bytes": 829,
+    "identical_online_and_offline_patch": true,
+    "source_and_repositoryless_capture": true,
+    "dirty_outside_unchanged": true,
+    "result_identical_to_independent_git_archive": true
+  },
+  {
+    "profile": "qoi",
+    "git_revision": "ffb2d2cb74a1de60819b21b939f7209aa53e91c1",
+    "slice": {
+      "base": "ec81f6110c7ab58dcf2623bd37309051bf164463aedbe512ab5ff72a52e9212b",
+      "id": "4d51a3a2f2f3b2174ca6ddc4dc21986fff413b77cedf825ffabb9cd141cc404f",
+      "paths": [
+        "README.md",
+        "qoi.h"
+      ],
+      "portable_metadata_bytes": 662,
+      "repository": "713b989e-d2ab-45bb-bfef-df599f487907"
+    },
+    "patch": {
+      "bodies": 1,
+      "paths": 2,
+      "payload_bytes": 18361,
+      "source_from": "ec81f6110c7ab58dcf2623bd37309051bf164463aedbe512ab5ff72a52e9212b",
+      "source_to": "2c77e89433146be132d7c8a9f43e2960fead49593fe9f47f9681a4e2d29c3d63"
+    },
+    "patch_bytes": 6270,
+    "identical_online_and_offline_patch": true,
+    "source_and_repositoryless_capture": true,
+    "dirty_outside_unchanged": true,
+    "result_identical_to_independent_git_archive": true
+  }
+]

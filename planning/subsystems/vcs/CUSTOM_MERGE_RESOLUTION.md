@@ -50,3 +50,16 @@ The [real Ravel holdout](../../research/vcs/NATIVE_EDIT_SLICE_RAVEL.json)
 captured an addition, edit and deletion in 826 compressed bytes. The recipient
 replayed it offline with the source and slice unavailable, retaining an
 independent commit and dirty work outside the scope.
+
+Add `--portable` to `patch slice` and `--offline` to `patch capture-slice`
+to capture changes on a separate machine with no source repository or network.
+The extra file contains the pinned base Commit and required Trees, no old
+file bodies or history. Ancestor Trees can disclose sibling names, modes and
+object IDs, so do not treat this option as a redaction mechanism. Continue
+to transmit the slice ID independently. The recipient checks actual
+preimages before staging, just as for an ordinary patch.
+
+On [Ravel and QOI](../../research/vcs/PORTABLE_EDIT_SLICE_REAL.json), offline
+capture produced byte-identical patches to capture with the original
+repository available. Both replays matched independent Git fixture bytes and
+retained unrelated dirty work.
