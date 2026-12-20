@@ -96,3 +96,27 @@ and both owning repositories were offline. The native fixture separately
 refuses a valid but unrelated Snapshot substituted for the real
 publication receipt. Run scripts/project-change-set-query-holdout.py
 RAVEL GIT OPAQUE_FILE SCRATCH GIT_PIN.
+
+### Reuse prepared catalog statements, not observed results
+
+The native catalog reader reuses three prepared SQLite statements for
+schema observation, Snapshot headers and pin rows on the same connection.
+It still reads and validates every selected row. A test changed a pin and
+the schema version on the same connection and checked the new observations,
+including refusal of a damaged pin.
+
+On the 320-Snapshot ripgrep history, ten alternating optimized ext4
+pairs took an exact full history query from **7.21→5.58 ms** (9 of 10
+wins) and a 192-Snapshot component interval from **5.83→4.60 ms**
+(10 of 10). The short interval improved less; the path-query cohort
+was mixed despite lower median. Whole-Project doctor was broadly
+unchanged at sparse and dense histories, both shallow and deep.
+Every reported row and doctor receipt matched. This is a history-query
+improvement, not faster complete storage verification.
+
+[History pairs](../../research/project/PROJECT_CATALOG_HISTORY_PAIRS.csv)
+and [doctor controls](../../research/project/PROJECT_CATALOG_DOCTOR_PAIRS.csv).
+Repeat using the existing `project-history-interval-holdout.py` and
+`project-pin-verification-holdout.py` drivers. Exact base `3d77288` binary:
+`60b5ad321b60e975f5ae53764790da218f0ddcd0c25b3df8d79bf88698b03b6d`;
+trial `f6c8ff590f63ea8ef40a22f3ffcee27f94e024d89698a15512d5d23cb3cb8d36`.

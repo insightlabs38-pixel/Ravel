@@ -1187,18 +1187,16 @@ fn read_snapshot_row(c: &Connection, id: ObjectId) -> io::Result<Option<StoredSn
         return Ok(None);
     }
     let row = c
-        .query_row(
-            "SELECT manifest,parent,content,pin_count FROM snapshots WHERE id=?1",
-            [&id.0[..]],
-            |r| {
-                Ok((
-                    r.get::<_, Vec<u8>>(0)?,
-                    r.get::<_, Option<Vec<u8>>>(1)?,
-                    r.get::<_, Vec<u8>>(2)?,
-                    r.get::<_, usize>(3)?,
-                ))
-            },
-        )
+        .prepare_cached("SELECT manifest,parent,content,pin_count FROM snapshots WHERE id=?1")
+        .map_err(sql_error)?
+        .query_row([&id.0[..]], |r| {
+            Ok((
+                r.get::<_, Vec<u8>>(0)?,
+                r.get::<_, Option<Vec<u8>>>(1)?,
+                r.get::<_, Vec<u8>>(2)?,
+                r.get::<_, usize>(3)?,
+            ))
+        })
         .optional()
         .map_err(sql_error)?;
     let Some((manifest, parent, content, count)) = row else {
@@ -1343,7 +1341,7 @@ fn read_pins(
     if count > 1024 {
         return Err(invalid("Snapshot exceeds pin limit"));
     }
-    let mut q = c.prepare(sql).map_err(sql_error)?;
+    let mut q = c.prepare_cached(sql).map_err(sql_error)?;
     let mut rows = q.query([key]).map_err(sql_error)?;
     let mut pins = Vec::new();
     while let Some(row) = rows.next().map_err(sql_error)? {
@@ -1444,7 +1442,9 @@ fn uuid(value: &str) -> io::Result<Uuid> {
     Uuid::parse_str(value).map_err(io::Error::other)
 }
 fn version(c: &Connection) -> io::Result<u32> {
-    c.query_row("PRAGMA user_version", [], |r| r.get(0))
+    c.prepare_cached("PRAGMA user_version")
+        .map_err(sql_error)?
+        .query_row([], |r| r.get(0))
         .map_err(sql_error)
 }
 fn invalid(message: &'static str) -> io::Error {
@@ -1761,6 +1761,53 @@ mod tests {
         assert_eq!(check(bad.id).unwrap()[0].id, bad.id);
         damage(bad.id);
         assert!(check(bad.id).is_err());
+    }
+
+    #[test]
+    fn reused_snapshot_statements_observe_current_rows_and_schema_on_one_connection() {
+        let root = tempfile::tempdir().unwrap();
+        let (project, _, _, pending) = fixture(root.path());
+        let expected = project.resume_snapshot(pending.operation).unwrap();
+        let connection = project.connection().unwrap();
+        assert_eq!(
+            read_snapshot(&connection, expected.id).unwrap(),
+            Some(expected.clone())
+        );
+        assert_eq!(
+            read_snapshot(&connection, expected.id).unwrap(),
+            Some(expected.clone())
+        );
+
+        // The cached statements must not retain values from a previous call.
+        let pin = expected.pins[0];
+        let update =
+            |tree: &[u8]| {
+                assert_eq!(
+                connection.execute(
+                    "UPDATE snapshot_pins SET tree_id=?3 WHERE snapshot=?1 AND component=?2",
+                    params![&expected.id.0[..], pin.component.to_string(), tree],
+                ).unwrap(),
+                1
+            );
+            };
+        update(&[0xd1; 32]);
+        assert!(read_snapshot(&connection, expected.id).is_err());
+        update(&pin.tree.0);
+        assert_eq!(
+            read_snapshot(&connection, expected.id).unwrap(),
+            Some(expected.clone())
+        );
+
+        let current = version(&connection).unwrap();
+        connection.pragma_update(None, "user_version", 1).unwrap();
+        assert!(read_snapshot(&connection, expected.id).unwrap().is_none());
+        connection
+            .pragma_update(None, "user_version", current)
+            .unwrap();
+        assert_eq!(
+            read_snapshot(&connection, expected.id).unwrap(),
+            Some(expected)
+        );
     }
 
     #[test]
