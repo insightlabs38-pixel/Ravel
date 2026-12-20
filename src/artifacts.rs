@@ -669,9 +669,20 @@ fn store_manifest(
 }
 
 fn verify_payloads(pool: &LoosePool, artifact: &Artifact) -> io::Result<()> {
+    let mut bodies = std::collections::BTreeMap::new();
     for item in &artifact.entries {
         let id = item.blob.parse().map_err(io::Error::other)?;
-        pool.copy_blob_sized(id, item.bytes, io::sink())?;
+        if bodies
+            .insert(id, item.bytes)
+            .is_some_and(|old| old != item.bytes)
+        {
+            return Err(invalid(
+                "artifact paths disagree about the length of one Blob",
+            ));
+        }
+    }
+    for (id, bytes) in bodies {
+        pool.copy_blob_sized(id, bytes, io::sink())?;
     }
     Ok(())
 }

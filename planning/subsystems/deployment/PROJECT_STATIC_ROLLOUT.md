@@ -210,3 +210,21 @@ In the real Ravel package fixture, repeated output layouts occupied
 unchanged source bundle. Local and isolated ZeroS3 recoveries preserved
 the selected executable and refused modified output; an unrelated valid
 output remained recoverable without the sender.
+
+## Serving larger exact Project outputs
+
+A disk-backed rollout's configured `--spool-budget` governs the whole
+logical release, independently of the build's `--output-budget`.
+Promotion checks the exact successful full Run and its immutable output
+IDs, then admits and verifies the entire selected provider payload
+before moving the desired generation. It does not make a second pass
+through an unrelated per-artifact ceiling. The in-memory and backend
+provider limits remain unchanged.
+
+A separate `project release-plan --artifact-budget BYTES` verifies
+without promotion and charges every logical route before reading
+payloads. Shared exact Blobs are checked once per artifact. A real
+Project fixture activated a 528 MiB logical site from 8.25 MiB of
+distinct assets, served the exact index, refused a one-byte-short
+rollout budget, then restored verified source from a compact release archive with both
+original repositories offline.

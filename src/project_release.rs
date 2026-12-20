@@ -1,6 +1,5 @@
 //! Read-only coherent Project release plans. This never promotes any deployment.
 use crate::{
-    object::ObjectId,
     project::{METADATA, Project},
     project_manifest::valid_name,
     run_store::RunStore,
@@ -146,9 +145,63 @@ impl Project {
         run: Uuid,
         spec: &ReleaseSpec,
     ) -> io::Result<ReleasePlan> {
+        self.release_plan_with_payload_budget(selector, run, spec, None)
+    }
+
+    /// Verify a plan's exact recorded outputs. An explicit receiver budget is
+    /// charged once per logical service, before any payload verification.
+    pub fn release_plan_with_payload_budget(
+        &self,
+        selector: &SnapshotSelector,
+        run: Uuid,
+        spec: &ReleaseSpec,
+        budget: Option<u64>,
+    ) -> io::Result<ReleasePlan> {
+        let store = RunStore::open(&self.info().root.join(METADATA), false)?
+            .with_artifact_byte_budget(budget);
+        let plan = self.plan_recorded_with(&store, selector, run, spec)?;
+        let mut checked = BTreeSet::new();
+        if let Some(mut remaining) = budget {
+            for service in &plan.evidence.services {
+                let id = service.artifact.parse().map_err(io::Error::other)?;
+                let artifact = store.artifact(id)?;
+                crate::preview::charge(
+                    &mut remaining,
+                    &artifact,
+                    "Project release plan exceeds its aggregate artifact byte budget",
+                )?;
+            }
+        }
+        for service in &plan.evidence.services {
+            let id = service.artifact.parse().map_err(io::Error::other)?;
+            if checked.insert(id) {
+                store.verify_artifact(id)?;
+            }
+        }
+        Ok(plan)
+    }
+
+    /// Resolve only the immutable recorded identities. Callers must carry
+    /// out their own provider admission and complete payload verification.
+    pub(crate) fn plan_recorded_release(
+        &self,
+        selector: &SnapshotSelector,
+        run: Uuid,
+        spec: &ReleaseSpec,
+    ) -> io::Result<ReleasePlan> {
+        let store = RunStore::open(&self.info().root.join(METADATA), false)?;
+        self.plan_recorded_with(&store, selector, run, spec)
+    }
+
+    fn plan_recorded_with(
+        &self,
+        store: &RunStore,
+        selector: &SnapshotSelector,
+        run: Uuid,
+        spec: &ReleaseSpec,
+    ) -> io::Result<ReleasePlan> {
         let ordered = spec.ordered()?;
         let snapshot = self.resolve_snapshot(selector)?;
-        let store = RunStore::open(&self.info().root.join(METADATA), false)?;
         let receipt = store.receipt(run)?;
         let id = snapshot.id.to_string();
         let content = snapshot.content.to_string();
@@ -162,7 +215,6 @@ impl Project {
             );
         }
         let artifacts = store.run_artifacts(run)?;
-        let mut verified = BTreeSet::new();
         let mut services = Vec::with_capacity(ordered.len());
         for service in ordered {
             let mut matches = artifacts.iter().filter(|(task, _)| task == &service.task);
@@ -175,10 +227,6 @@ impl Project {
             };
             if matches.next().is_some() || attempts.next().is_some() {
                 return invalid("Project release service has ambiguous output provenance");
-            }
-            let artifact_id = artifact.id.parse::<ObjectId>().map_err(io::Error::other)?;
-            if verified.insert(artifact_id) {
-                store.verify_artifact(artifact_id)?;
             }
             let mut requires = service.requires.clone();
             requires.sort_unstable();

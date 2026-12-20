@@ -892,3 +892,187 @@ fn overwrite_fixture_part(endpoint: &str, bucket: &str, prefix: &str, content: &
         .block_on(client.put(&path, wrong.into()))
         .unwrap();
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "hashes more than 512 MiB of logical output in a disposable Project"]
+fn spooled_project_policy_can_promote_and_recover_an_artifact_above_512_mib() {
+    use ravel::release_archive::ReleaseArchiveOptions;
+    let temp = tempfile::tempdir().unwrap();
+    let app_path = temp.path().join("app");
+    let root = temp.path().join("project");
+    fs::create_dir(&app_path).unwrap();
+    fs::create_dir(&root).unwrap();
+    let app = Repository::initialize(&app_path).unwrap();
+    let project = Project::initialize(&root, "wide-artifact").unwrap();
+    let branch = "main".parse().unwrap();
+    let part = (8u64 << 20) + (256 << 10);
+    let files: Vec<_> = (0..64).map(|i| format!("part{i:02}.bin")).collect();
+    let index = "wide output";
+    let total = part * files.len() as u64 + index.len() as u64;
+    let command = format!(
+        "printf '{index}' > index.html; truncate -s {part} part00.bin; {}",
+        files[1..]
+            .iter()
+            .map(|name| format!("ln part00.bin {name}"))
+            .collect::<Vec<_>>()
+            .join("; "),
+    );
+    let outputs: Vec<_> = files
+        .iter()
+        .map(String::as_str)
+        .chain(std::iter::once("index.html"))
+        .collect();
+    fs::write(
+        app_path.join("pipeline.toml"),
+        format!(
+            "schema=1\nname='wide'\n[[tasks]]\nname='build'\nargv={}\noutputs={}\n",
+            serde_json::json!(["/bin/sh", "-ec", command]),
+            serde_json::json!(outputs),
+        ),
+    )
+    .unwrap();
+    app.stage_files(vec!["pipeline.toml".parse().unwrap()])
+        .unwrap();
+    app.commit_staged(&branch, identity(), b"wide output".to_vec())
+        .unwrap();
+    project
+        .add_component(
+            &app,
+            ComponentSpec {
+                name: "app".into(),
+                mount: "app".into(),
+                role: "source".into(),
+                requires: vec![],
+            },
+        )
+        .unwrap();
+    let proposed = project
+        .prepare_snapshot(&branch, None, &BTreeMap::new())
+        .unwrap();
+    let published = project.resume_snapshot(proposed.operation).unwrap();
+    let selector = SnapshotSelector::Id(published.id);
+    let config = "pipeline.toml".parse().unwrap();
+    let plan = project.pipeline_plan(&selector, "app", &config).unwrap();
+    let store = RunStore::open(&root.join(".ravel-project"), true)
+        .unwrap()
+        .with_artifact_byte_budget(Some(total));
+    let run = store
+        .run_trusted_host(&plan, |path| {
+            project.materialize_snapshot(&selector, path).map(|_| ())
+        })
+        .unwrap();
+    assert_eq!(run.state, "succeeded");
+    let spec =
+        ReleaseSpec::parse("schema=1\nmigration='none'\n[[services]]\nname='wide'\ntask='build'\n")
+            .unwrap();
+    assert!(
+        project
+            .release_plan(&selector, run.id, &spec)
+            .unwrap_err()
+            .to_string()
+            .contains("byte budget")
+    );
+    let explicit = project
+        .release_plan_with_payload_budget(&selector, run.id, &spec, Some(total))
+        .unwrap();
+    project
+        .rollout_init_spooled("short", 26091, total - 1)
+        .unwrap();
+    assert!(
+        project
+            .rollout_promote("short", None, &selector, run.id, &spec)
+            .unwrap_err()
+            .to_string()
+            .contains("disk budget")
+    );
+    assert_eq!(project.rollout_status("short").unwrap().desired, None);
+    let candidate = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = candidate.local_addr().unwrap().port();
+    drop(candidate);
+    project.rollout_init_spooled("wide", port, total).unwrap();
+    let generation = project
+        .rollout_promote("wide", None, &selector, run.id, &spec)
+        .unwrap();
+    assert_eq!(generation.release, explicit.id);
+    use std::{
+        io::{Read, Write},
+        net::TcpStream,
+        process::Command,
+        time::Duration,
+    };
+    let mut serving = Command::new(env!("CARGO_BIN_EXE_ravel"))
+        .arg("--at")
+        .arg(&root)
+        .args(["project", "rollout", "serve", "wide", "--requests", "1"])
+        .spawn()
+        .unwrap();
+    let requested = (|| {
+        let mut socket = None;
+        for _ in 0..150 {
+            match TcpStream::connect(("127.0.0.1", port)) {
+                Ok(stream) => {
+                    socket = Some(stream);
+                    break;
+                }
+                Err(_) if serving.try_wait()?.is_none() => {
+                    std::thread::sleep(Duration::from_millis(20))
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        let mut socket =
+            socket.ok_or_else(|| std::io::Error::other("wide rollout never started"))?;
+        socket.set_read_timeout(Some(Duration::from_secs(3)))?;
+        write!(
+            socket,
+            "GET /wide/index.html HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+        )?;
+        let mut reply = String::new();
+        socket.read_to_string(&mut reply)?;
+        Ok::<_, std::io::Error>(reply)
+    })();
+    if requested.is_err() {
+        let _ = serving.kill();
+    }
+    assert!(serving.wait().unwrap().success());
+    let reply = requested.unwrap();
+    assert!(
+        reply.starts_with("HTTP/1.1 200") && reply.ends_with(index),
+        "{reply}"
+    );
+    #[cfg(feature = "signing")]
+    project.rollout_statement("wide", generation.id).unwrap();
+    let archive = temp.path().join("release");
+    let receipt = project
+        .export_static_generation_profile(
+            "wide",
+            generation.id,
+            &archive,
+            ReleaseArchiveOptions {
+                body_bank: true,
+                artifact_budget: Some(total),
+            },
+        )
+        .unwrap();
+    assert_eq!(receipt.logical_artifact_bytes, Some(total));
+    let physical_bodies: u64 = fs::read_dir(archive.join("blobs"))
+        .unwrap()
+        .map(|row| row.unwrap().metadata().unwrap().len())
+        .sum();
+    assert_eq!(physical_bodies, part + index.len() as u64);
+    let release = receipt.id.parse().unwrap();
+    drop(project);
+    drop(app);
+    fs::rename(&root, temp.path().join("project-offline")).unwrap();
+    fs::rename(&app_path, temp.path().join("app-offline")).unwrap();
+    let restored = temp.path().join("restored");
+    verify_static_generation_archive_with_artifact_budget(
+        &archive,
+        Some(release),
+        Some(&restored),
+        Some(total),
+    )
+    .unwrap();
+    assert!(!restored.join(".ravel-project/runtime").exists());
+}

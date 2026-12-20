@@ -164,10 +164,11 @@ impl crate::project::Project {
         let (rollout, selected, release) = self.rollout_generation_evidence(name, id)?;
         let expected_snapshot = release.snapshot.parse().map_err(io::Error::other)?;
         let spec = release.reconstruct_spec()?;
-        let verified = self.release_plan(
+        let verified = self.release_plan_with_payload_budget(
             &crate::snapshots::SnapshotSelector::Id(expected_snapshot),
             release.run,
             &spec,
+            rollout.spool_budget,
         )?;
         if verified.id != selected.release || release.identity()? != selected.release {
             return Err(invalid(

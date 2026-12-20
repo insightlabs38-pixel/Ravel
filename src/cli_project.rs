@@ -203,6 +203,9 @@ pub(super) enum ProjectCommand {
         snapshot: ravel::snapshots::SnapshotSelector,
         #[arg(long)]
         run: uuid::Uuid,
+        /// Admit this aggregate logical artifact count before reading release bodies.
+        #[arg(long)]
+        artifact_budget: Option<u64>,
     },
     /// Exercise exact trusted backend startup without activating a rollout.
     #[cfg(all(feature = "backend", unix))]
@@ -829,11 +832,17 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
             input,
             snapshot,
             run,
+            artifact_budget,
         } => {
             let bytes = ravel::io::read_bounded(File::open(input)?, 64 << 10)?;
             let text = std::str::from_utf8(&bytes).map_err(io::Error::other)?;
             let spec = ravel::project_release::ReleaseSpec::parse(text)?;
-            let plan = project.release_plan(snapshot, *run, &spec)?;
+            let plan = project.release_plan_with_payload_budget(
+                snapshot,
+                *run,
+                &spec,
+                *artifact_budget,
+            )?;
             if cli.json {
                 writeln!(out, "{}", json!({"schema":1,"plan":plan,"deployed":false}))
             } else {

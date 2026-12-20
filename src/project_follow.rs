@@ -208,7 +208,7 @@ impl Project {
         };
         let outcome = (|| {
             let spec = ReleaseSpec::parse(&rule.specification)?;
-            let plan = self.release_plan(&selection, run, &spec)?;
+            let plan = self.plan_recorded_release(&selection, run, &spec)?;
             self.rollout_activate(
                 name,
                 rule.expected,

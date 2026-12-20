@@ -225,7 +225,7 @@ impl Project {
         run: Uuid,
         spec: &ReleaseSpec,
     ) -> io::Result<ProjectGeneration> {
-        let plan = self.release_plan(selector, run, spec)?;
+        let plan = self.plan_recorded_release(selector, run, spec)?;
         self.rollout_activate(name, expected, &plan.id, &plan.evidence, Promotion::Manual)
     }
 
@@ -248,7 +248,7 @@ impl Project {
                     "no successful full Run for this exact Snapshot and pipeline",
                 )
             })?;
-        let plan = self.release_plan(&SnapshotSelector::Id(snapshot.id), run, spec)?;
+        let plan = self.plan_recorded_release(&SnapshotSelector::Id(snapshot.id), run, spec)?;
         let generation =
             self.rollout_activate(name, expected, &plan.id, &plan.evidence, Promotion::Latest)?;
         Ok((generation, run))
