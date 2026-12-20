@@ -10,6 +10,9 @@ README, install/command guides and demo belong to the release phase.
 
 ## Current checkpoint
 
+- **Portable draft review:** a verified capsule reproduces selected Change
+  Set diffs offline without importing drafts or moving refs.
+  [Exact real fixture](subsystems/exchange/PROJECT_EXCHANGE.md#review-a-draft-offline).
 - **Release anchors:** inspect one native tag or page by exact name; create
   a branch from `tag:NAME` or `commit:FULL_ID` without switching. The
   [263-Commit workflow](subsystems/vcs/TAG_INVENTORY.md) passed deep verification.

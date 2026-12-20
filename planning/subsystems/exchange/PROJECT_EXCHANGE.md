@@ -53,3 +53,31 @@ Interleaved ext4 pairs compared expand-then-restore against direct restore of th
 Freshly restored Project members now batch **directory** barriers while each independent repository is still initialization-locked and has no ready marker. File data and exact object bytes are verified and individually synced as before. A member flushes every touched shard and the objects directory, checks its complete archive closure and exact pins, and only then becomes ready. Existing repositories, shared pools, ordinary native bundles and S3 object installation retain their immediate publication barriers. An actual process cut with a populated staged object left the member unopenable and a clean retry verified the exact bytes.
 
 Using the same thin input and direct restore on both optimized binaries, six alternating ext4 pairs at 1,024 × 4 KiB reduced median 2.67 to 0.84 s (all six). Two larger-file controls were more variable: 297→252 ms and 302→250 ms (five of six each). Independent deep verification matched both restored refs every time. This evidence covers process interruption, not simulated power loss. Raw rows: `../../research/exchange/PROJECT_RESTORE_POPULATION_RESULTS.csv`. To reproduce, run `python3 scripts/project-delta-holdout.py CANDIDATE SCRATCH --restore --baseline OLD_BINARY`; old binary in this comparison was exact 27c4af3.
+
+### Review a draft offline
+
+```sh
+ravel project change-set export-review draft --into review.rvreview
+ravel --json project change-set read-review review.rvreview --patch
+```
+
+Export one frozen draft with up to 32 selected members. The capsule
+contains its published base Project archive, selected immutable revision
+records and an exact native increment per member. The offline reader
+checks the archive, selection, base Snapshot and each component binding,
+then renders the same mounted review in disposable scratch. No source
+checkout or current Project is required. Use `--scratch DIRECTORY`
+for the temporary archive and native objects.
+
+This is a review file, not an editable draft backup, signature, execution
+approval, or publication. It neither imports Change Sets nor advances
+a user ref. Ordinary Project archives still have their original scope.
+The native sections are limited to 2 GiB and scratch must also hold the
+restored objects. A new output is published without replacing an existing
+file. Normal refusal removes scratch.
+
+[The offline dogfood](../../research/exchange/OFFLINE_DRAFT_REVIEW.json)
+used 263 real ripgrep Commits and a 10 MB opaque asset. Both mounted
+rows matched the live draft exactly with both owners offline. The reader
+refused damaged bytes and a well-formed capsule with mismatched native
+member increments without presenting a review.

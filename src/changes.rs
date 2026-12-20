@@ -363,7 +363,7 @@ pub(crate) fn read_revision(
     Ok(found)
 }
 
-fn revision(
+pub(crate) fn revision(
     repo: Uuid,
     change: Uuid,
     previous: Option<ObjectId>,
@@ -423,7 +423,7 @@ fn audit(
     Ok(())
 }
 
-fn validate_description(s: &str) -> io::Result<()> {
+pub(crate) fn validate_description(s: &str) -> io::Result<()> {
     if s.trim().is_empty() || s.len() > 16 * 1024 || s.contains('\0') {
         return Err(invalid("Change text is empty or exceeds its size limit"));
     }

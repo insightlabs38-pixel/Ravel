@@ -382,6 +382,23 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
         };
         return print_exchange(cli, &mut out, &receipt);
     }
+    if let ProjectCommand::ChangeSet {
+        command:
+            crate::cli_change_set::ChangeSetCommand::ReadReview {
+                input,
+                scratch,
+                patch,
+            },
+    } = command
+    {
+        return crate::cli_change_set::read_offline(
+            cli,
+            &mut out,
+            input,
+            scratch.as_deref(),
+            *patch,
+        );
+    }
     use ravel::project_exchange::delta;
     let delta_receipt = match command {
         ProjectCommand::BundleDelta { base, target, into } => {

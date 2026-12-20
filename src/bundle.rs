@@ -594,7 +594,25 @@ fn ingest(
         payload_bytes: total,
     })
 }
-fn finish_archive(mut reader: HashReader<impl Read>) -> io::Result<()> {
+/// Receive a verified increment only into the caller's disposable review
+/// repository. Do not create a repository ref or Project publication.
+pub(crate) fn ingest_review_increment(
+    repo: &Repository,
+    input: &Path,
+    expected_base: ObjectId,
+    expected_tip: ObjectId,
+) -> io::Result<()> {
+    let (reader, source, tip, base, count) = header(input)?;
+    if source != repo.info().id || base != Some(expected_base) || tip != expected_tip {
+        return Err(invalid(
+            "review increment differs from the exact member binding",
+        ));
+    }
+    ingest(repo, reader, source, tip, base, count, false)?;
+    Ok(())
+}
+
+pub(crate) fn finish_archive(mut reader: HashReader<impl Read>) -> io::Result<()> {
     let expected = reader.hash.finalize();
     let footer = read::<32>(&mut reader.source)?;
     let mut trailing = [0];

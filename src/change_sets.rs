@@ -1,5 +1,8 @@
 //! Coordinated immutable Change revision selections over a published Snapshot.
 pub mod restack;
+mod review_capsule;
+
+pub use review_capsule::{ReviewCapsuleReceipt, read_review_capsule};
 
 use crate::{
     diff::DiffRow,
@@ -255,6 +258,15 @@ impl Project {
     /// Never stage files, prepare a proposal, or create CI evidence.
     pub fn diff_change_set(&self, selector: &str, patch: bool) -> io::Result<ChangeSetDiff> {
         let set = self.change_set(selector)?;
+        self.diff_captured_change_set(set, patch, validate_member)
+    }
+
+    fn diff_captured_change_set(
+        &self,
+        set: ChangeSet,
+        patch: bool,
+        verify: impl Fn(&Snapshot, &Member, &Repository) -> io::Result<()>,
+    ) -> io::Result<ChangeSetDiff> {
         let base = self
             .snapshot(set.base)?
             .ok_or_else(|| missing("Change Set base Snapshot does not exist"))?;
@@ -271,7 +283,7 @@ impl Project {
                 .find(|c| c.id == item.component)
                 .ok_or_else(|| invalid("Change Set component is absent from its base manifest"))?;
             let repo = bound_repository(&locations, item.component, item.repository)?;
-            validate_member(&base, item, &repo)?;
+            verify(&base, item, &repo)?;
             let mut rows = repo.diff_commit(Some(item.old_commit), item.proposed_commit, patch)?;
             paths += rows.len();
             if paths > 10_000 {

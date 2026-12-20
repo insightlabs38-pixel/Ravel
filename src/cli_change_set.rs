@@ -43,6 +43,20 @@ pub(super) enum ChangeSetCommand {
         #[arg(long)]
         patch: bool,
     },
+    /// Export exact selected draft history for independent offline review.
+    ExportReview {
+        change_set: String,
+        #[arg(long)]
+        into: std::path::PathBuf,
+    },
+    /// Verify and review a portable draft without opening a user's Project.
+    ReadReview {
+        input: std::path::PathBuf,
+        #[arg(long)]
+        scratch: Option<std::path::PathBuf>,
+        #[arg(long)]
+        patch: bool,
+    },
     /// Explain task impact from the frozen Change Set without preparing it or running CI.
     Impact {
         change_set: String,
@@ -152,35 +166,25 @@ pub(super) fn run(
         }
         ChangeSetCommand::Diff { change_set, patch } => {
             let review = p.diff_change_set(change_set, *patch)?;
+            print_review(cli, out, review, None)
+        }
+        ChangeSetCommand::ExportReview { change_set, into } => {
+            let receipt = p.write_review_capsule(change_set, into)?;
             if cli.json {
-                #[derive(serde::Serialize)]
-                struct Output<'a> {
-                    schema: u8,
-                    review: &'a ravel::change_sets::ChangeSetDiff,
-                }
-                serde_json::to_writer(
-                    &mut *out,
-                    &Output {
-                        schema: 1,
-                        review: &review,
-                    },
-                )
-                .map_err(io::Error::other)?;
-                writeln!(out)
+                writeln!(out, "{}", json!({"schema":1,"review_capsule":receipt}))
             } else {
                 writeln!(
                     out,
-                    "{}: {} paths across {} exact component revisions.",
-                    review.name,
-                    review.paths,
-                    review.components.len()
-                )?;
-                for component in review.components {
-                    crate::print_diff_rows(out, component.paths)?;
-                }
-                Ok(())
+                    "Exported offline draft review {} ({} components).",
+                    receipt.selection, receipt.members
+                )
             }
         }
+        ChangeSetCommand::ReadReview {
+            input,
+            scratch,
+            patch,
+        } => read_offline(cli, out, input, scratch.as_deref(), *patch),
         ChangeSetCommand::RestackPlan { change_set, onto } => {
             let report = p.plan_change_set_restack(change_set, onto)?;
             if cli.json {
@@ -371,6 +375,61 @@ fn show(cli: &crate::Cli, out: &mut impl Write, set: &ChangeSet) -> io::Result<(
         )
     }
 }
+pub(super) fn read_offline(
+    cli: &crate::Cli,
+    out: &mut impl Write,
+    input: &std::path::Path,
+    scratch: Option<&std::path::Path>,
+    patch: bool,
+) -> io::Result<()> {
+    let review = ravel::change_sets::read_review_capsule(input, scratch, patch)?;
+    print_review(cli, out, review, Some("offline_draft_review"))
+}
+
+fn print_review(
+    cli: &crate::Cli,
+    out: &mut impl Write,
+    review: ravel::change_sets::ChangeSetDiff,
+    scope: Option<&'static str>,
+) -> io::Result<()> {
+    if cli.json {
+        #[derive(serde::Serialize)]
+        struct Output<'a> {
+            schema: u8,
+            review: &'a ravel::change_sets::ChangeSetDiff,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            scope: Option<&'static str>,
+        }
+        serde_json::to_writer(
+            &mut *out,
+            &Output {
+                schema: 1,
+                review: &review,
+                scope,
+            },
+        )
+        .map_err(io::Error::other)?;
+        writeln!(out)
+    } else {
+        writeln!(
+            out,
+            "{}{}: {} paths across {} exact component revisions.",
+            if scope.is_some() {
+                "Offline draft "
+            } else {
+                ""
+            },
+            review.name,
+            review.paths,
+            review.components.len()
+        )?;
+        for component in review.components {
+            crate::print_diff_rows(out, component.paths)?;
+        }
+        Ok(())
+    }
+}
+
 fn row(set: &ChangeSet) -> Value {
     let members:Vec<_>=set.members.iter().map(|m|json!({"component":m.component,"repository":m.repository,
         "change":m.change,"revision":m.revision.to_string(),"old_commit":m.old_commit.to_string(),"proposed_commit":m.proposed_commit.to_string()})).collect();
