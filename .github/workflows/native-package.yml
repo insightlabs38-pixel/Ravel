@@ -19,7 +19,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        platform: [windows-2022, macos-15]
+        include:
+          - platform: windows-2022
+            profile: core
+          - platform: windows-2022
+            profile: full
+          - platform: macos-15
+            profile: core
     runs-on: ${{ matrix.platform }}
     steps:
       - uses: actions/checkout@v4
@@ -30,4 +36,4 @@ jobs:
         with:
           python-version: '3.12'
       - run: rustup toolchain install 1.85.1 --profile minimal
-      - run: python scripts/package-portable.py HEAD "${{ runner.temp }}/ravel-native-core.zip" core
+      - run: python scripts/package-portable.py HEAD "${{ runner.temp }}/ravel-native-${{ matrix.profile }}.zip" ${{ matrix.profile }}

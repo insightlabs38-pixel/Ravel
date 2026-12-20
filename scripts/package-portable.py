@@ -93,6 +93,9 @@ def verify_binary(binary, revision, features, scratch):
     cli("--at", origin, "branch", "older")
     path.write_bytes(b"new exact bytes\n")
     cli("--at", origin, "add", "note.txt")
+    diff = json.loads(cli("--json", "--at", origin, "diff", "--staged", "--path", "note.txt"))
+    if len(diff["paths"]) != 1 or diff["paths"][0]["path"] != "note.txt":
+        raise ValueError("unpacked binary did not produce the selected staged diff")
     cli("--at", origin, "commit", *author, "-m", "Second version")
     cli("--at", origin, "switch", "older")
     if path.read_bytes() != b"original\n":
@@ -106,6 +109,60 @@ def verify_binary(binary, revision, features, scratch):
     cli("--at", receiver, "verify", "--deep")
     if path.read_bytes() != b"new exact bytes\n" or (receiver / "note.txt").read_bytes() != path.read_bytes():
         raise ValueError("unpacked binary did not restore the exact native revision")
+    verify_project(binary, scratch, origin)
+
+def verify_project(binary, scratch, program):
+    def cli(at, *args):
+        return json.loads(run(str(binary), "--json", "--at", at, *args, cwd=scratch))
+
+    project, helper = (scratch / name for name in ("portable project", "portable helper"))
+    project.mkdir()
+    helper.mkdir()
+    cli(helper, "init")
+    config_file = helper / "support.txt"
+    config_file.write_bytes(b"portable independent file\n")
+    cli(helper, "add", "support.txt")
+    cli(helper, "commit", "--author-name", "Fixture", "--author-email", "fixture@example.test",
+        "-m", "Independent repository")
+    cli(project, "project", "init", "portable-proof")
+    for name, source in (("program", program), ("support", helper)):
+        cli(project, "project", "component", "add", name, "--repo", source, "--mount", name)
+    first = cli(project, "project", "snapshot", "create")["snapshot"]["id"]
+    opened = cli(project, "project", "workspace", "provision", "before", "--from", first,
+                 "--into", scratch / "writable one")["workspace"]
+    dirty = Path(opened["components"]["program"]) / "note.txt"
+    dirty.write_bytes(b"local independent edit\n")
+    shown = cli(project, "project", "manifest")
+    toml = run(str(binary), "--at", project, "project", "manifest", cwd=scratch)
+    before_mount = 'mount = "support"'
+    if toml.count(before_mount) != 1:
+        raise ValueError("portable fixture cannot locate its support mount")
+    desired = scratch / "new layout.toml"
+    desired.write_text(toml.replace(before_mount, 'mount = "settings"'), encoding="utf-8")
+    cli(project, "project", "apply", desired, "--expect", shown["manifest_id"])
+    later = cli(project, "project", "snapshot", "create", "--expect", first)["snapshot"]["id"]
+    cli(project, "project", "workspace", "create", "after", "--from", later)
+    report = cli(project, "project", "workspace", "compare", "before", "after")["workspace_diff"]
+    if (report["pins"] or report["from"]["snapshot"] != first or report["to"]["snapshot"] != later
+            or [r["fields"] for r in report["manifest_change"]["components"]] != [["mount"]]
+            or [row["path"] for row in report["files"]["paths"]] != ["settings/support.txt"]):
+        raise ValueError("unpacked binary lost independent pins or a mounted native diff")
+    archive = scratch / "portable review fixture.ravel"
+    cli(project, "project", "bundle", later, "--compact", "--into", archive)
+    program.rename(scratch / "native repo offline")
+    helper.rename(scratch / "portable helper offline")
+    layout = cli(project, "project", "workspace", "compare", "before", "after", "--layout-only")["workspace_diff"]
+    if (layout["files"] is not None or layout["manifest_change"] != report["manifest_change"]
+            or dirty.read_bytes() != b"local independent edit\n"):
+        raise ValueError("offline layout comparison changed checkout state")
+    restored = scratch / "portable restore"
+    cli(scratch, "project", "restore", archive, "--into", restored)
+    proof = cli(restored, "project", "doctor", later, "--deep")["verification"]
+    if proof["snapshot"] != later or proof["repositories"] != 2:
+        raise ValueError("unpacked binary did not restore the exact two-owner Snapshot")
+    print(json.dumps({"portable_project_proof": "two_owner_snapshot_and_read_only_workspace",
+                      "offline_mount": "settings", "unchanged_pins": True, "revision_snapshot": later},
+                     sort_keys=True))
 
 
 def pack(commit, output, profile):
