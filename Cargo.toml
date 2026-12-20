@@ -52,4 +52,5 @@ rustix = { version = "=1.1.6", features = ["event", "fs", "process"] }
 
 [target."cfg(windows)".dependencies]
 atomicwrites = "=0.4.4"
+winx = "=0.36.5"
 win32job = { version = "=2.1.0", optional = true }

@@ -619,6 +619,18 @@ impl WindowsSpelling {
     }
 }
 
+/// A positive normalized name avoids looking at unrelated siblings. Keep
+/// the bounded directory census when Windows cannot prove the exact name.
+#[cfg(windows)]
+fn windows_handle_has_exact_spelling(file: std::fs::File, wanted: &str) -> bool {
+    use std::os::windows::fs::MetadataExt as _;
+    const REPARSE_POINT: u32 = 0x0400;
+    file.metadata()
+        .is_ok_and(|info| info.file_attributes() & REPARSE_POINT == 0)
+        && winx::file::get_file_path(&file)
+            .is_ok_and(|name| name.file_name() == Some(std::ffi::OsStr::new(wanted)))
+}
+
 #[cfg(windows)]
 fn windows_exact_path(
     root: &Dir,
@@ -626,6 +638,7 @@ fn windows_exact_path(
     device: u64,
     spelling: &mut WindowsSpelling,
 ) -> io::Result<()> {
+    use cap_std::fs::OpenOptionsExt;
     use std::collections::hash_map::Entry;
     let mut cursor = root.try_clone()?;
     let mut parts = path.as_str().split('/').peekable();
@@ -639,25 +652,60 @@ fn windows_exact_path(
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
             Err(error) => return Err(error),
         };
-        let names = match spelling.directories.entry((meta.dev(), meta.ino())) {
-            Entry::Vacant(entry) => {
-                let mut entries = std::collections::HashSet::new();
-                for item in cursor.entries()? {
-                    if entries.len() >= 100_000 {
-                        return Err(invalid(
-                            "Windows checkout directory exceeds spelling check budget",
-                        ));
-                    }
-                    spelling.remaining = spelling.remaining.checked_sub(1).ok_or_else(|| {
-                        invalid("Windows checkout exceeds total spelling check budget")
-                    })?;
-                    entries.insert(item?.file_name());
-                }
-                entry.insert(entries)
-            }
-            Entry::Occupied(entry) => entry.into_mut(),
+        let next = parts
+            .peek()
+            .map(|_| cursor.try_clone().and_then(|dir| open_directory(dir, part)));
+        // Reparse entries keep the existing checks. Never follow one for a
+        // fast spelling result or accept a different entry after the open.
+        let handle = if let Some(Ok(directory)) = &next {
+            directory
+                .try_clone()
+                .map(|dir| cap_std::fs::File::from_std(dir.into_std_file()))
+        } else if child.is_file() {
+            let mut options = OpenOptions::new();
+            options.access_mode(0).follow(FollowSymlinks::No);
+            cursor.open_with(part, &options)
+        } else {
+            Err(invalid("entry is not an ordinary Windows file"))
         };
-        if !names.contains(std::ffi::OsStr::new(part)) {
+        let verified = match handle {
+            Ok(file) => {
+                let opened = file.metadata()?;
+                if (opened.dev(), opened.ino()) != (child.dev(), child.ino()) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        "Windows checkout entry changed during spelling lookup",
+                    ));
+                }
+                windows_handle_has_exact_spelling(file.into_std(), part)
+            }
+            Err(_) => false,
+        };
+        let exact = if verified {
+            true
+        } else {
+            let names = match spelling.directories.entry((meta.dev(), meta.ino())) {
+                Entry::Vacant(entry) => {
+                    let mut entries = std::collections::HashSet::new();
+                    for item in cursor.entries()? {
+                        if entries.len() >= 100_000 {
+                            return Err(invalid(
+                                "Windows checkout directory exceeds spelling check budget",
+                            ));
+                        }
+                        spelling.remaining =
+                            spelling.remaining.checked_sub(1).ok_or_else(|| {
+                                invalid("Windows checkout exceeds total spelling check budget")
+                            })?;
+                        entries.insert(item?.file_name());
+                    }
+                    entry.insert(entries)
+                }
+                Entry::Occupied(entry) => entry.into_mut(),
+            };
+            names.contains(std::ffi::OsStr::new(part))
+        };
+        if !exact {
             return Err(invalid(
                 "Windows checkout path casing differs from the physical entry",
             ));
@@ -671,7 +719,7 @@ fn windows_exact_path(
             }
             break;
         }
-        cursor = open_directory(cursor, part)?;
+        cursor = next.ok_or_else(|| invalid("Windows checkout lost a parent directory"))??;
     }
     Ok(())
 }
@@ -1914,6 +1962,37 @@ mod windows_tests {
             );
             fresh.verify(true).unwrap();
         }
+    }
+
+    #[test]
+    fn windows_exact_checkout_spelling_does_not_enumerate_unrelated_siblings() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("MiXeD");
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("Payload.txt"), b"exact").unwrap();
+        fs::write(dir.join("not-in-the-plan"), b"untouched").unwrap();
+        let root = Dir::open_ambient_dir(tmp.path(), ambient_authority()).unwrap();
+        let device = root.dir_metadata().unwrap().dev();
+        let mut proof = WindowsSpelling::new();
+        proof.remaining = 0;
+        windows_exact_path(
+            &root,
+            &"MiXeD/Payload.txt".parse().unwrap(),
+            device,
+            &mut proof,
+        )
+        .unwrap();
+        assert!(proof.directories.is_empty());
+        let mut alias_proof = WindowsSpelling::new();
+        for alias in ["mixed/Payload.txt", "MiXeD/payload.TXT"] {
+            if tmp.path().join(alias).exists() {
+                let error =
+                    windows_exact_path(&root, &alias.parse().unwrap(), device, &mut alias_proof)
+                        .unwrap_err();
+                assert!(error.to_string().contains("casing"), "{error}");
+            }
+        }
+        assert_eq!(fs::read(dir.join("not-in-the-plan")).unwrap(), b"untouched");
     }
 
     #[test]
