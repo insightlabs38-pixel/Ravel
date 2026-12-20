@@ -1135,3 +1135,120 @@ fn blocker_census_counts_objects_not_references_and_follows_local_history() {
     );
     assert!(ravel::git_exchange::inspect_source_blockers(&from, Some(&branch)).is_err());
 }
+
+#[test]
+fn explicit_git_signature_preservation_keeps_exact_same_format_objects() {
+    use std::{io::Write, process::Stdio};
+    if !external_git() {
+        eprintln!("Git executable unavailable: signed-header round trip was not exercised.");
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    for (algorithm, other) in [("sha1", "sha256"), ("sha256", "sha1")] {
+        let from = source_with_algorithm(temp.path(), algorithm, algorithm);
+        let parent = git(&from, &["rev-parse", "HEAD"]);
+        let tree = git(&from, &["rev-parse", "HEAD^{tree}"]);
+        let write = |extra: &str| {
+            let raw = format!(
+                "tree {tree}\nparent {parent}\nauthor Fixture <fixture@example.test> 1760000000 +0000\ncommitter Fixture <fixture@example.test> 1760000001 +0000\n{extra}\nSame ordinary metadata\n"
+            );
+            let mut writer = Command::new("git")
+                .current_dir(&from)
+                .args(["hash-object", "-t", "commit", "-w", "--stdin"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            writer
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(raw.as_bytes())
+                .unwrap();
+            let written = writer.wait_with_output().unwrap();
+            assert!(written.status.success());
+            (
+                String::from_utf8(written.stdout)
+                    .unwrap()
+                    .trim()
+                    .to_string(),
+                raw,
+            )
+        };
+        let (first, first_raw) = write("gpgsig fixture-A\n continuation\n \n final line\n");
+        let (second, second_raw) =
+            write("gpgsig-sha256 fixture-B\n continuation\ngpgsig fixture-C\n more\n");
+        let (ordinary, _) = write("");
+        git(&from, &["update-ref", "refs/heads/main", &first]);
+        git(
+            &from,
+            &["update-ref", "refs/heads/other-signature", &second],
+        );
+        git(&from, &["update-ref", "refs/heads/unsigned", &ordinary]);
+        git(&from, &["gc", "--prune=now"]);
+
+        let strict = temp.path().join(format!("strict-{algorithm}"));
+        assert_eq!(
+            ravel::git_exchange::import(&from, &strict)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::Unsupported
+        );
+        assert!(Repository::open(&strict).is_err());
+        let native = temp.path().join(format!("native-{algorithm}"));
+        let selection =
+            ravel::git_exchange::import_preserving_signatures(&from, &native, None, true).unwrap();
+        assert_eq!(selection.preserved_signed_commits, 2);
+        assert!(selection.worktree_materialized);
+        let native_repo = Repository::open(&native).unwrap();
+        native_repo.verify(true).unwrap();
+        let native_id = |name: &str| {
+            native_repo
+                .read_branch(&name.parse().unwrap())
+                .unwrap()
+                .unwrap()
+        };
+        assert_ne!(native_id("main"), native_id("other-signature"));
+        assert_ne!(native_id("main"), native_id("unsigned"));
+        assert_ne!(native_id("other-signature"), native_id("unsigned"));
+
+        let into = temp.path().join(format!("roundtrip-{algorithm}"));
+        let wrong = temp.path().join(format!("wrong-{algorithm}"));
+        let result = Command::new(env!("CARGO_BIN_EXE_ravel"))
+            .arg("--at")
+            .arg(&native)
+            .args(["git", "export", "--algorithm", other, "--into"])
+            .arg(&wrong)
+            .output()
+            .unwrap();
+        assert!(!result.status.success() && !wrong.exists());
+        assert!(String::from_utf8_lossy(&result.stderr).contains("original Git object format"));
+        fs::rename(&from, temp.path().join(format!("offline-{algorithm}"))).unwrap();
+        cli(
+            &native,
+            &[
+                "git",
+                "export",
+                "--algorithm",
+                algorithm,
+                "--into",
+                into.to_str().unwrap(),
+            ],
+        );
+        assert_eq!(git(&into, &["rev-parse", "refs/heads/main"]), first);
+        assert_eq!(
+            git(&into, &["rev-parse", "refs/heads/other-signature"]),
+            second
+        );
+        assert_eq!(git(&into, &["rev-parse", "refs/heads/unsigned"]), ordinary);
+        for (id, expected) in [(first, first_raw), (second, second_raw)] {
+            let body = Command::new("git")
+                .current_dir(&into)
+                .args(["cat-file", "commit", &id])
+                .output()
+                .unwrap();
+            assert!(body.status.success());
+            assert_eq!(body.stdout, expected.as_bytes());
+        }
+    }
+}

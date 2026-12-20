@@ -160,6 +160,7 @@ fn structural_switch_or_verified_fresh_materialization_preserves_exact_tips() {
                 .unwrap();
             repo.pool()
                 .put_metadata(&MetadataObject::Commit(Commit {
+                    git_witness: None,
                     root: tree,
                     parents,
                     author: who.clone(),

@@ -187,6 +187,7 @@ impl Repository {
             // materialize_files refuses contradictory file/directory paths.
             let root = self.materialize_files(files)?;
             let next = self.pool().put_metadata(&MetadataObject::Commit(Commit {
+                git_witness: None,
                 root,
                 parents: vec![frozen.base],
                 author: proposed.author.clone(),

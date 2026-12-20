@@ -35,6 +35,7 @@ fn snapshot_refuses_canonical_case_aliases_and_does_not_overwrite_output() {
         Revision::Commit(
             repo.pool()
                 .put_metadata(&MetadataObject::Commit(Commit {
+                    git_witness: None,
                     root,
                     parents: Vec::new(),
                     author: who.clone(),
@@ -195,6 +196,7 @@ fn unsupported_mode_names_the_exact_nested_leaf_before_creating_output() {
     let id = repo
         .pool()
         .put_metadata(&MetadataObject::Commit(Commit {
+            git_witness: None,
             root,
             parents: Vec::new(),
             author: who.clone(),

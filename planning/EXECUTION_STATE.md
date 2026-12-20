@@ -30,11 +30,16 @@ over isolated optimizations. Keep `main` stable for the owner’s video merge.
 - **Release anchors:** inspect one native tag or page by exact name; create
   a branch from `tag:NAME` or `commit:FULL_ID` without switching. The
   [263-Commit workflow](subsystems/vcs/TAG_INVENTORY.md) passed deep verification.
-- **Known-good package: `37b6560`.** Full Linux: 534 passed, zero failed,
-  66 dedicated ignores. An independent 355-Commit fixture confirmed
-  stale pinned pull refusal and exact verified update. The Git migration
-  census matched a separate Git scan on real ripgrep history.
-  [Exact digest and checked builds](qualification/LOCAL_PACKAGE.md).
+- **Qualified private Linux build: `f5bd4da`.** 539 passed, zero failed,
+  67 dedicated ignores, plus protected CLI dogfood. The installed package
+  fetched the five-Commit Git-history suffixes for Ravel and ripgrep
+  with 821,632 copied bytes against a 52,563,189-byte initial bank.
+  631 selected file contents and modes matched independent Git offline.
+- **Signed Git migration:** same-format opt-in restoration preserves
+  object IDs and opaque signature headers. Independent Git verified real SSH
+  signatures on both formats. A full 2,381-Commit ripgrep branch preserved
+  982 signed commits and passed Git fsck after offline reverse export.
+  [Exact scope](subsystems/exchange/GIT_EXCHANGE.md#opt-in-lossless-signed-commit-migration).
 - **Remote workspace:** verified local/S3 plain Project workspace export
   materializes selected exact pins with optional dependencies; the
   [native matrix](https://github.com/insightlabs38-pixel/Ravel/actions/runs/50529054434)
@@ -53,9 +58,9 @@ over isolated optimizations. Keep `main` stable for the owner’s video merge.
 
 ## Next
 
-- Qualify exact integrated Project synchronization on four native platforms
-  and RustFS. Advance lossless Git migration without stripping signatures or
-  switching formats silently.
+- Qualify same-format signed Git migration across native targets. Reuse exact
+  checked S3 parts across a resumed Project fetch. Deepen retained shared-pool
+  recovery without deleting live data.
 - Keep the default Git translation strict. The migration census reports
   bounded metadata observations and does not strip unsupported metadata.
 - Continue original exchange, storage lifecycle, and platform gaps before

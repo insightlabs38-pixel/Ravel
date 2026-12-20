@@ -467,6 +467,7 @@ mod batch_tests {
                 .unwrap();
             repo.pool()
                 .put_metadata(&MetadataObject::Commit(Commit {
+                    git_witness: None,
                     root,
                     parents: Option::into_iter(parent).collect(),
                     author: who.clone(),

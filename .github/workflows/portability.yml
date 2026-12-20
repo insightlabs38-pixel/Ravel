@@ -16,6 +16,8 @@ on:
       - 'src/project_exchange/**'
       - 'src/bundle/**'
       - 'src/git_exchange.rs'
+      - 'src/git_exchange/**'
+      - 'src/format.rs'
       - 'tests/git_exchange.rs'
       - 'src/repository.rs'
       - 'src/repository_archive.rs'

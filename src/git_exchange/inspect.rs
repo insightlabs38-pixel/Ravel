@@ -174,7 +174,7 @@ fn inspect_limited(
                 return Err(invalid("Git metadata length changed during inspection"));
             }
             report.checked_metadata_bytes = bytes;
-            match git_children_with_census(raw, report.blockers.as_mut()) {
+            match git_children_with_census(raw, report.blockers.as_mut(), false) {
                 Ok(children) => {
                     if children.len() + pending.len() > max_objects {
                         report.result = GitInspectionResult::InspectionBudgetReached;

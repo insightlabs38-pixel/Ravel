@@ -737,6 +737,7 @@ mod frontier_tests {
         };
         let commit = |root, parents, message| {
             pool.put_metadata(&MetadataObject::Commit(crate::format::Commit {
+                git_witness: None,
                 root,
                 parents,
                 author: who.clone(),
@@ -969,6 +970,7 @@ mod frontier_tests {
                 offset_minutes: 0,
             };
             pool.put_metadata(&MetadataObject::Commit(crate::format::Commit {
+                git_witness: None,
                 root: tree,
                 parents: Vec::new(),
                 author: who.clone(),
@@ -1113,6 +1115,7 @@ mod pair_tests {
         };
         let commit = |root, parents| {
             pool.put_metadata(&MetadataObject::Commit(Commit {
+                git_witness: None,
                 root,
                 parents,
                 author: who.clone(),
@@ -1172,6 +1175,7 @@ mod pair_tests {
         };
         let commit = |root, parents| {
             pool.put_metadata(&MetadataObject::Commit(Commit {
+                git_witness: None,
                 root,
                 parents,
                 author: identity.clone(),

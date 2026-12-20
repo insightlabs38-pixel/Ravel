@@ -151,6 +151,7 @@ impl Repository {
         };
         let verb = if redo { "Redo" } else { "Undo" };
         let commit = self.pool().put_metadata(&MetadataObject::Commit(Commit {
+            git_witness: None,
             root,
             parents: vec![event.after],
             committer: author.clone(),

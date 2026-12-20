@@ -87,6 +87,7 @@ fn blame_uses_pinned_text_first_parent_and_visible_history_limits() {
     let synthetic_merge = repo
         .pool()
         .put_metadata(&MetadataObject::Commit(Commit {
+            git_witness: None,
             root: tip.commit.root,
             parents: vec![first, second],
             author: author(),

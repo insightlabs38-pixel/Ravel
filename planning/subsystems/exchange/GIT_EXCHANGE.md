@@ -176,3 +176,35 @@ walk counted 982 Commits with signature metadata among 2,381 exact
 Commits. The census matched that count across 14,262 metadata objects
 and Blob headers; the separate compatible prefix reported none. The
 full tip still refused native conversion. [Exact diagnostic receipt](../../research/exchange/GIT_BLOCKER_CENSUS_RIPGREP.json).
+
+## Opt-in lossless signed-commit migration
+
+`ravel git import SOURCE --branch BRANCH --preserve-signed --into NATIVE`
+translates the selected native history while retaining original Git commit
+signature headers as opaque data. Use `git check --preserve-signed` to
+exercise the same translation and reverse export in disposable scratch.
+Strict import and the metadata census keep their previous behavior.
+
+A signed native Commit has a distinct identity even when the tree, parents,
+author, committer and message match another signature or an unsigned Commit.
+Ordinary native Commit bytes are unchanged. An older Ravel rejects the
+new signed Commit payload rather than interpreting it as unsigned. Prefer
+current Ravel when opening a bundle or pool containing these records.
+
+Export the history with its original Git object format (`--algorithm sha1`
+or `--algorithm sha256`). Ravel requires the reconstructed Git object name
+to match the original exactly and refuses a different format or edited
+signed payload. An ordinary native descendant receives no imported
+signature. Ravel does not sign, validate trust in, or reinterpret preserved
+Git signatures. Verify them with Git and your existing trust configuration.
+Signed tags, embedded merge tags, encoding and other extra headers remain
+unsupported and are never silently dropped.
+
+Independent Git verified real SSH-signed commits after offline reverse
+export in both Git object formats. A full ripgrep branch (2,381 commits,
+14,262 total objects) preserved all 982 signed commits and the exact Git
+tip; native deep verification and independent Git fsck both passed.
+These prove preservation, not trust in the ripgrep signing keys.
+
+Format references: [Git signature format](https://git-scm.com/docs/gitformat-signature)
+and [Git object-format transition](https://git-scm.com/docs/hash-function-transition).

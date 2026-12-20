@@ -1078,6 +1078,7 @@ mod inventory_benchmark {
         let make = |root, parents| {
             repo.pool()
                 .put_metadata(&MetadataObject::Commit(Commit {
+                    git_witness: None,
                     root,
                     parents,
                     author: person.clone(),
@@ -1166,6 +1167,7 @@ mod inventory_benchmark {
             let commit = repo
                 .pool()
                 .put_metadata(&MetadataObject::Commit(Commit {
+                    git_witness: None,
                     root,
                     parents: vec![],
                     author: person.clone(),
@@ -1250,6 +1252,7 @@ mod inventory_benchmark {
             let id = repo
                 .pool()
                 .put_metadata(&MetadataObject::Commit(Commit {
+                    git_witness: None,
                     root: tree,
                     parents: heads.last().copied().into_iter().collect(),
                     author: person.clone(),

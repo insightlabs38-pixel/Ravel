@@ -737,6 +737,7 @@ fn typed_pipeline_merge_combines_independent_tasks_and_checks_the_resulting_dag(
             .unwrap();
         repo.pool()
             .put_metadata(&MetadataObject::Commit(Commit {
+                git_witness: None,
                 root: tree,
                 parents: parent.into_iter().collect(),
                 author: identity.clone(),

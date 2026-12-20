@@ -294,6 +294,7 @@ impl Repository {
             )?;
         }
         self.pool().put_metadata(&MetadataObject::Commit(Commit {
+            git_witness: None,
             root: self.materialize_replayed_files(&plan.files)?,
             parents: plan.ours.into_iter().collect(),
             author: source.author,
@@ -651,6 +652,7 @@ impl Repository {
                 self.pool()
                     .put_metadata(&crate::format::MetadataObject::Commit(
                         crate::format::Commit {
+                            git_witness: None,
                             root,
                             parents: vec![old, plan.theirs],
                             committer: author.clone(),

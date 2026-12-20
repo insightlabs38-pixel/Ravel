@@ -22,6 +22,7 @@ fn commit(repo: &Repository, body: ObjectId, parent: Option<ObjectId>, message: 
     };
     repo.pool()
         .put_metadata(&MetadataObject::Commit(Commit {
+            git_witness: None,
             root: tree,
             parents: parent.into_iter().collect(),
             author: person.clone(),
@@ -137,6 +138,7 @@ fn excessive_tree_depth_never_publishes_a_branch_tip() {
     let id = repo
         .pool()
         .put_metadata(&MetadataObject::Commit(Commit {
+            git_witness: None,
             root: tree,
             parents: vec![],
             author: author.clone(),

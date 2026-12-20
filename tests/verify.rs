@@ -91,6 +91,7 @@ fn verification_reports_a_pending_conflict_without_consuming_it() {
             .unwrap();
         repo.pool()
             .put_metadata(&MetadataObject::Commit(Commit {
+                git_witness: None,
                 root,
                 parents: parent,
                 author: person.clone(),

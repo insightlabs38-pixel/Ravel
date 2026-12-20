@@ -863,6 +863,7 @@ mod tests {
             .unwrap();
         let new = pool
             .put_metadata(&MetadataObject::Commit(Commit {
+                git_witness: None,
                 root: tree,
                 parents: vec![old],
                 author: who.clone(),
@@ -1598,6 +1599,7 @@ mod tests {
                     .unwrap();
                 repo.pool()
                     .put_metadata(&MetadataObject::Commit(Commit {
+                        git_witness: None,
                         root: tree,
                         parents: Option::into_iter(parent).collect(),
                         author: who.clone(),
@@ -1960,6 +1962,7 @@ mod windows_tests {
         let foreign = repo
             .pool()
             .put_metadata(&MetadataObject::Commit(Commit {
+                git_witness: None,
                 root: tree,
                 parents: vec![after],
                 author: who(),

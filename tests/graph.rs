@@ -35,6 +35,7 @@ fn store_commit(
     };
     repo.pool()
         .put_metadata(&MetadataObject::Commit(Commit {
+            git_witness: None,
             root,
             parents: parents.to_vec(),
             message: name.as_bytes().to_vec(),

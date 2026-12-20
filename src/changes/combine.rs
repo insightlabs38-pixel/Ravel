@@ -109,6 +109,7 @@ impl Repository {
         let message = source_message(left, right, merge_content);
         let description = message.clone();
         let proposed = self.pool().put_metadata(&MetadataObject::Commit(Commit {
+            git_witness: None,
             root,
             parents: vec![a.base],
             author: committer.clone(),

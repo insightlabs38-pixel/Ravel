@@ -35,6 +35,7 @@ fn replay_stack_publishes_one_new_branch_and_exact_provenance_or_nothing() {
             .unwrap();
         repo.pool()
             .put_metadata(&MetadataObject::Commit(Commit {
+                git_witness: None,
                 root: tree,
                 parents,
                 author: who.clone(),

@@ -713,6 +713,7 @@ mod directory_sync_tests {
         let commit = repo
             .pool()
             .put_metadata(&MetadataObject::Commit(Commit {
+                git_witness: None,
                 root,
                 parents: Vec::new(),
                 author: who.clone(),
@@ -1005,6 +1006,7 @@ mod directory_sync_tests {
         let commit = repo
             .pool()
             .put_metadata(&MetadataObject::Commit(Commit {
+                git_witness: None,
                 root: tree,
                 parents: Vec::new(),
                 author: who.clone(),

@@ -363,6 +363,9 @@ enum GitCommand {
         /// Also materialize the imported active branch before publishing the new repository.
         #[arg(long)]
         checkout: bool,
+        /// Preserve opaque Git commit signatures for exact same-format export.
+        #[arg(long)]
+        preserve_signed: bool,
     },
     /// Inspect selected local Git history without creating a native repository.
     Inspect {
@@ -380,6 +383,9 @@ enum GitCommand {
         branch: Option<ravel::refs::BranchName>,
         #[arg(long)]
         scratch: Option<PathBuf>,
+        /// Verify exact reverse export with preserved Git commit signatures.
+        #[arg(long)]
+        preserve_signed: bool,
     },
     /// Compare a local Git branch to one native revision without moving either ref.
     Compare {
@@ -1420,8 +1426,16 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
             into,
             branch,
             checkout,
+            preserve_signed,
         } => {
-            let report = if *checkout {
+            let report = if *preserve_signed {
+                git_exchange::import_preserving_signatures(
+                    source,
+                    into,
+                    branch.as_ref(),
+                    *checkout,
+                )?
+            } else if *checkout {
                 git_exchange::import_checkout(source, into, branch.as_ref())?
             } else {
                 match branch {
@@ -1498,9 +1512,17 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
             source,
             branch,
             scratch,
+            preserve_signed,
         } => {
-            let report =
-                git_exchange::check_roundtrip(source, branch.as_ref(), scratch.as_deref())?;
+            let report = if *preserve_signed {
+                git_exchange::check_preserving_signatures(
+                    source,
+                    branch.as_ref(),
+                    scratch.as_deref(),
+                )?
+            } else {
+                git_exchange::check_roundtrip(source, branch.as_ref(), scratch.as_deref())?
+            };
             if cli.json {
                 writeln!(out, "{}", json!({"schema":1,"check":report}))
             } else {

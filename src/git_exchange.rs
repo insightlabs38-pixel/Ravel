@@ -1,7 +1,10 @@
 //! Local-only Git exchange through Gitoxide. No hooks, filters, Git checkout,
 //! subprocesses, or implicit network access are used by the adapter.
 use crate::{
-    format::{Commit, Identity, Kind, MetadataObject, Mode, Tag, TreeEntry},
+    format::{
+        Commit, GitCommitWitness, GitSignatureHeader, Identity, Kind, MetadataObject, Mode, Tag,
+        TreeEntry,
+    },
     object::ObjectId,
     operations::{Event, OperationKind, record},
     path::RepoPath,
@@ -38,14 +41,17 @@ const EXPORT_INCOMPLETE: &str = "RAVEL-EXPORT-INCOMPLETE";
 struct ImportLimits {
     objects: usize,
     total_bytes: Option<u64>,
+    preserve_signed: bool,
 }
 const NORMAL_IMPORT: ImportLimits = ImportLimits {
     objects: MAX_OBJECTS,
     total_bytes: None,
+    preserve_signed: false,
 };
 const DISPOSABLE_CHECK: ImportLimits = ImportLimits {
     objects: 65_536,
     total_bytes: Some(512 << 20),
+    preserve_signed: false,
 };
 
 /// Supported local Git repository object-name formats. Native IDs are independent.
@@ -115,6 +121,8 @@ pub struct GitImport {
     #[serde(skip_serializing_if = "is_zero")]
     pub excluded_local_refs: usize,
     pub worktree_materialized: bool,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub preserved_signed_commits: usize,
 }
 
 #[derive(Debug, Serialize)]
@@ -199,6 +207,29 @@ pub fn import_checkout(
     )
 }
 
+/// Explicit same-format Git archive compatibility. Opaque signature
+/// bytes are not trusted or evaluated by Ravel.
+pub fn import_preserving_signatures(
+    source: &Path,
+    into: &Path,
+    branch: Option<&BranchName>,
+    checkout: bool,
+) -> io::Result<GitImport> {
+    let limits = ImportLimits {
+        preserve_signed: true,
+        ..NORMAL_IMPORT
+    };
+    if checkout {
+        crate::bundle::restore_new(
+            into,
+            |target| Ok(import_selection_with(source, target, branch, limits, true, || {})?.0),
+            || {},
+        )
+    } else {
+        Ok(import_selection(source, into, branch, limits)?.0)
+    }
+}
+
 fn select_refs(
     mut refs: SourceRefs,
     selected: Option<&BranchName>,
@@ -245,6 +276,7 @@ fn import_selection_with(
         fs::create_dir(into)?;
     }
     let mut mapped_objects = 0;
+    let mut preserved_signed_commits = 0;
     Repository::initialize_git_import(into, |local| {
         let map = local.pool().populate_provisional(|pool| {
             let mut reader = ImportReader {
@@ -253,6 +285,7 @@ fn import_selection_with(
                 map: HashMap::new(),
                 limits,
                 bytes: 0,
+                preserved_signed_commits: 0,
             };
             for &commit in refs.branch.values() {
                 reader.translate(commit, GitKind::Commit)?;
@@ -270,6 +303,7 @@ fn import_selection_with(
                     }
                 }
             }
+            preserved_signed_commits = reader.preserved_signed_commits;
             Ok(reader.map)
         })?;
         if read_selected_source_refs(&source, selected)?.0 != refs {
@@ -296,6 +330,7 @@ fn import_selection_with(
         ignored_refs: refs.ignored,
         excluded_local_refs: excluded,
         worktree_materialized: checkout,
+        preserved_signed_commits,
     };
     Ok((report, refs))
 }
@@ -307,6 +342,22 @@ pub fn check_roundtrip(
     scratch: Option<&Path>,
 ) -> io::Result<GitCheck> {
     check_limited(source, branch, scratch, DISPOSABLE_CHECK)
+}
+
+pub fn check_preserving_signatures(
+    source: &Path,
+    branch: Option<&BranchName>,
+    scratch: Option<&Path>,
+) -> io::Result<GitCheck> {
+    check_limited(
+        source,
+        branch,
+        scratch,
+        ImportLimits {
+            preserve_signed: true,
+            ..DISPOSABLE_CHECK
+        },
+    )
 }
 
 /// Compare immutable ancestry only. A selected Git migration is translated
@@ -599,6 +650,7 @@ struct ImportReader<'a, 'pool> {
     map: HashMap<GitId, Imported>,
     limits: ImportLimits,
     bytes: u64,
+    preserved_signed_commits: usize,
 }
 
 impl ImportReader<'_, '_> {
@@ -653,7 +705,7 @@ impl ImportReader<'_, '_> {
                     return Err(invalid("Git graph contains a cycle"));
                 }
                 pending.push((id, expected, true));
-                let children = git_children(raw)?;
+                let children = git_children_with_census(raw, None, self.limits.preserve_signed)?;
                 if pending.len() + children.len() > self.limits.objects {
                     return Err(invalid("Git dependency queue exceeds budget"));
                 }
@@ -684,7 +736,26 @@ impl ImportReader<'_, '_> {
             GitKind::Commit => {
                 let object = raw.try_into_commit().map_err(git_err)?;
                 let decoded = object.decode().map_err(git_err)?;
-                check_git_commit_headers(object.id, &decoded)?;
+                check_git_commit_headers(object.id, &decoded, self.limits.preserve_signed)?;
+                let git_witness = if decoded.extra_headers.is_empty() {
+                    None
+                } else {
+                    self.preserved_signed_commits += 1;
+                    Some(Box::new(GitCommitWitness {
+                        source_id: object.id.as_bytes().to_vec(),
+                        headers: decoded
+                            .extra_headers
+                            .iter()
+                            .map(|(name, body)| {
+                                let name: &[u8] = name.as_ref();
+                                GitSignatureHeader {
+                                    sha256: name == b"gpgsig-sha256",
+                                    body: body.to_vec(),
+                                }
+                            })
+                            .collect(),
+                    }))
+                };
                 let author = from_signature(decoded.author().map_err(git_err)?)?;
                 let committer = from_signature(decoded.committer().map_err(git_err)?)?;
                 let tree = decoded.tree();
@@ -698,6 +769,7 @@ impl ImportReader<'_, '_> {
                     author,
                     committer,
                     message: decoded.message.to_vec(),
+                    git_witness,
                 };
                 exact(&object.data, &git_commit(&native, tree, parents))?;
                 MetadataObject::Commit(native)
@@ -785,9 +857,15 @@ fn git_commit_header_categories(decoded: &objs::CommitRef<'_>) -> BTreeSet<&'sta
     categories
 }
 
-fn check_git_commit_headers(id: GitId, decoded: &objs::CommitRef<'_>) -> io::Result<()> {
+fn check_git_commit_headers(
+    id: GitId,
+    decoded: &objs::CommitRef<'_>,
+    preserve_signed: bool,
+) -> io::Result<()> {
     let categories = git_commit_header_categories(decoded);
-    if categories.is_empty() {
+    if categories.is_empty()
+        || (preserve_signed && categories.len() == 1 && categories.contains("signature metadata"))
+    {
         return Ok(());
     }
     let categories = categories.into_iter().collect::<Vec<_>>().join(", ");
@@ -810,15 +888,12 @@ fn check_git_tag_target(id: GitId, target: GitKind, has_signature: bool) -> io::
     ))
 }
 
-fn git_children(raw: gix::Object<'_>) -> io::Result<Vec<(GitId, GitKind)>> {
-    git_children_with_census(raw, None)
-}
-
 // Both walks decode the same Git graph. Only the explicit read-only census
 // may follow Git edges past a translation blocker; the importer remains strict.
 fn git_children_with_census(
     raw: gix::Object<'_>,
     census: Option<&mut GitBlockerCensus>,
+    preserve_signed: bool,
 ) -> io::Result<Vec<(GitId, GitKind)>> {
     match raw.kind {
         GitKind::Commit => {
@@ -829,7 +904,7 @@ fn git_children_with_census(
                     census.observe(category, value.id);
                 }
             } else {
-                check_git_commit_headers(value.id, &commit)?;
+                check_git_commit_headers(value.id, &commit, preserve_signed)?;
             }
             let mut result = vec![(commit.tree(), GitKind::Tree)];
             result.extend(commit.parents().map(|id| (id, GitKind::Commit)));
@@ -1058,7 +1133,19 @@ fn git_commit(value: &Commit, tree: GitId, parents: Vec<GitId>) -> objs::Commit 
         committer: git_signature(&value.committer),
         encoding: None,
         message: value.message.clone().into(),
-        extra_headers: Vec::new(),
+        extra_headers: value
+            .git_witness
+            .iter()
+            .flat_map(|w| &w.headers)
+            .map(|header| {
+                let name = if header.sha256 {
+                    "gpgsig-sha256"
+                } else {
+                    "gpgsig"
+                };
+                (name.into(), header.body.clone().into())
+            })
+            .collect(),
     }
 }
 
@@ -1552,11 +1639,29 @@ impl ExportWriter<'_> {
                     .iter()
                     .map(|&id| self.mapped(id, Kind::Commit))
                     .collect::<io::Result<_>>()?;
-                Ok(self
+                if let Some(witness) = &commit.git_witness {
+                    if tree.as_bytes().len() != witness.source_id.len() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::Unsupported,
+                            "signed Git commit requires export using its original Git object format",
+                        ));
+                    }
+                }
+                let written = self
                     .git
                     .write_object(git_commit(&commit, tree, parents))
                     .map_err(git_err)?
-                    .detach())
+                    .detach();
+                if commit
+                    .git_witness
+                    .as_ref()
+                    .is_some_and(|witness| written.as_bytes() != witness.source_id)
+                {
+                    return Err(invalid(
+                        "preserved Git signature did not reconstruct its original commit",
+                    ));
+                }
+                Ok(written)
             }
             MetadataObject::Tree(items) => {
                 let mut entries = Vec::with_capacity(items.len());
@@ -1664,21 +1769,21 @@ mod preflight_tests {
             (
                 ImportLimits {
                     objects: 1,
-                    total_bytes: None,
+                    ..NORMAL_IMPORT
                 },
                 "dependency queue exceeds budget",
             ),
             (
                 ImportLimits {
                     objects: 3,
-                    total_bytes: None,
+                    ..NORMAL_IMPORT
                 },
                 "work budget",
             ),
             (
                 ImportLimits {
-                    objects: MAX_OBJECTS,
                     total_bytes: Some(1),
+                    ..NORMAL_IMPORT
                 },
                 "decoded input budget",
             ),

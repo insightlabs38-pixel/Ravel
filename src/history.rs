@@ -83,6 +83,7 @@ impl Repository {
             return invalid("the staged tree matches the current commit");
         }
         let id = self.pool().put_metadata(&MetadataObject::Commit(Commit {
+            git_witness: None,
             root,
             parents: previous.into_iter().collect(),
             committer: author.clone(),

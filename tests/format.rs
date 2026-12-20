@@ -35,6 +35,7 @@ fn commit_order_is_semantic_and_duplicate_parents_are_rejected() {
     let a = blob_id(b"parent-a");
     let b = blob_id(b"parent-b");
     let mut commit = Commit {
+        git_witness: None,
         root: a,
         parents: vec![a, b],
         author: person(),
@@ -104,4 +105,52 @@ fn canonical_decoder_requires_tree_order_and_complete_fields() {
     let mut duplicate = bytes;
     duplicate[4 + 42 + 8] = b'a';
     assert!(MetadataObject::decode(Kind::Tree, &duplicate).is_err());
+}
+
+#[test]
+fn opaque_git_witness_is_bounded_unique_and_keeps_ordinary_commit_bytes() {
+    use ravel::format::{GitCommitWitness, GitSignatureHeader};
+    let mut commit = Commit {
+        git_witness: None,
+        root: blob_id(b"root"),
+        parents: vec![],
+        author: person(),
+        committer: person(),
+        message: b"same message".to_vec(),
+    };
+    let ordinary = MetadataObject::Commit(commit.clone()).canonical().unwrap();
+    let signed = GitCommitWitness {
+        source_id: vec![11; 20],
+        headers: vec![GitSignatureHeader {
+            sha256: false,
+            body: b"opaque\nfixture".to_vec(),
+        }],
+    };
+    commit.git_witness = Some(Box::new(signed.clone()));
+    let native = MetadataObject::Commit(commit.clone());
+    let bytes = native.canonical().unwrap();
+    assert!(bytes.starts_with(&ordinary));
+    assert_eq!(
+        MetadataObject::decode(Kind::Commit, &ordinary)
+            .unwrap()
+            .canonical()
+            .unwrap(),
+        ordinary
+    );
+    assert_eq!(
+        MetadataObject::decode(Kind::Commit, &bytes).unwrap(),
+        native
+    );
+    assert!(MetadataObject::decode(Kind::Commit, &bytes[..bytes.len() - 1]).is_err());
+    let mut malformed = bytes.clone();
+    malformed.push(0);
+    assert!(MetadataObject::decode(Kind::Commit, &malformed).is_err());
+    let mut duplicate = signed.clone();
+    duplicate.headers.extend(signed.headers.clone());
+    commit.git_witness = Some(Box::new(duplicate));
+    assert!(MetadataObject::Commit(commit.clone()).canonical().is_err());
+    let mut large = signed;
+    large.headers[0].body = vec![b'x'; (64 << 10) + 1];
+    commit.git_witness = Some(Box::new(large));
+    assert!(MetadataObject::Commit(commit).canonical().is_err());
 }

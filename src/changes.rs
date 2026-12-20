@@ -176,6 +176,7 @@ impl Repository {
             return Err(invalid("selected paths do not change the proposed tree"));
         }
         let next_commit = self.pool().put_metadata(&MetadataObject::Commit(Commit {
+            git_witness: None,
             root,
             parents: vec![active.current.proposed],
             message: capture.message.into_bytes(),

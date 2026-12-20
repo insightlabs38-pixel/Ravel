@@ -7,6 +7,10 @@ on:
       - 'Cargo.lock'
       - 'Cargo.toml'
       - 'src/signing.rs'
+      - 'src/git_exchange.rs'
+      - 'src/git_exchange/**'
+      - 'src/format.rs'
+      - 'scripts/git-signed-roundtrip-dogfood.sh'
       - 'src/signing/**'
       - 'src/cli_signature.rs'
       - 'src/project_exchange.rs'
@@ -31,3 +35,7 @@ jobs:
           persist-credentials: false
       - run: rustup toolchain install 1.85.1 --profile minimal
       - run: cargo +1.85.1 test --locked --features signing,backend --test signatures --test project_cache
+      - name: Verify real SSH-signed Git import and offline export
+        run: |
+          cargo +1.85.1 build --locked --bin ravel
+          bash scripts/git-signed-roundtrip-dogfood.sh target/debug/ravel

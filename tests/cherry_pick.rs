@@ -31,6 +31,7 @@ fn replay_preview_uses_source_parent_and_never_applies_a_merge_or_worktree_write
             .unwrap();
         repo.pool()
             .put_metadata(&MetadataObject::Commit(Commit {
+                git_witness: None,
                 root: tree,
                 parents,
                 author: who.clone(),

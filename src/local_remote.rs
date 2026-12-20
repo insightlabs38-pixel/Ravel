@@ -785,6 +785,7 @@ mod transfer_interruption_tests {
         for n in 0..513 {
             tip = Some(
                 pool.put_metadata(&MetadataObject::Commit(Commit {
+                    git_witness: None,
                     root,
                     parents: tip.into_iter().collect(),
                     author: id.clone(),

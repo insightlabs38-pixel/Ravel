@@ -132,6 +132,7 @@ fn three_way_json_plan_resolves_disjoint_fields_without_hiding_overlap_or_writin
             .unwrap();
         repo.pool()
             .put_metadata(&MetadataObject::Commit(Commit {
+                git_witness: None,
                 root: tree,
                 parents: Option::into_iter(parent).collect(),
                 author: who.clone(),
@@ -285,6 +286,7 @@ fn selected_json_conflicts_are_resolved_together_or_not_at_all() {
             .unwrap();
         repo.pool()
             .put_metadata(&MetadataObject::Commit(Commit {
+                git_witness: None,
                 root: tree,
                 parents: Option::into_iter(parent).collect(),
                 author: who.clone(),
@@ -415,6 +417,7 @@ fn ordered_keyed_json_rows_resolve_disjoint_fields_without_hiding_conflicts() {
             .unwrap();
         repo.pool()
             .put_metadata(&MetadataObject::Commit(Commit {
+                git_witness: None,
                 root: tree,
                 parents,
                 author: who.clone(),

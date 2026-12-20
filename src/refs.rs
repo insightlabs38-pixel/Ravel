@@ -381,6 +381,7 @@ mod exact_initial_inventory_tests {
         };
         let tip = pool
             .put_metadata(&MetadataObject::Commit(Commit {
+                git_witness: None,
                 root: tree,
                 parents: Vec::new(),
                 author: identity.clone(),

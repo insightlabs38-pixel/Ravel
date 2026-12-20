@@ -322,6 +322,7 @@ mod prefetch_tests {
         };
         repo.pool()
             .put_metadata(&MetadataObject::Commit(Commit {
+                git_witness: None,
                 root,
                 parents,
                 author: who.clone(),

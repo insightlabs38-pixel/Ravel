@@ -26,6 +26,7 @@ fn commit(repo: &Repository, parents: Vec<ObjectId>, data: &[(&str, Mode, &[u8])
     };
     repo.pool()
         .put_metadata(&MetadataObject::Commit(Commit {
+            git_witness: None,
             root,
             parents,
             author: who.clone(),

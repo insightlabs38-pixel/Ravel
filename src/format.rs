@@ -83,6 +83,46 @@ pub struct Commit {
     pub author: Identity,
     pub committer: Identity,
     pub message: Vec<u8>,
+    /// Optional opaque Git interoperability metadata. Not a native trust decision.
+    pub git_witness: Option<Box<GitCommitWitness>>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GitCommitWitness {
+    /// Exact original Git object name, 20 bytes for SHA-1 or 32 for SHA-256.
+    pub source_id: Vec<u8>,
+    pub headers: Vec<GitSignatureHeader>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GitSignatureHeader {
+    pub sha256: bool,
+    pub body: Vec<u8>,
+}
+
+const GIT_WITNESS: &[u8] = b"RGIT\x01";
+const GIT_WITNESS_LIMIT: usize = 64 << 10;
+
+impl GitCommitWitness {
+    fn validate(&self) -> Result<()> {
+        if !matches!(self.source_id.len(), 20 | 32) || !(1..=2).contains(&self.headers.len()) {
+            return Err(FormatError("invalid Git commit witness shape"));
+        }
+        let mut seen = [false; 2];
+        let mut total = 0;
+        for header in &self.headers {
+            let index = usize::from(header.sha256);
+            if seen[index] || header.body.is_empty() || header.body.contains(&0) {
+                return Err(FormatError("duplicate or malformed Git signature header"));
+            }
+            seen[index] = true;
+            total += header.body.len();
+            if total > GIT_WITNESS_LIMIT {
+                return Err(FormatError("Git commit witness exceeds its byte limit"));
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -137,6 +177,17 @@ impl MetadataObject {
                 out.identity(&commit.author)?;
                 out.identity(&commit.committer)?;
                 out.bytes(&commit.message)?;
+                if let Some(witness) = &commit.git_witness {
+                    witness.validate()?;
+                    out.push(GIT_WITNESS)?;
+                    out.push(&[witness.source_id.len() as u8])?;
+                    out.push(&witness.source_id)?;
+                    out.push(&[witness.headers.len() as u8])?;
+                    for header in &witness.headers {
+                        out.push(&[u8::from(header.sha256)])?;
+                        out.bytes(&header.body)?;
+                    }
+                }
             }
             Self::Tag(tag) => {
                 out.push(&[tag.target_kind as u8])?;
@@ -193,6 +244,11 @@ impl MetadataObject {
                     author: input.identity()?,
                     committer: input.identity()?,
                     message: input.bytes()?.to_owned(),
+                    git_witness: if input.0.is_empty() {
+                        None
+                    } else {
+                        Some(Box::new(input.git_witness()?))
+                    },
                 })
             }
             Kind::Tag => Self::Tag(Tag {
@@ -269,6 +325,36 @@ impl Encoder {
 struct Decoder<'a>(&'a [u8]);
 
 impl<'a> Decoder<'a> {
+    fn git_witness(&mut self) -> Result<GitCommitWitness> {
+        if self.0.len() > GIT_WITNESS_LIMIT + 60 || self.take(GIT_WITNESS.len())? != GIT_WITNESS {
+            return Err(FormatError("invalid Git commit witness extension"));
+        }
+        let width = usize::from(self.byte()?);
+        if !matches!(width, 20 | 32) {
+            return Err(FormatError("invalid Git commit witness source identity"));
+        }
+        let source_id = self.take(width)?.to_owned();
+        let count = self.byte()?;
+        if !(1..=2).contains(&count) {
+            return Err(FormatError("invalid Git commit witness header count"));
+        }
+        let mut headers = Vec::with_capacity(count.into());
+        for _ in 0..count {
+            let sha256 = match self.byte()? {
+                0 => false,
+                1 => true,
+                _ => return Err(FormatError("unknown Git signature header")),
+            };
+            headers.push(GitSignatureHeader {
+                sha256,
+                body: self.bytes()?.to_owned(),
+            });
+        }
+        let witness = GitCommitWitness { source_id, headers };
+        witness.validate()?;
+        Ok(witness)
+    }
+
     fn take(&mut self, len: usize) -> Result<&'a [u8]> {
         let Some((front, rest)) = self.0.split_at_checked(len) else {
             return Err(FormatError("truncated metadata field"));
