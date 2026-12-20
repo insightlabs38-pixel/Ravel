@@ -1,0 +1,22 @@
+name: Windows process ownership research
+on:
+  push:
+    branches: [develop]
+    paths:
+      - 'planning/research/vcs/windows-job-probe/**'
+      - '.github/workflows/windows-job-ownership.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  native-job:
+    runs-on: windows-2022
+    timeout-minutes: 8
+    env:
+      CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.85.1 --profile minimal
+      - run: cargo +1.85.1 run --locked --manifest-path planning/research/vcs/windows-job-probe/Cargo.toml

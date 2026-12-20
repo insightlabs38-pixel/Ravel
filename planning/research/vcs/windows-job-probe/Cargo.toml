@@ -1,0 +1,17 @@
+[package]
+name = "ravel-windows-job-probe"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+publish = false
+
+[workspace]
+
+[target.'cfg(windows)'.dependencies]
+fs2 = "=0.4.3"
+process-wrap = { git = "https://github.com/watchexec/process-wrap", rev = "bbd1e994955bfc6bb54b8b273dfef0a44ae1b997", default-features = false, features = ["tokio1", "job-object", "kill-on-drop", "tracing"] }
+tempfile = "=3.26.0"
+tokio = { version = "=1.47.1", features = ["rt", "time", "process"] }
+
+[lints.rust]
+unsafe_code = "forbid"
