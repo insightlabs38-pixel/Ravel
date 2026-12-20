@@ -25,8 +25,11 @@ selected array gains row-level merge. Its rows must all be objects with unique
 nonempty string keys. This can combine changes in separate fields of the
 same row or in separate rows. A one-sided insertion may preserve every
 base row in its original order while the other side edits existing rows.
-Both sides may also agree on exactly the same expanded key sequence;
-different values in the same new row remain an add/add conflict.
+Both sides may also agree on exactly the same expanded key sequence, or
+insert rows in different gaps between unchanged base keys. Each gap must
+have a single exact sequence: differing orders in the same gap and
+the same inserted key appearing in two gaps are refused. Different
+values in the same new row remain an add/add conflict.
 
 The pointer uses JSON Pointer escapes and traverses only object properties
 before reaching the array; an empty pointer selects a root array. Deletions,
@@ -55,6 +58,11 @@ unchanged until explicit continuation, which installed the exact merged
 JSON with the expected ordered parents and passed deep verification.
 [Receipt](../../research/vcs/KEYED_JSON_INSERT_WHISPER.json).
 Reproduce with `python3 scripts/keyed-json-insert-holdout.py OLD NEW EXACT_CMakePresets.json SCRATCH`.
+Add `--disjoint` to check the independent prefix and gap-13 insertions
+against the older single-gap behavior. The real fixture preserved both
+additions and every existing row, matched after swapping the merge sides,
+and still refused two competing sequences in one gap.
+[Disjoint-gap receipt](../../research/vcs/KEYED_JSON_DISJOINT_GAPS_WHISPER.json).
 
 The existing-order path also matched 192 CLI outputs on the pinned 35-row
 preset and a separate 4,096-row fixture. On the latter, keyed-plan median

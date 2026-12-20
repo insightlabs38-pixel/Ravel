@@ -498,16 +498,51 @@ fn ordered_keyed_json_rows_resolve_disjoint_fields_without_hiding_conflicts() {
     assert_eq!(conflict.conflicts[0].pointer, "/route~1sets/~0prod/1");
     assert_eq!(conflict.conflicts[0].reason, "both_added");
 
-    // Insertions that imply different orders are not resolved by sorting
-    // or guessing a union, even when the non-overlapping keys differ.
-    let mut other = ours_value.clone();
-    add_row(&mut other, 0);
-    other.pointer_mut(rows).unwrap()[0]["name"] = json!("telemetry");
-    let other = Revision::Commit(make(&other, vec![base]));
-    assert!(
-        repo.plan_json_merge_keyed(&a, &other, &added, &path, Some(&rule))
-            .is_err()
-    );
+    // Both orders are determined by unchanged anchors for independent gaps.
+    let telemetry = json!({"name":"telemetry", "timeout":8});
+    let mut prefix = ours_value.clone();
+    prefix
+        .pointer_mut(rows)
+        .unwrap()
+        .as_array_mut()
+        .unwrap()
+        .insert(0, telemetry.clone());
+    let prefix = Revision::Commit(make(&prefix, vec![base]));
+    let mut anchored = expected_insert.clone();
+    anchored
+        .pointer_mut(rows)
+        .unwrap()
+        .as_array_mut()
+        .unwrap()
+        .insert(0, telemetry.clone());
+    for (left, right) in [(&prefix, &added), (&added, &prefix)] {
+        let plan = repo
+            .plan_json_merge_keyed(&a, left, right, &path, Some(&rule))
+            .unwrap();
+        assert_eq!(plan.merged.as_ref(), Some(&anchored));
+        assert!(plan.conflicts.is_empty());
+    }
+
+    // No arbitrary interleave inside one gap, and no moving the same new
+    // identity between gaps, even when both insertions are otherwise valid.
+    let mut same_gap = ours_value.clone();
+    same_gap
+        .pointer_mut(rows)
+        .unwrap()
+        .as_array_mut()
+        .unwrap()
+        .insert(1, telemetry);
+    let mut duplicated_gap = ours_value.clone();
+    add_row(&mut duplicated_gap, 0);
+    for ambiguous in [same_gap, duplicated_gap] {
+        let choice = Revision::Commit(make(&ambiguous, vec![base]));
+        for (left, right) in [(&choice, &added), (&added, &choice)] {
+            assert!(
+                repo.plan_json_merge_keyed(&a, left, right, &path, Some(&rule))
+                    .is_err()
+            );
+        }
+    }
 
     for invalid in ["route/sets", "/route~4sets", "/route~", "/route\n"] {
         assert!(JsonArrayRule::new(invalid, "name").is_err());

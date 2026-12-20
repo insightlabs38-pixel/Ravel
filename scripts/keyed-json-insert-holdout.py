@@ -8,11 +8,16 @@ import subprocess
 import sys
 import tempfile
 
-stock, candidate, preset, scratch = [pathlib.Path(x).resolve(strict=True) for x in sys.argv[1:]]
+args = sys.argv[1:]
+disjoint = "--disjoint" in args
+if disjoint:
+    args.remove("--disjoint")
+stock, candidate, preset, scratch = [pathlib.Path(x).resolve(strict=True) for x in args]
 pin = "c331e9ca30b539cb5104150cabd654b6d6cd011c"
 blob = "b5afeb3c0f2f9a4fe49890ab718c565962ad57ca"
-assert subprocess.check_output(["git", "hash-object", str(preset)]).decode().strip() == blob
-original = json.loads(preset.read_bytes())
+raw = preset.read_bytes()
+assert hashlib.sha1(b"blob " + str(len(raw)).encode() + b"\0" + raw).hexdigest() == blob
+original = json.loads(raw)
 ours = copy.deepcopy(original)
 theirs = copy.deepcopy(original)
 our_table = ours["configurePresets"]
@@ -26,8 +31,12 @@ anchor.setdefault("cacheVariables", {})["GGML_NATIVE"] = "OFF"
 expected = copy.deepcopy(theirs)
 checked = next(row for row in expected["configurePresets"] if row["name"] == anchor["name"])
 checked["cacheVariables"] = anchor["cacheVariables"]
-bad_order = copy.deepcopy(ours)
-bad_order["configurePresets"].insert(0, {"name": "other-position", "hidden": True})
+if disjoint:
+    prefix = {"name": "ravel-fixture-independent", "hidden": True}
+    our_table.insert(0, prefix)
+    expected["configurePresets"].insert(0, prefix)
+bad_order = copy.deepcopy(original)
+bad_order["configurePresets"].insert(place, {"name": "other-position", "hidden": True})
 
 with tempfile.TemporaryDirectory(dir=scratch, prefix="ravel-keyed-insert-holdout-") as t:
     root = pathlib.Path(t)
@@ -98,7 +107,8 @@ with tempfile.TemporaryDirectory(dir=scratch, prefix="ravel-keyed-insert-holdout
         "source_commit": pin, "source_blob": blob,
         "original_rows": len(original["configurePresets"]),
         "exact_result": hashlib.sha256(json.dumps(expected, sort_keys=True).encode()).hexdigest(),
-        "inserted_index": place, "side_swap_equal": True,
+        **({"insertion_base_gaps": [0, place]} if disjoint else {"inserted_index": place}),
+        "side_swap_equal": True,
         "competing_order_refused": True, "ordinary_defaults_unchanged": True,
         "applied_after_explicit_continue": True,
     }, sort_keys=True))

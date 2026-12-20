@@ -104,6 +104,7 @@ impl JsonArrayRule {
         let base = self.checked_rows(base)?;
         let ours = self.checked_rows(ours)?;
         let theirs = self.checked_rows(theirs)?;
+        let disjoint;
         let order = if same_keys(&ours, &theirs) && extends_keys(&base, &ours) {
             &ours
         } else if same_keys(&base, &ours) && extends_keys(&base, &theirs) {
@@ -111,11 +112,15 @@ impl JsonArrayRule {
         } else if same_keys(&base, &theirs) && extends_keys(&base, &ours) {
             &ours
         } else {
-            return Err(self
-                .invalid("membership or order changed ambiguously; use ordinary file resolution"));
+            disjoint = merge_disjoint_insertions(&base, &ours, &theirs).ok_or_else(|| {
+                self.invalid(
+                    "membership or order changed ambiguously; use ordinary file resolution",
+                )
+            })?;
+            &disjoint
         };
-        // Each chosen position comes from an unchanged common order or from
-        // the one side that can establish it. Never synthesize an order.
+        // Every chosen position comes from an unchanged base anchor or a
+        // single established insertion sequence between two such anchors.
         let sources = [&base, &ours, &theirs];
         let mut offsets = [0; 3];
         let rows = order
@@ -159,6 +164,53 @@ fn extends_keys(base: &[(&str, &Value)], next: &[(&str, &Value)]) -> bool {
         }
     }
     base.peek().is_none()
+}
+
+type Row<'a> = (&'a str, &'a Value);
+
+/// Both sides must retain every base key in order. A gap is chosen if one
+/// side leaves it empty, or both give the same full order for that gap.
+/// Moving a shared insertion between gaps or inventing an interleave in
+/// the same gap would need semantic authority that the rule does not have.
+fn merge_disjoint_insertions<'a>(
+    base: &[Row<'a>],
+    ours: &[Row<'a>],
+    theirs: &[Row<'a>],
+) -> Option<Vec<Row<'a>>> {
+    let (mut ours, mut theirs) = (ours, theirs);
+    let mut added = BTreeSet::new();
+    let mut result = Vec::with_capacity(base.len());
+    for anchor in base.iter().copied().map(Some).chain(std::iter::once(None)) {
+        let (i, j) = if let Some((key, _)) = anchor {
+            (
+                ours.iter().position(|row| row.0 == key)?,
+                theirs.iter().position(|row| row.0 == key)?,
+            )
+        } else {
+            (ours.len(), theirs.len())
+        };
+        let left = &ours[..i];
+        let right = &theirs[..j];
+        let inserted = if left.is_empty() {
+            right
+        } else if right.is_empty() || same_keys(left, right) {
+            left
+        } else {
+            return None;
+        };
+        for &row in inserted {
+            if !added.insert(row.0) {
+                return None;
+            }
+            result.push(row);
+        }
+        if let Some(anchor) = anchor {
+            result.push(anchor);
+            ours = &ours[i + 1..];
+            theirs = &theirs[j + 1..];
+        }
+    }
+    Some(result)
 }
 
 struct ArrayAlignment<'rule, 'value> {

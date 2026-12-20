@@ -1,0 +1,15 @@
+{
+  "applied_after_explicit_continue": true,
+  "competing_order_refused": true,
+  "exact_result": "15875bd1fee215f31da73311d7e4f399bdeea889b0c6cad90c86d87852989168",
+  "insertion_base_gaps": [
+    0,
+    13
+  ],
+  "ordinary_defaults_unchanged": true,
+  "original_rows": 35,
+  "side_swap_equal": true,
+  "source_blob": "b5afeb3c0f2f9a4fe49890ab718c565962ad57ca",
+  "source_commit": "c331e9ca30b539cb5104150cabd654b6d6cd011c",
+  "previous_reader_revision": "4c44c0d14107771485de4085a644722817d5b1401b375617d7ce0b8c09e7cbe5"
+}
