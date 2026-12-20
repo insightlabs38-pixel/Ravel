@@ -32,6 +32,28 @@ pub struct RestackPlan {
     pub onto: String,
     pub manifest: String,
     pub members: Vec<RestackPlanMember>,
+    /// Selected members whose transitive `requires` compose differently in
+    /// the restacked candidate than in the original one. A textually clean
+    /// or reused member still needs revalidation against these.
+    pub dependency_drift: Vec<RestackDependencyDrift>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DependencyDriftKind {
+    Added,
+    Removed,
+    Changed,
+    Replayed,
+}
+
+#[derive(Debug, Serialize)]
+pub struct RestackDependencyDrift {
+    pub component: String,
+    pub requires: String,
+    pub kind: DependencyDriftKind,
+    pub before: Option<String>,
+    pub after: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -414,6 +436,7 @@ impl Project {
                 input,
             });
         }
+        let dependency_drift = dependency_drift(&set, &comparison, &members)?;
         let plan = RestackPlan {
             source_set: set.id,
             source_selection: set.selection.to_string(),
@@ -421,6 +444,7 @@ impl Project {
             onto: comparison.after.id.to_string(),
             manifest: comparison.after.manifest.to_string(),
             members: plans,
+            dependency_drift,
         };
         Ok(PreparedInputs {
             from: set,
@@ -429,6 +453,111 @@ impl Project {
             plan,
         })
     }
+}
+
+/// Compare each selected member's transitive requirements between the
+/// original candidate (base pins plus selected revisions) and the restacked
+/// candidate (target pins plus reused or replayed revisions).
+fn dependency_drift(
+    set: &ChangeSet,
+    comparison: &crate::project_diff::Comparison,
+    members: &[ReplayMember],
+) -> io::Result<Vec<RestackDependencyDrift>> {
+    use std::collections::BTreeSet;
+    let map = |manifest: &crate::project::ManifestVersion| {
+        manifest
+            .manifest
+            .components
+            .iter()
+            .map(|c| (c.id, (c.name.clone(), c.requires.clone())))
+            .collect::<BTreeMap<_, _>>()
+    };
+    let old = map(&comparison.old_manifest);
+    let new = map(&comparison.new_manifest);
+    let source = comparison
+        .before
+        .pins
+        .iter()
+        .map(|p| (p.component, p.commit))
+        .collect::<BTreeMap<_, _>>();
+    let target = comparison
+        .after
+        .pins
+        .iter()
+        .map(|p| (p.component, p.commit))
+        .collect::<BTreeMap<_, _>>();
+    let selected: BTreeMap<Uuid, &ReplayMember> =
+        members.iter().map(|m| (m.member.component, m)).collect();
+    let dependencies =
+        |root, layout: &BTreeMap<Uuid, (String, Vec<Uuid>)>| -> io::Result<BTreeSet<Uuid>> {
+            let (_, edges) = layout
+                .get(&root)
+                .ok_or_else(|| invalid("restack member is missing from its exact manifest"))?;
+            let mut seen = BTreeSet::new();
+            let mut pending = edges.clone();
+            while let Some(id) = pending.pop() {
+                if seen.insert(id) {
+                    let (_, edges) = layout
+                        .get(&id)
+                        .ok_or_else(|| invalid("required restack component is missing"))?;
+                    pending.extend(edges);
+                }
+            }
+            Ok(seen)
+        };
+    let mut drift = Vec::new();
+    for member in &set.members {
+        let earlier = dependencies(member.component, &old)?;
+        let later = dependencies(member.component, &new)?;
+        let (name, _) = &new[&member.component];
+        for &id in earlier.union(&later) {
+            let (requires, _) = new
+                .get(&id)
+                .or_else(|| old.get(&id))
+                .ok_or_else(|| invalid("restack dependency is absent from both manifests"))?;
+            let before = earlier
+                .contains(&id)
+                .then(|| {
+                    selected
+                        .get(&id)
+                        .map(|row| row.member.proposed_commit)
+                        .or_else(|| source.get(&id).copied())
+                        .ok_or_else(|| invalid("original dependency pin is missing"))
+                })
+                .transpose()?;
+            let replay = selected.get(&id).is_some_and(|row| row.input.is_some());
+            let after = if later.contains(&id) && !replay {
+                Some(
+                    selected
+                        .get(&id)
+                        .map(|row| row.member.proposed_commit)
+                        .or_else(|| target.get(&id).copied())
+                        .ok_or_else(|| invalid("restacked dependency pin is missing"))?,
+                )
+            } else {
+                None
+            };
+            let kind = if !earlier.contains(&id) {
+                DependencyDriftKind::Added
+            } else if !later.contains(&id) {
+                DependencyDriftKind::Removed
+            } else if replay {
+                DependencyDriftKind::Replayed
+            } else if before != after {
+                DependencyDriftKind::Changed
+            } else {
+                continue;
+            };
+            drift.push(RestackDependencyDrift {
+                component: name.clone(),
+                requires: requires.clone(),
+                kind,
+                before: before.map(|id| id.to_string()),
+                after: after.map(|id| id.to_string()),
+            });
+        }
+    }
+    Ok(drift)
 }
 
 fn verify_receipt_candidate(receipt: &RestackReceipt, candidate: &Snapshot) -> io::Result<()> {

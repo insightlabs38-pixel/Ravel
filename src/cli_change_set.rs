@@ -560,6 +560,34 @@ pub(super) fn run(
                         }
                     }
                 }
+                for drift in &report.dependency_drift {
+                    use ravel::change_sets::restack::DependencyDriftKind;
+                    let before = drift
+                        .before
+                        .as_deref()
+                        .map_or("not required", |id| &id[..12.min(id.len())]);
+                    let after = drift.after.as_deref().map_or(
+                        if matches!(drift.kind, DependencyDriftKind::Removed) {
+                            "not required"
+                        } else {
+                            "replayed member"
+                        },
+                        |id| &id[..12.min(id.len())],
+                    );
+                    if matches!(drift.kind, DependencyDriftKind::Removed) {
+                        writeln!(
+                            out,
+                            "  {} no longer requires {} ({before} -> {after}); revalidate",
+                            drift.component, drift.requires
+                        )?;
+                    } else {
+                        writeln!(
+                            out,
+                            "  {} requires {}, which changes under it ({before} -> {after}); revalidate",
+                            drift.component, drift.requires
+                        )?;
+                    }
+                }
                 Ok(())
             }
         }

@@ -112,3 +112,9 @@ proposal, which then resumed from the independently recovered pool.
 One-step `snapshot create` now refuses a protected manifest before it
 creates an unqualified intent. The explicit prepare, Run, attest and
 resume workflow is unchanged.
+
+A Change Set restack plan now reports changes in the transitive requirements
+of selected components across both exact manifests. This includes changed
+pins, requirements that were added or removed, and selected dependencies
+whose replayed Commit has not yet been made. A textually reusable revision
+does not waive fresh validation against that composition.
