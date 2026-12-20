@@ -466,3 +466,19 @@ The [OCI Distribution Specification](https://specs.opencontainers.org/distributi
 and [Git LFS basic transfer](https://github.com/git-lfs/git-lfs/blob/main/docs/api/basic-transfers.md)
 are useful precedents for separating content addressing from the metadata that
 publishes it. This is Ravel's native S3 layout, not OCI registry or Git LFS interoperability.
+
+### Independent static release archive transfer
+
+Use `remote s3 … release-push ARCHIVE --expect ARCHIVE_ID` to publish an
+already verified static release archive and
+`remote s3 … release-fetch ARCHIVE_ID --into NEW_DIR` to recover it. The
+release ID anchors the canonical reproduction manifest before any bulk
+download. Whole source-archive bytes, output bytes, modes and layout are
+checked, and content parts share the existing immutable S3 namespace.
+Exact retries upload no matching parts and may read them to reconfirm.
+
+The remote descriptor is published last. Recovery re-verifies the native
+source and output archive before publishing the new directory. The transfer
+has the ordinary 2 GiB aggregate S3 budget and does not move refs, publish a
+Run record, grant release authority, or start a route. No credentials or
+backend environment settings are added to a static release archive.

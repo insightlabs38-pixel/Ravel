@@ -142,6 +142,7 @@ impl S3Remote {
                     SegmentOwner::Repository => "S3 repository Blob part is missing",
                     SegmentOwner::Project => "S3 Project Blob part is missing",
                     SegmentOwner::Artifact => "S3 artifact Blob part is missing",
+                    SegmentOwner::Release => "S3 release archive part is missing",
                 })
             })
     }
@@ -163,6 +164,9 @@ impl S3Remote {
                 }
                 SegmentOwner::Artifact => {
                     "S3 artifact Blob part does not match its declared identity"
+                }
+                SegmentOwner::Release => {
+                    "S3 release archive part does not match its declared identity"
                 }
             }));
         }
@@ -190,6 +194,7 @@ pub(super) enum SegmentOwner {
     Repository,
     Project,
     Artifact,
+    Release,
 }
 
 pub(super) struct SegmentReader<'a> {

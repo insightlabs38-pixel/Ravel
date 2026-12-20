@@ -567,6 +567,18 @@ pub(super) struct S3Args {
 enum S3Command {
     /// Exercise both conditional write guards, then initialize a new prefix.
     Init,
+    /// Publish an immutable verified static release archive.
+    ReleasePush {
+        archive: PathBuf,
+        #[arg(long)]
+        expect: ObjectId,
+    },
+    /// Recover a verified static release archive into a new directory.
+    ReleaseFetch {
+        id: ObjectId,
+        #[arg(long)]
+        into: PathBuf,
+    },
     /// Upload one verified artifact by its complete content ID, not its Run.
     ArtifactPush {
         id: ObjectId,
@@ -768,6 +780,12 @@ fn s3(cli: &crate::Cli, args: &S3Args) -> io::Result<serde_json::Value> {
     let remote = S3Remote::open(&config)?;
     Ok(match &args.command {
         S3Command::Init => unreachable!(),
+        S3Command::ReleasePush { archive, expect } => {
+            json!({"schema":1,"release_transfer":remote.push_static_release(archive,*expect)?})
+        }
+        S3Command::ReleaseFetch { id, into } => {
+            json!({"schema":1,"release_archive":remote.fetch_static_release(*id,into)?})
+        }
         S3Command::ArtifactPush { id, project } => {
             let context = crate::cli_pipeline::Source::context(cli, *project)?;
             let store = ravel::run_store::RunStore::open_read_only(&context.metadata())?;

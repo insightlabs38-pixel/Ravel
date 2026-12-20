@@ -14,6 +14,15 @@ use std::{collections::BTreeMap, fs, process::Command};
 
 #[test]
 fn historical_release_recovers_without_sender_and_refuses_modified_material() {
+    archive_fixture(false);
+}
+#[cfg(feature = "s3")]
+#[test]
+#[ignore = "requires an actual isolated S3 provider"]
+fn real_s3_release_receives_the_exact_archive_without_original_repositories() {
+    archive_fixture(true);
+}
+fn archive_fixture(use_s3: bool) {
     let d = tempfile::tempdir().unwrap();
     let root = d.path().join("project");
     fs::create_dir(&root).unwrap();
@@ -160,9 +169,60 @@ outputs=['index.html']
             .success()
     );
 
+    #[cfg(feature = "s3")]
+    let transferred = use_s3.then(|| {
+        let endpoint = std::env::var("RAVEL_S3_TEST_ENDPOINT").unwrap();
+        let bucket = std::env::var("RAVEL_S3_TEST_BUCKET").unwrap();
+        let prefix = format!("release-archive/{}", uuid::Uuid::new_v4());
+        let config = ravel::s3_remote::S3Config {
+            endpoint: &endpoint,
+            region: "us-east-1",
+            bucket: &bucket,
+            prefix: &prefix,
+        };
+        let remote = ravel::s3_remote::S3Remote::initialize(&config).unwrap();
+        let id = receipt["id"].as_str().unwrap().parse().unwrap();
+        let first = remote.push_static_release(&archive, id).unwrap();
+        assert!(first.descriptor_new && first.uploaded_bytes > 0);
+        assert_eq!(first.archive.snapshot, initial.to_string());
+        let retry = remote.push_static_release(&archive, id).unwrap();
+        assert!(!retry.descriptor_new);
+        assert_eq!(retry.uploaded_bytes, 0);
+        assert!(remote.branches().unwrap().is_empty());
+        (remote, id)
+    });
+    #[cfg(not(feature = "s3"))]
+    let _ = use_s3;
+
     fs::rename(&root, d.path().join("sender-offline")).unwrap();
     for (name, path, _) in &sources {
         fs::rename(path, d.path().join(format!("{name}-offline"))).unwrap();
+    }
+    #[cfg(feature = "s3")]
+    if let Some((remote, id)) = transferred {
+        let held = d.path().join("archive-offline");
+        fs::rename(&archive, &held).unwrap();
+        let downloaded = d.path().join("downloaded");
+        let received = remote.fetch_static_release(id, &downloaded).unwrap();
+        assert_eq!(received.id, id.to_string());
+        assert_eq!(received.snapshot, initial.to_string());
+        for item in ["REPRODUCTION.json", "source.rvp"] {
+            assert_eq!(
+                fs::read(held.join(item)).unwrap(),
+                fs::read(downloaded.join(item)).unwrap()
+            );
+        }
+        let independent = verify_static_generation_archive(&downloaded, Some(id), None).unwrap();
+        assert_eq!(independent.content, received.content);
+        assert!(remote.fetch_static_release(id, &downloaded).is_err());
+        let missing = d.path().join("remote-missing");
+        assert!(
+            remote
+                .fetch_static_release("0".repeat(64).parse().unwrap(), &missing)
+                .is_err()
+        );
+        assert!(!missing.exists());
+        fs::rename(&held, &archive).unwrap();
     }
     let revived = d.path().join("revived");
     // Verification is deliberately run without a repository or Project context.

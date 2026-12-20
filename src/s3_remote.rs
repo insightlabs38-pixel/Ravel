@@ -22,7 +22,9 @@ use std::{collections::BTreeMap, fs, io, path::Path, time::Duration};
 use uuid::Uuid;
 
 mod artifact;
+mod release;
 pub use artifact::ArtifactTransfer;
+pub use release::ReleaseTransfer;
 mod project_bank;
 pub use project_bank::ProjectFetchOptions;
 mod repository_segments;

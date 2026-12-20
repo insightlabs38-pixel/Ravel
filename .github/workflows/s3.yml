@@ -20,6 +20,8 @@ on:
       - 'src/snapshots.rs'
       - 'src/snapshots/**'
       - 'tests/s3_provider.rs'
+      - 'tests/release_archive.rs'
+      - 'src/release_archive.rs'
   workflow_dispatch:
 permissions:
   contents: read

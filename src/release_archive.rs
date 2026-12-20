@@ -488,3 +488,106 @@ fn platform() -> io::Result<()> {
 fn invalid<T>(message: &str) -> io::Result<T> {
     Err(io::Error::new(io::ErrorKind::InvalidData, message))
 }
+
+#[cfg(feature = "s3")]
+pub(crate) const WIRE_MANIFEST: &str = MANIFEST;
+
+#[cfg(feature = "s3")]
+pub(crate) struct ReleaseWireFile {
+    pub(crate) bytes: u64,
+    pub(crate) executable: bool,
+    source_seal: bool,
+    digest: String,
+}
+
+#[cfg(feature = "s3")]
+pub(crate) fn release_wire_layout(
+    manifest: &str,
+    expected: ObjectId,
+) -> io::Result<BTreeMap<String, ReleaseWireFile>> {
+    if manifest.len() as u64 > MAX_MANIFEST {
+        return invalid("release wire manifest exceeds its bound");
+    }
+    let decoded: Archive = serde_json::from_str(manifest).map_err(io::Error::other)?;
+    require_canonical_json(
+        &decoded,
+        manifest.as_bytes(),
+        "release wire manifest is not canonical",
+    )?;
+    decoded.validate()?;
+    if decoded.receipt(manifest.as_bytes()).id != expected.to_string() {
+        return invalid("release wire manifest differs from the exact requested ID");
+    }
+    let mut files = BTreeMap::new();
+    files.insert(
+        SOURCE.to_owned(),
+        ReleaseWireFile {
+            bytes: decoded.source_bytes,
+            executable: false,
+            source_seal: true,
+            digest: decoded.source_digest,
+        },
+    );
+    for artifact in decoded.artifacts {
+        for entry in artifact.entries {
+            let path = format!("artifacts/{}/{}", artifact.id, entry.path);
+            path.parse::<crate::path::RepoPath>()
+                .map_err(io::Error::other)?;
+            files.insert(
+                path,
+                ReleaseWireFile {
+                    bytes: entry.bytes,
+                    executable: entry.mode == 2,
+                    source_seal: false,
+                    digest: entry.blob,
+                },
+            );
+        }
+    }
+    Ok(files)
+}
+
+#[cfg(feature = "s3")]
+pub(crate) fn copy_verified_wire_file(
+    mut read: impl Read,
+    mut write: impl io::Write,
+    spec: &ReleaseWireFile,
+) -> io::Result<()> {
+    let mut hash = if spec.source_seal {
+        blake3::Hasher::new_derive_key("ravel static release source archive v1")
+    } else {
+        blob_hasher(spec.bytes)
+    };
+    let mut remain = spec.bytes;
+    let mut buffer = [0u8; 64 << 10];
+    while remain != 0 {
+        let n = remain.min(buffer.len() as u64) as usize;
+        read.read_exact(&mut buffer[..n])?;
+        hash.update(&buffer[..n]);
+        write.write_all(&buffer[..n])?;
+        remain -= n as u64;
+    }
+    if read.read(&mut [0])? != 0 || hash.finalize().to_hex().as_str() != spec.digest {
+        return invalid("release wire file bytes differ from the exact manifest");
+    }
+    Ok(())
+}
+
+#[cfg(feature = "s3")]
+pub(crate) fn read_wire_manifest(cap: &Dir) -> io::Result<String> {
+    String::from_utf8(read_bounded(
+        ordinary_file(cap, WIRE_MANIFEST)?,
+        MAX_MANIFEST,
+    )?)
+    .map_err(io::Error::other)
+}
+
+#[cfg(feature = "s3")]
+pub(crate) fn open_wire_file(cap: &Dir, path: &str) -> io::Result<std::fs::File> {
+    match path.rsplit_once('/') {
+        Some((dir, name)) => {
+            ordinary_file(&crate::restore::open_parent(cap.try_clone()?, dir)?, name)
+        }
+        None => ordinary_file(cap, path),
+    }
+}
