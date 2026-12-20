@@ -90,3 +90,13 @@ The frozen queue intent, not its individual Change Sets, is the
 publication unit. The original Change Set records are left untouched.
 Withdrawing a prepared queue means aborting that Snapshot intent; it does
 not edit the original selections or publish any prefix automatically.
+
+### Preview a tested queue without rerunning it
+
+Once `queue-test` records a successful trusted trial in a private ledger,
+`project change-set queue-preview` can serve an exact task output containing
+`index.html`. Pass the same base and ordered Changes, `--through`, and
+`--expect PLAN_ID`, along with `--run RUN_ID --task TASK --evidence LEDGER`.
+The preview rechecks the frozen prefix and non-authorizing receipt, then reads
+verified output into a bounded anonymous spool. It opens only loopback,
+does not repeat any task, and creates no published Snapshot or deployment.

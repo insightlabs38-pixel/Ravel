@@ -3,7 +3,7 @@ mod queue;
 pub mod restack;
 pub use queue::{ChangeQueuePlan, QueuePreparation};
 #[cfg(unix)]
-pub use queue::{QueueProbe, QueueTrial};
+pub use queue::{QueuePreview, QueuePreviewReady, QueueProbe, QueueTrial};
 pub(crate) use queue::{decode_queue_preparation, record_queue_preparation};
 mod review_capsule;
 

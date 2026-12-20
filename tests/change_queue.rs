@@ -41,7 +41,8 @@ fn queue_fixture(image: Option<String>) {
 name='review-queue'
 [[tasks]]
 name='compatibility'
-argv=['/bin/sh','-c','test "$(cat app/version)" = "app update" && test "$(cat lib/version)" = "lib update"']
+argv=['/bin/sh','-c','test "$(cat app/version)" = "app update" && test "$(cat lib/version)" = "lib update" && cat app/version lib/version > index.html']
+outputs=['index.html']
 "#,
             );
             if let Some(image) = &image {
@@ -170,6 +171,111 @@ argv=['/bin/sh','-c','test "$(cat app/version)" = "app update" && test "$(cat li
         assert_eq!(first_trial.run.state, "failed");
         assert_eq!(full_trial.run.state, "succeeded");
         assert!(!first_trial.run.full_coverage && !full_trial.run.full_coverage);
+        assert!(!root.join(".ravel-project/runtime").exists());
+
+        use std::{
+            io::{BufRead, BufReader, Read, Write},
+            net::TcpStream,
+            process::{Command, Stdio},
+            time::Duration,
+        };
+        let preview =
+            |through: &str, trial: &ravel::change_sets::QueueTrial, ledger: &str, budget: &str| {
+                let mut child = Command::new(env!("CARGO_BIN_EXE_ravel"));
+                child
+                    .arg("--at")
+                    .arg(&root)
+                    .args([
+                        "--json",
+                        "project",
+                        "change-set",
+                        "queue-preview",
+                        "--base",
+                        &base.to_string(),
+                        "--set",
+                        "app-first",
+                        "--set",
+                        "library",
+                        "--through",
+                        through,
+                        "--expect",
+                        &expected.to_string(),
+                        "--run",
+                        &trial.run.id.to_string(),
+                        "--task",
+                        "compatibility",
+                        "--spool-budget",
+                        budget,
+                        "--requests",
+                        "1",
+                        "--evidence",
+                    ])
+                    .arg(d.path().join(ledger));
+                child
+            };
+        assert!(
+            !preview("1", &first_trial, "trial-one", "100")
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        assert!(
+            !preview("2", &full_trial, "trial-two", "1")
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        let ledger =
+            ravel::run_store::RunStore::open_read_only(&d.path().join("trial-two")).unwrap();
+        struct PreviewProcess(std::process::Child);
+        impl Drop for PreviewProcess {
+            fn drop(&mut self) {
+                if !matches!(self.0.try_wait(), Ok(Some(_))) {
+                    let _ = self.0.kill();
+                    let _ = self.0.wait();
+                }
+            }
+        }
+        let mut serving = PreviewProcess(
+            preview("2", &full_trial, "trial-two", "100")
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let mut line = String::new();
+        BufReader::new(serving.0.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        let announced: serde_json::Value = serde_json::from_str(&line).unwrap();
+        let ready = &announced["queue_preview"];
+        assert_eq!(ready["snapshot"], full_trial.snapshot);
+        assert_eq!(ready["run"], full_trial.run.id.to_string());
+        assert_eq!(ready["full_coverage"], false);
+        let address = ready["url"]
+            .as_str()
+            .unwrap()
+            .strip_prefix("http://")
+            .unwrap();
+        let mut socket = TcpStream::connect(address).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        write!(
+            socket,
+            "GET /index.html HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        let mut response = String::new();
+        socket.read_to_string(&mut response).unwrap();
+        assert!(serving.0.wait().unwrap().success());
+        assert!(
+            response.starts_with("HTTP/1.1 200") && response.ends_with("app updatelib update"),
+            "{response}"
+        );
+        assert_eq!(ledger.recent(10).unwrap().len(), 1);
+        assert_eq!(project.snapshot_ref(&main).unwrap(), Some(base));
         assert!(!root.join(".ravel-project/runtime").exists());
     }
 

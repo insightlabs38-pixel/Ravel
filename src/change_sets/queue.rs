@@ -79,6 +79,33 @@ pub struct QueueTrial {
     pub run: crate::run_store::RunReceipt,
 }
 
+#[cfg(unix)]
+pub struct QueuePreview<'a> {
+    pub base: &'a SnapshotSelector,
+    pub sets: &'a [String],
+    pub ordinal: usize,
+    pub expected: ObjectId,
+    pub evidence: &'a Path,
+    pub run: Uuid,
+    pub task: &'a str,
+    pub budget: u64,
+    pub port: u16,
+    pub requests: Option<usize>,
+}
+
+#[cfg(unix)]
+#[derive(Debug, Serialize)]
+pub struct QueuePreviewReady {
+    pub plan: String,
+    pub ordinal: usize,
+    pub snapshot: String,
+    pub run: Uuid,
+    pub task: String,
+    pub artifact: String,
+    pub url: String,
+    pub full_coverage: bool,
+}
+
 /// Retained selection evidence; it carries no CI authority by itself.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -194,11 +221,7 @@ impl Project {
                 "queue test provider does not match the pinned pipeline",
             ));
         }
-        let mut key = blake3::Hasher::new_derive_key("ravel review queue trial v1");
-        key.update(&spec.expected.0);
-        key.update(&(spec.ordinal as u32).to_le_bytes());
-        key.update(&snapshot.id.0);
-        pipeline.history = ObjectId(*key.finalize().as_bytes());
+        pipeline.history = queue_trial_identity(spec.expected, spec.ordinal, snapshot.id);
         let evidence = self.queue_target(snapshot, spec.evidence)?;
         fs::create_dir(&evidence)?;
         crate::io::publish_new(
@@ -228,6 +251,89 @@ impl Project {
             &serde_json::to_vec_pretty(&report).map_err(io::Error::other)?,
         )?;
         Ok(report)
+    }
+
+    /// Serve a verified prior queue-trial artifact without executing another
+    /// task or making the selected prefix a published Project Snapshot.
+    #[cfg(unix)]
+    pub fn preview_tested_queue(
+        &self,
+        spec: QueuePreview<'_>,
+        announce: impl FnOnce(QueuePreviewReady) -> io::Result<()>,
+    ) -> io::Result<()> {
+        use crate::preview::{SpooledStaticSite, StaticSite};
+        use crate::run_store::RunStore;
+        let frozen = self.freeze_change_queue(spec.base, spec.sets)?;
+        if frozen.report.id != spec.expected.to_string() {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "review queue differs from the exact expected plan",
+            ));
+        }
+        let snapshot = spec
+            .ordinal
+            .checked_sub(1)
+            .and_then(|index| frozen.prefixes.get(index))
+            .and_then(Option::as_ref)
+            .ok_or_else(|| invalid("queue prefix is missing or blocked"))?;
+        let ledger = self.queue_target(snapshot, spec.evidence)?;
+        if !fs::symlink_metadata(&ledger)?.is_dir()
+            || !fs::symlink_metadata(ledger.join("runtime"))?.is_dir()
+        {
+            return Err(invalid(
+                "queue preview requires an ordinary independent evidence directory",
+            ));
+        }
+        let store = RunStore::open_read_only(&ledger)?;
+        let run = store.receipt(spec.run)?;
+        let identity = queue_trial_identity(spec.expected, spec.ordinal, snapshot.id).to_string();
+        if run.state != "succeeded"
+            || run.full_coverage
+            || run.cache_of.is_some()
+            || !run.task_replays.is_empty()
+            || run.history != identity
+            || run.content != snapshot.content.to_string()
+            || run
+                .impact
+                .as_ref()
+                .and_then(|scope| scope.get("composition_experiment"))
+                .and_then(|v| v.as_str())
+                != Some(identity.as_str())
+        {
+            return Err(invalid(
+                "queue preview requires a successful scoped Run of this exact prefix",
+            ));
+        }
+        let artifacts = store.run_artifacts(spec.run)?;
+        let mut selected = artifacts.iter().filter(|(task, _)| task == spec.task);
+        let (_, artifact) = selected
+            .next()
+            .filter(|_| selected.next().is_none())
+            .ok_or_else(|| invalid("queue preview requires one exact task artifact"))?;
+        if !artifact
+            .entries
+            .iter()
+            .any(|entry| entry.path == "index.html")
+        {
+            return Err(invalid(
+                "queue preview artifact needs an ordinary index.html",
+            ));
+        }
+        let id = artifact.id.parse().map_err(io::Error::other)?;
+        let mut site = SpooledStaticSite::load(&store, id, spec.budget)?;
+        let listener = StaticSite::listen(([127, 0, 0, 1], spec.port).into())?;
+        let address = listener.local_addr()?;
+        announce(QueuePreviewReady {
+            plan: frozen.report.id,
+            ordinal: spec.ordinal,
+            snapshot: snapshot.id.to_string(),
+            run: spec.run,
+            task: spec.task.to_owned(),
+            artifact: artifact.id.clone(),
+            url: format!("http://{address}"),
+            full_coverage: false,
+        })?;
+        site.serve(listener, spec.requests)
     }
 
     /// Prepare a normal protected Snapshot intent for a reviewed queue prefix.
@@ -557,4 +663,13 @@ pub(crate) fn record_queue_preparation(
 
 fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message)
+}
+
+#[cfg(unix)]
+fn queue_trial_identity(plan: ObjectId, ordinal: usize, snapshot: ObjectId) -> ObjectId {
+    let mut key = blake3::Hasher::new_derive_key("ravel review queue trial v1");
+    key.update(&plan.0);
+    key.update(&(ordinal as u32).to_le_bytes());
+    key.update(&snapshot.0);
+    ObjectId(*key.finalize().as_bytes())
 }

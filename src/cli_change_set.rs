@@ -135,6 +135,31 @@ pub(super) enum QueueCommand {
         #[arg(long)]
         evidence: std::path::PathBuf,
     },
+    /// Serve a verified, previously tested prefix without rerunning its tasks.
+    #[cfg(unix)]
+    #[command(name = "queue-preview")]
+    Preview {
+        #[arg(long, default_value = "main")]
+        base: SnapshotSelector,
+        #[arg(long = "set", required = true)]
+        sets: Vec<String>,
+        #[arg(long)]
+        through: usize,
+        #[arg(long)]
+        expect: ravel::object::ObjectId,
+        #[arg(long)]
+        evidence: std::path::PathBuf,
+        #[arg(long)]
+        run: uuid::Uuid,
+        #[arg(long)]
+        task: String,
+        #[arg(long, default_value_t = 32 << 20)]
+        spool_budget: u64,
+        #[arg(long, default_value_t = 0)]
+        port: u16,
+        #[arg(long)]
+        requests: Option<usize>,
+    },
     /// Prepare one reviewed queue prefix for ordinary fresh protected CI.
     #[command(name = "queue-prepare")]
     Prepare {
@@ -241,6 +266,40 @@ pub(super) fn run(
                 )))
             }
         }
+        #[cfg(unix)]
+        ChangeSetCommand::Queue(QueueCommand::Preview {
+            base,
+            sets,
+            through,
+            expect,
+            evidence,
+            run,
+            task,
+            spool_budget,
+            port,
+            requests,
+        }) => p.preview_tested_queue(
+            ravel::change_sets::QueuePreview {
+                base,
+                sets,
+                ordinal: *through,
+                expected: *expect,
+                evidence,
+                run: *run,
+                task,
+                budget: *spool_budget,
+                port: *port,
+                requests: *requests,
+            },
+            |ready| {
+                if cli.json {
+                    writeln!(out, "{}", json!({"schema":1,"queue_preview":ready}))?;
+                } else {
+                    writeln!(out, "Verified queue preview at {} (no new Run).", ready.url)?;
+                }
+                out.flush()
+            },
+        ),
         ChangeSetCommand::Queue(QueueCommand::Plan {
             base,
             sets,
