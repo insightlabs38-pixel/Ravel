@@ -711,3 +711,51 @@ fn path_manifest_projects_one_snapshot_across_many_literal_scopes() {
         assert!(!failed.stdout.windows(7).any(|bytes| bytes == b"\"paths\""));
     }
 }
+
+#[test]
+fn human_status_keeps_staged_and_working_columns_distinct() {
+    use std::{fs, process::Command};
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let run = |args: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_ravel"))
+            .current_dir(root)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    run(&["init"]);
+    fs::write(root.join("tracked"), b"committed").unwrap();
+    run(&["add", "tracked"]);
+    run(&[
+        "commit",
+        "-m",
+        "base",
+        "--author-name",
+        "A",
+        "--author-email",
+        "a@example.test",
+    ]);
+    fs::write(root.join("tracked"), b"staged").unwrap();
+    run(&["add", "tracked"]);
+    fs::write(root.join("tracked"), b"working").unwrap();
+    fs::write(root.join("new"), b"new").unwrap();
+    fs::write(root.join(".ravelignore"), b"ignored\n").unwrap();
+    fs::write(root.join("ignored"), b"not discovered normally").unwrap();
+    let human = run(&["status", "--ignored"]);
+    assert!(human.lines().any(|line| line == "MM tracked"), "{human:?}");
+    assert!(human.lines().any(|line| line == "?? new"), "{human:?}");
+    assert!(human.lines().any(|line| line == "!! ignored"), "{human:?}");
+    let json: serde_json::Value =
+        serde_json::from_str(&run(&["--json", "status", "--ignored"])).unwrap();
+    let tracked = json["paths"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["path"] == "tracked")
+        .unwrap();
+    assert_eq!(tracked["staged"], "modified");
+    assert_eq!(tracked["working"], "modified");
+}

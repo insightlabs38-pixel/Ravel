@@ -3697,13 +3697,16 @@ fn status(
         writeln!(out, "{summary}")
     } else {
         for row in status {
-            writeln!(
-                out,
-                "{:?}	{:?}	{}",
-                row.staged,
-                row.working,
-                row.path.escape_debug()
-            )?;
+            use ravel::status::Change;
+            let code = |value: Option<Change>| value.map_or(' ', Change::code);
+            let (staged, working) = match (row.staged, row.working) {
+                (None, Some(Change::Untracked)) => ('?', '?'),
+                (None, Some(Change::Ignored)) => ('!', '!'),
+                (staged, working) => (code(staged), code(working)),
+            };
+            // Paths retain explicit quoting of controls and whitespace; the
+            // first two columns are staged and working state respectively.
+            writeln!(out, "{staged}{working} {}", row.path.escape_debug())?;
         }
         Ok(())
     }
