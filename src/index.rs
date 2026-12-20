@@ -430,20 +430,29 @@ impl Repository {
         let mut staged = tx
             .prepare("SELECT mode FROM staged WHERE path=?1")
             .map_err(sql_error)?;
-        for entry in &mut entries {
+        let mut unresolved = Vec::new();
+        for (i, entry) in entries.iter_mut().enumerate() {
             use rusqlite::OptionalExtension as _;
             let prior = staged
                 .query_row([entry.path.as_str()], |row| row.get::<_, u8>(0))
                 .optional()
                 .map_err(sql_error)?;
-            let executable = match (prior, root) {
-                (Some(mode), _) => mode == Mode::Executable as u8,
-                (None, Some(root)) => crate::restore::tree_entry(self, root, &entry.path)?
-                    .is_some_and(|(mode, _)| mode == Mode::Executable),
-                (None, None) => false,
-            };
-            if executable {
-                entry.mode = Mode::Executable;
+            match prior {
+                Some(mode) if mode == Mode::Executable as u8 => entry.mode = Mode::Executable,
+                None => unresolved.push(i),
+                _ => {}
+            }
+        }
+        if let Some(root) = root {
+            let paths = unresolved
+                .iter()
+                .map(|&i| &entries[i].path)
+                .collect::<Vec<_>>();
+            let committed = crate::restore::tree_entries(self, root, &paths)?;
+            for (i, found) in unresolved.into_iter().zip(committed) {
+                if found.is_some_and(|(mode, _)| mode == Mode::Executable) {
+                    entries[i].mode = Mode::Executable;
+                }
             }
         }
         Ok(entries)

@@ -226,8 +226,9 @@ impl Repository {
         };
         let mut remaining = MAX_PATHS;
         let mut files = BTreeMap::new();
-        for path in paths {
-            let found = crate::restore::tree_entry(self, commit.root, path)?;
+        let requested = paths.iter().collect::<Vec<_>>();
+        let resolved = crate::restore::tree_entries(self, commit.root, &requested)?;
+        for (path, found) in requested.into_iter().zip(resolved) {
             match found {
                 Some((Mode::Directory, tree)) => {
                     files.extend(self.enumerate_tree(tree, None, &mut remaining, path.as_str())?);

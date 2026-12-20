@@ -86,3 +86,11 @@ Only ordinary files under the worktree participate; symbolic
 `.gitignore` files and user/ancestor Git configuration are not used.
 Without the directive, status and recursive staging are unchanged.
 See the [Git pattern specification](https://git-scm.com/docs/gitignore).
+
+Scoped status now shares verified ancestor Tree reads across literal
+selectors. Windows staging uses the same exact projection to retain
+tracked executable modes without rereading a wide directory for each file.
+It still prefers an existing staged mode. The
+[Ravel holdout](../../research/vcs/SCOPED_TREE_BATCH_RAVEL.json) matched all
+32 edited path rows byte for byte in seven alternating Linux runs.
+Reproduce with `python3 scripts/scope-tree-holdout.py BASE NEW RAVEL_GIT`.

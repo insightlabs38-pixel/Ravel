@@ -119,3 +119,93 @@ fn windows_import_stage_and_git_export_preserve_logical_executability() {
         "echo windows edit"
     );
 }
+
+#[test]
+fn windows_recursive_stage_keeps_modes_across_a_wide_independent_tree() {
+    use ravel::{
+        format::{Commit, Identity, MetadataObject, TreeEntry},
+        object::blob_id,
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let repo = Repository::initialize(home).unwrap();
+    let old = b"same retained content\n";
+    let old_blob = repo.pool().put_blob(&old[..], old.len() as u64).unwrap();
+    let mut names = Vec::new();
+    let mut group = Vec::new();
+    fs::create_dir(home.join("source")).unwrap();
+    for i in 0..192 {
+        let name = format!("file-{i:03}");
+        let mode = if i % 3 == 0 {
+            Mode::Executable
+        } else {
+            Mode::File
+        };
+        fs::write(home.join("source").join(&name), b"changed on Windows\n").unwrap();
+        group.push(TreeEntry {
+            name: name.as_bytes().to_vec(),
+            mode,
+            child: old_blob,
+        });
+        names.push((format!("source/{name}"), mode));
+    }
+    let subtree = repo
+        .pool()
+        .put_metadata(&MetadataObject::Tree(group))
+        .unwrap();
+    let mut wide = Vec::new();
+    for i in 0..32_768 {
+        wide.push(TreeEntry {
+            name: format!("other-{i:05}").into_bytes(),
+            mode: Mode::File,
+            child: old_blob,
+        });
+    }
+    wide.push(TreeEntry {
+        name: b"source".to_vec(),
+        mode: Mode::Directory,
+        child: subtree,
+    });
+    let root = repo
+        .pool()
+        .put_metadata(&MetadataObject::Tree(wide))
+        .unwrap();
+    let who = Identity {
+        name: b"Fixture".to_vec(),
+        email: b"fixture@example.test".to_vec(),
+        seconds: 0,
+        offset_minutes: 0,
+    };
+    let before = repo
+        .pool()
+        .put_metadata(&MetadataObject::Commit(Commit {
+            root,
+            parents: Vec::new(),
+            author: who.clone(),
+            committer: who,
+            message: b"portable width fixture".to_vec(),
+            git_witness: None,
+        }))
+        .unwrap();
+    let main = "main".parse().unwrap();
+    assert_eq!(
+        repo.compare_and_set_branch(&main, None, before).unwrap(),
+        ravel::refs::RefUpdate::Applied
+    );
+    // Stage a prior row, then modify the same path again along with the
+    // rest of the committed files and one entirely new path.
+    ravel(home, &["add", "source/file-000"]);
+    fs::write(home.join("source/file-000"), b"staged twice\n").unwrap();
+    fs::write(home.join("source/new"), b"ordinary new file\n").unwrap();
+    let receipt = ravel(home, &["add", "--recursive", "source"]);
+    assert_eq!(receipt["staged"].as_array().unwrap().len(), 193);
+    let actual = repo.staged_entries().unwrap();
+    assert_eq!(actual.len(), 193);
+    for (entry, (path, mode)) in actual.iter().zip(names) {
+        assert_eq!(entry.path.as_str(), path);
+        assert_eq!(entry.mode, mode);
+    }
+    assert_eq!(actual[0].id, blob_id(b"staged twice\n"));
+    assert_eq!(actual[192].mode, Mode::File);
+    assert_eq!(repo.read_branch(&main).unwrap(), Some(before));
+}

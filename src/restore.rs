@@ -1,5 +1,5 @@
 use crate::{
-    format::{Kind, MetadataObject, Mode},
+    format::{Kind, MetadataObject, Mode, TreeEntry},
     object::ObjectId,
     path::RepoPath,
     refs::BranchName,
@@ -115,6 +115,78 @@ pub(crate) fn tree_entry(
     ))
 }
 
+/// Resolve independent exact paths with one verified decode per visited directory
+/// occurrence. The frontier holds only slices of requests, not decoded Trees.
+pub(crate) fn tree_entries(
+    repo: &Repository,
+    root: ObjectId,
+    paths: &[&RepoPath],
+) -> io::Result<Vec<Option<(Mode, ObjectId)>>> {
+    if let [path] = paths {
+        return Ok(vec![tree_entry(repo, root, path)?]);
+    }
+    tree_entries_with(root, paths, |id| {
+        match repo.pool().get_metadata(id, Kind::Tree)? {
+            MetadataObject::Tree(entries) => Ok(entries),
+            _ => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "expected a Tree",
+            )),
+        }
+    })
+}
+
+fn tree_entries_with(
+    root: ObjectId,
+    paths: &[&RepoPath],
+    mut load: impl FnMut(ObjectId) -> io::Result<Vec<TreeEntry>>,
+) -> io::Result<Vec<Option<(Mode, ObjectId)>>> {
+    let mut output = vec![None; paths.len()];
+    if paths.is_empty() {
+        return Ok(output);
+    }
+    let mut ordered = paths
+        .iter()
+        .enumerate()
+        .map(|(i, p)| (i, p.as_str()))
+        .collect::<Vec<_>>();
+    // A directory's exact name and all its descendants must be adjacent, even
+    // when another root name sorts between that name and its slash in byte order.
+    ordered.sort_unstable_by(|a, b| a.1.split('/').cmp(b.1.split('/')));
+    let mut pending = vec![(root, ordered.as_slice(), 0, 1)];
+    fn piece(path: &str, start: usize) -> &str {
+        let suffix = &path[start..];
+        suffix.split_once('/').map_or(suffix, |(part, _)| part)
+    }
+    while let Some((tree, scope, start, depth)) = pending.pop() {
+        let entries = load(tree)?;
+        for group in scope.chunk_by(|a, b| piece(a.1, start) == piece(b.1, start)) {
+            let part = piece(group[0].1, start);
+            let Ok(offset) =
+                entries.binary_search_by(|entry| entry.name.as_slice().cmp(part.as_bytes()))
+            else {
+                continue;
+            };
+            let entry = &entries[offset];
+            let last = start + part.len();
+            let exact = group.partition_point(|(_, path)| path.len() == last);
+            for &(index, _) in &group[..exact] {
+                output[index] = Some((entry.mode, entry.child));
+            }
+            if entry.mode == Mode::Directory && exact < group.len() {
+                if depth == 256 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "tree path exceeds depth 256",
+                    ));
+                }
+                pending.push((entry.child, &group[exact..], last + 1, depth + 1));
+            }
+        }
+    }
+    Ok(output)
+}
+
 pub(crate) fn open_parent(mut current: Dir, path: &str) -> io::Result<Dir> {
     for part in path.split('/') {
         current = open_directory(current, part)?;
@@ -152,4 +224,65 @@ pub(crate) fn apply_mode(file: &std::fs::File, mode: Mode) -> io::Result<()> {
 #[cfg(not(unix))]
 pub(crate) fn apply_mode(_: &std::fs::File, _: Mode) -> io::Result<()> {
     Ok(())
+}
+
+#[cfg(test)]
+mod batched_tree_tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn exact_batch_resolves_aliases_prefixes_and_misses_without_reloading_directories() {
+        let root = ObjectId([1; 32]);
+        let child = ObjectId([2; 32]);
+        let deeper = ObjectId([3; 32]);
+        let object = ObjectId([4; 32]);
+        let file = |name: &str| TreeEntry {
+            name: name.as_bytes().to_owned(),
+            mode: Mode::Executable,
+            child: object,
+        };
+        let dir = |name: &str, child| TreeEntry {
+            name: name.as_bytes().to_owned(),
+            mode: Mode::Directory,
+            child,
+        };
+        let trees = BTreeMap::from([
+            (root, vec![dir("a", child), file("a-else")]),
+            (child, vec![dir("more", deeper), file("x"), file("y")]),
+            (deeper, vec![file("file")]),
+        ]);
+        let paths = [
+            "a/y",
+            "a-else",
+            "a",
+            "a/more/file",
+            "A",
+            "a/x/missing",
+            "a/x",
+            "a/y",
+        ]
+        .map(|path| path.parse::<RepoPath>().unwrap());
+        let mut loads = BTreeMap::new();
+        let got = tree_entries_with(root, &paths.iter().collect::<Vec<_>>(), |id| {
+            *loads.entry(id).or_insert(0) += 1;
+            Ok(trees[&id].clone())
+        })
+        .unwrap();
+        let executable = Some((Mode::Executable, object));
+        assert_eq!(
+            got,
+            vec![
+                executable,
+                executable,
+                Some((Mode::Directory, child)),
+                executable,
+                None,
+                None,
+                executable,
+                executable
+            ]
+        );
+        assert_eq!(loads, BTreeMap::from([(root, 1), (child, 1), (deeper, 1)]));
+    }
 }
