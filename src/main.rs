@@ -385,7 +385,7 @@ enum GitCommand {
         /// Also materialize the imported active branch before publishing the new repository.
         #[arg(long)]
         checkout: bool,
-        /// Preserve opaque Git commit signatures for exact same-format export.
+        /// Preserve opaque Git commit and tag signatures for exact same-format export.
         #[arg(long)]
         preserve_signed: bool,
         /// Explicit common Git repository for an attached linked worktree.
@@ -1393,12 +1393,30 @@ fn identity_json(value: &ravel::format::Identity) -> serde_json::Value {
         "seconds":value.seconds,"offset_minutes":value.offset_minutes})
 }
 
+struct GitTagSourceId<'a>(&'a [u8]);
+
+impl std::fmt::Display for GitTagSourceId<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for byte in self.0 {
+            write!(f, "{byte:02x}")?;
+        }
+        Ok(())
+    }
+}
+
 fn tag_json(value: &ravel::tags::TagRef) -> serde_json::Value {
     let annotation = value.annotation.as_ref().map(|tag| {
-        json!({
+        let mut value = json!({
             "message":String::from_utf8_lossy(&tag.message),
             "tagger":identity_json(&tag.tagger),
-        })
+        });
+        if let Some(signature) = &tag.git_signature {
+            value["git_signature"] = json!({
+                "source_object": GitTagSourceId(&signature.source_id).to_string(),
+                "trust": "not_evaluated",
+            });
+        }
+        value
     });
     json!({"name":value.name.as_str(),"object":value.id.to_string(),"target":value.target.to_string(),"annotation":annotation})
 }

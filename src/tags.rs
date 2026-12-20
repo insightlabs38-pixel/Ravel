@@ -58,6 +58,7 @@ impl Repository {
             name: name.as_str().as_bytes().to_vec(),
             tagger,
             message,
+            git_signature: None,
         });
         let id = match annotation.as_ref() {
             Some(value) => {
@@ -172,7 +173,11 @@ impl Repository {
             if let Some(annotation) = &value.annotation {
                 let bytes = annotation.message.len()
                     + annotation.tagger.email.len()
-                    + annotation.tagger.name.len();
+                    + annotation.tagger.name.len()
+                    + annotation
+                        .git_signature
+                        .as_ref()
+                        .map_or(0, |s| s.armor.len());
                 if annotation_bytes + bytes > MAX_ANNOTATIONS {
                     if limit.is_some() && !tags.is_empty() {
                         next_after = tags.last().map(|tag| tag.name.clone());

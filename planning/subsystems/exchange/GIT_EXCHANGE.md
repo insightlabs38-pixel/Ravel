@@ -177,13 +177,13 @@ Commits. The census matched that count across 14,262 metadata objects
 and Blob headers; the separate compatible prefix reported none. The
 full tip still refused native conversion. [Exact diagnostic receipt](../../research/exchange/GIT_BLOCKER_CENSUS_RIPGREP.json).
 
-## Opt-in lossless signed-commit migration
+## Opt-in lossless Git signature migration
 
 `ravel git import SOURCE --branch BRANCH --preserve-signed --into NATIVE`
 translates the selected native history while retaining original Git commit
 signature headers as opaque data. Use `git check --preserve-signed` to
 exercise the same translation and reverse export in disposable scratch.
-Strict import and the metadata census keep their previous behavior.
+Strict import refuses signed objects; the read-only census reports them.
 
 A signed native Commit has a distinct identity even when the tree, parents,
 author, committer and message match another signature or an unsigned Commit.
@@ -197,14 +197,33 @@ to match the original exactly and refuses a different format or edited
 signed payload. An ordinary native descendant receives no imported
 signature. Ravel does not sign, validate trust in, or reinterpret preserved
 Git signatures. Verify them with Git and your existing trust configuration.
-Signed tags, embedded merge tags, encoding and other extra headers remain
-unsupported and are never silently dropped.
+Embedded merge tags, encoding and other extra headers remain unsupported
+and are never silently dropped.
 
 Independent Git verified real SSH-signed commits after offline reverse
 export in both Git object formats. A full ripgrep branch (2,381 commits,
 14,262 total objects) preserved all 982 signed commits and the exact Git
 tip; native deep verification and independent Git fsck both passed.
 These prove preservation, not trust in the ripgrep signing keys.
+
+Omit `--branch` to include local tags. With `--preserve-signed`, ordinary
+annotated tags of Commits retain Git's signature armor and exact source
+tag ID. `tag --show NAME --json` separates the release message and states
+that Git signature trust was not evaluated. Native archive/restore
+preserves the annotation. Ordinary Tags keep their bytes, while old
+readers reject the new signed annotation rather than stripping it.
+Tagged non-Commit targets are still unsupported.
+
+Independent Git verified real SSH signatures after a native backup and
+offline reverse export on both Git formats. A separate full
+[zlib release migration](https://github.com/madler/zlib/releases) kept all
+1,016 Commits and both original PGP-signed tags byte-for-byte. Git fsck
+passed with the sender offline; this does not assess zlib signing trust.
+Reproduce the holdout in a disposable bare SHA-1 repository: fetch
+`refs/tags/v1.3.1` and `refs/tags/v1.3.2` from zlib without other tags, and
+point local `main` and HEAD at the latter's peeled Commit.
+[Receipt](../../research/exchange/GIT_SIGNED_RELEASE_TAGS.json) and
+[reproducer](../../../scripts/signed-git-tags-holdout.py).
 
 Format references: [Git signature format](https://git-scm.com/docs/gitformat-signature)
 and [Git object-format transition](https://git-scm.com/docs/hash-function-transition).

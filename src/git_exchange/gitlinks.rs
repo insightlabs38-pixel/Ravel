@@ -124,6 +124,7 @@ pub(crate) fn translate_bound_tree(
             bytes: 0,
             large_bytes_left: None,
             preserved_signed_commits: 0,
+            preserved_signed_tags: 0,
         };
         let native = reader.translate(tree, GitKind::Tree)?;
         Ok((native.id, reader.bytes))

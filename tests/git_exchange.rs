@@ -2197,3 +2197,150 @@ fn scoped_git_sources_preserve_gitlinks_without_opening_submodule_donors() {
         }
     }
 }
+
+#[test]
+fn git_signed_release_tags_roundtrip_and_verify_independently_after_native_backup() {
+    if !external_git() {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let key = home.join("synthetic-key");
+    let generated = Command::new("ssh-keygen")
+        .args(["-q", "-t", "ed25519", "-N", "", "-f"])
+        .arg(&key)
+        .output();
+    if generated
+        .as_ref()
+        .is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound)
+    {
+        eprintln!("ssh-keygen unavailable; independent signing fixture not exercised");
+        return;
+    }
+    assert!(generated.unwrap().status.success());
+    let public = fs::read_to_string(home.join("synthetic-key.pub")).unwrap();
+    let allowed = home.join("allowed-signers");
+    fs::write(&allowed, format!("reviewer@example.test {public}")).unwrap();
+
+    for (algorithm, other) in [("sha1", "sha256"), ("sha256", "sha1")] {
+        let source = source_with_algorithm(home, "source", algorithm);
+        let key_format = format!("user.signingKey={}", key.display());
+        let allowed_format = format!("gpg.ssh.allowedSignersFile={}", allowed.display());
+        git(
+            &source,
+            &[
+                "-c",
+                "gpg.format=ssh",
+                "-c",
+                &key_format,
+                "tag",
+                "-s",
+                "-m",
+                "release text",
+                "signed-release",
+            ],
+        );
+        git(
+            &source,
+            &["tag", "-a", "-m", "ordinary annotation", "ordinary"],
+        );
+        git(
+            &source,
+            &[
+                "-c",
+                "gpg.format=ssh",
+                "-c",
+                &allowed_format,
+                "verify-tag",
+                "signed-release",
+            ],
+        );
+        let id = git(&source, &["rev-parse", "refs/tags/signed-release"]);
+        let tip = git(&source, &["rev-parse", "HEAD"]);
+        let object = |root: &Path| {
+            let o = Command::new("git")
+                .current_dir(root)
+                .args(["cat-file", "tag", &id])
+                .output()
+                .unwrap();
+            assert!(o.status.success());
+            o.stdout
+        };
+        let raw = object(&source);
+        let native = home.join(format!("strict-{algorithm}"));
+        let strict = ravel::git_exchange::import(&source, &native).unwrap_err();
+        assert_eq!(strict.kind(), std::io::ErrorKind::Unsupported);
+        assert!(Repository::open(&native).is_err());
+        let admitted = home.join("admitted");
+        let report =
+            ravel::git_exchange::import_preserving_signatures(&source, &admitted, None, false)
+                .unwrap();
+        assert_eq!(report.preserved_signed_tags, 1);
+        assert_eq!(report.preserved_signed_commits, 0);
+        let repo = Repository::open(&admitted).unwrap();
+        let archive = home.join("archive");
+        repo.archive_refs(&archive).unwrap();
+        drop(repo);
+        fs::rename(&source, home.join(format!("offline-source-{algorithm}"))).unwrap();
+        fs::rename(&admitted, home.join(format!("offline-native-{algorithm}"))).unwrap();
+
+        let restored = home.join(format!("restored-{algorithm}"));
+        cli(
+            home,
+            &[
+                "bundle",
+                "restore-refs",
+                archive.to_str().unwrap(),
+                "--into",
+                restored.to_str().unwrap(),
+            ],
+        );
+        cli(&restored, &["verify", "--deep"]);
+        let listed = cli(&restored, &["tag", "--show", "signed-release"]);
+        let annotation = &listed["tags"][0]["annotation"];
+        assert_eq!(annotation["message"], "release text\n");
+        assert_eq!(annotation["git_signature"]["source_object"], id);
+        assert_eq!(annotation["git_signature"]["trust"], "not_evaluated");
+        let wrong = home.join("wrong");
+        let mismatched = Command::new(env!("CARGO_BIN_EXE_ravel"))
+            .arg("--at")
+            .arg(&restored)
+            .args(["git", "export", "--algorithm", other, "--into"])
+            .arg(&wrong)
+            .output()
+            .unwrap();
+        assert!(!mismatched.status.success() && !wrong.exists());
+
+        let returned = home.join(format!("returned-{algorithm}"));
+        cli(
+            &restored,
+            &[
+                "git",
+                "export",
+                "--algorithm",
+                algorithm,
+                "--into",
+                returned.to_str().unwrap(),
+            ],
+        );
+        assert_eq!(
+            git(&returned, &["rev-parse", "refs/tags/signed-release"]),
+            id
+        );
+        assert_eq!(git(&returned, &["rev-parse", "HEAD"]), tip);
+        assert_eq!(object(&returned), raw);
+        git(
+            &returned,
+            &[
+                "-c",
+                "gpg.format=ssh",
+                "-c",
+                &allowed_format,
+                "verify-tag",
+                "signed-release",
+            ],
+        );
+        git(&returned, &["fsck", "--strict"]);
+        fs::remove_file(&archive).unwrap();
+    }
+}

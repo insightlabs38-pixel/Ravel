@@ -140,6 +140,7 @@ pub fn fetch_bridge(
         bytes: 0,
         large_bytes_left: None,
         preserved_signed_commits: 0,
+        preserved_signed_tags: 0,
     };
     let tip = importer.translate(expected, GitKind::Commit)?;
     if let Some(old) = prior.as_ref() {

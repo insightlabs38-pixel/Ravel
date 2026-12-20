@@ -65,6 +65,7 @@ fn tag_and_tree_decoders_refuse_trailing_data_and_unknown_modes() {
         name: b"tip".to_vec(),
         tagger: person(),
         message: vec![],
+        git_signature: None,
     });
     let mut bytes = tag.canonical().unwrap();
     assert_eq!(MetadataObject::decode(Kind::Tag, &bytes).unwrap(), tag);
@@ -153,4 +154,53 @@ fn opaque_git_witness_is_bounded_unique_and_keeps_ordinary_commit_bytes() {
     large.headers[0].body = vec![b'x'; (64 << 10) + 1];
     commit.git_witness = Some(Box::new(large));
     assert!(MetadataObject::Commit(commit).canonical().is_err());
+}
+
+#[test]
+fn tag_signature_extension_is_distinct_canonical_and_limited() {
+    use ravel::format::GitTagSignature;
+    let mut tag = Tag {
+        target_kind: Kind::Commit,
+        target: blob_id(b"target"),
+        name: b"tip".to_vec(),
+        tagger: person(),
+        message: b"visible release notes\n\n".to_vec(),
+        git_signature: None,
+    };
+    let ordinary = MetadataObject::Tag(tag.clone()).canonical().unwrap();
+    for label in [
+        "SSH SIGNATURE",
+        "PGP SIGNATURE",
+        "PGP MESSAGE",
+        "SIGNED MESSAGE",
+    ] {
+        tag.git_signature = Some(Box::new(GitTagSignature {
+            source_id: vec![7; 20],
+            armor: format!("-----BEGIN {label}-----\nsynthetic armor\n-----END {label}-----\n")
+                .into_bytes(),
+        }));
+        let tagged = MetadataObject::Tag(tag.clone());
+        let encoded = tagged.canonical().unwrap();
+        assert_ne!(encoded, ordinary);
+        assert!(encoded.starts_with(&ordinary));
+        assert_eq!(MetadataObject::decode(Kind::Tag, &encoded).unwrap(), tagged);
+        assert!(MetadataObject::decode(Kind::Tag, &encoded[..encoded.len() - 2]).is_err());
+    }
+    let mut invalid = tag.clone();
+    invalid.message.pop();
+    invalid.message.pop();
+    assert!(MetadataObject::Tag(invalid).canonical().is_err());
+    let mut invalid = tag.clone();
+    invalid.git_signature.as_mut().unwrap().source_id.fill(0);
+    assert!(MetadataObject::Tag(invalid).canonical().is_err());
+    let mut invalid = tag.clone();
+    invalid
+        .git_signature
+        .as_mut()
+        .unwrap()
+        .armor
+        .resize(65_537, b'X');
+    assert!(MetadataObject::Tag(invalid).canonical().is_err());
+    tag.git_signature = None;
+    assert_eq!(MetadataObject::Tag(tag).canonical().unwrap(), ordinary);
 }

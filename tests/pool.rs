@@ -130,6 +130,7 @@ fn raw_and_zstd_metadata_round_trip_without_changing_identity() {
                 offset_minutes: 0,
             },
             message: vec![b'a'; size],
+            git_signature: None,
         });
         let id = pool.put_metadata(&object).unwrap();
         assert_eq!(id, object.id().unwrap());

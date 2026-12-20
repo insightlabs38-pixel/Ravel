@@ -3,8 +3,8 @@
 //! trusted local Git executable; no hooks, filters, checkout or network fetch.
 use crate::{
     format::{
-        Commit, GitCommitWitness, GitSignatureHeader, Identity, Kind, MetadataObject, Mode, Tag,
-        TreeEntry,
+        Commit, GitCommitWitness, GitSignatureHeader, GitTagSignature, Identity, Kind,
+        MetadataObject, Mode, Tag, TreeEntry, git_tag_signature_offset,
     },
     object::ObjectId,
     operations::{Event, OperationKind, record},
@@ -138,6 +138,8 @@ pub struct GitImport {
     pub worktree_materialized: bool,
     #[serde(skip_serializing_if = "is_zero")]
     pub preserved_signed_commits: usize,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub preserved_signed_tags: usize,
 }
 
 #[derive(Debug, Serialize)]
@@ -388,6 +390,7 @@ fn import_resolved(
     }
     let mut mapped_objects = 0;
     let mut preserved_signed_commits = 0;
+    let mut preserved_signed_tags = 0;
     Repository::initialize_git_import(into, |local| {
         let map = local.pool().populate_provisional(|pool| {
             let mut reader = ImportReader {
@@ -398,6 +401,7 @@ fn import_resolved(
                 bytes: 0,
                 large_bytes_left: limits.large_blob_budget,
                 preserved_signed_commits: 0,
+                preserved_signed_tags: 0,
             };
             for &commit in refs.branch.values() {
                 reader.translate(commit, GitKind::Commit)?;
@@ -416,6 +420,7 @@ fn import_resolved(
                 }
             }
             preserved_signed_commits = reader.preserved_signed_commits;
+            preserved_signed_tags = reader.preserved_signed_tags;
             Ok(reader.map)
         })?;
         if read_selection(&source)?.0 != refs {
@@ -444,6 +449,7 @@ fn import_resolved(
         excluded_local_refs: excluded,
         worktree_materialized: checkout,
         preserved_signed_commits,
+        preserved_signed_tags,
     };
     Ok((report, refs))
 }
@@ -779,6 +785,7 @@ struct ImportReader<'a, 'pool> {
     bytes: u64,
     large_bytes_left: Option<u64>,
     preserved_signed_commits: usize,
+    preserved_signed_tags: usize,
 }
 
 impl ImportReader<'_, '_> {
@@ -990,7 +997,25 @@ impl ImportReader<'_, '_> {
             GitKind::Tag => {
                 let object = raw.try_into_tag().map_err(git_err)?;
                 let tag = object.decode().map_err(git_err)?;
-                check_git_tag_target(object.id, tag.target_kind, tag.pgp_signature.is_some())?;
+                let parts = signed_tag_payload(&object.data);
+                check_git_tag_target(
+                    object.id,
+                    tag.target_kind,
+                    parts.is_some() || tag.pgp_signature.is_some(),
+                    self.limits.preserve_signed,
+                )?;
+                let (message, git_signature) = if let Some((message, sig)) = parts {
+                    self.preserved_signed_tags += 1;
+                    (
+                        message.to_vec(),
+                        Some(Box::new(GitTagSignature {
+                            source_id: object.id.as_bytes().to_vec(),
+                            armor: sig.to_vec(),
+                        })),
+                    )
+                } else {
+                    (tag.message.to_vec(), None)
+                };
                 let git_target = GitId::from_hex(tag.target).map_err(git_err)?;
                 let native = Tag {
                     target_kind: Kind::Commit,
@@ -1001,7 +1026,8 @@ impl ImportReader<'_, '_> {
                             .map_err(git_err)?
                             .ok_or_else(|| invalid("Git annotated tag has no tagger"))?,
                     )?,
-                    message: tag.message.to_vec(),
+                    message,
+                    git_signature,
                 };
                 exact(&object.data, &git_tag(&native, git_target))?;
                 MetadataObject::Tag(native)
@@ -1046,8 +1072,19 @@ fn check_git_commit_headers(
     ))
 }
 
-fn check_git_tag_target(id: GitId, target: GitKind, has_signature: bool) -> io::Result<()> {
-    let reason = match (target != GitKind::Commit, has_signature) {
+fn signed_tag_payload(raw: &[u8]) -> Option<(&[u8], &[u8])> {
+    let header_end = raw.windows(2).position(|pair| pair == b"\n\n")?;
+    let payload = &raw[header_end + 2..];
+    payload.split_at_checked(git_tag_signature_offset(payload)?)
+}
+
+fn check_git_tag_target(
+    id: GitId,
+    target: GitKind,
+    has_signature: bool,
+    preserve_signed: bool,
+) -> io::Result<()> {
+    let reason = match (target != GitKind::Commit, has_signature && !preserve_signed) {
         (true, true) => "signature metadata and a non-commit target",
         (true, false) => "a non-commit target",
         (false, true) => "signature metadata",
@@ -1121,15 +1158,17 @@ fn git_children_profile(
         GitKind::Tag => {
             let value = raw.try_into_tag().map_err(git_err)?;
             let tag = value.decode().map_err(git_err)?;
+            let has_signature =
+                signed_tag_payload(&value.data).is_some() || tag.pgp_signature.is_some();
             if let Some(census) = census {
-                if tag.pgp_signature.is_some() {
+                if has_signature {
                     census.observe("tag signature metadata", value.id);
                 }
                 if tag.target_kind != GitKind::Commit {
                     census.observe("tag non-commit targets", value.id);
                 }
             } else {
-                check_git_tag_target(value.id, tag.target_kind, tag.pgp_signature.is_some())?;
+                check_git_tag_target(value.id, tag.target_kind, has_signature, preserve_signed)?;
             }
             Ok(vec![(
                 GitId::from_hex(tag.target).map_err(git_err)?,
@@ -1357,12 +1396,18 @@ fn git_commit(value: &Commit, tree: GitId, parents: Vec<GitId>) -> objs::Commit 
 }
 
 fn git_tag(value: &Tag, target: GitId) -> objs::Tag {
+    let mut message = value.message.clone();
+    if let Some(signature) = &value.git_signature {
+        // Keep exactly the payload boundary Git signed. The gix PGP-specific
+        // serializer adds a newline and doesn't recognize every armor type.
+        message.extend(&signature.armor);
+    }
     objs::Tag {
         target,
         target_kind: GitKind::Commit,
         name: value.name.clone().into(),
         tagger: Some(git_signature(&value.tagger)),
-        message: value.message.clone().into(),
+        message: message.into(),
         pgp_signature: None,
     }
 }
@@ -2001,11 +2046,31 @@ impl ExportWriter<'_> {
                     return Err(invalid("Git export supports only tags of commits"));
                 }
                 let target = self.mapped(tag.target, Kind::Commit)?;
-                Ok(self
+                if tag
+                    .git_signature
+                    .as_ref()
+                    .is_some_and(|sig| sig.source_id.len() != target.as_bytes().len())
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        "signed Git tag requires export using its original Git object format",
+                    ));
+                }
+                let written = self
                     .git
                     .write_object(git_tag(&tag, target))
                     .map_err(git_err)?
-                    .detach())
+                    .detach();
+                if tag
+                    .git_signature
+                    .as_ref()
+                    .is_some_and(|sig| written.as_bytes() != sig.source_id)
+                {
+                    return Err(invalid(
+                        "preserved Git signature did not reconstruct its original tag",
+                    ));
+                }
+                Ok(written)
             }
         }
     }

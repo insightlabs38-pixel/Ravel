@@ -136,6 +136,73 @@ pub struct Tag {
     pub name: Vec<u8>,
     pub tagger: Identity,
     pub message: Vec<u8>,
+    /// Detached from the human-visible text, but retained for exact Git export.
+    pub git_signature: Option<Box<GitTagSignature>>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GitTagSignature {
+    pub source_id: Vec<u8>,
+    pub armor: Vec<u8>,
+}
+
+const GIT_TAG_SIGNATURE: &[u8] = b"RGTG\x01";
+const GIT_TAG_ARMOR: &[(&[u8], &[u8])] = &[
+    (
+        b"-----BEGIN PGP SIGNATURE-----",
+        b"-----END PGP SIGNATURE-----",
+    ),
+    (b"-----BEGIN PGP MESSAGE-----", b"-----END PGP MESSAGE-----"),
+    (
+        b"-----BEGIN SSH SIGNATURE-----",
+        b"-----END SSH SIGNATURE-----",
+    ),
+    (
+        b"-----BEGIN SIGNED MESSAGE-----",
+        b"-----END SIGNED MESSAGE-----",
+    ),
+];
+
+/// Git signature markers occur at the start of a payload line.
+pub(crate) fn git_tag_signature_offset(message: &[u8]) -> Option<usize> {
+    let mut offset = 0;
+    for line in message.split(|byte| *byte == b'\n') {
+        if GIT_TAG_ARMOR.iter().any(|(begin, _)| line == *begin) {
+            return Some(offset);
+        }
+        offset += line.len() + 1;
+    }
+    None
+}
+
+impl GitTagSignature {
+    fn validate(&self, message: &[u8]) -> Result<()> {
+        if (!message.is_empty() && !message.ends_with(b"\n"))
+            || git_tag_signature_offset(message).is_some()
+        {
+            return Err(FormatError("noncanonical Git tag signature boundary"));
+        }
+        if !matches!(self.source_id.len(), 20 | 32)
+            || self.source_id.iter().all(|&byte| byte == 0)
+            || self.armor.len() > GIT_WITNESS_LIMIT
+            || self.armor.contains(&0)
+        {
+            return Err(FormatError("invalid Git tag signature metadata"));
+        }
+        let bytes = self.armor.strip_suffix(b"\n").unwrap_or(&self.armor);
+        let mut lines = bytes.split(|byte| *byte == b'\n');
+        let (Some(first), Some(last)) = (lines.next(), lines.next_back()) else {
+            return Err(FormatError("invalid Git tag signature armor"));
+        };
+        if !GIT_TAG_ARMOR
+            .iter()
+            .any(|&(begin, end)| first == begin && last == end)
+            || !lines.any(|line| !line.is_empty())
+        {
+            return Err(FormatError("invalid Git tag signature armor"));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -199,6 +266,13 @@ impl MetadataObject {
                 out.bytes(&tag.name)?;
                 out.identity(&tag.tagger)?;
                 out.bytes(&tag.message)?;
+                if let Some(signature) = &tag.git_signature {
+                    signature.validate(&tag.message)?;
+                    out.push(GIT_TAG_SIGNATURE)?;
+                    out.push(&[signature.source_id.len() as u8])?;
+                    out.push(&signature.source_id)?;
+                    out.bytes(&signature.armor)?;
+                }
             }
         }
         Ok(out.0)
@@ -255,13 +329,26 @@ impl MetadataObject {
                     },
                 })
             }
-            Kind::Tag => Self::Tag(Tag {
-                target_kind: Kind::try_from(input.byte()?)?,
-                target: input.id()?,
-                name: input.bytes()?.to_owned(),
-                tagger: input.identity()?,
-                message: input.bytes()?.to_owned(),
-            }),
+            Kind::Tag => {
+                let target_kind = Kind::try_from(input.byte()?)?;
+                let target = input.id()?;
+                let name = input.bytes()?.to_owned();
+                let tagger = input.identity()?;
+                let message = input.bytes()?.to_owned();
+                let git_signature = if input.0.is_empty() {
+                    None
+                } else {
+                    Some(Box::new(input.git_tag_signature(&message)?))
+                };
+                Self::Tag(Tag {
+                    target_kind,
+                    target,
+                    name,
+                    tagger,
+                    message,
+                    git_signature,
+                })
+            }
         };
         if !input.0.is_empty() {
             return Err(FormatError("trailing metadata bytes"));
@@ -357,6 +444,23 @@ impl<'a> Decoder<'a> {
         let witness = GitCommitWitness { source_id, headers };
         witness.validate()?;
         Ok(witness)
+    }
+
+    fn git_tag_signature(&mut self, message: &[u8]) -> Result<GitTagSignature> {
+        if self.0.len() > GIT_WITNESS_LIMIT + 60
+            || self.take(GIT_TAG_SIGNATURE.len())? != GIT_TAG_SIGNATURE
+        {
+            return Err(FormatError("invalid Git tag signature extension"));
+        }
+        let width = usize::from(self.byte()?);
+        if !matches!(width, 20 | 32) {
+            return Err(FormatError("invalid Git tag signature source identity"));
+        }
+        let source_id = self.take(width)?.to_owned();
+        let armor = self.bytes()?.to_owned();
+        let signature = GitTagSignature { source_id, armor };
+        signature.validate(message)?;
+        Ok(signature)
     }
 
     fn take(&mut self, len: usize) -> Result<&'a [u8]> {
