@@ -4,13 +4,18 @@ use crate::{
     object::ObjectId,
     run_store::{RunReceipt, RunStore},
 };
-use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt};
+use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
 use cap_std::{
     ambient_authority,
     fs::{Dir, OpenOptions},
 };
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, fs, io, path::Path};
+use std::{
+    collections::BTreeMap,
+    fs,
+    io::{self, Read},
+    path::Path,
+};
 use uuid::Uuid;
 
 pub(super) fn acquire(root: &Path) -> io::Result<fs::File> {
@@ -35,6 +40,45 @@ pub(super) fn acquire(root: &Path) -> io::Result<fs::File> {
         )
     })?;
     Ok(lock)
+}
+
+/// Reclaim only a verified probe's privately materialized checkout. The
+/// pinned composition, receipts, bounded logs and declared artifacts stay.
+pub(super) fn discard_capture(root: &Path, id: Uuid) -> io::Result<()> {
+    let parent = root
+        .parent()
+        .ok_or_else(|| io::Error::other("experimental ledger needs a parent"))?;
+    let name = root
+        .file_name()
+        .ok_or_else(|| io::Error::other("experimental ledger needs a name"))?;
+    let root = Dir::open_ambient_dir(parent, ambient_authority())?.open_dir_nofollow(name)?;
+    let runs = root.open_dir_nofollow("runtime")?;
+    let run = runs.open_dir_nofollow(id.to_string())?;
+    let mut owner = run
+        .open_with(
+            "owner.lock",
+            OpenOptions::new()
+                .read(true)
+                .write(true)
+                .follow(FollowSymlinks::No),
+        )?
+        .into_std();
+    let metadata = owner.metadata()?;
+    if !metadata.is_file() || metadata.len() != crate::owned_run::OWNED_LAUNCH.len() as u64 {
+        return invalid("experimental Run has no ordinary ownership marker");
+    }
+    fs2::FileExt::try_lock_exclusive(&owner)?;
+    let mut marker = [0; crate::owned_run::OWNED_LAUNCH.len()];
+    owner.read_exact(&mut marker)?;
+    if &marker != crate::owned_run::OWNED_LAUNCH {
+        return invalid("experimental Run has an unknown ownership marker");
+    }
+    match run.symlink_metadata("source") {
+        Ok(metadata) if metadata.is_dir() => run.remove_dir_all("source"),
+        Ok(_) => invalid("experimental checkout is not an ordinary directory"),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
 }
 
 fn metadata(path: &Path, limit: u64) -> io::Result<Value> {
@@ -193,6 +237,50 @@ mod tests {
         snapshot_identity::Snapshot,
     };
     use std::process::Command;
+
+    #[test]
+    fn compact_capture_checks_ownership_and_preserves_independent_evidence() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("ledger");
+        let id = Uuid::new_v4();
+        let run = root.join("runtime").join(id.to_string());
+        let source = run.join("source");
+        fs::create_dir_all(&source).unwrap();
+        fs::write(source.join("tracked"), b"discard after verification").unwrap();
+        let log = run.join("probe.log");
+        fs::write(&log, b"retain exact failure or success evidence").unwrap();
+        let outside = temp.path().join("unrelated");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("keep"), b"never inside capture").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, source.join("link")).unwrap();
+
+        let owner = run.join("owner.lock");
+        fs::write(&owner, b"unrecognized run").unwrap();
+        assert!(discard_capture(&root, id).is_err());
+        assert!(source.join("tracked").exists());
+        fs::write(&owner, crate::owned_run::OWNED_LAUNCH).unwrap();
+        discard_capture(&root, id).unwrap();
+        discard_capture(&root, id).unwrap();
+        assert!(!source.exists());
+        assert_eq!(
+            fs::read(log).unwrap(),
+            b"retain exact failure or success evidence"
+        );
+        assert_eq!(
+            fs::read(outside.join("keep")).unwrap(),
+            b"never inside capture"
+        );
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside, &source).unwrap();
+            assert!(discard_capture(&root, id).is_err());
+            assert_eq!(
+                fs::read(outside.join("keep")).unwrap(),
+                b"never inside capture"
+            );
+        }
+    }
 
     fn fixture() -> Planned {
         let definition =

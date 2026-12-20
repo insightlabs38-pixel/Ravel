@@ -2,6 +2,11 @@
 # Real compiler/linker holdout over three independently versioned components.
 set -euo pipefail
 bin="$(python3 -c 'import pathlib,sys;print(pathlib.Path(sys.argv[1]).resolve(strict=True))' "${1:?usage: project-composition-holdout.sh RAVEL}")"
+mode="${2:-}"
+if [[ -n "$mode" && "$mode" != --compare-ledger ]]; then
+  echo 'Usage: project-composition-holdout.sh RAVEL [--compare-ledger]' >&2
+  exit 2
+fi
 work="$(mktemp -d)"
 trap 'rm -rf -- "$work"' EXIT
 command -v cc >/dev/null
@@ -32,6 +37,7 @@ name='admission-regression'
 [[tasks]]
 name='compile'
 argv=['cc','-Wall','-Wextra','-Werror','app/main.c','app/limit.c','dep/demand.c','telemetry/value.c','-o','check']
+outputs=['check']
 [[tasks]]
 name='check'
 needs=['compile']
@@ -40,9 +46,22 @@ TOML
 printf 'int limit(void) { return 10; }\n' >"$work/app/limit.c"
 printf 'int demand(void) { return 6; }\n' >"$work/dep/demand.c"
 printf 'int telemetry(void) { return 1; }\n' >"$work/telemetry/value.c"
-commit app main.c pipeline.toml limit.c
-commit dep demand.c
-commit telemetry value.c
+if [[ "$mode" == --compare-ledger ]]; then
+  python3 - "$work" <<'PYDATA'
+from pathlib import Path
+import random, sys
+root = Path(sys.argv[1])
+for index, component in enumerate(("app", "dep", "telemetry")):
+    (root / component / "unchanged-asset.bin").write_bytes(random.Random(index).randbytes(8 << 20))
+PYDATA
+  commit app main.c pipeline.toml limit.c unchanged-asset.bin
+  commit dep demand.c unchanged-asset.bin
+  commit telemetry value.c unchanged-asset.bin
+else
+  commit app main.c pipeline.toml limit.c
+  commit dep demand.c
+  commit telemetry value.c
+fi
 r project project init causal-compiler >/dev/null
 for repo in app dep telemetry; do
   r project project component add "$repo" --repo "$work/$repo" --mount "$repo" >/dev/null
@@ -66,6 +85,47 @@ bad="$(r project project snapshot create --expect "$good" --pin app=@ --pin dep=
 if r project pipeline run pipeline.toml --snapshot "$bad" --component app --trusted-host >"$work/failed" 2>&1; then exit 1; fi
 bad_run="$(run_at "$bad" failed)"
 answer="$(r project project bisect-composition --good "$good" --bad "$bad" --run "$good_run" --run "$bad_run"   --task check --pipeline pipeline.toml --component app --provider trusted-host --budget 12 --into "$work/experiment")"
+if [[ "$mode" == --compare-ledger ]]; then
+  printf '%s\n' "$answer" >"$work/retained.json"
+  r project project bisect-composition --good "$good" --bad "$bad" \
+    --run "$good_run" --run "$bad_run" --task check --pipeline pipeline.toml \
+    --component app --provider trusted-host --budget 12 \
+    --compact-ledger --into "$work/compact" >"$work/compact.json"
+  python3 - "$work" <<'PYPROOF'
+import json, sqlite3, sys
+from pathlib import Path
+
+root = Path(sys.argv[1])
+a = json.loads((root / "retained.json").read_text())["composition"]
+b = json.loads((root / "compact.json").read_text())["composition"]
+def semantic(row):
+    return (row["identity"], row["effective_content"], row["selected"], row["status"],
+            *[len(row[k]) for k in ("passes", "failures", "inconclusive")])
+assert list(map(semantic, a["observations"])) == list(map(semantic, b["observations"]))
+assert a["minimal_observed_failures"] == b["minimal_observed_failures"]
+assert {frozenset(x) for x in a["minimal_observed_failures"]} == {frozenset(("app", "dep"))}
+left, right = (root / name / "runtime" for name in ("experiment", "compact"))
+def blocks(path):
+    return sum(p.stat().st_blocks * 512 for p in path.rglob("*") if p.is_file())
+def artifacts(path):
+    with sqlite3.connect(f"{(path / 'state.sqlite').as_uri()}?mode=ro", uri=True) as conn:
+        return conn.execute("SELECT hex(id), manifest FROM artifacts ORDER BY id").fetchall()
+def captures(path):
+    return list(path.glob("*/source"))
+def saved_logs(path):
+    return sorted(p.read_bytes() for pattern in ("*/*.stdout", "*/*.stderr") for p in path.glob(pattern))
+assert len(captures(left)) == 12 and not captures(right)
+assert artifacts(left) == artifacts(right) and artifacts(left)
+assert saved_logs(left) == saved_logs(right) and saved_logs(left)
+print(json.dumps({
+    "baseline_allocated_bytes": blocks(left), "compact_allocated_bytes": blocks(right),
+    "fresh_runs_per_variant": 12, "unchanged_asset_bytes_per_checkout": 24 << 20,
+    "baseline_checkouts": len(captures(left)), "compact_checkouts": len(captures(right)),
+    "declared_artifact_manifests": len(artifacts(right)), "exact_retained_logs": len(saved_logs(right)),
+    "same_composition_outcomes": True, "minimal_observed_failure": sorted(a["minimal_observed_failures"][0]),
+}))
+PYPROOF
+fi
 test "$(r project project snapshot show main | j snapshot.id)" = "$bad"
 test "$(r project pipeline list --project | python3 -c 'import json,sys; print(len(json.load(sys.stdin)["runs"]))')" = 2
 python3 -c 'import json,sys

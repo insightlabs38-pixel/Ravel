@@ -1,0 +1,15 @@
+{
+  "baseline_allocated_bytes": 302710784,
+  "compact_allocated_bytes": 278528,
+  "fresh_runs_per_variant": 12,
+  "unchanged_asset_bytes_per_checkout": 25165824,
+  "baseline_checkouts": 12,
+  "compact_checkouts": 0,
+  "declared_artifact_manifests": 6,
+  "exact_retained_logs": 48,
+  "same_composition_outcomes": true,
+  "minimal_observed_failure": [
+    "app",
+    "dep"
+  ]
+}

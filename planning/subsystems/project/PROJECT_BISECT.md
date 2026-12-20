@@ -249,3 +249,20 @@ standard adaptive search found one failure pair in eight fresh Runs.
 Disjoint search found both pairs in 14 Runs, including one hidden in
 a passing complement. A resume kept all six earlier Runs and refused
 a different search policy. Published refs and their Runs were unchanged.
+
+### Keep evidence without retaining every experimental checkout
+
+Use `--compact-ledger` to discard a private materialized checkout after a
+probe records a conclusive result. The exact plan, Run receipts, captured
+logs and declared artifacts stay. It retains inconclusive checkouts for
+troubleshooting. This is not a cleanup command for existing Project or
+repository worktrees. A resumable compact experiment uses the same flag
+on later invocations; changing retention is a different plan.
+
+In the [compiler holdout](../../research/project/COMPACT_COMPOSITION_LEDGER_EXT4.json),
+twelve matching probes retained the same six artifact manifests and 48
+log streams. With 24 MiB of unchanged assets per checkout, the separate
+runtime ledger fell from 302.7 MB to 279 KB allocated while preserving
+the same observations and minimal dependency interaction. The source
+repositories were not part of the measured reduction. Reproduce with
+`bash scripts/project-composition-holdout.sh RAVEL --compare-ledger`.

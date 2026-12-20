@@ -88,6 +88,9 @@ pub(super) struct ProjectBisectCompositionArgs {
     /// Fresh observations per candidate before classifying consistent results.
     #[arg(long, default_value_t = 2, value_parser = clap::value_parser!(u8).range(1..))]
     repeats: u8,
+    /// Discard private checkouts after conclusive Runs; keep evidence and inconclusive checkouts.
+    #[arg(long)]
+    compact_ledger: bool,
     /// New independent directory for the plan, report, and all experimental Runs.
     #[arg(long)]
     into: PathBuf,
@@ -986,6 +989,7 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
             resume,
             budget,
             repeats,
+            compact_ledger,
             into,
         }) => {
             let spec = ravel::project_bisect::CompositionExperiment {
@@ -998,6 +1002,7 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
                 provider: (*provider).into(),
                 budget: *budget,
                 repeats: *repeats,
+                compact_ledger: *compact_ledger,
                 into,
             };
             let report = if *disjoint {

@@ -28,6 +28,7 @@ pub struct CompositionExperiment<'a> {
     pub provider: BisectProvider,
     pub budget: u8,
     pub repeats: u8,
+    pub compact_ledger: bool,
     pub into: &'a Path,
 }
 
@@ -264,7 +265,7 @@ impl Project {
                 })
             })
             .collect();
-        let plan = serde_json::json!({
+        let mut plan = serde_json::json!({
             "schema":1,"resume_protocol":u8::from(adaptive),"project":self.info().id,
             "good":good_key,"bad":bad_key,"task":spec.task,"anchors":spec.anchors,
             "pipeline":evidence.pipeline,"configuration":evidence.config,
@@ -272,6 +273,10 @@ impl Project {
             "repeats":spec.repeats,"budget":spec.budget,"search":search,"changes":changed,
             "candidates":plan_rows,
         });
+        if spec.compact_ledger {
+            // Old/default ledgers retain byte-identical plan scope on resume.
+            plan["discard_conclusive_checkouts"] = serde_json::Value::Bool(true);
+        }
         // Do not create a lock in an unrelated or mismatched directory.
         if resume {
             ledger::check_plan(&into, &plan, spec.budget)?;
@@ -317,6 +322,7 @@ impl Project {
                     .ok_or_else(|| io::Error::other("unknown retained probe"))?;
                 let id = receipt.id;
                 classify_fresh(&receipt, spec.task, id, evidence.docker, entry);
+                discard_conclusive_capture(spec.compact_ledger, &into, id, entry)?;
             }
             let mut incomplete = 0;
             for probe in probes.values() {
@@ -402,6 +408,7 @@ impl Project {
                     evidence.docker,
                     &mut bucket,
                 );
+                discard_conclusive_capture(spec.compact_ledger, &into, receipt.id, &bucket)?;
             }
             rows.insert(
                 row.mask,
@@ -498,6 +505,25 @@ impl Project {
         }
         Ok(dest)
     }
+}
+
+fn discard_conclusive_capture(
+    compact: bool,
+    ledger: &Path,
+    id: Uuid,
+    observations: &BisectObservation,
+) -> io::Result<()> {
+    if compact
+        && (observations.passed.last() == Some(&id) || observations.failed.last() == Some(&id))
+    {
+        ledger::discard_capture(ledger, id).map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!("could not compact checkout for Run {id}; evidence retained: {error}"),
+            )
+        })?;
+    }
+    Ok(())
 }
 
 /// Ordered proper subsets up to the admitted Run frontier. Do not allocate

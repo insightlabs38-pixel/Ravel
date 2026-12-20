@@ -131,45 +131,54 @@ fn composition_fixture(image: Option<String>, adaptive: bool, wide: bool) {
     );
     assert!(pass.full_coverage && fail.full_coverage);
     fs::write(components[0].1.join("pin"), b"dirty, uncommitted").unwrap();
+    let with_retention =
+        |into: &std::path::Path, budget: &str, repeats: &str, resume: bool, compact: bool| {
+            Command::new(env!("CARGO_BIN_EXE_ravel"))
+                .arg("--at")
+                .arg(&root)
+                .args([
+                    "--json",
+                    "project",
+                    "bisect-composition",
+                    "--good",
+                    &good.to_string(),
+                    "--bad",
+                    &bad.to_string(),
+                    "--task",
+                    "check",
+                    "--run",
+                    &pass.id.to_string(),
+                    "--run",
+                    &fail.id.to_string(),
+                    "--pipeline",
+                    "pipeline.toml",
+                    "--component",
+                    "app",
+                    "--provider",
+                    provider,
+                    "--budget",
+                    budget,
+                    "--repeats",
+                    repeats,
+                    "--into",
+                ])
+                .arg(into)
+                .args(if adaptive {
+                    &["--adaptive"][..]
+                } else {
+                    &[][..]
+                })
+                .args(if resume { &["--resume"][..] } else { &[][..] })
+                .args(if compact {
+                    &["--compact-ledger"][..]
+                } else {
+                    &[][..]
+                })
+                .output()
+                .unwrap()
+        };
     let request = |into: &std::path::Path, budget: &str, repeats: &str, resume: bool| {
-        Command::new(env!("CARGO_BIN_EXE_ravel"))
-            .arg("--at")
-            .arg(&root)
-            .args([
-                "--json",
-                "project",
-                "bisect-composition",
-                "--good",
-                &good.to_string(),
-                "--bad",
-                &bad.to_string(),
-                "--task",
-                "check",
-                "--run",
-                &pass.id.to_string(),
-                "--run",
-                &fail.id.to_string(),
-                "--pipeline",
-                "pipeline.toml",
-                "--component",
-                "app",
-                "--provider",
-                provider,
-                "--budget",
-                budget,
-                "--repeats",
-                repeats,
-                "--into",
-            ])
-            .arg(into)
-            .args(if adaptive {
-                &["--adaptive"][..]
-            } else {
-                &[][..]
-            })
-            .args(if resume { &["--resume"][..] } else { &[][..] })
-            .output()
-            .unwrap()
+        with_retention(into, budget, repeats, resume, false)
     };
     let call = |into: &std::path::Path, budget: &str| {
         request(into, budget, if wide { "3" } else { "2" }, false)
@@ -366,19 +375,34 @@ fn composition_fixture(image: Option<String>, adaptive: bool, wide: bool) {
         assert_eq!(first_store.recent(100).unwrap().len(), now.len());
 
         let longer = d.path().join("resumable-third-observation");
-        let first = request(&longer, "1", "3", false);
+        let first = with_retention(&longer, "1", "3", false, true);
         assert!(first.status.success(), "{first:?}");
         let read = RunStore::open_read_only(&longer).unwrap();
         let before = read.recent(10).unwrap();
         assert_eq!(before.len(), 1);
-        assert!(!request(&longer, "3", "4", true).status.success());
+        let capture = |run: uuid::Uuid| longer.join("runtime").join(run.to_string()).join("source");
+        assert!(!capture(before[0].id).exists());
+        assert!(!request(&longer, "3", "3", true).status.success());
+        assert!(
+            !with_retention(&longer, "3", "4", true, true)
+                .status
+                .success()
+        );
         assert_eq!(read.recent(10).unwrap().len(), 1);
-        let resumed = request(&longer, "3", "3", true);
+        let resumed = with_retention(&longer, "3", "3", true, true);
         assert!(resumed.status.success(), "{resumed:?}");
         let after = read.recent(10).unwrap();
         assert_eq!(after.len(), 3);
         assert!(after.iter().all(|row| row.history == before[0].history));
         assert!(after.iter().any(|row| row.id == before[0].id));
+        assert!(after.iter().all(|row| !capture(row.id).exists()));
+        assert!(after.iter().all(|row| {
+            longer
+                .join("runtime")
+                .join(row.id.to_string())
+                .join("owner.lock")
+                .is_file()
+        }));
     }
     let bounded = call(&d.path().join("limited"), "1");
     assert!(
