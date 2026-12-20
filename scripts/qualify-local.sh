@@ -18,9 +18,12 @@ for required in cargo python3 curl; do
         exit 2
     fi
 done
+# A caller-supplied shared Cargo directory can reuse a same-named local
+# crate's prior output across two extracted immutable source revisions.
+# Keep ordinary per-checkout targets and give shared overrides a namespace.
+target="$(cargo metadata --locked --no-deps --format-version 1 | python3 scripts/qualify-target-dir.py)"
+export CARGO_TARGET_DIR="$target"
 cargo test --locked --workspace "${features[@]}"
-# Cargo metadata resolves configured target directories, including relative overrides.
-target="$(cargo metadata --locked --no-deps --format-version 1 | python3 -c 'import json,sys;print(json.load(sys.stdin)["target_directory"])')"
 binary="$(
     cargo build --locked --bin ravel "${features[@]}" --message-format=json |
         python3 -c 'import json,sys
