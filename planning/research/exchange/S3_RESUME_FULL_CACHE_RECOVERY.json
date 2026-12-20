@@ -1,0 +1,27 @@
+{
+  "commit": "31126eba2ada77b5623df7c89609481b7d37bbcf0bc6460348ed81ec6b84e17f",
+  "bytes": 67108901,
+  "first": {
+    "fetched_bytes": 67108901,
+    "fetched_parts": 9,
+    "retained_bytes": 67108901,
+    "reused_bytes": 0,
+    "reused_parts": 0
+  },
+  "recovered": {
+    "fetched_bytes": 0,
+    "fetched_parts": 0,
+    "retained_bytes": 67108901,
+    "reused_bytes": 67108901,
+    "reused_parts": 9
+  },
+  "scratch_removed": true,
+  "exact_clone": true,
+  "source_offline": true,
+  "test_provider": "RustFS-1.1.0",
+  "unit_process_cut_boundaries": [
+    "partial-write",
+    "flushed-scratch",
+    "linked-before-cleanup"
+  ]
+}

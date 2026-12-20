@@ -22,6 +22,9 @@ const LEASE: &str = "resume.lock";
 const PART_PREFIX: &str = "part-";
 const TEMP_PREFIX: &str = "pending-";
 const SUFFIX: usize = 32;
+// UUID v4 stage names never use the nil UUID. One writer may leave this
+// reserved part scratch after a process cut; it is not retained cache data.
+const PART_SCRATCH: &str = "pending-00000000000000000000000000000000";
 const RECORDS: usize = 64;
 const LIMIT: u64 = 512 << 20;
 const MARKER_LIMIT: u64 = 4096;
@@ -252,7 +255,8 @@ impl PartStage {
         // No lease creation in an unrelated, already populated directory.
         // A genuinely interrupted stage may have only its lock/temporary file.
         let before = inventory(&directory, owner, budget)?;
-        if before.records > 0 && open_regular(&directory, owner)?.is_none() {
+        if (before.records > 0 || before.part_scratch) && open_regular(&directory, owner)?.is_none()
+        {
             return Err(invalid(
                 "resume directory has parts but no complete owner marker",
             ));
@@ -286,8 +290,14 @@ impl PartStage {
                     format!("resume directory belongs to a {mismatch}"),
                 ));
             }
+            // The exact owner, full inventory and exclusive lease are all
+            // checked. Never discard a committed part or arbitrary entry.
+            if actual.part_scratch {
+                directory.remove_file(PART_SCRATCH)?;
+                root_sync.sync_all()?;
+            }
         } else {
-            if actual.records != 0 {
+            if actual.records != 0 || actual.part_scratch {
                 return Err(invalid(
                     "resume directory has parts but no complete owner marker",
                 ));
@@ -296,7 +306,8 @@ impl PartStage {
             if actual.entries >= budget.records {
                 return Err(invalid("resume directory has no room for its owner marker"));
             }
-            publish_private(&directory, &root_sync, owner, &bytes)?;
+            let pending = format!("{TEMP_PREFIX}{}", Uuid::new_v4().simple());
+            publish_private(&directory, &root_sync, &pending, owner, &bytes)?;
         }
         Ok(Self {
             directory,
@@ -348,7 +359,13 @@ impl PartStage {
             .checked_add(length as u64)
             .filter(|&n| n <= self.budget.bytes && files < self.budget.records)
         {
-            publish_private(&self.directory, &self.root_sync, &name, &bytes)?;
+            publish_private(
+                &self.directory,
+                &self.root_sync,
+                PART_SCRATCH,
+                &name,
+                &bytes,
+            )?;
             self.usage.set((files + 1, next));
             stats.retained_bytes = next;
             #[cfg(test)]
@@ -378,6 +395,7 @@ struct Inventory {
     entries: usize,
     records: usize,
     bytes: u64,
+    part_scratch: bool,
 }
 
 fn inventory(dir: &Dir, owner: &str, budget: ResumeBudget) -> io::Result<Inventory> {
@@ -404,7 +422,14 @@ fn inventory(dir: &Dir, owner: &str, budget: ResumeBudget) -> io::Result<Invento
             return Err(invalid("unrecognized entry in resume directory"));
         }
         let meta = dir.symlink_metadata(&name)?;
-        if !meta.is_file() || meta.len() > PART as u64 || sum.entries >= budget.records {
+        if !meta.is_file() || meta.len() > PART as u64 {
+            return Err(invalid("resume cache entry is not a bounded regular file"));
+        }
+        if text == PART_SCRATCH {
+            sum.part_scratch = true;
+            continue;
+        }
+        if sum.entries >= budget.records {
             return Err(invalid(
                 "resume directory exceeds its verified record budget",
             ));
@@ -462,8 +487,13 @@ fn open_lease(dir: &Dir) -> io::Result<File> {
     Ok(answer.into_std())
 }
 
-fn publish_private(dir: &Dir, sync_directory: &File, name: &str, data: &[u8]) -> io::Result<()> {
-    let pending = format!("{TEMP_PREFIX}{}", Uuid::new_v4().simple());
+fn publish_private(
+    dir: &Dir,
+    sync_directory: &File,
+    pending: &str,
+    name: &str,
+    data: &[u8],
+) -> io::Result<()> {
     let mut options = file_options();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -471,20 +501,38 @@ fn publish_private(dir: &Dir, sync_directory: &File, name: &str, data: &[u8]) ->
         use cap_std::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    let mut file = dir.open_with(&pending, &options)?;
+    let mut file = dir.open_with(pending, &options)?;
     let result = (|| {
+        #[cfg(test)]
+        if pending == PART_SCRATCH && part_scratch_test_boundary("partial") {
+            file.write_all(&data[..1])?;
+            std::process::exit(97);
+        }
         file.write_all(data)?;
         file.sync_all()?;
+        #[cfg(test)]
+        if pending == PART_SCRATCH && part_scratch_test_boundary("ready") {
+            std::process::exit(97);
+        }
         // linkat refuses replacement, and both names are relative to the
         // same already opened private directory rather than ambient paths.
-        dir.hard_link(&pending, dir, name)?;
+        dir.hard_link(pending, dir, name)?;
+        #[cfg(test)]
+        if pending == PART_SCRATCH && part_scratch_test_boundary("linked") {
+            std::process::exit(97);
+        }
         Ok::<(), io::Error>(())
     })();
     drop(file);
-    let removal = dir.remove_file(&pending);
+    let removal = dir.remove_file(pending);
     result?;
     removal?;
     sync_directory.sync_all()
+}
+
+#[cfg(test)]
+fn part_scratch_test_boundary(expected: &str) -> bool {
+    std::env::var("RAVEL_TEST_RESUME_PART_SCRATCH").as_deref() == Ok(expected)
 }
 
 #[cfg(all(test, unix))]
@@ -1032,6 +1080,109 @@ mod tests {
         assert_eq!(stage.stats().reused_bytes, 3);
         assert_eq!(ResumeBudget::new((PART as u64) * 72).records, 72);
         assert_eq!(ResumeBudget::default().records, 64);
+    }
+
+    #[test]
+    fn resume_part_scratch_child() {
+        let Some(path) = std::env::var_os("RAVEL_TEST_RESUME_PART_SCRATCH_PATH") else {
+            return;
+        };
+        let stage =
+            PartStage::open(Path::new(&path), &scratch_test_pin(), scratch_test_budget()).unwrap();
+        stage
+            .fetch(blob_id(b"two"), 3, || Ok(b"two".to_vec()))
+            .unwrap();
+        panic!("child did not reach its selected publication boundary");
+    }
+
+    fn scratch_test_pin() -> ResumePin {
+        ResumePin::new(Uuid::nil(), Uuid::nil(), blob_id(b"s"), blob_id(b"b"))
+    }
+
+    fn scratch_test_budget() -> ResumeBudget {
+        ResumeBudget {
+            bytes: 6,
+            records: 2,
+        }
+    }
+
+    #[test]
+    fn exact_full_cache_recovers_at_all_part_publication_boundaries() {
+        let temp = tempfile::tempdir().unwrap();
+        for cut in ["partial", "ready", "linked"] {
+            let path = temp.path().join(cut);
+            let pin = scratch_test_pin();
+            let budget = scratch_test_budget();
+            let stage = PartStage::open(&path, &pin, budget).unwrap();
+            stage
+                .fetch(blob_id(b"one"), 3, || Ok(b"one".to_vec()))
+                .unwrap();
+            drop(stage);
+            let child = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "s3_remote::resume::tests::resume_part_scratch_child",
+                ])
+                .env("RAVEL_TEST_RESUME_PART_SCRATCH", cut)
+                .env("RAVEL_TEST_RESUME_PART_SCRATCH_PATH", &path)
+                .output()
+                .unwrap();
+            assert_eq!(child.status.code(), Some(97), "{cut}: {child:?}");
+            assert!(path.join(PART_SCRATCH).is_file());
+            let wrong = ResumePin::new(Uuid::new_v4(), Uuid::nil(), blob_id(b"s"), blob_id(b"b"));
+            assert!(PartStage::open(&path, &wrong, budget).is_err());
+            assert!(path.join(PART_SCRATCH).is_file());
+            let stage = PartStage::open(&path, &pin, budget).unwrap();
+            assert!(!path.join(PART_SCRATCH).exists());
+            assert_eq!(
+                stage
+                    .fetch(blob_id(b"one"), 3, || panic!("verified first part"))
+                    .unwrap(),
+                b"one"
+            );
+            assert_eq!(
+                stage
+                    .fetch(blob_id(b"two"), 3, || {
+                        assert_ne!(cut, "linked", "verified committed part must be reused");
+                        Ok(b"two".to_vec())
+                    })
+                    .unwrap(),
+                b"two"
+            );
+            assert_eq!(stage.stats().retained_bytes, 6);
+            assert_eq!(
+                stage.stats().reused_parts,
+                if cut == "linked" { 2 } else { 1 }
+            );
+        }
+    }
+
+    #[test]
+    fn resume_scratch_recovery_refuses_ownerless_and_unknown_entries() {
+        use std::os::unix::fs::{DirBuilderExt, symlink};
+        let temp = tempfile::tempdir().unwrap();
+        let other = temp.path().join("other");
+        let path = temp.path().join("cache");
+        fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
+        let scratch = path.join(PART_SCRATCH);
+        fs::write(&scratch, b"unknown bytes").unwrap();
+        let pin = scratch_test_pin();
+        let budget = ResumeBudget::default();
+        assert!(PartStage::open(&path, &pin, budget).is_err());
+        assert_eq!(fs::read(&scratch).unwrap(), b"unknown bytes");
+        assert!(!path.join(LEASE).exists());
+        fs::remove_file(&scratch).unwrap();
+        drop(PartStage::open(&path, &pin, budget).unwrap());
+        fs::write(&other, b"keep the target").unwrap();
+        symlink(&other, &scratch).unwrap();
+        assert!(PartStage::open(&path, &pin, budget).is_err());
+        assert!(fs::symlink_metadata(&scratch).unwrap().is_symlink());
+        assert_eq!(fs::read(&other).unwrap(), b"keep the target");
+        fs::remove_file(&scratch).unwrap();
+        let legacy = path.join(format!("{TEMP_PREFIX}{}", Uuid::new_v4().simple()));
+        fs::write(&legacy, b"legacy state").unwrap();
+        drop(PartStage::open(&path, &pin, budget).unwrap());
+        assert_eq!(fs::read(&legacy).unwrap(), b"legacy state");
     }
 
     #[test]
