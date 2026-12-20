@@ -1,0 +1,21 @@
+{
+    "git": "4ee6dbe422f05025a26388a8a863ba4b99e43bb7",
+    "import": {
+        "algorithm": "sha1",
+        "branches": 1,
+        "head": "main",
+        "ignored_refs": 0,
+        "mapped_objects": 1428,
+        "tags": 0,
+        "worktree_materialized": false
+    },
+    "legacy_export_refused": true,
+    "links": [
+        [
+            "HomebrewFormula",
+            "pkg/brew"
+        ]
+    ],
+    "native": "01469730ec6af4fc2333ae664dd7ad135043fc6a199084dcc3e8a1f4cf1522d4",
+    "verified_files_and_links": 63
+}

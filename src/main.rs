@@ -249,6 +249,9 @@ enum LocalCommand {
         /// Select exact root-relative files or directories; repeat as needed.
         #[arg(long = "path")]
         paths: Vec<ravel::path::RepoPath>,
+        /// Preserve bounded in-export symbolic links in a fresh Linux or macOS directory.
+        #[arg(long)]
+        safe_links: bool,
     },
 }
 
@@ -713,7 +716,8 @@ fn main() -> ExitCode {
             revision,
             into,
             paths,
-        }) => materialize(&cli, revision, into, paths),
+            safe_links,
+        }) => materialize(&cli, revision, into, paths, *safe_links),
         Command::Exchange(ExchangeCommand::Reflog { branch, limit }) => {
             reflog(&cli, branch.as_ref(), *limit)
         }
@@ -1459,8 +1463,30 @@ fn materialize(
     revision: &ravel::selector::Revision,
     into: &std::path::Path,
     paths: &[ravel::path::RepoPath],
+    safe_links: bool,
 ) -> io::Result<()> {
     let repo = repository_at(cli)?;
+    if safe_links {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            let report = repo.materialize_with_safe_links(revision, into, paths)?;
+            let mut out = io::stdout().lock();
+            return if cli.json {
+                writeln!(out, "{}", json!({"schema":1, "linked_export":report}))
+            } else {
+                writeln!(
+                    out,
+                    "Materialized {} files and {} bounded links from {}.",
+                    report.tree.files, report.links, report.tree.commit
+                )
+            };
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "safe linked exports require a qualified Linux or macOS host",
+        ));
+    }
     if !paths.is_empty() {
         let report = repo.materialize_paths(revision, into, paths)?;
         let mut out = io::stdout().lock();

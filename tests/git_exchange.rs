@@ -1475,3 +1475,169 @@ fn outbound_bridge_updates_only_a_pinned_local_bare_branch() {
         assert_eq!(git(&bare, &["rev-parse", "HEAD"]), success.git_tip);
     }
 }
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn git_links_export_only_into_a_fresh_fully_contained_tree() {
+    use std::os::unix::fs::symlink;
+    if !external_git() {
+        eprintln!("Git executable unavailable: exact linked export was not exercised.");
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let source = source(home, "git-linked");
+    fs::create_dir(source.join("aliases")).unwrap();
+    symlink("nested", source.join("directory-link")).unwrap();
+    symlink("../blob", source.join("aliases/file-link")).unwrap();
+    git(&source, &["add", "directory-link", "aliases/file-link"]);
+    git(&source, &["commit", "-m", "safe contained links"]);
+    let native = home.join("native-linked");
+    cli(
+        home,
+        &[
+            "git",
+            "import",
+            source.to_str().unwrap(),
+            "--into",
+            native.to_str().unwrap(),
+        ],
+    );
+    let old_ref = Repository::open(&native).unwrap().branches().unwrap();
+    let attempt = |root: &Path, dest: &Path, options: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_ravel"))
+            .arg("--at")
+            .arg(root)
+            .args(["materialize", "--into"])
+            .arg(dest)
+            .args(options)
+            .output()
+            .unwrap()
+    };
+    let absent = home.join("absent");
+    assert!(!attempt(&native, &absent, &[]).status.success());
+    assert!(!absent.exists());
+    assert!(
+        !attempt(
+            &native,
+            &absent,
+            &[
+                "--safe-links",
+                "--path",
+                "directory-link",
+                "--path",
+                "nested/core"
+            ]
+        )
+        .status
+        .success()
+    );
+    assert!(!absent.exists());
+    assert!(
+        !attempt(
+            &native,
+            &absent,
+            &["--safe-links", "--path", "aliases/file-link"]
+        )
+        .status
+        .success()
+    );
+    assert!(!absent.exists());
+    let output = home.join("portable-tree");
+    let result = cli(
+        &native,
+        &[
+            "materialize",
+            "--into",
+            output.to_str().unwrap(),
+            "--safe-links",
+        ],
+    );
+    assert_eq!(result["linked_export"]["links"], 2);
+    assert_eq!(
+        fs::read_link(output.join("directory-link")).unwrap(),
+        Path::new("nested")
+    );
+    assert_eq!(
+        fs::read_link(output.join("aliases/file-link")).unwrap(),
+        Path::new("../blob")
+    );
+    assert_eq!(
+        fs::read(output.join("directory-link/core")).unwrap(),
+        b"original text\n"
+    );
+    assert_eq!(
+        fs::read(output.join("aliases/file-link")).unwrap(),
+        b"\0binary\r\n"
+    );
+    assert_eq!(
+        Repository::open(&native).unwrap().branches().unwrap(),
+        old_ref
+    );
+    assert!(!output.join(".ravel").exists());
+    assert!(
+        !attempt(&native, &output, &["--safe-links"])
+            .status
+            .success()
+    );
+    let scoped = home.join("scoped-linked");
+    let exported = cli(
+        &native,
+        &[
+            "materialize",
+            "--into",
+            scoped.to_str().unwrap(),
+            "--safe-links",
+            "--path",
+            "directory-link",
+            "--path",
+            "nested",
+        ],
+    );
+    assert_eq!(exported["linked_export"]["links"], 1);
+    assert!(scoped.join("directory-link/core").is_file());
+    assert!(!scoped.join("blob").exists());
+    let outside = home.join("untouched");
+    fs::write(&outside, b"independent fixture stays still").unwrap();
+    for (n, target) in [
+        "../untouched",
+        "nested/../directory-link",
+        "aliases",
+        "missing/../blob",
+        outside.to_str().unwrap(),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let bad = source.join("bad-link");
+        symlink(target, &bad).unwrap();
+        git(&source, &["add", "bad-link"]);
+        git(
+            &source,
+            &["commit", "-m", "link that must not be materialized"],
+        );
+        let inaccessible = home.join(format!("blocked-{n}"));
+        cli(
+            home,
+            &[
+                "git",
+                "import",
+                source.to_str().unwrap(),
+                "--into",
+                inaccessible.to_str().unwrap(),
+            ],
+        );
+        assert!(
+            !attempt(&inaccessible, &absent, &["--safe-links"])
+                .status
+                .success(),
+            "{target}"
+        );
+        assert!(!absent.exists());
+        fs::remove_file(bad).unwrap();
+    }
+    assert_eq!(
+        fs::read(outside).unwrap(),
+        b"independent fixture stays still"
+    );
+}

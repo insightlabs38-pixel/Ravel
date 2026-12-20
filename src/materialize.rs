@@ -21,6 +21,11 @@ use std::{
 };
 use uuid::Uuid;
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod linked_export;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use linked_export::MaterializedWithLinks;
+
 const MARKER: &str = ".ravel";
 const MAX_ENTRIES: usize = 1_000_000;
 const PATH_BUDGET: usize = 64 << 20;
@@ -473,7 +478,16 @@ impl Manifest {
     fn collect_from(
         tree: ObjectId,
         selection: Option<&BTreeSet<String>>,
+        reader: impl FnMut(ObjectId) -> io::Result<MetadataObject>,
+    ) -> io::Result<Self> {
+        Self::collect_with_links(tree, selection, reader, false)
+    }
+
+    fn collect_with_links(
+        tree: ObjectId,
+        selection: Option<&BTreeSet<String>>,
         mut reader: impl FnMut(ObjectId) -> io::Result<MetadataObject>,
+        allow_links: bool,
     ) -> io::Result<Self> {
         let mut entries = BTreeMap::new();
         let mut pending = vec![(String::new(), tree, 0u16)];
@@ -533,6 +547,7 @@ impl Manifest {
                     }
                     Mode::File => files += 1,
                     Mode::Executable if cfg!(unix) => files += 1,
+                    Mode::Symlink if allow_links => (),
                     mode => {
                         let unavailable = match mode {
                             Mode::Executable => "executable permissions",

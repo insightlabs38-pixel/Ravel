@@ -2,7 +2,7 @@
 
 Use `ravel git import SOURCE --into NEW_DIRECTORY`, then `ravel --at NEW_DIRECTORY verify --deep`. Import stores complete selected local branch and tag histories and their exact Git-to-native object map; `git map FULL_GIT_ID` displays a mapping in either supported format. By default it does not populate the working tree; add `--checkout` to prepare the selected checkout as part of import. Use `ravel --at NATIVE git export --into NEW_BARE_DIRECTORY` for the reverse direction. New exports still default to SHA-1; use `--algorithm sha256` to create a SHA-256 Git repository. Both destination paths must be new. To export only one Commit and its reachable ancestry as a new branch, use `git export --from REV --branch handoff --into NEW_DIRECTORY`. The default branch for this mode is `main`. It omits other branches, tag refs and dirty working bytes; an invalid revision refuses before creating a destination.
 
-The Rust Gitoxide adapter operates on objects and refs locally and does not run Git, checkout, hooks, filters, fetches, or submodules. It handles canonical trees, ordinary and executable files, symlink objects (not symlink materialization), binary blobs, branch refs, unsigned annotated/lightweight tags of Commits, ordered merge parents, exact identity fields, and canonical timezone/date encodings. Nonlocal refs are counted as ignored. The adapter accepts complete local SHA-1 and SHA-256 histories, up to 64 MiB per decoded object and bounded ref/graph counts. Linked worktrees, detached/unborn HEAD, shallow/partial or mixed-format repositories, alternates, history replacement refs, Git links, signed or unrepresentable metadata, and nonportable entry names are rejected. This is not a remote bridge. The adapter does not claim byte-reproducing Git pack compression or persistent Git reflogs.
+The Rust Gitoxide adapter operates on objects and refs locally and does not run Git, checkout, hooks, filters, fetches, or submodules. It handles canonical trees, ordinary and executable files, symlink objects (not automatic checkout), binary blobs, branch refs, unsigned annotated/lightweight tags of Commits, ordered merge parents, exact identity fields, and canonical timezone/date encodings. Nonlocal refs are counted as ignored. The adapter accepts complete local SHA-1 and SHA-256 histories, up to 64 MiB per decoded object and bounded ref/graph counts. Linked worktrees, detached/unborn HEAD, shallow/partial or mixed-format repositories, alternates, history replacement refs, Git links, signed or unrepresentable metadata, and nonportable entry names are rejected. This is not a remote bridge. The adapter does not claim byte-reproducing Git pack compression or persistent Git reflogs.
 
 Import verifies and syncs every object, then commits refs and mappings together before it marks the repository ready. The new repository is not openable before that marker. If translation fails or the process is interrupted, any files left in the destination are incomplete; ordinary `ravel init` will not promote them. Inspect the failure and retry into a new destination. On Linux, macOS and Windows, export stages the bare repository privately, checks loose object names and reads back the exact refs, then publishes with a same-filesystem no-replace rename. A process interruption before publication leaves no final directory; a hidden staging directory may remain. On other platforms, an interrupted result can remain at the requested path with an incomplete marker; Ravel refuses it as an import source. Existing destinations are never replaced. The default does not flush every Git payload file. Use `git export --durable` to flush those files before publication (also the directories on Unix); this is slower and does not claim protection against every power-loss or filesystem failure.
 
@@ -263,3 +263,20 @@ ref remained intact after object writes; the retry needed no new objects.
 
 [Exact two-way evidence](../../research/vcs/GIT_BRIDGE_ROUNDTRIP.json) and
 [outbound reproducer](../../../scripts/git-bridge-outbound-real-holdout.sh).
+
+### Fresh linked export on Linux and macOS
+
+Imported tips with ordinary relative links can be exported with
+`ravel materialize REV --into NEW_DIR --safe-links`. This is a fresh plain
+tree, not a repository or a worktree switch. Exact link text is preserved
+only when the target is in the exported tree. An explicitly selected
+directory alias requires its entire plain directory target to be selected.
+Links that are absolute, escaping, dangling, point through another link,
+or alias a directory containing links are refused before publication.
+Default materialization and Git's `--checkout` behavior are unchanged.
+
+The 290-Commit ripgrep fixture retained its real
+`HomebrewFormula -> pkg/brew` directory link. Independent Git compared the
+exact bytes/modes or link target for all 63 leaf entries; the original
+default export still refused this tip. [Receipt](../../research/exchange/LINKED_EXPORT_RIPGREP.json)
+and [reproducer](../../../scripts/linked-export-holdout.py).
