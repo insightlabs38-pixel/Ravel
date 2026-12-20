@@ -23,7 +23,12 @@ printf 'exact distant mirror bytes' |dd of="$root/app/asset" bs=1 seek=67123210 
 payload_hash=$(sha256sum "$root/app/asset"|cut -d' ' -f1)
 git -C "$qoi" show "$qoi_pin:qoi.h" >"$root/lib/qoi.h"
 qoi_hash=$(sha256sum "$root/lib/qoi.h"|cut -d' ' -f1)
-r app add asset >/dev/null
+if (( ${RAVEL_GARAGE_PACK_TARGET_BYTES:-0} > 0 )); then
+    printf "small independent manifest\n" >"$root/app/info.txt"
+    r app add asset info.txt >/dev/null
+else
+    r app add asset >/dev/null
+fi
 r lib add qoi.h >/dev/null
 for owner in app lib; do
     r "$owner" commit -m "Exact $owner mirror input" --author-name Fixture --author-email fixture@example.test >/dev/null
@@ -82,7 +87,11 @@ s3() { "$bin" --json remote s3 --endpoint "$RAVEL_S3_TEST_ENDPOINT" --region us-
 probe=$(s3 probe-conditional-writes)
 jq -e ".conditional_write_probe.conditional_writes_verified == false" <<<"$probe" >/dev/null
 options=()
-if [[ "${RAVEL_GARAGE_PROJECT_PACKED:-0}" == 1 ]]; then options+=(--packed); fi
+target=${RAVEL_GARAGE_PACK_TARGET_BYTES:-0}
+if [[ "${RAVEL_GARAGE_PROJECT_PACKED:-0}" == 1 ]]; then
+    options+=(--packed)
+    if (( target > 0 )); then options+=(--pack-target-bytes "$target"); fi
+fi
 n=0
 page=""
 while IFS= read -r key; do
@@ -105,14 +114,32 @@ s3 project-clone-component --project "$project" --expect-snapshot "$snapshot" --
 "$bin" --at "$root/qoi-only" materialize --into "$root/qoi-files" >/dev/null
 test "$(sha256sum "$root/qoi-files/qoi.h"|cut -d" " -f1)" = "$qoi_hash"
 test ! -e "$root/qoi-files/asset"
+selected_packs=null
+if (( target > 0 )); then
+    jq -e --argjson target "$target" ".project_transfer.packed_repositories
+      | length == 2 and any(.[]; (.packs | length) == 2)
+        and any(.[].packs[]; .entries == 1 and .bytes > \$target)" "$root/whole.json" >/dev/null
+    s3 project-clone-component --project "$project" --expect-snapshot "$snapshot" --bank "$bank" \
+        --component app --packed --pack-target-bytes "$target" --sparse-catalog \
+        --into "$root/app-only" >"$root/app-selected.json"
+    "$bin" --at "$root/app-only" verify --deep >/dev/null
+    "$bin" --at "$root/app-only" materialize --into "$root/app-files" >/dev/null
+    test "$(sha256sum "$root/app-files/asset"|cut -d" " -f1)" = "$payload_hash"
+    grep -qx "small independent manifest" "$root/app-files/info.txt"
+    test ! -e "$root/app-files/qoi.h"
+    selected_packs=$(jq -ce --argjson target "$target" "
+        .projection.packed_storage | [.pack] + .additional_packs
+        | select(length == 2 and any(.[]; .entries == 1 and .bytes > \$target))" "$root/app-selected.json")
+fi
 test -n "$page"
 request -X DELETE "$RAVEL_S3_TEST_ENDPOINT/$RAVEL_S3_TEST_BUCKET/$page" >/dev/null
 if s3 project-clone "${options[@]}" --project "$project" --expect-snapshot "$snapshot" --bank "$bank" --into "$root/missing" >"$root/missing.log" 2>&1; then exit 1; fi
 test ! -e "$root/missing"
-jq -cn --arg bank "$bank" --arg snapshot "$snapshot" --argjson copied "$n" --arg catalog "$catalog" --slurpfile whole "$root/whole.json" --slurpfile selected "$root/selected.json" \
+jq -cn --arg bank "$bank" --arg snapshot "$snapshot" --argjson copied "$n" --arg catalog "$catalog" --argjson target "$target" --argjson packs "$selected_packs" --slurpfile whole "$root/whole.json" --slurpfile selected "$root/selected.json" \
     "{provider:\"Garage\",bank:\$bank,snapshot:\$snapshot,catalog:\$catalog,mirrored_objects:\$copied,
       exact_whole_bytes:\$whole[0].project_transfer.object_bytes,
       whole_storage:(\$whole[0].storage // \"ordinary\"),
+      pack_target_bytes:(if \$target == 0 then null else \$target end),selected_app_packs:\$packs,
       sparse_qoi_catalog_bytes:\$selected[0].projection.catalog_bytes,
       exact_whole_and_selected:true,sender_offline:true,no_ref_objects_on_mirror:true,
       conditional_writes_unsupported:true,wrong_pin_and_deleted_page_refused:true}"

@@ -851,7 +851,10 @@ and physical limits. A Blob larger than the soft target gets its own pack
 if the native format can represent it. The optional `packed_repositories`
 receipt reports the resulting placement. The [RustFS placement holdout](../../research/exchange/S3_PACKED_PROJECT_PLACEMENT_RUSTFS.json)
 recovered both exact owners with a 2 MiB target, including a 72 MiB Blob
-in its own pack.
+in its own pack. A [ref-free Garage mirror](../../research/exchange/S3_PACKED_PROJECT_PLACEMENT_GARAGE.json)
+also recovered both owners and the selected two-pack component; it refused
+an incorrect Snapshot and a missing catalog page. This does not enable
+publishing refs on providers without verified conditional writes.
 
 Add `--progress` to the packed whole-Project receiver to write JSON
 phases to stderr while stdout remains the normal receipt. Intermediate

@@ -1,0 +1,32 @@
+{
+  "provider": "Garage",
+  "bank": "4f8ab5ab2a5ccebc981166fdc71778b28e9e48a0e142186ec3cce21813fba569",
+  "snapshot": "4ef90a192fcdbe46e0563e098c077436286e7b370783e86e869061b33b20d234",
+  "catalog": "compact",
+  "mirrored_objects": 17,
+  "exact_whole_bytes": 75516318,
+  "whole_storage": "packed_independent_repositories",
+  "pack_target_bytes": 2097152,
+  "selected_app_packs": [
+    {
+      "bytes": 75497613,
+      "entries": 1,
+      "new_pack": true,
+      "newly_registered": 1,
+      "pack": "7112173eea567e2a6a5810fc3b3274d5c9cb62077c0746fa67e8cfef4bb8846b"
+    },
+    {
+      "bytes": 168,
+      "entries": 1,
+      "new_pack": true,
+      "newly_registered": 1,
+      "pack": "c6f3c8bd0d9a30ce1b15ef1c12c32fce0070cff9d9f88a8771a51d5f2a206c3a"
+    }
+  ],
+  "sparse_qoi_catalog_bytes": 3882,
+  "exact_whole_and_selected": true,
+  "sender_offline": true,
+  "no_ref_objects_on_mirror": true,
+  "conditional_writes_unsupported": true,
+  "wrong_pin_and_deleted_page_refused": true
+}
