@@ -1,7 +1,7 @@
 //! Private ordered writer for checked bundle Blob records. It never installs
 //! a pack; final bytes return to the catalog's owned staging file.
 use super::{
-    COMPACT_MAX, COMPACT_MIN, Entry, Frame, MAX_ROWS, PREFIX, PackEncoding, add_decoded,
+    COMPACT_MAX, COMPACT_MIN, Entry, Frame, MAX_BYTES, MAX_ROWS, PREFIX, PackEncoding, add_decoded,
     compress_if_smaller, invalid, record_end, write_index,
 };
 use crate::{
@@ -48,6 +48,21 @@ impl StreamingPack {
             payload: Vec::new(),
             compressor: None,
         })
+    }
+
+    /// Before consuming a record, guarantee it fits even if it does not
+    /// compress. Existing frames contribute their actual stored lengths.
+    pub(crate) fn admits_uncompressed(&self, len: u64, data_limit: u64) -> bool {
+        self.index.len() < MAX_ROWS
+            && self
+                .decoded_total
+                .checked_add(len)
+                .is_some_and(|n| n <= MAX_BYTES)
+            && self
+                .next
+                .checked_add(ENCODING.header_bytes())
+                .and_then(|n| n.checked_add(len))
+                .is_some_and(|end| end <= data_limit.min(MAX_BYTES))
     }
 
     pub(crate) fn push(&mut self, input: &mut impl Read, id: ObjectId, len: u64) -> io::Result<()> {
@@ -149,6 +164,22 @@ mod tests {
     use super::*;
     use crate::{blob_pack::BlobPack, object::blob_hasher, pool::LoosePool};
     use std::fs;
+
+    #[test]
+    fn preflight_charges_the_actual_written_frames_and_each_new_header() {
+        let t = tempfile::tempdir().unwrap();
+        let mut pack = StreamingPack::from_stage(NamedTempFile::new_in(t.path()).unwrap()).unwrap();
+        let first = [33u8; 4096];
+        pack.push(&mut first.as_slice(), blob_id(&first), first.len() as u64)
+            .unwrap();
+        assert!(pack.next < PREFIX + ENCODING.header_bytes() + first.len() as u64);
+        let limit = pack.next + ENCODING.header_bytes() + 31;
+        assert!(pack.admits_uncompressed(31, limit));
+        assert!(!pack.admits_uncompressed(32, limit));
+        pack.decoded_total = MAX_BYTES - 30;
+        assert!(!pack.admits_uncompressed(31, limit));
+        assert!(pack.admits_uncompressed(30, limit));
+    }
 
     #[test]
     fn streamed_records_match_the_existing_compact_format_and_exact_body_bounds() {

@@ -773,6 +773,7 @@ fn read_named_packed_records(
             byte_budget,
             object_limit,
             rows_per_pack,
+            data_end_limit: crate::blob_pack::MAX_BYTES,
             between_packs: "packed-refs-between-packs",
         },
     )
@@ -974,9 +975,7 @@ mod packed_tests {
     fn named_record_reader_splits_the_physical_pack_inside_one_private_restore() {
         let temp = tempfile::tempdir().unwrap();
         let source = temp.path().join("source");
-        let target = temp.path().join("target");
         fs::create_dir(&source).unwrap();
-        fs::create_dir(&target).unwrap();
         let repo = Repository::initialize(&source).unwrap();
         let mut objects = BTreeMap::new();
         for n in 0..5 {
@@ -989,29 +988,44 @@ mod packed_tests {
         }
         let mut wire = Vec::new();
         bundle::write_records_with_budget(&repo, &objects, &mut wire, &mut 0, None).unwrap();
-        Repository::initialize_bundle_restore(&target, None, |repo| {
-            let (seen, mut packs, tail) = read_named_packed_records(
-                repo,
-                objects.len(),
-                &mut wire.as_slice(),
-                &mut 0,
-                None,
-                objects.len(),
-                2,
-            )?;
-            assert_eq!(seen, objects);
-            assert_eq!(
-                packs.iter().map(|pack| pack.entries).collect::<Vec<_>>(),
-                [2, 2]
-            );
-            packs.push(tail.unwrap().publish()?);
-            assert_eq!(packs.last().unwrap().entries, 1);
-            for id in objects.keys() {
-                repo.pool().verify_blob(*id)?;
-            }
-            Ok(())
-        })
-        .unwrap();
+        // Below the real format ceiling for the fixture: a compact
+        // pack prefix and two uncompressed 49-byte frame headers + 31-byte
+        // bodies fit exactly. The footer is counted separately by the format.
+        let exact_two_data_end = 172;
+        for (index, row_limit, data_limit) in [
+            (0, 2, crate::blob_pack::MAX_BYTES),
+            (1, crate::blob_pack::MAX_ROWS, exact_two_data_end),
+        ] {
+            let target = temp.path().join(format!("target-{index}"));
+            fs::create_dir(&target).unwrap();
+            Repository::initialize_bundle_restore(&target, None, |repo| {
+                let (seen, mut packs, tail) = bundle::read_multi_packed_records(
+                    repo,
+                    objects.len(),
+                    &mut wire.as_slice(),
+                    &mut 0,
+                    bundle::PackedArchiveRead {
+                        byte_budget: None,
+                        object_limit: objects.len(),
+                        rows_per_pack: row_limit,
+                        data_end_limit: data_limit,
+                        between_packs: "packed-refs-between-packs",
+                    },
+                )?;
+                assert_eq!(seen, objects);
+                assert_eq!(
+                    packs.iter().map(|pack| pack.entries).collect::<Vec<_>>(),
+                    [2, 2]
+                );
+                packs.push(tail.unwrap().publish()?);
+                assert_eq!(packs.last().unwrap().entries, 1);
+                for id in objects.keys() {
+                    repo.pool().verify_blob(*id)?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        }
     }
 
     #[test]

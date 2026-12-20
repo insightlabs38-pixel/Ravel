@@ -2262,6 +2262,7 @@ fn restore_from(
                             byte_budget: layout.byte_budget,
                             object_limit: remaining,
                             rows_per_pack: crate::blob_pack::MAX_ROWS,
+                            data_end_limit: crate::blob_pack::MAX_BYTES,
                             between_packs: "packed-project-archive-between-packs",
                         },
                     )?;

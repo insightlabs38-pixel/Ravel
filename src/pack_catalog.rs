@@ -242,6 +242,10 @@ impl RestorePack {
         })
     }
 
+    pub(crate) fn admits_uncompressed(&self, len: u64, data_limit: u64) -> bool {
+        self.writer.admits_uncompressed(len, data_limit)
+    }
+
     pub(crate) fn push(&mut self, input: &mut impl Read, id: ObjectId, len: u64) -> io::Result<()> {
         self.writer.push(input, id, len)
     }

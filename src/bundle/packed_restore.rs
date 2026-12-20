@@ -295,6 +295,7 @@ pub(crate) struct PackedArchiveRead<'a> {
     pub byte_budget: Option<u64>,
     pub object_limit: usize,
     pub rows_per_pack: usize,
+    pub data_end_limit: u64,
     pub between_packs: &'a str,
 }
 
@@ -312,11 +313,9 @@ pub(crate) fn read_multi_packed_records(
     total: &mut u64,
     limits: PackedArchiveRead<'_>,
 ) -> io::Result<ArchivePackedRecords> {
-    use crate::blob_pack::MAX_BYTES as PACK_BYTES;
     let mut attachments = Vec::new();
     let mut pack: Option<crate::pack_catalog::RestorePack> = None;
     let mut rows = 0;
-    let mut bytes = 0u64;
     let inventory = repo.pool().populate_provisional(|population| {
         super::read_record_inventory_with_admission(
             count,
@@ -328,27 +327,29 @@ pub(crate) fn read_multi_packed_records(
                 if kind != Kind::Blob {
                     return write_bundle_record(population, source, id, kind, len);
                 }
-                if len > PACK_BYTES {
-                    return Err(invalid("archive Blob exceeds its physical pack budget"));
-                }
-                if rows == limits.rows_per_pack || bytes > PACK_BYTES - len {
-                    attachments.push(
-                        pack.take()
-                            .ok_or_else(|| invalid("archive lost a staged pack"))?
-                            .publish()?,
-                    );
-                    restore_cut(limits.between_packs);
-                    rows = 0;
-                    bytes = 0;
+                if let Some(active) = &pack {
+                    if rows == limits.rows_per_pack
+                        || !active.admits_uncompressed(len, limits.data_end_limit)
+                    {
+                        let complete = pack.take().expect("active pack");
+                        attachments.push(complete.publish()?);
+                        restore_cut(limits.between_packs);
+                        rows = 0;
+                    }
                 }
                 if pack.is_none() {
-                    pack = Some(repo.pool().begin_private_restore_pack()?);
+                    let next = repo.pool().begin_private_restore_pack()?;
+                    if !next.admits_uncompressed(len, limits.data_end_limit) {
+                        return Err(invalid(
+                            "archive Blob cannot fit one physical pack; use ordinary restore",
+                        ));
+                    }
+                    pack = Some(next);
                 }
                 pack.as_mut()
                     .ok_or_else(|| invalid("archive lost its staged pack"))?
                     .push(source, id, len)?;
                 rows += 1;
-                bytes += len;
                 Ok(())
             },
         )
