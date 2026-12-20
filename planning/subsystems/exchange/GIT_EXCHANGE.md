@@ -792,3 +792,14 @@ Replacing the first packed prototype's mapped readback reduced peak
 export RSS from 2.17 GiB to 113 MiB in these single-run observations;
 the ordinary loose control used 100 MiB. The runs shared a development
 machine, so wall times are not a general throughput claim.
+
+
+For the smallest *retained* Git archive, choose delta recompression.
+The QEMU loose-then-Git control retained 118.6 MB, versus the direct
+no-delta pack's 2.31 GB. Do not assume a plain repack will recompress
+an existing direct pack. In the [two-history repack comparison](../../research/exchange/GIT_PACKED_REPACK_REAL.jsonl),
+plain repack largely retained the direct representation. On a disposable
+bare export, [`git repack -adF`](https://git-scm.com/docs/git-repack)
+recomputed that representation: the Ravel packed-first and loose-first
+arms both finished near 3.7 MB with exact Git verification. Direct export
+lets that workflow avoid the initial loose-file tree.

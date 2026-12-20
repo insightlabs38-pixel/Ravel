@@ -41,10 +41,9 @@ Keep storage representation research separate from logical identity. Compare imm
 - **Ordinary clone verification fold.** The single exact destination walk preserved receipts and process recovery but reversed real-history controls and slowed the 72 MiB case. Keep ordinary publication unchanged; profile copy/flush, ref verification and worktree materialization separately before another variant. [Replayable experiment](../research/storage/PLAIN_CLONE_INITIAL_INVENTORY.md).
 - **Wider ordinary clone writers.** Eight disjoint shard workers sped up ripgrep, but Ravel's overall median was slower with 31% more CPU. Four stays the default; revisit only with an explicit I/O/workload policy and neutral controls. [Width sweep and reproducer](../research/storage/PLAIN_CLONE_WIDTH.md).
 
-- **Packed bare Git export at large scale.** The full QEMU round-trip
-  verified 327,331 source objects, but the bare export still stages loose
-  Git objects. Compare a bounded streaming packed writer against that
-  exact baseline and against plain export followed by Git repack. Charge
-  transient bytes and maintain exact ref/ordered-parent and strict-fsck
-  checks. The [Git pack format](https://git-scm.com/docs/pack-format) is a
-  format reference, not a proposal to change Ravel's own object IDs.
+- **Native dense Git packing.** Direct bounded bare packing shipped with
+  exact QEMU and two smaller controls. Existing Git recompression can
+  produce much smaller retained archives without starting from loose files.
+  A built-in delta encoder or automatic trusted Git pass is not enabled;
+  justify it with realistic large-history gains, bounded memory, and equal
+  exact-fsck evidence before adding another mode.

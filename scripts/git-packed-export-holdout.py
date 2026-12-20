@@ -53,14 +53,16 @@ def digest_file(name):
 
 expected_parents = digest_file(a.parent_rows)
 for arm in a.order.split(","):
-    assert arm in {"loose", "packed", "repack"}
+    assert arm in {"loose", "packed", "repack", "packed-repack",
+                   "repack-force", "packed-repack-force"}
     with tempfile.TemporaryDirectory(prefix=f"ravel-git-{arm}-", dir=a.scratch) as d:
         root = Path(d)
         dst = root / "export.git"
         command = [a.ravel.resolve(), "--json", "--at", a.native.resolve(), "git", "export",
                    "--from", a.native_tip, "--algorithm", a.algorithm,
                    "--preserve-device-names", "--into", dst]
-        if arm == "packed":
+        packed_input = arm.startswith("packed")
+        if packed_input:
             command.append("--packed")
         if a.large_blob_budget is not None:
             command.extend(["--large-blob-budget", str(a.large_blob_budget)])
@@ -68,8 +70,9 @@ for arm in a.order.split(","):
         before_repack = bytes_on_disk(dst)
         git = ["git", "--git-dir", dst]
         repack = None
-        if arm == "repack":
-            repack = timed([*git, "repack", "-ad"], root / "repack.out", root / "repack.err")
+        if "repack" in arm:
+            flags = "-adF" if arm.endswith("-force") else "-ad"
+            repack = timed([*git, "repack", flags], root / "repack.out", root / "repack.err")
         assert run(*git, "rev-parse", "HEAD", text=True).strip() == a.expected_git_tip
         parents = root / "parents"
         with parents.open("wb") as out:
@@ -80,7 +83,7 @@ for arm in a.order.split(","):
         count = len(run(*git, "cat-file", "--batch-all-objects",
                         "--batch-check=%(objectname)", text=True).splitlines())
         report = json.loads((root / "receipt").read_text())["export"]
-        assert (report.get("object_storage") == "pack") == (arm == "packed")
+        assert (report.get("object_storage") == "pack") == packed_input
         assert count == report["objects"], (count, report)
         print(json.dumps({"algorithm": a.algorithm, "arm": arm, "native_tip": a.native_tip,
                           "git_tip": a.expected_git_tip, "objects": count,
