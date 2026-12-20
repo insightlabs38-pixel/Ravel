@@ -27,6 +27,12 @@ pub(crate) const IMPACT_SKIP_REASON: &str = "outside declared path impact";
 #[derive(Clone, Copy)]
 #[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) enum RunScope<'a> {
+    #[cfg(all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        feature = "linux-static-policy"
+    ))]
+    RestrictedStatic,
     Full,
     Focused(&'a Impact, &'a [CompilerObservation]),
     Projected(ObjectId),
@@ -377,6 +383,14 @@ impl RunStore {
         }
         let impact = match scope {
             RunScope::Full => None,
+            #[cfg(all(
+                target_os = "linux",
+                target_arch = "x86_64",
+                feature = "linux-static-policy"
+            ))]
+            RunScope::RestrictedStatic => {
+                Some(serde_json::json!({"development_policy":"linux-static-v1"}).to_string())
+            }
             RunScope::Focused(impact, []) => {
                 Some(serde_json::to_string(impact).map_err(io::Error::other)?)
             }

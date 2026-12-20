@@ -75,6 +75,9 @@ pub(super) enum PipelineCommand {
         trusted_host: bool,
         #[arg(long)]
         docker: bool,
+        /// Run a pinned local static helper with explicit Linux filesystem/socket restrictions.
+        #[arg(long, conflicts_with_all = ["trusted_host", "docker", "snapshot", "proposal", "focus_from", "retry_of"])]
+        restricted_static: bool,
         /// Maximum logical bytes per captured task output. Defaults to 512 MiB.
         #[arg(long, conflicts_with_all = ["reuse", "reuse_scoped", "host_cache_scope"])]
         output_budget: Option<u64>,
@@ -756,6 +759,7 @@ pub(super) fn run(cli: &crate::Cli, c: &PipelineCommand) -> io::Result<()> {
             source,
             trusted_host,
             docker,
+            restricted_static,
             output_budget,
             focus_from,
             observed_from,
@@ -773,9 +777,45 @@ pub(super) fn run(cli: &crate::Cli, c: &PipelineCommand) -> io::Result<()> {
             host_cache_capsule_project,
             retry_of,
         } => {
+            if *restricted_static {
+                #[cfg(all(
+                    target_os = "linux",
+                    target_arch = "x86_64",
+                    feature = "linux-static-policy"
+                ))]
+                {
+                    let context = Source::context(cli, false)?;
+                    let plan = context.plan(source)?;
+                    let Source::Native(repo) = context else {
+                        return Err(bad("restricted static runs are currently standalone only"));
+                    };
+                    let store = RunStore::open(&repo.info().root.join(".ravel"), true)?
+                        .with_artifact_byte_budget(*output_budget);
+                    let receipt = store.run_restricted_static(&plan, |into| {
+                        repo.materialize(&Revision::Commit(plan.history), into)
+                            .map(|_| ())
+                    })?;
+                    print(cli, &receipt)?;
+                    if receipt.state != "succeeded" {
+                        return Err(io::Error::other(format!(
+                            "Run {} finished {}",
+                            receipt.id, receipt.state
+                        )));
+                    }
+                    return Ok(());
+                }
+                #[cfg(not(all(
+                    target_os = "linux",
+                    target_arch = "x86_64",
+                    feature = "linux-static-policy"
+                )))]
+                return Err(bad(
+                    "restricted static runs require the optional Linux x86-64 policy build",
+                ));
+            }
             if !trusted_host && !docker {
                 return Err(bad(
-                    "select --trusted-host for trusted native code, or --docker for digest-pinned OCI tasks",
+                    "select --trusted-host, --docker, or the explicitly supported --restricted-static profile",
                 ));
             }
             #[cfg(unix)]

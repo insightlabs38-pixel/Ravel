@@ -1,0 +1,36 @@
+name: Linux restricted static Pipeline
+on:
+  push:
+    branches: [develop, main]
+    paths:
+      - '.github/workflows/linux-static-provider.yml'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'src/linux_static_policy.rs'
+      - 'src/host_run.rs'
+      - 'src/run_store.rs'
+      - 'src/cli_pipeline.rs'
+      - 'src/main.rs'
+      - 'scripts/qualify-linux-static-policy.py'
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  GIT_DEFAULT_HASH: sha256
+jobs:
+  owned-static-policy:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - run: rustup toolchain install 1.85.1 --profile minimal
+      - run: cargo +1.85.1 build --locked --features linux-static-policy
+      - name: Verify policy enforcement and an exact owned task artifact
+        run: |
+          curl -fsSL --max-time 30 \
+            https://raw.githubusercontent.com/phoboslab/qoi/ffb2d2cb74a1de60819b21b939f7209aa53e91c1/qoi.h \
+            -o "$RUNNER_TEMP/qualified-qoi-header.h"
+          python3 scripts/qualify-linux-static-policy.py target/debug/ravel --qoi-header "$RUNNER_TEMP/qualified-qoi-header.h"

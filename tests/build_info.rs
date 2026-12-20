@@ -37,6 +37,14 @@ fn build_info_reports_only_compiled_identity_without_needing_a_repository() {
             (cfg!(feature = "s3"), "s3"),
             (cfg!(feature = "signing"), "signing"),
             (cfg!(all(windows, feature = "windows-host")), "windows-host"),
+            (
+                cfg!(all(
+                    target_os = "linux",
+                    target_arch = "x86_64",
+                    feature = "linux-static-policy"
+                )),
+                "linux-static-policy"
+            ),
         ]
         .into_iter()
         .filter_map(|(compiled, feature)| compiled.then_some(feature))

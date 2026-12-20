@@ -28,6 +28,13 @@ pub mod history_query;
 mod host_parallel;
 #[cfg(unix)]
 pub mod host_run;
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    feature = "linux-static-policy"
+))]
+pub mod linux_static_policy;
+
 #[cfg(any(unix, all(windows, feature = "windows-host")))]
 mod host_task_timing;
 pub mod impact;

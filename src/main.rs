@@ -966,6 +966,12 @@ struct SwitchArgs {
 }
 
 fn main() -> ExitCode {
+    #[cfg(all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        feature = "linux-static-policy"
+    ))]
+    ravel::linux_static_policy::dispatch_worker();
     #[cfg(all(windows, feature = "windows-host"))]
     ravel::windows_pipeline::dispatch_worker();
     let cli = Cli::parse();
@@ -1331,6 +1337,14 @@ fn build_info(cli: &Cli) -> io::Result<()> {
         (cfg!(feature = "s3"), "s3"),
         (cfg!(feature = "signing"), "signing"),
         (cfg!(all(windows, feature = "windows-host")), "windows-host"),
+        (
+            cfg!(all(
+                target_os = "linux",
+                target_arch = "x86_64",
+                feature = "linux-static-policy"
+            )),
+            "linux-static-policy",
+        ),
     ]
     .into_iter()
     .filter_map(|(enabled, name)| enabled.then_some(name))

@@ -40,6 +40,39 @@ impl RunStore {
         self.run_tasks(plan, RunScope::Full, None, None, None, materialize)
     }
 
+    #[cfg(all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        feature = "linux-static-policy"
+    ))]
+    pub fn run_restricted_static(
+        &self,
+        plan: &PipelinePlan,
+        materialize: impl FnOnce(&Path) -> io::Result<()>,
+    ) -> io::Result<RunReceipt> {
+        if plan.definition.uses_oci()
+            || plan.definition.isolated_jobs.is_some()
+            || plan.definition.tasks.iter().any(|task| {
+                !task.environment.is_empty()
+                    || task.argv.first().is_none_or(|word| !word.starts_with("./"))
+            })
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "restricted static mode requires serial ./program tasks without task environment overrides",
+            ));
+        }
+        crate::linux_static_policy::preflight()?;
+        self.run_tasks(
+            plan,
+            RunScope::RestrictedStatic,
+            None,
+            None,
+            None,
+            materialize,
+        )
+    }
+
     pub fn run_local_docker(
         &self,
         plan: &PipelinePlan,
@@ -230,6 +263,18 @@ impl RunStore {
         cache_scope: Option<&str>,
         materialize: impl FnOnce(&Path) -> io::Result<()>,
     ) -> io::Result<RunReceipt> {
+        #[cfg(all(
+            target_os = "linux",
+            target_arch = "x86_64",
+            feature = "linux-static-policy"
+        ))]
+        let restricted = matches!(scope, RunScope::RestrictedStatic);
+        #[cfg(not(all(
+            target_os = "linux",
+            target_arch = "x86_64",
+            feature = "linux-static-policy"
+        )))]
+        let restricted = false;
         let impact = scope.task_selection();
         let (id, run, lock) = self.begin_owned_execution(plan, scope, retry_of, watch)?;
         #[cfg(test)]
@@ -378,7 +423,7 @@ impl RunStore {
             }
             attempt(&c, id, task_name, "queued", "running", None, None)?;
             let container = docker.as_ref().map(|provider| (provider, oci::name(id, i)));
-            let result = execute(
+            let result = execute_with_profile(
                 task,
                 &base,
                 &captured,
@@ -387,6 +432,7 @@ impl RunStore {
                 container
                     .as_ref()
                     .map(|(provider, name)| (*provider, name.as_str())),
+                restricted,
                 || self.cancellation_requested(id),
             );
             match result {
@@ -512,6 +558,20 @@ pub(crate) fn execute(
     container: Option<(&Docker, &str)>,
     cancelled: impl Fn() -> io::Result<bool>,
 ) -> io::Result<Execution> {
+    execute_with_profile(task, root, source, run, index, container, false, cancelled)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_with_profile(
+    task: &Task,
+    root: &Dir,
+    source: &Path,
+    run: &Path,
+    index: usize,
+    container: Option<(&Docker, &str)>,
+    restricted: bool,
+    cancelled: impl Fn() -> io::Result<bool>,
+) -> io::Result<Execution> {
     let directory = match &task.directory {
         Some(path) => {
             let _ = open_parent(root.try_clone()?, path)?;
@@ -594,13 +654,36 @@ pub(crate) fn execute(
             .map_err(|error| io::Error::new(io::ErrorKind::WouldBlock, error))?;
         result?
     } else {
-        let mut command = Command::new(&task.argv[0]);
-        command
-            .args(&task.argv[1..])
-            .current_dir(&directory)
-            .env_clear()
-            .env("PATH", "/usr/local/bin:/usr/bin:/bin")
-            .envs(&task.environment);
+        let mut command = if restricted {
+            #[cfg(all(
+                target_os = "linux",
+                target_arch = "x86_64",
+                feature = "linux-static-policy"
+            ))]
+            {
+                crate::linux_static_policy::command(source, &directory, &task.argv)?
+            }
+            #[cfg(not(all(
+                target_os = "linux",
+                target_arch = "x86_64",
+                feature = "linux-static-policy"
+            )))]
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "restricted static provider is unavailable",
+                ));
+            }
+        } else {
+            let mut command = Command::new(&task.argv[0]);
+            command
+                .args(&task.argv[1..])
+                .current_dir(&directory)
+                .env_clear()
+                .env("PATH", "/usr/local/bin:/usr/bin:/bin")
+                .envs(&task.environment);
+            command
+        };
         logs.process(&mut command, deadline, &cancelled, true)?
     };
     logs.out.sync_all()?;

@@ -10,6 +10,7 @@ rust-version = "1.85"
 publish = false
 
 [features]
+linux-static-policy = ["dep:landlock", "dep:seccompiler", "dep:libc"]
 windows-host = ["dep:win32job"]
 signing = ["dep:ed25519-dalek", "dep:rand_core", "dep:zeroize"]
 backend = ["dep:tiny_http", "dep:reqwest"]
@@ -49,6 +50,11 @@ unsafe_code = "forbid"
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "=1.1.6", features = ["event", "fs", "process"] }
+
+[target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dependencies]
+landlock = { version = "=0.4.8", optional = true }
+libc = { version = "=0.2.191", optional = true }
+seccompiler = { version = "=0.5.0", optional = true }
 
 [target."cfg(windows)".dependencies]
 atomicwrites = "=0.4.4"
