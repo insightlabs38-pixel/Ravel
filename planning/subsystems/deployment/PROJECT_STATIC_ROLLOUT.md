@@ -135,6 +135,15 @@ three interleaved runs per arm, median local restore fell from 199 to
 restored trees and receipts matched. These are fixture results on one
 host, not universal throughput or disk claims.
 
+For the reverse question, `ravel project rollout trace-pin --repository UUID
+--commit COMMIT` shows recorded desired or serving generations whose
+verified Snapshot pins that exact independent repository Commit. Add
+`--retained` for inactive generations and use the reported `--after` cursor
+with the same query to continue, including past an empty page. The output
+reports recorded state, not live endpoint health, and does not open the
+source repositories or read artifact bodies. Each page is a local metadata
+observation; newly concurrent generations can appear on a fresh query.
+
 ## Preview an exact historical release offline
 
 `ravel project preview-release-archive ARCHIVE --expect ARCHIVE_ID

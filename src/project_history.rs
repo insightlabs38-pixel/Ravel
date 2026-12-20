@@ -1,9 +1,11 @@
 //! Typed history filters in the Project Snapshot domain, never the repository DAG.
 mod evidence;
+mod release_pins;
 pub use evidence::{
     SnapshotEvidence, SnapshotGenerationEvidence, SnapshotOutputEvidence, SnapshotRunEvidence,
     SnapshotServiceEvidence,
 };
+pub use release_pins::{RolloutPinMatch, RolloutPinPage, RolloutPinQuery};
 mod sets;
 pub use sets::{SnapshotSetResult, SnapshotSetRow};
 

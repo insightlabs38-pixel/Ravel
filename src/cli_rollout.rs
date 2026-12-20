@@ -51,6 +51,25 @@ pub(super) enum RolloutCommand {
         #[arg(long)]
         deep: bool,
     },
+    /// Find recorded deployments containing one exact independent repository Commit.
+    TracePin {
+        #[arg(long)]
+        repository: uuid::Uuid,
+        #[arg(long)]
+        commit: ObjectId,
+        /// Also inspect inactive retained generations.
+        #[arg(long)]
+        retained: bool,
+        /// Continue after the generation ID returned by the preceding page.
+        #[arg(long)]
+        after: Option<uuid::Uuid>,
+        /// Maximum generation records to inspect on this page.
+        #[arg(long, default_value_t = 128)]
+        scan: usize,
+        /// Maximum matches to return on this page.
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
     /// Recheck the exact failed desired generation without creating another generation.
     Retry {
         name: String,
@@ -192,6 +211,55 @@ pub(super) fn run(cli: &crate::Cli, at: &Path, command: &RolloutCommand) -> io::
         }
         return Ok(());
     }
+    if let RolloutCommand::TracePin {
+        repository,
+        commit,
+        retained,
+        after,
+        scan,
+        limit,
+    } = command
+    {
+        let root = Roots::discover_project(at)?
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no enclosing Ravel Project"))?;
+        let page = Project::open_read_only(&root)?.rollout_pin_evidence(
+            &ravel::project_history::RolloutPinQuery {
+                repository: *repository,
+                commit: *commit,
+                retained: *retained,
+                after: *after,
+                scan: *scan,
+                limit: *limit,
+            },
+        )?;
+        if cli.json {
+            return writeln!(out, "{}", json!({"schema":1,"rollout_pin_evidence":page}));
+        }
+        writeln!(
+            out,
+            "{} recorded matches ({} generations inspected)",
+            page.matches.len(),
+            page.scanned
+        )?;
+        for row in page.matches {
+            let g = row.generation;
+            let state = match (g.recorded_serving, g.desired) {
+                (true, true) => "serving and desired",
+                (true, false) => "serving",
+                (false, true) => "desired",
+                (false, false) => "retained",
+            };
+            writeln!(
+                out,
+                "{} {} ({state}): Snapshot {} / Run {}",
+                g.rollout, g.id, row.snapshot, g.run
+            )?;
+        }
+        if let Some(next) = page.next {
+            writeln!(out, "Continue with --after {next}.")?;
+        }
+        return Ok(());
+    }
     let project = crate::cli_project::project_at(at)?;
     match command {
         RolloutCommand::Init {
@@ -232,7 +300,9 @@ pub(super) fn run(cli: &crate::Cli, at: &Path, command: &RolloutCommand) -> io::
             )?;
             print_release_archive(cli, &mut out, &receipt)
         }
-        RolloutCommand::Trace { .. } => Err(invalid("expected a readable rollout trace")),
+        RolloutCommand::Trace { .. } | RolloutCommand::TracePin { .. } => {
+            Err(invalid("expected readable rollout evidence"))
+        }
         RolloutCommand::Retry { name, expect } => {
             let status = project.rollout_retry(name, *expect)?;
             print_rollout(cli, &mut out, &status)

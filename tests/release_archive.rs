@@ -134,6 +134,24 @@ fn archive_fixture(use_s3: bool, wide: bool, body_bank: bool) {
         .unwrap();
     assert!(!unrun.runtime_present && unrun.runs.is_empty() && unrun.generations.is_empty());
     assert!(!root.join(".ravel-project/runtime").exists());
+    let first_pin = project
+        .resolve_snapshot(&SnapshotSelector::Id(initial))
+        .unwrap()
+        .pins
+        .into_iter()
+        .find(|pin| pin.repository == sources[0].2.info().id)
+        .unwrap();
+    let mut pin_query = ravel::project_history::RolloutPinQuery {
+        repository: first_pin.repository,
+        commit: first_pin.commit,
+        after: None,
+        scan: 1,
+        limit: 1,
+        retained: false,
+    };
+    let before = project.rollout_pin_evidence(&pin_query).unwrap();
+    assert!(!before.runtime_present && before.matches.is_empty());
+    assert!(!root.join(".ravel-project/runtime").exists());
     let store = RunStore::open(&root.join(".ravel-project"), true).unwrap();
     let fresh = |id| {
         let source = SnapshotSelector::Id(id);
@@ -260,6 +278,85 @@ fn archive_fixture(use_s3: bool, wide: bool, body_bank: bool) {
     assert!(recent.generations[0].desired);
     assert!(!recent.generations[0].recorded_serving);
     assert_ne!(recent.runs[0].id, first_run);
+    let hidden = d.path().join("first-repo-offline-for-reverse-trace");
+    fs::rename(&sources[0].1, &hidden).unwrap();
+    let ordinary = call(&root)
+        .args([
+            "project",
+            "rollout",
+            "trace-pin",
+            "--repository",
+            &pin_query.repository.to_string(),
+            "--commit",
+            &pin_query.commit.to_string(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        ordinary.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ordinary.stderr)
+    );
+    let ordinary: serde_json::Value = serde_json::from_slice(&ordinary.stdout).unwrap();
+    assert_eq!(ordinary["rollout_pin_evidence"]["scanned"], 1);
+    assert_eq!(
+        ordinary["rollout_pin_evidence"]["matches"],
+        serde_json::json!([])
+    );
+    pin_query.retained = true;
+    let page = project.rollout_pin_evidence(&pin_query).unwrap();
+    assert_eq!(page.scanned, 1);
+    pin_query.after = Some(page.next.expect("a second generation remains"));
+    let continued = project.rollout_pin_evidence(&pin_query).unwrap();
+    assert_eq!(continued.scanned, 1);
+    assert!(continued.next.is_none());
+    let found: Vec<_> = page.matches.into_iter().chain(continued.matches).collect();
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].snapshot, initial.to_string());
+    assert_eq!(found[0].components, [first_pin.component]);
+    assert_eq!(found[0].generation.id, historical.id);
+    assert_eq!(found[0].generation.run, first_run);
+    assert!(!found[0].generation.desired);
+    fs::rename(&hidden, &sources[0].1).unwrap();
+
+    if !use_s3 && !wide && !body_bank {
+        let mut db = rusqlite::Connection::open(store.root().join("state.sqlite")).unwrap();
+        let tx = db.transaction().unwrap();
+        for n in 1..=4200 {
+            let id = uuid::Uuid::from_u128(n).to_string();
+            tx.execute(
+                "INSERT INTO project_generations(id,rollout,release,evidence)
+                 SELECT ?1,rollout,release,evidence FROM project_generations WHERE id=?2",
+                rusqlite::params![id, historical.id.to_string()],
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+        let target = project
+            .resolve_snapshot(&SnapshotSelector::Id(tip))
+            .unwrap()
+            .pins
+            .into_iter()
+            .find(|pin| pin.repository == first_pin.repository)
+            .unwrap();
+        pin_query.commit = target.commit;
+        pin_query.scan = 4096;
+        pin_query.after = None;
+        let prefix = project.rollout_pin_evidence(&pin_query).unwrap();
+        assert_eq!(prefix.scanned, 4096);
+        assert!(prefix.matches.is_empty());
+        pin_query.after = Some(
+            prefix
+                .next
+                .expect("4100+ retained generations must be pageable"),
+        );
+        let suffix = project.rollout_pin_evidence(&pin_query).unwrap();
+        assert_eq!(suffix.scanned, 106);
+        assert_eq!(suffix.matches.len(), 1);
+        assert_eq!(suffix.matches[0].generation.id, latest.id);
+        assert!(suffix.matches[0].generation.desired);
+        assert!(suffix.next.is_none());
+    }
 
     let mut export = call(&root);
     export
