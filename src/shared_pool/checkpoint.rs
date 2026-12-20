@@ -44,6 +44,14 @@ pub struct PoolCheckpoint {
     pub installed_pool_format: Option<u8>,
 }
 
+#[derive(Debug, Serialize)]
+pub struct PoolRecoveryCheck {
+    pub checkpoint: PoolCheckpoint,
+    pub observed_root_set: String,
+    pub observed_typed_roots: usize,
+    pub exact_root_set: bool,
+}
+
 impl DiskCheckpoint {
     fn receipt(&self, manifest: &[u8]) -> PoolCheckpoint {
         let mut hash = blake3::Hasher::new_derive_key("ravel retained shared pool checkpoint v1");
@@ -301,6 +309,69 @@ impl SharedPool {
         let (manifest, receipt, image) = read_image(path)?;
         check_image(&manifest, &image)?;
         Ok(receipt)
+    }
+
+    /// Rehearse coverage while the original generation is still available.
+    /// The result is an observation, not a lease or authorization to move data.
+    pub fn check_retained_recovery(
+        &self,
+        path: &Path,
+        expect: ObjectId,
+    ) -> io::Result<PoolRecoveryCheck> {
+        let path = fs::canonicalize(path)?;
+        independent(&self.root, &path)?;
+        let (manifest, checkpoint, image) = read_image(&path)?;
+        if checkpoint.checkpoint != expect.to_string() {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "retained checkpoint identity differs from expectation",
+            ));
+        }
+        if manifest.pool != self.id || manifest.source != self.root {
+            return Err(invalid("checkpoint belongs to a different source pool"));
+        }
+        let physical = self.objects()?.open_identity()?;
+        let capture = self.capture_frozen_roots(true, &physical, || {})?;
+        if capture.members != manifest.members {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "checkpoint enrollment differs from the current source pool",
+            ));
+        }
+        for member in &capture.members {
+            independent(&member.root, &path)?;
+        }
+        let (_, objects) = check_image(&manifest, &image)?;
+        let mut missing = capture
+            .roots
+            .iter()
+            .filter(|&&(kind, id)| objects.get(&id) != Some(&kind));
+        if let Some((kind, id)) = missing.next() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!(
+                    "checkpoint misses {} current typed roots; first: {kind:?} {id}",
+                    1 + missing.count()
+                ),
+            ));
+        }
+        let current = self.capture_frozen_roots(true, &physical, || {})?;
+        if current.root_set != capture.root_set
+            || current.members != capture.members
+            || self.objects()?.open_identity()? != physical
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "source pool changed during the recovery check",
+            ));
+        }
+        let observed_root_set = capture.root_set.to_string();
+        Ok(PoolRecoveryCheck {
+            exact_root_set: checkpoint.root_set == observed_root_set,
+            checkpoint,
+            observed_root_set,
+            observed_typed_roots: capture.roots.len(),
+        })
     }
 
     /// Install a second path for an offline pool recovery, never overwrite or

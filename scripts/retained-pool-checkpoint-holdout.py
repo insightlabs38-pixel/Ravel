@@ -5,7 +5,8 @@ from pathlib import Path
 binary, engine, search = [Path(a).resolve(strict=True) for a in sys.argv[1:4]]
 pins = sys.argv[4:6]
 compact = "--packed-live" in sys.argv[6:]
-checkpoint_flags = [flag for flag in sys.argv[6:] if flag != "--packed-live"]
+preflight = "--check-recovery" in sys.argv[6:]
+checkpoint_flags = [flag for flag in sys.argv[6:] if flag not in ("--packed-live", "--check-recovery")]
 legacy = os.environ.get("RAVEL_LEGACY_BINARY")
 if legacy:
     legacy = Path(legacy).resolve(strict=True)
@@ -41,7 +42,7 @@ with tempfile.TemporaryDirectory(prefix="ravel-retained-real-") as tmp:
         git(selected,"fetch","--quiet","--no-tags",str(source),f"{tip}:refs/heads/main")
         original=root/f"{name}-source"; bank=root/f"{name}-bank"
         repo=root/name; repo.mkdir(); members.append(repo)
-        imported=ravel(root,"git","import",selected,"--branch","main","--into",original)["import"]
+        imported=ravel(root,"git","import",selected,"--branch","main","--preserve-signed","--into",original)["import"]
         pin=ravel(original,"git","map",tip)["native"]
         ravel(original,"remote","init",bank)
         ravel(original,"remote","push",bank)
@@ -64,6 +65,22 @@ with tempfile.TemporaryDirectory(prefix="ravel-retained-real-") as tmp:
     assert checkpoint["repositories"]==2 and checkpoint["objects"]==audit["retained_objects_observed"]
     assert checkpoint["checkpoint"]==ravel(root,"pool","verify-checkpoint",image)["checkpoint"]["checkpoint"]
     assert audit["objects_unseen_in_observed_roots"]>=1
+    preflight_proof = {}
+    if preflight:
+        check_args = ("pool","check-recovery",live,image,"--expect-checkpoint",checkpoint["checkpoint"])
+        initial = ravel(root,*check_args)["recovery_check"]
+        assert initial["exact_root_set"] and initial["observed_root_set"] == expected
+        (members[1]/"staged").write_bytes(b"uncovered payload at the same root count\n")
+        ravel(members[1],"add","staged")
+        assert "misses 1 current typed roots" in ravel(root,*check_args,success=False)
+        ravel(members[1],"unstage","staged")
+        reduced = ravel(root,*check_args)["recovery_check"]
+        assert not reduced["exact_root_set"] and reduced["observed_typed_roots"] == initial["observed_typed_roots"]-1
+        (members[1]/"staged").write_bytes(b"must survive checkpoint and recovery\n")
+        ravel(members[1],"add","staged")
+        assert ravel(root,*check_args)["recovery_check"] == initial
+        preflight_proof = {"exact_before_and_after":True,"uncovered_same_count_refused":True,
+                           "covered_subset_admitted":True,"original_path_still_usable":live.is_dir()}
     (members[1]/"newer").write_bytes(b"younger than the captured root set\n")
     ravel(members[1],"add","newer")
     live.rename(offline)
@@ -121,4 +138,5 @@ with tempfile.TemporaryDirectory(prefix="ravel-retained-real-") as tmp:
                       "old_reader":receipt,"combined_rebind_and_verify_ms":rebind_ms, "new_commits_verified":2,
                       "newer_root_refused_rebind":True,"commits_parented_by_packed_base":1 if compact else 0,
                       "original_generation_kept":offline.is_dir(), "checkpoint_ms":checkpoint_ms,"recover_ms":recover_ms,
+                      **({"preflight":preflight_proof} if preflight else {}),
                       "filesystem":call(["findmnt","-n","-o","FSTYPE","-T",root]).decode().splitlines()[-1]},sort_keys=True))

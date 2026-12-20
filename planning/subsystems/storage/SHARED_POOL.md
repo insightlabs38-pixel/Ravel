@@ -165,6 +165,7 @@ Run `python3 scripts/frozen-root-receipt-rebind.py RAVEL RAVEL_GIT EXT4_SCRATCH`
 ravel --json pool audit OLD_POOL --deep --freeze-roots
 ravel pool checkpoint OLD_POOL --expect-root-set ROOT_SET --into IMAGE
 ravel pool verify-checkpoint IMAGE
+ravel pool check-recovery OLD_POOL IMAGE --expect-checkpoint CHECKPOINT
 # Stop every user of OLD_POOL and move it to a separately retained location.
 ravel pool recover-checkpoint IMAGE --expect-checkpoint CHECKPOINT --into NEW_POOL
 ravel --at MEMBER pool rebind NEW_POOL --expect POOL_UUID
@@ -183,6 +184,22 @@ generation and repository metadata, and do not switch an active pool. The
 checkpoint does not archive working files or repository databases and does
 not claim those later changes can be reconstructed. No command here deletes
 an original object or changes a binding implicitly.
+
+While the original pool is still available, run the pinned recovery check.
+It deeply verifies the image and checks that every currently enrolled
+repository's typed roots are covered by the recoverable closure. A removed
+root does not require another checkpoint if all remaining roots are covered;
+the JSON result distinguishes coverage from an identical root set. A newly
+staged object absent from the image, or changed enrollment, refuses the
+check before any downtime. The observation is not a lease: stop writers
+before the move and still verify each repository's rebind.
+
+The [Ravel and QOI rehearsal](../../research/storage/POOL_RECOVERY_PREFLIGHT.json)
+checked 8,956 retained objects. Replacing a staged Blob was refused at the
+same root count, while removing that staged root was covered. After
+restoring the original stage, both members rebound offline and verified new
+commits; the original generation was kept. The existing
+retained-pool checkpoint reproducer accepts --check-recovery for this case.
 
 Git likewise distinguishes reachability from safe concurrent reclamation.
 Ravel uses a fresh offline generation here, not an in-place age-based prune.

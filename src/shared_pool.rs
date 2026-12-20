@@ -28,7 +28,7 @@ use uuid::Uuid;
 
 pub use crate::pack_catalog::PackedInventory;
 mod checkpoint;
-pub use checkpoint::PoolCheckpoint;
+pub use checkpoint::{PoolCheckpoint, PoolRecoveryCheck};
 
 const READY: &[u8] = b"RAVEL-SHARED-POOL 1\n";
 const READY_COMPACT: &[u8] = b"RAVEL-SHARED-POOL 2\n";

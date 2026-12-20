@@ -31,6 +31,13 @@ pub(super) enum PoolCommand {
     },
     /// Deeply verify an independent retained pool checkpoint.
     VerifyCheckpoint { path: PathBuf },
+    /// Check a pinned checkpoint against every current enrolled repository without moving data.
+    CheckRecovery {
+        source: PathBuf,
+        checkpoint: PathBuf,
+        #[arg(long)]
+        expect_checkpoint: ravel::object::ObjectId,
+    },
     /// Recover an offline pool checkpoint into a fresh alternative directory.
     RecoverCheckpoint {
         path: PathBuf,
@@ -59,6 +66,27 @@ pub(super) enum PoolCommand {
     },
 }
 pub(super) fn run(cli: &crate::Cli, command: &PoolCommand) -> io::Result<()> {
+    if let PoolCommand::CheckRecovery {
+        source,
+        checkpoint,
+        expect_checkpoint,
+    } = command
+    {
+        let result =
+            SharedPool::open(source)?.check_retained_recovery(checkpoint, *expect_checkpoint)?;
+        let mut out = io::stdout().lock();
+        return if cli.json {
+            writeln!(out, "{}", json!({"schema":1,"recovery_check":result}))
+        } else {
+            writeln!(
+                out,
+                "Checkpoint {} covers all {} current typed roots across {} repositories. No bindings changed.",
+                result.checkpoint.checkpoint,
+                result.observed_typed_roots,
+                result.checkpoint.repositories
+            )
+        };
+    }
     let checkpoint = match command {
         PoolCommand::Checkpoint {
             path,
@@ -278,6 +306,7 @@ pub(super) fn run(cli: &crate::Cli, command: &PoolCommand) -> io::Result<()> {
         | PoolCommand::Rebind { .. }
         | PoolCommand::Checkpoint { .. }
         | PoolCommand::VerifyCheckpoint { .. }
+        | PoolCommand::CheckRecovery { .. }
         | PoolCommand::RecoverCheckpoint { .. } => unreachable!(),
     };
     let members = pool.members()?;

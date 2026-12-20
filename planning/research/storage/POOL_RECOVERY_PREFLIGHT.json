@@ -1,0 +1,47 @@
+{
+    "checkpoint": {
+        "checkpoint": "64f35aedc1afe99ce10a2ed52293562ecc90c0f40b8a0dd96c3171ae8ad0b9ae",
+        "grouped_metadata_records": 4897,
+        "objects": 8956,
+        "packed": true,
+        "payload_bytes": 82543637,
+        "pool": "6dff5488-297b-4dfd-a799-79283d02a320",
+        "repositories": 2,
+        "root_set": "0bb76071404ca44ba84acf4f94242745a6f6835ce9f1ea64f53a0a27eac05c06",
+        "roots": 3
+    },
+    "checkpoint_ms": 4112,
+    "combined_rebind_and_verify_ms": 2075,
+    "commits_parented_by_packed_base": 1,
+    "filesystem": "tmpfs",
+    "new_commits_verified": 2,
+    "newer_root_refused_rebind": true,
+    "old_reader": null,
+    "original_generation_kept": true,
+    "preflight": {
+        "covered_subset_admitted": true,
+        "exact_before_and_after": true,
+        "original_path_still_usable": true,
+        "uncovered_same_count_refused": true
+    },
+    "recover_ms": 5260,
+    "recovered_pool_allocated": 28995584,
+    "recovery_layout": "compact",
+    "separate_image_allocated": 28971008,
+    "source_allocated_before_newer_edit": 114483200,
+    "sources": {
+        "engine": {
+            "commits": 589,
+            "git": "0d513b1d8c072687b10f3b86dd6c887d98bc81d977c072ba0239b5d6313a29fb",
+            "native": "5ef5bdc304620b9adfafa82ac2bec3165b714b97c1de1c471f1b071609ce9e18",
+            "objects": 8027
+        },
+        "search": {
+            "commits": 379,
+            "git": "97bacc86a9c4abf5a2d452102dc26546c4c670b9",
+            "native": "f16c49a6710558852c9cbc35d7d32cdc5d6fef8f49b802e6ac033b6ba90c2d51",
+            "objects": 928
+        }
+    },
+    "unseen_objects_while_frozen": 1
+}
