@@ -280,3 +280,10 @@ and ran exactly three new probes. Neither operation published a Snapshot.
 Reproduce the two larger dedicated cases with
 `cargo test --locked --test project_bisect_composition -- --ignored exhaustive_experiment_records_every_intervention_across_nine_repositories`
 and the same command with `adaptive_resume_preserves_streamed_evidence_across_the_old_run_ceiling`.
+
+`bisect-composition --verdict task` is an advisory mode for diagnosing a
+selected task when an unrelated sibling fails. A pass requires one fresh
+successful selected attempt with an observed zero exit; replayed, skipped,
+ambiguous and interrupted attempts are still not passing evidence. The
+mode is pinned in the experiment plan and resume checks. It never counts
+as full Run qualification. The default `--verdict run` is unchanged.

@@ -88,6 +88,9 @@ pub(super) struct ProjectBisectCompositionArgs {
     /// Fresh observations per candidate before classifying consistent results.
     #[arg(long, default_value_t = 2, value_parser = clap::value_parser!(u8).range(1..))]
     repeats: u8,
+    /// Advisory verdict scope: run (default) or task.
+    #[arg(long, default_value = "run")]
+    verdict: ravel::project_bisect::VerdictScope,
     /// Discard private checkouts after conclusive Runs; keep evidence and inconclusive checkouts.
     #[arg(long)]
     compact_ledger: bool,
@@ -1166,6 +1169,7 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
             resume,
             budget,
             repeats,
+            verdict,
             compact_ledger,
             into,
         }) => {
@@ -1179,6 +1183,7 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
                 provider: (*provider).into(),
                 budget: *budget,
                 repeats: *repeats,
+                verdict: *verdict,
                 compact_ledger: *compact_ledger,
                 into,
             };

@@ -99,15 +99,22 @@ impl Project {
         // Continue to check actual Run evidence when it is used. Only the
         // immutable Snapshot ancestry/manifest proof is frozen for this search.
         let scope = EvidenceScope::project();
-        let evidence = read_evidence(&self.info().root.join(METADATA), task, ids, scope, |run| {
-            let at = *frozen.positions.get(&run.history).ok_or_else(|| {
-                io::Error::other("bisect Run is outside the exact selected ancestry")
-            })?;
-            if range[at].content.to_string() != run.content {
-                return invalid("bisect Run content does not match its Snapshot");
-            }
-            Ok(at)
-        })?;
+        let evidence = read_evidence(
+            &self.info().root.join(METADATA),
+            task,
+            ids,
+            scope,
+            VerdictScope::Run,
+            |run| {
+                let at = *frozen.positions.get(&run.history).ok_or_else(|| {
+                    io::Error::other("bisect Run is outside the exact selected ancestry")
+                })?;
+                if range[at].content.to_string() != run.content {
+                    return invalid("bisect Run content does not match its Snapshot");
+                }
+                Ok(at)
+            },
+        )?;
         let Evidence {
             pipeline,
             config,
@@ -557,15 +564,22 @@ fn repo_evidence(
         .enumerate()
         .map(|(i, (id, _))| (id.as_str(), i))
         .collect();
-    let evidence = read_evidence(metadata, task, ids, EvidenceScope::Full, |run| {
-        let at = *known
-            .get(run.history.as_str())
-            .ok_or_else(|| io::Error::other("bisect Run is outside the exact first-parent path"))?;
-        if range[at].1 != run.content {
-            return invalid("bisect Run content does not match its Commit");
-        }
-        Ok(at)
-    })?;
+    let evidence = read_evidence(
+        metadata,
+        task,
+        ids,
+        EvidenceScope::Full,
+        VerdictScope::Run,
+        |run| {
+            let at = *known.get(run.history.as_str()).ok_or_else(|| {
+                io::Error::other("bisect Run is outside the exact first-parent path")
+            })?;
+            if range[at].1 != run.content {
+                return invalid("bisect Run content does not match its Commit");
+            }
+            Ok(at)
+        },
+    )?;
     let Evidence {
         pipeline,
         config,
@@ -674,6 +688,24 @@ fn windows_project_labels_require_exact_development_scope_without_authority() {
     assert!(!checked_windows_project_observation(&receipt, false));
 }
 
+/// Advisory verdict boundary. Task scope never grants Run qualification.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum VerdictScope {
+    #[default]
+    Run,
+    Task,
+}
+impl std::str::FromStr for VerdictScope {
+    type Err = io::Error;
+    fn from_str(value: &str) -> io::Result<Self> {
+        match value {
+            "run" => Ok(Self::Run),
+            "task" => Ok(Self::Task),
+            _ => invalid("verdict must be run or task"),
+        }
+    }
+}
+
 struct Evidence {
     pipeline: String,
     config: String,
@@ -686,6 +718,7 @@ fn read_evidence(
     task: &str,
     ids: &[Uuid],
     scope: EvidenceScope,
+    verdict: VerdictScope,
     position: impl Fn(&crate::run_store::RunReceipt) -> io::Result<usize>,
 ) -> io::Result<Evidence> {
     let store = RunStore::open_read_only(metadata)?;
@@ -715,7 +748,7 @@ fn read_evidence(
             inconclusive: Vec::new(),
         });
         if scope.covers(&run, docker) {
-            classify_fresh(&run, task, id, docker, observation);
+            classify_fresh(&run, task, id, docker, verdict, observation);
         } else {
             observation.inconclusive.push(id);
         }
@@ -734,13 +767,20 @@ fn classify_fresh(
     task: &str,
     id: Uuid,
     docker: bool,
+    verdict: VerdictScope,
     observation: &mut BisectObservation,
 ) {
     let mut matching = run.attempts.iter().filter(|a| a.task == task);
     let attempt = matching.next();
     if run.cache_of.is_some() || !run.task_replays.is_empty() || matching.next().is_some() {
         observation.inconclusive.push(id);
-    } else if attempt.is_some_and(|a| a.state == "succeeded") && run.state == "succeeded" {
+    } else if attempt.is_some_and(|attempt| {
+        attempt.state == "succeeded"
+            && (run.state == "succeeded"
+                || (verdict == VerdictScope::Task
+                    && run.state == "failed"
+                    && attempt.exit_code == Some(0)))
+    }) {
         observation.passed.push(id);
     } else if run.state == "failed"
         && attempt.is_some_and(|a| {

@@ -12,29 +12,34 @@ use std::{collections::BTreeMap, fs, process::Command};
 
 #[test]
 fn exact_composition_probes_isolate_an_interaction_without_publishing_anything() {
-    composition_fixture(None, false, false, false);
+    composition_fixture(None, false, false, false, false);
 }
 
 #[test]
 fn adaptive_bisect_proves_an_interaction_across_eight_native_repositories() {
-    composition_fixture(None, true, false, false);
+    composition_fixture(None, true, false, false, false);
 }
 
 #[test]
 fn exhaustive_experiment_handles_five_components_and_three_observations() {
-    composition_fixture(None, false, true, false);
+    composition_fixture(None, false, true, false, false);
 }
 
 #[test]
 #[ignore = "deliberate 510-Run native composition qualification"]
 fn exhaustive_experiment_records_every_intervention_across_nine_repositories() {
-    composition_fixture(None, false, true, true);
+    composition_fixture(None, false, true, true, false);
 }
 
 #[test]
 #[ignore = "deliberate 263-Run native adaptive resume qualification"]
 fn adaptive_resume_preserves_streamed_evidence_across_the_old_run_ceiling() {
-    composition_fixture(None, true, false, true);
+    composition_fixture(None, true, false, true, false);
+}
+
+#[test]
+fn task_verdict_diagnoses_the_selected_task_despite_a_failing_sibling() {
+    composition_fixture(None, false, false, false, true);
 }
 
 #[cfg(target_os = "linux")]
@@ -46,10 +51,17 @@ fn docker_composition_probes_retain_failure_evidence_without_publishing() {
         false,
         false,
         false,
+        false,
     );
 }
 
-fn composition_fixture(image: Option<String>, adaptive: bool, wide: bool, large: bool) {
+fn composition_fixture(
+    image: Option<String>,
+    adaptive: bool,
+    wide: bool,
+    large: bool,
+    task_scope: bool,
+) {
     let provider = if image.is_some() {
         "docker"
     } else {
@@ -97,6 +109,15 @@ fn composition_fixture(image: Option<String>, adaptive: bool, wide: bool, large:
             );
             if let Some(image) = &image {
                 pipeline.push_str(&format!("image='{image}'\n"));
+            }
+            if task_scope {
+                pipeline.push_str(
+                    r#"[[tasks]]
+name='sibling'
+argv=['/bin/sh','-c','test "$(cat noise/pin)" = 0']
+needs=['check']
+"#,
+                );
             }
             fs::write(path.join("pipeline.toml"), pipeline).unwrap();
             stage.push("pipeline.toml".parse().unwrap());
@@ -197,6 +218,11 @@ fn composition_fixture(image: Option<String>, adaptive: bool, wide: bool, large:
                 } else {
                     &[][..]
                 })
+                .args(if task_scope {
+                    &["--verdict", "task"][..]
+                } else {
+                    &[][..]
+                })
                 .output()
                 .unwrap()
         };
@@ -290,6 +316,43 @@ fn composition_fixture(image: Option<String>, adaptive: bool, wide: bool, large:
     );
     assert_eq!(report["non_monotone"], wide);
     assert_eq!(report["unstable"], false);
+    if task_scope {
+        assert_eq!(report["verdict"], "task");
+        let noise = report["observations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["selected"] == serde_json::json!(["noise"]))
+            .unwrap();
+        assert_eq!(noise["status"], "pass");
+        let ledger = RunStore::open_read_only(&ledger).unwrap();
+        for id in noise["passes"].as_array().unwrap() {
+            let receipt = ledger
+                .receipt(id.as_str().unwrap().parse().unwrap())
+                .unwrap();
+            assert_eq!(receipt.state, "failed");
+            assert!(!receipt.full_coverage);
+            assert_eq!(
+                receipt
+                    .attempts
+                    .iter()
+                    .find(|a| a.task == "check")
+                    .unwrap()
+                    .state,
+                "succeeded"
+            );
+            assert_eq!(
+                receipt
+                    .attempts
+                    .iter()
+                    .find(|a| a.task == "sibling")
+                    .unwrap()
+                    .state,
+                "failed"
+            );
+        }
+    }
+
     let minima: std::collections::BTreeSet<std::collections::BTreeSet<_>> =
         report["minimal_observed_failures"]
             .as_array()

@@ -28,6 +28,7 @@ pub struct CompositionExperiment<'a> {
     pub provider: BisectProvider,
     pub budget: u32,
     pub repeats: u8,
+    pub verdict: super::VerdictScope,
     pub compact_ledger: bool,
     pub into: &'a Path,
 }
@@ -41,6 +42,8 @@ pub struct CompositionReport {
     pub configuration: String,
     pub provider: &'static str,
     pub search: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verdict: Option<&'static str>,
     pub changes: Vec<PinChange>,
     pub observations: Vec<CompositionObservation>,
     pub fully_observed: bool,
@@ -147,6 +150,7 @@ impl Project {
             spec.task,
             spec.anchors,
             EvidenceScope::project(),
+            spec.verdict,
             |run| {
                 if run.history == good_key && run.content == good.content.to_string() {
                     Ok(0)
@@ -274,6 +278,9 @@ impl Project {
             "repeats":spec.repeats,"budget":spec.budget,"search":search,"changes":changed,
             "candidates":plan_rows,
         });
+        if spec.verdict == super::VerdictScope::Task {
+            plan["verdict"] = serde_json::Value::String("task".into());
+        }
         if spec.compact_ledger {
             // Old/default ledgers retain byte-identical plan scope on resume.
             plan["discard_conclusive_checkouts"] = serde_json::Value::Bool(true);
@@ -322,7 +329,14 @@ impl Project {
                     .get_mut(&mask)
                     .ok_or_else(|| io::Error::other("unknown retained probe"))?;
                 let id = receipt.id;
-                classify_fresh(&receipt, spec.task, id, evidence.docker, entry);
+                classify_fresh(
+                    &receipt,
+                    spec.task,
+                    id,
+                    evidence.docker,
+                    spec.verdict,
+                    entry,
+                );
                 discard_conclusive_capture(spec.compact_ledger, &into, id, entry)?;
                 Ok(())
             })?;
@@ -408,6 +422,7 @@ impl Project {
                     spec.task,
                     receipt.id,
                     evidence.docker,
+                    spec.verdict,
                     &mut bucket,
                 );
                 discard_conclusive_capture(spec.compact_ledger, &into, receipt.id, &bucket)?;
@@ -455,6 +470,7 @@ impl Project {
             configuration: evidence.config,
             provider: spec.provider.name(),
             search,
+            verdict: (spec.verdict == super::VerdictScope::Task).then_some("task"),
             changes: changed,
             observations: rows.into_values().map(|(row, _)| row).collect(),
             fully_observed,
