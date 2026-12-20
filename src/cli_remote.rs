@@ -603,6 +603,20 @@ enum S3Command {
         #[arg(long)]
         artifact_budget: Option<u64>,
     },
+    /// Recover exact selected release outputs without downloading their source capsule.
+    ReleaseFetchOutputs {
+        id: ObjectId,
+        #[arg(long)]
+        artifact: ObjectId,
+        #[arg(long)]
+        into: PathBuf,
+        /// Recover only this exact output path; repeat for more.
+        #[arg(long = "select")]
+        paths: Vec<ravel::path::RepoPath>,
+        /// Maximum logical bytes across the selected outputs.
+        #[arg(long)]
+        artifact_budget: Option<u64>,
+    },
     /// Upload one verified artifact by its complete content ID, not its Run.
     ArtifactPush {
         id: ObjectId,
@@ -854,6 +868,15 @@ fn s3(cli: &crate::Cli, args: &S3Args) -> io::Result<serde_json::Value> {
             artifact_budget,
         } => {
             json!({"schema":1,"release_archive":remote.fetch_static_release_with_artifact_budget(*id,into,*artifact_budget)?})
+        }
+        S3Command::ReleaseFetchOutputs {
+            id,
+            artifact,
+            into,
+            paths,
+            artifact_budget,
+        } => {
+            json!({"schema":1,"release_outputs":remote.fetch_release_outputs(*id,*artifact,paths,into,*artifact_budget)?})
         }
         S3Command::ArtifactPush {
             id,

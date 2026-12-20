@@ -688,11 +688,11 @@ pub(crate) struct ReleaseWireFile {
 }
 
 #[cfg(feature = "s3")]
-pub(crate) fn release_wire_layout(
+fn read_wire_archive(
     manifest: &str,
     expected: ObjectId,
     artifact_budget: Option<u64>,
-) -> io::Result<BTreeMap<String, ReleaseWireFile>> {
+) -> io::Result<Archive> {
     if manifest.len() as u64 > MAX_MANIFEST {
         return invalid("release wire manifest exceeds its bound");
     }
@@ -706,6 +706,66 @@ pub(crate) fn release_wire_layout(
     if decoded.receipt(manifest.as_bytes()).id != expected.to_string() {
         return invalid("release wire manifest differs from the exact requested ID");
     }
+    Ok(decoded)
+}
+
+#[cfg(feature = "s3")]
+pub(crate) struct ReleaseWireProjection {
+    pub(crate) files: Artifact,
+    pub(crate) proof: OutputProof,
+    pub(crate) bodies: BTreeMap<ObjectId, (String, u64)>,
+    pub(crate) layout: BTreeMap<String, ReleaseWireFile>,
+}
+
+#[cfg(feature = "s3")]
+pub(crate) fn release_wire_projection(
+    manifest: &str,
+    expected: ObjectId,
+    artifact: ObjectId,
+    selected: &[crate::path::RepoPath],
+    budget: Option<u64>,
+) -> io::Result<ReleaseWireProjection> {
+    // Bind the complete canonical metadata to the exact archive ID; only the
+    // selected logical output budget below permits downloading body parts.
+    let decoded = read_wire_archive(manifest, expected, Some(u64::MAX))?;
+    let projection =
+        bank::select_outputs(&decoded, expected.to_string(), artifact, selected, budget)?;
+    let mut bodies = BTreeMap::new();
+    for entry in &projection.files.entries {
+        let body = entry.blob.parse().map_err(io::Error::other)?;
+        let path = if decoded.body_bank {
+            format!("{BODY_BANK}/{body}")
+        } else {
+            format!("artifacts/{artifact}/{}", entry.path)
+        };
+        let _: crate::path::RepoPath = path.parse().map_err(io::Error::other)?;
+        match bodies.entry(body) {
+            std::collections::btree_map::Entry::Vacant(slot) => {
+                slot.insert((path, entry.bytes));
+            }
+            std::collections::btree_map::Entry::Occupied(slot) if slot.get().1 == entry.bytes => {}
+            _ => return invalid("selected release bodies have conflicting lengths"),
+        }
+    }
+    Ok(ReleaseWireProjection {
+        files: projection.files,
+        proof: projection.proof,
+        bodies,
+        layout: wire_layout_for(&decoded)?,
+    })
+}
+
+#[cfg(feature = "s3")]
+pub(crate) fn release_wire_layout(
+    manifest: &str,
+    expected: ObjectId,
+    artifact_budget: Option<u64>,
+) -> io::Result<BTreeMap<String, ReleaseWireFile>> {
+    wire_layout_for(&read_wire_archive(manifest, expected, artifact_budget)?)
+}
+
+#[cfg(feature = "s3")]
+fn wire_layout_for(decoded: &Archive) -> io::Result<BTreeMap<String, ReleaseWireFile>> {
     let mut files = BTreeMap::new();
     files.insert(
         SOURCE.to_owned(),
@@ -713,7 +773,7 @@ pub(crate) fn release_wire_layout(
             bytes: decoded.source_bytes,
             executable: false,
             source_seal: true,
-            digest: decoded.source_digest,
+            digest: decoded.source_digest.clone(),
         },
     );
     if decoded.body_bank {
@@ -730,8 +790,8 @@ pub(crate) fn release_wire_layout(
         }
         return Ok(files);
     }
-    for artifact in decoded.artifacts {
-        for entry in artifact.entries {
+    for artifact in &decoded.artifacts {
+        for entry in &artifact.entries {
             let path = format!("artifacts/{}/{}", artifact.id, entry.path);
             path.parse::<crate::path::RepoPath>()
                 .map_err(io::Error::other)?;
@@ -741,7 +801,7 @@ pub(crate) fn release_wire_layout(
                     bytes: entry.bytes,
                     executable: entry.mode == 2,
                     source_seal: false,
-                    digest: entry.blob,
+                    digest: entry.blob.clone(),
                 },
             );
         }

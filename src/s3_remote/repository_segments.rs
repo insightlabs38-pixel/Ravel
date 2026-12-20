@@ -228,10 +228,14 @@ impl<'a> SegmentReader<'a> {
         bytes: u64,
         owner: SegmentOwner,
     ) -> io::Result<Self> {
-        if bytes == 0
-            || bytes > remote.segmented_blob_budget()
-            || parts.len() as u64 != bytes.div_ceil(PART as u64)
-        {
+        // Release archives have always admitted any individual file within
+        // their already-verified whole transfer bound, independently of
+        // the repository/Artifact profile selected for this remote.
+        let limit = match owner {
+            SegmentOwner::Release => MAX_TOTAL,
+            _ => remote.segmented_blob_budget(),
+        };
+        if bytes == 0 || bytes > limit || parts.len() as u64 != bytes.div_ceil(PART as u64) {
             return Err(invalid("invalid S3 Blob part inventory"));
         }
         Ok(Self {

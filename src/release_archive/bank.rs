@@ -1,5 +1,6 @@
 //! Versioned immutable release bodies addressed independently of paths/modes.
 use super::*;
+#[cfg(test)]
 use crate::artifacts::ArtifactEntry;
 
 pub(super) fn inventory(artifacts: &[Artifact]) -> io::Result<BTreeMap<ObjectId, u64>> {
@@ -89,6 +90,67 @@ pub struct OutputProof {
     pub source_verified: bool,
 }
 
+pub(super) struct Projection {
+    pub(super) files: Artifact,
+    pub(super) proof: OutputProof,
+}
+
+pub(super) fn select_outputs(
+    manifest: &Archive,
+    archive: String,
+    artifact: ObjectId,
+    selections: &[crate::path::RepoPath],
+    budget: Option<u64>,
+) -> io::Result<Projection> {
+    let id = artifact.to_string();
+    let artifact = manifest
+        .artifacts
+        .iter()
+        .find(|value| value.id == id)
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                "release archive does not contain that artifact",
+            )
+        })?;
+    let wanted: BTreeSet<_> = selections.iter().map(|path| path.as_str()).collect();
+    if wanted.len() != selections.len() {
+        return invalid("duplicate release output selection");
+    }
+    let entries: Vec<_> = artifact
+        .entries
+        .iter()
+        .filter(|entry| wanted.is_empty() || wanted.contains(entry.path.as_str()))
+        .cloned()
+        .collect();
+    if entries.is_empty() || (!wanted.is_empty() && entries.len() != wanted.len()) {
+        return invalid("a selected release output is missing");
+    }
+    let logical = entries.iter().try_fold(0u64, |total, entry| {
+        total
+            .checked_add(entry.bytes)
+            .ok_or_else(|| io::Error::other("release projection size overflow"))
+    })?;
+    if logical > budget.unwrap_or(crate::preview::MAX_SITE) {
+        return invalid("selected release output exceeds the caller's byte budget");
+    }
+    let files = Artifact {
+        id: crate::artifacts::identity(&entries)?.to_string(),
+        entries,
+    };
+    crate::artifacts::require_output_modes(&files)?;
+    Ok(Projection {
+        proof: OutputProof {
+            archive,
+            artifact: artifact.id.clone(),
+            files: files.entries.len(),
+            logical_bytes: logical,
+            source_verified: false,
+        },
+        files,
+    })
+}
+
 pub fn export_outputs(
     archive: &Path,
     expected: ObjectId,
@@ -113,45 +175,12 @@ pub fn export_outputs(
     if !manifest.body_bank {
         return invalid("output projection requires a release content-bank archive");
     }
-    let id = artifact.to_string();
-    let artifact = manifest
-        .artifacts
-        .iter()
-        .find(|value| value.id == id)
-        .ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::NotFound,
-                "release archive does not contain that artifact",
-            )
-        })?;
-    let wanted: BTreeSet<_> = selections.iter().map(|path| path.as_str()).collect();
-    if wanted.len() != selections.len() {
-        return invalid("duplicate release output selection");
-    }
-    let chosen: Vec<&ArtifactEntry> = artifact
-        .entries
-        .iter()
-        .filter(|entry| wanted.is_empty() || wanted.contains(entry.path.as_str()))
-        .collect();
-    if chosen.is_empty() || (!wanted.is_empty() && chosen.len() != wanted.len()) {
-        return invalid("a selected release output is missing");
-    }
-    let logical = chosen.iter().try_fold(0u64, |total, entry| {
-        total
-            .checked_add(entry.bytes)
-            .ok_or_else(|| io::Error::other("release projection size overflow"))
-    })?;
-    if logical > budget.unwrap_or(crate::preview::MAX_SITE) {
-        return invalid("selected release output exceeds the caller's byte budget");
-    }
-    if !cfg!(unix) && chosen.iter().any(|entry| entry.mode != 1) {
-        return invalid("release projection cannot apply an executable mode here");
-    }
+    let projection = select_outputs(&manifest, receipt.id, artifact, selections, budget)?;
     let bank = crate::restore::open_parent(cap, BODY_BANK)?;
     crate::bundle::restore_new(
         into,
         |temp| {
-            for entry in &chosen {
+            for entry in &projection.files.entries {
                 let name: crate::path::RepoPath = entry.path.parse().map_err(io::Error::other)?;
                 let path = temp.join(name.as_str());
                 let parent = path
@@ -172,13 +201,7 @@ pub fn export_outputs(
                 file.sync_all()?;
                 crate::io::sync_directory(parent)?;
             }
-            Ok(OutputProof {
-                archive: receipt.id,
-                artifact: artifact.id.clone(),
-                files: chosen.len(),
-                logical_bytes: logical,
-                source_verified: false,
-            })
+            Ok(projection.proof)
         },
         || {},
     )

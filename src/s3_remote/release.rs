@@ -1,12 +1,13 @@
 //! Explicit immutable transfer of a verified static Project release archive.
 use super::{
     project_bank::PartWriter,
-    repository_segments::{SegmentOwner, decode_part_ids},
+    repository_segments::{SegmentOwner, SegmentReader, decode_part_ids},
     *,
 };
 use crate::release_archive::{
-    ReleaseArchiveReceipt, ReleaseWireFile, WIRE_MANIFEST, copy_verified_wire_file, open_wire_file,
-    read_wire_manifest, release_wire_layout, verify_static_generation_archive_with_artifact_budget,
+    OutputProof, ReleaseArchiveReceipt, ReleaseWireFile, WIRE_MANIFEST, copy_verified_wire_file,
+    open_wire_file, read_wire_manifest, release_wire_layout, release_wire_projection,
+    verify_static_generation_archive_with_artifact_budget,
 };
 use cap_std::{ambient_authority, fs::Dir};
 use std::{collections::BTreeSet, io::Write};
@@ -41,9 +42,99 @@ fn wire_budget(files: &BTreeMap<String, ReleaseWireFile>) -> io::Result<()> {
     Ok(())
 }
 
+fn checked_parts(
+    descriptor: &WireRelease,
+    layout: &BTreeMap<String, ReleaseWireFile>,
+) -> io::Result<Vec<Vec<ObjectId>>> {
+    if descriptor.schema != 1 || descriptor.files.len() != layout.len() {
+        return Err(invalid("remote release file membership is invalid"));
+    }
+    layout
+        .iter()
+        .zip(&descriptor.files)
+        .map(|((path, spec), entry)| {
+            if path != &entry.path || entry.parts.len() as u64 != spec.bytes.div_ceil(PART as u64) {
+                return Err(invalid(
+                    "remote release part inventory differs from the verified manifest",
+                ));
+            }
+            decode_part_ids(entry.parts.iter().map(String::as_str))
+        })
+        .collect()
+}
+
 impl S3Remote {
     fn release_archive_key(&self, id: ObjectId) -> io::Result<Key> {
         self.transport.key(&format!("release-archives/v1/{id}"))
+    }
+
+    fn read_release_descriptor(&self, id: ObjectId) -> io::Result<WireRelease> {
+        let remote = self
+            .transport
+            .get(&self.release_archive_key(id)?, MAX_WIRE_DESCRIPTOR)?
+            .ok_or_else(|| missing("remote release archive is unavailable"))?;
+        decode(&remote.bytes)
+    }
+
+    /// Fetch only selected exact release outputs, without retrieving the source
+    /// capsule or registering its Run, release, or any deployment authority.
+    pub fn fetch_release_outputs(
+        &self,
+        id: ObjectId,
+        artifact: ObjectId,
+        selected: &[crate::path::RepoPath],
+        into: &Path,
+        artifact_budget: Option<u64>,
+    ) -> io::Result<OutputProof> {
+        if !cfg!(any(target_os = "linux", target_os = "macos", windows)) {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "release transfer requires native no-replace publication",
+            ));
+        }
+        match fs::symlink_metadata(into) {
+            Ok(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "release output destination is occupied",
+                ));
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        let descriptor = self.read_release_descriptor(id)?;
+        let projection = release_wire_projection(
+            &descriptor.manifest,
+            id,
+            artifact,
+            selected,
+            artifact_budget,
+        )?;
+        let layout = &projection.layout;
+        wire_budget(layout)?;
+        let parts = checked_parts(&descriptor, layout)?;
+        let mut by_path: BTreeMap<_, _> = layout.keys().zip(parts).collect();
+        let parent = into
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let scratch = tempfile::Builder::new()
+            .prefix(".ravel-release-selected-")
+            .tempdir_in(parent)?;
+        let pool = crate::pool::LoosePool::open(scratch.path())?;
+        for (body, (path, bytes)) in projection.bodies {
+            let parts = by_path.remove(&path).ok_or_else(|| {
+                invalid("selected release body is missing from the exact descriptor")
+            })?;
+            if bytes == 0 {
+                pool.put_blob_expected(io::empty(), 0, body)?;
+            } else {
+                let reader = SegmentReader::new(self, parts, bytes, SegmentOwner::Release)?;
+                pool.put_blob_expected(reader, bytes, body)?;
+            }
+        }
+        crate::artifacts::materialize_from_pool(projection.files, &pool, into, || {})?;
+        Ok(projection.proof)
     }
 
     pub fn push_static_release(&self, root: &Path, id: ObjectId) -> io::Result<ReleaseTransfer> {
@@ -133,31 +224,10 @@ impl S3Remote {
                 "release transfer requires native no-replace publication",
             ));
         }
-        let remote = self
-            .transport
-            .get(&self.release_archive_key(id)?, MAX_WIRE_DESCRIPTOR)?
-            .ok_or_else(|| missing("remote release archive is unavailable"))?;
-        let descriptor: WireRelease = decode(&remote.bytes)?;
+        let descriptor = self.read_release_descriptor(id)?;
         let layout = release_wire_layout(&descriptor.manifest, id, artifact_budget)?;
         wire_budget(&layout)?;
-        if descriptor.schema != 1 || descriptor.files.len() != layout.len() {
-            return Err(invalid("remote release file membership is invalid"));
-        }
-        // Validate the full inventory before any part is requested.
-        let parts = layout
-            .iter()
-            .zip(&descriptor.files)
-            .map(|((path, spec), entry)| {
-                if path != &entry.path
-                    || entry.parts.len() as u64 != spec.bytes.div_ceil(PART as u64)
-                {
-                    return Err(invalid(
-                        "remote release part inventory differs from the verified manifest",
-                    ));
-                }
-                decode_part_ids(entry.parts.iter().map(String::as_str))
-            })
-            .collect::<io::Result<Vec<_>>>()?;
+        let parts = checked_parts(&descriptor, &layout)?;
         crate::bundle::restore_new(
             into,
             |private| {

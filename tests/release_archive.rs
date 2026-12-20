@@ -274,14 +274,21 @@ fn archive_fixture(use_s3: bool, wide: bool, body_bank: bool) {
                 .unwrap();
             assert!(uploaded.archive.body_bank);
             assert!(uploaded.uploaded_bytes < uploaded.archive.source_bytes + plain_bytes);
-            remote
+            (remote, endpoint, bucket, prefix)
         });
         fs::remove_dir_all(&root).unwrap();
         for (_, path, _) in &sources {
             fs::remove_dir_all(path).unwrap();
         }
         #[cfg(feature = "s3")]
-        let archive = if let Some(remote) = transport {
+        let archive = if let Some((remote, endpoint, bucket, prefix)) = transport {
+            use std::io::Read;
+            let mut source_part = Vec::new();
+            fs::File::open(archive.join("source.rvp"))
+                .unwrap()
+                .take(8 << 20)
+                .read_to_end(&mut source_part)
+                .unwrap();
             let expected_bytes = fs::read(archive.join("REPRODUCTION.json")).unwrap();
             fs::remove_dir_all(&archive).unwrap();
             let restored = remote
@@ -293,6 +300,70 @@ fn archive_fixture(use_s3: bool, wide: bool, body_bank: bool) {
                 fs::read(archive.join("REPRODUCTION.json")).unwrap(),
                 expected_bytes
             );
+            // The receiver no longer has the original Project or current Run.
+            // Make the remote source part fail its ordinary content check.
+            overwrite_fixture_part(&endpoint, &bucket, &prefix, &source_part);
+            let refusals = d.path().join("bad-remote");
+            assert!(
+                remote
+                    .fetch_static_release_with_artifact_budget(expected, &refusals, budget)
+                    .is_err()
+            );
+            assert!(!refusals.exists());
+            let manifest: serde_json::Value = serde_json::from_slice(&expected_bytes).unwrap();
+            let artifact: ObjectId = manifest["artifacts"][0]["id"]
+                .as_str()
+                .unwrap()
+                .parse()
+                .unwrap();
+            let selection = "same.bin".parse().unwrap();
+            let short = remote
+                .fetch_release_outputs(
+                    expected,
+                    artifact,
+                    std::slice::from_ref(&selection),
+                    &refusals,
+                    Some(payload_size as u64 - 1),
+                )
+                .unwrap_err();
+            assert!(short.to_string().contains("byte budget"));
+            assert!(!refusals.exists());
+            let selected = d.path().join("remote-output-only");
+            let request = call(d.path())
+                .args([
+                    "remote",
+                    "s3",
+                    "--endpoint",
+                    &endpoint,
+                    "--bucket",
+                    &bucket,
+                    "--prefix",
+                    &prefix,
+                    "release-fetch-outputs",
+                    &expected.to_string(),
+                    "--artifact",
+                    &artifact.to_string(),
+                    "--select",
+                    "same.bin",
+                    "--into",
+                ])
+                .arg(&selected)
+                .output()
+                .unwrap();
+            assert!(
+                request.status.success(),
+                "{}",
+                String::from_utf8_lossy(&request.stderr)
+            );
+            let proof: serde_json::Value = serde_json::from_slice(&request.stdout).unwrap();
+            assert_eq!(proof["release_outputs"]["source_verified"], false);
+            assert_eq!(proof["release_outputs"]["logical_bytes"], payload_size);
+            assert_eq!(
+                fs::read(selected.join("same.bin")).unwrap(),
+                *payload.as_ref().unwrap()
+            );
+            assert!(!selected.join("source.rvp").exists());
+            assert!(!selected.join(".ravel-project").exists());
             archive
         } else {
             archive
@@ -584,6 +655,48 @@ fn archive_fixture(use_s3: bool, wide: bool, body_bank: bool) {
         );
         assert!(!damaged.exists());
         assert!(remote.fetch_static_release(id, &downloaded).is_err());
+        let selected = d.path().join("remote-selected-flat");
+        let artifact = copied
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        let proof = remote
+            .fetch_release_outputs(
+                id,
+                artifact,
+                &["first.bin".parse().unwrap(), "same.bin".parse().unwrap()],
+                &selected,
+                Some(2 * output_bytes as u64),
+            )
+            .unwrap();
+        assert_eq!(proof.files, 2);
+        assert!(!proof.source_verified);
+        for name in ["first.bin", "same.bin"] {
+            assert_eq!(
+                fs::read(selected.join(name)).unwrap(),
+                payload.as_ref().unwrap()[LARGE_BYTES - output_bytes..]
+            );
+        }
+        assert_eq!(
+            fs::metadata(selected.join("first.bin"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o111,
+            0
+        );
+        assert_ne!(
+            fs::metadata(selected.join("same.bin"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o111,
+            0
+        );
+        assert!(!selected.join("source.rvp").exists());
 
         fs::rename(&held, &archive).unwrap();
     }

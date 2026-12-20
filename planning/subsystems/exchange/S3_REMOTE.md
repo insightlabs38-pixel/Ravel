@@ -490,6 +490,20 @@ S3 operation budget. A 33,555,012-byte logical release passed recovery and
 tamper refusal against the isolated stock ZeroS3 fixture with the sender
 removed. Default readers and a budget one byte short refused it.
 
+### Recover release outputs without the source capsule
+
+Run `remote s3 … release-fetch-outputs ARCHIVE_ID --artifact ARTIFACT_ID
+--select FILE --into NEW_DIR` to recover only named output paths. Repeat
+`--select`, or omit it to recover that artifact's complete output tree.
+The exact archive ID anchors the whole canonical descriptor. The receiver
+admits only the selected logical bytes under its independent budget
+(`--artifact-budget BYTES`, 32 MiB by default), then reads only the
+required immutable bodies. This works with flat and content-bank releases;
+matching selected paths with different modes still share one transferred
+body. No source is downloaded or validated, and the receipt explicitly
+reports `source_verified: false`. No Runtime, refs or release authority
+are imported.
+
 ### Explicit wide-Blob prefixes
 
 `remote s3 ... init --wide-blobs` reserves a new prefix with a newer reader
