@@ -322,6 +322,31 @@ impl Repository {
         Self::open_validated_root(root, &metadata, pool_id, pool, shared.as_ref())
     }
 
+    /// Reuse the caller's exact exclusive pool lease when auditing enrolled
+    /// roots. A normal opener always acquires its own shared lease instead.
+    pub(crate) fn open_for_guarded_audit(root: &Path, pool: &SharedPool) -> io::Result<Self> {
+        if !pool.is_maintenance_owner() {
+            return invalid("guarded audit needs an exclusive pool lease");
+        }
+        let root = fs::canonicalize(root)?;
+        let metadata = root.join(".ravel");
+        if !fs::symlink_metadata(&metadata)?.is_dir()
+            || read_small(&metadata.join("READY"))? != READY
+        {
+            return invalid("guarded audit requires a ready enrolled repository");
+        }
+        let (bound, _) = SharedPool::observed_binding(&metadata)?.ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "guarded member is not bound to its pool",
+            )
+        })?;
+        if bound.id != pool.id() || bound.path != pool.root() {
+            return invalid("guarded member binding refers to another pool");
+        }
+        Self::open_validated_root(root, &metadata, pool.id(), pool.objects()?, Some(pool))
+    }
+
     fn open_validated_root(
         root: PathBuf,
         metadata: &Path,

@@ -270,7 +270,40 @@ impl SharedPool {
             lease,
         })
     }
+    /// Deep physical inventory under an exclusive compatible version fence.
+    /// The lease and root reservations are never handed to the caller.
+    pub fn audit_guarded(
+        path: &Path,
+        expected_pool: Uuid,
+        expected_roots: ObjectId,
+        limit: usize,
+    ) -> io::Result<PoolAudit> {
+        let lease = maintenance::exclusive(path, expected_pool)?;
+        let pool = Self::open_with_lease(path, Some(lease))?;
+        if pool.id != expected_pool || !pool.is_maintenance_owner() {
+            return Err(invalid(
+                "guarded shared pool changed during inventory opening",
+            ));
+        }
+        if limit == 0 {
+            pool.audit_frozen_roots_at(true, expected_roots)
+        } else {
+            pool.audit_frozen_largest_unseen_at(limit, Some(expected_roots))
+        }
+    }
+
+    pub(crate) fn is_maintenance_owner(&self) -> bool {
+        self.lease.as_ref().is_some_and(|lease| lease.exclusive())
+    }
+
     pub fn open(path: &Path) -> io::Result<Self> {
+        Self::open_with_lease(path, None)
+    }
+
+    fn open_with_lease(
+        path: &Path,
+        held: Option<std::sync::Arc<maintenance::SharedLease>>,
+    ) -> io::Result<Self> {
         let root = fs::canonicalize(path)?;
         let ready = root.join("READY");
         if !fs::symlink_metadata(&ready)?.is_file() {
@@ -284,10 +317,13 @@ impl SharedPool {
         {
             return Err(invalid("not a ready Ravel shared pool"));
         }
-        let lease = if ready == READY_GUARDED {
-            Some(maintenance::shared(&root)?)
-        } else {
-            None
+        let lease = match (held, ready == READY_GUARDED) {
+            (Some(lease), true) if lease.exclusive() && lease.covers(&root)? => Some(lease),
+            (Some(_), _) => {
+                return Err(invalid("maintenance lease does not match the guarded pool"));
+            }
+            (None, true) => Some(maintenance::shared(&root)?),
+            (None, false) => None,
         };
         let id = read_pool_id(&root)?;
         LoosePool::open_existing_with_lease(&root, lease.clone())?;
@@ -795,7 +831,11 @@ impl SharedPool {
         // Resolve and open physical peers before reserving any writer.
         let mut reservations = Vec::with_capacity(members.len());
         for member in &members {
-            let repo = Repository::open(&member.root)?;
+            let repo = if self.is_maintenance_owner() {
+                Repository::open_for_guarded_audit(&member.root, self)?
+            } else {
+                Repository::open(&member.root)?
+            };
             self.verify_observed_member(&repo, member, physical)?;
             let member_db = database(&repo.info().root.join(".ravel"), false)?;
             member_db.busy_timeout(Duration::ZERO).map_err(sql_error)?;

@@ -160,3 +160,148 @@ fn guarded_checkpoint_recovers_offline_with_its_lease_and_exact_roots() {
     drop(reopened);
     SharedPool::check_maintenance_idle(&replacement, id).unwrap();
 }
+
+#[test]
+fn fenced_inventory_requires_exact_roots_and_retains_unseen_bytes() {
+    let temp = tempfile::tempdir().unwrap();
+    let at = temp.path();
+    let pool_path = at.join("guarded");
+    let work = at.join("work");
+    fs::create_dir(&work).unwrap();
+    let pool = SharedPool::initialize_guarded(&pool_path).unwrap();
+    let id = pool.id();
+    let repo = Repository::initialize_shared(&work, &pool).unwrap();
+    fs::write(
+        work.join("tracked"),
+        b"retained only by exact branch history",
+    )
+    .unwrap();
+    repo.stage_files(vec!["tracked".parse().unwrap()]).unwrap();
+    let who = Identity {
+        name: b"A".to_vec(),
+        email: b"a@example.test".to_vec(),
+        seconds: 1,
+        offset_minutes: 0,
+    };
+    let main = "main".parse().unwrap();
+    let tip = repo
+        .commit_staged(&main, who.clone(), b"retained".to_vec())
+        .unwrap();
+    let bytes: &[u8] = b"not in any reference or staged root";
+    let old = repo.pool().put_blob(bytes, bytes.len() as u64).unwrap();
+    let summary = pool.audit_frozen_roots(true).unwrap();
+    let exact = summary
+        .frozen_root_capture
+        .unwrap()
+        .root_set
+        .parse()
+        .unwrap();
+    let busy = SharedPool::audit_guarded(&pool_path, id, exact, 8).unwrap_err();
+    assert_eq!(busy.kind(), io::ErrorKind::WouldBlock);
+    drop(repo);
+    drop(pool);
+    assert!(SharedPool::audit_guarded(&pool_path, id, exact, 65).is_err());
+    let stale = SharedPool::audit_guarded(&pool_path, id, ravel::object::blob_id(b"unrelated"), 8)
+        .unwrap_err();
+    assert_eq!(stale.kind(), io::ErrorKind::WouldBlock);
+    let inventory = SharedPool::audit_guarded(&pool_path, id, exact, 8).unwrap();
+    let candidates = inventory.largest_unseen_loose_files.unwrap();
+    assert_eq!(candidates.len(), 1);
+    assert_eq!(candidates[0].object, old.to_string());
+    SharedPool::check_maintenance_idle(&pool_path, id).unwrap();
+    let reopened = Repository::open(&work).unwrap();
+    assert_eq!(
+        reopened.inspect_revision(&Revision::Current).unwrap().id,
+        tip
+    );
+    reopened.pool().verify_blob(old).unwrap();
+    fs::write(work.join("tracked"), b"new root").unwrap();
+    reopened
+        .stage_files(vec!["tracked".parse().unwrap()])
+        .unwrap();
+    reopened
+        .commit_staged(&main, who, b"change roots".to_vec())
+        .unwrap();
+    drop(reopened);
+    assert_eq!(
+        SharedPool::audit_guarded(&pool_path, id, exact, 0)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::WouldBlock
+    );
+}
+
+#[test]
+fn fenced_multi_member_capture_excludes_only_unpublished_unpinned_content() {
+    use ravel::project::{ComponentSpec, Project};
+    use std::collections::BTreeMap;
+    let tmp = tempfile::tempdir().unwrap();
+    let at = tmp.path();
+    let path = at.join("bank");
+    let pool = SharedPool::initialize_guarded(&path).unwrap();
+    let id = pool.id();
+    let p = at.join("project");
+    fs::create_dir(&p).unwrap();
+    let project = Project::initialize(&p, "guarded-project").unwrap();
+    let branch = "main".parse().unwrap();
+    let author = Identity {
+        name: b"A".to_vec(),
+        email: b"a@example.test".to_vec(),
+        seconds: 1,
+        offset_minutes: 0,
+    };
+    let mut repos = Vec::new();
+    for name in ["app", "library", "support"] {
+        let root = at.join(name);
+        fs::create_dir(&root).unwrap();
+        let repo = Repository::initialize_shared(&root, &pool).unwrap();
+        fs::write(root.join("shared"), b"identical input payload").unwrap();
+        fs::write(root.join("local"), name).unwrap();
+        repo.stage_files(vec!["shared".parse().unwrap(), "local".parse().unwrap()])
+            .unwrap();
+        repo.commit_staged(&branch, author.clone(), name.as_bytes().to_vec())
+            .unwrap();
+        project
+            .add_component(
+                &repo,
+                ComponentSpec {
+                    name: name.into(),
+                    mount: name.into(),
+                    role: "source".into(),
+                    requires: vec![],
+                },
+            )
+            .unwrap();
+        repos.push(repo);
+    }
+    let prepared = project
+        .prepare_snapshot(&branch, None, &BTreeMap::new())
+        .unwrap();
+    let head = project.resume_snapshot(prepared.operation).unwrap().id;
+    fs::write(
+        repos[1].info().root.join("staged"),
+        b"kept from stage, not Commit",
+    )
+    .unwrap();
+    repos[1]
+        .stage_files(vec!["staged".parse().unwrap()])
+        .unwrap();
+    let staged = ravel::object::blob_id(b"kept from stage, not Commit");
+    let bytes: &[u8] = b"never published into a root";
+    let orphan = repos[2].pool().put_blob(bytes, bytes.len() as u64).unwrap();
+    let frozen = pool.audit_frozen_roots(true).unwrap();
+    let f = frozen.frozen_root_capture.unwrap();
+    let root_set = f.root_set.parse().unwrap();
+    drop(repos);
+    drop(pool);
+    let inventory = SharedPool::audit_guarded(&path, id, root_set, 16).unwrap();
+    assert_eq!(inventory.observed, 3);
+    assert_eq!(inventory.frozen_root_capture.unwrap().root_set, f.root_set);
+    let unseen = inventory.largest_unseen_loose_files.unwrap();
+    assert_eq!(unseen.len(), 1);
+    assert_eq!(unseen[0].object, orphan.to_string());
+    assert_eq!(project.snapshot_ref(&branch).unwrap(), Some(head));
+    let reopened = Repository::open(&at.join("library")).unwrap();
+    reopened.pool().verify_blob(staged).unwrap();
+    reopened.pool().verify_blob(orphan).unwrap();
+}

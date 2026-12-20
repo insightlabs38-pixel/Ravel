@@ -21,6 +21,17 @@ pub(super) enum PoolCommand {
         #[arg(long)]
         expect: uuid::Uuid,
     },
+    /// Deep guarded inventory of exact roots and loose storage; deletes nothing.
+    MaintenancePlan {
+        path: PathBuf,
+        #[arg(long)]
+        expect_pool: uuid::Uuid,
+        #[arg(long)]
+        expect_root_set: ravel::object::ObjectId,
+        /// Optional maximum number of loose unseen objects to describe.
+        #[arg(long, default_value_t = 0)]
+        top_unseen: usize,
+    },
     /// List repository enrollments without changing any objects or refs.
     Status { path: PathBuf },
     /// Rebind the selected repository to its same relocated shared pool; never removes storage.
@@ -109,6 +120,39 @@ pub(super) enum PoolCommand {
     },
 }
 pub(super) fn run(cli: &crate::Cli, command: &PoolCommand) -> io::Result<()> {
+    if let PoolCommand::MaintenancePlan {
+        path,
+        expect_pool,
+        expect_root_set,
+        top_unseen,
+    } = command
+    {
+        let plan = SharedPool::audit_guarded(path, *expect_pool, *expect_root_set, *top_unseen)?;
+        let mut out = io::stdout().lock();
+        return if cli.json {
+            writeln!(
+                out,
+                "{}",
+                json!({"schema":1,"maintenance_inventory":plan,"lease_retained":false})
+            )
+        } else {
+            writeln!(
+                out,
+                "Guarded inventory verified {} registered repositories and observed {} retained objects.",
+                plan.registered, plan.retained_objects_observed
+            )?;
+            if let Some(bytes) = plan.loose_file_bytes_unseen_in_observed_roots {
+                writeln!(
+                    out,
+                    "Loose bytes outside the exact retained roots: {bytes}."
+                )?;
+            }
+            writeln!(
+                out,
+                "No files removed; the exclusive lease has been released."
+            )
+        };
+    }
     if let PoolCommand::MaintenanceCheck { path, expect } = command {
         SharedPool::check_maintenance_idle(path, *expect)?;
         let mut out = io::stdout().lock();
@@ -418,7 +462,8 @@ pub(super) fn run(cli: &crate::Cli, command: &PoolCommand) -> io::Result<()> {
         | PoolCommand::CheckRecovery { .. }
         | PoolCommand::RecoverCheckpoint { .. }
         | PoolCommand::LooseStaging { .. }
-        | PoolCommand::MaintenanceCheck { .. } => unreachable!(),
+        | PoolCommand::MaintenanceCheck { .. }
+        | PoolCommand::MaintenancePlan { .. } => unreachable!(),
     };
     let members = pool.members()?;
     let mut out = io::stdout().lock();

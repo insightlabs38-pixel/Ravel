@@ -15,8 +15,12 @@ const LEASE: &str = "maintenance-v1.lock";
 pub(crate) struct SharedLease {
     file: File,
     root: same_file::Handle,
+    exclusive: bool,
 }
 impl SharedLease {
+    pub(super) fn exclusive(&self) -> bool {
+        self.exclusive
+    }
     pub(crate) fn covers(&self, root: &Path) -> io::Result<bool> {
         Ok(self.root == same_file::Handle::from_path(root)?)
     }
@@ -71,6 +75,7 @@ pub(super) fn shared(root: &Path) -> io::Result<Arc<SharedLease>> {
     let lease = SharedLease {
         file,
         root: physical_root,
+        exclusive: false,
     };
     if !lease.covers(root)? {
         return Err(invalid("guarded pool moved during lease acquisition"));
@@ -109,6 +114,10 @@ fn identity(root: &Path, expected: Uuid) -> io::Result<()> {
 }
 
 pub(super) fn check(root: &Path, expected: Uuid) -> io::Result<()> {
+    exclusive(root, expected).map(|_| ())
+}
+
+pub(super) fn exclusive(root: &Path, expected: Uuid) -> io::Result<Arc<SharedLease>> {
     let root = std::fs::canonicalize(root)?;
     identity(&root, expected)?;
     let physical_root = same_file::Handle::from_path(&root)?;
@@ -117,6 +126,7 @@ pub(super) fn check(root: &Path, expected: Uuid) -> io::Result<()> {
     let guard = SharedLease {
         file,
         root: physical_root,
+        exclusive: true,
     };
     identity(&root, expected)?;
     let db = crate::repository::database_read_only(&root)?;
@@ -131,5 +141,49 @@ pub(super) fn check(root: &Path, expected: Uuid) -> io::Result<()> {
     if version != 4 || uid != expected.to_string() || !guard.covers(&root)? {
         return Err(invalid("guarded shared pool registry and marker disagree"));
     }
-    Ok(())
+    Ok(Arc::new(guard))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{repository::Repository, shared_pool::SharedPool};
+    use std::fs;
+
+    #[test]
+    fn exclusive_guard_blocks_an_ordinary_open_and_scopes_the_internal_view() {
+        let temp = tempfile::tempdir().unwrap();
+        let at = temp.path();
+        let shared = at.join("guarded");
+        let other = at.join("other");
+        let member = at.join("member");
+        let stranger = at.join("stranger");
+        fs::create_dir(&member).unwrap();
+        fs::create_dir(&stranger).unwrap();
+        let pool = SharedPool::initialize_guarded(&shared).unwrap();
+        let ignored = SharedPool::initialize_guarded(&other).unwrap();
+        let expected = pool.id();
+        let native = Repository::initialize_shared(&member, &pool)
+            .unwrap()
+            .info()
+            .id;
+        drop(Repository::initialize_shared(&stranger, &ignored).unwrap());
+        drop(pool);
+        let lease = exclusive(&shared, expected).unwrap();
+        let held = SharedPool::open_with_lease(&shared, Some(lease.clone())).unwrap();
+        assert!(
+            Repository::open(&member)
+                .err()
+                .is_some_and(|error| error.kind() == io::ErrorKind::WouldBlock)
+        );
+        let internal = Repository::open_for_guarded_audit(&member, &held).unwrap();
+        assert_eq!(internal.info().id, native);
+        assert!(Repository::open_for_guarded_audit(&stranger, &held).is_err());
+        drop(lease);
+        drop(held);
+        assert!(SharedPool::check_maintenance_idle(&shared, expected).is_err());
+        drop(internal);
+        SharedPool::check_maintenance_idle(&shared, expected).unwrap();
+        assert_eq!(Repository::open(&member).unwrap().info().id, native);
+    }
 }
