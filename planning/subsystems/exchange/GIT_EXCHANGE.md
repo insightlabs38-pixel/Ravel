@@ -1313,3 +1313,17 @@ matched across layouts, and the compact receiver independently reopened
 and verified deeply. This is one wide, small-object workload rather
 than a general compression or timing claim. Reproduce the compact path
 with `scripts/git-wide-compact-inbound-bridge-holdout.sh`.
+
+### Offline updates from shallow and partial Git sources
+
+`git bridge-fetch --missing-from PATH` accepts repeatable, explicit local
+object donors. Donors only fill missing objects; the selected ref comes
+from the primary repository. No promisor is contacted and no donor refs,
+source configuration, or shallow markers are changed. A ref is published
+only after its full history and the previous bridge boundary verify.
+
+A depth-one, blob-filtered ripgrep clone with its promisor unavailable
+recovered 14,201 of 14,262 objects from a local donor and preserved 982
+signed commit envelopes. The packed Git round trip passed strict fsck.
+[Receipt](../../research/exchange/GIT_OFFLINE_BRIDGE_RIPGREP.json) and
+[reproducer](../../../scripts/git-offline-bridge-holdout.sh).

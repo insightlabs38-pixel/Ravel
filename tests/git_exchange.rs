@@ -3817,6 +3817,89 @@ fn shallow_partial_git_recovers_exact_parents_and_blobs_from_offline_stores() {
         assert_eq!(git(&returned, &["show", "HEAD:new"]), "shallow tip content");
         git(&returned, &["fsck", "--strict"]);
 
+        let bridged = home.join("bridged");
+        fs::create_dir(&bridged).unwrap();
+        let repo = Repository::initialize(&bridged).unwrap();
+        let incoming = "incoming".parse().unwrap();
+        let bridge = |expected_git: &str, extra: &[&str]| {
+            Command::new(env!("CARGO_BIN_EXE_ravel"))
+                .arg("--json")
+                .arg("--at")
+                .arg(&bridged)
+                .args(["git", "bridge-fetch"])
+                .arg(&source)
+                .args([
+                    "--branch",
+                    "main",
+                    "--into",
+                    "incoming",
+                    "--expect-git",
+                    expected_git,
+                ])
+                .args(extra)
+                .output()
+                .unwrap()
+        };
+        assert!(!bridge(&tip, &[]).status.success());
+        for donor in [&tip_donor, &parent_donor] {
+            let denied = bridge(&tip, &["--missing-from", donor.to_str().unwrap()]);
+            assert!(!denied.status.success());
+            assert!(String::from_utf8_lossy(&denied.stderr).contains("no promisor remote"));
+            assert_eq!(repo.read_branch(&incoming).unwrap(), None);
+        }
+        let approved = [
+            "--missing-from",
+            tip_donor.to_str().unwrap(),
+            "--missing-from",
+            parent_donor.to_str().unwrap(),
+        ];
+        let first = bridge(&tip, &approved);
+        assert!(first.status.success(), "{first:?}");
+        let first: serde_json::Value = serde_json::from_slice(&first.stdout).unwrap();
+        assert!(
+            first["bridge"]["locally_recovered_objects"]
+                .as_u64()
+                .unwrap()
+                >= 2
+        );
+        let previous = repo.read_branch(&incoming).unwrap().unwrap();
+        assert_eq!(cli(&native, &["show", "@"])["id"], previous.to_string());
+        repo.verify_commit_closure(previous).unwrap();
+
+        // An exact metadata-only successor can be created without fetching
+        // the deliberately absent checkout bodies. It still needs the
+        // approved local donor for a full verified bridge.
+        let tree = git(&source, &["rev-parse", "HEAD^{tree}"]);
+        let next = git(
+            &source,
+            &["commit-tree", &tree, "-p", &tip, "-m", "offline successor"],
+        );
+        git(&source, &["update-ref", "refs/heads/main", &next, &tip]);
+        let prior = previous.to_string();
+        let advanced = bridge(
+            &next,
+            &[
+                "--expect-local",
+                &prior,
+                "--reuse-boundary",
+                "--missing-from",
+                tip_donor.to_str().unwrap(),
+                "--missing-from",
+                parent_donor.to_str().unwrap(),
+            ],
+        );
+        assert!(advanced.status.success(), "{advanced:?}");
+        let next_value: serde_json::Value = serde_json::from_slice(&advanced.stdout).unwrap();
+        assert_eq!(next_value["bridge"]["git_tip"], next);
+        assert_eq!(next_value["bridge"]["reused_boundary"]["git_commit"], tip);
+        repo.verify(true).unwrap();
+        assert_eq!(fs::read(source.join(".git/config")).unwrap(), before_config);
+        assert_eq!(
+            fs::read(source.join(".git/shallow")).unwrap(),
+            before_boundary
+        );
+        git(&source, &["update-ref", "refs/heads/main", &tip, &next]);
+
         // Now remove the only advertised local branch and recover two
         // explicit rooted histories together from those same offline stores.
         let ref_set = home.join("approved.json");

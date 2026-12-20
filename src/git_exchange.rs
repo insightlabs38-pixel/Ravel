@@ -1268,28 +1268,36 @@ struct ImportReader<'a, 'pool> {
     preserved_device_names: usize,
 }
 
+fn offline_object_source<'a>(
+    primary: &'a gix::Repository,
+    partial: Option<PartialBodies<'a>>,
+    id: GitId,
+) -> io::Result<(&'a gix::Repository, gix::odb::find::Header, bool)> {
+    let Some(partial) = partial else {
+        return Ok((primary, primary.find_header(id).map_err(git_err)?, false));
+    };
+    if let Some(header) = primary.try_find_header(id).map_err(git_err)? {
+        return Ok((primary, header, false));
+    }
+    for donor in partial.donors {
+        if let Some(header) = donor.try_find_header(id).map_err(git_err)? {
+            return Ok((donor, header, true));
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::NotFound,
+        format!(
+            "Git object {id} is absent from the selected local object stores; no promisor remote was queried"
+        ),
+    ))
+}
+
 impl<'a> ImportReader<'a, '_> {
     fn object_source(
         &self,
         id: GitId,
     ) -> io::Result<(&'a gix::Repository, gix::odb::find::Header, bool)> {
-        let Some(partial) = self.partial_bodies else {
-            return Ok((self.git, self.git.find_header(id).map_err(git_err)?, false));
-        };
-        if let Some(header) = self.git.try_find_header(id).map_err(git_err)? {
-            return Ok((self.git, header, false));
-        }
-        for donor in partial.donors {
-            if let Some(header) = donor.try_find_header(id).map_err(git_err)? {
-                return Ok((donor, header, true));
-            }
-        }
-        Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            format!(
-                "Git object {id} is absent from the selected local object stores; no promisor remote was queried"
-            ),
-        ))
+        offline_object_source(self.git, self.partial_bodies, id)
     }
 
     fn charge_decoded_input(&mut self, length: u64) -> io::Result<()> {

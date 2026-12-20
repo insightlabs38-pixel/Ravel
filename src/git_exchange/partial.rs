@@ -84,11 +84,6 @@ pub(super) fn import_local_partial_roots(
     donor_paths: &[&Path],
 ) -> io::Result<(GitImport, SourceRefs)> {
     large_stream::supported_platform()?;
-    if donor_paths.len() > 64 {
-        return Err(invalid(
-            "one offline import supports at most 64 explicitly approved local donors",
-        ));
-    }
     let git = open_local_layout(directory, shallow::Layout::Optional, true)?;
     let git_dir = git.git_dir().to_owned();
     let format = git.object_hash();
@@ -110,26 +105,7 @@ pub(super) fn import_local_partial_roots(
         }
         Ok(())
     };
-    let mut locations = HashSet::from([git.git_dir().canonicalize()?]);
-    let cache = (8 << 20).min((64 << 20) / donor_paths.len().max(1));
-    let mut donors = Vec::with_capacity(donor_paths.len());
-    for path in donor_paths {
-        let mut donor = open_local_layout(path, shallow::Layout::Optional, true)?;
-        if donor.object_hash() != git.object_hash() {
-            return Err(invalid(
-                "partial source and local donor use different Git object formats",
-            ));
-        }
-        if !locations.insert(donor.git_dir().canonicalize()?) {
-            return Err(invalid(
-                "partial source and donors must be distinct local repositories",
-            ));
-        }
-        // Donor refs and shallow traversal policy do not select any roots.
-        shallow::optional_boundary_seal(donor.git_dir(), format)?;
-        donor.object_cache_size(cache);
-        donors.push(donor);
-    }
+    let donors = open_donors(&git, donor_paths)?;
     let partial_bodies = Some(PartialBodies { donors: &donors });
     if let PartialRoots::Advertised {
         branch,
@@ -179,4 +155,41 @@ pub(super) fn import_local_partial_roots(
         },
         || {},
     )
+}
+
+/// Donor bodies never supply the advertised ref set or remote behavior.
+pub(super) fn open_donors(
+    primary: &gix::Repository,
+    donor_paths: &[&Path],
+) -> io::Result<Vec<gix::Repository>> {
+    if donor_paths.is_empty() {
+        return Ok(Vec::new());
+    }
+    if donor_paths.len() > 64 {
+        return Err(invalid(
+            "one offline import supports at most 64 explicitly approved local donors",
+        ));
+    }
+    let format = primary.object_hash();
+    let mut locations = HashSet::from([primary.git_dir().canonicalize()?]);
+    let cache = (8 << 20).min((64 << 20) / donor_paths.len().max(1));
+    let mut donors = Vec::with_capacity(donor_paths.len());
+    for path in donor_paths {
+        let mut donor = open_local_layout(path, shallow::Layout::Optional, true)?;
+        if donor.object_hash() != primary.object_hash() {
+            return Err(invalid(
+                "partial source and local donor use different Git object formats",
+            ));
+        }
+        if !locations.insert(donor.git_dir().canonicalize()?) {
+            return Err(invalid(
+                "partial source and donors must be distinct local repositories",
+            ));
+        }
+        // Donor refs and shallow traversal policy do not select any roots.
+        shallow::optional_boundary_seal(donor.git_dir(), format)?;
+        donor.object_cache_size(cache);
+        donors.push(donor);
+    }
+    Ok(donors)
 }

@@ -736,6 +736,9 @@ enum GitCommand {
         /// Put new bounded Blob bodies in packs on an already fenced receiver.
         #[arg(long)]
         packed: bool,
+        /// Approve a local fallback object store for a shallow or partial source.
+        #[arg(long)]
+        missing_from: Vec<PathBuf>,
         /// Read the exact branch from a local Git reftable, without writing Git refs.
         #[arg(long)]
         reftable: bool,
@@ -2621,6 +2624,7 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
             decoded_byte_budget,
             packed,
             object_budget,
+            missing_from,
             reftable,
         } => {
             let repo = repository_at(cli)?;
@@ -2633,6 +2637,10 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
                 preserve_signed: *preserve_signed,
                 preview: *plan,
             };
+            let donors = missing_from
+                .iter()
+                .map(PathBuf::as_path)
+                .collect::<Vec<_>>();
             let result = git_exchange::fetch_bridge_with_options(
                 &repo,
                 &request,
@@ -2643,6 +2651,7 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
                     preserve_gitlinks: *preserve_gitlinks,
                     packed: *packed,
                     object_budget: *object_budget,
+                    donor_paths: &donors,
                     reftable: *reftable,
                 },
             )?;

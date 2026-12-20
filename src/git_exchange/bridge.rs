@@ -15,7 +15,7 @@ pub struct GitBridgeRequest<'a> {
 }
 
 #[derive(Clone, Copy, Default)]
-pub struct GitBridgeFetchOptions {
+pub struct GitBridgeFetchOptions<'a> {
     /// Reuse the exact prior tracking tip; independently verify its retained closure.
     pub reuse_boundary: bool,
     /// Logical bytes of all oversized Blobs in the resulting exact source closure.
@@ -28,6 +28,8 @@ pub struct GitBridgeFetchOptions {
     pub object_budget: Option<usize>,
     /// Stage small incoming Blobs in additive verified packs on a fenced receiver.
     pub packed: bool,
+    /// The only approved local fallback stores for a shallow/partial source.
+    pub donor_paths: &'a [&'a Path],
     /// Require the selected read-only Git reftable profile.
     pub reftable: bool,
 }
@@ -43,6 +45,8 @@ pub struct GitBridgeFetch {
     pub observed_objects: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub packed_batches: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub locally_recovered_objects: Option<usize>,
     pub preserved_signed_commits: usize,
     pub action: &'static str,
     pub published: bool,
@@ -94,7 +98,7 @@ pub fn fetch_bridge_with_boundary(
 pub fn fetch_bridge_with_options(
     repo: &Repository,
     request: &GitBridgeRequest<'_>,
-    options: GitBridgeFetchOptions,
+    options: GitBridgeFetchOptions<'_>,
 ) -> io::Result<GitBridgeFetch> {
     let GitBridgeFetchOptions {
         reuse_boundary,
@@ -103,6 +107,7 @@ pub fn fetch_bridge_with_options(
         preserve_gitlinks,
         object_budget,
         packed,
+        donor_paths,
         reftable: approved_table,
     } = options;
     let defaults = if request.preview {
@@ -147,7 +152,19 @@ pub fn fetch_bridge_with_options(
         let tx = db.transaction().map_err(sql_error)?;
         local_expectation(&tx, request)?
     };
-    let mut source = open_local(request.source)?;
+    let mut source = if donor_paths.is_empty() {
+        open_local(request.source)?
+    } else {
+        open_local_layout(request.source, shallow::Layout::Optional, true)?
+    };
+    let boundary_seal = shallow::optional_boundary_seal(source.git_dir(), source.object_hash())?;
+    if donor_paths.is_empty() && boundary_seal.is_some() {
+        return Err(stale(
+            "Git source became shallow without an approved local donor",
+        ));
+    }
+    let donors = partial::open_donors(&source, donor_paths)?;
+    let partial_bodies = (!donor_paths.is_empty()).then_some(PartialBodies { donors: &donors });
     source.object_cache_size(8 << 20);
     let directory = fs::canonicalize(source.git_dir())?;
     let directory = directory
@@ -175,6 +192,12 @@ pub fn fetch_bridge_with_options(
     };
     let selected = BTreeSet::from([request.upstream.as_str()]);
     let read_selected = || -> io::Result<SourceRefs> {
+        if shallow::optional_boundary_seal(source.git_dir(), source.object_hash())? != boundary_seal
+        {
+            return Err(stale(
+                "the exact Git source boundary changed during bridge verification",
+            ));
+        }
         if let Some(observer) = &table {
             let algorithm = GitAlgorithm::from_hash(source.object_hash())?;
             let found =
@@ -212,13 +235,14 @@ pub fn fetch_bridge_with_options(
                 previous: Some(tip.to_string()),
                 observed_objects: old.objects,
                 packed_batches: packed.then_some(0),
+                locally_recovered_objects: partial_bodies.map(|_| 0),
                 preserved_signed_commits: old.signed_commits,
                 action: "unchanged",
                 published: false,
                 reused_boundary: None,
             });
         }
-        if !extends_git(&source, expected, old_git, graph_budget)? {
+        if !extends_git(&source, partial_bodies, expected, old_git, graph_budget)? {
             return Err(stale(
                 "Git branch diverged or rewound; use another inactive branch to review",
             ));
@@ -240,7 +264,8 @@ pub fn fetch_bridge_with_options(
                 }
                 // Verify the immutable old Git tip itself is still available;
                 // its agreed native closure is checked with the new candidate.
-                read_git_object(&source, git, GitKind::Commit)?;
+                let (store, header, _) = offline_object_source(&source, partial_bodies, git)?;
+                read_git_object_with_header(store, git, GitKind::Commit, header)?;
                 Ok((git, native))
             })
             .transpose()?
@@ -294,7 +319,7 @@ pub fn fetch_bridge_with_options(
         preserved_encoded_commits: 0,
         preserved_merge_tags: 0,
         preserved_device_names: 0,
-        partial_bodies: None,
+        partial_bodies,
         locally_recovered_objects: 0,
     };
     let tip = importer.translate(expected, GitKind::Commit)?;
@@ -308,6 +333,7 @@ pub fn fetch_bridge_with_options(
             ));
         }
     }
+    let locally_recovered_objects = partial_bodies.map(|_| importer.locally_recovered_objects);
     let (map, preserved_signed_commits) = (importer.map, importer.preserved_signed_commits);
     let packed_batches = match pack_ingest {
         Some(ingest) if request.preview => Some(ingest.install(target.pool())?),
@@ -377,6 +403,7 @@ pub fn fetch_bridge_with_options(
         previous: request.expected_local.map(|id| id.to_string()),
         observed_objects: map.len(),
         packed_batches,
+        locally_recovered_objects,
         preserved_signed_commits,
         action,
         published: !request.preview,
@@ -454,6 +481,7 @@ fn verify_bridge_source(
 
 fn extends_git(
     source: &gix::Repository,
+    partial: Option<PartialBodies<'_>>,
     tip: GitId,
     ancestor: GitId,
     object_budget: usize,
@@ -464,7 +492,8 @@ fn extends_git(
         if id == ancestor {
             return Ok(true);
         }
-        let raw = read_git_object(source, id, GitKind::Commit)?;
+        let (store, header, _) = offline_object_source(source, partial, id)?;
+        let raw = read_git_object_with_header(store, id, GitKind::Commit, header)?;
         let commit = raw.try_into_commit().map_err(git_err)?;
         for parent in commit.decode().map_err(git_err)?.parents() {
             if seen.insert(parent) {
