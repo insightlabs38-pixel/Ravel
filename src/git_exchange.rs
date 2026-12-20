@@ -2786,10 +2786,10 @@ mod preflight_tests {
             ),
             (
                 ImportLimits {
-                    objects: 3,
+                    objects: 2,
                     ..NORMAL_IMPORT
                 },
-                "work budget",
+                "dependency queue exceeds budget",
             ),
             (
                 ImportLimits {
@@ -2807,6 +2807,21 @@ mod preflight_tests {
             );
             assert_eq!(fs::read_dir(&scratch).unwrap().count(), 0);
         }
+        // Finalizing an already admitted tree or commit does not charge another object.
+        let exactly_three = check_limited(
+            &git,
+            None,
+            Some(&scratch),
+            ImportLimits {
+                objects: 3,
+                ..NORMAL_IMPORT
+            },
+        )
+        .unwrap();
+        assert_eq!(exactly_three.selection.mapped_objects, 3);
+        assert!(exactly_three.exact_ref_roundtrip);
+        assert_eq!(fs::read_dir(&scratch).unwrap().count(), 0);
+
         let checked = check_roundtrip(&git, None, Some(&scratch)).unwrap();
         assert!(checked.exact_ref_roundtrip);
         assert_eq!(checked.selection.head, "main");
