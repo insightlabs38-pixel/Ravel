@@ -1373,7 +1373,7 @@ pub(crate) fn read_snapshot(c: &Connection, id: ObjectId) -> io::Result<Option<S
     Ok(Some(verify_snapshot_row(c, id, row, &manifest)?))
 }
 
-fn read_intent(c: &Connection, operation: Uuid) -> io::Result<Option<SnapshotIntent>> {
+pub(crate) fn read_intent(c: &Connection, operation: Uuid) -> io::Result<Option<SnapshotIntent>> {
     if version(c)? < 2 {
         return Ok(None);
     }

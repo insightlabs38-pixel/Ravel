@@ -2,8 +2,8 @@
 mod evidence;
 mod release_pins;
 pub use evidence::{
-    SnapshotEvidence, SnapshotGenerationEvidence, SnapshotOutputEvidence, SnapshotRunEvidence,
-    SnapshotServiceEvidence,
+    ChangeSetEvidence, SnapshotEvidence, SnapshotGenerationEvidence, SnapshotOutputEvidence,
+    SnapshotRunEvidence, SnapshotServiceEvidence,
 };
 pub use release_pins::{
     RolloutArtifactMatch, RolloutArtifactPage, RolloutArtifactQuery, RolloutPinMatch,

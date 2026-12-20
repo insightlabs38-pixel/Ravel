@@ -407,12 +407,21 @@ impl Project {
     }
 
     pub(crate) fn connection(&self) -> io::Result<Connection> {
-        let c = database(&self.info.root.join(METADATA), false)?;
-        if !matches!(version(&c)?, 1..=5) {
-            return Err(invalid("unknown Project database version"));
-        }
-        Ok(c)
+        checked_connection(database(&self.info.root.join(METADATA), false)?)
     }
+
+    pub(crate) fn connection_read_only(&self) -> io::Result<Connection> {
+        checked_connection(crate::repository::database_read_only(
+            &self.info.root.join(METADATA),
+        )?)
+    }
+}
+
+fn checked_connection(c: Connection) -> io::Result<Connection> {
+    if !matches!(version(&c)?, 1..=5) {
+        return Err(invalid("unknown Project database version"));
+    }
+    Ok(c)
 }
 
 pub(crate) fn load_current(c: &Connection) -> io::Result<ManifestVersion> {

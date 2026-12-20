@@ -179,7 +179,16 @@ fn preview_fixture(image: Option<String>) {
             &selected,
         )
         .unwrap();
+    let draft = project.change_set_evidence("review", 20, true).unwrap();
+    assert_eq!(draft.phase, ravel::change_sets::SetPhase::Draft);
+    assert!(draft.snapshot.is_none() && draft.operation.is_none());
     let proposal = project.prepare_change_set("review", &main).unwrap();
+    let pending = project.change_set_evidence("review", 20, true).unwrap();
+    assert_eq!(pending.phase, ravel::change_sets::SetPhase::Prepared);
+    assert_eq!(pending.operation, Some(proposal.operation));
+    let pending = pending.snapshot.unwrap();
+    assert_eq!(pending.snapshot, proposal.snapshot.id.to_string());
+    assert!(pending.runs.is_empty() && pending.generations.is_empty());
     let ledger = d.path().join("preview-evidence");
     let command = |budget: &str| {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_ravel"));
@@ -346,6 +355,11 @@ fn preview_fixture(image: Option<String>) {
             ravel::change_sets::SetPhase::Prepared
         );
         assert_eq!(before.sources[0].change_sets[0].members.len(), 2);
+        let exact = project.change_set_evidence("review", 20, true).unwrap();
+        let evidence = exact.snapshot.unwrap();
+        assert_eq!(evidence.runs[0].id, validated.id);
+        assert_eq!(evidence.runs.len(), 1);
+        assert!(evidence.generations.is_empty());
         project
             .attest_snapshot(proposal.operation, validated.id)
             .unwrap();
@@ -357,6 +371,47 @@ fn preview_fixture(image: Option<String>) {
             ravel::change_sets::SetPhase::Published
         );
         assert_eq!(after.runs[0].run, validated.id);
+        let spec = ravel::project_release::ReleaseSpec::parse(
+            "schema=1\nmigration='none'\n[[services]]\nname='site'\ntask='compose'\n",
+        )
+        .unwrap();
+        project.rollout_init("site", 29481).unwrap();
+        let generation = project
+            .rollout_promote(
+                "site",
+                None,
+                &ravel::snapshots::SnapshotSelector::Id(proposal.snapshot.id),
+                validated.id,
+                &spec,
+            )
+            .unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_ravel"))
+            .args(["--json", "--at"])
+            .arg(&root)
+            .args(["project", "change-set", "evidence", "review", "--retained"])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let report = &report["change_set_evidence"];
+        assert_eq!(report["selection"], draft.selection);
+        assert_eq!(report["phase"], "published");
+        assert_eq!(
+            report["snapshot"]["runs"][0]["id"],
+            validated.id.to_string()
+        );
+        assert_eq!(
+            report["snapshot"]["generations"][0]["id"],
+            generation.id.to_string()
+        );
+        assert_eq!(
+            report["snapshot"]["generations"][0]["services"][0]["artifact"],
+            artifact.to_string()
+        );
+        assert_eq!(
+            report["snapshot"]["generations"][0]["recorded_serving"],
+            false
+        );
     }
 }
 fn identity() -> Identity {

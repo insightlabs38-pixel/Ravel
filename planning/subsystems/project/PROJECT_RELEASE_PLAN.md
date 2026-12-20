@@ -49,3 +49,13 @@ a provider, or change a route.
 verifies exact pins from two independent repositories, a changed service,
 its affected unchanged dependent, an unrelated service, and refusal of a failed Run. The same session checks that the
 last healthy deployment survives failure and restart.
+
+## Trace a Change Set to recorded releases
+
+`ravel project change-set evidence NAME --retained` starts with the
+frozen selection, checks every selected and unchanged pin against its
+exact proposal, and reports that candidate's recorded Runs, outputs and
+published rollout generations. A draft has no candidate; a prepared
+candidate can have Runs but cannot inherit release evidence. Separate
+preview ledgers, equal-content Snapshots and later descendants are not
+substitutes. This reads metadata only and does not infer live health.

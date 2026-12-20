@@ -1,12 +1,14 @@
 //! Read-only forward provenance from exact Snapshot inputs into recorded
 //! local Runs and generations. Neither output bytes nor live endpoints are read.
 use crate::{
+    change_sets::SetPhase,
     object::ObjectId,
     project::{METADATA, Project},
     project_release::ReleaseEvidence,
     repository::sql_error,
     run_store::{RunStore, version},
-    snapshots::{SnapshotSelector, resolve_snapshot},
+    snapshot_identity::Snapshot,
+    snapshots::{SnapshotPhase, SnapshotSelector, read_intent, read_snapshot, resolve_snapshot},
 };
 use rusqlite::{Connection, params};
 use serde::Serialize;
@@ -26,6 +28,18 @@ pub struct SnapshotEvidence {
     pub more_runs: bool,
     pub more_generations: bool,
     pub includes_retained_generations: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ChangeSetEvidence {
+    pub project: Uuid,
+    pub change_set: Uuid,
+    pub selection: String,
+    pub base: String,
+    pub phase: SetPhase,
+    pub operation: Option<Uuid>,
+    /// Exact candidate or publication, not a later descendant with similar pins.
+    pub snapshot: Option<SnapshotEvidence>,
 }
 
 #[derive(Debug, Serialize)]
@@ -75,17 +89,115 @@ impl Project {
         limit: usize,
         include_retained: bool,
     ) -> io::Result<SnapshotEvidence> {
-        if !(1..=256).contains(&limit) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "Snapshot evidence needs a 1–256 row limit",
-            ));
-        }
+        check_limit(limit)?;
         let snapshot = {
-            let mut db = self.connection()?;
+            let mut db = self.connection_read_only()?;
             let tx = db.transaction().map_err(sql_error)?;
             resolve_snapshot(&tx, selection)?
         };
+        self.read_snapshot_evidence(&snapshot, limit, include_retained, true)
+    }
+
+    /// Resolve the frozen Change Set and its exact candidate in one Project
+    /// transaction. A matching content digest or descendant is not a substitute.
+    pub fn change_set_evidence(
+        &self,
+        selector: &str,
+        limit: usize,
+        include_retained: bool,
+    ) -> io::Result<ChangeSetEvidence> {
+        check_limit(limit)?;
+        let (set, snapshot) = {
+            let mut db = self.connection_read_only()?;
+            let tx = db.transaction().map_err(sql_error)?;
+            let set = crate::change_sets::read(&tx, self.info().id, selector)?;
+            let snapshot = if let Some(operation) = set.operation {
+                let intent = read_intent(&tx, operation)?.ok_or_else(|| {
+                    invalid("Change Set evidence has no recorded Snapshot intent")
+                })?;
+                let base = read_snapshot(&tx, set.base)?
+                    .ok_or_else(|| invalid("Change Set evidence has no exact base Snapshot"))?;
+                let wanted_phase = match set.phase {
+                    SetPhase::Prepared => SnapshotPhase::Prepared,
+                    SetPhase::Published => SnapshotPhase::Published,
+                    SetPhase::Aborted => SnapshotPhase::Aborted,
+                    SetPhase::Draft => {
+                        return Err(invalid("draft Change Set has a Snapshot intent"));
+                    }
+                };
+                if intent.phase != wanted_phase
+                    || intent.expected != Some(base.id)
+                    || intent.snapshot.parents != [base.id]
+                    || intent.snapshot.manifest != base.manifest
+                    || intent.snapshot.pins.len() != base.pins.len()
+                {
+                    return Err(invalid("Change Set intent does not match its frozen base"));
+                }
+                let mut changed = set.members.iter().peekable();
+                for (old, new) in base.pins.iter().zip(&intent.snapshot.pins) {
+                    if changed.peek().is_some_and(|m| m.component == old.component) {
+                        let member = changed
+                            .next()
+                            .ok_or_else(|| invalid("missing exact Change Set member"))?;
+                        if new.component != old.component
+                            || new.repository != old.repository
+                            || member.repository != old.repository
+                            || member.old_commit != old.commit
+                            || new.commit != member.proposed_commit
+                        {
+                            return Err(invalid("Change Set intent differs from its exact member"));
+                        }
+                    } else if old != new {
+                        return Err(invalid("Change Set intent changed an unselected component"));
+                    }
+                }
+                if changed.next().is_some() {
+                    return Err(invalid("Change Set intent omits a frozen member"));
+                }
+                if let Some(published) = set.published {
+                    if published != intent.snapshot.id
+                        || read_snapshot(&tx, published)?.as_ref() != Some(&intent.snapshot)
+                    {
+                        return Err(invalid(
+                            "Change Set publication differs from its exact intent",
+                        ));
+                    }
+                }
+                Some(intent.snapshot)
+            } else {
+                None
+            };
+            (set, snapshot)
+        };
+        let evidence = snapshot
+            .as_ref()
+            .map(|snapshot| {
+                self.read_snapshot_evidence(
+                    snapshot,
+                    limit,
+                    include_retained,
+                    set.phase == SetPhase::Published,
+                )
+            })
+            .transpose()?;
+        Ok(ChangeSetEvidence {
+            project: self.info().id,
+            change_set: set.id,
+            selection: set.selection.to_string(),
+            base: set.base.to_string(),
+            phase: set.phase,
+            operation: set.operation,
+            snapshot: evidence,
+        })
+    }
+
+    fn read_snapshot_evidence(
+        &self,
+        snapshot: &Snapshot,
+        limit: usize,
+        include_retained: bool,
+        published: bool,
+    ) -> io::Result<SnapshotEvidence> {
         let mut report = SnapshotEvidence {
             project: self.info().id,
             snapshot: snapshot.id.to_string(),
@@ -95,7 +207,7 @@ impl Project {
             generations: Vec::new(),
             more_runs: false,
             more_generations: false,
-            includes_retained_generations: include_retained,
+            includes_retained_generations: include_retained && published,
         };
         let meta = self.info().root.join(METADATA);
         match fs::symlink_metadata(meta.join("runtime")) {
@@ -110,14 +222,18 @@ impl Project {
         let mut db = store.connection()?;
         let tx = db.transaction().map_err(sql_error)?;
         let (runs, more_runs) = inspect_runs(&tx, snapshot.id, &report.content, limit)?;
-        let (generations, more_generations) = inspect_generations(
-            &tx,
-            report.project,
-            &report.snapshot,
-            &report.content,
-            limit,
-            include_retained,
-        )?;
+        let (generations, more_generations) = if published {
+            inspect_generations(
+                &tx,
+                report.project,
+                &report.snapshot,
+                &report.content,
+                limit,
+                include_retained,
+            )?
+        } else {
+            (Vec::new(), false)
+        };
         report.runtime_present = true;
         report.runs = runs;
         report.more_runs = more_runs;
@@ -125,6 +241,16 @@ impl Project {
         report.more_generations = more_generations;
         Ok(report)
     }
+}
+
+fn check_limit(limit: usize) -> io::Result<()> {
+    if !(1..=256).contains(&limit) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Project evidence needs a 1–256 row limit",
+        ));
+    }
+    Ok(())
 }
 
 fn inspect_runs(

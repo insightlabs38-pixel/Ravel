@@ -608,6 +608,15 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
             *patch,
         );
     }
+    if let ProjectCommand::ChangeSet {
+        command: command @ crate::cli_change_set::ChangeSetCommand::Evidence { .. },
+    } = command
+    {
+        let root = Roots::discover_project(&at)?
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no enclosing Ravel Project"))?;
+        let project = Project::open_read_only(&root)?;
+        return crate::cli_change_set::run(cli, &project, command, &mut out);
+    }
     if let ProjectCommand::ChangeSet { command } = command {
         if let Some(result) = crate::cli_change_set::transport(cli, &mut out, command) {
             return result;

@@ -34,6 +34,15 @@ pub(super) enum ChangeSetCommand {
     },
     #[command(flatten)]
     Queue(QueueCommand),
+    /// Trace the exact Change Set candidate into recorded Runs and releases.
+    Evidence {
+        change_set: String,
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+        /// Include retained generations, not just desired or recorded-serving ones.
+        #[arg(long)]
+        retained: bool,
+    },
     /// Validate structure, source pins and object closure; does not run CI.
     Validate {
         change_set: String,
@@ -425,6 +434,46 @@ pub(super) fn run(
                 out,
                 &p.create_change_set(name, description, base, &choices)?,
             )
+        }
+        ChangeSetCommand::Evidence {
+            change_set,
+            limit,
+            retained,
+        } => {
+            let report = p.change_set_evidence(change_set, *limit, *retained)?;
+            if cli.json {
+                return writeln!(out, "{}", json!({"schema":1,"change_set_evidence":report}));
+            }
+            writeln!(
+                out,
+                "Change Set {} ({:?}), exact selection {}.",
+                report.change_set, report.phase, report.selection
+            )?;
+            if let Some(snapshot) = report.snapshot {
+                writeln!(
+                    out,
+                    "Snapshot {}: {} Runs, {} recorded generations.",
+                    snapshot.snapshot,
+                    snapshot.runs.len(),
+                    snapshot.generations.len()
+                )?;
+                for run in snapshot.runs {
+                    writeln!(out, "  Run {}: {}", run.id, run.state)?;
+                }
+                for generation in snapshot.generations {
+                    writeln!(
+                        out,
+                        "  {} generation {} from Run {}",
+                        generation.rollout, generation.id, generation.run
+                    )?;
+                }
+                if snapshot.more_runs || snapshot.more_generations {
+                    writeln!(out, "  Additional recorded evidence exists.")?;
+                }
+            } else {
+                writeln!(out, "No prepared Snapshot.")?;
+            }
+            Ok(())
         }
         ChangeSetCommand::Show { change_set } => show(cli, out, &p.change_set(change_set)?),
         ChangeSetCommand::Validate { change_set } => {
