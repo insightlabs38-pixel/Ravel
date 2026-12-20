@@ -12,6 +12,7 @@ checkpoint does not substitute for an exact later build.
 
 | Current evidence | Supported scope |
 | --- | --- |
+| Exact `db83d85` [Windows RustFS expanded exchange](https://github.com/insightlabs38-pixel/Ravel/actions/runs/50692854302/job/156423880711) | Five real Windows loopback tests passed, including scoped pages, a 75.5 MB Project with a 582-byte increment and exact restore after taking its source offline, and a 513 MiB wide Blob. [Receipt](WINDOWS_RUSTFS_PROVIDER.json). |
 | Exact `26c1b1f` [Windows RustFS 1.1.0](https://github.com/insightlabs38-pixel/Ravel/actions/runs/50691793016/job/156420561274) | Native Windows 2022 ran both actual-provider tests: conditional ref admission and the >64 MiB segmented standalone round trip with exactly one edited segment uploaded. This is loopback fixture evidence, not general Windows provider deployment support. |
 | Exact `c117053` private full Linux | 767 tests, zero failures, 94 dedicated ignores; 1 MiB CLI, protected workflows, and independently unpacked offline 32-owner packed-pool recovery. The binary needs glibc 2.39 or later. |
 | Exact `fe06d24` [native Windows 2022](https://github.com/insightlabs38-pixel/Ravel/actions/runs/50684482639/job/156397299826) | Native Windows Job scheduling consumed provider-local timing hints and preserved the exact artifacts and coverage. Test controls dispatch order, not elapsed time. |

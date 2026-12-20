@@ -146,6 +146,76 @@ fn windows_serial_pipeline_captures_verified_outputs_and_leaves_source_untouched
         .materialize_artifact(artifact.id.parse().unwrap(), &into)
         .unwrap();
     assert_eq!(fs::read(into.join("result.txt")).unwrap(), b"candidate\r\n");
+
+    let pipeline = |args: &[&str], success: bool| {
+        let result = Command::new(env!("CARGO_BIN_EXE_ravel"))
+            .arg("--at")
+            .arg(root.path())
+            .args(["--json", "pipeline"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(result.status.success(), success, "{result:?}");
+        if success {
+            serde_json::from_slice::<Value>(&result.stdout).unwrap()
+        } else {
+            Value::Null
+        }
+    };
+    pipeline(
+        &[
+            "artifact-pin",
+            "retained/windows",
+            &artifact.id,
+            "--artifact-budget",
+            "10",
+        ],
+        false,
+    );
+    let pinned = pipeline(&["artifact-pin", "retained/windows", &artifact.id], true);
+    assert_eq!(pinned["artifact_pin"]["created"], true);
+    let page = pipeline(&["artifact-pins", "--limit", "1"], true);
+    assert_eq!(page["artifact_pins"]["pins"][0]["artifact"], artifact.id);
+    let before = pipeline(&["artifact-census", "--deep"], true);
+    assert_eq!(
+        before["artifact_census"]["roles"]["retention_pin"]["payload_bytes"],
+        11
+    );
+    pipeline(
+        &[
+            "artifact-unpin",
+            "retained/windows",
+            "--expect-artifact",
+            &"0".repeat(64),
+        ],
+        false,
+    );
+    pipeline(
+        &[
+            "artifact-unpin",
+            "retained/windows",
+            "--expect-artifact",
+            &artifact.id,
+        ],
+        true,
+    );
+    let after = pipeline(&["artifact-census", "--deep"], true);
+    assert_eq!(
+        after["artifact_census"]["roles"]["retention_pin"]["links"],
+        0
+    );
+    assert_eq!(
+        after["artifact_census"]["roles"]["run"],
+        before["artifact_census"]["roles"]["run"]
+    );
+    assert_eq!(
+        after["artifact_census"]["known_loose"],
+        before["artifact_census"]["known_loose"]
+    );
+    assert_eq!(
+        store.verify_artifact(artifact.id.parse().unwrap()).unwrap(),
+        *artifact
+    );
 }
 
 #[test]

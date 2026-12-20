@@ -14,6 +14,7 @@ on:
       - 'tests/weighted_dag.rs'
       - 'src/owned_run.rs'
       - 'src/artifacts.rs'
+      - 'src/artifacts/**'
       - 'src/cli_pipeline.rs'
       - 'src/project_bisect.rs'
       - 'src/project_bisect/**'

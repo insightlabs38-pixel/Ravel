@@ -1,0 +1,19 @@
+{
+  "revision": "db83d85730ada3e237fb902f5f41d975e2484b1fc2b6b3cfb41f5a795cda495b",
+  "native": "Windows Server 2022 x86-64",
+  "provider": "RustFS 1.1.0",
+  "provider_archive_sha256": "4252b25f06682cd08de9b4a97ed5aed95dad3fa0c8cb0cf46b7f08a7276ac664",
+  "run": 50692854302,
+  "job": 156423880711,
+  "executed_tests": 5,
+  "failed": 0,
+  "scope": [
+    "conditional ref updates and stale-write refusal",
+    "one edited segment uploaded for a standalone object above 64 MiB",
+    "scoped reference pages and exact continuation",
+    "Project object-bank initial and incremental push, selected paths, and offline-source clone",
+    "explicit wide profile restores a logical 513 MiB plus 137 byte standalone Blob"
+  ],
+  "project_object_wire_bytes": {"initial_upload_verified": 75497929, "incremental_upload_and_readback_each": 582, "prior_versions_reused": 8},
+  "linux_s3_run_same_revision": 50692854229
+}
