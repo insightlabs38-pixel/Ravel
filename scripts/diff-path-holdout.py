@@ -19,6 +19,7 @@ for key in ("before", "after", "source", "scratch"):
     parser.add_argument(key, type=lambda s: Path(s).resolve(strict=True))
 parser.add_argument("revision")
 parser.add_argument("--rounds", type=int, default=9)
+parser.add_argument("--dense-wide", action="store_true")
 args = parser.parse_args()
 if not 3 <= args.rounds <= 24:
     parser.error("rounds must be in 3..24")
@@ -81,11 +82,12 @@ with tempfile.TemporaryDirectory(prefix="ravel-diff-scope-", dir=args.scratch) a
             output = native / name
             output.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(original, output)
-            if name.parts[0] not in changed:
+            key=name.as_posix() if args.dense_wide and family=="wide" else name.parts[0]
+            if key not in changed:
                 with output.open("ab") as payload:
                     payload.write(b"\nexplicit diff scope holdout\n")
-                changed[name.parts[0]] = name
-        assert scope in changed and len(changed)>1
+                changed[key] = name
+        assert any(x.parts[0] == scope for x in changed.values()) and len(changed)>1
         experiment(family, "working", native, scope)
         call("add", *changed.values())
         experiment(family, "staged", native, scope, "--staged", "--stat")

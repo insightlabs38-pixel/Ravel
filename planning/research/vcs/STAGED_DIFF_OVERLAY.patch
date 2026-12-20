@@ -1,0 +1,50 @@
+--- a/src/diff.rs
++++ b/src/diff.rs
+@@ -114,20 +114,34 @@
+         };
+         let mut report = Report::default();
+         let (adds, removes) = staged.ok_or_else(|| io::Error::other("staging snapshot missing"))?;
+-        let (baseline, mut staged) = if matches!(comparison, Comparison::Staged) {
+-            (Some(committed.clone()), committed)
+-        } else {
+-            (None, committed)
+-        };
+-        for path in removes {
+-            staged.remove(&path);
+-        }
+-        for add in adds {
+-            staged.insert(add.path, (add.mode, add.id));
+-        }
+-        if let Some(committed) = baseline {
+-            self.diff_maps(&committed, &staged, with_edits, &mut report, scope)?;
++        if matches!(comparison, Comparison::Staged) {
++            // Only explicit index entries can change a committed path. Leave
++            // the old ordered Tree projection intact and compare these rows
++            // without cloning it into a second full staged map.
++            let mut overrides: BTreeMap<_, _> =
++                removes.into_iter().map(|path| (path, None)).collect();
++            overrides.extend(
++                adds.into_iter()
++                    .map(|add| (add.path, Some((add.mode, add.id)))),
++            );
++            self.diff_pairs(
++                || {
++                    overrides
++                        .iter()
++                        .map(|(path, &after)| (path, committed.get(path).copied(), after))
++                },
++                with_edits,
++                &mut report,
++                scope,
++            )?;
+         } else {
++            let mut staged = committed;
++            for path in removes {
++                staged.remove(&path);
++            }
++            for add in adds {
++                staged.insert(add.path, (add.mode, add.id));
++            }
+             let root = Dir::open_ambient_dir(&self.info().root, ambient_authority())?;
+             for (path, old) in staged {
+                 match capture(&root, &path)? {
