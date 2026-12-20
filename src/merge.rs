@@ -55,6 +55,28 @@ fn merge_paths<'a>(
     })
 }
 
+/// Infer a move only from a unique removed and added ordinary path with
+/// the same exact Blob. Similar-looking files, and duplicate content
+/// among candidates, never acquire another path's edits by inference.
+fn exact_moves(base: &Files, side: &Files) -> BTreeMap<RepoPath, RepoPath> {
+    let present = |node: Node| matches!(node.0, Mode::File | Mode::Executable);
+    let mut by_blob = BTreeMap::<ObjectId, [Vec<&RepoPath>; 2]>::new();
+    for (path, before, after) in crate::transition::ordered_files(base, side) {
+        match (before, after) {
+            (Some(old), None) if present(old) => by_blob.entry(old.1).or_default()[0].push(path),
+            (None, Some(new)) if present(new) => by_blob.entry(new.1).or_default()[1].push(path),
+            _ => {}
+        }
+    }
+    by_blob
+        .into_values()
+        .filter_map(|[from, to]| match (from.as_slice(), to.as_slice()) {
+            ([from], [to]) => Some(((*from).clone(), (*to).clone())),
+            _ => None,
+        })
+        .collect()
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MergeKind {
@@ -85,6 +107,13 @@ pub struct Conflict {
     pub theirs: Option<Node>,
 }
 
+#[derive(Debug, Serialize)]
+pub struct ExactRename {
+    pub side: &'static str,
+    pub from: String,
+    pub to: String,
+}
+
 #[derive(Debug)]
 pub struct MergePlan {
     pub branch: BranchName,
@@ -95,6 +124,7 @@ pub struct MergePlan {
     pub files: Files,
     pub synthesized: BTreeMap<RepoPath, Vec<u8>>,
     pub conflicts: Vec<Conflict>,
+    pub exact_renames: Vec<ExactRename>,
     /// Present only when the inputs have several maximal common ancestors.
     pub virtual_base: Option<Box<VirtualBase>>,
 }
@@ -212,6 +242,7 @@ impl Repository {
                 files: Files::new(),
                 synthesized: BTreeMap::new(),
                 conflicts: Vec::new(),
+                exact_renames: Vec::new(),
                 virtual_base: None,
             },
             &before,
@@ -427,6 +458,7 @@ impl Repository {
             files: Files::new(),
             synthesized: BTreeMap::new(),
             conflicts: Vec::new(),
+            exact_renames: Vec::new(),
             virtual_base,
         };
         if kind != MergeKind::ThreeWay {
@@ -458,6 +490,7 @@ impl Repository {
                 files: Files::new(),
                 synthesized: BTreeMap::new(),
                 conflicts: Vec::new(),
+                exact_renames: Vec::new(),
                 virtual_base: None,
             },
             left.1,
@@ -500,12 +533,105 @@ impl Repository {
             None => self.tree_files(plan.base)?,
         };
         let their_files = self.tree_files(Some(plan.theirs))?;
-        self.three_way_nodes(
-            plan,
-            our_files,
-            merge_paths(&base_files, our_files, &their_files),
-            allow_worktree_topology,
-        )
+        if plan.virtual_base.is_some() {
+            return self.three_way_nodes(
+                plan,
+                our_files,
+                merge_paths(&base_files, our_files, &their_files),
+                allow_worktree_topology,
+            );
+        }
+        let ours_moved = exact_moves(&base_files, our_files);
+        let theirs_moved = exact_moves(&base_files, &their_files);
+        if ours_moved.is_empty() && theirs_moved.is_empty() {
+            return self.three_way_nodes(
+                plan,
+                our_files,
+                merge_paths(&base_files, our_files, &their_files),
+                allow_worktree_topology,
+            );
+        }
+        let mut base = base_files;
+        let mut ours = our_files.clone();
+        let mut theirs = their_files;
+        let mut renames = Vec::new();
+        let mut forced = BTreeMap::new();
+        // Determine all conflicts against the original observations before
+        // changing any path in the working merge projection.
+        for (side, moves, opposite, other) in [
+            ("ours", &ours_moved, &theirs_moved, &theirs),
+            ("theirs", &theirs_moved, &ours_moved, &ours),
+        ] {
+            for (from, to) in moves {
+                if other.contains_key(to) {
+                    continue;
+                }
+                let deletes_or_diverges = !other.contains_key(from)
+                    || opposite.get(from).is_some_and(|target| target != to);
+                if deletes_or_diverges {
+                    let conflict = Conflict {
+                        path: to.clone(),
+                        kind: ConflictKind::DeleteModify,
+                        base: base.get(from).copied(),
+                        ours: ours.get(to).copied(),
+                        theirs: theirs.get(to).copied(),
+                    };
+                    forced.insert(to.clone(), conflict);
+                    renames.push(ExactRename {
+                        side,
+                        from: from.as_str().to_owned(),
+                        to: to.as_str().to_owned(),
+                    });
+                }
+            }
+        }
+        for (side, moves, opposite, other) in [
+            ("ours", &ours_moved, &theirs_moved, &mut theirs),
+            ("theirs", &theirs_moved, &ours_moved, &mut ours),
+        ] {
+            for (from, to) in moves {
+                if forced.contains_key(to)
+                    || opposite.contains_key(from)
+                    || other.contains_key(to)
+                    || !other.contains_key(from)
+                {
+                    continue;
+                }
+                let (Some(original), Some(counterpart)) = (base.remove(from), other.remove(from))
+                else {
+                    return Err(invalid(
+                        "exact rename no longer matches its base projection",
+                    ));
+                };
+                base.insert(to.clone(), original);
+                other.insert(to.clone(), counterpart);
+                renames.push(ExactRename {
+                    side,
+                    from: from.as_str().to_owned(),
+                    to: to.as_str().to_owned(),
+                });
+            }
+        }
+        for path in forced.keys() {
+            ours.remove(path);
+            theirs.remove(path);
+        }
+        // Forced conflicts are part of validation, not appended after a
+        // planner has already decided that all conflicts were resolved.
+        let mut plan = self.merge_nodes(plan, merge_paths(&base, &ours, &theirs))?;
+        plan.conflicts.extend(forced.into_values());
+        plan.conflicts
+            .sort_by(|left, right| left.path.cmp(&right.path));
+        plan.exact_renames = renames;
+        if plan.conflicts.is_empty() {
+            let planner = if allow_worktree_topology {
+                crate::transition::checkout_between
+            } else {
+                crate::transition::between
+            };
+            planner(our_files, &plan.files)?;
+        }
+        Ok(plan)
     }
 
     fn three_way_nodes<'a>(
@@ -654,6 +780,7 @@ impl Repository {
                     files: Files::new(),
                     synthesized: BTreeMap::new(),
                     conflicts: Vec::new(),
+                    exact_renames: Vec::new(),
                     virtual_base: Some(Box::new(inner)),
                 },
                 merge_paths(&inner_files, &acc.files, &next_files),
@@ -1594,6 +1721,7 @@ mod merge_scan_tests {
             files: Files::new(),
             synthesized: BTreeMap::new(),
             conflicts: Vec::new(),
+            exact_renames: Vec::new(),
             virtual_base: None,
         }
     }

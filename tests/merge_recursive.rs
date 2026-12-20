@@ -215,3 +215,138 @@ fn rendered_conflict_is_edited_outside_the_worktree_and_markers_are_refused() {
         numbered(&[(5, "X"), (6, "Z6")])
     );
 }
+
+#[test]
+fn exact_file_move_carries_the_other_sides_edits_through_merge_and_replay() {
+    let tmp = tempfile::tempdir().unwrap();
+    let at = tmp.path();
+    ok(at, &["init"]);
+    commit(
+        at,
+        &[(
+            "old.txt",
+            "original
+line
+",
+        )],
+        "base",
+    );
+    ok(at, &["branch", "moved"]);
+    ok(at, &["switch", "moved"]);
+    fs::rename(at.join("old.txt"), at.join("new.txt")).unwrap();
+    ok(at, &["rm", "--cached", "old.txt"]);
+    commit(
+        at,
+        &[(
+            "new.txt",
+            "original
+line
+",
+        )],
+        "exact file move",
+    );
+    ok(at, &["switch", "main"]);
+    commit(
+        at,
+        &[(
+            "old.txt",
+            "edited
+line
+",
+        )],
+        "independent edit",
+    );
+    let edited: serde_json::Value =
+        serde_json::from_str(&ok(at, &["--json", "show", "@"])).unwrap();
+    let edited = edited["id"].as_str().unwrap();
+    let preview: serde_json::Value =
+        serde_json::from_str(&ok(at, &["--json", "merge", "moved", "--preview"])).unwrap();
+    assert_eq!(
+        preview["exact_renames"][0],
+        serde_json::json!({
+            "side":"theirs", "from":"old.txt", "to":"new.txt"
+        })
+    );
+    assert!(preview["conflicts"].as_array().unwrap().is_empty());
+    assert_eq!(
+        fs::read_to_string(at.join("old.txt")).unwrap(),
+        "edited
+line
+"
+    );
+
+    let result = merge(at, "moved", "combine exact move with edit");
+    assert!(result.status.success(), "{result:?}");
+    assert!(!at.join("old.txt").exists());
+    assert_eq!(
+        fs::read_to_string(at.join("new.txt")).unwrap(),
+        "edited
+line
+"
+    );
+    ok(at, &["verify", "--deep"]);
+
+    ok(at, &["switch", "moved"]);
+    let replay = ravel(
+        at,
+        &[
+            "cherry-pick",
+            edited,
+            "--committer-name",
+            "F",
+            "--committer-email",
+            "f@x.test",
+        ],
+    );
+    assert!(replay.status.success(), "{replay:?}");
+    assert!(!at.join("old.txt").exists());
+    assert_eq!(
+        fs::read_to_string(at.join("new.txt")).unwrap(),
+        "edited
+line
+"
+    );
+    ok(at, &["verify", "--deep"]);
+}
+
+#[test]
+fn divergent_exact_moves_do_not_silently_keep_two_versions() {
+    let tmp = tempfile::tempdir().unwrap();
+    let at = tmp.path();
+    ok(at, &["init"]);
+    commit(
+        at,
+        &[(
+            "original",
+            "distinct body
+",
+        )],
+        "base",
+    );
+    ok(at, &["branch", "right"]);
+    let move_to = |name: &str| {
+        fs::rename(at.join("original"), at.join(name)).unwrap();
+        ok(at, &["rm", "--cached", "original"]);
+        commit(
+            at,
+            &[(
+                name,
+                "distinct body
+",
+            )],
+            name,
+        );
+    };
+    move_to("left-name");
+    ok(at, &["switch", "right"]);
+    move_to("right-name");
+    ok(at, &["switch", "main"]);
+    let preview: serde_json::Value =
+        serde_json::from_str(&ok(at, &["--json", "merge", "right", "--preview"])).unwrap();
+    let conflicts = preview["conflicts"].as_array().unwrap();
+    assert_eq!(conflicts.len(), 2);
+    assert_eq!(conflicts[0]["path"], "left-name");
+    assert_eq!(conflicts[1]["path"], "right-name");
+    assert!(!at.join("right-name").exists());
+    assert!(at.join("left-name").is_file());
+}

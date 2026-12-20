@@ -2909,7 +2909,7 @@ fn cherry_pick_plan(
             json!({
                 "schema":1,"base":plan.base.map(|id|id.to_string()),
                 "ours":plan.ours.map(|id|id.to_string()),"source":plan.theirs.to_string(),
-                "changed":changed,"conflicts":conflicts,"applied":false
+                "changed":changed,"conflicts":conflicts,"exact_renames":plan.exact_renames,"applied":false
             })
         )
     } else {
@@ -2943,7 +2943,7 @@ fn merge(cli: &Cli, args: &MergeArgs) -> io::Result<()> {
                 json!({"schema":1,"kind":plan.kind,"base":plan.base.map(|id|id.to_string()),
                 "ours":plan.ours.map(|id|id.to_string()),"theirs":plan.theirs.to_string(),
                 "virtual_base":virtual_base,
-                "synthesized_paths":plan.synthesized.len(),"conflicts":conflicts})
+                "synthesized_paths":plan.synthesized.len(),"conflicts":conflicts,"exact_renames":plan.exact_renames})
             );
         }
         writeln!(
@@ -2959,6 +2959,15 @@ fn merge(cli: &Cli, args: &MergeArgs) -> io::Result<()> {
                 "  virtual base from {} merge bases; {} path(s) where the bases disagree",
                 merged.bases.len(),
                 merged.ambiguous.len()
+            )?;
+        }
+        for rename in plan.exact_renames {
+            writeln!(
+                out,
+                "  {} exact move: {} -> {}",
+                rename.side,
+                rename.from.as_str().escape_debug(),
+                rename.to.as_str().escape_debug()
             )?;
         }
         for conflict in plan.conflicts {
