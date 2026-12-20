@@ -2269,6 +2269,63 @@ pub fn mapped_object(repo: &Repository, oid: &str) -> io::Result<Option<(ObjectI
     .transpose()
 }
 
+/// An observed source object mapping, not a computed or guessed Git ID.
+#[derive(Debug, Serialize)]
+pub struct RecordedGitId {
+    pub algorithm: &'static str,
+    pub git: String,
+    pub kind: u8,
+}
+
+/// Look up exact import/bridge records without producing Git objects or
+/// requiring the original repository. Native-only commits have no records.
+pub fn recorded_git_ids(repo: &Repository, native: ObjectId) -> io::Result<Vec<RecordedGitId>> {
+    let mut db = crate::repository::database_read_only(&repo.info().root.join(".ravel"))?;
+    let view = db.transaction().map_err(sql_error)?;
+    let mut recorded = Vec::new();
+    let mut common_kind = None;
+    for algorithm in [GitAlgorithm::Sha1, GitAlgorithm::Sha256] {
+        let table = algorithm.map_table();
+        let exists = view
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name=?1 AND type='table')",
+                [table],
+                |r| r.get::<_, bool>(0),
+            )
+            .map_err(sql_error)?;
+        if !exists {
+            continue;
+        }
+        let mut statement = view.prepare(
+            &format!("SELECT git_id,kind FROM {table} WHERE algorithm=?1 AND native_id=?2 ORDER BY git_id")
+        ).map_err(sql_error)?;
+        let mut rows = statement
+            .query(params![algorithm.name(), &native.0[..]])
+            .map_err(sql_error)?;
+        while let Some(row) = rows.next().map_err(sql_error)? {
+            let raw: Vec<u8> = row.get(0).map_err(sql_error)?;
+            let id = GitId::try_from(raw.as_slice()).map_err(git_err)?;
+            if id.is_null() || id.kind() != algorithm.hash() {
+                return Err(invalid("recorded Git ID disagrees with its object format"));
+            }
+            let kind = Kind::try_from(row.get::<_, u8>(1).map_err(sql_error)?)
+                .map_err(io::Error::other)?;
+            if common_kind.is_some_and(|prior| prior != kind) {
+                return Err(invalid(
+                    "recorded Git IDs disagree on the native object kind",
+                ));
+            }
+            common_kind = Some(kind);
+            recorded.push(RecordedGitId {
+                algorithm: algorithm.name(),
+                git: id.to_string(),
+                kind: kind as u8,
+            });
+        }
+    }
+    Ok(recorded)
+}
+
 fn git_edit(
     name: &str,
     target: gix::refs::Target,

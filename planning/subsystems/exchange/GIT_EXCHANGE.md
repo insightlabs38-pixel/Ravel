@@ -883,3 +883,17 @@ payloads matched after the source Git repository was moved; one byte
 below their combined budget refused without publishing a directory.
 With the LFS donor also offline, reverse Git export retained the exact
 Commit and original pointer, and independent strict fsck passed.
+
+## Read recorded Git identities in either direction
+
+Use `git map FULL_GIT_ID` to read the native ID recorded by a local
+import or bridge. Use `git map-native [NATIVE_ID]` for the reverse view;
+omit the ID to use the current native Commit. It lists only recorded
+Git IDs, can show both SHA-1 and SHA-256 for the same native object, and
+does not infer an ID from an export or add an index to the repository.
+
+Both source stores were offline in the two-format fixture, and the
+independent reverse Git exports passed strict fsck. The same query
+matched the recorded v2.10 QEMU tip in its 327,462-object native
+repository. Native-only history or a portable archive with no recorded
+mapping returns no rows rather than inventing a source ID.

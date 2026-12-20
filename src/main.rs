@@ -587,6 +587,11 @@ enum GitCommand {
     },
     /// Look up a full SHA-1 or SHA-256 Git object ID from import.
     Map { id: String },
+    /// Show original Git IDs actually recorded for a native object.
+    MapNative {
+        /// Native object ID; omit to use the current native Commit.
+        id: Option<ravel::object::ObjectId>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -2225,6 +2230,32 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
                         "already current"
                     }
                 )
+            }
+        }
+        GitCommand::MapNative { id } => {
+            let repository = repository_at(cli)?;
+            let native = match id {
+                Some(id) => *id,
+                None => {
+                    repository
+                        .inspect_revision(&ravel::selector::Revision::Current)?
+                        .id
+                }
+            };
+            let mappings = git_exchange::recorded_git_ids(&repository, native)?;
+            if cli.json {
+                writeln!(
+                    out,
+                    "{}",
+                    json!({"schema":1,"native":native.to_string(),"git_mappings":mappings})
+                )
+            } else if mappings.is_empty() {
+                writeln!(out, "No recorded Git IDs for {native}.")
+            } else {
+                for row in mappings {
+                    writeln!(out, "{native} -> {}:{}", row.algorithm, row.git)?;
+                }
+                Ok(())
             }
         }
         GitCommand::Map { id } => {

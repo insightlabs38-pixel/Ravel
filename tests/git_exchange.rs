@@ -1428,6 +1428,76 @@ fn git_bridge_reuses_only_the_confirmed_native_boundary_when_old_source_data_is_
 }
 
 #[test]
+fn reverse_git_map_reports_both_recorded_algorithms_with_donors_offline() {
+    if !external_git() {
+        eprintln!("Git executable unavailable: reverse Git map was not exercised.");
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let sha1 = source_with_algorithm(root.path(), "sha-one", "sha1");
+    let sha256 = source_with_algorithm(root.path(), "sha-two", "sha256");
+    let first = git(&sha1, &["rev-parse", "HEAD"]);
+    let second = git(&sha256, &["rev-parse", "HEAD"]);
+    let native = root.path().join("received");
+    cli(
+        root.path(),
+        &[
+            "git",
+            "import",
+            sha1.to_str().unwrap(),
+            "--into",
+            native.to_str().unwrap(),
+        ],
+    );
+    let local = Repository::open(&native).unwrap();
+    let moved = ravel::git_exchange::fetch_bridge(
+        &local,
+        &ravel::git_exchange::GitBridgeRequest {
+            source: &sha256,
+            upstream: &"main".parse().unwrap(),
+            expected_git: &second,
+            tracking: &"second-format".parse().unwrap(),
+            expected_local: None,
+            preserve_signed: false,
+            preview: false,
+        },
+    )
+    .unwrap();
+    let native_id = cli(&native, &["show", "@"])["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(moved.native_tip, native_id);
+    fs::rename(&sha1, root.path().join("sha-one-offline")).unwrap();
+    fs::rename(&sha256, root.path().join("sha-two-offline")).unwrap();
+    let reverse = cli(&native, &["git", "map-native"]);
+    assert_eq!(reverse["native"], native_id);
+    assert_eq!(reverse["git_mappings"][0]["git"], first);
+    assert_eq!(reverse["git_mappings"][0]["algorithm"], "sha1");
+    assert_eq!(reverse["git_mappings"][1]["git"], second);
+    assert_eq!(reverse["git_mappings"][1]["algorithm"], "sha256");
+    assert_eq!(cli(&native, &["git", "map", &second])["native"], native_id);
+    let empty = cli(&native, &["git", "map-native", &"ab".repeat(32)]);
+    assert!(empty["git_mappings"].as_array().unwrap().is_empty());
+    for (algorithm, expected) in [("sha1", first), ("sha256", second)] {
+        let exported = root.path().join(algorithm);
+        cli(
+            &native,
+            &[
+                "git",
+                "export",
+                "--algorithm",
+                algorithm,
+                "--into",
+                exported.to_str().unwrap(),
+            ],
+        );
+        assert_eq!(git(&exported, &["rev-parse", "HEAD"]), expected);
+        git(&exported, &["fsck", "--strict"]);
+    }
+}
+
+#[test]
 fn pinned_git_bridge_previews_and_advances_only_its_inactive_native_ref() {
     if !external_git() {
         eprintln!("Git executable unavailable: pinned bridge was not exercised.");
