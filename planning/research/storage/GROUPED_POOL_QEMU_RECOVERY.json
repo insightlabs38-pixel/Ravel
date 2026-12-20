@@ -1,0 +1,31 @@
+{
+  "git_tip": "1ab5eb4efb91a3d4569b0df6e824cc08ab4bd8ec",
+  "native_tip": "e230295895208751e57c8870f001734ee72f0ad86ec8a63695f2dc714bd02316",
+  "root_set": "745221c80bcc034da6ceddd0b1d009bcb29ed67ee0a98f1c79ae804818df06da",
+  "image_schema": 2,
+  "image": {
+    "checkpoint": "7fa5f3cafcb51b2a1b75ef4813757a250c329b7c2090c23d1d45d49a5dac70e8",
+    "grouped_metadata_records": 195823,
+    "installed_pool_format": 3,
+    "objects": 327462,
+    "packed": true,
+    "payload_bytes": 6722267804,
+    "pool": "03640657-6b08-485f-860a-486b869df02c",
+    "repositories": 1,
+    "root_set": "745221c80bcc034da6ceddd0b1d009bcb29ed67ee0a98f1c79ae804818df06da",
+    "roots": 1
+  },
+  "source_allocated_bytes": 7394623488,
+  "recovered_allocated_bytes": 2137718784,
+  "grouped_metadata": {
+    "allocated_bytes": 774856704,
+    "file_bytes": 774840604,
+    "records": 195823,
+    "retained_grouped_only_observed": 195823
+  },
+  "exact_git_file": true,
+  "original_pool_offline": true,
+  "old_reader_refused": true,
+  "inert_image_allocated_bytes": 2137694208,
+  "simultaneously_retained_allocated_bytes": 11670036480
+}

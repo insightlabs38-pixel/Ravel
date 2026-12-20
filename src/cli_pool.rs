@@ -28,6 +28,9 @@ pub(super) enum PoolCommand {
         /// Use immutable packs in the inert checkpoint.
         #[arg(long)]
         packed: bool,
+        /// Keep large metadata closure in disjoint immutable groups.
+        #[arg(long, requires = "packed")]
+        group_metadata: bool,
         /// Override the 2 GiB decoded checkpoint budget.
         #[arg(long)]
         byte_budget: Option<u64>,
@@ -59,6 +62,9 @@ pub(super) enum PoolCommand {
         /// Install a writable compact pool with a newer-format reader boundary.
         #[arg(long)]
         packed_live: bool,
+        /// Use disjoint metadata groups when the retained history needs them.
+        #[arg(long, requires = "packed_live")]
+        group_metadata: bool,
         /// Independently admit this many decoded bytes before opening the image.
         #[arg(long)]
         byte_budget: Option<u64>,
@@ -111,12 +117,16 @@ pub(super) fn run(cli: &crate::Cli, command: &PoolCommand) -> io::Result<()> {
             into,
             expect_root_set,
             packed,
+            group_metadata,
             byte_budget,
-        } => Some(SharedPool::open(path)?.checkpoint_retained_with_budget(
+        } => Some(SharedPool::open(path)?.checkpoint_retained_with_options(
             into,
             *expect_root_set,
-            *packed,
-            *byte_budget,
+            ravel::shared_pool::PoolCheckpointOptions {
+                packed: *packed,
+                group_metadata: *group_metadata,
+                byte_budget: *byte_budget,
+            },
         )?),
         PoolCommand::VerifyCheckpoint { path, byte_budget } => Some(
             SharedPool::verify_retained_checkpoint_with_budget(path, *byte_budget)?,
@@ -126,13 +136,17 @@ pub(super) fn run(cli: &crate::Cli, command: &PoolCommand) -> io::Result<()> {
             into,
             expect_checkpoint,
             packed_live,
+            group_metadata,
             byte_budget,
-        } => Some(SharedPool::recover_retained_checkpoint_with_budget(
+        } => Some(SharedPool::recover_retained_checkpoint_with_options(
             path,
             into,
             *expect_checkpoint,
-            *packed_live,
-            *byte_budget,
+            ravel::shared_pool::PoolRecoveryOptions {
+                packed_live: *packed_live,
+                group_metadata: *group_metadata,
+                byte_budget: *byte_budget,
+            },
         )?),
         _ => None,
     };
@@ -141,10 +155,10 @@ pub(super) fn run(cli: &crate::Cli, command: &PoolCommand) -> io::Result<()> {
         return if cli.json {
             writeln!(out, "{}", json!({"schema":1,"checkpoint":checkpoint}))
         } else {
-            if checkpoint.installed_pool_format == Some(2) {
+            if let Some(format) = checkpoint.installed_pool_format {
                 writeln!(
                     out,
-                    "Installed compact shared-pool format 2; rebind each repository explicitly."
+                    "Installed compact shared-pool format {format}; rebind each repository explicitly."
                 )?;
             }
             writeln!(

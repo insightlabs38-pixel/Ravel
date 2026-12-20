@@ -274,3 +274,30 @@ members explicitly rebound and passed deep verification. A selected
 2 GiB-plus file matched byte-for-byte. Under-budget controls did not
 publish either a checkpoint or a replacement. Reproduce with
 `scripts/wide-shared-pool-checkpoint-holdout.sh`.
+
+### Retained histories larger than a single metadata group
+
+`pool checkpoint --packed --group-metadata` writes disjoint immutable
+metadata groups when more than one is needed. The single-group and
+ordinary layouts keep their existing checkpoint bytes and reader format.
+A split image has a separate format marker. Its file catalog is checked
+against the exact retained typed metadata, not merely its own declaration.
+
+With the original pool path offline, `pool recover-checkpoint --packed-live
+--group-metadata` can install those records as a new live pool in an
+independent path. Each enrolled repository still explicitly rebinds.
+Older readers refuse the newer format before reading its refs. This is not
+an in-place migration and never retires the original pool or its records.
+
+The [QEMU v2.10 holdout](../../research/storage/GROUPED_POOL_QEMU_RECOVERY.json)
+verified the image and restored 327,462 native objects, including 195,823
+grouped metadata records. The verified enrolled root and exact Git VERSION
+bytes survived the offline move. The loose source occupied 7.39 GB, and
+the recovered compact pool 2.14 GB on the measured filesystem. Together
+with the independently retained image, all three occupied 11.67 GB
+during recovery. This measures combined packed Blobs and grouped metadata,
+not the isolated savings of grouping or a general timing claim.
+
+The [65,537-Commit control](../../research/storage/GROUPED_POOL_IMAGE_BOUNDARY.json)
+also installed a new live group layout, then made a normal successor
+Commit and verified that the previous retained tip stayed exact.

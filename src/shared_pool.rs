@@ -4,7 +4,10 @@ use crate::{
     format::Kind,
     io::{publish_new, read_bounded},
     object::ObjectId,
-    pool::{GroupedMetadataObservation, GroupedMetadataStorage, LoosePool},
+    pool::{
+        GroupedMetadataObservation, GroupedMetadataStorage, LoosePool, MAX_METADATA_GROUPS,
+        check_metadata_group_catalog, metadata_group_name,
+    },
     repository::{Repository, database, read_pool_id, sql_error},
 };
 use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
@@ -19,6 +22,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     cmp::Reverse,
     collections::{BinaryHeap, HashSet},
+    ffi::OsStr,
     fs::{self, File},
     io,
     path::{Path, PathBuf},
@@ -28,10 +32,13 @@ use uuid::Uuid;
 
 pub use crate::pack_catalog::PackedInventory;
 mod checkpoint;
-pub use checkpoint::{PoolCheckpoint, PoolRecoveryCheck};
+pub use checkpoint::{
+    PoolCheckpoint, PoolCheckpointOptions, PoolRecoveryCheck, PoolRecoveryOptions,
+};
 
 const READY: &[u8] = b"RAVEL-SHARED-POOL 1\n";
 const READY_COMPACT: &[u8] = b"RAVEL-SHARED-POOL 2\n";
+const READY_GROUPS: &[u8] = b"RAVEL-SHARED-POOL 3\n";
 const BINDING: &str = "POOL_BINDING";
 
 pub struct SharedPool {
@@ -42,24 +49,33 @@ pub struct SharedPool {
 
 // The independent pool, not any attached repository database, declares
 // whether its immutable base may contain the only copy of a retained object.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Debug, Eq, PartialEq)]
 enum SharedStorage {
     Ordinary,
     Compact(Option<GroupedMetadataStorage>),
+    CompactGroups(Vec<GroupedMetadataStorage>),
 }
 
 impl SharedStorage {
-    fn ready(self) -> &'static [u8] {
+    fn ready(&self) -> &'static [u8] {
         match self {
             Self::Ordinary => READY,
             Self::Compact(_) => READY_COMPACT,
+            Self::CompactGroups(_) => READY_GROUPS,
         }
     }
 
-    fn grouped(self) -> Option<GroupedMetadataStorage> {
+    fn has_metadata(&self) -> bool {
+        matches!(self, Self::Compact(Some(_)) | Self::CompactGroups(_))
+    }
+
+    fn has_declared_metadata_file(&self, name: &OsStr) -> bool {
         match self {
-            Self::Ordinary => None,
-            Self::Compact(grouped) => grouped,
+            Self::Compact(Some(_)) => name == "metadata-v1.pack",
+            Self::CompactGroups(groups) => {
+                (0..groups.len()).any(|ordinal| name == metadata_group_name(ordinal).as_str())
+            }
+            _ => false,
         }
     }
 }
@@ -178,8 +194,10 @@ impl SharedPool {
         .map_err(sql_error)?;
         tx.execute("INSERT INTO shared_pool VALUES(1,?1)", [id.to_string()])
             .map_err(sql_error)?;
-        if let SharedStorage::Compact(grouped) = layout {
-            tx.execute_batch(
+        match &layout {
+            SharedStorage::Ordinary => {}
+            SharedStorage::Compact(grouped) => {
+                tx.execute_batch(
                 "CREATE TABLE compact_storage(
                      singleton INTEGER PRIMARY KEY CHECK(singleton=1),
                      records INTEGER, bytes INTEGER,
@@ -189,11 +207,31 @@ impl SharedPool {
                  PRAGMA user_version=2;",
             )
             .map_err(sql_error)?;
-            tx.execute(
-                "INSERT INTO compact_storage VALUES(1,?1,?2)",
-                params![grouped.map(|g| g.records), grouped.map(|g| g.bytes),],
-            )
-            .map_err(sql_error)?;
+                tx.execute(
+                    "INSERT INTO compact_storage VALUES(1,?1,?2)",
+                    params![grouped.map(|g| g.records), grouped.map(|g| g.bytes),],
+                )
+                .map_err(sql_error)?;
+            }
+            SharedStorage::CompactGroups(groups) => {
+                check_metadata_group_catalog(groups)?;
+                tx.execute_batch(
+                    "CREATE TABLE compact_metadata_groups(
+                         ordinal INTEGER PRIMARY KEY CHECK(ordinal>=0),
+                         records INTEGER NOT NULL CHECK(records>0),
+                         bytes INTEGER NOT NULL CHECK(bytes>0)
+                     ) STRICT;
+                     PRAGMA user_version=3;",
+                )
+                .map_err(sql_error)?;
+                for (ordinal, group) in groups.iter().enumerate() {
+                    tx.execute(
+                        "INSERT INTO compact_metadata_groups VALUES(?1,?2,?3)",
+                        params![ordinal, group.records, group.bytes],
+                    )
+                    .map_err(sql_error)?;
+                }
+            }
         }
         tx.commit().map_err(sql_error)?;
         publish_new(&root.join("READY"), layout.ready())?;
@@ -208,7 +246,7 @@ impl SharedPool {
             return Err(invalid("not a ready Ravel shared pool"));
         }
         let ready = read_bounded(File::open(ready)?, READY.len() as u64)?;
-        if ready != READY && ready != READY_COMPACT {
+        if ready != READY && ready != READY_COMPACT && ready != READY_GROUPS {
             return Err(invalid("not a ready Ravel shared pool"));
         }
         let id = read_pool_id(&root)?;
@@ -245,6 +283,27 @@ impl SharedPool {
                 };
                 SharedStorage::Compact(grouped)
             }
+            (3, READY_GROUPS) => {
+                let mut query = c.prepare(
+                    "SELECT ordinal,records,bytes FROM compact_metadata_groups ORDER BY ordinal LIMIT ?1",
+                ).map_err(sql_error)?;
+                let mut rows = query.query([MAX_METADATA_GROUPS + 1]).map_err(sql_error)?;
+                let mut groups = Vec::new();
+                while let Some(row) = rows.next().map_err(sql_error)? {
+                    let ordinal: usize = row.get(0).map_err(sql_error)?;
+                    if ordinal != groups.len() || ordinal >= MAX_METADATA_GROUPS {
+                        return Err(invalid(
+                            "shared pool metadata group ordinals are not canonical",
+                        ));
+                    }
+                    groups.push(GroupedMetadataStorage {
+                        records: row.get(1).map_err(sql_error)?,
+                        bytes: row.get(2).map_err(sql_error)?,
+                    });
+                }
+                check_metadata_group_catalog(&groups)?;
+                SharedStorage::CompactGroups(groups)
+            }
             _ => return Err(invalid("unknown or mismatched shared pool format floor")),
         };
         let recorded: String = c
@@ -264,7 +323,7 @@ impl SharedPool {
         self.id
     }
     pub(crate) fn compact_layout(&self) -> bool {
-        matches!(self.layout, SharedStorage::Compact(_))
+        !matches!(self.layout, SharedStorage::Ordinary)
     }
     pub(crate) fn same_storage_layout(&self, other: &Self) -> bool {
         self.layout == other.layout
@@ -475,7 +534,7 @@ impl SharedPool {
                 return Err(invalid("shared pool inventory exceeds its budget"));
             }
             let shard_name = shard.file_name();
-            if shard_name == "metadata-v1.pack" && self.layout.grouped().is_some() {
+            if self.layout.has_declared_metadata_file(&shard_name) {
                 continue;
             }
             let Some(prefix) = shard_name
@@ -584,7 +643,7 @@ impl SharedPool {
         // The loose scan removed only its in-memory membership probes
         // for IDs seen there. Match remaining exact roots while the packed
         // snapshot is alive, without retaining a second full locator table.
-        let grouped_metadata = if self.layout.grouped().is_some() {
+        let grouped_metadata = if self.layout.has_metadata() {
             let pool = self.objects()?;
             if pool.open_identity()? != identity {
                 return Err(invalid(
@@ -757,8 +816,10 @@ impl SharedPool {
 
     pub(crate) fn objects(&self) -> io::Result<LoosePool> {
         let pool = LoosePool::open_existing(&self.root)?;
-        if let Some(group) = self.layout.grouped() {
-            pool.attach_declared_metadata_group(group)?;
+        match &self.layout {
+            SharedStorage::Ordinary | SharedStorage::Compact(None) => {}
+            SharedStorage::Compact(Some(group)) => pool.attach_declared_metadata_group(*group)?,
+            SharedStorage::CompactGroups(groups) => pool.attach_declared_metadata_groups(groups)?,
         }
         Ok(pool)
     }
@@ -1379,5 +1440,45 @@ mod frozen_pending_tests {
                 .frozen_root_capture
                 .is_some()
         );
+    }
+}
+
+#[cfg(test)]
+mod metadata_registry_tests {
+    use super::*;
+
+    #[test]
+    fn wide_shared_registry_requires_both_its_reader_marker_and_canonical_groups() {
+        let t = tempfile::tempdir().unwrap();
+        let groups = vec![
+            GroupedMetadataStorage {
+                records: 2,
+                bytes: 160,
+            },
+            GroupedMetadataStorage {
+                records: 1,
+                bytes: 120,
+            },
+        ];
+        let id = Uuid::new_v4();
+        SharedPool::initialize_at(t.path(), id, SharedStorage::CompactGroups(groups.clone()))
+            .unwrap();
+        let opened = SharedPool::open(t.path()).unwrap();
+        assert_eq!(opened.id(), id);
+        assert_eq!(opened.layout, SharedStorage::CompactGroups(groups));
+        assert!(opened.compact_layout());
+        // A declared but missing group is not interpreted as a loose-only pool.
+        assert!(opened.objects().is_err());
+        let ready = t.path().join("READY");
+        fs::write(&ready, READY_COMPACT).unwrap();
+        assert!(SharedPool::open(t.path()).is_err());
+        fs::write(&ready, READY_GROUPS).unwrap();
+        let db = database(t.path(), false).unwrap();
+        db.execute(
+            "UPDATE compact_metadata_groups SET ordinal=3 WHERE ordinal=1",
+            [],
+        )
+        .unwrap();
+        assert!(SharedPool::open(t.path()).is_err());
     }
 }

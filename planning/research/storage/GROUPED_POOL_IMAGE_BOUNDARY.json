@@ -1,0 +1,36 @@
+{
+  "git_tip": "16755583fc5970660f6c9702aad9ccfa752e3e3a",
+  "native_tip": "f681bc526aef7766f9879593e4574d9034e9b01bccea36752a161d7d5a90d78b",
+  "root_set": "b8946f8b7cf44fbbb43f791fb7840a9726b1399d97409548ed7dc53837b5ce63",
+  "git_commits": 65537,
+  "image_schema": 2,
+  "metadata_groups": [
+    {
+      "records": 65536,
+      "bytes": 18142201
+    },
+    {
+      "records": 2,
+      "bytes": 578
+    }
+  ],
+  "receipt": {
+    "checkpoint": "1da4ba2d5a79e2d5fe7ba3b1edd815eef323a6e9b13e688657d99b956ac5c105",
+    "grouped_metadata_records": 65538,
+    "installed_pool_format": 3,
+    "objects": 65539,
+    "packed": true,
+    "payload_bytes": 13424020,
+    "pool": "2b5165c7-ccbe-4332-9348-91e7fad404d8",
+    "repositories": 1,
+    "root_set": "b8946f8b7cf44fbbb43f791fb7840a9726b1399d97409548ed7dc53837b5ce63",
+    "roots": 1
+  },
+  "old_image_reader_refused": true,
+  "source_offline": true,
+  "frozen_root_exact": true,
+  "checked_checkout": true,
+  "ordinary_successor": "2577e14f6ffc075fbc7fb6dcf6b91c53d6b49cf6217f497c5661cf92f39ed6f3",
+  "successor_root_set": "a783d4ad7f6ca786f8de8b43d8c1ae86d83604b7439ce372f1345c824079249d",
+  "retained_tip_unchanged": true
+}

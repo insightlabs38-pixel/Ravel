@@ -9,7 +9,10 @@ use crate::{
     pack_catalog::{self, Catalog},
 };
 pub use metadata_pack::GroupedMetadataStorage;
-pub(crate) use metadata_pack::{MAX_METADATA_GROUPS, MetadataGroupLayout, MetadataIngest};
+pub(crate) use metadata_pack::{
+    MAX_METADATA_GROUPS, MetadataGroupLayout, MetadataIngest,
+    check_group_catalog as check_metadata_group_catalog, numbered_name as metadata_group_name,
+};
 use std::{
     fs::{self, File},
     io::{self, Read, Seek, Write},

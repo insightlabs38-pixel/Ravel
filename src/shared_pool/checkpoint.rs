@@ -1,7 +1,11 @@
 //! Independently verified recovery image of the frozen enrolled root set.
 //! Never mutates or removes the source generation or any member's binding.
 use super::*;
-use crate::{bundle, verify};
+use crate::{
+    bundle,
+    pool::{GroupedMetadataStorage, MetadataGroupLayout, check_metadata_group_catalog},
+    verify,
+};
 use std::collections::BTreeMap;
 
 const MANIFEST: &str = "RETAINED_CHECKPOINT.json";
@@ -20,6 +24,8 @@ struct DiskCheckpoint {
     payload_bytes: u64,
     packed: bool,
     grouped: Option<Group>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    groups: Vec<Group>,
 }
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
@@ -52,9 +58,46 @@ pub struct PoolRecoveryCheck {
     pub exact_root_set: bool,
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PoolCheckpointOptions {
+    pub packed: bool,
+    pub group_metadata: bool,
+    pub byte_budget: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PoolRecoveryOptions {
+    pub packed_live: bool,
+    pub group_metadata: bool,
+    pub byte_budget: Option<u64>,
+}
+
+impl From<Group> for GroupedMetadataStorage {
+    fn from(group: Group) -> Self {
+        Self {
+            records: group.records,
+            bytes: group.bytes,
+        }
+    }
+}
+
+impl From<GroupedMetadataStorage> for Group {
+    fn from(group: GroupedMetadataStorage) -> Self {
+        Self {
+            records: group.records,
+            bytes: group.bytes,
+        }
+    }
+}
+
 impl DiskCheckpoint {
     fn receipt(&self, manifest: &[u8]) -> PoolCheckpoint {
-        let mut hash = blake3::Hasher::new_derive_key("ravel retained shared pool checkpoint v1");
+        let domain = if self.schema == 2 {
+            "ravel retained shared pool checkpoint v2"
+        } else {
+            "ravel retained shared pool checkpoint v1"
+        };
+        let mut hash = blake3::Hasher::new_derive_key(domain);
         hash.update(manifest);
         PoolCheckpoint {
             pool: self.pool,
@@ -65,14 +108,16 @@ impl DiskCheckpoint {
             objects: self.objects,
             payload_bytes: self.payload_bytes,
             packed: self.packed,
-            grouped_metadata_records: self.grouped.map_or(0, |g| g.records),
+            grouped_metadata_records: self.grouped.map_or_else(
+                || self.groups.iter().map(|g| g.records).sum(),
+                |g| g.records,
+            ),
             installed_pool_format: None,
         }
     }
 
     fn check_layout_bounds(&self) -> io::Result<()> {
-        if self.schema != 1
-            || self.pool.is_nil()
+        if self.pool.is_nil()
             || !self.source.is_absolute()
             || self.members.is_empty()
             || self.members.len() > 16
@@ -86,7 +131,26 @@ impl DiskCheckpoint {
                 "retained checkpoint exceeds its format or scope bounds",
             ));
         }
+        match self.schema {
+            1 if self.groups.is_empty() => {}
+            2 if self.packed && self.grouped.is_none() => {
+                let catalog = self.group_catalog();
+                check_metadata_group_catalog(&catalog)?;
+                if catalog.iter().map(|g| g.records).sum::<usize>() > self.objects {
+                    return Err(invalid("checkpoint groups exceed the object inventory"));
+                }
+            }
+            _ => return Err(invalid("invalid retained checkpoint group layout")),
+        }
         Ok(())
+    }
+
+    fn group_catalog(&self) -> Vec<GroupedMetadataStorage> {
+        self.groups
+            .iter()
+            .copied()
+            .map(GroupedMetadataStorage::from)
+            .collect()
     }
 
     fn checked_roots(&self) -> io::Result<Vec<(Kind, ObjectId)>> {
@@ -216,10 +280,9 @@ fn read_image(
     let receipt = logical.receipt(&bytes);
     let pool = LoosePool::open_existing(&root)?;
     if let Some(group) = logical.grouped {
-        pool.attach_declared_metadata_group(crate::pool::GroupedMetadataStorage {
-            records: group.records,
-            bytes: group.bytes,
-        })?;
+        pool.attach_declared_metadata_group(group.into())?;
+    } else if logical.schema == 2 {
+        pool.attach_declared_metadata_groups(&logical.group_catalog())?;
     }
     Ok((logical, receipt, pool))
 }
@@ -251,6 +314,31 @@ impl SharedPool {
         packed: bool,
         budget: Option<u64>,
     ) -> io::Result<PoolCheckpoint> {
+        self.checkpoint_retained_with_options(
+            into,
+            expected_roots,
+            PoolCheckpointOptions {
+                packed,
+                group_metadata: false,
+                byte_budget: budget,
+            },
+        )
+    }
+
+    pub fn checkpoint_retained_with_options(
+        &self,
+        into: &Path,
+        expected_roots: ObjectId,
+        options: PoolCheckpointOptions,
+    ) -> io::Result<PoolCheckpoint> {
+        let PoolCheckpointOptions {
+            packed,
+            group_metadata,
+            byte_budget: budget,
+        } = options;
+        if group_metadata && !packed {
+            return Err(invalid("grouped metadata requires a packed checkpoint"));
+        }
         if !cfg!(any(target_os = "linux", target_os = "macos", windows)) {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
@@ -287,6 +375,7 @@ impl SharedPool {
             payload_bytes,
             packed,
             grouped: None,
+            groups: Vec::new(),
         };
         bundle::restore_new(
             &into,
@@ -294,17 +383,24 @@ impl SharedPool {
                 let target = LoosePool::open(staged)?;
                 let mut written = 0;
                 if packed {
-                    manifest.grouped = pack_image(
+                    match pack_image(
                         &source,
                         &target,
                         &objects,
                         &mut written,
                         Some(payload_bytes),
-                    )?
-                    .map(|entry| Group {
-                        records: entry.records,
-                        bytes: entry.bytes,
-                    });
+                        group_metadata,
+                    )? {
+                        Some(MetadataGroupLayout::Single(group)) => {
+                            manifest.grouped = Some(group.into())
+                        }
+                        Some(MetadataGroupLayout::Multiple(groups)) => {
+                            manifest.schema = 2;
+                            manifest.groups = groups.into_iter().map(Group::from).collect();
+                        }
+                        None => {}
+                    }
+                    manifest.check_layout_bounds()?;
                 } else {
                     copy_checkpoint_records(
                         &source,
@@ -459,6 +555,32 @@ impl SharedPool {
         packed_live: bool,
         budget: Option<u64>,
     ) -> io::Result<PoolCheckpoint> {
+        Self::recover_retained_checkpoint_with_options(
+            path,
+            into,
+            expect,
+            PoolRecoveryOptions {
+                packed_live,
+                group_metadata: false,
+                byte_budget: budget,
+            },
+        )
+    }
+
+    pub fn recover_retained_checkpoint_with_options(
+        path: &Path,
+        into: &Path,
+        expect: ObjectId,
+        options: PoolRecoveryOptions,
+    ) -> io::Result<PoolCheckpoint> {
+        let PoolRecoveryOptions {
+            packed_live,
+            group_metadata,
+            byte_budget: budget,
+        } = options;
+        if group_metadata && !packed_live {
+            return Err(invalid("grouped shared metadata requires packed recovery"));
+        }
         let image_path = fs::canonicalize(path)?;
         if !cfg!(any(target_os = "linux", target_os = "macos", windows)) {
             return Err(io::Error::new(
@@ -487,13 +609,22 @@ impl SharedPool {
                 let target = LoosePool::open(staged)?;
                 let mut written = 0;
                 let layout = if packed_live {
-                    SharedStorage::Compact(pack_image(
+                    match pack_image(
                         &image,
                         &target,
                         &objects,
                         &mut written,
                         Some(manifest.payload_bytes),
-                    )?)
+                        group_metadata,
+                    )? {
+                        Some(MetadataGroupLayout::Multiple(groups)) => {
+                            SharedStorage::CompactGroups(groups)
+                        }
+                        Some(MetadataGroupLayout::Single(group)) => {
+                            SharedStorage::Compact(Some(group))
+                        }
+                        None => SharedStorage::Compact(None),
+                    }
                 } else {
                     copy_checkpoint_records(
                         &image,
@@ -510,6 +641,11 @@ impl SharedPool {
                 {
                     return Err(invalid("recovered shared pool retained closure differs"));
                 }
+                let installed_format = match &layout {
+                    SharedStorage::Ordinary => None,
+                    SharedStorage::Compact(_) => Some(2),
+                    SharedStorage::CompactGroups(_) => Some(3),
+                };
                 let recovered = Self::initialize_at(staged, manifest.pool, layout)?;
                 for member in &manifest.members {
                     recovered.enroll(member.repository, &member.root)?;
@@ -517,8 +653,8 @@ impl SharedPool {
                 #[cfg(unix)]
                 File::open(staged)?.sync_all()?;
                 require_source_offline(&manifest.source)?;
+                receipt.installed_pool_format = installed_format;
                 if packed_live {
-                    receipt.installed_pool_format = Some(2);
                     crate::bundle::restore_cut("compact-pool-recovery-before-publication");
                 }
                 Ok(receipt)
@@ -544,8 +680,9 @@ fn pack_image(
     records: &Inventory,
     bytes: &mut u64,
     budget: Option<u64>,
-) -> io::Result<Option<crate::pool::GroupedMetadataStorage>> {
-    let grouped = target.group_fresh_clone_metadata(source, records, false, |n| {
+    group_metadata: bool,
+) -> io::Result<Option<MetadataGroupLayout>> {
+    let grouped = target.group_fresh_clone_metadata(source, records, group_metadata, |n| {
         charge_checkpoint(bytes, n, budget)
     })?;
     if grouped.is_none() {
@@ -570,7 +707,7 @@ fn pack_image(
         }
         writer.publish()?;
     }
-    Ok(grouped.map(|layout| layout.summary()))
+    Ok(grouped)
 }
 
 fn require_source_offline(source: &Path) -> io::Result<()> {
@@ -592,6 +729,19 @@ fn check_image(manifest: &DiskCheckpoint, image: &LoosePool) -> io::Result<Verif
         return Err(invalid(
             "retained checkpoint object inventory does not match",
         ));
+    }
+    if manifest.schema == 2 {
+        let expected = manifest.groups.iter().map(|g| g.records).sum::<usize>();
+        let exact = image
+            .observe_grouped_metadata(|id| {
+                objects.get(&id).is_some_and(|&kind| kind != Kind::Blob)
+            })?
+            .is_some_and(|(_, retained)| retained == expected);
+        if !exact || objects.values().filter(|&&kind| kind != Kind::Blob).count() != expected {
+            return Err(invalid(
+                "checkpoint metadata groups are not the exact retained metadata",
+            ));
+        }
     }
     Ok((roots, objects))
 }
@@ -616,6 +766,81 @@ mod tests {
             filename.as_bytes().to_vec(),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn small_grouped_checkpoint_has_exact_legacy_manifest_and_refuses_invalid_layouts() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("source");
+        let member = temp.path().join("member");
+        let plain = temp.path().join("packed");
+        let grouped = temp.path().join("group-opt-in");
+        fs::create_dir(&member).unwrap();
+        let pool = SharedPool::initialize(&source).unwrap();
+        let repo = Repository::initialize_shared(&member, &pool).unwrap();
+        commit(&repo, "example", b"small grouped checkpoint");
+        let exact: ObjectId = pool
+            .audit_frozen_roots(true)
+            .unwrap()
+            .frozen_root_capture
+            .unwrap()
+            .root_set
+            .parse()
+            .unwrap();
+        let old = pool.checkpoint_retained_packed(&plain, exact).unwrap();
+        let new = pool
+            .checkpoint_retained_with_options(
+                &grouped,
+                exact,
+                PoolCheckpointOptions {
+                    packed: true,
+                    group_metadata: true,
+                    byte_budget: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(old.checkpoint, new.checkpoint);
+        let plain = fs::read(plain.join(MANIFEST)).unwrap();
+        assert_eq!(plain, fs::read(grouped.join(MANIFEST)).unwrap());
+        let mut parsed: DiskCheckpoint = serde_json::from_slice(&plain).unwrap();
+        assert_eq!(parsed.schema, 1);
+        assert!(parsed.groups.is_empty());
+        parsed.groups = vec![
+            Group {
+                records: 2,
+                bytes: 256
+            };
+            2
+        ];
+        assert!(parsed.check_layout_bounds().is_err());
+        parsed.schema = 2;
+        assert!(parsed.check_layout_bounds().is_err()); // More grouped rows than reachable objects.
+        parsed.groups = vec![
+            Group {
+                records: 1,
+                bytes: 128
+            };
+            2
+        ];
+        assert!(parsed.check_layout_bounds().is_ok());
+        parsed.grouped = Some(Group {
+            records: 1,
+            bytes: 128,
+        });
+        assert!(parsed.check_layout_bounds().is_err()); // No mixed legacy/split layout.
+        assert!(
+            pool.checkpoint_retained_with_options(
+                &temp.path().join("refuse"),
+                exact,
+                PoolCheckpointOptions {
+                    packed: false,
+                    group_metadata: true,
+                    byte_budget: None,
+                }
+            )
+            .is_err()
+        );
+        assert!(!temp.path().join("refuse").exists());
     }
 
     #[test]

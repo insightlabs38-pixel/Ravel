@@ -302,7 +302,7 @@ impl MetadataPacks {
     }
 }
 
-fn numbered_name(index: usize) -> String {
+pub(crate) fn numbered_name(index: usize) -> String {
     format!("metadata-v1-{index:02}.pack")
 }
 
@@ -563,7 +563,7 @@ impl LoosePool {
     }
 }
 
-fn check_group_catalog(storage: &[GroupedMetadataStorage]) -> io::Result<()> {
+pub(crate) fn check_group_catalog(storage: &[GroupedMetadataStorage]) -> io::Result<()> {
     if !(2..=MAX_METADATA_GROUPS).contains(&storage.len()) {
         return invalid("metadata group catalog has an invalid group count");
     }
