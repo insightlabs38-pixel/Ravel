@@ -70,7 +70,7 @@ impl DiskCheckpoint {
         }
     }
 
-    fn checked_roots(&self) -> io::Result<Vec<(Kind, ObjectId)>> {
+    fn check_layout_bounds(&self) -> io::Result<()> {
         if self.schema != 1
             || self.pool.is_nil()
             || !self.source.is_absolute()
@@ -78,7 +78,6 @@ impl DiskCheckpoint {
             || self.members.len() > 16
             || self.roots.len() > 1_000_000
             || self.objects > 1_000_000
-            || self.payload_bytes > bundle::MAX_BYTES
             || self
                 .grouped
                 .is_some_and(|g| !self.packed || g.records > self.objects)
@@ -87,6 +86,11 @@ impl DiskCheckpoint {
                 "retained checkpoint exceeds its format or scope bounds",
             ));
         }
+        Ok(())
+    }
+
+    fn checked_roots(&self) -> io::Result<Vec<(Kind, ObjectId)>> {
+        self.check_layout_bounds()?;
         let mut paths = HashSet::new();
         for (i, member) in self.members.iter().enumerate() {
             if member.repository.is_nil()
@@ -122,10 +126,24 @@ impl DiskCheckpoint {
 
 type Inventory = BTreeMap<ObjectId, Kind>;
 
+fn charge_checkpoint(total: &mut u64, bytes: u64, budget: Option<u64>) -> io::Result<()> {
+    let next = total
+        .checked_add(bytes)
+        .ok_or_else(|| invalid("shared pool checkpoint byte count overflow"))?;
+    if next > budget.unwrap_or(bundle::MAX_BYTES) {
+        return Err(invalid(
+            "shared pool checkpoint exceeds the decoded byte budget",
+        ));
+    }
+    *total = next;
+    Ok(())
+}
+
 fn inventory(
     pool: &LoosePool,
     roots: &[(Kind, ObjectId)],
     deep: bool,
+    budget: Option<u64>,
 ) -> io::Result<(Inventory, u64)> {
     let mut inventory = BTreeMap::new();
     let bytes = std::cell::Cell::new(0);
@@ -139,7 +157,7 @@ fn inventory(
         deep,
         |size| {
             let mut total = bytes.get();
-            bundle::add_budget(&mut total, size)?;
+            charge_checkpoint(&mut total, size, budget)?;
             bytes.set(total);
             Ok(())
         },
@@ -167,7 +185,10 @@ fn independent(a: &Path, b: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn read_image(path: &Path) -> io::Result<(DiskCheckpoint, PoolCheckpoint, LoosePool)> {
+fn read_image(
+    path: &Path,
+    budget: Option<u64>,
+) -> io::Result<(DiskCheckpoint, PoolCheckpoint, LoosePool)> {
     let root = fs::canonicalize(path)?;
     let directory = Dir::open_ambient_dir(&root, ambient_authority())?;
     let mut opts = OpenOptions::new();
@@ -185,6 +206,13 @@ fn read_image(path: &Path) -> io::Result<(DiskCheckpoint, PoolCheckpoint, LooseP
         &bytes,
         "retained checkpoint manifest is not canonical",
     )?;
+    // Admit the declared decoded total before opening any object or pack.
+    logical.check_layout_bounds()?;
+    if logical.payload_bytes > budget.unwrap_or(bundle::MAX_BYTES) {
+        return Err(invalid(
+            "shared pool checkpoint exceeds the decoded byte budget",
+        ));
+    }
     let receipt = logical.receipt(&bytes);
     let pool = LoosePool::open_existing(&root)?;
     if let Some(group) = logical.grouped {
@@ -204,7 +232,7 @@ impl SharedPool {
         into: &Path,
         expected_roots: ObjectId,
     ) -> io::Result<PoolCheckpoint> {
-        self.checkpoint_retained_with_layout(into, expected_roots, false)
+        self.checkpoint_retained_with_budget(into, expected_roots, false, None)
     }
 
     /// Write the same retained closure into a compact inert checkpoint.
@@ -213,14 +241,15 @@ impl SharedPool {
         into: &Path,
         expected_roots: ObjectId,
     ) -> io::Result<PoolCheckpoint> {
-        self.checkpoint_retained_with_layout(into, expected_roots, true)
+        self.checkpoint_retained_with_budget(into, expected_roots, true, None)
     }
 
-    fn checkpoint_retained_with_layout(
+    pub fn checkpoint_retained_with_budget(
         &self,
         into: &Path,
         expected_roots: ObjectId,
         packed: bool,
+        budget: Option<u64>,
     ) -> io::Result<PoolCheckpoint> {
         if !cfg!(any(target_os = "linux", target_os = "macos", windows)) {
             return Err(io::Error::new(
@@ -242,7 +271,7 @@ impl SharedPool {
         for member in &capture.members {
             independent(&member.root, &into)?;
         }
-        let (objects, payload_bytes) = inventory(&source, &capture.roots, false)?;
+        let (objects, payload_bytes) = inventory(&source, &capture.roots, false, budget)?;
         let mut manifest = DiskCheckpoint {
             schema: 1,
             pool: self.id,
@@ -265,16 +294,29 @@ impl SharedPool {
                 let target = LoosePool::open(staged)?;
                 let mut written = 0;
                 if packed {
-                    manifest.grouped =
-                        pack_image(&source, &target, &objects, &mut written)?.map(|entry| Group {
-                            records: entry.records,
-                            bytes: entry.bytes,
-                        });
+                    manifest.grouped = pack_image(
+                        &source,
+                        &target,
+                        &objects,
+                        &mut written,
+                        Some(payload_bytes),
+                    )?
+                    .map(|entry| Group {
+                        records: entry.records,
+                        bytes: entry.bytes,
+                    });
                 } else {
-                    bundle::copy_private_pool_records(&source, &target, &objects, &mut written)?;
+                    copy_checkpoint_records(
+                        &source,
+                        &target,
+                        &objects,
+                        &mut written,
+                        payload_bytes,
+                    )?;
                 }
                 crate::bundle::restore_cut("pool-checkpoint-after-copy");
-                let (found, canonical_bytes) = inventory(&target, &capture.roots, true)?;
+                let (found, canonical_bytes) =
+                    inventory(&target, &capture.roots, true, Some(payload_bytes))?;
                 if found != objects || written != payload_bytes || canonical_bytes != payload_bytes
                 {
                     return Err(invalid("retained checkpoint differs after object copy"));
@@ -306,7 +348,14 @@ impl SharedPool {
 
     /// Validate all encoded roots and every object reachable through them.
     pub fn verify_retained_checkpoint(path: &Path) -> io::Result<PoolCheckpoint> {
-        let (manifest, receipt, image) = read_image(path)?;
+        Self::verify_retained_checkpoint_with_budget(path, None)
+    }
+
+    pub fn verify_retained_checkpoint_with_budget(
+        path: &Path,
+        budget: Option<u64>,
+    ) -> io::Result<PoolCheckpoint> {
+        let (manifest, receipt, image) = read_image(path, budget)?;
         check_image(&manifest, &image)?;
         Ok(receipt)
     }
@@ -318,9 +367,18 @@ impl SharedPool {
         path: &Path,
         expect: ObjectId,
     ) -> io::Result<PoolRecoveryCheck> {
+        self.check_retained_recovery_with_budget(path, expect, None)
+    }
+
+    pub fn check_retained_recovery_with_budget(
+        &self,
+        path: &Path,
+        expect: ObjectId,
+        budget: Option<u64>,
+    ) -> io::Result<PoolRecoveryCheck> {
         let path = fs::canonicalize(path)?;
         independent(&self.root, &path)?;
-        let (manifest, checkpoint, image) = read_image(&path)?;
+        let (manifest, checkpoint, image) = read_image(&path, budget)?;
         if checkpoint.checkpoint != expect.to_string() {
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
@@ -381,7 +439,7 @@ impl SharedPool {
         into: &Path,
         expect: ObjectId,
     ) -> io::Result<PoolCheckpoint> {
-        Self::recover_checkpoint_layout(path, into, expect, false)
+        Self::recover_retained_checkpoint_with_budget(path, into, expect, false, None)
     }
 
     /// Install a new compact-format pool from an inert exact checkpoint.
@@ -391,14 +449,15 @@ impl SharedPool {
         into: &Path,
         expect: ObjectId,
     ) -> io::Result<PoolCheckpoint> {
-        Self::recover_checkpoint_layout(path, into, expect, true)
+        Self::recover_retained_checkpoint_with_budget(path, into, expect, true, None)
     }
 
-    fn recover_checkpoint_layout(
+    pub fn recover_retained_checkpoint_with_budget(
         path: &Path,
         into: &Path,
         expect: ObjectId,
         packed_live: bool,
+        budget: Option<u64>,
     ) -> io::Result<PoolCheckpoint> {
         let image_path = fs::canonicalize(path)?;
         if !cfg!(any(target_os = "linux", target_os = "macos", windows)) {
@@ -409,7 +468,7 @@ impl SharedPool {
         }
         let into = destination(into)?;
         independent(&image_path, &into)?;
-        let (manifest, mut receipt, image) = read_image(&image_path)?;
+        let (manifest, mut receipt, image) = read_image(&image_path, budget)?;
         if receipt.checkpoint != expect.to_string() {
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
@@ -428,12 +487,25 @@ impl SharedPool {
                 let target = LoosePool::open(staged)?;
                 let mut written = 0;
                 let layout = if packed_live {
-                    SharedStorage::Compact(pack_image(&image, &target, &objects, &mut written)?)
+                    SharedStorage::Compact(pack_image(
+                        &image,
+                        &target,
+                        &objects,
+                        &mut written,
+                        Some(manifest.payload_bytes),
+                    )?)
                 } else {
-                    bundle::copy_private_pool_records(&image, &target, &objects, &mut written)?;
+                    copy_checkpoint_records(
+                        &image,
+                        &target,
+                        &objects,
+                        &mut written,
+                        manifest.payload_bytes,
+                    )?;
                     SharedStorage::Ordinary
                 };
-                if inventory(&target, &roots, true)? != (objects, manifest.payload_bytes)
+                if inventory(&target, &roots, true, Some(manifest.payload_bytes))?
+                    != (objects, manifest.payload_bytes)
                     || written != manifest.payload_bytes
                 {
                     return Err(invalid("recovered shared pool retained closure differs"));
@@ -456,21 +528,33 @@ impl SharedPool {
     }
 }
 
+fn copy_checkpoint_records(
+    source: &LoosePool,
+    target: &LoosePool,
+    records: &Inventory,
+    bytes: &mut u64,
+    expected: u64,
+) -> io::Result<()> {
+    bundle::copy_private_pool_records_with_budget(source, target, records, bytes, Some(expected))
+}
+
 fn pack_image(
     source: &LoosePool,
     target: &LoosePool,
     records: &Inventory,
     bytes: &mut u64,
+    budget: Option<u64>,
 ) -> io::Result<Option<crate::pool::GroupedMetadataStorage>> {
-    let grouped = target
-        .group_fresh_clone_metadata(source, records, false, |n| bundle::add_budget(bytes, n))?;
+    let grouped = target.group_fresh_clone_metadata(source, records, false, |n| {
+        charge_checkpoint(bytes, n, budget)
+    })?;
     if grouped.is_none() {
         target.populate_provisional(|population| {
             bundle::copy_local_records(
                 source,
                 population,
                 records.iter().filter(|(_, kind)| **kind != Kind::Blob),
-                |n| bundle::add_budget(bytes, n),
+                |n| charge_checkpoint(bytes, n, budget),
             )
         })?;
     }
@@ -479,7 +563,7 @@ fn pack_image(
         for (&id, &kind) in records {
             if kind == Kind::Blob {
                 source.feed_provisional_blob(id, |len, mut input| {
-                    bundle::add_budget(bytes, len)?;
+                    charge_checkpoint(bytes, len, budget)?;
                     writer.push(&mut input, id, len)
                 })?;
             }
@@ -503,7 +587,7 @@ fn require_source_offline(source: &Path) -> io::Result<()> {
 type VerifiedInventory = (Vec<(Kind, ObjectId)>, Inventory);
 fn check_image(manifest: &DiskCheckpoint, image: &LoosePool) -> io::Result<VerifiedInventory> {
     let roots = manifest.checked_roots()?;
-    let (objects, payload_bytes) = inventory(image, &roots, true)?;
+    let (objects, payload_bytes) = inventory(image, &roots, true, Some(manifest.payload_bytes))?;
     if objects.len() != manifest.objects || payload_bytes != manifest.payload_bytes {
         return Err(invalid(
             "retained checkpoint object inventory does not match",
@@ -532,6 +616,81 @@ mod tests {
             filename.as_bytes().to_vec(),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn checkpoint_operations_admit_bytes_independently_and_keep_v1_identity() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let source = root.join("pool");
+        let member = root.join("member");
+        let image = root.join("image");
+        let duplicate = root.join("exact-same-image");
+        let recovered = root.join("recovered");
+        fs::create_dir(&member).unwrap();
+        let pool = SharedPool::initialize(&source).unwrap();
+        let repo = Repository::initialize_shared(&member, &pool).unwrap();
+        let tip = commit(&repo, "data", b"independently admitted retained bytes");
+        let root_set = pool
+            .audit_frozen_roots(true)
+            .unwrap()
+            .frozen_root_capture
+            .unwrap()
+            .root_set
+            .parse()
+            .unwrap();
+        let ordinary = pool.checkpoint_retained_packed(&image, root_set).unwrap();
+        let expected = ordinary.checkpoint.parse().unwrap();
+        let bytes = ordinary.payload_bytes;
+        assert!(bytes > 1);
+        let under = Some(bytes - 1);
+        let enough = Some(bytes);
+        assert!(
+            pool.checkpoint_retained_with_budget(&duplicate, root_set, true, under)
+                .is_err()
+        );
+        assert!(!duplicate.exists());
+        let exact = pool
+            .checkpoint_retained_with_budget(&duplicate, root_set, true, enough)
+            .unwrap();
+        assert_eq!(exact.checkpoint, ordinary.checkpoint);
+        assert!(SharedPool::verify_retained_checkpoint_with_budget(&image, under).is_err());
+        assert_eq!(
+            SharedPool::verify_retained_checkpoint_with_budget(&image, enough)
+                .unwrap()
+                .checkpoint,
+            ordinary.checkpoint
+        );
+        assert!(
+            pool.check_retained_recovery_with_budget(&image, expected, under)
+                .is_err()
+        );
+        assert!(
+            pool.check_retained_recovery_with_budget(&image, expected, enough)
+                .unwrap()
+                .exact_root_set
+        );
+        drop(repo);
+        fs::rename(&source, root.join("original-offline")).unwrap();
+        assert!(
+            SharedPool::recover_retained_checkpoint_with_budget(
+                &image, &recovered, expected, true, under
+            )
+            .is_err()
+        );
+        assert!(!recovered.exists());
+        let installed = SharedPool::recover_retained_checkpoint_with_budget(
+            &image, &recovered, expected, true, enough,
+        )
+        .unwrap();
+        assert_eq!(installed.checkpoint, ordinary.checkpoint);
+        Repository::rebind_shared_pool(&member, &recovered, pool.id()).unwrap();
+        let restored = Repository::open(&member).unwrap();
+        assert_eq!(
+            restored.read_branch(&"main".parse().unwrap()).unwrap(),
+            Some(tip)
+        );
+        assert!(restored.verify(true).unwrap().deep);
     }
 
     #[test]
@@ -893,7 +1052,7 @@ mod metered_inventory_tests {
             }]);
             let id = pool.put_metadata(&tree).unwrap();
             for deep in [false, true] {
-                let checked = inventory(&pool, &[(Kind::Tree, id)], deep);
+                let checked = inventory(&pool, &[(Kind::Tree, id)], deep, None);
                 if valid {
                     let (objects, bytes) = checked.unwrap();
                     assert_eq!(

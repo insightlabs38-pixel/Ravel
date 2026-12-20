@@ -256,3 +256,21 @@ slow candidate observation in each. Small-control runs remain dominated
 by startup. [Raw paired data](../../research/storage/RETAINED_INVENTORY_PAIRED.jsonl);
 [fixture builder](../../../scripts/build-retained-inventory-fixtures.py) and
 [paired verifier](../../../scripts/benchmark-retained-inventory.py).
+
+### Larger retained shared pools
+
+`pool checkpoint`, `pool verify-checkpoint`, `pool check-recovery`, and
+`pool recover-checkpoint` each accept `--byte-budget BYTES`. The default
+remains 2 GiB. Each receiving command applies its own budget before
+opening archived object storage and checks actual decoded content against
+the declaration. A budget supplied during creation does not authorize
+later verification or recovery. The v1 checkpoint representation, root
+receipt, member identities, and offline rebind requirements are unchanged.
+
+In the [two-history holdout](../../research/storage/SHARED_POOL_WIDE_CHECKPOINT_REAL.json),
+a 2,240,388,748-byte retained closure was checkpointed, independently
+verified, and recovered with the original shared pool offline. Both
+members explicitly rebound and passed deep verification. A selected
+2 GiB-plus file matched byte-for-byte. Under-budget controls did not
+publish either a checkpoint or a replacement. Reproduce with
+`scripts/wide-shared-pool-checkpoint-holdout.sh`.
