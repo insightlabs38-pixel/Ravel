@@ -30,7 +30,10 @@ mod windows {
         // Exceeds every qualification window. An unsuccessful probe still
         // cannot leave an indefinitely sleeping test fixture.
         thread::sleep(Duration::from_secs(24));
-        Ok(())
+        fs::write(
+            scratch.join("normal-end"),
+            b"holder completed without cancellation",
+        )
     }
 
     fn worker(binary: &Path, scratch: &Path) -> io::Result<()> {
@@ -142,16 +145,18 @@ mod windows {
         fs::create_dir(&cancel)?;
         let (job, mut child) = spawn_owned(binary, &cancel)?;
         let handle = wait_ready(&cancel)?;
+        if child.try_wait()?.is_some() {
+            return Err(io::Error::other("direct child exited before cancellation"));
+        }
         drop(job);
         released("explicit cancellation did not release descendant", &handle)?;
-        until(
-            "explicit cancellation did not terminate child",
-            || match child.try_wait()? {
-                None => Ok(false),
-                Some(status) if !status.success() => Ok(true),
-                Some(_) => Err(io::Error::other("cancelled child exited successfully")),
-            },
-        )?;
+        // Kill-on-close is an OS lifecycle operation, not a child verdict.
+        until("explicit cancellation did not terminate child", || {
+            Ok(child.try_wait()?.is_some())
+        })?;
+        if cancel.join("normal-end").exists() {
+            return Err(io::Error::other("descendant completed before cancellation"));
+        }
         println!("Explicit cancel released the live descendant and direct child.");
 
         let crash = scratch.path().join("crash");
@@ -167,6 +172,11 @@ mod windows {
             .write(true)
             .open(crash.join("held"))?;
         released("abrupt owner exit did not release descendant", &handle)?;
+        if crash.join("normal-end").exists() {
+            return Err(io::Error::other(
+                "descendant completed before the owner cut",
+            ));
+        }
         println!("Owner cut after assignment released the live descendant.");
         Ok(())
     }

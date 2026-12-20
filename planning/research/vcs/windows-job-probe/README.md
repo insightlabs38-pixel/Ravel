@@ -17,7 +17,9 @@ after successful assignment. EOF before release means no work starts.
 The [Windows kernel Job](https://learn.microsoft.com/en-us/windows/win32/procthread/job-objects)
 owns the assigned process tree across explicit cancellation and abrupt
 owner exit. The native test requires a live grandchild lock to be held
-before exercising either path. A separate early-cut test requires that the
+before exercising either path and that the holder never writes its natural
+completion marker. It does not interpret the kernel's exit code as a task
+result. A separate early-cut test requires that the
 unassigned helper receives EOF and never starts the task. Test children
 only access disposable fixture paths. The launcher does not select a
 process by name or PID.
