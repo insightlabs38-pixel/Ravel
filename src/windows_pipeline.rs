@@ -76,6 +76,42 @@ impl RunStore {
         retry_of: Option<Uuid>,
         materialize: impl FnOnce(&Path) -> io::Result<()>,
     ) -> io::Result<RunReceipt> {
+        self.run_windows_scoped(plan, RunScope::Full, retry_of, materialize)
+    }
+
+    /// Run a pinned Project Snapshot for local Windows development. This
+    /// scope is not eligible for protected validation or release promotion.
+    pub fn run_windows_project_snapshot(
+        project: &crate::project::Project,
+        selector: &crate::snapshots::SnapshotSelector,
+        component: &str,
+        pipeline: &crate::path::RepoPath,
+        output_budget: Option<u64>,
+    ) -> io::Result<RunReceipt> {
+        let plan = project.pipeline_plan(selector, component, pipeline)?;
+        if plan.definition.uses_oci() || plan.definition.isolated_jobs.is_some() {
+            return Err(bad(
+                "Windows trusted execution supports serial native tasks only",
+            ));
+        }
+        let store = Self::open(&project.info().root.join(crate::project::METADATA), true)?
+            .with_artifact_byte_budget(output_budget);
+        let exact = crate::snapshots::SnapshotSelector::Id(plan.history);
+        store.run_windows_scoped(
+            &plan,
+            RunScope::WindowsProjectSnapshot(plan.history),
+            None,
+            |into| project.materialize_snapshot(&exact, into).map(|_| ()),
+        )
+    }
+
+    fn run_windows_scoped(
+        &self,
+        plan: &PipelinePlan,
+        scope: RunScope<'_>,
+        retry_of: Option<Uuid>,
+        materialize: impl FnOnce(&Path) -> io::Result<()>,
+    ) -> io::Result<RunReceipt> {
         if plan.definition.uses_oci() || plan.definition.isolated_jobs.is_some() {
             return Err(bad(
                 "Windows trusted execution supports serial native tasks only",
@@ -85,7 +121,7 @@ impl RunStore {
             .map(PathBuf::from)
             .filter(|p| p.is_absolute())
             .ok_or_else(|| bad("Windows SystemRoot is unavailable"))?;
-        let (id, run, _owner) = self.begin_owned_execution(plan, RunScope::Full, retry_of, None)?;
+        let (id, run, _owner) = self.begin_owned_execution(plan, scope, retry_of, None)?;
         let db = self.connection()?;
         if db
             .execute(

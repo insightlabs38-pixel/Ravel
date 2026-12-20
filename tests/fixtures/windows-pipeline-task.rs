@@ -10,6 +10,11 @@ fn main() -> io::Result<()> {
     match env::args().nth(1).as_deref() {
         Some("write") => fs::write("result.txt", b"candidate\r\n"),
         Some("read") => io::stdout().write_all(&fs::read("result.txt")?),
+        Some("compose") => {
+            let mut bytes = fs::read("app/input.txt")?;
+            bytes.extend(fs::read("lib/input.txt")?);
+            fs::write("result.txt", bytes)
+        }
         Some("logger") => {
             io::stdout().write_all(&vec![b'x'; 1_100_000])?;
             io::stderr().write_all(b"bounded stderr")

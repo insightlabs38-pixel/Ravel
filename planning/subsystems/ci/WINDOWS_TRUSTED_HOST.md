@@ -3,8 +3,16 @@
 Build with `--features windows-host` for a native Windows binary, then run
 `ravel pipeline run PIPELINE.toml --trusted-host` from a standalone
 repository. The runner materializes only the frozen native Commit.
-The supported first profile is serial native tasks: no Docker, Project
-watch, cache reuse, isolated jobs, or protected Project validation.
+For an explicitly selected Project Snapshot, use
+`ravel pipeline run PIPELINE.toml --trusted-host --snapshot SNAPSHOT --component NAME`
+from that Project. Ravel verifies and materializes the exact composition,
+even when either independent worktree has uncommitted changes. The Project
+Run is scoped to development and cannot authorize protected validation
+or release promotion; its outputs are available with `pipeline artifacts
+RUN_ID --project`. Proposal execution and Project retries are not enabled.
+
+Both profiles support serial native tasks, not Docker, Project watches,
+cache reuse, isolated jobs, or sandboxed execution.
 
 Use a native `.exe` name from the fixed Windows system tool directories,
 an explicit absolute tool path, or an executable inside the captured task
@@ -18,7 +26,8 @@ must report zero active members before outputs are captured. Cancellation
 and deadlines close the Job and record the controller's decision rather
 than interpreting the exit code as success. Logs are drained with retained
 size bounds. An interrupted Run can be marked with
-`ravel pipeline recover RUN_ID`; recovery does not reexecute its tasks.
+`ravel pipeline recover RUN_ID` (add `--project` for a Project Run);
+recovery does not reexecute its tasks.
 
 The process-lifetime mechanism was tested natively, including zero active
 members and owner exit on both sides of assignment. The Windows pipeline

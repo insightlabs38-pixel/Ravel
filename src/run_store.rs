@@ -26,6 +26,8 @@ pub(crate) enum RunScope<'a> {
     Projected(ObjectId),
     Composition(ObjectId),
     ProposalPreview(Uuid),
+    #[cfg(all(windows, feature = "windows-host"))]
+    WindowsProjectSnapshot(ObjectId),
 }
 
 pub(crate) fn projected_scope(id: ObjectId) -> serde_json::Value {
@@ -333,6 +335,10 @@ impl RunStore {
             RunScope::ProposalPreview(operation) => {
                 Some(serde_json::json!({"proposal_preview": operation.to_string()}).to_string())
             }
+            #[cfg(all(windows, feature = "windows-host"))]
+            RunScope::WindowsProjectSnapshot(snapshot) => Some(
+                serde_json::json!({"windows_project_snapshot": snapshot.to_string()}).to_string(),
+            ),
         };
         if let Some(prior) = retry_of {
             if impact.is_some() {

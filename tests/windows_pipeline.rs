@@ -146,6 +146,141 @@ fn windows_serial_pipeline_captures_verified_outputs_and_leaves_source_untouched
 }
 
 #[test]
+fn windows_project_run_checks_exact_two_component_snapshot_without_release_authority() {
+    use ravel::{project::Project, project_manifest::ComponentSpec, snapshots::SnapshotSelector};
+    use std::collections::BTreeMap;
+    let root = tempfile::tempdir().unwrap();
+    let exe = fixture(root.path());
+    let project_dir = root.path().join("workspace");
+    fs::create_dir(&project_dir).unwrap();
+    let project = Project::initialize(&project_dir, "windows-project").unwrap();
+    let main = "main".parse().unwrap();
+    for name in ["app", "lib"] {
+        let local = root.path().join(name);
+        fs::create_dir(&local).unwrap();
+        let repo = Repository::initialize(&local).unwrap();
+        fs::write(local.join("input.txt"), format!("pinned {name}\r\n")).unwrap();
+        repo.stage_files(vec!["input.txt".parse().unwrap()])
+            .unwrap();
+        write_plan(
+            &repo,
+            &local,
+            &format!(
+                "schema=1\nname='windows-project'\n[[tasks]]\nname='build'\nargv=[{exe},'compose']\noutputs=['result.txt']\n"
+            ),
+        );
+        project
+            .add_component(
+                &repo,
+                ComponentSpec {
+                    name: name.into(),
+                    mount: name.into(),
+                    role: "source".into(),
+                    requires: vec![],
+                },
+            )
+            .unwrap();
+    }
+    let proposal = project
+        .prepare_snapshot(&main, None, &BTreeMap::new())
+        .unwrap();
+    let frozen = project.resume_snapshot(proposal.operation).unwrap();
+    let selector = SnapshotSelector::Id(frozen.id);
+    for name in ["app", "lib"] {
+        fs::write(
+            root.path().join(name).join("input.txt"),
+            format!("dirty {name}"),
+        )
+        .unwrap();
+        fs::write(
+            root.path().join(name).join("pipeline.toml"),
+            "dirty pipeline",
+        )
+        .unwrap();
+    }
+    let call = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_ravel"))
+            .arg("--at")
+            .arg(&project_dir)
+            .arg("--json")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let output = call(&[
+        "pipeline",
+        "run",
+        "pipeline.toml",
+        "--trusted-host",
+        "--snapshot",
+        &frozen.id.to_string(),
+        "--component",
+        "app",
+    ]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let receipt: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let run = &receipt["run"];
+    assert_eq!(run["history"], frozen.id.to_string());
+    assert_eq!(run["state"], "succeeded");
+    assert_eq!(run["full_coverage"], false);
+    assert_eq!(
+        run["impact"]["windows_project_snapshot"],
+        frozen.id.to_string()
+    );
+    let run_id = run["id"].as_str().unwrap();
+    let id = run_id.parse().unwrap();
+    let recovered = call(&["pipeline", "recover", run_id, "--project"]);
+    assert!(
+        recovered.status.success(),
+        "{}",
+        String::from_utf8_lossy(&recovered.stderr)
+    );
+    let unchanged: Value = serde_json::from_slice(&recovered.stdout).unwrap();
+    assert_eq!(&unchanged["run"], run);
+    let text = Command::new(env!("CARGO_BIN_EXE_ravel"))
+        .arg("--at")
+        .arg(&project_dir)
+        .args(["pipeline", "recover", run_id, "--project"])
+        .output()
+        .unwrap();
+    assert!(text.status.success());
+    assert!(String::from_utf8_lossy(&text.stdout).contains("Windows Project development only"));
+    let store =
+        ravel::run_store::RunStore::open_read_only(&project_dir.join(".ravel-project")).unwrap();
+    let outputs = store.run_artifacts(id).unwrap();
+    assert_eq!(outputs.len(), 1);
+    let artifact = &outputs[0].1;
+    let result = root.path().join("result");
+    store
+        .materialize_artifact(artifact.id.parse().unwrap(), &result)
+        .unwrap();
+    assert_eq!(
+        fs::read(result.join("result.txt")).unwrap(),
+        b"pinned app\r\npinned lib\r\n"
+    );
+    let rollout = ravel::project_release::ReleaseSpec::parse(
+        "schema=1\nmigration='none'\n[[services]]\nname='site'\ntask='build'\n",
+    )
+    .unwrap();
+    assert!(
+        project
+            .release_plan(&selector, id, &rollout)
+            .unwrap_err()
+            .to_string()
+            .contains("successful full Run")
+    );
+    assert_eq!(
+        fs::read(root.path().join("app/input.txt")).unwrap(),
+        b"dirty app"
+    );
+    assert_eq!(project.snapshot_ref(&main).unwrap(), Some(frozen.id));
+}
+
+#[test]
 fn windows_timeout_is_not_success_even_if_termination_exit_code_is_zero() {
     let root = tempfile::tempdir().unwrap();
     let repo = Repository::initialize(root.path()).unwrap();

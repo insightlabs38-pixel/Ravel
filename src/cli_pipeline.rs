@@ -790,9 +790,7 @@ pub(super) fn run(cli: &crate::Cli, c: &PipelineCommand) -> io::Result<()> {
             {
                 if !trusted_host
                     || *docker
-                    || source.snapshot.is_some()
                     || source.proposal.is_some()
-                    || source.component.is_some()
                     || focus_from.is_some()
                     || observed_from.is_some()
                     || !depfile.is_empty()
@@ -803,22 +801,46 @@ pub(super) fn run(cli: &crate::Cli, c: &PipelineCommand) -> io::Result<()> {
                     || host_cache_from_project.is_some()
                 {
                     return Err(bad(
-                        "Windows trusted execution currently supports serial standalone pipelines only",
+                        "Windows trusted execution supports serial standalone or exact Project tasks, without reuse or protected proposals",
                     ));
                 }
-                let context = Source::context(cli, false)?;
-                let plan = context.plan(source)?;
-                let Source::Native(repo) = &context else {
-                    return Err(bad(
-                        "Windows trusted execution requires a standalone repository",
-                    ));
+                let context = Source::context(cli, source.snapshot.is_some())?;
+                let receipt = match &context {
+                    Source::Native(repo) => {
+                        if source.component.is_some() {
+                            return Err(bad("a Windows Project component requires --snapshot"));
+                        }
+                        let plan = context.plan(source)?;
+                        RunStore::open(&context.metadata(), true)?
+                            .with_artifact_byte_budget(*output_budget)
+                            .run_windows_trusted(&plan, *retry_of, |at| {
+                                repo.materialize(&Revision::Commit(plan.history), at)
+                                    .map(|_| ())
+                            })?
+                    }
+                    Source::Project(project) => {
+                        if retry_of.is_some() {
+                            return Err(bad(
+                                "start a new explicitly pinned Windows Project Run instead of --retry-of",
+                            ));
+                        }
+                        let selector = source
+                            .snapshot
+                            .as_ref()
+                            .ok_or_else(|| bad("a Windows Project Run requires --snapshot"))?;
+                        let component = source
+                            .component
+                            .as_deref()
+                            .ok_or_else(|| bad("a Windows Project Run requires --component"))?;
+                        RunStore::run_windows_project_snapshot(
+                            project,
+                            selector,
+                            component,
+                            &source.path,
+                            *output_budget,
+                        )?
+                    }
                 };
-                let receipt = RunStore::open(&context.metadata(), true)?
-                    .with_artifact_byte_budget(*output_budget)
-                    .run_windows_trusted(&plan, *retry_of, |at| {
-                        repo.materialize(&Revision::Commit(plan.history), at)
-                            .map(|_| ())
-                    })?;
                 print(cli, &receipt)?;
                 if receipt.state != "succeeded" {
                     return Err(io::Error::other(format!(
@@ -1210,12 +1232,6 @@ pub(super) fn run(cli: &crate::Cli, c: &PipelineCommand) -> io::Result<()> {
         PipelineCommand::Recover { id, project } => {
             #[cfg(any(unix, all(windows, feature = "windows-host")))]
             {
-                #[cfg(all(windows, feature = "windows-host"))]
-                if *project {
-                    return Err(bad(
-                        "Windows trusted recovery supports standalone repositories only",
-                    ));
-                }
                 let context = Source::context(cli, *project)?;
                 print(
                     cli,
@@ -1244,6 +1260,13 @@ fn print(cli: &crate::Cli, receipt: &RunReceipt) -> io::Result<()> {
             "scoped input execution"
         } else if receipt.full_coverage {
             "full pipeline"
+        } else if receipt
+            .impact
+            .as_ref()
+            .and_then(|scope| scope.get("windows_project_snapshot"))
+            .is_some()
+        {
+            "Windows Project development only"
         } else {
             "focused coverage"
         };
