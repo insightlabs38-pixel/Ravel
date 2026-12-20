@@ -376,7 +376,20 @@ impl Project {
         compact: bool,
         byte_budget: Option<u64>,
     ) -> io::Result<ProjectExchangeReceipt> {
-        self.with_archive_refs(primary, |input, bindings| {
+        self.write_selected_ref_bundle(primary, &[], into, compact, byte_budget)
+    }
+
+    /// Capture explicit ref names and their exact closure in one database
+    /// view. An empty selection keeps the existing all-ref backup policy.
+    pub fn write_selected_ref_bundle(
+        &self,
+        primary: &BranchName,
+        refs: &[BranchName],
+        into: &Path,
+        compact: bool,
+        byte_budget: Option<u64>,
+    ) -> io::Result<ProjectExchangeReceipt> {
+        self.with_archive_refs(primary, refs, |input, bindings| {
             write_bundle(input, bindings, into, compact, byte_budget)
         })
     }
@@ -399,7 +412,19 @@ impl Project {
         into: &Path,
         admission: delta::DeltaBudgets,
     ) -> io::Result<delta::DeltaReceipt> {
-        self.with_archive_refs(primary, |input, bindings| {
+        self.write_selected_ref_delta(primary, &[], base, into, admission)
+    }
+
+    /// Increment from an exact base to a selected current ref closure.
+    pub fn write_selected_ref_delta(
+        &self,
+        primary: &BranchName,
+        refs: &[BranchName],
+        base: &Path,
+        into: &Path,
+        admission: delta::DeltaBudgets,
+    ) -> io::Result<delta::DeltaReceipt> {
+        self.with_archive_refs(primary, refs, |input, bindings| {
             delta::create_live(input, bindings, base, into, admission)
         })
     }
@@ -407,9 +432,13 @@ impl Project {
     fn with_archive_refs<T>(
         &self,
         primary: &BranchName,
+        refs: &[BranchName],
         write: impl FnOnce(&Selection, &ArchiveBindings) -> io::Result<T>,
     ) -> io::Result<T> {
-        let (heads, (snapshots, manifests, bindings)) = self.exchange_ref_selection()?;
+        if !refs.is_empty() && !refs.contains(primary) {
+            return Err(invalid("primary Project ref must be explicitly selected"));
+        }
+        let (heads, (snapshots, manifests, bindings)) = self.exchange_named_refs(refs)?;
         let input = Selection {
             project: self.info().id,
             manifests,
@@ -2575,6 +2604,68 @@ mod tests {
         let excess = t.path().join("too-many.ravel");
         assert!(project.write_ref_bundle(&main, &excess).is_err());
         assert!(!excess.exists());
+        let alias: BranchName = "alias-2".parse().unwrap();
+        let missing_child: BranchName = "alias".parse().unwrap();
+        for names in [
+            vec![alias.clone()],
+            vec![main.clone(), main.clone()],
+            vec![main.clone(), missing_child],
+        ] {
+            assert!(
+                project
+                    .write_selected_ref_bundle(&main, &names, &excess, true, None)
+                    .is_err()
+            );
+            assert!(!excess.exists());
+        }
+
+        let selected = [alias.clone(), main.clone()];
+        let output = t.path().join("selected.ravel");
+        let receipt = project
+            .write_selected_ref_bundle(&main, &selected, &output, true, None)
+            .unwrap();
+        assert_eq!(receipt.refs.len(), 2);
+        assert_eq!(receipt.snapshots, 1);
+        assert!(!receipt.refs.contains_key(side.as_str()));
+        let reordered = t.path().join("reordered.ravel");
+        project
+            .write_selected_ref_bundle(
+                &main,
+                &[main.clone(), alias.clone()],
+                &reordered,
+                true,
+                None,
+            )
+            .unwrap();
+        assert_eq!(fs::read(&output).unwrap(), fs::read(&reordered).unwrap());
+
+        let intent = project
+            .prepare_snapshot(&alias, Some(published.id), &BTreeMap::new())
+            .unwrap();
+        let moved = project.resume_snapshot(intent.operation).unwrap();
+        let delta = t.path().join("selected.delta");
+        project
+            .write_selected_ref_delta(
+                &main,
+                &selected,
+                &output,
+                &delta,
+                delta::DeltaBudgets::default(),
+            )
+            .unwrap();
+
+        // Use exact captured files after moving the source out of reach.
+        fs::rename(&root, t.path().join("source-offline")).unwrap();
+        let original_selection = t.path().join("original-selection");
+        let recovered = restore_ref_bundle(&output, &original_selection).unwrap();
+        assert_eq!(recovered.refs[alias.as_str()], published.id.to_string());
+        let after = t.path().join("updated-selection");
+        let recovered = restore_ref_delta(&output, &delta, &after).unwrap();
+        assert_eq!(recovered.snapshots, 2);
+        assert_eq!(recovered.refs.len(), 2);
+        assert_eq!(recovered.refs[main.as_str()], published.id.to_string());
+        assert_eq!(recovered.refs[alias.as_str()], moved.id.to_string());
+        assert!(!recovered.refs.contains_key(side.as_str()));
     }
 
     #[test]

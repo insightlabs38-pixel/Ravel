@@ -323,9 +323,35 @@ impl Project {
     }
 
     pub(crate) fn exchange_ref_selection(&self) -> io::Result<(ExchangeRefs, ExchangeSelection)> {
+        self.exchange_named_refs(&[])
+    }
+
+    pub(crate) fn exchange_named_refs(
+        &self,
+        names: &[BranchName],
+    ) -> io::Result<(ExchangeRefs, ExchangeSelection)> {
         let mut c = self.connection()?;
         let tx = c.transaction().map_err(sql_error)?;
-        let refs = list_snapshot_refs(&tx, MAX_EXCHANGE_REFS + 1)?;
+        let refs = if names.is_empty() {
+            list_snapshot_refs(&tx, MAX_EXCHANGE_REFS + 1)?
+        } else {
+            if names.len() > MAX_EXCHANGE_REFS {
+                return Err(invalid("Project ref archive selects too many refs"));
+            }
+            let mut selected: Vec<_> = names.iter().collect();
+            selected.sort_unstable_by(|a, b| a.as_str().cmp(b.as_str()));
+            if selected.windows(2).any(|pair| pair[0] == pair[1]) {
+                return Err(invalid("Project ref archive selects a duplicate ref"));
+            }
+            selected
+                .into_iter()
+                .map(|name| {
+                    let id = read_ref(&tx, name)?
+                        .ok_or_else(|| missing("selected Project ref does not exist"))?;
+                    Ok((name.clone(), id))
+                })
+                .collect::<io::Result<_>>()?
+        };
         if refs.is_empty() || refs.len() > MAX_EXCHANGE_REFS {
             return Err(invalid("Project ref archive requires 1–256 published refs"));
         }

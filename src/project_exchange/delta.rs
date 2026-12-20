@@ -741,7 +741,7 @@ mod tests {
         let root = Path::new(&root);
         let project = Project::open(&root.join("project")).unwrap();
         project
-            .with_archive_refs(&"main".parse().unwrap(), |input, bindings| {
+            .with_archive_refs(&"main".parse().unwrap(), &[], |input, bindings| {
                 create_live_with(
                     input,
                     bindings,

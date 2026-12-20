@@ -384,10 +384,13 @@ pub(super) enum ArchiveCommand {
         #[arg(long)]
         byte_budget: Option<u64>,
     },
-    /// Export every published ref and its deduplicated ancestor closure.
+    /// Export all or selected published refs and their exact ancestor closure.
     BundleRefs {
         #[arg(long, default_value = "main")]
         primary: ravel::refs::BranchName,
+        /// Exact published name to include; repeat and include the primary.
+        #[arg(long = "include-ref")]
+        refs: Vec<ravel::refs::BranchName>,
         #[arg(long)]
         into: PathBuf,
         /// Wrap the exact named-ref archive in a bounded Zstd frame.
@@ -439,6 +442,9 @@ pub(super) enum ArchiveCommand {
         base: PathBuf,
         #[arg(long, default_value = "main")]
         primary: ravel::refs::BranchName,
+        /// Exact published name to include; repeat and include the primary.
+        #[arg(long = "include-ref")]
+        refs: Vec<ravel::refs::BranchName>,
         #[arg(long)]
         into: PathBuf,
         #[command(flatten)]
@@ -1320,21 +1326,23 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
         ProjectCommand::Archive(ArchiveCommand::BundleDeltaLive {
             base,
             primary,
+            refs,
             into,
             admission,
         }) => {
             let receipt =
-                project.write_ref_delta_with_budgets(primary, base, into, (*admission).into())?;
+                project.write_selected_ref_delta(primary, refs, base, into, (*admission).into())?;
             print_delta(cli, &mut out, &receipt)
         }
         ProjectCommand::Archive(ArchiveCommand::BundleRefs {
             primary,
+            refs,
             into,
             compact,
             byte_budget,
         }) => {
             let receipt =
-                project.write_ref_bundle_with_budget(primary, into, *compact, *byte_budget)?;
+                project.write_selected_ref_bundle(primary, refs, into, *compact, *byte_budget)?;
             print_exchange(cli, &mut out, &receipt)
         }
         ProjectCommand::Show => {

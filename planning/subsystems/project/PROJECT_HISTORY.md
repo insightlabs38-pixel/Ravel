@@ -158,3 +158,11 @@ records and the existing pin budget. A 4,203-Snapshot compact named-ref
 archive restored both end identities and verified the retained history
 with its original source unavailable. Older builds can still refuse
 archives past their original count limit.
+
+Use repeated `--include-ref NAME` on `project bundle-refs` or
+`project bundle-delta-live` to archive exact selected names. Include
+the primary explicitly; no prefix or tracking-name expansion occurs.
+The selection and its closure are captured in one database read.
+The all-ref backup remains the default. A Project with 257 names kept the
+full-backup cap but restored an exact two-ref compact archive and a
+later increment independently, without including its other names.
