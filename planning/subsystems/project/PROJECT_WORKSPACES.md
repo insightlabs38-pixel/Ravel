@@ -67,3 +67,27 @@ The 8-view control was 3.66→3.62 ms, with mixed individual pairs.
 [Raw evidence](../../research/project/WORKSPACE_VIEW_LIST_EXT4.csv).
 Reproduce with scripts/project-workspace-list-holdout.py BASE NEW GIT
 PIN OPAQUE_FILE SCRATCH.
+
+### Portable edits from one Project Snapshot
+
+```sh
+ravel --at project patch project-slice --snapshot EXACT_SNAPSHOT \
+  --scope app:examples/static --scope library:include/header.h --into edit-copy
+# Edit component UUID directories under edit-copy/, keeping the reported ID.
+ravel patch capture-project-slice edit-copy --expect-slice SLICE_ID \
+  --compact --into component-patches
+```
+
+Each selected component is pinned independently to its exact base. The
+capture can run with the source Project and all source repositories gone.
+It installs `patches.json` and the changed components' native patches as one
+new directory, or installs none. Unchanged components are not emitted.
+Deletions need explicit `--include-removals`. The metadata proof retains
+ancestor names and IDs, not unselected file contents.
+
+Stage patches independently in a writable Project workspace, then use the
+existing proposal workflow. Capture itself cannot move Project refs or bypass
+required validation. The [Ravel/QOI holdout](../../research/project/PORTABLE_EDIT_RAVEL_QOI.json)
+restored 10,865 objects to a separate recipient, captured both patches with
+the original owners and bank offline, matched the edited Git reference
+bytes, and prepared an independent workspace proposal without publication.

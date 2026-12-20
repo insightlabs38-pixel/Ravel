@@ -1,0 +1,249 @@
+use ravel::{
+    format::Identity,
+    project::{ComponentSpec, Project},
+    repository::Repository,
+    selector::Revision,
+};
+use serde_json::Value;
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::Path,
+    process::{Command, Output},
+};
+
+fn cli(at: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_ravel"))
+        .arg("--at")
+        .arg(at)
+        .arg("--json")
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+fn json(output: Output) -> Value {
+    assert!(output.status.success(), "{output:?}");
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+#[test]
+fn pinned_project_edit_slice_captures_atomically_without_any_component_owners() {
+    let scratch = tempfile::tempdir().unwrap();
+    let root = scratch.path();
+    let folder = |name: &str| {
+        let dir = root.join(name);
+        fs::create_dir(&dir).unwrap();
+        dir
+    };
+    let project_dir = folder("project");
+    let project = Project::initialize(&project_dir, "exact-offline-work").unwrap();
+    let main = "main".parse().unwrap();
+    let identity = Identity {
+        name: b"Fixture".to_vec(),
+        email: b"fixture@example.test".to_vec(),
+        seconds: 2026,
+        offset_minutes: 0,
+    };
+    let mut owners = Vec::new();
+    for name in ["app", "lib", "quiet"] {
+        let location = folder(name);
+        let repo = Repository::initialize(&location).unwrap();
+        fs::create_dir(location.join("src")).unwrap();
+        fs::write(
+            location.join("src/selected"),
+            format!("{name} retained baseline"),
+        )
+        .unwrap();
+        fs::write(location.join("src/obsolete"), b"ordinary initial bytes").unwrap();
+        fs::write(location.join("untouched"), b"independent committed file").unwrap();
+        repo.stage_files(
+            ["src/selected", "src/obsolete", "untouched"]
+                .into_iter()
+                .map(|s| s.parse().unwrap())
+                .collect(),
+        )
+        .unwrap();
+        let base = repo
+            .commit_staged(
+                &main,
+                identity.clone(),
+                format!("start {name}").into_bytes(),
+            )
+            .unwrap();
+        let component = project
+            .add_component(
+                &repo,
+                ComponentSpec {
+                    name: name.into(),
+                    mount: format!("work/{name}"),
+                    role: "source".into(),
+                    requires: vec![],
+                },
+            )
+            .unwrap();
+        owners.push((name, location, repo, base, component.id.to_string()));
+    }
+    let publish = || {
+        let old = project.snapshot_ref(&main).unwrap();
+        let plan = project
+            .prepare_snapshot(&main, old, &BTreeMap::new())
+            .unwrap();
+        project.resume_snapshot(plan.operation).unwrap()
+    };
+    let base = publish();
+    fs::write(owners[0].1.join("untouched"), b"independent newer commit").unwrap();
+    owners[0]
+        .2
+        .stage_files(vec!["untouched".parse().unwrap()])
+        .unwrap();
+    let advanced = owners[0]
+        .2
+        .commit_staged(&main, identity.clone(), b"separate newer change".to_vec())
+        .unwrap();
+    let newer = publish();
+    assert_ne!(newer.id, base.id);
+
+    let slice = root.join("slice");
+    let report = json(cli(
+        &project_dir,
+        &[
+            "patch",
+            "project-slice",
+            "--snapshot",
+            &base.id.to_string(),
+            "--scope",
+            "app:src",
+            "--scope",
+            "lib:src",
+            "--scope",
+            "quiet:src/selected",
+            "--into",
+            slice.to_str().unwrap(),
+        ],
+    ));
+    let selection = &report["project_edit_slice"];
+    let id = selection["id"].as_str().unwrap();
+    assert_eq!(selection["snapshot"], base.id.to_string());
+    assert_eq!(selection["components"].as_array().unwrap().len(), 3);
+    for (name, _, _, old, component) in &owners {
+        let row = selection["components"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["name"] == *name)
+            .unwrap();
+        assert_eq!(row["base"], old.to_string());
+        assert!(!slice.join(component).join("files/untouched").exists());
+        assert_eq!(
+            fs::read(slice.join(component).join("files/src/selected")).unwrap(),
+            format!("{name} retained baseline").into_bytes()
+        );
+    }
+    let app_slice = slice.join(&owners[0].4);
+    let lib_slice = slice.join(&owners[1].4);
+    fs::write(
+        app_slice.join("files/src/selected"),
+        b"app edited away from the project",
+    )
+    .unwrap();
+    fs::write(lib_slice.join("files/src/new"), b"library addition").unwrap();
+    fs::remove_file(lib_slice.join("files/src/obsolete")).unwrap();
+    for (name, location, _, _, _) in &owners {
+        fs::rename(location, root.join(format!("off-{name}"))).unwrap();
+    }
+    drop(project);
+    fs::rename(&project_dir, root.join("off-project")).unwrap();
+    let absolute = folder("no-repository");
+    let output = root.join("patches");
+    let capture = |expect: &str, removals: bool| {
+        let mut flags = vec![
+            "patch",
+            "capture-project-slice",
+            slice.to_str().unwrap(),
+            "--expect-slice",
+            expect,
+            "--into",
+            output.to_str().unwrap(),
+            "--compact",
+        ];
+        if removals {
+            flags.push("--include-removals");
+        }
+        cli(&absolute, &flags)
+    };
+    assert!(!capture(id, false).status.success() && !output.exists());
+    let marker = lib_slice.join("selection.json");
+    let meta = fs::read(&marker).unwrap();
+    let mut corrupt = meta.clone();
+    corrupt.push(b' ');
+    fs::write(&marker, corrupt).unwrap();
+    assert!(!capture(id, true).status.success() && !output.exists());
+    fs::write(marker, meta).unwrap();
+    assert!(!capture(&"0".repeat(64), true).status.success() && !output.exists());
+    let done = json(capture(id, true))["project_patches"].clone();
+    assert_eq!(done["project"], selection["project"]);
+    assert_eq!(done["snapshot"], selection["snapshot"]);
+    assert_eq!(done["unchanged_components"], 1);
+    assert_eq!(done["patches"].as_array().unwrap().len(), 2);
+    let receipt: Value =
+        serde_json::from_slice(&fs::read(output.join("patches.json")).unwrap()).unwrap();
+    assert_eq!(receipt, done);
+    assert!(fs::read_dir(&absolute).unwrap().next().is_none());
+    assert!(!capture(id, true).status.success());
+    for (name, path, _, _, _) in &owners {
+        fs::rename(root.join(format!("off-{name}")), path).unwrap();
+    }
+    fs::rename(root.join("off-project"), &project_dir).unwrap();
+    let project = Project::open(&project_dir).unwrap();
+    assert_eq!(project.snapshot_ref(&main).unwrap(), Some(newer.id));
+    for (ordinal, (name, location, owner, old, _)) in owners.iter().enumerate() {
+        let head = if ordinal == 0 { advanced } else { *old };
+        assert_eq!(owner.read_branch(&main).unwrap(), Some(head));
+        assert!(owner.staged_entries().unwrap().is_empty());
+        if ordinal == 2 {
+            break;
+        }
+        fs::write(
+            location.join("untouched"),
+            b"independent dirty recipient bytes",
+        )
+        .unwrap();
+        let item = done["patches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["name"] == *name)
+            .unwrap();
+        let patch = output.join(item["file"].as_str().unwrap());
+        owner
+            .stage_patch_selected(&patch, &Revision::Commit(head), false)
+            .unwrap();
+        let after = owner
+            .commit_staged(
+                &main,
+                identity.clone(),
+                b"adopt tested scoped patch".to_vec(),
+            )
+            .unwrap();
+        let into = root.join(format!("checked-{name}"));
+        owner
+            .materialize_paths(&Revision::Commit(after), &into, &["src".parse().unwrap()])
+            .unwrap();
+        if ordinal == 0 {
+            assert_eq!(
+                fs::read(into.join("src/selected")).unwrap(),
+                b"app edited away from the project"
+            );
+            assert!(into.join("src/obsolete").exists());
+        } else {
+            assert_eq!(fs::read(into.join("src/new")).unwrap(), b"library addition");
+            assert!(!into.join("src/obsolete").exists());
+        }
+        assert_eq!(
+            fs::read(location.join("untouched")).unwrap(),
+            b"independent dirty recipient bytes"
+        );
+    }
+    assert_eq!(project.snapshot_ref(&main).unwrap(), Some(newer.id));
+}

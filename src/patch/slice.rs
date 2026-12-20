@@ -156,6 +156,25 @@ impl Repository {
         }
         require_new_patch(&destination)?;
         let root = Dir::open_ambient_dir(&capsule, ambient_authority())?;
+        Self::capture_from_dir(
+            source,
+            &root,
+            expected_slice,
+            &destination,
+            include_removals,
+            compressed,
+        )?
+        .ok_or_else(|| invalid_error("edit slice contains no changes"))
+    }
+
+    pub(super) fn capture_from_dir(
+        source: Option<&Self>,
+        root: &Dir,
+        expected_slice: ObjectId,
+        destination: &Path,
+        include_removals: bool,
+        compressed: bool,
+    ) -> io::Result<Option<PatchReceipt>> {
         let mut flags = OpenOptions::new();
         flags.read(true).follow(FollowSymlinks::No);
         if !root.symlink_metadata(MARKER)?.is_file() {
@@ -190,7 +209,7 @@ impl Repository {
             source
         } else {
             witness = tempfile::tempdir()?;
-            &proof::read(&root, base, &scope, witness.path())?
+            &proof::read(root, base, &scope, witness.path())?
         };
         let baseline = crate::history::load_commit(baseline_repo, base)?;
         let before = baseline_repo.commit_files_under(Some(base), scope.roots())?;
@@ -251,7 +270,7 @@ impl Repository {
             after.remove(path);
         }
         if changes.is_empty() && removed.is_empty() {
-            return invalid("edit slice contains no changes");
+            return Ok(None);
         }
         let root =
             baseline_repo.edit_tree_in(stage.pool(), Some(baseline.root), changes, removed)?;
@@ -291,16 +310,16 @@ impl Repository {
                 to: target.to_string(),
                 rows,
             },
-            &destination,
+            destination,
             compressed,
         )?;
         drop(stage);
         drop(scratch);
-        Ok(patch)
+        Ok(Some(patch))
     }
 }
 
-fn private_destination(path: &Path) -> io::Result<PathBuf> {
+pub(super) fn private_destination(path: &Path) -> io::Result<PathBuf> {
     let leaf = path
         .file_name()
         .ok_or_else(|| invalid_error("a new named destination is required"))?;

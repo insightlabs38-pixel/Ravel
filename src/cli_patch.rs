@@ -53,6 +53,28 @@ pub(super) enum PatchCommand {
         #[arg(long)]
         offline: bool,
     },
+    /// Send exact editable paths from several independently pinned Project components.
+    ProjectSlice {
+        #[arg(long)]
+        snapshot: ravel::snapshots::SnapshotSelector,
+        /// Exact component name and relative path; repeat for more paths or components.
+        #[arg(long, required = true, value_parser = component_path)]
+        scope: Vec<Scope>,
+        #[arg(long)]
+        into: PathBuf,
+    },
+    /// Capture a Project's changed slices offline as independent native patches.
+    CaptureProjectSlice {
+        slice: PathBuf,
+        #[arg(long)]
+        expect_slice: ravel::object::ObjectId,
+        #[arg(long)]
+        into: PathBuf,
+        #[arg(long)]
+        include_removals: bool,
+        #[arg(long)]
+        compact: bool,
+    },
     /// Verify and stage a patch against the exact active tip; leave files untouched.
     Stage {
         file: PathBuf,
@@ -65,6 +87,19 @@ pub(super) enum PatchCommand {
         #[arg(long)]
         selected_only: bool,
     },
+}
+
+type Scope = (String, ravel::path::RepoPath);
+
+fn component_path(input: &str) -> Result<Scope, String> {
+    let (name, path) = input.split_once(':').ok_or("expected COMPONENT:PATH")?;
+    if name.is_empty() {
+        return Err("expected a nonempty component name".into());
+    }
+    let path = path
+        .parse()
+        .map_err(|e: ravel::path::InvalidRepoPath| e.to_string())?;
+    Ok((name.into(), path))
 }
 
 pub(super) fn run(cli: &crate::Cli, command: &PatchCommand) -> io::Result<()> {
@@ -152,6 +187,50 @@ pub(super) fn run(cli: &crate::Cli, command: &PatchCommand) -> io::Result<()> {
                     out,
                     "Captured {} exact edits. Nothing staged or published.",
                     result.paths
+                )
+            }
+        }
+        PatchCommand::ProjectSlice {
+            snapshot,
+            scope,
+            into,
+        } => {
+            let at = cli.at.clone().map_or_else(std::env::current_dir, Ok)?;
+            let project = crate::cli_project::project_at(&at)?;
+            let result = project.create_project_edit_slice(snapshot, scope, into)?;
+            if cli.json {
+                writeln!(out, "{}", json!({"schema":1,"project_edit_slice":result}))
+            } else {
+                writeln!(
+                    out,
+                    "Materialized portable Project edit slice {} in {}.",
+                    result.id,
+                    into.display()
+                )
+            }
+        }
+        PatchCommand::CaptureProjectSlice {
+            slice,
+            expect_slice,
+            into,
+            include_removals,
+            compact,
+        } => {
+            let result = ravel::project::Project::capture_project_edit_slice(
+                slice,
+                *expect_slice,
+                into,
+                *include_removals,
+                *compact,
+            )?;
+            if cli.json {
+                writeln!(out, "{}", json!({"schema":1,"project_patches":result}))
+            } else {
+                writeln!(
+                    out,
+                    "Captured {} independent component patches in {}. Nothing staged or published.",
+                    result.patches.len(),
+                    into.display()
                 )
             }
         }

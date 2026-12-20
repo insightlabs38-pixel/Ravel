@@ -22,6 +22,8 @@ use std::{
 };
 
 mod preimages;
+mod project_slice;
+pub use project_slice::{ComponentPatch, ProjectEditReceipt, ProjectPatchReceipt};
 mod slice;
 pub use slice::EditSlice;
 
