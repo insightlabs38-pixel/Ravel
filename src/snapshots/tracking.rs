@@ -17,7 +17,7 @@ pub(crate) struct TrackingExpectation<'a> {
 
 pub(super) struct TrackingRow {
     pub(super) head: ObjectId,
-    source: TrackingSource,
+    pub(super) source: TrackingSource,
 }
 
 #[derive(Debug, Serialize)]

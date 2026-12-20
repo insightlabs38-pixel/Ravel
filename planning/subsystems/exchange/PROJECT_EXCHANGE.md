@@ -14,6 +14,7 @@ Use the exact remote Snapshot ID from `remote project-describe`:
 ravel --at receiving remote project-fetch /path/to/bank --branch main --expect-snapshot "$INCOMING" --into peer
 ravel --at receiving project snapshot tracking
 ravel --at receiving project snapshot show tracking:peer
+ravel --at receiving project snapshot plan-tracking peer --ref main --expect "$LOCAL" --expect-incoming "$INCOMING"
 ravel --at receiving project snapshot prepare-tracking peer --ref main --expect "$LOCAL" --expect-incoming "$INCOMING"
 ravel --at receiving project snapshot resume "$OPERATION"
 ```
@@ -36,10 +37,19 @@ retained a 65 MiB file while fetching both repositories’ 24 newly needed Blob
 bytes; an exact retry fetched no Blob bytes. Provider metadata validation and
 all native deep checks still run.
 
-Review and verification work offline. Reconcile prepares a normal local
-proposal for the same active layout; it does not import upstream CI results.
-The local required pipeline, if any, must attest the exact proposal before
-resume. Reconcile does not merge component commits or choose a new layout.
+Review and verification work offline. The read-only plan compares exact
+component pins against a verified common Snapshot or a previously accepted
+upstream baseline. It keeps independent local commits, takes non-conflicting
+incoming pins, and reports the base, local, and incoming pin for conflicts.
+A conflict creates no proposal. Reconcile does not merge component commits
+or choose a new layout. Explicitly resolve overlapping repository changes
+first, then prepare a normal proposal from the intended native pins.
+
+Only a published local reconciliation advances the remembered baseline.
+Preparing or aborting a proposal cannot advance it. The baseline is local
+workflow state, not copied in Project archives. The ordinary local policy
+still applies: the required pipeline must attest the exact proposal before
+resume; no upstream CI results are imported.
 After its first successful tracking fetch this Project database uses schema 5.
 Older binaries refuse it rather than confuse tracked and published history.
 Use an exact backup and a current compatible Ravel when moving the Project.

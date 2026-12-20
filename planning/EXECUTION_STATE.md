@@ -18,7 +18,9 @@ over isolated optimizations. Keep `main` stable for the owner’s video merge.
   expectations, and preservation of staged and dirty content were checked.
   A real ZeroS3 endpoint returned just 24 new Blob bytes against a retained
   65 MiB file. The offline CLI dogfood refused publication until a fresh
-  local protected CI run attested the exact proposal.
+  local protected CI run attested the exact proposal. Two successive
+  three-way updates retained an independent local library Commit, then an
+  overlapping library edit produced a conflict and no local proposal.
   [Commands and scope](subsystems/exchange/PROJECT_EXCHANGE.md#fetch-and-reconcile-an-existing-project).
 
 - **Portable draft review:** review exact Change Set diffs offline, reuse
@@ -51,8 +53,9 @@ over isolated optimizations. Keep `main` stable for the owner’s video merge.
 
 ## Next
 
-- Qualify the S3 receive fixture on RustFS; add three-way component
-  reconciliation to preserve disjoint committed work on the receiving side.
+- Qualify exact integrated Project synchronization on four native platforms
+  and RustFS. Advance lossless Git migration without stripping signatures or
+  switching formats silently.
 - Keep the default Git translation strict. The migration census reports
   bounded metadata observations and does not strip unsupported metadata.
 - Continue original exchange, storage lifecycle, and platform gaps before

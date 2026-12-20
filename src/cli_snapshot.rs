@@ -20,7 +20,17 @@ pub(super) enum SnapshotCommand {
     Create(CreateArgs),
     /// Record an immutable proposal without publishing a ref.
     Prepare(CreateArgs),
-    /// Propose the exact fetched pins, using normal local protection.
+    /// Preview a three-way Project reconciliation without changing any refs.
+    PlanTracking {
+        name: BranchName,
+        #[arg(long = "ref", default_value = "main")]
+        reference: BranchName,
+        #[arg(long)]
+        expect: ObjectId,
+        #[arg(long)]
+        expect_incoming: ObjectId,
+    },
+    /// Prepare non-conflicting incoming pins, preserving independent local changes.
     PrepareTracking {
         name: BranchName,
         #[arg(long = "ref", default_value = "main")]
@@ -200,6 +210,32 @@ pub(super) fn run(
             }
             let result = resume(project, intent.operation)?;
             show_published(cli, out, &result, Some(intent.operation))
+        }
+        SnapshotCommand::PlanTracking {
+            name,
+            reference,
+            expect,
+            expect_incoming,
+        } => {
+            let plan =
+                project.plan_tracking_reconcile(name, reference, *expect, *expect_incoming)?;
+            if cli.json {
+                writeln!(out, "{}", json!({"schema":1,"reconciliation":plan}))
+            } else {
+                writeln!(
+                    out,
+                    "Base {}: {} incoming change(s), {} conflict(s)",
+                    plan.comparison_base, plan.incoming_changes, plan.conflicts
+                )?;
+                for row in plan.components {
+                    writeln!(
+                        out,
+                        "{}  {:?}  local={} incoming={}",
+                        row.component, row.choice, row.local, row.incoming
+                    )?;
+                }
+                Ok(())
+            }
         }
         SnapshotCommand::PrepareTracking {
             name,

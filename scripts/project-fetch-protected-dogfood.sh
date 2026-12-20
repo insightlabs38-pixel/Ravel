@@ -74,3 +74,57 @@ test "$(r consumer project snapshot show main | j snapshot.id)" = "$upstream"
 r consumer project doctor main --deep >/dev/null
 cat "$root/fetch.json"
 printf '{"exact_local_attestation_required":true,"offline_protected_fast_forward":true,"source_runs_not_imported":true}\n'
+
+# Two rounds of upstream app edits must not replace a locally committed
+# library. The second round needs the previously accepted upstream base.
+for name in bank app lib; do mv "$root/$name-offline" "$root/$name"; done
+bound_lib="$(r consumer project component list | python3 -c 'import json,sys
+print(next(row["local_root"] for row in json.load(sys.stdin)["components"] if row["component"]["name"] == "lib"))')"
+received_lib="$(r lib show @ | j id)"
+"$binary" --at "$bound_lib" branch local-work --from "commit:$received_lib" >/dev/null
+"$binary" --at "$bound_lib" switch local-work >/dev/null
+printf '%s' 'retained local library' >"$bound_lib/lib"
+"$binary" --at "$bound_lib" add lib >/dev/null
+"$binary" --at "$bound_lib" commit -m 'Independent library edit' --author-name Fixture --author-email fixture@example.test >/dev/null
+local_lib="$("$binary" --json --at "$bound_lib" show @ | j id)"
+local_begin="$(r consumer project snapshot prepare --expect "$upstream" --pin "lib=commit:$local_lib" | j intent.operation)"
+local="$(publish consumer "$local_begin")"
+head="$upstream"
+for round in 1 2; do
+  printf '%s' "upstream application $round" >"$root/app/app"
+  commit app app "Independent app update $round"
+  remote_op="$(r source project snapshot prepare --expect "$head" --pin app=@ | j intent.operation)"
+  remote_next="$(publish source "$remote_op")"
+  r source remote project-push "$root/bank" --expect "$head" >/dev/null
+  r consumer remote project-fetch "$root/bank" --into peer --expect-snapshot "$remote_next" --expect-tracking "$head" >/dev/null
+  preview="$(r consumer project snapshot plan-tracking peer --expect "$local" --expect-incoming "$remote_next")"
+  test "$(j reconciliation.conflicts <<<"$preview")" = 0
+  test "$(j reconciliation.incoming_changes <<<"$preview")" = 1
+  test "$(j reconciliation.comparison_base <<<"$preview")" = "$head"
+  test "$(r consumer project snapshot show main | j snapshot.id)" = "$local"
+  op="$(r consumer project snapshot prepare-tracking peer --expect "$local" --expect-incoming "$remote_next" | j intent.operation)"
+  local="$(publish consumer "$op")"
+  test "$local" != "$remote_next"
+  test "$("$binary" --json --at "$bound_lib" show @ | j id)" = "$local_lib"
+  test "$(cat "$bound_lib/lib")" = 'retained local library'
+  head="$remote_next"
+done
+
+# Both sides change the same component. Show all pins, refuse to prepare,
+# and leave the published local Project and component histories untouched.
+printf '%s' 'conflicting upstream library' >"$root/lib/lib"
+commit lib lib 'Conflicting library update'
+remote_op="$(r source project snapshot prepare --expect "$head" --pin lib=@ | j intent.operation)"
+remote_next="$(publish source "$remote_op")"
+r source remote project-push "$root/bank" --expect "$head" >/dev/null
+r consumer remote project-fetch "$root/bank" --into peer --expect-snapshot "$remote_next" --expect-tracking "$head" >/dev/null
+preview="$(r consumer project snapshot plan-tracking peer --expect "$local" --expect-incoming "$remote_next")"
+test "$(j reconciliation.conflicts <<<"$preview")" = 1
+test "$(j reconciliation.comparison_base <<<"$preview")" = "$head"
+before="$(r consumer project snapshot pending)"
+if r consumer project snapshot prepare-tracking peer --expect "$local" --expect-incoming "$remote_next" >"$root/conflict" 2>&1; then exit 1; fi
+grep -q 'component pins conflict' "$root/conflict"
+test "$(r consumer project snapshot pending)" = "$before"
+test "$(r consumer project snapshot show main | j snapshot.id)" = "$local"
+r consumer project doctor main --deep >/dev/null
+printf '{"repeat_reconciliation_retained_local_commit":true,"conflicting_pin_created_no_proposal":true}\n'

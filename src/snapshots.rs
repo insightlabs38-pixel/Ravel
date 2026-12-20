@@ -17,7 +17,9 @@ use std::{
 };
 use uuid::Uuid;
 
+mod reconcile;
 mod tracking;
+pub use reconcile::{ReconcileChoice, ReconcileComponent, TrackingReconcile};
 pub use tracking::SnapshotTrackingRef;
 pub(crate) use tracking::{TrackingExpectation, TrackingSource};
 
@@ -55,6 +57,9 @@ enum SnapshotOrigin<'a> {
     },
     Tracking {
         manifest: ObjectId,
+        name: &'a BranchName,
+        source: &'a TrackingSource,
+        incoming: ObjectId,
     },
 }
 
@@ -553,8 +558,8 @@ impl Project {
         self.prepare_snapshot_inner(reference, expected, overrides, SnapshotOrigin::Ordinary)
     }
 
-    /// Propose the fetched exact component commits through the ordinary local
-    /// Snapshot lifecycle. No upstream authority or CI evidence is inherited.
+    /// Propose a three-way composition of exact component pins through the
+    /// ordinary local Snapshot lifecycle, without inheriting upstream CI.
     pub fn prepare_snapshot_from_tracking(
         &self,
         name: &BranchName,
@@ -562,35 +567,27 @@ impl Project {
         expected_local: ObjectId,
         expected_incoming: ObjectId,
     ) -> io::Result<SnapshotIntent> {
-        let selected = self.resolve_snapshot(&SnapshotSelector::Tracking(name.clone()))?;
-        if selected.id != expected_incoming {
+        let plan = reconcile::plan(self, name, reference, expected_local, expected_incoming)?;
+        if plan.receipt.conflicts != 0 {
             return Err(stale(
-                "tracked Snapshot differs from the proposal's exact expectation",
+                "component pins conflict; inspect project snapshot plan-tracking and resolve explicitly",
             ));
         }
-        let manifest = self.manifest()?;
-        if manifest.id != selected.manifest {
-            return Err(stale(
-                "tracked Snapshot has a different layout; apply its exact manifest intentionally first",
+        if plan.receipt.incoming_changes == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "no incoming component changes to reconcile",
             ));
-        }
-        let mut overrides = BTreeMap::new();
-        for component in &manifest.manifest.components {
-            let pin = selected
-                .pins
-                .iter()
-                .find(|p| p.component == component.id && p.repository == component.repository)
-                .ok_or_else(|| {
-                    invalid("tracked Snapshot is missing an exact local component pin")
-                })?;
-            overrides.insert(component.name.clone(), Revision::Commit(pin.commit));
         }
         self.prepare_snapshot_inner(
             reference,
             Some(expected_local),
-            &overrides,
+            &plan.revisions,
             SnapshotOrigin::Tracking {
-                manifest: manifest.id,
+                manifest: plan.manifest,
+                name,
+                source: &plan.source,
+                incoming: expected_incoming,
             },
         )
     }
@@ -725,11 +722,21 @@ impl Project {
         if read_ref(&tx, reference)? != expected {
             return Err(stale("Project ref changed before Snapshot preparation"));
         }
-        if matches!(origin, SnapshotOrigin::Tracking { manifest: captured } if manifest.id != captured)
+        if let SnapshotOrigin::Tracking {
+            manifest: captured,
+            name,
+            source,
+            incoming,
+        } = origin
         {
-            return Err(stale(
-                "Project layout changed before the tracking proposal was prepared",
-            ));
+            let tracking = tracking::read_tracking(&tx, name)?;
+            if manifest.id != captured
+                || !tracking.is_some_and(|row| row.head == incoming && &row.source == source)
+            {
+                return Err(stale(
+                    "Project layout or tracking ref changed before proposal preparation",
+                ));
+            }
         }
         let local = bindings(&tx)?;
         let parent = expected
@@ -862,6 +869,12 @@ impl Project {
                 ])
                 .map_err(sql_error)?;
             }
+        }
+        if let SnapshotOrigin::Tracking {
+            source, incoming, ..
+        } = origin
+        {
+            reconcile::record(&tx, op, snapshot.id, source, incoming)?;
         }
         if let SnapshotOrigin::ChangeSet(id, selection) = origin {
             crate::change_sets::associate(&tx, id, selection, expected, op)?;
