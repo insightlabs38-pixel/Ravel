@@ -61,6 +61,80 @@ pub enum Revision {
     Branch(BranchName),
     Commit(ObjectId),
     Tag(TagName),
+    /// A typed base followed by bounded, ordered ancestry steps.
+    Relative(RelativeRevision),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RelativeRevision {
+    base: Box<Revision>,
+    steps: Vec<AncestryStep>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum AncestryStep {
+    FirstParents(usize),
+    Parent(usize),
+}
+
+impl RelativeRevision {
+    fn parse(base: &str, mut suffix: &str) -> io::Result<Self> {
+        let invalid = |message| io::Error::new(io::ErrorKind::InvalidInput, message);
+        let mut steps = Vec::new();
+        let mut visits = 0usize;
+        while let Some((&op, _)) = suffix.as_bytes().split_first() {
+            if !matches!(op, b'~' | b'^') {
+                return Err(invalid("expected ~N or ^N after a revision"));
+            }
+            suffix = &suffix[1..];
+            let digits = suffix.bytes().take_while(u8::is_ascii_digit).count();
+            let count = if digits == 0 {
+                1
+            } else {
+                suffix[..digits]
+                    .parse::<usize>()
+                    .map_err(|_| invalid("invalid ancestry step count"))?
+            };
+            suffix = &suffix[digits..];
+            let (step, cost) = match op {
+                b'~' => (AncestryStep::FirstParents(count), count),
+                b'^' if count != 0 => (AncestryStep::Parent(count), 1),
+                _ => return Err(invalid("parent numbers start at 1")),
+            };
+            visits = visits
+                .checked_add(cost)
+                .filter(|total| *total <= crate::graph::WALK_NODES)
+                .ok_or_else(|| invalid("revision exceeds the ancestry walk budget"))?;
+            if steps.len() == 64 {
+                return Err(invalid("too many ancestry steps"));
+            }
+            steps.push(step);
+        }
+        Ok(Self {
+            base: Box::new(base.parse()?),
+            steps,
+        })
+    }
+
+    fn resolve(&self, repo: &Repository, db: &Connection) -> io::Result<ObjectId> {
+        let mut id = resolve(repo, db, &self.base)?;
+        for step in &self.steps {
+            let (count, parent) = match *step {
+                AncestryStep::FirstParents(count) => (count, 1),
+                AncestryStep::Parent(parent) => (1, parent),
+            };
+            for _ in 0..count {
+                let commit = load_commit(repo, id)?;
+                id = *commit.parents.get(parent - 1).ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::NotFound,
+                        format!("commit {id} has no parent {parent}"),
+                    )
+                })?;
+            }
+        }
+        Ok(id)
+    }
 }
 
 impl FromStr for Revision {
@@ -68,6 +142,10 @@ impl FromStr for Revision {
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
         let invalid = |message| std::io::Error::new(std::io::ErrorKind::InvalidInput, message);
+        if let Some(at) = value.find(['~', '^']) {
+            let (base, suffix) = value.split_at(at);
+            return RelativeRevision::parse(base, suffix).map(Self::Relative);
+        }
         if value == "@" {
             return Ok(Self::Current);
         }
@@ -133,6 +211,7 @@ pub(crate) fn resolve(
         Revision::Tag(name) => read_tag(repo, db, name)?.commit_target(),
         Revision::Branch(name) => branch_tip(db, name),
         Revision::Current => branch_tip(db, &active_branch(db)?),
+        Revision::Relative(relative) => relative.resolve(repo, db),
     }
 }
 

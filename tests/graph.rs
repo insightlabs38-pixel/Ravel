@@ -139,3 +139,46 @@ fn all_maximal_merge_bases_survive_criss_cross_and_clock_reversal() {
     assert!(log.to_string().contains(&merge_l.to_string()));
     assert!(!log.to_string().contains("\"message\":\"left\""));
 }
+
+#[test]
+fn relative_selectors_keep_exact_parent_order_and_bound_work() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = Repository::initialize(dir.path()).unwrap();
+    let base = store_commit(&repo, &[], b"root", b"", "root", 300);
+    let left = store_commit(&repo, &[base], b"left", b"", "left", 1);
+    let right = store_commit(&repo, &[base], b"right", b"", "right", 2);
+    let tip = store_commit(&repo, &[left, right], b"merge", b"", "merge", 0);
+    repo.compare_and_set_branch(&"main".parse().unwrap(), None, tip)
+        .unwrap();
+    for (selector, expected) in [
+        ("@^2", right),
+        ("branch:main~", left),
+        ("@~0^1", left),
+        ("main^2~1", base),
+        ("main~2", base),
+    ] {
+        assert_eq!(
+            cli(dir.path(), &["show", selector])["id"],
+            expected.to_string()
+        );
+    }
+    assert_eq!(
+        cli(dir.path(), &["show", &format!("commit:{tip}^2")])["id"],
+        right.to_string()
+    );
+    for selector in [
+        "^",
+        "main^0",
+        "main~文",
+        "main~50001~50000",
+        "main~99999999999999999999999999999",
+    ] {
+        assert!(selector.parse::<Revision>().is_err(), "{selector}");
+    }
+    for selector in ["main~3", "main^3"] {
+        let err = repo
+            .inspect_revision(&selector.parse().unwrap())
+            .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+    }
+}

@@ -15,7 +15,7 @@ use std::{
     io,
 };
 
-const WALK_NODES: usize = 100_000;
+pub(crate) const WALK_NODES: usize = 100_000;
 const WALK_EDGES: usize = 1_000_000;
 
 #[derive(Clone, Copy)]
