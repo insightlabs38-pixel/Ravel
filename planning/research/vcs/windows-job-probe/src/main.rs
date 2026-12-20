@@ -1,76 +1,92 @@
 #[cfg(windows)]
 mod windows {
     use fs2::FileExt;
-    use process_wrap::tokio::{JobObject, KillOnDrop, TokioCommandWrap};
     use std::{
-        env, fs, io,
+        env, fs,
+        io::{self, Read, Write},
+        os::windows::io::AsRawHandle,
         path::{Path, PathBuf},
-        process::{Command, Stdio},
+        process::{Child, Command, Stdio},
         thread,
         time::{Duration, Instant},
     };
-    use tokio::{process::Command as TokioCommand, runtime::Builder, time::timeout};
+    use win32job::{ExtendedLimitInfo, Job};
 
-    fn until(mut predicate: impl FnMut() -> bool) -> io::Result<()> {
-        let limit = Instant::now() + Duration::from_secs(4);
+    fn until(label: &str, mut predicate: impl FnMut() -> io::Result<bool>) -> io::Result<()> {
+        let limit = Instant::now() + Duration::from_secs(5);
         while Instant::now() < limit {
-            if predicate() {
+            if predicate()? {
                 return Ok(());
             }
             thread::sleep(Duration::from_millis(10));
         }
-        Err(io::Error::new(
-            io::ErrorKind::TimedOut,
-            "process ownership evidence did not arrive",
-        ))
+        Err(io::Error::new(io::ErrorKind::TimedOut, label))
     }
 
     fn holder(scratch: &Path) -> io::Result<()> {
         let file = fs::File::create(scratch.join("held"))?;
         FileExt::lock_exclusive(&file)?;
-        fs::write(
-            scratch.join("ready"),
-            b"grandchild acquired exclusive handle",
-        )?;
-        // A failed qualification never leaves a permanent sleeping fixture.
-        thread::sleep(Duration::from_secs(12));
+        fs::write(scratch.join("ready"), b"grandchild holds the lock")?;
+        // Exceeds every qualification window. An unsuccessful probe still
+        // cannot leave an indefinitely sleeping test fixture.
+        thread::sleep(Duration::from_secs(24));
         Ok(())
     }
 
     fn worker(binary: &Path, scratch: &Path) -> io::Result<()> {
-        let mut grandchild = Command::new(binary)
+        let mut gate = [0];
+        if io::stdin().read(&mut gate)? == 0 {
+            fs::write(scratch.join("gate-closed"), b"no work was authorized")?;
+            return Ok(());
+        }
+        if gate != *b"R" {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid gate"));
+        }
+        if Command::new(binary)
             .arg("holder")
             .arg(scratch)
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()?;
-        if grandchild.wait()?.success() {
+            .status()?
+            .success()
+        {
             Ok(())
         } else {
             Err(io::Error::other("holder exited unsuccessfully"))
         }
     }
 
-    fn spawn_owned(
-        binary: &Path,
-        scratch: &Path,
-    ) -> io::Result<Box<dyn process_wrap::tokio::TokioChildWrapper>> {
-        let mut command = TokioCommand::new(binary);
-        command
+    fn gated(binary: &Path, scratch: &Path) -> io::Result<Child> {
+        Command::new(binary)
             .arg("worker")
             .arg(scratch)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        let mut group = TokioCommandWrap::from(command);
-        group.wrap(KillOnDrop);
-        group.wrap(JobObject);
-        group.spawn()
+            .stdin(Stdio::piped())
+            .spawn()
+    }
+
+    fn spawn_owned(binary: &Path, scratch: &Path) -> io::Result<(Job, Child)> {
+        let mut limits = ExtendedLimitInfo::new();
+        limits.limit_kill_on_job_close();
+        let job = Job::create_with_limit_info(&limits).map_err(io::Error::other)?;
+        let mut child = gated(binary, scratch)?;
+        let mut gate = child
+            .stdin
+            .take()
+            .ok_or_else(|| io::Error::other("owned child gate was not created"))?;
+        if let Err(error) = job.assign_process(child.as_raw_handle() as isize) {
+            // No task was allowed to start. The internally launched child
+            // reads EOF and exits; wait only for that exact owned handle.
+            drop(gate);
+            let _ = child.wait();
+            return Err(io::Error::other(error));
+        }
+        gate.write_all(b"R")?;
+        Ok((job, child))
     }
 
     fn wait_ready(scratch: &Path) -> io::Result<fs::File> {
-        until(|| scratch.join("ready").is_file())?;
+        until("owned descendant never announced readiness", || {
+            Ok(scratch.join("ready").is_file())
+        })?;
         let handle = fs::OpenOptions::new()
             .read(true)
             .write(true)
@@ -80,61 +96,78 @@ mod windows {
                 Ok(handle)
             }
             Err(error) => Err(error),
-            Ok(()) => Err(io::Error::other(
-                "grandchild never held the expected file handle",
-            )),
+            Ok(()) => Err(io::Error::other("descendant did not own the lock")),
         }
     }
 
-    fn cut_owner(binary: &Path, scratch: &Path) -> io::Result<()> {
-        let runtime = Builder::new_current_thread().enable_all().build()?;
-        runtime.block_on(async {
-            let _owned = spawn_owned(binary, scratch)?;
-            let _parent_side = wait_ready(scratch)?;
-            // Deliberately no Rust destructors: only the operating system may
-            // close the remaining Job handle and terminate the descendant.
-            std::process::exit(87);
+    fn released(label: &str, handle: &fs::File) -> io::Result<()> {
+        until(label, || match FileExt::try_lock_exclusive(handle) {
+            Ok(()) => Ok(true),
+            Err(error) if error.raw_os_error() == fs2::lock_contended_error().raw_os_error() => {
+                Ok(false)
+            }
+            Err(error) => Err(error),
         })
+    }
+
+    fn cut_owner(binary: &Path, scratch: &Path, before_assignment: bool) -> io::Result<()> {
+        if before_assignment {
+            let _unassigned = gated(binary, scratch)?;
+            // The OS closes the only write side. No user task was released.
+            std::process::exit(86);
+        }
+        let (_job, _child) = spawn_owned(binary, scratch)?;
+        let _confirmed = wait_ready(scratch)?;
+        // No Rust destructors. The OS must end the entire assigned tree.
+        std::process::exit(87);
     }
 
     fn cases(binary: &Path) -> io::Result<()> {
         let scratch = tempfile::tempdir()?;
+        let early = scratch.path().join("early");
+        fs::create_dir(&early)?;
+        let before = Command::new(binary).arg("early-cut").arg(&early).status()?;
+        if before.code() != Some(86) {
+            return Err(io::Error::other("owner did not reach pre-assignment cut"));
+        }
+        until("unassigned helper did not observe owner EOF", || {
+            Ok(early.join("gate-closed").is_file())
+        })?;
+        if early.join("held").exists() {
+            return Err(io::Error::other("a task ran before its gate was released"));
+        }
+        println!("Owner cut before assignment: no task started.");
+
         let cancel = scratch.path().join("cancel");
         fs::create_dir(&cancel)?;
-        let runtime = Builder::new_current_thread().enable_all().build()?;
-        runtime.block_on(async {
-            let mut child = spawn_owned(binary, &cancel)?;
-            let handle = wait_ready(&cancel)?;
-            child.start_kill()?;
-            let status = timeout(Duration::from_secs(4), Box::into_pin(child.wait()))
-                .await
-                .map_err(|_| {
-                    io::Error::new(io::ErrorKind::TimedOut, "owned process did not terminate")
-                })??;
-            if status.success() {
-                return Err(io::Error::other(
-                    "terminated job incorrectly reported normal exit",
-                ));
-            }
-            until(|| FileExt::try_lock_exclusive(&handle).is_ok())?;
-            Ok::<(), io::Error>(())
-        })?;
+        let (job, mut child) = spawn_owned(binary, &cancel)?;
+        let handle = wait_ready(&cancel)?;
+        drop(job);
+        released("explicit cancellation did not release descendant", &handle)?;
+        until(
+            "explicit cancellation did not terminate child",
+            || match child.try_wait()? {
+                None => Ok(false),
+                Some(status) if !status.success() => Ok(true),
+                Some(_) => Err(io::Error::other("cancelled child exited successfully")),
+            },
+        )?;
+        println!("Explicit cancel released the live descendant and direct child.");
+
         let crash = scratch.path().join("crash");
         fs::create_dir(&crash)?;
-        let status = Command::new(binary).arg("cut").arg(&crash).status()?;
-        if status.code() != Some(87) || !crash.join("ready").is_file() {
+        let cut = Command::new(binary).arg("cut").arg(&crash).status()?;
+        if cut.code() != Some(87) || !crash.join("ready").is_file() {
             return Err(io::Error::other(format!(
-                "crash fixture never reached owner cut: {status}"
+                "owner did not reach crash cut: {cut}"
             )));
         }
         let handle = fs::OpenOptions::new()
             .read(true)
             .write(true)
             .open(crash.join("held"))?;
-        until(|| FileExt::try_lock_exclusive(&handle).is_ok())?;
-        println!(
-            "Native Windows owned process tree: explicit cancellation and owner process exit released the live descendant."
-        );
+        released("abrupt owner exit did not release descendant", &handle)?;
+        println!("Owner cut after assignment released the live descendant.");
         Ok(())
     }
 
@@ -151,7 +184,8 @@ mod windows {
         match which.to_str() {
             Some("holder") => holder(&scratch),
             Some("worker") => worker(&program, &scratch),
-            Some("cut") => cut_owner(&program, &scratch),
+            Some("early-cut") => cut_owner(&program, &scratch, true),
+            Some("cut") => cut_owner(&program, &scratch, false),
             _ => Err(io::Error::other("unknown fixture mode")),
         }
     }

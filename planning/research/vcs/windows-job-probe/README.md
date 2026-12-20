@@ -1,21 +1,26 @@
 # Native Windows process ownership probe
 
-This isolated research program is not the Ravel runner and does not claim
-filesystem, network, credential or sandbox isolation.
+This isolated research program is not the Ravel runner and does not provide
+filesystem, network or credential isolation.
 
-It verifies that a constrained process releases a live grandchild's
-exclusive file lock both after explicit cancellation and after the
-launcher exits without running Rust destructors. Children only open a new
-temporary fixture, hold a file lock and exit. The supervisor never kills
-a process selected by PID or by name.
+Our [native baseline](https://github.com/insightlabs38-pixel/Ravel/actions/runs/50593573332)
+rejected the original `process-wrap` v8.2.2 configuration. That exact build
+does not configure the requested Job lifetime from its companion wrapper.
+It is not a production dependency.
 
-[Microsoft's Job Objects](https://learn.microsoft.com/en-us/windows/win32/procthread/job-objects)
-describe the kernel lifecycle mechanism. The experiment pins
-[process-wrap v8.2.2](https://github.com/watchexec/process-wrap/tree/bbd1e994955bfc6bb54b8b273dfef0a44ae1b997),
-which supports the repository's Rust 1.85.1 toolchain. Its synchronous
-wrapper at this tag does not configure kill-on-close. The async wrapper
-does when combined with KillOnDrop, and creates the child suspended
-before attaching the Job. This is the precise combination checked here.
+The replacement pins [win32job 2.0.3](https://github.com/ohadravid/win32job-rs/tree/29913d5f6acd47a491f73819ff6d54b63fb851b2).
+The launcher creates an anonymous Job with kill-on-close before spawning a
+trusted copy of itself. The helper waits on a private inherited pipe. The
+launcher assigns only the returned child handle and releases the helper
+after successful assignment. EOF before release means no work starts.
+
+The [Windows kernel Job](https://learn.microsoft.com/en-us/windows/win32/procthread/job-objects)
+owns the assigned process tree across explicit cancellation and abrupt
+owner exit. The native test requires a live grandchild lock to be held
+before exercising either path. A separate early-cut test requires that the
+unassigned helper receives EOF and never starts the task. Test children
+only access disposable fixture paths. The launcher does not select a
+process by name or PID.
 
 Run on native Windows:
 
@@ -23,5 +28,4 @@ Run on native Windows:
 cargo +1.85.1 run --locked --manifest-path planning/research/vcs/windows-job-probe/Cargo.toml
 ```
 
-A Linux-to-Windows cross-check, or a quiet non-Windows invocation, is not
-evidence of the native lifecycle behavior.
+Cross-compiling, or running the non-Windows stub, is not native evidence.
