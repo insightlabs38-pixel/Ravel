@@ -1,0 +1,10 @@
+{
+    "exact_staged_file_and_project_snapshot_preserved": true,
+    "frozen_refused_with_zero_or_one_rebound_member": true,
+    "git_pin": "b2e5797f6ebdac9998c35459681d4671c3276e8465bbc37a7386a55e833a7428",
+    "observed_members_after": 2,
+    "physical_move_is_fixture_only": true,
+    "published_snapshot": "ab666c2f7da02ab0ba930f6972d5ea1ae1502dcdfb76bca4041f196e2ec42a05",
+    "retained_objects": 39,
+    "root_set_before_and_after": "192a34c8d6009e8ab39599be0e1367e1b2362d72727faad7eaa9bea33e7b4381"
+}

@@ -149,3 +149,12 @@ observations and refused a live SQLite writer without a busy wait.
 and [four interleaved rounds](../../research/storage/FROZEN_ROOT_SET_4WAY.csv).
 Reproduce with `scripts/published-archive-retention-scope.py` and
 `--check-root-receipt`.
+
+A separate two-member offline-move rehearsal preserved one exact Project
+Snapshot and a staged file, including its index entry. The frozen audit
+refused while zero or one member was rebound; after both native rebinds,
+the exact captured root-set identity and all 39 retained objects matched
+the original observation. This is the same pool moved offline, not proof
+that a replacement physical pool is complete.
+[Rehearsal receipt](../../research/storage/FROZEN_ROOT_SET_REBIND.json).
+Run `python3 scripts/frozen-root-receipt-rebind.py RAVEL RAVEL_GIT EXT4_SCRATCH`.
