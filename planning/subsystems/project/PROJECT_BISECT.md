@@ -266,3 +266,17 @@ runtime ledger fell from 302.7 MB to 279 KB allocated while preserving
 the same observations and minimal dependency interaction. The source
 repositories were not part of the measured reduction. Reproduce with
 `bash scripts/project-composition-holdout.sh RAVEL --compare-ledger`.
+
+### Run a wider controlled experiment
+
+The per-experiment fresh Run budget now supports more than 255 Runs.
+Defaults are unchanged, and a resumed adaptive ledger reads checked
+Run receipts one by one rather than keeping a second complete receipt
+inventory. The [nine-repository qualification](../../research/project/WIDER_COMPOSITION_RUNS.json)
+ran all 510 proper combinations and found two distinct minimal failures.
+In the adaptive control, resuming at 263 retained all 260 earlier Run IDs
+and ran exactly three new probes. Neither operation published a Snapshot.
+
+Reproduce the two larger dedicated cases with
+`cargo test --locked --test project_bisect_composition -- --ignored exhaustive_experiment_records_every_intervention_across_nine_repositories`
+and the same command with `adaptive_resume_preserves_streamed_evidence_across_the_old_run_ceiling`.

@@ -1,0 +1,33 @@
+{
+  "exhaustive": {
+    "all_experimental_checkouts_discarded": true,
+    "complete_coverage_of_combinations": true,
+    "fresh_exact_runs": 510,
+    "independent_components": 9,
+    "minimal_observed_failures": [
+      [
+        "app",
+        "dep"
+      ],
+      [
+        "tool",
+        "noise"
+      ]
+    ],
+    "observations_including_anchors": 512,
+    "observed_non_monotonicity": true,
+    "project_publish_ref_unchanged": true
+  },
+  "adaptive_resume": {
+    "all_260_previous_ids_preserved": true,
+    "first_run_budget": 260,
+    "independent_components": 9,
+    "lower_budget_refused": true,
+    "only_three_additional_runs": true,
+    "project_publish_ref_unchanged": true,
+    "repeat_resume_exactly_equal": true,
+    "resumed_run_budget": 263
+  },
+  "previous_cli_maximum_runs": 255,
+  "previous_cli_rejected_budget_510": true
+}

@@ -12,17 +12,29 @@ use std::{collections::BTreeMap, fs, process::Command};
 
 #[test]
 fn exact_composition_probes_isolate_an_interaction_without_publishing_anything() {
-    composition_fixture(None, false, false);
+    composition_fixture(None, false, false, false);
 }
 
 #[test]
 fn adaptive_bisect_proves_an_interaction_across_eight_native_repositories() {
-    composition_fixture(None, true, false);
+    composition_fixture(None, true, false, false);
 }
 
 #[test]
 fn exhaustive_experiment_handles_five_components_and_three_observations() {
-    composition_fixture(None, false, true);
+    composition_fixture(None, false, true, false);
+}
+
+#[test]
+#[ignore = "deliberate 510-Run native composition qualification"]
+fn exhaustive_experiment_records_every_intervention_across_nine_repositories() {
+    composition_fixture(None, false, true, true);
+}
+
+#[test]
+#[ignore = "deliberate 263-Run native adaptive resume qualification"]
+fn adaptive_resume_preserves_streamed_evidence_across_the_old_run_ceiling() {
+    composition_fixture(None, true, false, true);
 }
 
 #[cfg(target_os = "linux")]
@@ -33,10 +45,11 @@ fn docker_composition_probes_retain_failure_evidence_without_publishing() {
         Some(std::env::var("RAVEL_OCI_TEST_IMAGE").expect("preload pinned image")),
         false,
         false,
+        false,
     );
 }
 
-fn composition_fixture(image: Option<String>, adaptive: bool, wide: bool) {
+fn composition_fixture(image: Option<String>, adaptive: bool, wide: bool, large: bool) {
     let provider = if image.is_some() {
         "docker"
     } else {
@@ -49,9 +62,19 @@ fn composition_fixture(image: Option<String>, adaptive: bool, wide: bool) {
     let main = "main".parse().unwrap();
     let mut components = Vec::new();
     let names = [
-        "app", "dep", "noise", "docs", "tool", "render", "style", "tests",
+        "app",
+        "dep",
+        "noise",
+        "docs",
+        "tool",
+        "render",
+        "style",
+        "tests",
+        "auxiliary",
     ];
-    for &name in &names[..if adaptive {
+    for &name in &names[..if large {
+        9
+    } else if adaptive {
         8
     } else if wide {
         5
@@ -178,17 +201,74 @@ fn composition_fixture(image: Option<String>, adaptive: bool, wide: bool) {
                 .unwrap()
         };
     let request = |into: &std::path::Path, budget: &str, repeats: &str, resume: bool| {
-        with_retention(into, budget, repeats, resume, false)
+        with_retention(into, budget, repeats, resume, large)
     };
+    if adaptive && large {
+        let ledger = d.path().join("wide-resume");
+        let read = |budget: &str, resume| {
+            let result = request(&ledger, budget, "255", resume);
+            assert!(result.status.success(), "{result:?}");
+            let answer: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+            answer["composition"]["observations"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .flat_map(|row| {
+                    ["passes", "failures", "inconclusive"]
+                        .into_iter()
+                        .flat_map(|key| row[key].as_array().unwrap())
+                })
+                .map(|id| id.as_str().unwrap().to_owned())
+                .filter(|id| id != &pass.id.to_string() && id != &fail.id.to_string())
+                .collect::<std::collections::BTreeSet<_>>()
+        };
+        let earlier = read("260", false);
+        assert_eq!(earlier.len(), 260);
+        assert!(!request(&ledger, "259", "255", true).status.success());
+        let resumed = read("263", true);
+        assert_eq!(resumed.len(), 263);
+        assert!(earlier.is_subset(&resumed));
+        assert_eq!(resumed, read("263", true));
+        assert!(ledger.join("REPORT-263.json").is_file());
+        assert_eq!(project.snapshot_ref(&main).unwrap(), Some(bad));
+        assert_eq!(store.recent(20).unwrap().len(), 2);
+        assert_eq!(
+            fs::read(components[0].1.join("pin")).unwrap(),
+            b"dirty, uncommitted"
+        );
+        println!(
+            "{}",
+            serde_json::json!({
+                "independent_components":9,"first_run_budget":260,"resumed_run_budget":263,
+                "only_three_additional_runs":true,"all_260_previous_ids_preserved":true,
+                "repeat_resume_exactly_equal":true,"lower_budget_refused":true,
+                "project_publish_ref_unchanged":true
+            })
+        );
+        return;
+    }
     let call = |into: &std::path::Path, budget: &str| {
-        request(into, budget, if wide { "3" } else { "2" }, false)
+        request(
+            into,
+            budget,
+            if large {
+                "1"
+            } else if wide {
+                "3"
+            } else {
+                "2"
+            },
+            false,
+        )
     };
     assert!(!call(&root.join("existing-project"), "12").status.success());
     assert!(!root.join("existing-project").exists());
     let ledger = d.path().join("experiment");
     let result = call(
         &ledger,
-        if adaptive {
+        if large {
+            "510"
+        } else if adaptive {
             "48"
         } else if wide {
             "90"
@@ -231,7 +311,64 @@ fn composition_fixture(image: Option<String>, adaptive: bool, wide: bool) {
     let observations = report["observations"].as_array().unwrap().len();
     let probe = RunStore::open_read_only(&ledger).unwrap();
     let records = probe.recent(100).unwrap();
-    if adaptive {
+    if large {
+        assert_eq!(observations, 512);
+        let mut identities = std::collections::BTreeSet::new();
+        for row in report["observations"].as_array().unwrap() {
+            let count = ["passes", "failures", "inconclusive"]
+                .iter()
+                .map(|key| row[key].as_array().unwrap().len())
+                .sum::<usize>();
+            assert_eq!(count, 1);
+            assert_ne!(row["status"], "inconclusive");
+            assert!(identities.insert(row["identity"].as_str().unwrap()));
+            for id in row["passes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .chain(row["failures"].as_array().unwrap())
+            {
+                let id = id.as_str().unwrap().parse::<uuid::Uuid>().unwrap();
+                if id == pass.id || id == fail.id {
+                    continue;
+                }
+                let run = probe.receipt(id).unwrap();
+                assert!(!run.full_coverage);
+                assert_eq!(run.history, row["identity"].as_str().unwrap());
+                assert!(
+                    project
+                        .snapshot(run.history.parse().unwrap())
+                        .unwrap()
+                        .is_none()
+                );
+                assert!(
+                    !ledger
+                        .join("runtime")
+                        .join(id.to_string())
+                        .join("source")
+                        .exists()
+                );
+            }
+        }
+        let experiments = fs::read_dir(ledger.join("runtime"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .filter(|leaf| {
+                leaf.to_str()
+                    .is_some_and(|name| uuid::Uuid::parse_str(name).is_ok())
+            })
+            .count();
+        assert_eq!(experiments, 510);
+        println!(
+            "{}",
+            serde_json::json!({
+                "independent_components":9,"fresh_exact_runs":experiments,"observations_including_anchors":observations,
+                "minimal_observed_failures":report["minimal_observed_failures"],"observed_non_monotonicity":report["non_monotone"],
+                "complete_coverage_of_combinations":report["fully_observed"],"all_experimental_checkouts_discarded":true,
+                "project_publish_ref_unchanged":project.snapshot_ref(&main).unwrap()==Some(bad),
+            })
+        );
+    } else if adaptive {
         assert!(observations < 30);
         assert!(records.len() <= 48);
         assert_eq!(

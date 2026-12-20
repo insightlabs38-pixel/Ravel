@@ -86,7 +86,7 @@ fn metadata(path: &Path, limit: u64) -> io::Result<Value> {
     serde_json::from_slice(&crate::io::read_bounded(file, limit)?).map_err(io::Error::other)
 }
 
-pub(super) fn check_plan(root: &Path, expected: &Value, budget: u8) -> io::Result<()> {
+pub(super) fn check_plan(root: &Path, expected: &Value, budget: u32) -> io::Result<()> {
     let mut stored = metadata(&root.join("PLAN.json"), 256 << 10)?;
     let mut expected = expected.clone();
     let prior = stored
@@ -128,12 +128,15 @@ pub(super) fn record_probe(root: &Path, row: &Planned, names: &[String]) -> io::
 pub(super) fn known_probes(
     root: &Path,
     all: u64,
+    budget: u32,
     plan: impl Fn(u64) -> io::Result<Planned>,
     names: impl Fn(u64) -> Vec<String>,
 ) -> io::Result<BTreeMap<ObjectId, Planned>> {
     let mut probes = BTreeMap::new();
     for (index, item) in fs::read_dir(root)?.enumerate() {
-        if index >= 1024 {
+        // An admitted Run may contribute one probe. Allow unrelated ledger
+        // bookkeeping separately, without imposing the old fixed probe ceiling.
+        if index as u64 >= u64::from(budget) + 1024 {
             return invalid("adaptive ledger directory exceeds its entry budget");
         }
         let item = item?;
@@ -145,6 +148,9 @@ pub(super) fn known_probes(
         else {
             continue;
         };
+        if probes.len() as u64 >= u64::from(budget) {
+            return invalid("adaptive ledger has more probes than the admitted Run budget");
+        }
         let mask = u64::from_str_radix(key, 16).map_err(io::Error::other)?;
         if key != format!("{mask:016x}") || mask == 0 || mask == all || mask & !all != 0 {
             return invalid("adaptive ledger has an invalid probe mask");
@@ -179,24 +185,24 @@ pub(super) fn verify_receipt(row: &Planned, receipt: &RunReceipt) -> io::Result<
     Ok(())
 }
 
-pub(super) fn retained_runs(
+pub(super) fn visit_retained_runs(
     store: &RunStore,
     probes: &BTreeMap<ObjectId, Planned>,
-    budget: u8,
-) -> io::Result<Vec<(u64, RunReceipt)>> {
+    budget: u32,
+    mut visit: impl FnMut(u64, RunReceipt) -> io::Result<()>,
+) -> io::Result<()> {
     let conn = store.connection()?;
     let mut ask = conn
         .prepare("SELECT id FROM runs ORDER BY id LIMIT ?1")
         .map_err(crate::repository::sql_error)?;
     let ids = ask
-        .query_map([usize::from(budget) + 1], |row| row.get::<_, String>(0))
+        .query_map([i64::from(budget) + 1], |row| row.get::<_, String>(0))
         .map_err(crate::repository::sql_error)?
         .collect::<rusqlite::Result<Vec<_>>>()
         .map_err(crate::repository::sql_error)?;
-    if ids.len() > usize::from(budget) {
+    if ids.len() as u64 > u64::from(budget) {
         return invalid("retained adaptive ledger has already used more than the total Run budget");
     }
-    let mut runs = Vec::with_capacity(ids.len());
     for id in ids {
         let id = id.parse::<Uuid>().map_err(io::Error::other)?;
         let mut receipt = store.receipt(id)?;
@@ -213,14 +219,19 @@ pub(super) fn retained_runs(
                 return invalid("retained adaptive Run still lacks a terminal receipt");
             }
         }
-        runs.push((probe.mask, receipt));
+        visit(probe.mask, receipt)?;
     }
-    Ok(runs)
+    Ok(())
 }
 
 pub(super) fn prove_report(path: &Path, report: &super::CompositionReport) -> io::Result<()> {
     let expected = serde_json::to_value(report).map_err(io::Error::other)?;
-    match metadata(path, 4 << 20) {
+    // The independently derived report supplies its own admissible size
+    // instead of imposing a fixed ceiling on resuming larger experiments.
+    let limit = serde_json::to_vec_pretty(&expected)
+        .map_err(io::Error::other)?
+        .len() as u64;
+    match metadata(path, limit.max(4 << 20)) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => write_json(path, report),
         Ok(actual) if actual == expected => Ok(()),
         Ok(_) => invalid("existing adaptive report differs from recomputed evidence"),
@@ -347,12 +358,18 @@ mod tests {
         let probes = known_probes(
             root.path(),
             3,
+            3,
             |_| Ok(fixture()),
             |_| vec!["app".to_owned()],
         )
         .unwrap();
         let store = RunStore::open(root.path(), false).unwrap();
-        let runs = retained_runs(&store, &probes, 3).unwrap();
+        let mut runs = Vec::new();
+        visit_retained_runs(&store, &probes, 3, |mask, receipt| {
+            runs.push((mask, receipt));
+            Ok(())
+        })
+        .unwrap();
         assert_eq!(runs.len(), 1);
         assert_eq!(runs[0].0, 1);
         assert_eq!(runs[0].1.state, "interrupted");

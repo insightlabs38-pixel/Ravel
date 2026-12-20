@@ -83,8 +83,8 @@ pub(super) struct ProjectBisectCompositionArgs {
     #[arg(long, requires = "adaptive")]
     resume: bool,
     /// Maximum total fresh Runs, counting every replicate (default: 12).
-    #[arg(long, default_value_t = 12, value_parser = clap::value_parser!(u8).range(1..))]
-    budget: u8,
+    #[arg(long, default_value_t = 12, value_parser = clap::value_parser!(u32).range(1..))]
+    budget: u32,
     /// Fresh observations per candidate before classifying consistent results.
     #[arg(long, default_value_t = 2, value_parser = clap::value_parser!(u8).range(1..))]
     repeats: u8,

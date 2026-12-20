@@ -26,7 +26,7 @@ pub struct CompositionExperiment<'a> {
     pub path: &'a RepoPath,
     pub component: &'a str,
     pub provider: BisectProvider,
-    pub budget: u8,
+    pub budget: u32,
     pub repeats: u8,
     pub compact_ledger: bool,
     pub into: &'a Path,
@@ -248,7 +248,8 @@ impl Project {
             plan_one(all)?;
             Vec::new()
         } else {
-            let admitted = usize::from(spec.budget).div_ceil(usize::from(spec.repeats));
+            let admitted = usize::try_from(spec.budget.div_ceil(u32::from(spec.repeats)))
+                .map_err(io::Error::other)?;
             exhaustive_prefix(changed.len(), all, admitted)
                 .into_iter()
                 .map(plan_one)
@@ -302,7 +303,7 @@ impl Project {
         );
         let mut remaining = spec.budget;
         if resume {
-            let probes = ledger::known_probes(&into, all, plan_one, names)?;
+            let probes = ledger::known_probes(&into, all, spec.budget, plan_one, names)?;
             let mut retained = BTreeMap::new();
             for probe in probes.values() {
                 retained.insert(
@@ -315,7 +316,7 @@ impl Project {
                     },
                 );
             }
-            for (mask, receipt) in ledger::retained_runs(&store, &probes, spec.budget)? {
+            ledger::visit_retained_runs(&store, &probes, spec.budget, |mask, receipt| {
                 remaining -= 1;
                 let entry = retained
                     .get_mut(&mask)
@@ -323,7 +324,8 @@ impl Project {
                 let id = receipt.id;
                 classify_fresh(&receipt, spec.task, id, evidence.docker, entry);
                 discard_conclusive_capture(spec.compact_ledger, &into, id, entry)?;
-            }
+                Ok(())
+            })?;
             let mut incomplete = 0;
             for probe in probes.values() {
                 let evidence = &retained[&probe.mask];
@@ -396,7 +398,7 @@ impl Project {
                     .unwrap_or_default(),
             };
             let needed = spec.repeats - previous.map_or(0, |prior| sample_count(prior) as u8);
-            for _ in 0..remaining.min(needed) {
+            for _ in 0..remaining.min(u32::from(needed)) {
                 remaining -= 1;
                 let receipt = store.run_composition(&row.pipeline, |dest| self.materialize_exact(&row.snapshot, dest).map(|_| ()))
                     .map_err(|error| io::Error::new(error.kind(), format!("experiment stopped; plan and recorded Runs retained at {}: {error}", into.display())))?;
