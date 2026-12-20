@@ -3,8 +3,7 @@ use super::*;
 use crate::{artifacts::ArtifactEntry, path::RepoPath, run_store::RunReceipt};
 
 pub struct ArchiveRebuild<'a> {
-    pub component: &'a str,
-    pub pipeline_path: &'a RepoPath,
+    pub location: Option<(&'a str, &'a RepoPath)>,
     pub docker: bool,
     pub artifact_budget: Option<u64>,
     pub output_budget: Option<u64>,
@@ -101,8 +100,34 @@ fn compare_output_manifests(
 }
 
 #[derive(Debug, Serialize)]
+pub struct ArchivePipelineLocation {
+    pub component: String,
+    pub path: String,
+    /// Discovery proves a matching tracked file, not the Run's original path.
+    pub selection: &'static str,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ArchiveRebuildPlan {
+    pub archive: ReleaseArchiveReceipt,
+    pub location: ArchivePipelineLocation,
+    pub provider: &'static str,
+    pub prerequisites: Vec<ArchiveTaskPrerequisite>,
+    pub publication_eligible: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ArchiveTaskPrerequisite {
+    pub task: String,
+    pub program: String,
+    pub image: Option<String>,
+    pub directory: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
 pub struct ArchiveRebuildReceipt {
     pub archive: ReleaseArchiveReceipt,
+    pub location: ArchivePipelineLocation,
     pub rebuilt: RunReceipt,
     pub services: Vec<ArchiveRebuiltService>,
     pub matches: bool,
@@ -121,39 +146,22 @@ pub fn rebuild_static_generation_archive(
     if spec.docker {
         return invalid("Windows archive rebuild supports only trusted serial native tasks");
     }
-    let root = fs::canonicalize(path)?;
-    let cap = Dir::open_ambient_dir(&root, ambient_authority())?;
-    let (manifest, archive) = read_archive(
-        &cap,
-        Some(expected),
+    let CheckedBuild {
+        scratch,
+        project,
+        anchor,
+        plan,
+        manifest,
+        archive,
+        location,
+    } = checked_build(
+        path,
+        expected,
+        spec.location,
         spec.artifact_budget,
         spec.source_budget,
+        Some(spec.docker),
     )?;
-    if manifest.pipeline.uses_oci() != spec.docker {
-        return invalid("the approved provider differs from the archived pipeline");
-    }
-    if manifest.body_bank {
-        bank::verify(&cap, &manifest.artifacts)?;
-    } else {
-        verify_artifacts(&cap, &manifest.artifacts)?;
-    }
-    let scratch = tempfile::Builder::new()
-        .prefix(".ravel-archive-rebuild-")
-        .tempdir()?;
-    let source = scratch.path().join("source");
-    let archive =
-        verify_archive_source(&cap, &manifest, archive, Some(&source), spec.source_budget)?;
-    let project = Project::open(&source)?;
-    let anchor = SnapshotSelector::Id(archive.snapshot.parse().map_err(io::Error::other)?);
-    let plan = project.pipeline_plan(&anchor, spec.component, spec.pipeline_path)?;
-    if plan.history.to_string() != archive.snapshot
-        || plan.content.to_string() != archive.content
-        || plan.pipeline.to_string() != manifest.evidence.pipeline
-        || plan.config.to_string() != manifest.evidence.config
-        || plan.definition != manifest.pipeline
-    {
-        return invalid("selected pipeline does not match the exact archived build inputs");
-    }
     let ledger = scratch.path().join("ledger");
     fs::create_dir(&ledger)?;
     let store = RunStore::open(&ledger, true)?.with_artifact_byte_budget(spec.output_budget);
@@ -223,11 +231,192 @@ pub fn rebuild_static_generation_archive(
     let matches = rebuilt.state == "succeeded" && services.iter().all(|service| service.matches);
     Ok(ArchiveRebuildReceipt {
         archive,
+        location,
         rebuilt,
         services,
         matches,
         publication_eligible: false,
     })
+}
+
+/// Verify archived inputs and report prerequisites without starting a Run,
+/// checking availability by executing commands, or publishing any state.
+pub fn plan_static_generation_rebuild(
+    path: &Path,
+    expected: ObjectId,
+    location: Option<(&str, &RepoPath)>,
+    artifact_budget: Option<u64>,
+    source_budget: ReleaseSourceBudget,
+) -> io::Result<ArchiveRebuildPlan> {
+    let checked = checked_build(
+        path,
+        expected,
+        location,
+        artifact_budget,
+        source_budget,
+        None,
+    )?;
+    let provider = if checked.plan.definition.uses_oci() {
+        "pinned_oci"
+    } else {
+        "trusted_host"
+    };
+    let prerequisites = checked
+        .plan
+        .definition
+        .tasks
+        .into_iter()
+        .map(|task| {
+            let program = task
+                .argv
+                .into_iter()
+                .next()
+                .ok_or_else(|| io::Error::other("archived task does not name an executable"))?;
+            Ok(ArchiveTaskPrerequisite {
+                task: task.name,
+                program,
+                image: task.image,
+                directory: task.directory,
+            })
+        })
+        .collect::<io::Result<_>>()?;
+    Ok(ArchiveRebuildPlan {
+        archive: checked.archive,
+        location: checked.location,
+        provider,
+        prerequisites,
+        publication_eligible: false,
+    })
+}
+
+struct CheckedBuild {
+    scratch: tempfile::TempDir,
+    project: Project,
+    anchor: SnapshotSelector,
+    plan: crate::pipeline::PipelinePlan,
+    manifest: Archive,
+    archive: ReleaseArchiveReceipt,
+    location: ArchivePipelineLocation,
+}
+
+fn checked_build(
+    path: &Path,
+    expected: ObjectId,
+    location: Option<(&str, &RepoPath)>,
+    artifact_budget: Option<u64>,
+    source_budget: ReleaseSourceBudget,
+    approved_docker: Option<bool>,
+) -> io::Result<CheckedBuild> {
+    platform()?;
+    let root = fs::canonicalize(path)?;
+    let cap = Dir::open_ambient_dir(&root, ambient_authority())?;
+    let (manifest, archive) = read_archive(&cap, Some(expected), artifact_budget, source_budget)?;
+    if approved_docker.is_some_and(|docker| manifest.pipeline.uses_oci() != docker) {
+        return invalid("the approved provider differs from the archived pipeline");
+    }
+    if manifest.body_bank {
+        bank::verify(&cap, &manifest.artifacts)?;
+    } else {
+        verify_artifacts(&cap, &manifest.artifacts)?;
+    }
+    let scratch = tempfile::Builder::new()
+        .prefix(".ravel-archive-rebuild-")
+        .tempdir()?;
+    let source = scratch.path().join("source");
+    let archive = verify_archive_source(&cap, &manifest, archive, Some(&source), source_budget)?;
+    let project = Project::open(&source)?;
+    let anchor = SnapshotSelector::Id(archive.snapshot.parse().map_err(io::Error::other)?);
+    let (component, path, selection) = match location {
+        Some((component, path)) => (component.to_owned(), path.clone(), "explicit"),
+        None => {
+            let config = manifest.evidence.config.parse().map_err(io::Error::other)?;
+            let (component, path) = find_exact_config(&project, &anchor, config)?;
+            (component, path, "discovered_by_exact_config_blob")
+        }
+    };
+    let plan = project.pipeline_plan(&anchor, &component, &path)?;
+    if plan.history.to_string() != archive.snapshot
+        || plan.content.to_string() != archive.content
+        || plan.pipeline.to_string() != manifest.evidence.pipeline
+        || plan.config.to_string() != manifest.evidence.config
+        || plan.definition != manifest.pipeline
+    {
+        return invalid("selected pipeline does not match the exact archived build inputs");
+    }
+    let location = ArchivePipelineLocation {
+        component,
+        path: path.as_str().to_owned(),
+        selection,
+    };
+    Ok(CheckedBuild {
+        scratch,
+        project,
+        anchor,
+        plan,
+        manifest,
+        archive,
+        location,
+    })
+}
+
+fn find_exact_config(
+    project: &Project,
+    anchor: &SnapshotSelector,
+    config: ObjectId,
+) -> io::Result<(String, RepoPath)> {
+    use crate::format::{Kind, MetadataObject, Mode};
+    let snapshot = project.resolve_snapshot(anchor)?;
+    let manifest = project.snapshot_manifest(snapshot.manifest)?;
+    let mut components = manifest.manifest.components;
+    components.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+    let local = crate::project::bindings(&project.connection()?)?;
+    let pins: BTreeMap<_, _> = snapshot
+        .pins
+        .iter()
+        .map(|pin| (pin.component, pin))
+        .collect();
+    for owner in components {
+        let pin = pins
+            .get(&owner.id)
+            .ok_or_else(|| io::Error::other("archive component is not pinned"))?;
+        let repo = crate::snapshots::bound_repository(&local, owner.id, pin.repository)?;
+        if crate::history::load_commit(&repo, pin.commit)?.root != pin.tree {
+            return invalid("archive component tree differs from its exact Snapshot");
+        }
+        let ordinary_tree = |id| match repo.pool().get_metadata(id, Kind::Tree)? {
+            MetadataObject::Tree(entries) => Ok(entries.into_iter()),
+            _ => invalid("archive config search expected an exact Tree"),
+        };
+        // Store only active iterators, not a string per pending sibling.
+        // Shared Tree bodies can be searched once per verified owner.
+        let mut seen = BTreeSet::from([pin.tree]);
+        let mut prefix = String::new();
+        let mut pending = vec![(0, ordinary_tree(pin.tree)?)];
+        while let Some((length, entries)) = pending.last_mut() {
+            prefix.truncate(*length);
+            let Some(entry) = entries.next() else {
+                pending.pop();
+                continue;
+            };
+            let mode = entry.mode;
+            if mode == Mode::Directory {
+                if !seen.insert(entry.child) {
+                    continue;
+                }
+            } else if !matches!(mode, Mode::File | Mode::Executable) || entry.child != config {
+                continue;
+            }
+            let name = std::str::from_utf8(&entry.name).map_err(io::Error::other)?;
+            prefix.push_str(name);
+            if mode == Mode::Directory {
+                prefix.push('/');
+                pending.push((prefix.len(), ordinary_tree(entry.child)?));
+            } else if let Ok(path) = prefix.parse() {
+                return Ok((owner.name, path));
+            }
+        }
+    }
+    invalid("archived pipeline config Blob has no ordinary path in the exact source")
 }
 
 #[cfg(test)]

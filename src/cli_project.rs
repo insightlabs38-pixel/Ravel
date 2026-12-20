@@ -148,11 +148,15 @@ pub(super) struct ProjectRebuildReleaseArchiveArgs {
     archive: PathBuf,
     #[arg(long)]
     expect: ObjectId,
-    #[arg(long)]
-    component: String,
-    #[arg(long)]
-    pipeline: ravel::path::RepoPath,
-    #[arg(long, conflicts_with = "docker", required_unless_present = "docker")]
+    /// Optional explicit component. Omit both selectors to find the exact archived config Blob.
+    #[arg(long, requires = "pipeline")]
+    component: Option<String>,
+    #[arg(long, requires = "component")]
+    pipeline: Option<ravel::path::RepoPath>,
+    /// Verify inputs and list requirements without executing a build.
+    #[arg(long, conflicts_with_all = ["trusted_host", "docker", "output_budget"])]
+    plan: bool,
+    #[arg(long, conflicts_with = "docker", required_unless_present_any = ["docker", "plan"])]
     trusted_host: bool,
     #[arg(long)]
     docker: bool,
@@ -684,6 +688,7 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
         expect,
         component,
         pipeline,
+        plan,
         trusted_host: _,
         docker,
         artifact_budget,
@@ -692,12 +697,50 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
         max_output_differences,
     }) = command
     {
+        let location = component.as_deref().zip(pipeline.as_ref());
+        if *plan {
+            let report = ravel::release_archive::plan_static_generation_rebuild(
+                archive,
+                *expect,
+                location,
+                *artifact_budget,
+                (*source_admission).into(),
+            )?;
+            if cli.json {
+                writeln!(
+                    out,
+                    "{}",
+                    json!({"schema":1, "archive_rebuild_plan":report})
+                )?;
+            } else {
+                writeln!(
+                    out,
+                    "Verified {} at {}:{}; provider {}. Nothing ran.",
+                    report.archive.snapshot,
+                    report.location.component,
+                    report.location.path,
+                    report.provider
+                )?;
+                for task in report.prerequisites {
+                    writeln!(
+                        out,
+                        "{}: {}{}",
+                        task.task,
+                        task.program.escape_debug(),
+                        task.image.map_or_else(String::new, |image| format!(
+                            " in {}",
+                            image.escape_debug()
+                        ))
+                    )?;
+                }
+            }
+            return Ok(());
+        }
         let report = ravel::release_archive::rebuild_static_generation_archive(
             archive,
             *expect,
             ravel::release_archive::ArchiveRebuild {
-                component,
-                pipeline_path: pipeline,
+                location,
                 docker: *docker,
                 artifact_budget: *artifact_budget,
                 output_budget: *output_budget,

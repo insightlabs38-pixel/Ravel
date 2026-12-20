@@ -66,3 +66,28 @@ Commit and Tree pin from that published Change Set. It distinguishes the
 direct publication from another Snapshot containing those same pins.
 This is evidence of pinned inputs, not proof of ancestry, causation or
 live service health; a generation matching only some pins is not a match.
+
+### Rebuild starting from the archive alone
+
+```sh
+ravel project rebuild-release-archive ARCHIVE --expect ARCHIVE_ID --plan
+ravel project rebuild-release-archive ARCHIVE --expect ARCHIVE_ID --trusted-host
+```
+
+The plan verifies the archived source and output bodies, reports the
+required provider, program names and pinned OCI images, and does not
+start a Run or query whether host programs are installed. If neither
+`--component` nor `--pipeline` is supplied, Ravel finds an ordinary
+tracked file with the exact archived configuration Blob in the pinned
+Project Snapshot. The normalized Pipeline and exact source identities
+must still agree. An identical copy is valid; discovery reports where
+it found those bytes, not necessarily the producer's original path.
+A semantically identical Toml file with different bytes does not qualify.
+
+An actual rebuild still requires explicit `--trusted-host` or `--docker`.
+It is non-authoritative and reports per-service output differences. On
+the [offline QOI/engine holdout](../../../scripts/release-rebuild-holdout.sh),
+discovery chose the nested exact path instead of a semantic decoy, and
+accepted an exact byte copy in the companion repository. The real codec
+output matched in both arms; only a build embedding its working directory
+changed. Both original Projects and their working copies were offline.

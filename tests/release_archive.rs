@@ -1016,6 +1016,50 @@ fn archive_fixture(use_s3: bool, wide: bool, body_bank: bool) {
             command.output().unwrap()
         };
         let exact = expected.to_string();
+        let discover = |options: &[&str]| {
+            call(d.path())
+                .args(["project", "rebuild-release-archive"])
+                .arg(&archive)
+                .args(["--expect", &exact])
+                .args(options)
+                .output()
+                .unwrap()
+        };
+        let planned = discover(&["--plan"]);
+        assert!(
+            planned.status.success(),
+            "{}",
+            String::from_utf8_lossy(&planned.stderr)
+        );
+        let planned: serde_json::Value = serde_json::from_slice(&planned.stdout).unwrap();
+        let plan = &planned["archive_rebuild_plan"];
+        assert_eq!(plan["archive"], *receipt);
+        assert_eq!(plan["location"]["component"], "app");
+        assert_eq!(plan["location"]["path"], "pipeline.toml");
+        assert_eq!(
+            plan["location"]["selection"],
+            "discovered_by_exact_config_blob"
+        );
+        assert_eq!(plan["provider"], "trusted_host");
+        assert_eq!(plan["prerequisites"][0]["program"], "/bin/sh");
+        assert_eq!(plan["publication_eligible"], false);
+        assert!(plan.get("rebuilt").is_none());
+        assert!(!discover(&["--plan", "--trusted-host"]).status.success());
+        assert!(!discover(&["--plan", "--component", "app"]).status.success());
+        assert!(!discover(&[]).status.success());
+        let automatic = discover(&["--trusted-host"]);
+        assert!(
+            automatic.status.success(),
+            "{}",
+            String::from_utf8_lossy(&automatic.stderr)
+        );
+        let automatic: serde_json::Value = serde_json::from_slice(&automatic.stdout).unwrap();
+        assert_eq!(automatic["archive_rebuild"]["location"], plan["location"]);
+        assert_eq!(automatic["archive_rebuild"]["matches"], true);
+        assert_eq!(
+            automatic["archive_rebuild"]["rebuilt"]["full_coverage"],
+            false
+        );
         assert!(!rebuild(&exact, "app", false, "1024").status.success());
         assert!(
             !rebuild(&"0".repeat(64), "app", true, "1024")

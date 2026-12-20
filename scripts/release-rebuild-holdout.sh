@@ -16,6 +16,7 @@ for key in sys.argv[1].split("."): row=row[key]
 print(row)' "$1"; }
 for arm in equal varied; do
     mkdir "$d"/{engine,companion,project}
+    mkdir -p "$d/engine/config/build"
     git -C "$engine" show "$engine_pin:Cargo.toml" >"$d/engine/Cargo.toml"
     git -C "$companion" show "$companion_pin:qoi.h" >"$d/companion/qoi.h"
     cat >"$d/engine/codec.c" <<'C'
@@ -42,7 +43,7 @@ int main(void) {
 C
     variant='printf stable'
     if [[ "$arm" == varied ]]; then variant='pwd'; fi
-    cat >"$d/engine/pipeline.toml" <<TOML
+    cat >"$d/engine/config/build/exact.toml" <<TOML
 schema=1
 name='historical-build'
 [[tasks]]
@@ -66,9 +67,14 @@ name='environment'
 task='environment'
 TOML
     r engine init >/dev/null
-    r engine add Cargo.toml codec.c pipeline.toml >/dev/null
+    { printf '# Identical task graph, different tracked Blob.\n'; cat "$d/engine/config/build/exact.toml"; } >"$d/engine/aaa-decoy.toml"
+    r engine add Cargo.toml codec.c config/build/exact.toml aaa-decoy.toml >/dev/null
     r companion init >/dev/null
     r companion add qoi.h >/dev/null
+    if [[ "$arm" == varied ]]; then
+        cp "$d/engine/config/build/exact.toml" "$d/companion/mirror-config.txt"
+        r companion add mirror-config.txt >/dev/null
+    fi
     for repo in engine companion; do
         r "$repo" commit -m "Pinned historical $repo" --author-name Fixture --author-email fixture@example.test >/dev/null
     done
@@ -76,18 +82,27 @@ TOML
     r project project component add engine --repo "$d/engine" --mount engine >/dev/null
     r project project component add companion --repo "$d/companion" --mount companion >/dev/null
     snapshot=$(r project project snapshot create | j snapshot.id)
-    run=$(r project pipeline run pipeline.toml --snapshot "$snapshot" --component engine --trusted-host | j run.id)
+    run=$(r project pipeline run config/build/exact.toml --snapshot "$snapshot" --component engine --trusted-host | j run.id)
     r project project rollout init local --port 27548 >/dev/null
     r project project rollout promote local "$d/routes.toml" --snapshot "$snapshot" --run "$run" >/dev/null
     generation=$(r project project rollout status local | j rollout.desired)
     archive=$(r project project rollout export-generation local --generation "$generation" --body-bank --into "$d/archive" | j release_archive.id)
     for repo in engine companion project; do mv "$d/$repo" "$d/$arm-$repo-offline"; done
-    "$bin" --json project rebuild-release-archive "$d/archive" --expect "$archive" --component engine --pipeline pipeline.toml --trusted-host >"$d/proof.json"
-    python3 - "$d/proof.json" "$arm" "$engine_pin" "$companion_pin" <<'PY'
+    "$bin" --json project rebuild-release-archive "$d/archive" --expect "$archive" --plan >"$d/plan.json"
+    "$bin" --json project rebuild-release-archive "$d/archive" --expect "$archive" --trusted-host >"$d/proof.json"
+    python3 - "$d/proof.json" "$arm" "$engine_pin" "$companion_pin" "$d/plan.json" <<'PY'
 import json, sys
 from pathlib import Path
 report = json.loads(Path(sys.argv[1]).read_text())["archive_rebuild"]
 arm = sys.argv[2]
+plan = json.loads(Path(sys.argv[5]).read_text())["archive_rebuild_plan"]
+assert plan["archive"] == report["archive"]
+assert plan["location"] == report["location"]
+assert plan["location"]["selection"] == "discovered_by_exact_config_blob"
+assert (plan["location"]["component"], plan["location"]["path"]) == (
+    ("engine", "config/build/exact.toml") if arm == "equal" else ("companion", "mirror-config.txt")
+)
+assert plan["provider"] == "trusted_host" and not plan["publication_eligible"] and "rebuilt" not in plan
 services = {service["service"]: service["matches"] for service in report["services"]}
 assert report["rebuilt"]["state"] == "succeeded"
 assert not report["publication_eligible"] and not report["rebuilt"]["full_coverage"]
@@ -108,7 +123,7 @@ else:
 print(json.dumps({"arm": arm, "archive": report["archive"]["id"], "engine_commit": sys.argv[3],
                   "qoi_commit": sys.argv[4], "source_offline": True, "fresh_non_authoritative": True,
                   "archived_source_bytes": report["archive"]["source_bytes"],
-                  "rebuilt_service_matches": services,
+                  "rebuilt_service_matches": services, "verified_config_location": plan["location"],
                   "output_comparison": details}, sort_keys=True))
 PY
     mv "$d/archive" "$d/archive-$arm"
