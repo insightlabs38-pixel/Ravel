@@ -77,6 +77,10 @@ impl Repository {
         let base = plan
             .base
             .ok_or_else(|| invalid("merge draft requires a shared base"))?;
+        if let Some(merged) = &plan.virtual_base {
+            // The draft names its base as an ordinary retained Commit root.
+            self.persist_virtual_base(merged)?;
+        }
         tx.execute(
             "INSERT INTO merge_draft VALUES(1,?1,?2,?3,?4,?5,?6,?7)",
             params![
@@ -99,7 +103,7 @@ impl Repository {
                     .execute(params![
                         operation.to_string(),
                         c.path.as_str(),
-                        c.kind as u8,
+                        stored_kind(c),
                         encode_node(c.base),
                         encode_node(c.ours),
                         encode_node(c.theirs)
@@ -107,6 +111,7 @@ impl Repository {
                     .map_err(sql_error)?;
             }
         }
+        record_ambiguous_bases(&tx, operation, &plan.conflicts)?;
         tx.commit().map_err(sql_error)?;
         Ok(MergeDraft {
             operation,
@@ -148,6 +153,7 @@ impl Repository {
         } else {
             "SELECT path,kind,base,ours,theirs,choice,NULL FROM merge_choices WHERE operation=?1 ORDER BY path"
         };
+        let ambiguous = ambiguous_bases(&tx, &operation)?;
         let mut query = tx.prepare(sql).map_err(sql_error)?;
         let mut rows = query.query([&operation]).map_err(sql_error)?;
         let mut conflicts = Vec::new();
@@ -155,18 +161,21 @@ impl Repository {
             if conflicts.len() >= count || conflicts.len() >= 1_000_000 {
                 return Err(invalid("merge draft conflict count mismatch"));
             }
-            let path = row
-                .get::<_, String>(0)
-                .map_err(sql_error)?
-                .parse()
-                .map_err(io::Error::other)?;
+            let text = row.get::<_, String>(0).map_err(sql_error)?;
+            let marked = ambiguous.contains(&text);
+            let path = text.parse().map_err(io::Error::other)?;
             let kind = match row.get::<_, u8>(1).map_err(sql_error)? {
+                1 | 2 if marked => ConflictKind::AmbiguousBase,
                 1 => ConflictKind::BothAdded,
                 2 => ConflictKind::DeleteModify,
                 3 => ConflictKind::FileType,
                 4 => ConflictKind::OverlappingContent,
+                5 => ConflictKind::AmbiguousBase,
                 _ => return Err(invalid("unknown merge conflict kind")),
             };
+            if marked && kind != ConflictKind::AmbiguousBase {
+                return Err(invalid("ambiguous merge base marker has an invalid kind"));
+            }
             let conflict = Conflict {
                 path,
                 kind,
@@ -219,6 +228,15 @@ impl Repository {
         let tx = db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql_error)?;
+        if choice == Choice::Base
+            && schema(&tx)? >= 9
+            && ambiguous_bases(&tx, &operation.to_string())?.contains(path.as_str())
+        {
+            return Err(invalid(
+                "the merge bases disagree on this path, so it has no base version; \
+                 choose --ours, --theirs or an edited --resolve-file",
+            ));
+        }
         if schema(&tx)? < 9
             || tx
                 .execute(
@@ -406,6 +424,76 @@ fn encode_node(node: Option<(Mode, ObjectId)>) -> Option<[u8; 33]> {
         encoded[1..].copy_from_slice(&id.0);
         encoded
     })
+}
+
+/// Ambiguous-base conflicts keep the column value an older reader already
+/// understands for a path with no base (both added, or delete/modify); the
+/// separate marker table restores their exact kind for this reader.
+fn stored_kind(conflict: &Conflict) -> u8 {
+    match conflict.kind {
+        ConflictKind::AmbiguousBase if conflict.ours.is_some() && conflict.theirs.is_some() => {
+            ConflictKind::BothAdded as u8
+        }
+        ConflictKind::AmbiguousBase => ConflictKind::DeleteModify as u8,
+        kind => kind as u8,
+    }
+}
+
+fn record_ambiguous_bases(
+    tx: &rusqlite::Transaction<'_>,
+    operation: Uuid,
+    conflicts: &[Conflict],
+) -> io::Result<()> {
+    let marked: Vec<_> = conflicts
+        .iter()
+        .filter(|c| c.kind == ConflictKind::AmbiguousBase)
+        .collect();
+    if marked.is_empty() {
+        return Ok(());
+    }
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS merge_ambiguous_bases(
+            operation TEXT NOT NULL,
+            path TEXT NOT NULL,
+            PRIMARY KEY(operation,path),
+            FOREIGN KEY(operation,path) REFERENCES merge_choices(operation,path) ON DELETE CASCADE
+         ) WITHOUT ROWID, STRICT;",
+    )
+    .map_err(sql_error)?;
+    let mut insert = tx
+        .prepare("INSERT INTO merge_ambiguous_bases VALUES(?1,?2)")
+        .map_err(sql_error)?;
+    for c in marked {
+        if c.base.is_some() {
+            return Err(invalid(
+                "an ambiguous merge base cannot name a base version",
+            ));
+        }
+        insert
+            .execute(params![operation.to_string(), c.path.as_str()])
+            .map_err(sql_error)?;
+    }
+    Ok(())
+}
+
+fn ambiguous_bases(tx: &rusqlite::Connection, operation: &str) -> io::Result<BTreeSet<String>> {
+    let present: bool = tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='merge_ambiguous_bases')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(sql_error)?;
+    if !present {
+        return Ok(BTreeSet::new());
+    }
+    let mut query = tx
+        .prepare("SELECT path FROM merge_ambiguous_bases WHERE operation=?1")
+        .map_err(sql_error)?;
+    let rows = query
+        .query_map([operation], |row| row.get::<_, String>(0))
+        .map_err(sql_error)?;
+    rows.collect::<Result<_, _>>().map_err(sql_error)
 }
 
 fn decode_node(raw: Option<Vec<u8>>) -> io::Result<Option<(Mode, ObjectId)>> {

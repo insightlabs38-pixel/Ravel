@@ -71,6 +71,9 @@ pub enum ConflictKind {
     DeleteModify = 2,
     FileType = 3,
     OverlappingContent = 4,
+    /// The merge bases disagree about this path and no common history
+    /// settles it. Only an exact side or an edited resolution can resolve it.
+    AmbiguousBase = 5,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -92,7 +95,43 @@ pub struct MergePlan {
     pub files: Files,
     pub synthesized: BTreeMap<RepoPath, Vec<u8>>,
     pub conflicts: Vec<Conflict>,
+    /// Present only when the inputs have several maximal common ancestors.
+    pub virtual_base: Option<Box<VirtualBase>>,
 }
+
+/// A deterministic, unpublished merge of several maximal common ancestors.
+/// Paths on which those ancestors disagree irreconcilably are kept
+/// ambiguous instead of being given invented content or conflict markers.
+#[derive(Clone, Debug)]
+pub struct VirtualBase {
+    /// The real merge bases, sorted by identity.
+    pub bases: Vec<ObjectId>,
+    pub files: Files,
+    /// Synthesized base Blobs that may not exist in the pool yet.
+    pub content: BTreeMap<ObjectId, Vec<u8>>,
+    pub ambiguous: BTreeSet<RepoPath>,
+    /// Exact identity of the virtual Commit that would describe this base.
+    pub id: ObjectId,
+    pub root: ObjectId,
+    commit: Option<crate::format::Commit>,
+}
+
+impl Default for VirtualBase {
+    fn default() -> Self {
+        Self {
+            bases: Vec::new(),
+            files: Files::new(),
+            content: BTreeMap::new(),
+            ambiguous: BTreeSet::new(),
+            id: ObjectId([0; 32]),
+            root: ObjectId([0; 32]),
+            commit: None,
+        }
+    }
+}
+
+const VIRTUAL_DEPTH: usize = 8;
+const VIRTUAL_BASES: usize = 16;
 
 #[derive(Debug)]
 pub struct CherryPickPlan {
@@ -173,6 +212,7 @@ impl Repository {
                 files: Files::new(),
                 synthesized: BTreeMap::new(),
                 conflicts: Vec::new(),
+                virtual_base: None,
             },
             &before,
             false,
@@ -357,15 +397,17 @@ impl Repository {
         ours: Option<ObjectId>,
         theirs: ObjectId,
     ) -> io::Result<MergePlan> {
+        let mut virtual_base = None;
         let base = match ours {
             None => None,
             Some(left) => match self.commit_merge_bases(left, theirs)?.as_slice() {
                 [base] => Some(*base),
                 [] => return Err(invalid("cannot merge unrelated histories")),
-                _ => {
-                    return Err(invalid(
-                        "multiple merge bases require recursive merge; no changes made",
-                    ));
+                bases => {
+                    let merged = self.virtual_merge_base(bases, 0)?;
+                    let id = merged.id;
+                    virtual_base = Some(Box::new(merged));
+                    Some(id)
                 }
             },
         };
@@ -385,6 +427,7 @@ impl Repository {
             files: Files::new(),
             synthesized: BTreeMap::new(),
             conflicts: Vec::new(),
+            virtual_base,
         };
         if kind != MergeKind::ThreeWay {
             plan.files = self.tree_files(if kind == MergeKind::UpToDate {
@@ -415,6 +458,7 @@ impl Repository {
                 files: Files::new(),
                 synthesized: BTreeMap::new(),
                 conflicts: Vec::new(),
+                virtual_base: None,
             },
             left.1,
             merge_paths(base.1, left.1, right.1),
@@ -451,7 +495,10 @@ impl Repository {
         our_files: &Files,
         allow_worktree_topology: bool,
     ) -> io::Result<MergePlan> {
-        let base_files = self.tree_files(plan.base)?;
+        let base_files = match &plan.virtual_base {
+            Some(merged) => merged.files.clone(),
+            None => self.tree_files(plan.base)?,
+        };
         let their_files = self.tree_files(Some(plan.theirs))?;
         self.three_way_nodes(
             plan,
@@ -463,14 +510,56 @@ impl Repository {
 
     fn three_way_nodes<'a>(
         &self,
-        mut plan: MergePlan,
+        plan: MergePlan,
         our_files: &Files,
         nodes: impl IntoIterator<Item = (&'a RepoPath, ThreeNodes)>,
         allow_worktree_topology: bool,
     ) -> io::Result<MergePlan> {
+        let plan = self.merge_nodes(plan, nodes)?;
+        if plan.conflicts.is_empty() {
+            let planner = if allow_worktree_topology {
+                crate::transition::checkout_between
+            } else {
+                crate::transition::between
+            };
+            planner(our_files, &plan.files)?;
+        }
+        Ok(plan)
+    }
+
+    /// Decide every path independently. Content and modes come from the
+    /// pool, or from an unpublished virtual base when one is attached.
+    fn merge_nodes<'a>(
+        &self,
+        mut plan: MergePlan,
+        nodes: impl IntoIterator<Item = (&'a RepoPath, ThreeNodes)>,
+    ) -> io::Result<MergePlan> {
+        let virtual_base = plan.virtual_base.take();
+        let (overlay, ambiguous) = match &virtual_base {
+            Some(merged) => (Some(&merged.content), Some(&merged.ambiguous)),
+            None => (None, None),
+        };
         let mut synthesized = 0;
         for (path, versions) in nodes {
             let (base, ours, theirs) = versions;
+            if ambiguous.is_some_and(|set| set.contains(path)) {
+                // No common version exists. Agreement is the only safe
+                // automatic outcome; anything else stays explicit.
+                if ours == theirs {
+                    if let Some(node) = ours {
+                        plan.files.insert(path.clone(), node);
+                    }
+                } else {
+                    plan.conflicts.push(Conflict {
+                        path: path.clone(),
+                        kind: ConflictKind::AmbiguousBase,
+                        base: None,
+                        ours,
+                        theirs,
+                    });
+                }
+                continue;
+            }
             if let Some(choice) = three_way(base, ours, theirs) {
                 if let Some(node) = choice {
                     plan.files.insert(path.clone(), node);
@@ -479,7 +568,7 @@ impl Repository {
             }
             match versions {
                 (Some(base), Some(ours), Some(theirs)) => {
-                    match self.combine_nodes(base, ours, theirs)? {
+                    match self.combine_nodes(base, ours, theirs, overlay)? {
                         Ok((node, bytes)) => {
                             if let Some(bytes) = bytes {
                                 synthesized += bytes.len();
@@ -514,15 +603,137 @@ impl Repository {
                 }),
             }
         }
-        if plan.conflicts.is_empty() {
-            let planner = if allow_worktree_topology {
-                crate::transition::checkout_between
-            } else {
-                crate::transition::between
-            };
-            planner(our_files, &plan.files)?;
-        }
+        plan.virtual_base = virtual_base;
         Ok(plan)
+    }
+
+    /// Merge several maximal common ancestors into one deterministic base.
+    /// Each pairwise step uses its own (possibly virtual) common ancestry,
+    /// as in a recursive merge, but disagreement becomes explicit ambiguity
+    /// rather than conflict-marker text inside a base.
+    pub(crate) fn virtual_merge_base(
+        &self,
+        bases: &[ObjectId],
+        depth: usize,
+    ) -> io::Result<VirtualBase> {
+        if depth >= VIRTUAL_DEPTH || bases.len() > VIRTUAL_BASES || bases.is_empty() {
+            return Err(invalid(
+                "merge bases exceed the recursive merge budget; no changes made",
+            ));
+        }
+        let mut bases = bases.to_vec();
+        bases.sort_unstable();
+        bases.dedup();
+        let mut acc = VirtualBase {
+            bases: vec![bases[0]],
+            files: self.tree_files(Some(bases[0]))?,
+            id: bases[0],
+            ..VirtualBase::default()
+        };
+        for &next in &bases[1..] {
+            let inner = match self.commit_set_merge_bases(&acc.bases, &[next])?.as_slice() {
+                [] => VirtualBase::default(),
+                [one] => VirtualBase {
+                    bases: vec![*one],
+                    files: self.tree_files(Some(*one))?,
+                    id: *one,
+                    ..VirtualBase::default()
+                },
+                many => self.virtual_merge_base(many, depth + 1)?,
+            };
+            let inner_files = inner.files.clone();
+            let mut inherited = inner.content.clone();
+            let next_files = self.tree_files(Some(next))?;
+            let step = self.merge_nodes(
+                MergePlan {
+                    branch: "virtual-base".parse().map_err(io::Error::other)?,
+                    ours: Some(acc.id),
+                    theirs: next,
+                    base: Some(inner.id),
+                    kind: MergeKind::ThreeWay,
+                    files: Files::new(),
+                    synthesized: BTreeMap::new(),
+                    conflicts: Vec::new(),
+                    virtual_base: Some(Box::new(inner)),
+                },
+                merge_paths(&inner_files, &acc.files, &next_files),
+            )?;
+            let mut ambiguous = std::mem::take(&mut acc.ambiguous);
+            ambiguous.extend(step.conflicts.into_iter().map(|c| c.path));
+            let mut files = step.files;
+            for path in &ambiguous {
+                files.remove(path);
+            }
+            isolate_collisions(&mut files, &mut ambiguous);
+            inherited.append(&mut acc.content);
+            for (path, bytes) in step.synthesized {
+                if let Some(&(_, id)) = files.get(&path) {
+                    inherited.insert(id, bytes);
+                }
+            }
+            let used: BTreeSet<_> = files.values().map(|&(_, id)| id).collect();
+            inherited.retain(|id, _| used.contains(id));
+            acc.bases.push(next);
+            acc.bases.sort_unstable();
+            acc.files = files;
+            acc.content = inherited;
+            acc.ambiguous = ambiguous;
+            let (root, commit) = virtual_commit(&acc)?;
+            acc.root = root;
+            acc.id = crate::format::MetadataObject::Commit(commit.clone())
+                .id()
+                .map_err(io::Error::other)?;
+            acc.commit = Some(commit);
+        }
+        Ok(acc)
+    }
+
+    /// Blob bytes for text merging, or `None` above the merge size limit.
+    pub(crate) fn merge_content(&self, id: ObjectId) -> io::Result<Option<Vec<u8>>> {
+        struct Bounded(Vec<u8>, bool);
+        impl io::Write for Bounded {
+            fn write(&mut self, input: &[u8]) -> io::Result<usize> {
+                if !self.1 {
+                    if input.len() > MERGE_TEXT_LIMIT - self.0.len() {
+                        self.1 = true;
+                        self.0 = Vec::new();
+                    } else {
+                        self.0.extend_from_slice(input);
+                    }
+                }
+                Ok(input.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut buf = Bounded(Vec::new(), false);
+        self.pool().copy_blob(id, &mut buf)?;
+        Ok((!buf.1).then_some(buf.0))
+    }
+
+    /// Store an unpublished virtual base, and check that the stored objects
+    /// have exactly the identities promised by planning.
+    pub(crate) fn persist_virtual_base(&self, merged: &VirtualBase) -> io::Result<()> {
+        let Some(commit) = &merged.commit else {
+            return Err(invalid("virtual merge base has no Commit description"));
+        };
+        for (id, bytes) in &merged.content {
+            self.pool()
+                .put_blob_expected(bytes.as_slice(), bytes.len() as u64, *id)?;
+        }
+        if self.materialize_files(&merged.files)? != merged.root
+            || self
+                .pool()
+                .put_metadata(&crate::format::MetadataObject::Commit(commit.clone()))?
+                != merged.id
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "virtual merge base differs from its planned identity",
+            ));
+        }
+        Ok(())
     }
 
     /// Prepare merge publication without rewriting working files. A
@@ -674,7 +885,13 @@ impl Repository {
         })
     }
 
-    fn combine_nodes(&self, base: Node, ours: Node, theirs: Node) -> io::Result<Combined> {
+    fn combine_nodes(
+        &self,
+        base: Node,
+        ours: Node,
+        theirs: Node,
+        overlay: Option<&BTreeMap<ObjectId, Vec<u8>>>,
+    ) -> io::Result<Combined> {
         if [base.0, ours.0, theirs.0]
             .into_iter()
             .any(|mode| !matches!(mode, Mode::File | Mode::Executable))
@@ -687,11 +904,11 @@ impl Repository {
         if let Some(id) = three_way(base.1, ours.1, theirs.1) {
             return Ok(Ok(((mode, id), None)));
         }
-        let (a, b, c) = (
-            self.content(base.1)?,
-            self.content(ours.1)?,
-            self.content(theirs.1)?,
-        );
+        let content = |id: ObjectId| match overlay.and_then(|known| known.get(&id)) {
+            Some(bytes) => Ok((bytes.len() <= MERGE_TEXT_LIMIT).then(|| bytes.clone())),
+            None => self.merge_content(id),
+        };
+        let (a, b, c) = (content(base.1)?, content(ours.1)?, content(theirs.1)?);
         if let (Some(a), Some(b), Some(c)) = (a, b, c) {
             if let Some(merged) = combine_text(&a, &b, &c) {
                 return Ok(Ok(((mode, blob_id(&merged)), Some(merged))));
@@ -699,6 +916,94 @@ impl Repository {
         }
         Ok(Err(ConflictKind::OverlappingContent))
     }
+}
+
+/// A virtual base is a tree projection; a file cannot also be a directory.
+/// Every path involved in such a collision becomes ambiguous.
+fn isolate_collisions(files: &mut Files, ambiguous: &mut BTreeSet<RepoPath>) {
+    let mut colliding = BTreeSet::new();
+    for path in files.keys() {
+        let text = path.as_str();
+        for (at, _) in text.match_indices('/') {
+            if let Ok(parent) = text[..at].parse::<RepoPath>() {
+                if files.contains_key(&parent) {
+                    colliding.insert(parent);
+                    colliding.insert(path.clone());
+                }
+            }
+        }
+    }
+    for path in colliding {
+        files.remove(&path);
+        ambiguous.insert(path);
+    }
+}
+
+/// Hash the canonical tree projection and virtual Commit in memory.
+fn virtual_commit(merged: &VirtualBase) -> io::Result<(ObjectId, crate::format::Commit)> {
+    use crate::format::{Commit, Identity, MetadataObject, TreeEntry};
+    #[derive(Default)]
+    struct Dir(BTreeMap<Vec<u8>, Result<Node, Dir>>);
+    fn id(dir: &Dir) -> io::Result<ObjectId> {
+        let mut entries = Vec::with_capacity(dir.0.len());
+        for (name, node) in &dir.0 {
+            let (mode, child) = match node {
+                Ok(node) => *node,
+                Err(sub) => (Mode::Directory, id(sub)?),
+            };
+            entries.push(TreeEntry {
+                name: name.clone(),
+                mode,
+                child,
+            });
+        }
+        MetadataObject::Tree(entries).id().map_err(io::Error::other)
+    }
+    let mut top = Dir::default();
+    for (path, node) in &merged.files {
+        let mut parts = path.as_str().split('/').peekable();
+        let mut dir = &mut top;
+        while let Some(part) = parts.next() {
+            let name = part.as_bytes().to_vec();
+            if parts.peek().is_none() {
+                dir.0.insert(name, Ok(*node));
+                break;
+            }
+            dir = match dir.0.entry(name).or_insert_with(|| Err(Dir::default())) {
+                Err(sub) => sub,
+                Ok(_) => return Err(invalid("virtual merge base path collision")),
+            };
+        }
+    }
+    let root = id(&top)?;
+    let mut digest = blake3::Hasher::new();
+    for path in &merged.ambiguous {
+        digest.update(path.as_str().as_bytes());
+        digest.update(b"\0");
+    }
+    let who = Identity {
+        name: b"Ravel virtual merge base".to_vec(),
+        email: b"virtual-base@ravel.invalid".to_vec(),
+        seconds: 0,
+        offset_minutes: 0,
+    };
+    let message = format!(
+        "virtual merge base of {} commits\n\nambiguous paths: {} ({})\n",
+        merged.bases.len(),
+        merged.ambiguous.len(),
+        digest.finalize().to_hex()
+    );
+    Ok((
+        root,
+        Commit {
+            root,
+            parents: merged.bases.clone(),
+            author: who.clone(),
+            committer: who,
+            message: message.into_bytes(),
+            git_witness: None,
+        },
+    ))
 }
 
 fn three_way<T: Copy + Eq>(base: T, ours: T, theirs: T) -> Option<T> {
@@ -756,9 +1061,151 @@ pub(crate) fn hunks(base: &[u8], target: &[u8]) -> Option<Vec<Hunk>> {
     Some(result)
 }
 
+/// Largest file the text merge reads, matching the edited-resolution limit.
+const MERGE_TEXT_LIMIT: usize = 8 << 20;
+/// Total LCS table cells a single merge-side diff may spend across segments.
+const MERGE_DIFF_CELLS: usize = 64 << 20;
+
+/// Hunks for three-way merging. Small inputs use the exact bounded diff
+/// unchanged. Larger or widely spread edits are split at lines that occur
+/// exactly once on both sides (patience anchors) and each segment is diffed
+/// with the same bounded diff, so a side that edits the top and the bottom
+/// of a long file no longer turns into one oversized, conflicting region.
+pub(crate) fn merge_hunks(base: &[u8], target: &[u8]) -> Option<Vec<Hunk>> {
+    if base.len() <= crate::text_diff::TEXT_LIMIT && target.len() <= crate::text_diff::TEXT_LIMIT {
+        if let Some(found) = hunks(base, target) {
+            return Some(found);
+        }
+    }
+    if base.len() > MERGE_TEXT_LIMIT || target.len() > MERGE_TEXT_LIMIT {
+        return None;
+    }
+    let (Ok(old), Ok(new)) = (std::str::from_utf8(base), std::str::from_utf8(target)) else {
+        return None;
+    };
+    if old.contains('\0') || new.contains('\0') {
+        return None;
+    }
+    let old: Vec<_> = old.split_inclusive('\n').collect();
+    let new: Vec<_> = new.split_inclusive('\n').collect();
+    let mut out = Vec::new();
+    let mut budget = MERGE_DIFF_CELLS;
+    anchored_hunks(&old, &new, 0, &mut out, &mut budget, 0)?;
+    Some(out)
+}
+
+fn anchored_hunks(
+    old: &[&str],
+    new: &[&str],
+    offset: usize,
+    out: &mut Vec<Hunk>,
+    budget: &mut usize,
+    depth: usize,
+) -> Option<()> {
+    let prefix = old.iter().zip(new).take_while(|(a, b)| a == b).count();
+    let suffix = old[prefix..]
+        .iter()
+        .rev()
+        .zip(new[prefix..].iter().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let old = &old[prefix..old.len() - suffix];
+    let new = &new[prefix..new.len() - suffix];
+    let start = offset + prefix;
+    if old.is_empty() && new.is_empty() {
+        return Some(());
+    }
+    if old.is_empty() || new.is_empty() {
+        out.push(Hunk {
+            start,
+            end: start + old.len(),
+            replacement: new.iter().map(|l| l.to_string()).collect(),
+        });
+        return Some(());
+    }
+    let cells = (old.len() + 1).checked_mul(new.len() + 1)?;
+    let bytes = |lines: &[&str]| lines.iter().map(|l| l.len()).sum::<usize>();
+    if cells <= 1_000_000
+        && bytes(old) <= crate::text_diff::TEXT_LIMIT
+        && bytes(new) <= crate::text_diff::TEXT_LIMIT
+    {
+        *budget = budget.checked_sub(cells)?;
+        let segment = hunks(old.concat().as_bytes(), new.concat().as_bytes())?;
+        out.extend(segment.into_iter().map(|h| Hunk {
+            start: start + h.start,
+            end: start + h.end,
+            replacement: h.replacement,
+        }));
+        return Some(());
+    }
+    if depth >= 64 {
+        return None;
+    }
+    *budget = budget.checked_sub(old.len().checked_add(new.len())?)?;
+    // Patience anchors: lines unique on both sides, kept in a longest
+    // increasing order so every anchor pair is a consistent alignment.
+    let mut seen: std::collections::HashMap<&str, (usize, usize, usize, usize)> =
+        std::collections::HashMap::new();
+    for (i, line) in old.iter().enumerate() {
+        let entry = seen.entry(line).or_insert((0, 0, i, 0));
+        entry.0 += 1;
+    }
+    for (j, line) in new.iter().enumerate() {
+        if let Some(entry) = seen.get_mut(line) {
+            entry.1 += 1;
+            entry.3 = j;
+        }
+    }
+    let mut pairs: Vec<(usize, usize)> = seen
+        .values()
+        .filter(|(a, b, _, _)| *a == 1 && *b == 1)
+        .map(|&(_, _, i, j)| (i, j))
+        .collect();
+    drop(seen);
+    pairs.sort_unstable();
+    let anchors = longest_increasing(&pairs);
+    drop(pairs);
+    if anchors.is_empty() {
+        return None;
+    }
+    let (mut i0, mut j0) = (0, 0);
+    for (i, j) in anchors {
+        anchored_hunks(&old[i0..i], &new[j0..j], start + i0, out, budget, depth + 1)?;
+        i0 = i + 1;
+        j0 = j + 1;
+    }
+    anchored_hunks(&old[i0..], &new[j0..], start + i0, out, budget, depth + 1)
+}
+
+/// Longest strictly increasing subsequence of `pairs` (sorted by the first
+/// index) by the second index, in order.
+fn longest_increasing(pairs: &[(usize, usize)]) -> Vec<(usize, usize)> {
+    let mut tails: Vec<usize> = Vec::new();
+    let mut previous = vec![usize::MAX; pairs.len()];
+    for (k, &(_, j)) in pairs.iter().enumerate() {
+        let at = tails.partition_point(|&t| pairs[t].1 < j);
+        if at > 0 {
+            previous[k] = tails[at - 1];
+        }
+        if at == tails.len() {
+            tails.push(k);
+        } else {
+            tails[at] = k;
+        }
+    }
+    let mut result = Vec::with_capacity(tails.len());
+    let mut cursor = tails.last().copied();
+    while let Some(k) = cursor {
+        result.push(pairs[k]);
+        cursor = (previous[k] != usize::MAX).then_some(previous[k]);
+    }
+    result.reverse();
+    result
+}
+
 pub(crate) fn combine_text(base: &[u8], ours: &[u8], theirs: &[u8]) -> Option<Vec<u8>> {
-    let mut left = hunks(base, ours)?.into_iter().peekable();
-    let mut right = hunks(base, theirs)?.into_iter().peekable();
+    let mut left = merge_hunks(base, ours)?.into_iter().peekable();
+    let mut right = merge_hunks(base, theirs)?.into_iter().peekable();
     let lines: Vec<_> = std::str::from_utf8(base)
         .ok()?
         .split_inclusive('\n')
@@ -829,6 +1276,48 @@ mod tests {
     }
 
     #[test]
+    fn widely_spread_edits_in_long_files_still_merge() {
+        let lines = |edits: &[(usize, &str)], count: usize| -> Vec<u8> {
+            (1..=count)
+                .map(|n| match edits.iter().find(|(at, _)| *at == n) {
+                    Some((_, t)) => format!("{t}\n"),
+                    None => format!("line {n}\n"),
+                })
+                .collect::<String>()
+                .into_bytes()
+        };
+        // One side edits the top and bottom of a 1,500-line file; its single
+        // trimmed core exceeds the bounded LCS table.
+        let base = lines(&[], 1500);
+        let ours = lines(&[(3, "TOP"), (1400, "BOTTOM")], 1500);
+        let theirs = lines(&[(700, "MIDDLE")], 1500);
+        assert!(hunks(&base, &ours).is_none());
+        assert_eq!(
+            combine_text(&base, &ours, &theirs),
+            Some(lines(
+                &[(3, "TOP"), (700, "MIDDLE"), (1400, "BOTTOM")],
+                1500
+            ))
+        );
+        // Larger than the review diff limit, with a 300-line insertion.
+        let base = lines(&[], 40_000);
+        let mut ours = lines(&[(10, "HEAD")], 40_000);
+        let tail = (0..300)
+            .map(|n| format!("added {n}\n"))
+            .collect::<Vec<_>>()
+            .concat();
+        ours.extend_from_slice(tail.as_bytes());
+        let theirs = lines(&[(20_000, "MID")], 40_000);
+        let mut expected = lines(&[(10, "HEAD"), (20_000, "MID")], 40_000);
+        expected.extend_from_slice(tail.as_bytes());
+        assert!(base.len() > crate::text_diff::TEXT_LIMIT);
+        assert_eq!(combine_text(&base, &ours, &theirs), Some(expected));
+        // Genuine overlap is still a conflict at any size.
+        let clash = lines(&[(20_000, "OTHER")], 40_000);
+        assert_eq!(combine_text(&base, &theirs, &clash), None);
+    }
+
+    #[test]
     fn divergent_insertions_overlap_and_binary_never_text_merges() {
         assert!(combine_text(b"a\n", b"b\na\n", b"c\na\n").is_none());
         assert!(combine_text(b"a\nb\n", b"a\nB\n", b"a\nC\n").is_none());
@@ -858,6 +1347,7 @@ mod merge_scan_tests {
             files: Files::new(),
             synthesized: BTreeMap::new(),
             conflicts: Vec::new(),
+            virtual_base: None,
         }
     }
 
@@ -982,5 +1472,242 @@ mod merge_scan_tests {
                 println!("{changed},{n},{},{a},{b}", base.len());
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod virtual_base_tests {
+    use super::*;
+    use crate::format::{Commit, Identity, Kind, MetadataObject};
+
+    fn files(repo: &Repository, rows: &[(&str, &[u8])]) -> Files {
+        rows.iter()
+            .map(|(path, bytes)| {
+                let id = repo.pool().put_blob(*bytes, bytes.len() as u64).unwrap();
+                (path.parse().unwrap(), (Mode::File, id))
+            })
+            .collect()
+    }
+
+    fn commit(repo: &Repository, tree: &Files, parents: &[ObjectId], n: i64) -> ObjectId {
+        let who = Identity {
+            name: b"Fixture".to_vec(),
+            email: b"fixture@example.test".to_vec(),
+            seconds: n,
+            offset_minutes: 0,
+        };
+        repo.pool()
+            .put_metadata(&MetadataObject::Commit(Commit {
+                root: repo.materialize_files(tree).unwrap(),
+                parents: parents.to_vec(),
+                author: who.clone(),
+                committer: who,
+                message: format!("c{n}").into_bytes(),
+                git_witness: None,
+            }))
+            .unwrap()
+    }
+
+    fn lines(edits: &[(usize, &str)]) -> Vec<u8> {
+        (1..=12)
+            .map(|n| {
+                edits
+                    .iter()
+                    .find(|(at, _)| *at == n)
+                    .map_or(format!("{n}\n"), |(_, text)| format!("{text}\n"))
+            })
+            .collect::<String>()
+            .into_bytes()
+    }
+
+    fn plan(repo: &Repository, ours: ObjectId, theirs: ObjectId) -> MergePlan {
+        repo.plan_merge_pinned("main".parse().unwrap(), Some(ours), theirs)
+            .unwrap()
+    }
+
+    /// Two branches that each merged the other's first change.
+    fn criss_cross(
+        repo: &Repository,
+        a: &[u8],
+        b: &[u8],
+        left: &[u8],
+        right: &[u8],
+    ) -> [ObjectId; 4] {
+        let base = commit(repo, &files(repo, &[("f", &lines(&[]))]), &[], 0);
+        let a = commit(repo, &files(repo, &[("f", a)]), &[base], 1);
+        let b = commit(repo, &files(repo, &[("f", b)]), &[base], 2);
+        let m1 = commit(repo, &files(repo, &[("f", left)]), &[a, b], 3);
+        let m2 = commit(repo, &files(repo, &[("f", right)]), &[b, a], 4);
+        [a, b, m1, m2]
+    }
+
+    #[test]
+    fn criss_cross_merges_cleanly_through_a_synthesized_virtual_base() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = Repository::initialize(tmp.path()).unwrap();
+        let both = lines(&[(2, "A"), (11, "B")]);
+        let [a, b, m1, m2] = criss_cross(
+            &repo,
+            &lines(&[(2, "A")]),
+            &lines(&[(11, "B")]),
+            &both,
+            &both,
+        );
+        let ours = commit(
+            &repo,
+            &files(&repo, &[("f", &lines(&[(2, "A"), (5, "X"), (11, "B")]))]),
+            &[m1],
+            5,
+        );
+        let theirs = commit(
+            &repo,
+            &files(&repo, &[("f", &lines(&[(2, "A"), (8, "Y"), (11, "B")]))]),
+            &[m2],
+            6,
+        );
+        let mut expected = vec![a, b];
+        expected.sort_unstable();
+        assert_eq!(repo.commit_merge_bases(ours, theirs).unwrap(), expected);
+        let result = plan(&repo, ours, theirs);
+        assert!(result.conflicts.is_empty());
+        let merged = result.virtual_base.as_ref().unwrap();
+        assert_eq!(merged.bases, expected);
+        assert!(merged.ambiguous.is_empty());
+        // The virtual base itself was synthesized from A and B over `base`.
+        assert_eq!(merged.content.values().next().unwrap(), &both);
+        assert_eq!(
+            result.synthesized[&"f".parse::<RepoPath>().unwrap()],
+            lines(&[(2, "A"), (5, "X"), (8, "Y"), (11, "B")])
+        );
+        assert_eq!(result.base, Some(merged.id));
+        // Planning is deterministic and read-only: the virtual Commit is
+        // not stored until a conflict draft needs it.
+        assert!(repo.pool().get_metadata(merged.id, Kind::Commit).is_err());
+        assert_eq!(plan(&repo, ours, theirs).base, Some(merged.id));
+    }
+
+    #[test]
+    fn disagreeing_bases_stay_explicit_unless_both_sides_agree() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = Repository::initialize(tmp.path()).unwrap();
+        let [_, _, m1, m2] = criss_cross(
+            &repo,
+            &lines(&[(2, "A")]),
+            &lines(&[(2, "B")]),
+            &lines(&[(2, "AB")]),
+            &lines(&[(2, "BA")]),
+        );
+        let result = plan(&repo, m1, m2);
+        assert_eq!(result.conflicts.len(), 1);
+        let conflict = &result.conflicts[0];
+        assert_eq!(conflict.kind, ConflictKind::AmbiguousBase);
+        assert_eq!(conflict.base, None);
+        let merged = result.virtual_base.as_ref().unwrap();
+        assert!(merged.ambiguous.contains(&conflict.path));
+        assert!(!merged.files.contains_key(&conflict.path));
+
+        // Identical resolutions on both sides are the only automatic outcome.
+        let same = lines(&[(2, "AB")]);
+        let [_, _, m1, m2] = criss_cross(
+            &repo,
+            &lines(&[(2, "A")]),
+            &lines(&[(2, "B")]),
+            &same,
+            &same,
+        );
+        let ours = commit(&repo, &files(&repo, &[("f", &same), ("o", b"o")]), &[m1], 7);
+        let result = plan(&repo, ours, m2);
+        assert!(result.conflicts.is_empty());
+        assert_eq!(result.files.len(), 2);
+    }
+
+    #[test]
+    fn stored_virtual_base_matches_its_planned_identity() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = Repository::initialize(tmp.path()).unwrap();
+        let base = files(
+            &repo,
+            &[("a/x", b"1\n2\n3\n"), ("a.txt", b"t"), ("z", b"z")],
+        );
+        let root = commit(&repo, &base, &[], 0);
+        let mut left = base.clone();
+        left.extend(files(&repo, &[("a/x", b"L\n2\n3\n"), ("b/c/d", b"d")]));
+        let mut right = base.clone();
+        right.extend(files(&repo, &[("a/x", b"1\n2\nR\n"), ("e", b"e")]));
+        let l = commit(&repo, &left, &[root], 1);
+        let r = commit(&repo, &right, &[root], 2);
+        let merged = repo.virtual_merge_base(&[l, r], 0).unwrap();
+        assert!(merged.ambiguous.is_empty());
+        assert_eq!(merged.content.len(), 1);
+        repo.persist_virtual_base(&merged).unwrap();
+        let stored = repo.tree_files(Some(merged.id)).unwrap();
+        assert_eq!(stored, merged.files);
+        assert_eq!(
+            repo.content(stored[&"a/x".parse::<RepoPath>().unwrap()].1)
+                .unwrap()
+                .unwrap(),
+            b"L\n2\nR\n"
+        );
+        repo.verify_commit_closure(merged.id).unwrap();
+    }
+
+    #[test]
+    fn nested_criss_cross_recurses_into_inner_virtual_bases() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = Repository::initialize(tmp.path()).unwrap();
+        let both = lines(&[(2, "A"), (11, "B")]);
+        let [_, _, m1, m2] = criss_cross(
+            &repo,
+            &lines(&[(2, "A")]),
+            &lines(&[(11, "B")]),
+            &both,
+            &both,
+        );
+        let c1 = commit(
+            &repo,
+            &files(&repo, &[("f", &lines(&[(2, "A"), (4, "C"), (11, "B")]))]),
+            &[m1],
+            5,
+        );
+        let c2 = commit(
+            &repo,
+            &files(&repo, &[("f", &lines(&[(2, "A"), (9, "D"), (11, "B")]))]),
+            &[m2],
+            6,
+        );
+        let cd = lines(&[(2, "A"), (4, "C"), (9, "D"), (11, "B")]);
+        let x1 = commit(&repo, &files(&repo, &[("f", &cd)]), &[c1, c2], 7);
+        let x2 = commit(&repo, &files(&repo, &[("f", &cd)]), &[c2, c1], 8);
+        let ours = commit(
+            &repo,
+            &files(
+                &repo,
+                &[(
+                    "f",
+                    &lines(&[(1, "O"), (2, "A"), (4, "C"), (9, "D"), (11, "B")]),
+                )],
+            ),
+            &[x1],
+            9,
+        );
+        let theirs = commit(
+            &repo,
+            &files(
+                &repo,
+                &[(
+                    "f",
+                    &lines(&[(2, "A"), (4, "C"), (9, "D"), (11, "B"), (12, "T")]),
+                )],
+            ),
+            &[x2],
+            10,
+        );
+        assert_eq!(repo.commit_merge_bases(c1, c2).unwrap().len(), 2);
+        let result = plan(&repo, ours, theirs);
+        assert!(result.conflicts.is_empty());
+        assert_eq!(
+            result.synthesized[&"f".parse::<RepoPath>().unwrap()],
+            lines(&[(1, "O"), (2, "A"), (4, "C"), (9, "D"), (11, "B"), (12, "T")])
+        );
     }
 }

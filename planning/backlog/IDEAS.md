@@ -75,3 +75,9 @@ Keep storage representation research separate from logical identity. Compare imm
   link reads literal, reuse the checked tree policy, and qualify one
   side of process-interrupted transitions at a time. Do not assume Windows
   symlink privileges or treat a regular-file fallback as native link state.
+
+- **Duet merge follow-ups.** A1's recursive bases, pending-merge status and
+  bounded long-text merge are integrated. Before accepting rename inference,
+  qualify unique exact moves versus competing similarity candidates, Git
+  parity for rename/delete and rename/rename, and replay on disjoint targets.
+  Legacy in-place Windows file/directory transitions remain out of scope.

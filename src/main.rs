@@ -2925,6 +2925,10 @@ fn merge(cli: &Cli, args: &MergeArgs) -> io::Result<()> {
         })?;
         let plan = repo.plan_merge(target)?;
         let conflicts: Vec<_> = plan.conflicts.iter().map(merge_conflict_json).collect();
+        let virtual_base = plan.virtual_base.as_ref().map(|merged| {
+            json!({"bases":merged.bases.iter().map(|id| id.to_string()).collect::<Vec<_>>(),
+                "ambiguous_paths":merged.ambiguous.iter().map(|p| p.as_str()).collect::<Vec<_>>()})
+        });
         let mut out = io::stdout().lock();
         if cli.json {
             return writeln!(
@@ -2932,6 +2936,7 @@ fn merge(cli: &Cli, args: &MergeArgs) -> io::Result<()> {
                 "{}",
                 json!({"schema":1,"kind":plan.kind,"base":plan.base.map(|id|id.to_string()),
                 "ours":plan.ours.map(|id|id.to_string()),"theirs":plan.theirs.to_string(),
+                "virtual_base":virtual_base,
                 "synthesized_paths":plan.synthesized.len(),"conflicts":conflicts})
             );
         }
@@ -2942,6 +2947,14 @@ fn merge(cli: &Cli, args: &MergeArgs) -> io::Result<()> {
             plan.synthesized.len(),
             plan.conflicts.len()
         )?;
+        if let Some(merged) = &plan.virtual_base {
+            writeln!(
+                out,
+                "  virtual base from {} merge bases; {} path(s) where the bases disagree",
+                merged.bases.len(),
+                merged.ambiguous.len()
+            )?;
+        }
         for conflict in plan.conflicts {
             writeln!(
                 out,
@@ -3564,10 +3577,34 @@ fn status(
     } else {
         repo.workspace_status(!tracked_only)?
     };
+    let merge = repo.pending_merge()?.map(|draft| {
+        let unresolved = draft
+            .conflicts
+            .iter()
+            .filter(|choice| choice.choice.is_none() && choice.custom.is_none())
+            .count();
+        (draft.operation, draft.conflicts.len(), unresolved)
+    });
     let mut out = io::stdout().lock();
     if cli.json {
-        writeln!(out, "{}", json!({"schema":1,"paths":status}))
-    } else if status.is_empty() {
+        let mut response = json!({"schema":1, "paths":status});
+        if let Some((operation, conflicts, unresolved)) = merge {
+            response["merge"] = json!({
+                "operation":operation, "conflicts":conflicts, "unresolved":unresolved
+            });
+        }
+        return writeln!(out, "{response}");
+    }
+    if let Some((operation, conflicts, unresolved)) = merge {
+        writeln!(
+            out,
+            "merge {operation} in progress: {unresolved} of {conflicts} conflict(s) unresolved; see merge --pending"
+        )?;
+    }
+    if status.is_empty() {
+        if merge.is_some() {
+            return Ok(());
+        }
         let summary = if paths_from.is_some() || !paths.is_empty() {
             if tracked_only {
                 "no tracked changes in selected paths"

@@ -218,10 +218,27 @@ impl Repository {
         left: ObjectId,
         right: ObjectId,
     ) -> io::Result<Vec<ObjectId>> {
+        self.commit_set_merge_bases(&[left], &[right])
+    }
+
+    /// Maximal common ancestors of two commit sets. A set stands for the
+    /// union of its members' ancestry, which is exactly the ancestry of a
+    /// virtual merge of those members; no virtual Commit needs to exist.
+    pub(crate) fn commit_set_merge_bases(
+        &self,
+        left: &[ObjectId],
+        right: &[ObjectId],
+    ) -> io::Result<Vec<ObjectId>> {
         let mut graph = HashMap::new();
         let mut edges = 0;
-        let first = reachable(self, left, &mut graph, &mut edges)?;
-        let second = reachable(self, right, &mut graph, &mut edges)?;
+        let mut first = HashSet::new();
+        for &id in left {
+            first.extend(reachable(self, id, &mut graph, &mut edges)?);
+        }
+        let mut second = HashSet::new();
+        for &id in right {
+            second.extend(reachable(self, id, &mut graph, &mut edges)?);
+        }
         Ok(maximal_shared(&first, &second, &graph))
     }
 }

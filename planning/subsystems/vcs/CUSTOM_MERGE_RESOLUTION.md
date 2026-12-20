@@ -148,3 +148,11 @@ paths. A portable slice can capture both file/directory directions without
 the original repository. The [real offline replay](../../research/vcs/PORTABLE_STRUCTURAL_SLICE_RAVEL.json)
 matched the online patch bytes, then applied the exact shapes using
 selected-only verification without changing the working checkout.
+
+When histories have multiple maximal merge bases, Ravel now constructs a
+deterministic private base rather than refusing every criss-cross merge.
+Disagreements within the bases remain explicit conflicts; no arbitrary
+base or embedded conflict text becomes an accepted version. A pending
+draft is shown in both human and JSON status even if working files are
+unchanged. For long text, bounded matching between unique anchors can
+merge separated edits; a genuine overlap remains a conflict.
