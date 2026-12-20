@@ -1,0 +1,88 @@
+--- a/src/git_exchange.rs
++++ b/src/git_exchange.rs
+@@ -2126,11 +2126,20 @@
+                         invalid("Git large-Blob export exceeds the approved byte budget")
+                     })?;
+                 }
+-                source.pool().verify_blob(id)
++                if options.packed {
++                    // The exact pack-body writer independently checks every
++                    // emitted native Blob. This pass already checked its bound.
++                    Ok(())
++                } else {
++                    source.pool().verify_blob(id)
++                }
+             },
+         )?;
+     } else {
+-        crate::verify::walk_with_object_budget(source, roots, object_budget, true)?;
++        // Preserve the exact typed/depth checks before publication. The
++        // packed emitter verifies the same full Blob bodies during its copy,
++        // and the finished pack is independently checked before publication.
++        crate::verify::walk_with_object_budget(source, roots, object_budget, !options.packed)?;
+     }
+     if into.file_name().is_none() {
+         return Err(invalid("Git export requires a new destination directory"));
+--- a/tests/git_exchange.rs
++++ b/tests/git_exchange.rs
+@@ -4907,3 +4907,60 @@
+         assert_eq!(git(&source, &["rev-parse", "HEAD"]), prior);
+     }
+ }
++
++#[test]
++fn packed_export_never_publishes_a_detected_late_blob_integrity_failure() {
++    if !external_git() {
++        return;
++    }
++    let dir = tempfile::tempdir().unwrap();
++    let root = dir.path().join("native");
++    fs::create_dir(&root).unwrap();
++    let repo = Repository::initialize(&root).unwrap();
++    let body = b"verified output content";
++    fs::write(root.join("output"), body).unwrap();
++    repo.stage_files(vec!["output".parse().unwrap()]).unwrap();
++    repo.commit_staged(
++        &"main".parse().unwrap(),
++        ravel::format::Identity {
++            name: b"Fixture".to_vec(),
++            email: b"fixture@example.test".to_vec(),
++            seconds: 1,
++            offset_minutes: 0,
++        },
++        b"exact body".to_vec(),
++    )
++    .unwrap();
++    let blob = ravel::object::blob_id(body).to_string();
++    let file = root
++        .join(".ravel/pool/objects")
++        .join(&blob[..2])
++        .join(&blob[2..]);
++    let stored = fs::read(&file).unwrap();
++    let mut changed = stored.clone();
++    *changed.last_mut().unwrap() ^= 1;
++    fs::write(&file, changed).unwrap();
++    let output = dir.path().join("fresh-git");
++    let attempt = || {
++        Command::new(env!("CARGO_BIN_EXE_ravel"))
++            .arg("--at")
++            .arg(&root)
++            .args(["git", "export", "--packed", "--into"])
++            .arg(&output)
++            .output()
++            .unwrap()
++    };
++    assert!(!attempt().status.success());
++    assert!(!output.exists());
++    assert!(!fs::read_dir(dir.path()).unwrap().any(|entry| {
++        entry
++            .unwrap()
++            .file_name()
++            .to_string_lossy()
++            .starts_with(".ravel-git-export-")
++    }));
++    fs::write(&file, stored).unwrap();
++    assert!(attempt().status.success());
++    git(&output, &["fsck", "--full", "--strict"]);
++    assert_eq!(git(&output, &["show", "HEAD:output"]).as_bytes(), body);
++}

@@ -55,3 +55,9 @@ Keep storage representation research separate from logical identity. Compare imm
   verified ranges and bounded batch restore against exact object-by-object
   transfer; preserve conditional publication and selected-path failures.
   [QEMU controls](../research/exchange/S3_PAGED_PROJECT_MODEL.md).
+
+- **Packed Git export verification placement (held).** Deferring early Blob
+  verification to the independently checked pack writer preserved exact output
+  but slowed both real histories. Revisit only if a materially different
+  pack/object-reader design avoids additional physical reads.
+  [Variant and paired evidence](../research/exchange/GIT_PACKED_SINGLE_VERIFY.md).

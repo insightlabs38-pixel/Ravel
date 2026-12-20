@@ -1,0 +1,16 @@
+{"family": "packed-history", "pair": 1, "mode": "baseline", "objects": 9488, "wall_ms": 28189.731, "cpu_ms": 28095.7, "git_tip": "aece200d75612fe3409e450ff78d424fa70bbf24134136cf51b8a1e5d3ec3b15"}
+{"family": "packed-history", "pair": 1, "mode": "candidate", "objects": 9488, "wall_ms": 26811.056, "cpu_ms": 26647.803, "git_tip": "aece200d75612fe3409e450ff78d424fa70bbf24134136cf51b8a1e5d3ec3b15"}
+{"family": "packed-history", "pair": 2, "mode": "candidate", "objects": 9488, "wall_ms": 24859.36, "cpu_ms": 24766.049, "git_tip": "aece200d75612fe3409e450ff78d424fa70bbf24134136cf51b8a1e5d3ec3b15"}
+{"family": "packed-history", "pair": 2, "mode": "baseline", "objects": 9488, "wall_ms": 24666.603, "cpu_ms": 24606.051, "git_tip": "aece200d75612fe3409e450ff78d424fa70bbf24134136cf51b8a1e5d3ec3b15"}
+{"family": "packed-history", "pair": 3, "mode": "baseline", "objects": 9488, "wall_ms": 24215.647, "cpu_ms": 24184.052, "git_tip": "aece200d75612fe3409e450ff78d424fa70bbf24134136cf51b8a1e5d3ec3b15"}
+{"family": "packed-history", "pair": 3, "mode": "candidate", "objects": 9488, "wall_ms": 27670.405, "cpu_ms": 27083.08, "git_tip": "aece200d75612fe3409e450ff78d424fa70bbf24134136cf51b8a1e5d3ec3b15"}
+{"family": "packed-history", "pair": 4, "mode": "candidate", "objects": 9488, "wall_ms": 31704.192, "cpu_ms": 27070.514, "git_tip": "aece200d75612fe3409e450ff78d424fa70bbf24134136cf51b8a1e5d3ec3b15"}
+{"family": "packed-history", "pair": 4, "mode": "baseline", "objects": 9488, "wall_ms": 27505.79, "cpu_ms": 26329.017, "git_tip": "aece200d75612fe3409e450ff78d424fa70bbf24134136cf51b8a1e5d3ec3b15"}
+{"family": "large-asset", "pair": 1, "mode": "baseline", "objects": 937, "wall_ms": 11946.422, "cpu_ms": 10688.799, "git_tip": "357af451d3cad50238cf18a9e489b96e35ea6b16"}
+{"family": "large-asset", "pair": 1, "mode": "candidate", "objects": 937, "wall_ms": 14115.927, "cpu_ms": 12409.852, "git_tip": "357af451d3cad50238cf18a9e489b96e35ea6b16"}
+{"family": "large-asset", "pair": 2, "mode": "candidate", "objects": 937, "wall_ms": 14020.156, "cpu_ms": 12771.634, "git_tip": "357af451d3cad50238cf18a9e489b96e35ea6b16"}
+{"family": "large-asset", "pair": 2, "mode": "baseline", "objects": 937, "wall_ms": 11269.279, "cpu_ms": 11226.623, "git_tip": "357af451d3cad50238cf18a9e489b96e35ea6b16"}
+{"family": "large-asset", "pair": 3, "mode": "baseline", "objects": 937, "wall_ms": 10983.961, "cpu_ms": 10925.974, "git_tip": "357af451d3cad50238cf18a9e489b96e35ea6b16"}
+{"family": "large-asset", "pair": 3, "mode": "candidate", "objects": 937, "wall_ms": 11185.041, "cpu_ms": 11180.928, "git_tip": "357af451d3cad50238cf18a9e489b96e35ea6b16"}
+{"family": "large-asset", "pair": 4, "mode": "candidate", "objects": 937, "wall_ms": 10126.856, "cpu_ms": 10078.741, "git_tip": "357af451d3cad50238cf18a9e489b96e35ea6b16"}
+{"family": "large-asset", "pair": 4, "mode": "baseline", "objects": 937, "wall_ms": 9705.933, "cpu_ms": 9691.084, "git_tip": "357af451d3cad50238cf18a9e489b96e35ea6b16"}
