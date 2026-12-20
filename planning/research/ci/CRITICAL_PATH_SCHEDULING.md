@@ -46,3 +46,18 @@ empty history. Across ten pairs, median was 1,063→814 ms
 (9/10 wins), with identical full-run judgments and all six artifact IDs.
 Reproduce this isolation using `--pairs 10 --profile fork_join --freeze-profile-control`.
 See [matched builds](HOST_PRIORITY_RESULTS.csv) and [same-binary control](HOST_PRIORITY_FROZEN_RESULTS.csv).
+
+## Windows trusted-host provider
+
+The Windows Job-based isolated scheduler uses the same bounded ranking
+with its own timing namespace. It records only completed, successful,
+unfocused attempts after the authoritative Run has finished. Unix hints
+are not imported. Dispatch still requires every dependency and the
+existing reservation capacity; the ranking changes neither Run identity
+nor the produced artifact IDs.
+
+The native regression warms an actual Windows Job-based DAG and then
+uses known stable costs to test order without a wall-clock assertion.
+It checks exact artifacts and coverage before and after. The Windows
+GNU all-target check and native test binary link passed; a link is not
+evidence of native scheduler execution or speedup.

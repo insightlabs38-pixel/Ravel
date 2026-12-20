@@ -861,3 +861,86 @@ fn windows_cancellation_and_owner_exit_leave_exact_terminal_receipts() {
         );
     }
 }
+
+#[test]
+fn windows_isolated_scheduler_learns_and_uses_provider_scoped_successful_timings() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let repo = Repository::initialize(root).unwrap();
+    let exe = fixture(root);
+    let marker = root.join("scheduler trace");
+    let marker_literal = toml::Value::String(marker.to_str().unwrap().to_string()).to_string();
+    let mut plan = "schema=1
+name='native-timing'
+isolated_jobs=2
+resource_capacity=1
+"
+    .to_owned();
+    for (name, needs) in [("a", "[]"), ("b", "[]"), ("z", "[]"), ("tail", "['z']")] {
+        plan.push_str(&format!(
+            "[[tasks]]
+name='{name}'
+argv=[{exe},'timing-trace','{name}']
+needs={needs}
+             outputs=['{name}.txt']
+environment={{RAVEL_TIMING_TRACE={marker_literal}}}
+"
+        ));
+    }
+    write_plan(&repo, root, &plan);
+    let baseline = run(root, true);
+    assert_eq!(
+        fs::read_to_string(&marker).unwrap(),
+        "a
+b
+z
+tail
+"
+    );
+    for _ in 0..2 {
+        run(root, true);
+    }
+    let db = rusqlite::Connection::open(root.join(".ravel/runtime/state.sqlite")).unwrap();
+    let (count, data): (u64, String) = db.query_row(
+        "SELECT (SELECT count(*) FROM isolated_windows_timings), samples FROM isolated_windows_timings",
+        [], |row| Ok((row.get(0)?, row.get(1)?)),
+    ).unwrap();
+    assert_eq!(count, 1);
+    assert_eq!(
+        serde_json::from_str::<Vec<Vec<u64>>>(&data).unwrap().len(),
+        3
+    );
+    // Replace only the disposable advisory hint with stable known costs.
+    // This tests exact dispatch order independently of hosted timing noise.
+    let cost = "[[100,100,120,150],[100,100,120,150],[100,100,120,150]]";
+    assert_eq!(
+        db.execute("UPDATE isolated_windows_timings SET samples=?1", [cost])
+            .unwrap(),
+        1
+    );
+    drop(db);
+    fs::remove_file(&marker).unwrap();
+    let learned = run(root, true);
+    assert_eq!(
+        fs::read_to_string(&marker).unwrap(),
+        "z
+tail
+a
+b
+"
+    );
+    assert_eq!(learned["pipeline"], baseline["pipeline"]);
+    assert_eq!(learned["history"], baseline["history"]);
+    assert_eq!(learned["full_coverage"], baseline["full_coverage"]);
+    let store = ravel::run_store::RunStore::open_read_only(&root.join(".ravel")).unwrap();
+    let output_ids = |receipt: &Value| {
+        let run = receipt["id"].as_str().unwrap().parse().unwrap();
+        store
+            .run_artifacts(run)
+            .unwrap()
+            .into_iter()
+            .map(|(task, artifact)| (task, artifact.id))
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    assert_eq!(output_ids(&baseline), output_ids(&learned));
+}

@@ -14,6 +14,12 @@ const MAX_TEXT: usize = 16 << 10;
 const MIN_WORK_MS: u64 = 250;
 const MAX_DURATION_MS: u64 = 3_600_000;
 const MAX_AGE_SECONDS: u64 = 7 * 24 * 60 * 60;
+// Keep established Unix samples and tooling intact. A Windows Job is a
+// different execution provider; an imported Unix hint must not rank it.
+#[cfg(unix)]
+const TABLE: &str = "isolated_host_timings";
+#[cfg(windows)]
+const TABLE: &str = "isolated_windows_timings";
 
 fn timestamp() -> io::Result<u64> {
     SystemTime::now()
@@ -23,20 +29,29 @@ fn timestamp() -> io::Result<u64> {
 }
 
 fn table_exists(db: &Connection) -> io::Result<bool> {
-    db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='isolated_host_timings' AND type='table')",
-        [], |row| row.get(0)).map_err(sql_error)
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name=?1 AND type='table')",
+        [TABLE],
+        |row| row.get(0),
+    )
+    .map_err(sql_error)
 }
 
 fn load(db: &Connection, plan: &PipelinePlan) -> io::Result<Option<Vec<Vec<u64>>>> {
     if !table_exists(db)? {
         return Ok(None);
     }
-    let row: Option<(Option<String>, u64)> = db.query_row(
-        "SELECT CASE WHEN length(samples)<=?3 THEN samples END, updated FROM isolated_host_timings
-         WHERE pipeline=?1 AND config=?2",
-        params![&plan.pipeline.0[..], &plan.config.0[..], MAX_TEXT],
-        |row| Ok((row.get(0)?, row.get(1)?)),
-    ).optional().map_err(sql_error)?;
+    let row: Option<(Option<String>, u64)> = db
+        .query_row(
+            &format!(
+                "SELECT CASE WHEN length(samples)<=?3 THEN samples END, updated FROM {TABLE}
+         WHERE pipeline=?1 AND config=?2"
+            ),
+            params![&plan.pipeline.0[..], &plan.config.0[..], MAX_TEXT],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(sql_error)?;
     let Some((Some(text), updated)) = row else {
         return Ok(None);
     };
@@ -76,15 +91,15 @@ pub(crate) fn remember(store: &RunStore, plan: &PipelinePlan, sample: Vec<u64>) 
     let tx = db
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(sql_error)?;
-    tx.execute_batch(
-        "CREATE TABLE IF NOT EXISTS isolated_host_timings(
+    tx.execute_batch(&format!(
+        "CREATE TABLE IF NOT EXISTS {TABLE}(
             pipeline BLOB NOT NULL CHECK(length(pipeline)=32),
             config BLOB NOT NULL CHECK(length(config)=32),
             samples TEXT NOT NULL CHECK(length(samples)<=16384),
             updated INTEGER NOT NULL,
             PRIMARY KEY(pipeline,config)
-        ) WITHOUT ROWID, STRICT;",
-    )
+        ) WITHOUT ROWID, STRICT;"
+    ))
     .map_err(sql_error)?;
     let mut history = load(&tx, plan)?.unwrap_or_default();
     if history.len() == WINDOW {
@@ -96,13 +111,13 @@ pub(crate) fn remember(store: &RunStore, plan: &PipelinePlan, sample: Vec<u64>) 
         return Ok(());
     }
     tx.execute(
-        "INSERT INTO isolated_host_timings VALUES(?1,?2,?3,?4)
-         ON CONFLICT(pipeline,config) DO UPDATE SET samples=excluded.samples,updated=excluded.updated",
+        &format!("INSERT INTO {TABLE} VALUES(?1,?2,?3,?4)
+         ON CONFLICT(pipeline,config) DO UPDATE SET samples=excluded.samples,updated=excluded.updated"),
         params![&plan.pipeline.0[..], &plan.config.0[..], text, timestamp()?],
     ).map_err(sql_error)?;
     tx.execute(
-        "DELETE FROM isolated_host_timings WHERE (pipeline,config) IN
-         (SELECT pipeline,config FROM isolated_host_timings ORDER BY updated DESC,pipeline,config LIMIT -1 OFFSET ?1)",
+        &format!("DELETE FROM {TABLE} WHERE (pipeline,config) IN
+         (SELECT pipeline,config FROM {TABLE} ORDER BY updated DESC,pipeline,config LIMIT -1 OFFSET ?1)"),
         [MAX_PROFILES],
     ).map_err(sql_error)?;
     tx.commit().map_err(sql_error)
@@ -199,9 +214,25 @@ mod tests {
         plan.config = blob_id(b"other machinery");
         assert!(order(&db, &plan, &graph).unwrap().is_none());
         plan.config = config;
-        db.execute("UPDATE isolated_host_timings SET samples='[]'", [])
+        db.execute(&format!("UPDATE {TABLE} SET samples='[]'"), [])
             .unwrap();
         assert!(order(&db, &plan, &graph).unwrap().is_none());
+    }
+
+    #[test]
+    fn timing_namespace_does_not_import_another_provider() {
+        let db = Connection::open_in_memory().unwrap();
+        let other = if cfg!(windows) {
+            "isolated_host_timings"
+        } else {
+            "isolated_windows_timings"
+        };
+        db.execute(&format!("CREATE TABLE {other}(ignored INTEGER)"), [])
+            .unwrap();
+        assert!(!table_exists(&db).unwrap());
+        db.execute(&format!("CREATE TABLE {TABLE}(ignored INTEGER)"), [])
+            .unwrap();
+        assert!(table_exists(&db).unwrap());
     }
 
     #[test]

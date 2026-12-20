@@ -78,6 +78,15 @@ fn main() -> io::Result<()> {
             once.extend(fs::read("right.part")?);
             fs::write("result.txt", once)
         }
+        Some("timing-trace") => {
+            let name = env::args().nth(2)
+                .ok_or_else(|| io::Error::other("missing timing task name"))?;
+            let trace = env::var_os("RAVEL_TIMING_TRACE")
+                .ok_or_else(|| io::Error::other("missing timing trace path"))?;
+            writeln!(fs::OpenOptions::new().create(true).append(true).open(trace)?, "{name}")?;
+            thread::sleep(Duration::from_millis(90));
+            fs::write(format!("{name}.txt"), name.as_bytes())
+        }
         Some("weighted") => weighted(),
         Some("historical-gate") => {
             if fs::read("indicator.txt")?.starts_with(b"allow") {

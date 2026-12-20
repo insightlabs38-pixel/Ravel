@@ -89,6 +89,15 @@ pub(super) fn schedule(
         })
         .collect::<io::Result<Vec<_>>>()?;
     let db = store.connection()?;
+    let learn = focus.is_none() && dependencies.iter().any(|row| !row.is_empty());
+    let priority = if learn {
+        crate::host_task_timing::order(&db, plan, &dependencies)
+            .ok()
+            .flatten()
+    } else {
+        None
+    };
+    let mut measured = learn.then(|| vec![0; tasks.len()]);
     let abort = AtomicBool::new(false);
     let mut state: Vec<_> = tasks.iter().map(|_| State::Queued).collect();
     if let Some(focus) = focus {
@@ -133,7 +142,9 @@ pub(super) fn schedule(
         while !capacity.idle() || state.iter().any(|state| matches!(state, State::Queued)) {
             cancelled |= store.cancellation_requested(id)?;
             let mut advanced = false;
-            for (i, task) in tasks.iter().copied().enumerate() {
+            for ordinal in 0..tasks.len() {
+                let i = priority.as_ref().map_or(ordinal, |order| order[ordinal]);
+                let task = tasks[i];
                 if !matches!(state[i], State::Queued) {
                     continue;
                 }
@@ -177,6 +188,7 @@ pub(super) fn schedule(
                 let worker = thread::Builder::new()
                     .name(format!("ravel-windows-task-{i}"))
                     .spawn_scoped(scope, move || {
+                        let started = learn.then(Instant::now);
                         let task_cancelled = || {
                             if abort.load(Ordering::Relaxed) {
                                 Ok(true)
@@ -215,7 +227,9 @@ pub(super) fn schedule(
                             .unwrap_or_else(|_| {
                                 Err(io::Error::other("Windows isolated task worker panicked"))
                             });
-                        let _ = tx.send((i, outcome));
+                        let elapsed = started
+                            .map(|start| start.elapsed().as_millis().clamp(1, 3_600_000) as u64);
+                        let _ = tx.send((i, outcome, elapsed));
                     });
                 match worker {
                     Ok(_) => {
@@ -243,7 +257,7 @@ pub(super) fn schedule(
                 }
                 return Err(bad("Windows isolated pipeline made no scheduling progress"));
             }
-            let (i, worker) = rx.recv().map_err(io::Error::other)?;
+            let (i, worker, elapsed) = rx.recv().map_err(io::Error::other)?;
             if !matches!(state.get(i), Some(State::Running)) {
                 return Err(bad("unexpected Windows isolated worker receipt"));
             }
@@ -271,7 +285,12 @@ pub(super) fn schedule(
                 Err(error) => record_attempt(store, &db, id, task, captured, Err(error))?,
             };
             state[i] = match recorded {
-                Recorded::Succeeded(artifact) => State::Succeeded(artifact),
+                Recorded::Succeeded(artifact) => {
+                    if let (Some(sample), Some(elapsed)) = (&mut measured, elapsed) {
+                        sample[i] = elapsed;
+                    }
+                    State::Succeeded(artifact)
+                }
                 Recorded::Cancelled => {
                     cancelled = true;
                     State::Unavailable
@@ -280,21 +299,27 @@ pub(super) fn schedule(
             };
         }
         cancelled |= store.cancellation_requested(id)?;
+        let succeeded = !cancelled
+            && state
+                .iter()
+                .all(|state| matches!(state, State::Succeeded(_) | State::Skipped));
         finish(
             store,
             id,
             if cancelled {
                 "cancelled"
-            } else if state
-                .iter()
-                .all(|state| matches!(state, State::Succeeded(_) | State::Skipped))
-            {
+            } else if succeeded {
                 "succeeded"
             } else {
                 "failed"
             },
             cancelled.then_some("cancelled by request"),
         )?;
+        if let Some(sample) = measured.filter(|_| succeeded) {
+            // Learned timing stays advisory after the authoritative Run is
+            // finished. A missing or contended hint cannot change its result.
+            let _ = crate::host_task_timing::remember(store, plan, sample);
+        }
         store.receipt(id)
     })
 }
