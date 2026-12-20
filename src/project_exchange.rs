@@ -38,14 +38,18 @@ pub(super) const MAX_WIRE: u64 =
     bundle::MAX_BYTES + (MAX_HEADER + MAX_OBJECTS * 41 + MAX_REPOSITORIES * 20 + 64) as u64;
 const COMPACT_LIMITS: bundle::compact::Limits = bundle::compact::Limits::with_native(MAX_WIRE);
 
-fn archive_compact_limits(budget: Option<u64>) -> io::Result<bundle::compact::Limits> {
-    let Some(budget) = budget else {
-        return Ok(COMPACT_LIMITS);
-    };
-    let wire = budget
+fn archive_wire_limit(budget: Option<u64>) -> io::Result<u64> {
+    budget
+        .unwrap_or(bundle::MAX_BYTES)
         .checked_add(MAX_WIRE - bundle::MAX_BYTES)
-        .ok_or_else(|| invalid("Project decoded archive budget overflows its wire limit"))?;
-    bundle::compact::Limits::with_wire_budget(wire)
+        .ok_or_else(|| invalid("Project decoded archive budget overflows its wire limit"))
+}
+
+fn archive_compact_limits(budget: Option<u64>) -> io::Result<bundle::compact::Limits> {
+    if budget.is_none() {
+        return Ok(COMPACT_LIMITS);
+    }
+    bundle::compact::Limits::with_wire_budget(archive_wire_limit(budget)?)
 }
 
 #[derive(Debug, Serialize)]
@@ -362,8 +366,18 @@ impl Project {
         base: &Path,
         into: &Path,
     ) -> io::Result<delta::DeltaReceipt> {
+        self.write_ref_delta_with_budgets(primary, base, into, delta::DeltaBudgets::default())
+    }
+
+    pub fn write_ref_delta_with_budgets(
+        &self,
+        primary: &BranchName,
+        base: &Path,
+        into: &Path,
+        admission: delta::DeltaBudgets,
+    ) -> io::Result<delta::DeltaReceipt> {
         self.with_archive_refs(primary, |input, bindings| {
-            delta::create_live(input, bindings, base, into)
+            delta::create_live(input, bindings, base, into, admission)
         })
     }
 
@@ -544,26 +558,36 @@ pub fn restore_ref_delta(
     increment: &Path,
     into: &Path,
 ) -> io::Result<ProjectExchangeReceipt> {
-    restore_delta_with(base, increment, into, || {})
+    restore_ref_delta_with_budgets(base, increment, into, delta::DeltaBudgets::default())
+}
+
+pub fn restore_ref_delta_with_budgets(
+    base: &Path,
+    increment: &Path,
+    into: &Path,
+    admission: delta::DeltaBudgets,
+) -> io::Result<ProjectExchangeReceipt> {
+    restore_delta_with(base, increment, into, admission, || {})
 }
 
 fn restore_delta_with(
     base: &Path,
     increment: &Path,
     into: &Path,
+    admission: delta::DeltaBudgets,
     before_ready: impl FnOnce(),
 ) -> io::Result<ProjectExchangeReceipt> {
     let scratch = into
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    let source = delta::Reconstructed::open(base, increment, scratch)?;
+    let source = delta::Reconstructed::open(base, increment, scratch, admission)?;
     let project = source.project();
     restore_from(
         BufReader::new(source),
         into,
         None,
-        None,
+        admission.target,
         |actual, _| {
             if actual != project {
                 return Err(invalid("Project increment does not match its base Project"));
@@ -2229,6 +2253,7 @@ mod tests {
                 Path::new(&base),
                 Path::new(&bundle),
                 Path::new(&into),
+                delta::DeltaBudgets::default(),
                 || {
                     if std::env::var_os("RAVEL_PROJECT_RESTORE_DIRECTORY_CUT").is_none() {
                         std::process::exit(71);
@@ -2506,6 +2531,110 @@ mod project_publication_directory_tests {
             }
         }
         assert!(archive_compact_limits(Some(u64::MAX)).is_err());
+    }
+
+    #[test]
+    fn thin_project_archive_budgets_independently_bound_the_exact_base_and_target() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let member = root.join("member");
+        let project_root = root.join("project");
+        fs::create_dir(&member).unwrap();
+        fs::create_dir(&project_root).unwrap();
+        let repo = Repository::initialize(&member).unwrap();
+        let project = Project::initialize(&project_root, "wide-thin").unwrap();
+        let main = "main".parse().unwrap();
+        project
+            .add_component(
+                &repo,
+                ComponentSpec {
+                    name: "app".into(),
+                    mount: "app".into(),
+                    role: "source".into(),
+                    requires: vec![],
+                },
+            )
+            .unwrap();
+        let commit = |name: &str, payload: &[u8]| {
+            fs::write(member.join(name), payload).unwrap();
+            repo.stage_files(vec![name.parse().unwrap()]).unwrap();
+            repo.commit_staged(
+                &main,
+                Identity {
+                    name: b"Fixture".to_vec(),
+                    email: b"fixture@example.test".to_vec(),
+                    seconds: 1,
+                    offset_minutes: 0,
+                },
+                name.as_bytes().to_vec(),
+            )
+            .unwrap();
+        };
+        let selected = BTreeMap::from([("app".into(), crate::selector::Revision::Current)]);
+        let update = |base| {
+            let prepared = project.prepare_snapshot(&main, base, &selected).unwrap();
+            project.resume_snapshot(prepared.operation).unwrap().id
+        };
+        commit("base", &[11; 2048]);
+        let before = update(None);
+        let base = root.join("base");
+        let base_bytes = project
+            .write_ref_bundle_compact(&main, &base)
+            .unwrap()
+            .object_bytes;
+        commit("target", &[99; 4096]);
+        let after = update(Some(before));
+        let target = root.join("target");
+        let target_bytes = project
+            .write_ref_bundle(&main, &target)
+            .unwrap()
+            .object_bytes;
+        assert!(target_bytes > base_bytes);
+        let old = root.join("ordinary-thin");
+        let thin = root.join("exact-thin");
+        let file = root.join("file-thin");
+        let deny = root.join("denied");
+        let restored = root.join("restored");
+        let match_both = delta::DeltaBudgets {
+            base: Some(base_bytes),
+            target: Some(target_bytes),
+        };
+        let short_base = delta::DeltaBudgets {
+            base: Some(base_bytes - 1),
+            ..match_both
+        };
+        let short_target = delta::DeltaBudgets {
+            target: Some(target_bytes - 1),
+            ..match_both
+        };
+        for budget in [short_base, short_target] {
+            assert!(
+                project
+                    .write_ref_delta_with_budgets(&main, &base, &deny, budget)
+                    .is_err()
+            );
+            assert!(delta::create_with_budgets(&base, &target, &deny, budget).is_err());
+            assert!(!deny.exists());
+        }
+        project.write_ref_delta(&main, &base, &old).unwrap();
+        let live = project
+            .write_ref_delta_with_budgets(&main, &base, &thin, match_both)
+            .unwrap();
+        assert_eq!(fs::read(&old).unwrap(), fs::read(&thin).unwrap());
+        let from_file = delta::create_with_budgets(&base, &target, &file, match_both).unwrap();
+        assert_eq!(live.target_digest, from_file.target_digest);
+        for budget in [short_base, short_target] {
+            assert!(delta::expand_with_budgets(&base, &thin, &deny, budget).is_err());
+            assert!(restore_ref_delta_with_budgets(&base, &thin, &deny, budget).is_err());
+            assert!(!deny.exists());
+        }
+        let replay = root.join("reconstructed-archive");
+        delta::expand_with_budgets(&base, &file, &replay, match_both).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), fs::read(&replay).unwrap());
+        let recovered =
+            restore_ref_delta_with_budgets(&base, &thin, &restored, match_both).unwrap();
+        assert_eq!(recovered.snapshot, after.to_string());
+        assert_eq!(recovered.object_bytes, target_bytes);
     }
 
     #[test]

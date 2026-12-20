@@ -1,8 +1,8 @@
 //! Byte-exact increments between v2 Project backups, including live export.
 //! Expansion reconstructs a bundle, not a publication of its Project refs.
 use super::{
-    ArchiveBindings, ArchiveOutput, COMPACT_LIMITS, MAX_HEADER, MAX_OBJECTS, MAX_WIRE, REF_MAGIC,
-    Selection, budget, invalid, read, write_selection,
+    ArchiveBindings, ArchiveOutput, MAX_HEADER, MAX_OBJECTS, REF_MAGIC, Selection,
+    archive_compact_limits, archive_wire_limit, budget, invalid, read, write_selection,
 };
 use crate::{
     bundle::{self, HashReader, HashWriter, MAX_BYTES, MAX_METADATA},
@@ -29,6 +29,12 @@ use uuid::Uuid;
 const MAGIC: &[u8] = b"RAVEL-PROJECT-DELTA\x01";
 const RECORD_HEADER: usize = 41;
 const MAX_SEGMENTS: usize = 2 * MAX_OBJECTS + 1;
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DeltaBudgets {
+    pub base: Option<u64>,
+    pub target: Option<u64>,
+}
 
 #[derive(Debug, Serialize)]
 pub struct DeltaReceipt {
@@ -87,8 +93,8 @@ fn open(path: &Path) -> io::Result<File> {
     Ok(file)
 }
 
-fn open_archive(path: &Path, scratch: &Path) -> io::Result<File> {
-    match bundle::compact::Input::open(open(path)?, COMPACT_LIMITS)? {
+fn open_archive(path: &Path, scratch: &Path, payload: Option<u64>) -> io::Result<File> {
+    match bundle::compact::Input::open(open(path)?, archive_compact_limits(payload)?)? {
         bundle::compact::Input::Raw(file) => Ok(file),
         // Thin references retain exact raw record offsets. Decode once using
         // bounded, anonymous seekable scratch. The ordinary scanner below
@@ -128,7 +134,8 @@ fn checked_footer<R: Read>(input: &mut HashReader<R>) -> io::Result<blake3::Hash
     Ok(expected)
 }
 
-fn scan(file: &mut File, catalog: bool) -> io::Result<Archive> {
+fn scan(file: &mut File, catalog: bool, admission: Option<u64>) -> io::Result<Archive> {
+    archive_wire_limit(admission)?;
     file.rewind()?;
     let mut input = HashReader::new(BufReader::new(file));
     let mut magic = [0; REF_MAGIC.len()];
@@ -182,8 +189,8 @@ fn scan(file: &mut File, catalog: bool) -> io::Result<Archive> {
             prior = Some(id);
             payload = payload
                 .checked_add(len)
-                .filter(|n| *n <= MAX_BYTES)
-                .ok_or_else(|| invalid("Project archive exceeds its payload budget"))?;
+                .filter(|n| *n <= admission.unwrap_or(MAX_BYTES))
+                .ok_or_else(|| invalid("Project archive exceeds its decoded byte budget"))?;
             if catalog {
                 let mut record = HashWriter::new(io::sink());
                 record.write_all(&fixed)?;
@@ -229,10 +236,23 @@ fn literal(len: u64, input: &mut impl Read, output: &mut impl Write) -> io::Resu
 }
 
 pub fn create(base: &Path, target: &Path, into: &Path) -> io::Result<DeltaReceipt> {
+    create_with_budgets(base, target, into, DeltaBudgets::default())
+}
+
+pub fn create_with_budgets(
+    base: &Path,
+    target: &Path,
+    into: &Path,
+    admission: DeltaBudgets,
+) -> io::Result<DeltaReceipt> {
     require_new(into)?;
-    let base = scan(&mut open_archive(base, parent(into))?, true)?;
-    let mut file = open_archive(target, parent(into))?;
-    let target = scan(&mut file, true)?;
+    let base = scan(
+        &mut open_archive(base, parent(into), admission.base)?,
+        true,
+        admission.base,
+    )?;
+    let mut file = open_archive(target, parent(into), admission.target)?;
+    let target = scan(&mut file, true, admission.target)?;
     if base.project != target.project {
         return Err(invalid(
             "Project increment requires the same logical Project",
@@ -304,8 +324,9 @@ pub(super) fn create_live(
     bindings: &ArchiveBindings,
     base: &Path,
     into: &Path,
+    admission: DeltaBudgets,
 ) -> io::Result<DeltaReceipt> {
-    create_live_with(input, bindings, base, into, || {})
+    create_live_with(input, bindings, base, into, admission, || {})
 }
 
 fn create_live_with(
@@ -313,10 +334,15 @@ fn create_live_with(
     bindings: &ArchiveBindings,
     base: &Path,
     into: &Path,
+    admission: DeltaBudgets,
     before_publish: impl FnOnce(),
 ) -> io::Result<DeltaReceipt> {
     require_new(into)?;
-    let base = scan(&mut open_archive(base, parent(into))?, true)?;
+    let base = scan(
+        &mut open_archive(base, parent(into), admission.base)?,
+        true,
+        admission.base,
+    )?;
     if base.project != input.project {
         return Err(invalid(
             "Project increment requires the same logical Project",
@@ -337,6 +363,8 @@ fn create_live_with(
         reused_segments: 0,
         reused_bytes: 0,
         target_body: 0,
+        target_wire_limit: archive_wire_limit(admission.target)?,
+        target_payload_budget: admission.target,
     };
     write_selection(input, bindings, &mut delta)?;
     delta.flush_span()?;
@@ -374,6 +402,8 @@ struct LiveDelta<'a, W: Write> {
     reused_segments: usize,
     reused_bytes: u64,
     target_body: u64,
+    target_wire_limit: u64,
+    target_payload_budget: Option<u64>,
 }
 
 impl<W: Write> LiveDelta<'_, W> {
@@ -404,7 +434,7 @@ impl<W: Write> LiveDelta<'_, W> {
         self.target_body = self
             .target_body
             .checked_add(len)
-            .filter(|&n| n <= MAX_WIRE)
+            .filter(|&n| n <= self.target_wire_limit)
             .ok_or_else(|| invalid("Project increment target exceeds its byte budget"))?;
         Ok(())
     }
@@ -467,18 +497,28 @@ impl<W: Write> ArchiveOutput for LiveDelta<'_, W> {
                 borrowed: reused.map(|_| blake3::Hasher::new()),
             };
             let mut len = 0;
-            bundle::write_record(repo, id, kind, &mut output, bytes, |payload, writer| {
-                len = payload + RECORD_HEADER as u64;
-                if let Some(base) = reused {
-                    if len != base.len {
-                        return Err(invalid("base backup record disagrees with the live object"));
+            bundle::write_record_with_budget(
+                repo,
+                id,
+                kind,
+                &mut output,
+                bytes,
+                self.target_payload_budget,
+                |payload, writer| {
+                    len = payload + RECORD_HEADER as u64;
+                    if let Some(base) = reused {
+                        if len != base.len {
+                            return Err(invalid(
+                                "base backup record disagrees with the live object",
+                            ));
+                        }
+                    } else if let Some(out) = writer.literal.as_deref_mut() {
+                        out.write_all(&[1])?;
+                        out.write_all(&len.to_le_bytes())?;
                     }
-                } else if let Some(out) = writer.literal.as_deref_mut() {
-                    out.write_all(&[1])?;
-                    out.write_all(&len.to_le_bytes())?;
-                }
-                Ok(())
-            })?;
+                    Ok(())
+                },
+            )?;
             if let Some(record) = reused {
                 if output
                     .borrowed
@@ -512,6 +552,7 @@ pub(super) struct Reconstructed {
     hash: blake3::Hasher,
     segments: usize,
     size: u64,
+    target_wire_limit: u64,
     reused_segments: usize,
     reused_bytes: u64,
     pending: (bool, u64),
@@ -519,9 +560,15 @@ pub(super) struct Reconstructed {
 }
 
 impl Reconstructed {
-    pub(super) fn open(base: &Path, delta: &Path, scratch: &Path) -> io::Result<Self> {
-        let mut file = open_archive(base, scratch)?;
-        let base = scan(&mut file, false)?;
+    pub(super) fn open(
+        base: &Path,
+        delta: &Path,
+        scratch: &Path,
+        admission: DeltaBudgets,
+    ) -> io::Result<Self> {
+        let target_wire_limit = archive_wire_limit(admission.target)?;
+        let mut file = open_archive(base, scratch, admission.base)?;
+        let base = scan(&mut file, false, admission.base)?;
         let mut delta = HashReader::new(BufReader::new(open(delta)?));
         let mut magic = [0; MAGIC.len()];
         delta.read_exact(&mut magic)?;
@@ -540,6 +587,7 @@ impl Reconstructed {
             hash: blake3::Hasher::new(),
             segments: 0,
             size: 0,
+            target_wire_limit,
             reused_segments: 0,
             reused_bytes: 0,
             pending: (false, 0),
@@ -576,7 +624,7 @@ impl Reconstructed {
         self.size = self
             .size
             .checked_add(len)
-            .filter(|n| len != 0 && *n <= MAX_WIRE)
+            .filter(|n| len != 0 && *n <= self.target_wire_limit)
             .ok_or_else(|| invalid("Project increment target exceeds its byte budget"))?;
         if let Some(offset) = offset {
             if offset
@@ -630,14 +678,23 @@ impl Read for Reconstructed {
 }
 
 pub fn expand(base: &Path, delta: &Path, into: &Path) -> io::Result<DeltaReceipt> {
+    expand_with_budgets(base, delta, into, DeltaBudgets::default())
+}
+
+pub fn expand_with_budgets(
+    base: &Path,
+    delta: &Path,
+    into: &Path,
+    admission: DeltaBudgets,
+) -> io::Result<DeltaReceipt> {
     require_new(into)?;
-    let mut reconstructed = Reconstructed::open(base, delta, parent(into))?;
+    let mut reconstructed = Reconstructed::open(base, delta, parent(into), admission)?;
     let mut staging = tempfile::NamedTempFile::new_in(parent(into))?;
     let mut out = BufWriter::new(staging.as_file_mut());
     io::copy(&mut reconstructed, &mut out)?;
     out.flush()?;
     drop(out);
-    let checked = scan(staging.as_file_mut(), false)?;
+    let checked = scan(staging.as_file_mut(), false, admission.target)?;
     if checked.project != reconstructed.project()
         || checked.body_len != reconstructed.size
         || checked.digest != reconstructed.target
@@ -690,6 +747,7 @@ mod tests {
                     bindings,
                     &root.join("base"),
                     &root.join("increment"),
+                    DeltaBudgets::default(),
                     || std::process::exit(72),
                 )
             })

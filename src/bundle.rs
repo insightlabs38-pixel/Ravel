@@ -702,18 +702,7 @@ pub(crate) fn write_records_with_budget(
     Ok(())
 }
 
-pub(crate) fn write_record<W: Write>(
-    repo: &Repository,
-    id: ObjectId,
-    kind: Kind,
-    output: &mut W,
-    total: &mut u64,
-    begin: impl FnOnce(u64, &mut W) -> io::Result<()>,
-) -> io::Result<()> {
-    write_record_with_budget(repo, id, kind, output, total, None, begin)
-}
-
-fn write_record_with_budget<W: Write>(
+pub(crate) fn write_record_with_budget<W: Write>(
     repo: &Repository,
     id: ObjectId,
     kind: Kind,

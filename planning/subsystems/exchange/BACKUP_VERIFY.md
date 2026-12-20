@@ -157,3 +157,17 @@ verified 2,248,778,480 decoded bytes for both a portable Snapshot and an exact
 two-ref backup. The restore preserved baseline and main and materialized
 both distinct 1,082,130,432-byte files byte-for-byte after the source copies
 were offline. Default and smaller admissions produced no output.
+
+### Wide thin Project increments
+
+Thin Project build, expansion, verification and restore independently accept
+`--base-byte-budget` and `--target-byte-budget` for decoded object payloads.
+The 2 GiB defaults and v1 wire encoding are unchanged. A compact base may
+still need bounded raw scratch during reconstruction; the target need not
+be assembled as a full archive for direct restore.
+
+The [Ravel/QOI holdout](../../research/exchange/WIDE_PROJECT_THIN_RAVEL_QOI.json)
+reconstructed the exact 2,249,154,206-byte raw archive from a 3,575-byte
+increment and compact base. Both 1,082,130,432-byte materialized files and
+both refs were checked with the source paths offline. This is a small-edit,
+large-retained-history result, not a general compression ratio.

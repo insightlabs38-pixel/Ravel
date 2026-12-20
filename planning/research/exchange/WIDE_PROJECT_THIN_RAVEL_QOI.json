@@ -1,0 +1,28 @@
+{
+  "source_git_pins": [
+    "566b71e04048276e7ce87585a100bfcaa4a74cedc05d2a8f38a15f9cc11387a6",
+    "97bacc86a9c4abf5a2d452102dc26546c4c670b9"
+  ],
+  "base_snapshot": "6bd1729a232a852972c1a697a5b8060d4d72423e631c7ea453a712ba163b3166",
+  "target_snapshot": "1d3f67e679fe0c0c04d9964953713fd13b0587d541c5ff00779be9e2ab101a05",
+  "each_large_file_bytes": 1082130432,
+  "base_payload": 2248778452,
+  "target_payload": 2248779220,
+  "exact_refs": {
+    "main": "1d3f67e679fe0c0c04d9964953713fd13b0587d541c5ff00779be9e2ab101a05",
+    "previous": "6bd1729a232a852972c1a697a5b8060d4d72423e631c7ea453a712ba163b3166"
+  },
+  "thin_archive_bytes": 3575,
+  "delta_receipt": {
+    "base_digest": "c6f0d3ec4283d542103bb6202a5a72592bd57a03e10bd87d432b177c988aca9d",
+    "project": "81a5ec11-3281-4a01-9f48-b7ff4a7ac675",
+    "reused_bytes": 2249150855,
+    "reused_segments": 5,
+    "target_bytes": 2249154206,
+    "target_digest": "480eacdce04adc9987e2463b41682af4f5aa211a1c061ef8cb4d78dd8b74a524"
+  },
+  "exact_raw_reconstruction": true,
+  "exact_materialized_files": true,
+  "independent_admission_refusal": true,
+  "source_paths_offline": true
+}

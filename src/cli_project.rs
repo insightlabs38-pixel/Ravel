@@ -303,6 +303,25 @@ pub(super) enum ProjectCommand {
     },
 }
 
+#[derive(clap::Args, Clone, Copy)]
+pub(super) struct DeltaBudgetArgs {
+    /// Independently admit this many decoded object bytes from the base archive.
+    #[arg(long, requires = "base")]
+    base_byte_budget: Option<u64>,
+    /// Independently admit this many decoded object bytes from the exact target.
+    #[arg(long, requires = "base")]
+    target_byte_budget: Option<u64>,
+}
+
+impl From<DeltaBudgetArgs> for ravel::project_exchange::delta::DeltaBudgets {
+    fn from(value: DeltaBudgetArgs) -> Self {
+        Self {
+            base: value.base_byte_budget,
+            target: value.target_byte_budget,
+        }
+    }
+}
+
 #[derive(Subcommand)]
 pub(super) enum ArchiveCommand {
     /// Export a published Snapshot and its complete portable ancestor closure.
@@ -342,6 +361,8 @@ pub(super) enum ArchiveCommand {
         /// Independently admit this many decoded native object bytes.
         #[arg(long, conflicts_with = "base")]
         byte_budget: Option<u64>,
+        #[command(flatten)]
+        admission: DeltaBudgetArgs,
     },
     /// Restore every published ref from a multi-ref backup into a new directory.
     RestoreRefs {
@@ -354,6 +375,8 @@ pub(super) enum ArchiveCommand {
         /// Independently admit this many decoded native object bytes.
         #[arg(long, conflicts_with = "base")]
         byte_budget: Option<u64>,
+        #[command(flatten)]
+        admission: DeltaBudgetArgs,
     },
     /// Write a compact increment from two exact multi-ref Project backup files.
     BundleDelta {
@@ -361,6 +384,8 @@ pub(super) enum ArchiveCommand {
         target: PathBuf,
         #[arg(long)]
         into: PathBuf,
+        #[command(flatten)]
+        admission: DeltaBudgetArgs,
     },
     /// Export a thin increment directly from this Project's published refs.
     BundleDeltaLive {
@@ -369,6 +394,8 @@ pub(super) enum ArchiveCommand {
         primary: ravel::refs::BranchName,
         #[arg(long)]
         into: PathBuf,
+        #[command(flatten)]
+        admission: DeltaBudgetArgs,
     },
     /// Reconstruct an exact full backup file from its base and increment.
     ExpandBundle {
@@ -376,6 +403,8 @@ pub(super) enum ArchiveCommand {
         delta: PathBuf,
         #[arg(long)]
         into: PathBuf,
+        #[command(flatten)]
+        admission: DeltaBudgetArgs,
     },
     /// Deep-check a portable Project archive without keeping a restored workspace.
     VerifyBundle {
@@ -474,10 +503,16 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
         base,
         into,
         byte_budget,
+        admission,
     }) = command
     {
         let receipt = match base {
-            Some(base) => ravel::project_exchange::restore_ref_delta(base, input, into)?,
+            Some(base) => ravel::project_exchange::restore_ref_delta_with_budgets(
+                base,
+                input,
+                into,
+                (*admission).into(),
+            )?,
             None => {
                 ravel::project_exchange::restore_ref_bundle_with_budget(input, into, *byte_budget)?
             }
@@ -489,12 +524,16 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
         base,
         scratch,
         byte_budget,
+        admission,
     }) = command
     {
         let receipt = match base {
-            Some(base) => {
-                ravel::backup_verify::verify_project_ref_delta(base, input, scratch.as_deref())?
-            }
+            Some(base) => ravel::backup_verify::verify_project_ref_delta_with_budgets(
+                base,
+                input,
+                scratch.as_deref(),
+                (*admission).into(),
+            )?,
             None => ravel::backup_verify::verify_project_ref_archive_with_budget(
                 input,
                 scratch.as_deref(),
@@ -529,12 +568,28 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
     }
     use ravel::project_exchange::delta;
     let delta_receipt = match command {
-        ProjectCommand::Archive(ArchiveCommand::BundleDelta { base, target, into }) => {
-            Some(delta::create(base, target, into)?)
-        }
-        ProjectCommand::Archive(ArchiveCommand::ExpandBundle { base, delta, into }) => {
-            Some(delta::expand(base, delta, into)?)
-        }
+        ProjectCommand::Archive(ArchiveCommand::BundleDelta {
+            base,
+            target,
+            into,
+            admission,
+        }) => Some(delta::create_with_budgets(
+            base,
+            target,
+            into,
+            (*admission).into(),
+        )?),
+        ProjectCommand::Archive(ArchiveCommand::ExpandBundle {
+            base,
+            delta,
+            into,
+            admission,
+        }) => Some(delta::expand_with_budgets(
+            base,
+            delta,
+            into,
+            (*admission).into(),
+        )?),
         _ => None,
     };
     if let Some(receipt) = delta_receipt {
@@ -1146,8 +1201,10 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
             base,
             primary,
             into,
+            admission,
         }) => {
-            let receipt = project.write_ref_delta(primary, base, into)?;
+            let receipt =
+                project.write_ref_delta_with_budgets(primary, base, into, (*admission).into())?;
             print_delta(cli, &mut out, &receipt)
         }
         ProjectCommand::Archive(ArchiveCommand::BundleRefs {

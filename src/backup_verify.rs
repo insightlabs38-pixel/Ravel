@@ -3,7 +3,7 @@ use crate::{
     bundle::{BundleReceipt, restore},
     project::Project,
     project_exchange::{
-        ProjectExchangeReceipt, restore_ref_bundle_with_budget, restore_ref_delta,
+        ProjectExchangeReceipt, restore_ref_bundle_with_budget, restore_ref_delta_with_budgets,
         restore_snapshot_bundle_with_budget,
     },
     repository::Repository,
@@ -138,8 +138,17 @@ pub fn verify_project_ref_delta(
     input: &Path,
     parent: Option<&Path>,
 ) -> io::Result<ProjectExchangeReceipt> {
+    verify_project_ref_delta_with_budgets(base, input, parent, Default::default())
+}
+
+pub fn verify_project_ref_delta_with_budgets(
+    base: &Path,
+    input: &Path,
+    parent: Option<&Path>,
+    admission: crate::project_exchange::delta::DeltaBudgets,
+) -> io::Result<ProjectExchangeReceipt> {
     verify_project_refs(parent, |destination| {
-        restore_ref_delta(base, input, destination)
+        restore_ref_delta_with_budgets(base, input, destination, admission)
     })
 }
 
