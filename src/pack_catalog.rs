@@ -65,6 +65,7 @@ struct Readers {
     routes: bool,
     handles: VecDeque<CachedReader>,
     rows: usize,
+    lookup_clock: u64,
 }
 
 struct CachedReader {
@@ -72,9 +73,36 @@ struct CachedReader {
     bytes: u64,
     count: usize,
     reader: Reader,
+    last_used: u64,
 }
 
 impl Readers {
+    /// Admit ordinary cohorts as before. Do not drop an expensive warm
+    /// index just to cache one much smaller index that can serve transiently.
+    /// Simulate the exact eviction order before touching any retained reader.
+    fn can_retain_without_large_displacement(&self, incoming: usize, limit: usize) -> bool {
+        const MAX_DISPLACEMENT: usize = 8;
+        const RECENT_LOOKUPS: u64 = 2;
+        if self.rows.saturating_add(incoming) <= limit {
+            return true;
+        }
+        let mut rows = self.rows;
+        let mut files = self.handles.len();
+        for item in self.handles.iter().rev() {
+            if files < MAX_FILES && rows.saturating_add(incoming) <= limit {
+                break;
+            }
+            if item.count > incoming.saturating_mul(MAX_DISPLACEMENT)
+                && self.lookup_clock.wrapping_sub(item.last_used) <= RECENT_LOOKUPS
+            {
+                return false;
+            }
+            files -= 1;
+            rows -= item.count;
+        }
+        true
+    }
+
     fn touch(&mut self, pack: ObjectId, bytes: u64, count: usize) -> io::Result<Option<Reader>> {
         let Some(position) = self.handles.iter().position(|item| item.pack == pack) else {
             return Ok(None);
@@ -83,7 +111,8 @@ impl Readers {
         if item.bytes != bytes || item.count != count {
             return invalid("cached pack does not match committed record");
         }
-        let item = self.handles.remove(position).expect("position found");
+        let mut item = self.handles.remove(position).expect("position found");
+        item.last_used = self.lookup_clock;
         let output = Arc::clone(&item.reader);
         self.handles.push_front(item);
         Ok(Some(output))
@@ -366,6 +395,16 @@ impl Catalog {
         id: ObjectId,
         before_open: impl FnOnce(),
     ) -> io::Result<Option<Reader>> {
+        self.lookup_with_row_limit(root, id, MAX_CACHED_ROWS, before_open)
+    }
+
+    fn lookup_with_row_limit(
+        &self,
+        root: &Path,
+        id: ObjectId,
+        row_limit: usize,
+        before_open: impl FnOnce(),
+    ) -> io::Result<Option<Reader>> {
         let mut cache = self
             .state
             .lock()
@@ -414,6 +453,7 @@ impl Catalog {
         let Some((pack, bytes, count)) = selected else {
             return Ok(None);
         };
+        cache.lookup_clock = cache.lookup_clock.wrapping_add(1);
         if let Some(hit) = cache.touch(pack, bytes, count)? {
             return Ok(Some(hit));
         }
@@ -444,18 +484,22 @@ impl Catalog {
             .state
             .lock()
             .map_err(|_| io::Error::other("Blob catalog lock poisoned"))?;
-        while cache.handles.len() >= MAX_FILES || cache.rows.saturating_add(count) > MAX_CACHED_ROWS
-        {
+        if !cache.can_retain_without_large_displacement(count, row_limit) {
+            return Ok(Some(reader));
+        }
+        while cache.handles.len() >= MAX_FILES || cache.rows.saturating_add(count) > row_limit {
             let Some(item) = cache.handles.pop_back() else {
                 return invalid("live catalog index exceeds memory budget");
             };
             cache.rows -= item.count;
         }
+        let last_used = cache.lookup_clock;
         cache.handles.push_front(CachedReader {
             pack,
             bytes,
             count,
             reader: Arc::clone(&reader),
+            last_used,
         });
         cache.rows += count;
         Ok(Some(reader))
@@ -596,6 +640,53 @@ mod tests {
             opened.copy_blob(cold, &mut actual).unwrap();
             assert_eq!(actual, b"cold bytes");
         });
+    }
+
+    #[test]
+    fn alternating_tiny_index_preserves_the_recent_large_index_but_not_a_stale_one() {
+        use std::cell::Cell;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let pool = LoosePool::open(root).unwrap();
+        let large = (0u8..64)
+            .map(|n| {
+                let bytes = [b'L', n];
+                pool.put_blob(bytes.as_slice(), bytes.len() as u64).unwrap()
+            })
+            .collect::<Vec<_>>();
+        let tiny = pool.put_blob(b"small carryover".as_slice(), 15).unwrap();
+        for (name, ids) in [("large", large.clone()), ("tiny", vec![tiny])] {
+            let destination = root.join(format!("{name}.pack"));
+            BlobPack::write(&pool, ids, &destination).unwrap();
+            install(root, &destination).unwrap();
+        }
+        let catalog = Catalog::default();
+        let large_opens = Cell::new(0);
+        let tiny_opens = Cell::new(0);
+        let read = |id, expected: &[u8], opens: &Cell<usize>| {
+            let mut bytes = Vec::new();
+            catalog
+                .lookup_with_row_limit(root, id, 64, || opens.set(opens.get() + 1))
+                .unwrap()
+                .unwrap()
+                .copy_blob(id, &mut bytes)
+                .unwrap();
+            assert_eq!(bytes, expected);
+            assert!(catalog.state.lock().unwrap().rows <= 64);
+        };
+        for (n, &id) in large.iter().enumerate() {
+            read(id, &[b'L', n as u8], &large_opens);
+            read(tiny, b"small carryover", &tiny_opens);
+        }
+        assert_eq!(large_opens.get(), 1);
+        assert_eq!(tiny_opens.get(), 64);
+        for _ in 0..6 {
+            read(tiny, b"small carryover", &tiny_opens);
+        }
+        assert_eq!(catalog.state.lock().unwrap().rows, 1);
+        assert_eq!(tiny_opens.get(), 66);
+        read(large[0], &[b'L', 0], &large_opens);
+        assert_eq!(large_opens.get(), 2);
     }
 
     #[test]

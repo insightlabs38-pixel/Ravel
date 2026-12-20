@@ -386,3 +386,27 @@ independently verified 6.72 GB of decoded data, the same native tip, and the
 same physical pack. This measures warm local filesystem receipts on one
 machine; it is not a network or cold-storage claim. Reproduce with
 `python3 scripts/packed-clone-reuse-holdout.py RAVEL REMOTE NATIVE_TIP SCRATCH`.
+
+### Uneven packed indexes at repository scale
+
+The locator no longer drops a recently used large index just to retain
+a much smaller index when doing so would exceed the existing total row
+budget. It uses the small checked reader for that read without retaining
+it. A shift to sustained small-pack traffic ages out this protection.
+Catalog lookups, physical pack validation, payload checks, retained row
+budget and pack format are unchanged.
+
+A real QOI history widened with 1,001,000 distinct generated bodies
+produced 1,002,915 typed objects and two very uneven compact packs.
+Deep verification of the same exact objects took about **296 s → 43 s**
+in the observed debug runs, without changing the row cap. This is the
+uneven-pack case, not a claim about ordinary repositories or the
+complete migration. On the original 934-object QOI graph, six rotated
+pairs were mixed (approximately 64 ms versus 60 ms median) with exact
+matching reports. A separate bounded-cache test verifies both an
+alternating reader and a genuine shift to the smaller pack.
+
+Reproduce the scale fixture with
+`scripts/git-million-object-holdout.sh RAVEL REAL_GIT EXACT_COMMIT SCRATCH`.
+Given an independently retained native fixture, compare exact reports
+with `python3 scripts/packed-cache-verify-holdout.py OLD NEW NATIVE OBJECT_BUDGET`.
