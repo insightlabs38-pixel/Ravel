@@ -77,3 +77,16 @@ It keeps the actual Run and outputs in that independent ledger. For example,
 an early application update can fail against the old required library even
 though the combined prefix passes. Neither trial is protected qualification,
 even when it succeeds, and neither can advance the published target.
+
+After reviewing a plan, `project change-set queue-prepare --base EXACT
+--set ... --through N --expect PLAN_ID` can create **one ordinary protected
+Snapshot intent** against the exact target ref and manifest. The Project
+must already name a required pipeline. `queue-status OP` retains the
+ordered selection witnesses with the intent. Run the ordinary exact
+proposal CI, attest that fresh Run, then resume the intent explicitly.
+Queue trials cannot substitute for fresh validation.
+
+The frozen queue intent, not its individual Change Sets, is the
+publication unit. The original Change Set records are left untouched.
+Withdrawing a prepared queue means aborting that Snapshot intent; it does
+not edit the original selections or publish any prefix automatically.

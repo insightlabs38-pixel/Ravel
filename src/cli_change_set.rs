@@ -69,6 +69,23 @@ pub(super) enum ChangeSetCommand {
         #[arg(long)]
         evidence: std::path::PathBuf,
     },
+    /// Prepare one reviewed queue prefix for ordinary fresh protected CI.
+    QueuePrepare {
+        #[arg(long, default_value = "main")]
+        base: SnapshotSelector,
+        #[arg(long = "set", required = true)]
+        sets: Vec<String>,
+        #[arg(long)]
+        through: usize,
+        #[arg(long)]
+        expect: ravel::object::ObjectId,
+        #[arg(long = "ref", default_value = "main")]
+        reference: BranchName,
+    },
+    /// Read the fixed ordered selections retained with a prepared queue intent.
+    QueueStatus {
+        operation: uuid::Uuid,
+    },
     /// Validate structure, source pins and object closure; does not run CI.
     Validate {
         change_set: String,
@@ -250,6 +267,54 @@ pub(super) fn run(
                     }
                 }
                 Ok(())
+            }
+        }
+        ChangeSetCommand::QueuePrepare {
+            base,
+            sets,
+            through,
+            expect,
+            reference,
+        } => {
+            let intent = p.prepare_change_queue(base, sets, *through, *expect, reference)?;
+            if cli.json {
+                writeln!(
+                    out,
+                    "{}",
+                    json!({"schema":1,"queue_intent":{
+                        "operation":intent.operation,"snapshot":intent.snapshot.id.to_string(),
+                        "content":intent.snapshot.content.to_string(),"phase":"prepared","plan":expect.to_string()
+                    }})
+                )
+            } else {
+                writeln!(
+                    out,
+                    "Prepared queue Snapshot {} (operation {}). Fresh protected CI is still required.",
+                    intent.snapshot.id, intent.operation
+                )
+            }
+        }
+        ChangeSetCommand::QueueStatus { operation } => {
+            let proof = p
+                .change_queue_preparation(*operation)?
+                .ok_or_else(|| invalid("queue preparation proof is unavailable"))?;
+            let intent = p
+                .snapshot_intent(*operation)?
+                .ok_or_else(|| invalid("queue preparation intent is unavailable"))?;
+            if cli.json {
+                use ravel::snapshots::SnapshotPhase;
+                let phase = match intent.phase {
+                    SnapshotPhase::Prepared => "prepared",
+                    SnapshotPhase::Published => "published",
+                    SnapshotPhase::Aborted => "aborted",
+                };
+                writeln!(out, "{}", json!({"schema":1,"proof":proof,"phase":phase}))
+            } else {
+                writeln!(
+                    out,
+                    "Queue {} prefix {} → Snapshot {} ({:?})",
+                    proof.plan, proof.prefix, proof.snapshot, intent.phase
+                )
             }
         }
         ChangeSetCommand::Create {

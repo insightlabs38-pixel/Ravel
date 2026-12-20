@@ -8,7 +8,7 @@ use crate::{
     snapshot_identity::{Pin, Snapshot},
     snapshots::{SnapshotSelector, bound_repository, load_manifest, resolve_snapshot},
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs, io,
@@ -77,6 +77,24 @@ pub struct QueueTrial {
     pub ordinal: usize,
     pub snapshot: String,
     pub run: crate::run_store::RunReceipt,
+}
+
+/// Retained selection evidence; it carries no CI authority by itself.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QueuePreparation {
+    pub plan: String,
+    pub prefix: usize,
+    pub base: String,
+    pub manifest: String,
+    pub snapshot: String,
+    pub selections: Vec<QueueSelection>,
+}
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QueueSelection {
+    pub change_set: Uuid,
+    pub selection: String,
 }
 
 struct FrozenQueue {
@@ -210,6 +228,97 @@ impl Project {
             &serde_json::to_vec_pretty(&report).map_err(io::Error::other)?,
         )?;
         Ok(report)
+    }
+
+    /// Prepare a normal protected Snapshot intent for a reviewed queue prefix.
+    /// Original Change Sets stay immutable; the new intent is the publication unit.
+    pub fn prepare_change_queue(
+        &self,
+        base: &SnapshotSelector,
+        sets: &[String],
+        ordinal: usize,
+        expected: ObjectId,
+        reference: &crate::refs::BranchName,
+    ) -> io::Result<crate::snapshots::SnapshotIntent> {
+        let frozen = self.freeze_change_queue(base, sets)?;
+        if frozen.report.id != expected.to_string() {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "review queue differs from the exact expected plan",
+            ));
+        }
+        let snapshot = ordinal
+            .checked_sub(1)
+            .and_then(|i| frozen.prefixes.get(i))
+            .and_then(Option::as_ref)
+            .ok_or_else(|| invalid("queue prefix is missing or blocked"))?;
+        let manifest = self.snapshot_manifest(snapshot.manifest)?;
+        let picks = manifest
+            .manifest
+            .components
+            .iter()
+            .zip(&snapshot.pins)
+            .map(|(member, pin)| (member.name.clone(), Revision::Commit(pin.commit)))
+            .collect();
+        let proof = QueuePreparation {
+            plan: frozen.report.id,
+            prefix: ordinal,
+            base: frozen.report.base,
+            manifest: frozen.report.manifest,
+            snapshot: snapshot.id.to_string(),
+            selections: frozen
+                .report
+                .prefixes
+                .into_iter()
+                .take(ordinal)
+                .map(|p| QueueSelection {
+                    change_set: p.change_set,
+                    selection: p.selection,
+                })
+                .collect(),
+        };
+        self.prepare_queued_snapshot(
+            reference,
+            proof.base.parse().map_err(io::Error::other)?,
+            &picks,
+            &proof,
+        )
+    }
+
+    pub fn change_queue_preparation(
+        &self,
+        operation: Uuid,
+    ) -> io::Result<Option<QueuePreparation>> {
+        let db = database_read_only(&self.info().root.join(METADATA))?;
+        let exists:bool=db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='snapshot_queue_proofs')",
+            [],|row|row.get(0),
+        ).map_err(sql_error)?;
+        if !exists {
+            return Ok(None);
+        }
+        use rusqlite::OptionalExtension;
+        let raw: Option<String> = db
+            .query_row(
+                "SELECT proof FROM snapshot_queue_proofs WHERE operation=?1",
+                [operation.to_string()],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(sql_error)?;
+        raw.map(|raw| {
+            if raw.len() > 64 * 1024 {
+                return Err(invalid("queue preparation proof exceeds its bound"));
+            }
+            let proof = serde_json::from_str(&raw).map_err(io::Error::other)?;
+            crate::io::require_canonical_json(
+                &proof,
+                raw.as_bytes(),
+                "queue preparation proof is not canonical",
+            )?;
+            Ok(proof)
+        })
+        .transpose()
     }
 
     fn freeze_change_queue(
@@ -397,6 +506,52 @@ impl Project {
         };
         Ok(FrozenQueue { report, prefixes })
     }
+}
+
+/// Called inside the ordinary Snapshot preparation transaction, after exact
+/// pin composition and before any operation or proof becomes visible.
+pub(crate) fn record_queue_preparation(
+    db: &rusqlite::Connection,
+    owner: Uuid,
+    operation: Uuid,
+    snapshot: &Snapshot,
+    proof: &QueuePreparation,
+) -> io::Result<()> {
+    if proof.snapshot != snapshot.id.to_string()
+        || proof.manifest != snapshot.manifest.to_string()
+        || proof.prefix != proof.selections.len()
+        || !(1..=16).contains(&proof.prefix)
+    {
+        return Err(invalid("prepared queue differs from its reviewed output"));
+    }
+    for selected in &proof.selections {
+        let set = read(db, owner, &selected.change_set.to_string())?;
+        if set.selection.to_string() != selected.selection
+            || set.base.to_string() != proof.base
+            || !matches!(set.phase, SetPhase::Draft | SetPhase::Prepared)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "a queue selection changed before preparation",
+            ));
+        }
+    }
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS snapshot_queue_proofs(
+        operation TEXT PRIMARY KEY REFERENCES snapshot_intents(operation),
+        proof TEXT NOT NULL
+    ) WITHOUT ROWID, STRICT;",
+    )
+    .map_err(sql_error)?;
+    db.execute(
+        "INSERT INTO snapshot_queue_proofs VALUES(?1,?2)",
+        rusqlite::params![
+            operation.to_string(),
+            serde_json::to_string(proof).map_err(io::Error::other)?
+        ],
+    )
+    .map_err(sql_error)?;
+    Ok(())
 }
 
 fn invalid(message: &str) -> io::Error {

@@ -46,6 +46,7 @@ enum SnapshotOrigin<'a> {
     Ordinary,
     ChangeSet(Uuid, ObjectId),
     Restack(&'a crate::change_sets::restack::RestackReceipt),
+    Queue(&'a crate::change_sets::QueuePreparation),
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     Workspace {
         id: Uuid,
@@ -592,6 +593,21 @@ impl Project {
         )
     }
 
+    pub(crate) fn prepare_queued_snapshot(
+        &self,
+        reference: &BranchName,
+        expected: ObjectId,
+        pins: &BTreeMap<String, Revision>,
+        proof: &crate::change_sets::QueuePreparation,
+    ) -> io::Result<SnapshotIntent> {
+        self.prepare_snapshot_inner(
+            reference,
+            Some(expected),
+            pins,
+            SnapshotOrigin::Queue(proof),
+        )
+    }
+
     pub(crate) fn prepare_linked_snapshot(
         &self,
         reference: &BranchName,
@@ -753,6 +769,15 @@ impl Project {
         {
             return Err(stale("Change Set base manifest has changed"));
         }
+        if let SnapshotOrigin::Queue(proof) = origin {
+            if manifest.id.to_string() != proof.manifest
+                || manifest.manifest.required_pipeline.is_none()
+            {
+                return Err(stale(
+                    "queue preparation requires the same exact protected Project manifest",
+                ));
+            }
+        }
         if let SnapshotOrigin::Restack(proof) = origin {
             if manifest.id.to_string() != proof.manifest
                 || parent
@@ -878,6 +903,15 @@ impl Project {
         }
         if let SnapshotOrigin::ChangeSet(id, selection) = origin {
             crate::change_sets::associate(&tx, id, selection, expected, op)?;
+        }
+        if let SnapshotOrigin::Queue(proof) = origin {
+            crate::change_sets::record_queue_preparation(
+                &tx,
+                self.info().id,
+                op,
+                &snapshot,
+                proof,
+            )?;
         }
         if let SnapshotOrigin::Restack(proof) = origin {
             let base = parent
