@@ -11,6 +11,7 @@ on:
       - 'src/local_project_remote.rs'
       - 'src/local_remote.rs'
       - 'tests/local_remote_compare.rs'
+      - 'tests/local_remote.rs'
       - 'src/bundle.rs'
       - 'src/io.rs'
       - 'src/project_exchange.rs'
@@ -131,6 +132,9 @@ jobs:
       - name: Inspect native Windows debug CLI startup
         if: matrix.platform == 'windows-2022'
         run: cargo +1.85.1 run --locked --no-default-features -- --version
+      - name: Check native Windows CLI with S3 enabled
+        if: matrix.platform == 'windows-2022'
+        run: cargo +1.85.1 check --locked --features s3 --bin ravel
       - name: Verify oversized packed Git Blob round-trip on Windows
         if: matrix.platform == 'windows-2022'
         run: cargo +1.85.1 test --locked --test git_large_blobs -- --ignored

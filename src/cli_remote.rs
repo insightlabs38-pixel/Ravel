@@ -424,11 +424,11 @@ pub(super) fn run(cli: &crate::Cli, c: &RemoteCommand) -> io::Result<()> {
             branch,
             expect_head,
         } => {
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             {
                 json!({"schema":1,"commit":LocalRemote::open(path)?.pull_fast_forward_at(branch,&crate::repository_at(cli)?,*expect_head)?.to_string()})
             }
-            #[cfg(not(unix))]
+            #[cfg(not(any(unix, windows)))]
             {
                 let _ = (path, branch, expect_head);
                 return Err(io::Error::new(
@@ -1201,11 +1201,11 @@ fn s3(cli: &crate::Cli, args: &S3Args) -> io::Result<serde_json::Value> {
             branch,
             expect_head,
         } => {
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             {
                 json!({"schema":1, "commit":remote.pull_fast_forward_at(branch,&crate::repository_at(cli)?,*expect_head)?.to_string()})
             }
-            #[cfg(not(unix))]
+            #[cfg(not(any(unix, windows)))]
             {
                 let _ = (branch, expect_head);
                 return Err(io::Error::new(

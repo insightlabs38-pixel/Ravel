@@ -1278,7 +1278,7 @@ impl S3Remote {
         crate::local_remote::publish_complete_clone(repo, tip.head, &scratch, into, || {})?;
         Ok((downloaded, stage.as_ref().map(PartStage::stats)))
     }
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub fn pull_fast_forward(
         &self,
         branch: &BranchName,
@@ -1287,7 +1287,7 @@ impl S3Remote {
         self.pull_fast_forward_at(branch, repo, None)
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub fn pull_fast_forward_at(
         &self,
         branch: &BranchName,

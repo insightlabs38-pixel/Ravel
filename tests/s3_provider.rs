@@ -131,7 +131,7 @@ fn actual_endpoint_round_trips_and_proves_conditional_ref_updates() {
     assert_eq!(fetched.objects, 3);
     assert_eq!(fetched.commit, head.to_string());
     assert_eq!(fs::read(local.join("data")).unwrap(), b"older");
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     {
         let pull = |expect: String| {
             std::process::Command::new(env!("CARGO_BIN_EXE_ravel"))
@@ -158,6 +158,12 @@ fn actual_endpoint_round_trips_and_proves_conditional_ref_updates() {
         assert!(String::from_utf8_lossy(&stale.stderr).contains(&head.to_string()));
         assert_eq!(clone.read_branch(&main).unwrap(), Some(base));
         assert_eq!(fs::read(local.join("data")).unwrap(), b"older");
+        fs::write(local.join("data"), b"unsaved").unwrap();
+        assert!(!pull(head.to_string()).status.success());
+        assert_eq!(fs::read(local.join("data")).unwrap(), b"unsaved");
+        assert_eq!(clone.read_branch(&main).unwrap(), Some(base));
+        assert!(clone.pending_switch().unwrap().is_none());
+        fs::write(local.join("data"), b"older").unwrap();
         let exact = pull(head.to_string());
         assert!(
             exact.status.success(),

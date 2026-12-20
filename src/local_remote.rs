@@ -332,7 +332,7 @@ impl LocalRemote {
         publish_complete_clone(repo, tip, &scratch, into, before_visible)?;
         receipt.ok_or_else(|| invalid("clone completed without a transfer receipt"))
     }
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub fn pull_fast_forward(
         &self,
         branch: &BranchName,
@@ -341,7 +341,7 @@ impl LocalRemote {
         self.pull_fast_forward_at(branch, destination, None)
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub fn pull_fast_forward_at(
         &self,
         branch: &BranchName,

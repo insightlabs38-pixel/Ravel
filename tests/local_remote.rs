@@ -1,4 +1,4 @@
-#![cfg(unix)]
+#![cfg(any(unix, windows))]
 use ravel::{
     format::Identity, local_remote::LocalRemote, repository::Repository, selector::Revision,
 };
@@ -20,7 +20,18 @@ fn filesystem_remote_push_clone_fetch_and_safe_pull() {
     let main = "main".parse().unwrap();
     let put = |bytes: &[u8]| {
         fs::write(source.join("file"), bytes).unwrap();
-        repo.stage_files(vec!["file".parse().unwrap()]).unwrap();
+        let mut staged = vec!["file".parse().unwrap()];
+        if bytes == b"first" {
+            fs::write(source.join("removed"), b"original tracked file").unwrap();
+            staged.push("removed".parse().unwrap());
+        } else {
+            fs::remove_file(source.join("removed")).unwrap();
+            repo.stage_removals(&main, vec!["removed".parse().unwrap()])
+                .unwrap();
+            fs::write(source.join("added"), b"new tracked file").unwrap();
+            staged.push("added".parse().unwrap());
+        }
+        repo.stage_files(staged).unwrap();
         repo.commit_staged(&main, who.clone(), bytes.to_vec())
             .unwrap()
     };
@@ -100,7 +111,22 @@ fn filesystem_remote_push_clone_fetch_and_safe_pull() {
     fs::write(client.join("file"), b"keep local edit").unwrap();
     assert!(remote.pull_fast_forward(&main, &fetched).is_err());
     assert_eq!(fs::read(client.join("file")).unwrap(), b"keep local edit");
+    assert_eq!(
+        fs::read(client.join("removed")).unwrap(),
+        b"original tracked file"
+    );
+    assert!(!client.join("added").exists());
+    assert!(fetched.pending_switch().unwrap().is_none());
     fs::write(client.join("file"), b"first").unwrap();
+    fs::write(client.join("added"), b"untracked obstruction").unwrap();
+    assert!(!pull(second.to_string()).status.success());
+    assert_eq!(
+        fs::read(client.join("added")).unwrap(),
+        b"untracked obstruction"
+    );
+    assert_eq!(fetched.read_branch(&main).unwrap(), Some(first));
+    fs::remove_file(client.join("added")).unwrap();
+    fs::write(client.join("unrelated"), b"keep untracked").unwrap();
     let applied = pull(second.to_string());
     assert!(
         applied.status.success(),
@@ -112,4 +138,17 @@ fn filesystem_remote_push_clone_fetch_and_safe_pull() {
         second.to_string()
     );
     assert_eq!(fs::read(client.join("file")).unwrap(), b"second");
+    assert_eq!(fs::read(client.join("added")).unwrap(), b"new tracked file");
+    assert_eq!(
+        fs::read(client.join("unrelated")).unwrap(),
+        b"keep untracked"
+    );
+    assert!(!client.join("removed").exists());
+    assert_eq!(fetched.read_branch(&main).unwrap(), Some(second));
+    assert_eq!(
+        fetched.inspect_revision(&Revision::Current).unwrap().id,
+        second
+    );
+    assert!(fetched.pending_switch().unwrap().is_none());
+    assert!(pull(second.to_string()).status.success());
 }
