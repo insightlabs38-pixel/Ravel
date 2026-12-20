@@ -76,6 +76,9 @@ pub(super) struct ProjectBisectCompositionArgs {
     /// Explore a bounded frontier instead of exhaustively trying every subset.
     #[arg(long)]
     adaptive: bool,
+    /// Seek additional disjoint witnesses after narrowing the first failure.
+    #[arg(long, requires = "adaptive")]
+    disjoint: bool,
     /// Reuse checked observations in this exact independent ledger.
     #[arg(long, requires = "adaptive")]
     resume: bool,
@@ -904,6 +907,7 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
             component,
             provider,
             adaptive,
+            disjoint,
             resume,
             budget,
             repeats,
@@ -921,7 +925,9 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
                 repeats: *repeats,
                 into,
             };
-            let report = if *resume {
+            let report = if *disjoint {
+                project.bisect_composition_disjoint(spec, *resume)?
+            } else if *resume {
                 project.resume_bisect_composition(spec)?
             } else if *adaptive {
                 project.bisect_composition_adaptive(spec)?

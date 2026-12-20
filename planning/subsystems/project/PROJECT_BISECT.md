@@ -224,3 +224,20 @@ independent experiment ledger. Neither is sufficient for protected
 publication or release approval. Host start failures, cached results,
 older ambiguous failures and incompatible providers do not establish an
 observed bad bound. Docker stays outside the Windows probe path.
+
+### Find a distinct failing composition
+
+`project bisect-composition --adaptive --disjoint` searches outside an
+observed failing witness after its local refinement. Even if the
+remaining components pass together, it can test smaller subsets;
+a passing superset does not establish that its subsets pass. This
+extends the subset/refinement idea of [Zeller and Hildebrandt](https://www.st.cs.uni-saarland.de/publications/files/zeller-tse-2002.pdf)
+with disjoint experiments over exact native Project pins. It is not
+an exhaustive search for overlapping causes. The separate provider
+ledger retains checked Runs on `--resume` and pins the search policy.
+
+In the [six-repository C control](../../research/project/DISJOINT_COMPOSITION_C_CONTROL.json),
+standard adaptive search found one failure pair in eight fresh Runs.
+Disjoint search found both pairs in 14 Runs, including one hidden in
+a passing complement. A resume kept all six earlier Runs and refused
+a different search policy. Published refs and their Runs were unchanged.

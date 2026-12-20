@@ -80,14 +80,14 @@ impl Project {
         &self,
         spec: CompositionExperiment<'_>,
     ) -> io::Result<CompositionReport> {
-        self.bisect_composition_with(spec, false, false)
+        self.bisect_composition_with(spec, false, false, false)
     }
 
     pub fn bisect_composition_adaptive(
         &self,
         spec: CompositionExperiment<'_>,
     ) -> io::Result<CompositionReport> {
-        self.bisect_composition_with(spec, true, false)
+        self.bisect_composition_with(spec, true, false, false)
     }
 
     /// Continue an independently pinned adaptive experiment without replaying
@@ -96,7 +96,17 @@ impl Project {
         &self,
         spec: CompositionExperiment<'_>,
     ) -> io::Result<CompositionReport> {
-        self.bisect_composition_with(spec, true, true)
+        self.bisect_composition_with(spec, true, true, false)
+    }
+
+    /// After refining one observed failing composition, seek distinct
+    /// failures among remaining pins without assuming monotonicity.
+    pub fn bisect_composition_disjoint(
+        &self,
+        spec: CompositionExperiment<'_>,
+        resume: bool,
+    ) -> io::Result<CompositionReport> {
+        self.bisect_composition_with(spec, true, resume, true)
     }
 
     fn bisect_composition_with(
@@ -104,6 +114,7 @@ impl Project {
         spec: CompositionExperiment<'_>,
         adaptive: bool,
         resume: bool,
+        disjoint: bool,
     ) -> io::Result<CompositionReport> {
         #[cfg(windows)]
         spec.provider.require_windows_host()?;
@@ -113,7 +124,13 @@ impl Project {
                 "composition needs a positive Run budget (at most 32 for exhaustive search) and one or two repeats",
             );
         }
-        let search = if adaptive { "adaptive" } else { "exhaustive" };
+        let search = if disjoint {
+            "adaptive_disjoint"
+        } else if adaptive {
+            "adaptive"
+        } else {
+            "exhaustive"
+        };
         let (good, bad) = self.snapshot_pair(spec.good, spec.bad)?;
         if good.project != self.info().id
             || bad.project != good.project
@@ -346,7 +363,13 @@ impl Project {
                     (mask != 0 && mask != all && sample_count(row) < usize::from(*n))
                         .then_some(mask)
                 });
-                let Some(mask) = pending.or_else(|| adaptive_candidate(&seen)) else {
+                let Some(mask) = pending.or_else(|| {
+                    if disjoint {
+                        disjoint_candidate(&seen, all)
+                    } else {
+                        adaptive_candidate(&seen)
+                    }
+                }) else {
                     break;
                 };
                 let next = plan_one(mask)?;
@@ -544,6 +567,36 @@ fn adaptive_candidate(seen: &BTreeMap<u64, &str>) -> Option<u64> {
         .filter(|(_, state)| **state == "fail")
         .map(|(&mask, _)| mask)
         .min_by_key(|mask| (mask.count_ones(), *mask))?;
+    refine_candidate(seen, witness)
+}
+
+fn disjoint_candidate(seen: &BTreeMap<u64, &str>, mut eligible: u64) -> Option<u64> {
+    while eligible != 0 {
+        let known_failure = seen
+            .iter()
+            .filter(|&(&mask, state)| *state == "fail" && mask & eligible == mask)
+            .map(|(&mask, _)| mask)
+            .min_by_key(|mask| (mask.count_ones(), *mask));
+        if let Some(witness) = known_failure {
+            if let Some(next) = refine_candidate(seen, witness) {
+                return Some(next);
+            }
+            // This objective is disjointness, not proof the closed witness
+            // is globally minimal or unique.
+            eligible &= !witness;
+        } else {
+            if !seen.contains_key(&eligible) {
+                return Some(eligible);
+            }
+            // A passing or inconclusive complement is not evidence for
+            // any smaller composition in a non-monotone system.
+            return refine_candidate(seen, eligible);
+        }
+    }
+    None
+}
+
+fn refine_candidate(seen: &BTreeMap<u64, &str>, witness: u64) -> Option<u64> {
     let bits: Vec<u64> = (0..64)
         .map(|n| 1u64 << n)
         .filter(|bit| bit & witness != 0)
@@ -612,6 +665,38 @@ fn classify_sparse(seen: &BTreeMap<u64, &str>, width: usize) -> (bool, bool, boo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn disjoint_search_finds_a_second_witness_contained_in_a_passing_complement() {
+        let state = |mask: u64| {
+            if (mask & 3 == 3 && mask & 4 == 0) || mask & 40 == 40 {
+                "fail"
+            } else {
+                "pass"
+            }
+        };
+        let run = |disjoint: bool| {
+            let mut seen = BTreeMap::from([(0, "pass"), (63, "fail")]);
+            for _ in 0..32 {
+                let next = if disjoint {
+                    disjoint_candidate(&seen, 63)
+                } else {
+                    adaptive_candidate(&seen)
+                };
+                let Some(mask) = next else { break };
+                assert!(seen.insert(mask, state(mask)).is_none());
+            }
+            seen
+        };
+        let baseline = run(false);
+        let tested = run(true);
+        assert_eq!(classify_sparse(&baseline, 6).3, [40]);
+        let (complete, non_monotone, unstable, witnesses) = classify_sparse(&tested, 6);
+        assert!(!complete && non_monotone && !unstable);
+        assert_eq!(witnesses, [3, 40]);
+        assert_eq!(tested[&(63 & !40)], "pass");
+        assert!(tested.len() < 32);
+    }
 
     fn classify_lattice(states: &[&'static str]) -> (bool, bool, bool, Vec<u64>) {
         let known = states

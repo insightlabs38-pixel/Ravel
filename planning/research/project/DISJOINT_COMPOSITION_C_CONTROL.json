@@ -1,0 +1,33 @@
+{
+  "baseline_fresh_runs": 8,
+  "baseline_minima": [
+    [
+      "d",
+      "f"
+    ]
+  ],
+  "different_search_resume_refused": true,
+  "disjoint_fresh_runs": 14,
+  "disjoint_minima": [
+    [
+      "a",
+      "b"
+    ],
+    [
+      "d",
+      "f"
+    ]
+  ],
+  "first_budget_runs_preserved": 6,
+  "fixture_component_to_role": {
+    "a": "e",
+    "b": "b",
+    "c": "d",
+    "d": "f",
+    "e": "c",
+    "f": "a"
+  },
+  "fully_observed": false,
+  "observed_nonmonotonicity": true,
+  "published_runs_untouched": true
+}
