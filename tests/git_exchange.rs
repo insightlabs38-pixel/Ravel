@@ -1727,3 +1727,97 @@ fn linked_git_import_pins_one_attached_branch_from_the_approved_common_repositor
         b"dirty working file"
     );
 }
+
+#[test]
+fn shallow_inputs_show_exact_full_history_only_with_an_approved_complete_donor() {
+    if !external_git() {
+        eprintln!("Git executable unavailable: shallow reconstruction was not exercised.");
+        return;
+    }
+    for format in ["sha1", "sha256"] {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        let donor = source_with_algorithm(home, "donor", format);
+        for round in 1..=5 {
+            fs::write(donor.join("history"), format!("retained round {round}\n")).unwrap();
+            git(&donor, &["add", "history"]);
+            git(&donor, &["commit", "-m", "independent prior revision"]);
+        }
+        let expected = git(&donor, &["rev-parse", "HEAD"]);
+        let shallow = home.join("shallow");
+        git(
+            home,
+            &[
+                "clone",
+                "--quiet",
+                "--no-local",
+                "--depth",
+                "2",
+                donor.to_str().unwrap(),
+                shallow.to_str().unwrap(),
+            ],
+        );
+        assert_eq!(
+            git(&shallow, &["rev-parse", "--is-shallow-repository"]),
+            "true"
+        );
+        assert_eq!(git(&shallow, &["rev-list", "--count", "HEAD"]), "2");
+        fs::write(donor.join("later"), b"not in the shallow branch pin").unwrap();
+        git(&donor, &["add", "later"]);
+        git(&donor, &["commit", "-m", "donor advanced independently"]);
+        assert_ne!(git(&donor, &["rev-parse", "HEAD"]), expected);
+        let refused = home.join("refused");
+        let wrong = source_with_algorithm(home, "wrong", format);
+        for extra in [vec![], vec!["--complete-donor", wrong.to_str().unwrap()]] {
+            let result = Command::new(env!("CARGO_BIN_EXE_ravel"))
+                .args(["git", "import"])
+                .arg(&shallow)
+                .arg("--into")
+                .arg(&refused)
+                .args(extra)
+                .output()
+                .unwrap();
+            assert!(!result.status.success());
+            assert!(!refused.exists());
+        }
+        let native = home.join("native");
+        let report = cli(
+            home,
+            &[
+                "git",
+                "import",
+                shallow.to_str().unwrap(),
+                "--complete-donor",
+                donor.to_str().unwrap(),
+                "--into",
+                native.to_str().unwrap(),
+            ],
+        );
+        assert_eq!(report["import"]["branches"], 1);
+        assert_eq!(report["import"]["head"], "main");
+        assert_eq!(
+            cli(&native, &["verify", "--deep"])["verification"]["objects"]["commits"],
+            6
+        );
+        let returned = home.join("returned");
+        cli(
+            &native,
+            &[
+                "git",
+                "export",
+                "--into",
+                returned.to_str().unwrap(),
+                "--algorithm",
+                format,
+            ],
+        );
+        assert_eq!(git(&returned, &["rev-parse", "HEAD"]), expected);
+        assert_eq!(git(&returned, &["rev-list", "--count", "HEAD"]), "6");
+        assert_eq!(
+            git(&returned, &["rev-parse", "--is-shallow-repository"]),
+            "false"
+        );
+        assert_eq!(git(&shallow, &["rev-parse", "HEAD"]), expected);
+        assert_eq!(git(&shallow, &["rev-list", "--count", "HEAD"]), "2");
+    }
+}

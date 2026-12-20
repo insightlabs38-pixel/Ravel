@@ -277,7 +277,9 @@ pub fn import_with_large_blob_budget(
 }
 
 mod linked;
+mod shallow;
 pub use linked::import_linked_worktree;
+pub use shallow::import_shallow_from_donor;
 
 fn select_refs(
     mut refs: SourceRefs,
@@ -337,10 +339,28 @@ struct ImportSettings {
 }
 
 fn import_preopened(
-    mut source: gix::Repository,
+    source: gix::Repository,
     into: &Path,
     selected: Option<&BranchName>,
     settings: ImportSettings,
+    verify_context: impl FnOnce() -> io::Result<()>,
+    before_ready: impl FnOnce(),
+) -> io::Result<(GitImport, SourceRefs)> {
+    import_resolved(
+        source,
+        into,
+        settings,
+        |source| read_selected_source_refs(source, selected),
+        verify_context,
+        before_ready,
+    )
+}
+
+fn import_resolved(
+    mut source: gix::Repository,
+    into: &Path,
+    settings: ImportSettings,
+    read_selection: impl Fn(&gix::Repository) -> io::Result<(SourceRefs, usize)>,
     verify_context: impl FnOnce() -> io::Result<()>,
     before_ready: impl FnOnce(),
 ) -> io::Result<(GitImport, SourceRefs)> {
@@ -350,7 +370,7 @@ fn import_preopened(
         precreated,
     } = settings;
     source.object_cache_size(8 << 20);
-    let (refs, excluded) = read_selected_source_refs(&source, selected)?;
+    let (refs, excluded) = read_selection(&source)?;
     // Git translation may leave isolated verified objects on failure, but
     // the destination itself never becomes ready before its exact ref set.
     if !precreated {
@@ -388,7 +408,7 @@ fn import_preopened(
             preserved_signed_commits = reader.preserved_signed_commits;
             Ok(reader.map)
         })?;
-        if read_selected_source_refs(&source, selected)?.0 != refs {
+        if read_selection(&source)?.0 != refs {
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
                 "Git refs changed during import; no refs were installed",
@@ -536,6 +556,10 @@ fn check_limited(
 }
 
 fn open_local(path: &Path) -> io::Result<gix::Repository> {
+    open_local_for(path, false)
+}
+
+fn open_local_for(path: &Path, shallow_refs: bool) -> io::Result<gix::Repository> {
     if !fs::symlink_metadata(path)?.is_dir() {
         return Err(invalid("Git source must be an ordinary local directory"));
     }
@@ -550,7 +574,6 @@ fn open_local(path: &Path) -> io::Result<gix::Repository> {
     for name in [
         EXPORT_INCOMPLETE,
         "commondir",
-        "shallow",
         "objects/info/alternates",
         "objects/info/http-alternates",
         "info/grafts",
@@ -565,6 +588,17 @@ fn open_local(path: &Path) -> io::Result<gix::Repository> {
             Err(e) if e.kind() == io::ErrorKind::NotFound => (),
             Err(e) => return Err(e),
         }
+    }
+    match fs::symlink_metadata(gitdir.join("shallow")) {
+        Ok(meta) if shallow_refs && meta.is_file() => (),
+        Ok(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "Git source uses unsupported shallow layout",
+            ));
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound && !shallow_refs => (),
+        Err(error) => return Err(error),
     }
     for name in ["HEAD", "config", "packed-refs"] {
         match fs::symlink_metadata(gitdir.join(name)) {
@@ -594,7 +628,7 @@ fn open_local(path: &Path) -> io::Result<gix::Repository> {
             "mixed-format Git repositories are unsupported",
         ));
     }
-    if repo.is_shallow()
+    if (!shallow_refs && repo.is_shallow())
         || repo
             .config_snapshot()
             .string("extensions.partialClone")

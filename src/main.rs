@@ -379,6 +379,9 @@ enum GitCommand {
         /// Explicit common Git repository for an attached linked worktree.
         #[arg(long)]
         linked_common: Option<PathBuf>,
+        /// Complete offline Git object store for reconstructing a shallow branch.
+        #[arg(long, conflicts_with = "linked_common")]
+        complete_donor: Option<PathBuf>,
         /// Stream oversized Blobs through trusted local Git, up to this total byte budget.
         #[arg(long)]
         large_blob_budget: Option<u64>,
@@ -1539,12 +1542,23 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
             checkout,
             preserve_signed,
             linked_common,
+            complete_donor,
             large_blob_budget,
         } => {
             let report = if let Some(common) = linked_common {
                 git_exchange::import_linked_worktree(
                     source,
                     common,
+                    into,
+                    branch.as_ref(),
+                    *checkout,
+                    *preserve_signed,
+                    *large_blob_budget,
+                )?
+            } else if let Some(donor) = complete_donor {
+                git_exchange::import_shallow_from_donor(
+                    source,
+                    donor,
                     into,
                     branch.as_ref(),
                     *checkout,

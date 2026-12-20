@@ -332,3 +332,20 @@ bytes of real executable assets without running them. With the source
 offline, reverse export matched the exact Git refs, object IDs, and
 independently checked payload bytes. [Receipt](../../research/exchange/GIT_LARGE_BLOB_HOLDOUT.json)
 and [reproducer](../../../scripts/git-large-blob-holdout.sh).
+
+### Complete a shallow branch offline
+
+`ravel git import SHALLOW --complete-donor COMPLETE --into NEW_REPOSITORY`
+uses the shallow repository's attached branch (or its explicit `--branch`)
+as the authority for the exact Commit ID. Every Git object comes from the
+explicitly selected complete donor of the same object format. Donor branch
+names and later tips are not substituted. Missing parents refuse; every
+byte of the full reachable Git history is checked by the normal exact
+translator. No implicit fetch occurs, the shallow source is not changed,
+and neither partial clones nor alternate object stores are enabled.
+
+The real ripgrep clone exposed three shallow Commits. Using its complete
+offline donor reconstructed 290, and independent Git accepted the exact
+original tip and checked the exported object graph after both inputs
+were moved away. [Receipt](../../research/exchange/GIT_SHALLOW_HOLDOUT.json)
+and [reproducer](../../../scripts/shallow-git-donor-holdout.sh).

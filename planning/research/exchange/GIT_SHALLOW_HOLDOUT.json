@@ -1,0 +1,1 @@
+{"both_originals_offline": true, "git": "4ee6dbe422f05025a26388a8a863ba4b99e43bb7", "import": {"algorithm": "sha1", "branches": 1, "head": "main", "ignored_refs": 2, "mapped_objects": 1428, "tags": 0, "worktree_materialized": false}, "independent_exact_ref_and_fsck": true, "initial_shallow_commits": 3, "recovered_commits": 290}
