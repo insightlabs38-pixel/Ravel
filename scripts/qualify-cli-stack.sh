@@ -8,6 +8,7 @@ ulimit -s 1024
 "$binary" --version >/dev/null
 "$binary" completion bash >/dev/null
 "$binary" pack verify --help >/dev/null
+"$binary" pool release-unseen-pack --help >/dev/null
 "$binary" change split --help >/dev/null
 "$binary" change hunks --help >/dev/null
 "$binary" patch create --help >/dev/null

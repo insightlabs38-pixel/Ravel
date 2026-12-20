@@ -6,6 +6,75 @@ use std::{
     path::{Path, PathBuf},
 };
 
+// Keep the maintenance argument builders out of the large derived
+// root command frame. Debug grammar construction has a 1 MiB stack gate.
+#[cfg(unix)]
+#[derive(clap::Args)]
+pub(super) struct CompactLooseArgs {
+    path: PathBuf,
+    #[arg(long)]
+    expect_pool: uuid::Uuid,
+    #[arg(long)]
+    expect_root_set: ravel::object::ObjectId,
+    #[arg(long)]
+    expect_pack: ravel::object::ObjectId,
+    #[arg(long, required = true)]
+    blob: Vec<ravel::object::ObjectId>,
+    /// Remove only the duplicate loose names; the checked pack is retained.
+    #[arg(long)]
+    apply: bool,
+}
+
+#[cfg(unix)]
+#[derive(clap::Args)]
+pub(super) struct QuarantinePackArgs {
+    path: PathBuf,
+    #[arg(long)]
+    expect_pool: uuid::Uuid,
+    #[arg(long)]
+    expect_root_set: ravel::object::ObjectId,
+    #[arg(long)]
+    pack: ravel::object::ObjectId,
+    /// Apply only this exact plan. The quarantined pack is never deleted.
+    #[arg(long)]
+    expect_plan: Option<ravel::object::ObjectId>,
+}
+
+#[cfg(unix)]
+#[derive(clap::Args)]
+pub(super) struct ReleaseQuarantineArgs {
+    path: PathBuf,
+    #[arg(long)]
+    expect_pool: uuid::Uuid,
+    #[arg(long)]
+    expect_root_set: ravel::object::ObjectId,
+    #[arg(long)]
+    pack: ravel::object::ObjectId,
+    /// Release only this exact archived copy; omit to preview.
+    #[arg(long)]
+    expect_plan: Option<ravel::object::ObjectId>,
+}
+
+#[cfg(unix)]
+#[derive(clap::Args)]
+pub(super) struct ReleaseUnseenPackArgs {
+    path: PathBuf,
+    #[arg(long)]
+    expect_pool: uuid::Uuid,
+    #[arg(long)]
+    expect_root_set: ravel::object::ObjectId,
+    #[arg(long)]
+    pack: ravel::object::ObjectId,
+    #[arg(long)]
+    backup: PathBuf,
+    /// Explicit backup-compatible subset that should stay in the live pool.
+    #[arg(long)]
+    survivor_pack: Option<PathBuf>,
+    /// Authorize this exact release; omit to preview without changing storage.
+    #[arg(long)]
+    expect_plan: Option<ravel::object::ObjectId>,
+}
+
 #[derive(Subcommand)]
 pub(super) enum PoolCommand {
     /// Create an independent shared pool with a durable enrollment ledger.
@@ -35,67 +104,16 @@ pub(super) enum PoolCommand {
     },
     /// Preview or retire exact redundant loose Blobs from a guarded pool (Unix).
     #[cfg(unix)]
-    CompactLoose {
-        path: PathBuf,
-        #[arg(long)]
-        expect_pool: uuid::Uuid,
-        #[arg(long)]
-        expect_root_set: ravel::object::ObjectId,
-        #[arg(long)]
-        expect_pack: ravel::object::ObjectId,
-        #[arg(long, required = true)]
-        blob: Vec<ravel::object::ObjectId>,
-        /// Remove only the duplicate loose names; the checked pack is retained.
-        #[arg(long)]
-        apply: bool,
-    },
+    CompactLoose(CompactLooseArgs),
     /// Preview or quarantine one completely superseded guarded pack (Unix).
     #[cfg(unix)]
-    QuarantinePack {
-        path: PathBuf,
-        #[arg(long)]
-        expect_pool: uuid::Uuid,
-        #[arg(long)]
-        expect_root_set: ravel::object::ObjectId,
-        #[arg(long)]
-        pack: ravel::object::ObjectId,
-        /// Apply only this exact plan. The quarantined pack is never deleted.
-        #[arg(long)]
-        expect_plan: Option<ravel::object::ObjectId>,
-    },
+    QuarantinePack(QuarantinePackArgs),
     /// Preview or release a guarded quarantine only after proving all archived data survives (Unix).
     #[cfg(unix)]
-    ReleaseQuarantine {
-        path: PathBuf,
-        #[arg(long)]
-        expect_pool: uuid::Uuid,
-        #[arg(long)]
-        expect_root_set: ravel::object::ObjectId,
-        #[arg(long)]
-        pack: ravel::object::ObjectId,
-        /// Release only this exact archived copy; omit to preview.
-        #[arg(long)]
-        expect_plan: Option<ravel::object::ObjectId>,
-    },
+    ReleaseQuarantine(ReleaseQuarantineArgs),
     /// Retire a guarded pack against an independent backup and optional survivor subset (Unix).
     #[cfg(unix)]
-    ReleaseUnseenPack {
-        path: PathBuf,
-        #[arg(long)]
-        expect_pool: uuid::Uuid,
-        #[arg(long)]
-        expect_root_set: ravel::object::ObjectId,
-        #[arg(long)]
-        pack: ravel::object::ObjectId,
-        #[arg(long)]
-        backup: PathBuf,
-        /// Explicit backup-compatible subset that should stay in the live pool.
-        #[arg(long)]
-        survivor_pack: Option<PathBuf>,
-        /// Authorize this exact release; omit to preview without changing storage.
-        #[arg(long)]
-        expect_plan: Option<ravel::object::ObjectId>,
-    },
+    ReleaseUnseenPack(ReleaseUnseenPackArgs),
     /// Reversibly quarantine exact loose Blobs absent from every guarded root (Unix).
     #[cfg(unix)]
     QuarantineLoose {
@@ -244,13 +262,13 @@ pub(super) enum PoolCommand {
 }
 pub(super) fn run(cli: &crate::Cli, command: &PoolCommand) -> io::Result<()> {
     #[cfg(unix)]
-    if let PoolCommand::QuarantinePack {
+    if let PoolCommand::QuarantinePack(QuarantinePackArgs {
         path,
         expect_pool,
         expect_root_set,
         pack,
         expect_plan,
-    } = command
+    }) = command
     {
         let receipt = SharedPool::quarantine_guarded_pack(
             path,
@@ -382,7 +400,7 @@ pub(super) fn run(cli: &crate::Cli, command: &PoolCommand) -> io::Result<()> {
     }
 
     #[cfg(unix)]
-    if let PoolCommand::ReleaseUnseenPack {
+    if let PoolCommand::ReleaseUnseenPack(ReleaseUnseenPackArgs {
         path,
         expect_pool,
         expect_root_set,
@@ -390,7 +408,7 @@ pub(super) fn run(cli: &crate::Cli, command: &PoolCommand) -> io::Result<()> {
         backup,
         survivor_pack,
         expect_plan,
-    } = command
+    }) = command
     {
         let receipt = SharedPool::release_unseen_pack_with_survivors(
             path,
@@ -425,13 +443,13 @@ pub(super) fn run(cli: &crate::Cli, command: &PoolCommand) -> io::Result<()> {
     }
 
     #[cfg(unix)]
-    if let PoolCommand::ReleaseQuarantine {
+    if let PoolCommand::ReleaseQuarantine(ReleaseQuarantineArgs {
         path,
         expect_pool,
         expect_root_set,
         pack,
         expect_plan,
-    } = command
+    }) = command
     {
         let receipt = SharedPool::release_guarded_quarantine(
             path,
@@ -465,14 +483,14 @@ pub(super) fn run(cli: &crate::Cli, command: &PoolCommand) -> io::Result<()> {
     }
 
     #[cfg(unix)]
-    if let PoolCommand::CompactLoose {
+    if let PoolCommand::CompactLoose(CompactLooseArgs {
         path,
         expect_pool,
         expect_root_set,
         expect_pack,
         blob,
         apply,
-    } = command
+    }) = command
     {
         let receipt = SharedPool::compact_guarded_loose_blobs(
             path,
@@ -885,10 +903,10 @@ pub(super) fn run(cli: &crate::Cli, command: &PoolCommand) -> io::Result<()> {
         }
         PoolCommand::Status { path } => SharedPool::open(path)?,
         #[cfg(unix)]
-        PoolCommand::CompactLoose { .. }
-        | PoolCommand::QuarantinePack { .. }
-        | PoolCommand::ReleaseQuarantine { .. }
-        | PoolCommand::ReleaseUnseenPack { .. }
+        PoolCommand::CompactLoose(..)
+        | PoolCommand::QuarantinePack(..)
+        | PoolCommand::ReleaseQuarantine(..)
+        | PoolCommand::ReleaseUnseenPack(..)
         | PoolCommand::QuarantineLoose { .. }
         | PoolCommand::RestoreLooseQuarantine { .. }
         | PoolCommand::ExportLooseQuarantine { .. }
