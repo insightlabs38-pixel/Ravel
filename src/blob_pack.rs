@@ -71,11 +71,14 @@ impl BlobPack {
         if records > MAX_ROWS {
             return invalid("too many Blob pack records");
         }
+        if payload > MAX_BYTES {
+            return invalid("decoded Blob pack payload exceeds 16 GiB");
+        }
         let records = records as u64;
         let metadata = PREFIX + records * encoding.header_bytes();
         let data = metadata
             .checked_add(payload)
-            .filter(|n| *n <= MAX_BYTES)
+            .filter(|n| encoding == PackEncoding::Compact || *n <= MAX_BYTES)
             .ok_or_else(|| {
                 io::Error::new(io::ErrorKind::InvalidData, "Blob pack exceeds data bound")
             })?;
@@ -115,8 +118,31 @@ impl BlobPack {
 
     pub fn write_encoded(
         pool: &LoosePool,
-        mut ids: Vec<ObjectId>,
+        ids: Vec<ObjectId>,
         destination: &Path,
+        encoding: PackEncoding,
+    ) -> io::Result<()> {
+        let directory = destination
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let mut temp = NamedTempFile::new_in(directory)?;
+        Self::write_encoded_stage(pool, ids, temp.as_file_mut(), encoding)?;
+        temp.as_file().sync_all()?;
+        Self::open(temp.path())?.verify_all()?;
+        temp.persist_noclobber(destination)
+            .map_err(|err| err.error)?;
+        #[cfg(unix)]
+        File::open(directory)?.sync_all()?;
+        Ok(())
+    }
+
+    /// Emit a generation into an exclusively owned empty stage. The catalog
+    /// caller still verifies the resolved layout and exact physical file.
+    pub(crate) fn write_encoded_stage(
+        pool: &LoosePool,
+        mut ids: Vec<ObjectId>,
+        file: &mut File,
         encoding: PackEncoding,
     ) -> io::Result<()> {
         if ids.len() > MAX_ROWS {
@@ -124,13 +150,8 @@ impl BlobPack {
         }
         ids.sort_unstable();
         ids.dedup();
-        let directory = destination
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        let mut temp = NamedTempFile::new_in(directory)?;
         {
-            let mut writer = BufWriter::new(temp.as_file_mut());
+            let mut writer = BufWriter::new(file);
             writer.write_all(encoding.magic())?;
             writer.write_all(&(ids.len() as u32).to_le_bytes())?;
             let mut next = PREFIX;
@@ -175,12 +196,6 @@ impl BlobPack {
             write_index(&mut writer, entries, next, encoding)?;
             writer.flush()?;
         }
-        temp.as_file().sync_all()?;
-        Self::open(temp.path())?.verify_all()?;
-        temp.persist_noclobber(destination)
-            .map_err(|err| err.error)?;
-        #[cfg(unix)]
-        File::open(directory)?.sync_all()?;
         Ok(())
     }
 

@@ -309,3 +309,19 @@ retains its independent source and mixed receipts alongside the final data.
 For warm Unix live reads, bounded positional access can verify a
 different record while the regular reader is busy with the same pack.
 [Same-pack contention, exact checks, and controls](../../research/storage/PACK_SAME_FILE_CONTENTION.md).
+
+### Larger guarded relayouts
+
+`pack repack --source-budget BYTES --payload-budget BYTES` independently
+limits physical source-pack verification and decoded replacement bytes.
+Use the budgets on both the dry run and the guarded execution; the plan
+ID itself grants no byte budget. Defaults stay at 512 MiB and 128 MiB,
+and the pack format bounds are unchanged.
+
+The native builder writes directly to one leased staging file instead of
+writing and recopying the complete replacement. The catalog verifies the
+full physical file and every decoded Blob before switching routes. A cut
+before registration leaves one recognized unpublished file, which staging
+cleanup can remove without touching the old routes. The 140 MiB repack
+matched the ordinary pack builder byte-for-byte and kept both original
+packs exact. No live reclamation is enabled.

@@ -329,3 +329,133 @@ fn cli_repack_retains_old_packs_and_is_noop_when_repeated() {
     assert_eq!(repeat["repacking"]["records"], 0);
     assert_eq!(repeat["repacking"]["newly_registered_bytes"], 0);
 }
+
+#[test]
+#[ignore = "writes and reads hundreds of MiB of disposable pack data"]
+fn wide_repack_streams_one_stage_and_preserves_exact_prior_pack_bytes() {
+    use std::io::Read;
+    let t = tempfile::tempdir().unwrap();
+    let repo = Repository::initialize(t.path()).unwrap();
+    let pool = repo.pool();
+    let pool_path = t.path().join(".ravel/pool");
+    let packs = pool_path.join("packs");
+    let payload = 70u64 << 20;
+    let mut ids = Vec::new();
+    let mut sources = Vec::new();
+    for marker in [b'a', b'z'] {
+        let id = pool
+            .put_blob(io::repeat(marker).take(payload), payload)
+            .unwrap();
+        let path = t.path().join("incoming.pack");
+        BlobPack::write(pool, vec![id], &path).unwrap();
+        let attached = pool.attach_blob_pack(&path).unwrap();
+        let physical = packs.join(format!("{}.pack", attached.pack));
+        assert_eq!(pack_digest(&physical), attached.pack);
+        ids.push(id);
+        sources.push(attached.pack);
+        // Remove only our disposable imported payload and donor copy, so the
+        // actual replacement must read both content bodies through the catalog.
+        fs::remove_file(path).unwrap();
+        fs::remove_file(loose(&pool_path, id)).unwrap();
+    }
+    let call = |extra: &[&str]| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_ravel"))
+            .args(["--json", "--at"])
+            .arg(t.path())
+            .args([
+                "pack",
+                "repack",
+                "--from",
+                &sources[0],
+                "--from",
+                &sources[1],
+            ])
+            .args(extra)
+            .output()
+            .unwrap()
+    };
+    let source = sources
+        .iter()
+        .map(|name| {
+            fs::metadata(packs.join(format!("{name}.pack")))
+                .unwrap()
+                .len()
+        })
+        .sum::<u64>();
+    let source_exact = source.to_string();
+    let source_short = (source - 1).to_string();
+    let exact = (2 * payload).to_string();
+    let short = (2 * payload - 1).to_string();
+    for (options, message) in [
+        (vec!["--dry-run"], "payload budget"),
+        (
+            vec!["--source-budget", &source_short, "--payload-budget", &exact],
+            "scan budget",
+        ),
+        (
+            vec!["--source-budget", &source_exact, "--payload-budget", &short],
+            "payload budget",
+        ),
+    ] {
+        let denied = call(&options);
+        assert!(!denied.status.success());
+        assert!(String::from_utf8_lossy(&denied.stderr).contains(message));
+    }
+    let preview = call(&[
+        "--dry-run",
+        "--source-budget",
+        &source_exact,
+        "--payload-budget",
+        &exact,
+    ]);
+    assert!(
+        preview.status.success(),
+        "{}",
+        String::from_utf8_lossy(&preview.stderr)
+    );
+    let preview: serde_json::Value = serde_json::from_slice(&preview.stdout).unwrap();
+    assert_eq!(preview["preview"]["payload_bytes"], 2 * payload);
+    assert_eq!(preview["preview"]["source_file_bytes"], source);
+    let plan = preview["preview"]["plan_id"].as_str().unwrap();
+    let applied = call(&[
+        "--expect-plan",
+        plan,
+        "--source-budget",
+        &source_exact,
+        "--payload-budget",
+        &exact,
+    ]);
+    assert!(
+        applied.status.success(),
+        "{}",
+        String::from_utf8_lossy(&applied.stderr)
+    );
+    let applied: serde_json::Value = serde_json::from_slice(&applied.stdout).unwrap();
+    assert_eq!(applied["repacking"]["payload_bytes"], 2 * payload);
+    assert_eq!(applied["repacking"]["records"], 2);
+    let new = applied["repacking"]["target"].as_str().unwrap();
+    let target = packs.join(format!("{new}.pack"));
+    assert_eq!(pack_digest(&target), new);
+    assert_eq!(
+        fs::metadata(&target).unwrap().len(),
+        preview["preview"]["replacement_file_upper_bound_bytes"]
+            .as_u64()
+            .unwrap()
+    );
+    let reopened = Repository::open(t.path()).unwrap();
+    for id in &ids {
+        reopened.pool().copy_blob(*id, io::sink()).unwrap();
+    }
+    for name in &sources {
+        assert_eq!(pack_digest(&packs.join(format!("{name}.pack"))), *name);
+    }
+    let reference = t.path().join("stock-builder.pack");
+    BlobPack::write(reopened.pool(), ids, &reference).unwrap();
+    assert_eq!(pack_digest(&reference), new);
+}
+
+fn pack_digest(path: &Path) -> String {
+    let mut hash = blake3::Hasher::new();
+    io::copy(&mut fs::File::open(path).unwrap(), &mut hash).unwrap();
+    hash.finalize().to_hex().to_string()
+}

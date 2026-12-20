@@ -1,6 +1,7 @@
 mod metadata_pack;
 pub use crate::pack_catalog::{
-    Attachment as PackAttachment, PackRelayout, PackRelayoutPreview, StagedPacks,
+    Attachment as PackAttachment, PackRelayout, PackRelayoutLimits, PackRelayoutPreview,
+    StagedPacks,
 };
 use crate::{
     format::{Kind, MetadataObject, payload_id},
@@ -262,7 +263,18 @@ impl LoosePool {
         encoding: crate::blob_pack::PackEncoding,
         expected: Option<ObjectId>,
     ) -> io::Result<PackRelayout> {
-        let receipt = pack_catalog::relocate(self, self.root(), sources, encoding, expected)?;
+        self.repack_blobs_with_limits(sources, encoding, expected, PackRelayoutLimits::default())
+    }
+
+    pub fn repack_blobs_with_limits(
+        &self,
+        sources: &[ObjectId],
+        encoding: crate::blob_pack::PackEncoding,
+        expected: Option<ObjectId>,
+        limits: PackRelayoutLimits,
+    ) -> io::Result<PackRelayout> {
+        let receipt =
+            pack_catalog::relocate(self, self.root(), sources, encoding, expected, limits)?;
         self.catalog.reopen_locator()?;
         Ok(receipt)
     }
@@ -274,7 +286,16 @@ impl LoosePool {
         sources: &[ObjectId],
         encoding: crate::blob_pack::PackEncoding,
     ) -> io::Result<PackRelayoutPreview> {
-        pack_catalog::preview_repack(self.root(), sources, encoding)
+        self.preview_repack_blobs_with_limits(sources, encoding, PackRelayoutLimits::default())
+    }
+
+    pub fn preview_repack_blobs_with_limits(
+        &self,
+        sources: &[ObjectId],
+        encoding: crate::blob_pack::PackEncoding,
+        limits: PackRelayoutLimits,
+    ) -> io::Result<PackRelayoutPreview> {
+        pack_catalog::preview_repack(self.root(), sources, encoding, limits)
     }
 
     fn with_pack<T>(

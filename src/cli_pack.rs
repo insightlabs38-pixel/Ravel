@@ -51,6 +51,12 @@ pub(super) enum PackCommand {
         /// Match the exact plan ID returned by a previous dry-run.
         #[arg(long, conflicts_with = "dry_run")]
         expect_plan: Option<ObjectId>,
+        /// Maximum physical bytes to scan across source packs. Defaults to 512 MiB.
+        #[arg(long)]
+        source_budget: Option<u64>,
+        /// Maximum decoded bytes in the replacement pack. Defaults to 128 MiB.
+        #[arg(long)]
+        payload_budget: Option<u64>,
     },
     /// Verify the index and every payload; optionally reconstruct a damaged footer in memory.
     Verify {
@@ -136,6 +142,8 @@ pub(super) fn run(cli: &crate::Cli, command: &PackCommand) -> io::Result<()> {
             compact,
             dry_run,
             expect_plan,
+            source_budget,
+            payload_budget,
         } => {
             let repo = crate::repository_at(cli)?;
             let encoding = if *compact {
@@ -143,13 +151,25 @@ pub(super) fn run(cli: &crate::Cli, command: &PackCommand) -> io::Result<()> {
             } else {
                 PackEncoding::Raw
             };
+            let mut limits = ravel::pool::PackRelayoutLimits::default();
+            if let Some(bytes) = *source_budget {
+                limits.source_bytes = bytes;
+            }
+            if let Some(bytes) = *payload_budget {
+                limits.payload_bytes = bytes;
+            }
             if *dry_run {
-                let preview = repo.pool().preview_repack_blobs(sources, encoding)?;
+                let preview = repo
+                    .pool()
+                    .preview_repack_blobs_with_limits(sources, encoding, limits)?;
                 json!({"schema":1,"action":"repack_preview","preview":preview,"original_copies_retained":true})
             } else {
-                let result = repo
-                    .pool()
-                    .repack_blobs_at(sources, encoding, *expect_plan)?;
+                let result = repo.pool().repack_blobs_with_limits(
+                    sources,
+                    encoding,
+                    *expect_plan,
+                    limits,
+                )?;
                 json!({"schema":1,"action":"repack","repacking":result,"original_copies_retained":true})
             }
         }

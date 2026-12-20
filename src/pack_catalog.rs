@@ -16,7 +16,7 @@ use std::{
 
 mod relayout;
 mod staging;
-pub use relayout::{PackRelayout, PackRelayoutPreview};
+pub use relayout::{PackRelayout, PackRelayoutLimits, PackRelayoutPreview};
 pub(crate) use relayout::{preview as preview_repack, relocate};
 pub use staging::StagedPacks;
 pub(crate) use staging::inspect as inspect_staging;
@@ -96,6 +96,20 @@ pub(crate) fn install(root: &Path, source: &Path) -> io::Result<Attachment> {
     let root = writable_directory(root)?;
     let (_staging_lease, mut stage) = staging::writer(&root)?;
     let identity = hash_physical(&mut input, expected, &mut stage)?;
+    publish_stage(&root, stage, expected, identity)
+}
+
+/// Construct exactly one replacement stage on the pack shelf. Attached
+/// external files still take the copy-and-verify path above.
+fn install_generated(
+    root: &Path,
+    build: impl FnOnce(&mut fs::File) -> io::Result<()>,
+) -> io::Result<Attachment> {
+    let root = writable_directory(root)?;
+    let (_lease, mut stage) = staging::writer(&root)?;
+    build(stage.as_file_mut())?;
+    let expected = physical_size(stage.as_file())?;
+    let identity = hash_physical(&mut stage.reopen()?, expected, &mut io::sink())?;
     publish_stage(&root, stage, expected, identity)
 }
 

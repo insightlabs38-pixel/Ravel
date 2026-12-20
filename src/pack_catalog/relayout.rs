@@ -19,6 +19,23 @@ const MAX_OBJECTS: usize = 32_768;
 const MAX_REPACK_BYTES: u64 = 128 << 20;
 const MAX_SOURCE_READ_BYTES: u64 = 512 << 20;
 
+#[derive(Clone, Copy)]
+pub struct PackRelayoutLimits {
+    /// Physical bytes that may be scanned across the selected source packs.
+    pub source_bytes: u64,
+    /// Decoded bytes that may enter the replacement pack.
+    pub payload_bytes: u64,
+}
+
+impl Default for PackRelayoutLimits {
+    fn default() -> Self {
+        Self {
+            source_bytes: MAX_SOURCE_READ_BYTES,
+            payload_bytes: MAX_REPACK_BYTES,
+        }
+    }
+}
+
 #[derive(Debug, Serialize)]
 pub struct PackRelayout {
     pub sources: Vec<String>,
@@ -101,8 +118,9 @@ pub(crate) fn preview(
     root: &Path,
     sources: &[ObjectId],
     encoding: PackEncoding,
+    limits: PackRelayoutLimits,
 ) -> io::Result<PackRelayoutPreview> {
-    let checked = checked_plan(root, sources, None)?;
+    let checked = checked_plan(root, sources, None, limits)?;
     let writes_replacement = checked.would_repack();
     if writes_replacement {
         checked.confirm_shelf(&root.join("packs"))?;
@@ -146,8 +164,9 @@ pub(crate) fn relocate(
     sources: &[ObjectId],
     encoding: PackEncoding,
     expected: Option<ObjectId>,
+    limits: PackRelayoutLimits,
 ) -> io::Result<PackRelayout> {
-    relocate_with(pool, root, sources, encoding, expected, || {})
+    relocate_with(pool, root, sources, encoding, expected, limits, || {})
 }
 
 fn relocate_with(
@@ -156,9 +175,10 @@ fn relocate_with(
     sources: &[ObjectId],
     encoding: PackEncoding,
     expected: Option<ObjectId>,
+    limits: PackRelayoutLimits,
     before_commit: impl FnOnce(),
 ) -> io::Result<PackRelayout> {
-    let plan = checked_plan(root, sources, expected.map(|id| (encoding, id)))?;
+    let plan = checked_plan(root, sources, expected.map(|id| (encoding, id)), limits)?;
     let catalog = root.join("packs");
     let mut receipt = PackRelayout {
         sources: Vec::new(),
@@ -171,16 +191,19 @@ fn relocate_with(
         receipt.sources = plan.sources;
         return Ok(receipt);
     }
-    let stage = tempfile::tempdir_in(root)?;
-    let output = stage.path().join("new.pack");
-    BlobPack::write_encoded(
-        pool,
-        plan.locators.keys().copied().collect(),
-        &output,
-        encoding,
-    )?;
-    plan.confirm_shelf(&catalog)?;
-    let attachment = super::install(root, &output)?;
+    // Check the same format's framing upper bound before any write. Its
+    // logical/physical representation constraints still apply to a larger
+    // explicit operator budget.
+    BlobPack::file_size_if_uncompressed(plan.locators.len(), plan.payload_bytes, encoding)?;
+    let attachment = super::install_generated(root, |stage| {
+        BlobPack::write_encoded_stage(
+            pool,
+            plan.locators.keys().copied().collect(),
+            stage,
+            encoding,
+        )?;
+        plan.confirm_shelf(&catalog)
+    })?;
     if attachment.entries != plan.locators.len() || attachment.newly_registered != 0 {
         return invalid("replacement pack does not match the selected routes");
     }
@@ -206,6 +229,7 @@ fn checked_plan(
     root: &Path,
     sources: &[ObjectId],
     expected: Option<(PackEncoding, ObjectId)>,
+    limits: PackRelayoutLimits,
 ) -> io::Result<VerifiedPlan> {
     use cap_fs_ext::DirExt;
     use cap_std::{ambient_authority, fs::Dir};
@@ -235,8 +259,7 @@ fn checked_plan(
     let source_file_bytes = selected
         .values()
         .try_fold(0u64, |total, row| total.checked_add(row.bytes))
-        .filter(|n| *n <= MAX_SOURCE_READ_BYTES)
-        .ok_or_else(|| io::Error::other("source packs exceed the repack scan budget"))?;
+        .ok_or_else(|| io::Error::other("source pack byte count overflow"))?;
     let mut by_pack = BTreeMap::<i64, Vec<ObjectId>>::new();
     let mut locators = BTreeMap::new();
     for (&id, &(legacy, _)) in &snapshot.locators {
@@ -274,6 +297,9 @@ fn checked_plan(
         // No selected pair contributes active routes; this is a no-op.
         return Ok(plan);
     }
+    if plan.source_file_bytes > limits.source_bytes {
+        return invalid("source packs exceed the repack scan budget");
+    }
     let mut bytes = 0u64;
     for (
         &seq,
@@ -293,7 +319,7 @@ fn checked_plan(
         for &blob in by_pack.get(&seq).into_iter().flatten() {
             bytes = bytes
                 .checked_add(pack.record_length(blob)?)
-                .filter(|n| *n <= MAX_REPACK_BYTES)
+                .filter(|n| *n <= limits.payload_bytes)
                 .ok_or_else(|| io::Error::other("repack exceeds the decoded payload budget"))?;
         }
     }
@@ -573,6 +599,58 @@ mod tests {
     }
 
     #[test]
+    fn generated_repack_has_one_recoverable_stage_before_registration() {
+        let f = Fixture::new();
+        let pool = LoosePool::open(f.root()).unwrap();
+        let preview = pool
+            .preview_repack_blobs(&f.sources, PackEncoding::Raw)
+            .unwrap();
+        let root_entries = || {
+            fs::read_dir(f.root())
+                .unwrap()
+                .map(|row| row.unwrap().file_name())
+                .collect::<BTreeSet<_>>()
+        };
+        let before = root_entries();
+        let sources = f
+            .sources
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        let child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "pack_catalog::relayout::tests::repack_cut_child"])
+            .env("RAVEL_TEST_REPACK_ROOT", f.root())
+            .env("RAVEL_TEST_REPACK_SOURCES", sources)
+            .env("RAVEL_TEST_LIVE_PACK_CUT", "staged-payload")
+            .status()
+            .unwrap();
+        assert_eq!(child.code(), Some(77));
+        assert_eq!(root_entries(), before);
+        let abandoned = pool.inspect_pack_staging(false).unwrap();
+        assert_eq!(abandoned.staged_files, 1);
+        assert_eq!(
+            abandoned.staged_bytes,
+            preview.replacement_file_upper_bound_bytes
+        );
+        assert_eq!(f.audit_routes(), 0);
+        f.original_data_is_readable(&pool);
+        let cleaned = pool.inspect_pack_staging(true).unwrap();
+        assert_eq!(cleaned.removed_files, 1);
+        assert_eq!(
+            cleaned.removed_bytes,
+            preview.replacement_file_upper_bound_bytes
+        );
+        let retry = pool.repack_blobs(&f.sources, PackEncoding::Raw).unwrap();
+        assert_eq!(
+            retry.newly_registered_bytes,
+            preview.replacement_file_upper_bound_bytes
+        );
+        assert_eq!(f.audit_routes(), f.retained.len());
+        f.original_data_is_readable(&pool);
+    }
+
+    #[test]
     fn routing_switch_recovers_before_and_after_commit_without_reclaiming_data() {
         for cut in ["before-route-switch", "after-route-switch"] {
             let f = Fixture::new();
@@ -623,12 +701,20 @@ mod tests {
     fn a_stale_prepared_replacement_does_not_overwrite_another_route_switch() {
         let f = Fixture::new();
         let pool = LoosePool::open(f.root()).unwrap();
-        let stale = relocate_with(&pool, f.root(), &f.sources, PackEncoding::Raw, None, || {
-            let winner = pool
-                .repack_blobs(&f.sources, PackEncoding::Compact)
-                .unwrap();
-            assert_eq!(winner.records, 16);
-        })
+        let stale = relocate_with(
+            &pool,
+            f.root(),
+            &f.sources,
+            PackEncoding::Raw,
+            None,
+            PackRelayoutLimits::default(),
+            || {
+                let winner = pool
+                    .repack_blobs(&f.sources, PackEncoding::Compact)
+                    .unwrap();
+                assert_eq!(winner.records, 16);
+            },
+        )
         .unwrap_err();
         assert_eq!(stale.kind(), io::ErrorKind::WouldBlock);
         assert_eq!(f.audit_routes(), 16);
