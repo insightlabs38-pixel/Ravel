@@ -42,12 +42,24 @@ pub fn import_local_partial_with_donors(
             "one offline import supports at most 64 explicitly approved local donors",
         ));
     }
-    let git = open_local_layout(directory, false, true)?;
+    let git = open_local_layout(directory, shallow::Layout::Optional, true)?;
+    let git_dir = git.git_dir().to_owned();
+    let format = git.object_hash();
+    let boundary = shallow::optional_boundary_seal(&git_dir, format)?;
+    let check_boundary = || {
+        if shallow::optional_boundary_seal(&git_dir, format)? != boundary {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "Git shallow boundary changed during offline import",
+            ));
+        }
+        Ok(())
+    };
     let mut locations = HashSet::from([git.git_dir().canonicalize()?]);
     let cache = (8 << 20).min((64 << 20) / donor_paths.len().max(1));
     let mut donors = Vec::with_capacity(donor_paths.len());
     for path in donor_paths {
-        let mut donor = open_local_layout(path, false, true)?;
+        let mut donor = open_local_layout(path, shallow::Layout::Optional, true)?;
         if donor.object_hash() != git.object_hash() {
             return Err(invalid(
                 "partial source and local donor use different Git object formats",
@@ -58,6 +70,8 @@ pub fn import_local_partial_with_donors(
                 "partial source and donors must be distinct local repositories",
             ));
         }
+        // Donor refs and shallow traversal policy do not select any roots.
+        shallow::optional_boundary_seal(donor.git_dir(), format)?;
         donor.object_cache_size(cache);
         donors.push(donor);
     }
@@ -70,6 +84,7 @@ pub fn import_local_partial_with_donors(
             branch,
             options,
             partial_bodies,
+            check_boundary,
         );
     }
     let limits = options.limits()?;
@@ -86,7 +101,7 @@ pub fn import_local_partial_with_donors(
                     precreated: true,
                     partial_bodies,
                 },
-                || Ok(()),
+                check_boundary,
                 || {},
             )?
             .0)

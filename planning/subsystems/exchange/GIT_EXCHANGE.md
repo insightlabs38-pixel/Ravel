@@ -487,7 +487,7 @@ publish the destination.
 
 Add `--missing-from LOCAL_GIT` for an explicitly trusted offline object
 store. Repeat the option to consult several stores in that order. Each
-may be complete or partial: two partial clones can jointly provide exact
+may be complete, shallow, or partial: two partial clones can jointly provide exact
 objects neither has on its own. The donor refs never enter the result,
 and an invalid known object is not treated as a miss. All object formats
 must agree; repeated paths and attempts to borrow from the source itself
@@ -499,6 +499,20 @@ object is not replaced by the donor. The native repository stands on
 its own after import; it does not retain a donor or remote dependency.
 This composes with `--reftable`, `--preserve-signed`, and the ordinary
 object checks and resource budgets.
+
+The same offline mode supports a source cloned with both
+[Git's depth and object filters](https://git-scm.com/docs/git-clone).
+Ravel checks the recorded shallow boundary but walks the actual parent
+IDs, rather than publishing boundary commits as new roots. A shallow
+donor can provide tip-only Blobs while a separate earlier store supplies
+the missing ancestry. If either part is missing, nothing is published.
+This does not create a native shallow history or change a Git checkout.
+Run `bash scripts/git-shallow-partial-holdout.sh RAVEL GIT_REPOSITORY REVISION`
+to exercise the exact offline round-trip.
+The [Ravel and QOI receipts](../../research/exchange/GIT_SHALLOW_PARTIAL_OFFLINE.jsonl)
+retain 589 and 379 ordered Commits respectively, including QOI's three
+shallow boundary Commits. Neither donor sufficed alone, and both exports
+passed independent strict Git verification.
 
 The integration fixture uses real Git blobless clones in both object
 formats, with the configured origin offline. See also the [Git

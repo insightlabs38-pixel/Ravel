@@ -20,7 +20,7 @@ pub fn import_reftable(
     options: GitImportOptions,
 ) -> io::Result<GitImport> {
     let git = open_local(directory)?;
-    import_reftable_with(directory, git, into, branch, options, None)
+    import_reftable_with(directory, git, into, branch, options, None, || Ok(()))
 }
 
 pub(super) fn import_reftable_with(
@@ -30,6 +30,7 @@ pub(super) fn import_reftable_with(
     branch: Option<&BranchName>,
     options: GitImportOptions,
     partial_bodies: Option<PartialBodies<'_>>,
+    verify_context: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<GitImport> {
     large_stream::supported_platform()?;
     let limits = options.limits()?;
@@ -72,7 +73,7 @@ pub(super) fn import_reftable_with(
                     if check_admin(&admin)? != config {
                         return Err(changed("reftable configuration changed before publication"));
                     }
-                    Ok(())
+                    verify_context()
                 },
                 || {},
             )?

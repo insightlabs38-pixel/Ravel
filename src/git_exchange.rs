@@ -656,12 +656,17 @@ fn git_directory(path: &Path) -> io::Result<PathBuf> {
 }
 
 fn open_local_for(path: &Path, shallow_refs: bool) -> io::Result<gix::Repository> {
-    open_local_layout(path, shallow_refs, false)
+    let shallow_layout = if shallow_refs {
+        shallow::Layout::Require
+    } else {
+        shallow::Layout::Deny
+    };
+    open_local_layout(path, shallow_layout, false)
 }
 
 fn open_local_layout(
     path: &Path,
-    shallow_refs: bool,
+    shallow_layout: shallow::Layout,
     partial: bool,
 ) -> io::Result<gix::Repository> {
     let gitdir = git_directory(path)?;
@@ -684,14 +689,16 @@ fn open_local_layout(
         }
     }
     match fs::symlink_metadata(gitdir.join("shallow")) {
-        Ok(meta) if shallow_refs && meta.is_file() => (),
+        Ok(meta) if shallow_layout != shallow::Layout::Deny && meta.is_file() => (),
         Ok(_) => {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "Git source uses unsupported shallow layout",
             ));
         }
-        Err(error) if error.kind() == io::ErrorKind::NotFound && !shallow_refs => (),
+        Err(error)
+            if error.kind() == io::ErrorKind::NotFound
+                && shallow_layout != shallow::Layout::Require => {}
         Err(error) => return Err(error),
     }
     for name in ["HEAD", "config", "packed-refs"] {
@@ -722,7 +729,7 @@ fn open_local_layout(
             "mixed-format Git repositories are unsupported",
         ));
     }
-    if (!shallow_refs && repo.is_shallow())
+    if (shallow_layout == shallow::Layout::Deny && repo.is_shallow())
         || (!partial
             && repo
                 .config_snapshot()

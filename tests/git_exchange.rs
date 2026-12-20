@@ -2663,6 +2663,121 @@ fn annotated_object_tags_roundtrip_and_extract_after_offline_archive_restore() {
 }
 
 #[test]
+fn shallow_partial_git_recovers_exact_parents_and_blobs_from_offline_stores() {
+    if !external_git() {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    for algorithm in ["sha1", "sha256"] {
+        let home = temp.path().join(algorithm);
+        fs::create_dir(&home).unwrap();
+        let upstream = source_with_algorithm(&home, "upstream", algorithm);
+        git(&upstream, &["config", "uploadpack.allowFilter", "true"]);
+        let old = git(&upstream, &["rev-parse", "HEAD"]);
+        fs::write(upstream.join("new"), b"shallow tip content\n").unwrap();
+        git(&upstream, &["add", "new"]);
+        git(&upstream, &["commit", "-m", "new tip"]);
+        let tip = git(&upstream, &["rev-parse", "HEAD"]);
+        let expected = git(&upstream, &["rev-list", "HEAD"]);
+        for (filter, name) in [(true, "input"), (false, "tip-donor")] {
+            let mut args = vec!["clone", "--no-local", "--no-checkout", "--depth=1"];
+            if filter {
+                args.push("--filter=blob:none");
+            }
+            args.extend([upstream.to_str().unwrap(), name]);
+            git(&home, &args);
+        }
+        let source = home.join("input");
+        let tip_donor = home.join("tip-donor");
+        let before_boundary = fs::read(source.join(".git/shallow")).unwrap();
+        assert_eq!(String::from_utf8_lossy(&before_boundary).trim(), tip);
+        let before_config = fs::read(source.join(".git/config")).unwrap();
+        let parent_donor = home.join("parent-donor");
+        fs::rename(&upstream, &parent_donor).unwrap();
+        git(&parent_donor, &["reset", "--hard", &old]);
+        git(
+            &parent_donor,
+            &["reflog", "expire", "--expire=now", "--all"],
+        );
+        git(&parent_donor, &["gc", "--prune=now"]);
+        assert!(
+            !Command::new("git")
+                .current_dir(&parent_donor)
+                .args(["cat-file", "-e", &tip])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let import = |into: &Path, args: &[&str]| {
+            Command::new(env!("CARGO_BIN_EXE_ravel"))
+                .args(["--json", "git", "import"])
+                .arg(&source)
+                .arg("--into")
+                .arg(into)
+                .args(args)
+                .output()
+                .unwrap()
+        };
+        let rejected = home.join("rejected");
+        assert!(!import(&rejected, &[]).status.success());
+        for donor in [&tip_donor, &parent_donor] {
+            let output = import(
+                &rejected,
+                &["--local-partial", "--missing-from", donor.to_str().unwrap()],
+            );
+            assert!(!output.status.success() && !rejected.exists());
+            assert!(String::from_utf8_lossy(&output.stderr).contains("no promisor remote"));
+        }
+        let native = home.join("recovered");
+        let result = import(
+            &native,
+            &[
+                "--local-partial",
+                "--missing-from",
+                tip_donor.to_str().unwrap(),
+                "--missing-from",
+                parent_donor.to_str().unwrap(),
+            ],
+        );
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let json: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+        assert!(
+            json["import"]["locally_recovered_objects"]
+                .as_u64()
+                .unwrap()
+                >= 2
+        );
+        assert_eq!(
+            fs::read(source.join(".git/shallow")).unwrap(),
+            before_boundary
+        );
+        assert_eq!(fs::read(source.join(".git/config")).unwrap(), before_config);
+        assert_eq!(git(&source, &["rev-parse", "HEAD"]), tip);
+        let returned = home.join("returned.git");
+        cli(&native, &["verify", "--deep"]);
+        cli(
+            &native,
+            &[
+                "git",
+                "export",
+                "--algorithm",
+                algorithm,
+                "--into",
+                returned.to_str().unwrap(),
+            ],
+        );
+        assert_eq!(git(&returned, &["rev-parse", "HEAD"]), tip);
+        assert_eq!(git(&returned, &["rev-list", "HEAD"]), expected);
+        assert_eq!(git(&returned, &["show", "HEAD:new"]), "shallow tip content");
+        git(&returned, &["fsck", "--strict"]);
+    }
+}
+
+#[test]
 fn literal_partial_git_clones_import_offline_and_recover_only_exact_missing_objects() {
     if !external_git() {
         return;

@@ -4,6 +4,13 @@
 use super::*;
 use std::io::{BufReader, Read};
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Layout {
+    Deny,
+    Require,
+    Optional,
+}
+
 pub fn import_shallow_from_donor(
     shallow: &Path,
     donor: &Path,
@@ -71,12 +78,22 @@ fn attached(source: &gix::Repository) -> io::Result<BranchName> {
 }
 
 fn boundary_seal(repo: &gix::Repository) -> io::Result<ObjectId> {
-    let mut input = BufReader::new(crate::io::open_regular_nofollow(
-        &repo.git_dir().join("shallow"),
-    )?);
+    optional_boundary_seal(repo.git_dir(), repo.object_hash())?
+        .ok_or_else(|| invalid("the provided source has no Git shallow boundary"))
+}
+
+pub(super) fn optional_boundary_seal(
+    git_dir: &Path,
+    algorithm: gix::hash::Kind,
+) -> io::Result<Option<ObjectId>> {
+    let mut input = match crate::io::open_regular_nofollow(&git_dir.join("shallow")) {
+        Ok(file) => BufReader::new(file),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
     let mut sealed = blake3::Hasher::new_derive_key("ravel shallow Git boundary v1");
     let mut count = 0;
-    let bytes = repo.object_hash().len_in_hex();
+    let bytes = algorithm.len_in_hex();
     let mut record = [0u8; 65];
     loop {
         if input.read(&mut record[..1])? == 0 {
@@ -85,7 +102,11 @@ fn boundary_seal(repo: &gix::Repository) -> io::Result<ObjectId> {
         input.read_exact(&mut record[1..=bytes])?;
         let raw = &record[..bytes];
         let id = GitId::from_hex(raw).map_err(git_err)?;
-        if record[bytes] != b'\n' || id.to_string().as_bytes() != raw || count >= MAX_OBJECTS {
+        if record[bytes] != b'\n'
+            || id.is_null()
+            || id.to_string().as_bytes() != raw
+            || count >= MAX_OBJECTS
+        {
             return Err(invalid("invalid or oversized Git shallow boundary"));
         }
         sealed.update(&record[..=bytes]);
@@ -94,5 +115,5 @@ fn boundary_seal(repo: &gix::Repository) -> io::Result<ObjectId> {
     if count == 0 {
         return Err(invalid("the provided source has no Git shallow boundary"));
     }
-    Ok(ObjectId(*sealed.finalize().as_bytes()))
+    Ok(Some(ObjectId(*sealed.finalize().as_bytes())))
 }
