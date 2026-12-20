@@ -51,6 +51,28 @@ pub struct S3Config<'a> {
 pub struct S3Remote {
     transport: Transport,
     id: Uuid,
+    profile: SegmentProfile,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SegmentProfile {
+    Standard,
+    Wide,
+}
+
+impl SegmentProfile {
+    fn schema(self) -> u8 {
+        match self {
+            Self::Standard => 1,
+            Self::Wide => 2,
+        }
+    }
+    fn primary_blob_budget(self) -> u64 {
+        match self {
+            Self::Standard => MAX_SEGMENTED_BLOB,
+            Self::Wide => MAX_TOTAL,
+        }
+    }
 }
 
 struct Transport {
@@ -665,22 +687,33 @@ impl S3Remote {
     pub fn initialize(config: &S3Config<'_>) -> io::Result<Self> {
         Self::create(Transport::s3(config)?)
     }
+    pub fn initialize_wide(config: &S3Config<'_>) -> io::Result<Self> {
+        Self::create_with_profile(Transport::s3(config)?, SegmentProfile::Wide)
+    }
     pub fn open(config: &S3Config<'_>) -> io::Result<Self> {
         Self::connect(Transport::s3(config)?)
     }
     fn create(transport: Transport) -> io::Result<Self> {
+        Self::create_with_profile(transport, SegmentProfile::Standard)
+    }
+
+    fn create_with_profile(transport: Transport, profile: SegmentProfile) -> io::Result<Self> {
         transport.require_conditional_puts()?;
         let id = Uuid::new_v4();
         let key = transport.key("remote.json")?;
         transport.put(
             &key,
             encode(&RemoteMarker {
-                schema: 1,
+                schema: profile.schema(),
                 remote: id,
             })?,
             PutMode::Create,
         )?;
-        Ok(Self { transport, id })
+        Ok(Self {
+            transport,
+            id,
+            profile,
+        })
     }
     fn connect(transport: Transport) -> io::Result<Self> {
         let key = transport.key("remote.json")?;
@@ -688,13 +721,25 @@ impl S3Remote {
             .get(&key, MAX_CONTROL)?
             .ok_or_else(|| missing("S3 prefix has no Ravel remote"))?;
         let marker: RemoteMarker = decode(&raw.bytes)?;
-        if marker.schema != 1 || marker.remote.is_nil() {
+        let profile = match marker.schema {
+            1 => SegmentProfile::Standard,
+            2 => SegmentProfile::Wide,
+            _ => return Err(invalid("unsupported S3 remote marker")),
+        };
+        if marker.remote.is_nil() {
             return Err(invalid("unsupported S3 remote marker"));
         }
         Ok(Self {
             transport,
             id: marker.remote,
+            profile,
         })
+    }
+    pub fn segment_profile(&self) -> SegmentProfile {
+        self.profile
+    }
+    fn segmented_blob_budget(&self) -> u64 {
+        self.profile.primary_blob_budget()
     }
     pub fn id(&self) -> Uuid {
         self.id

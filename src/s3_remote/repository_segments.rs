@@ -4,6 +4,7 @@ use project_bank::PartWriter;
 use resume::PartStage;
 
 const MAX_DESCRIPTOR: usize = 8192;
+const MAX_WIDE_DESCRIPTOR: usize = 24 << 10;
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -15,16 +16,23 @@ struct Segments {
 }
 
 impl Segments {
-    fn valid(&self, id: ObjectId) -> bool {
+    fn valid(&self, id: ObjectId, blob_budget: u64) -> bool {
         self.schema == 1
             && self.id == id.to_string()
             && self.bytes > MAX_OBJECT as u64
-            && self.bytes <= MAX_SEGMENTED_BLOB
+            && self.bytes <= blob_budget
             && self.parts.len() as u64 == self.bytes.div_ceil(PART as u64)
     }
 }
 
 impl S3Remote {
+    fn repository_descriptor_limit(&self) -> usize {
+        match self.profile {
+            SegmentProfile::Standard => MAX_DESCRIPTOR,
+            SegmentProfile::Wide => MAX_WIDE_DESCRIPTOR,
+        }
+    }
+
     fn repository_segment_key(&self, id: ObjectId) -> io::Result<Key> {
         self.transport
             .key(&format!("repository-object-segments/v1/{id}"))
@@ -37,7 +45,7 @@ impl S3Remote {
         bytes: u64,
         reconcile: bool,
     ) -> io::Result<(usize, u64)> {
-        if !(MAX_OBJECT as u64 + 1..=MAX_SEGMENTED_BLOB).contains(&bytes) {
+        if !(MAX_OBJECT as u64 + 1..=self.segmented_blob_budget()).contains(&bytes) {
             return Err(invalid(
                 "S3 segmented repository Blob exceeds its transfer limit",
             ));
@@ -56,12 +64,15 @@ impl S3Remote {
 
         let mut parts = Vec::with_capacity(bytes.div_ceil(PART as u64) as usize);
         let mut written = 0;
+        let mut confirmed = std::collections::BTreeSet::new();
         let mut writer = PartWriter::new(|data: Vec<u8>| {
             let part = blob_id(&data);
-            let (_, uploaded) = self
-                .transport
-                .confirm_batch(vec![(self.part_key(part)?, data)], reconcile)?;
-            written += uploaded;
+            if confirmed.insert(part) {
+                let (_, uploaded) = self
+                    .transport
+                    .confirm_batch(vec![(self.part_key(part)?, data)], reconcile)?;
+                written += uploaded;
+            }
             parts.push(part.to_string());
             Ok(())
         });
@@ -73,13 +84,13 @@ impl S3Remote {
             bytes,
             parts,
         };
-        if !descriptor.valid(id) {
+        if !descriptor.valid(id, self.segmented_blob_budget()) {
             return Err(invalid(
                 "S3 segmented repository Blob did not fill its declared length",
             ));
         }
         let encoded = encode(&descriptor)?;
-        if encoded.len() > MAX_DESCRIPTOR {
+        if encoded.len() > self.repository_descriptor_limit() {
             return Err(invalid(
                 "S3 repository segment descriptor exceeds its bound",
             ));
@@ -110,10 +121,13 @@ impl S3Remote {
     ) -> io::Result<(u64, SegmentReader<'a>)> {
         let result = self
             .transport
-            .get(&self.repository_segment_key(id)?, MAX_DESCRIPTOR)?
+            .get(
+                &self.repository_segment_key(id)?,
+                self.repository_descriptor_limit(),
+            )?
             .ok_or_else(|| missing("S3 remote Blob is missing"))?;
         let descriptor: Segments = decode(&result.bytes)?;
-        if !descriptor.valid(id) {
+        if !descriptor.valid(id, self.segmented_blob_budget()) {
             return Err(invalid("invalid S3 repository segment descriptor"));
         }
         // Charge logical bytes, including repeated parts, before requesting any of them.
@@ -204,6 +218,7 @@ pub(super) struct SegmentReader<'a> {
     remaining: u64,
     parts: std::vec::IntoIter<ObjectId>,
     current: io::Cursor<Vec<u8>>,
+    current_id: Option<ObjectId>,
 }
 
 impl<'a> SegmentReader<'a> {
@@ -214,7 +229,7 @@ impl<'a> SegmentReader<'a> {
         owner: SegmentOwner,
     ) -> io::Result<Self> {
         if bytes == 0
-            || bytes > MAX_SEGMENTED_BLOB
+            || bytes > remote.segmented_blob_budget()
             || parts.len() as u64 != bytes.div_ceil(PART as u64)
         {
             return Err(invalid("invalid S3 Blob part inventory"));
@@ -226,6 +241,7 @@ impl<'a> SegmentReader<'a> {
             remaining: bytes,
             parts: parts.into_iter(),
             current: io::Cursor::new(Vec::new()),
+            current_id: None,
         })
     }
 }
@@ -246,24 +262,31 @@ impl io::Read for SegmentReader<'_> {
         if n != 0 || self.remaining == 0 {
             return Ok(n);
         }
-        self.current = io::Cursor::new(Vec::new());
         let &id = self
             .parts
             .as_slice()
             .first()
             .ok_or_else(|| invalid("incomplete S3 Blob part inventory"))?;
         let bytes = self.remaining.min(PART as u64) as usize;
-        let part = match self.cache {
-            Some(cache) => cache.fetch(id, bytes, || {
-                self.remote.fetch_part_body(id, bytes, self.owner)
-            })?,
-            None => self.remote.fetch_checked_part(id, bytes, self.owner)?,
-        };
+        if self.current_id == Some(id) && self.current.get_ref().len() == bytes {
+            self.current.set_position(0);
+        } else {
+            // Do not retain the previous part while allocating a different one.
+            self.current = io::Cursor::new(Vec::new());
+            self.current_id = None;
+            let part = match self.cache {
+                Some(cache) => cache.fetch(id, bytes, || {
+                    self.remote.fetch_part_body(id, bytes, self.owner)
+                })?,
+                None => self.remote.fetch_checked_part(id, bytes, self.owner)?,
+            };
+            self.current = io::Cursor::new(part);
+            self.current_id = Some(id);
+        }
         // Advance only when the whole part checked successfully. Retried
         // short/Interrupted reads cannot skip a remote part.
         let _ = self.parts.next();
         self.remaining -= bytes as u64;
-        self.current = io::Cursor::new(part);
         self.current.read(out)
     }
 }
@@ -275,6 +298,7 @@ mod tests {
     #[test]
     fn segmented_repository_checks_bounds_parts_and_reconstructed_identity_before_install() {
         let remote = S3Remote {
+            profile: SegmentProfile::Standard,
             transport: Transport {
                 store: Box::new(object_store::memory::InMemory::new()),
                 runtime: tokio::runtime::Builder::new_current_thread()
@@ -363,5 +387,95 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{err}");
         assert!(repo.pool().blob_length(id).is_err());
+    }
+}
+
+#[cfg(test)]
+mod wide_boundary {
+    use super::*;
+
+    #[test]
+    fn wide_segment_limit_tracks_the_operation_not_legacy_per_blob_ceiling() {
+        let id = ObjectId([0x21; 32]);
+        let bytes = MAX_SEGMENTED_BLOB + 1;
+        let descriptor = Segments {
+            schema: 1,
+            id: id.to_string(),
+            bytes,
+            parts: vec![id.to_string(); bytes.div_ceil(PART as u64) as usize],
+        };
+        assert!(!descriptor.valid(id, SegmentProfile::Standard.primary_blob_budget()));
+        assert!(descriptor.valid(id, SegmentProfile::Wide.primary_blob_budget()));
+        let max = Segments {
+            schema: 1,
+            id: id.to_string(),
+            bytes: MAX_TOTAL,
+            parts: vec![id.to_string(); MAX_TOTAL.div_ceil(PART as u64) as usize],
+        };
+        assert!(encode(&max).unwrap().len() < MAX_WIDE_DESCRIPTOR);
+        let mut total = 1;
+        assert!(budget(&mut total, max.bytes).is_err());
+        assert_eq!(total, 1);
+    }
+    #[test]
+    fn wide_reader_checks_the_exact_large_body_using_one_verified_part_buffer() {
+        use object_store::memory::InMemory;
+        let remote = S3Remote::create_with_profile(
+            Transport {
+                store: Box::new(InMemory::new()),
+                runtime: tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap(),
+                prefix: Key::parse("wide-repository-model").unwrap(),
+            },
+            SegmentProfile::Wide,
+        )
+        .unwrap();
+        let full = vec![0x52; PART];
+        let tail = vec![0x7a];
+        let bytes = MAX_SEGMENTED_BLOB + 1;
+        let full_id = blob_id(&full);
+        let tail_id = blob_id(&tail);
+        let count = (MAX_SEGMENTED_BLOB / PART as u64) as usize;
+        let mut hash = crate::object::blob_hasher(bytes);
+        for _ in 0..count {
+            hash.update(&full);
+        }
+        hash.update(&tail);
+        let id = ObjectId(*hash.finalize().as_bytes());
+        remote
+            .transport
+            .put(&remote.part_key(full_id).unwrap(), full, PutMode::Create)
+            .unwrap();
+        remote
+            .transport
+            .put(&remote.part_key(tail_id).unwrap(), tail, PutMode::Create)
+            .unwrap();
+        let mut parts = vec![full_id.to_string(); count];
+        parts.push(tail_id.to_string());
+        let recipe = Segments {
+            schema: 1,
+            id: id.to_string(),
+            bytes,
+            parts,
+        };
+        remote
+            .transport
+            .put(
+                &remote.repository_segment_key(id).unwrap(),
+                encode(&recipe).unwrap(),
+                PutMode::Create,
+            )
+            .unwrap();
+        let mut total = 0;
+        let (length, mut reader) = remote.repository_segment_reader(id, &mut total).unwrap();
+        assert_eq!(total, bytes);
+        assert_eq!(length, bytes);
+        assert_eq!(
+            crate::pool::copy_hashed(&mut reader, &mut io::sink(), length).unwrap(),
+            id
+        );
+        assert_eq!(reader.current.get_ref().len(), 1);
     }
 }

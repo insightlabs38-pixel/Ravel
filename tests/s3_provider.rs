@@ -2226,3 +2226,90 @@ fn actual_s3_artifact_restores_exact_bytes_without_local_run_or_source() {
     assert_eq!(fs::read(dest.join("empty")).unwrap(), b"");
     assert!(remote.branches().unwrap().is_empty());
 }
+
+#[test]
+#[ignore = "requires real S3 and a little over 1 GiB of disposable scratch"]
+fn wide_prefix_streams_a_blob_above_legacy_size_without_repeating_payload() {
+    use ravel::{
+        format::{Commit, MetadataObject, Mode, TreeEntry},
+        s3_remote::SegmentProfile,
+    };
+    use std::io::{self, Read};
+    let endpoint = std::env::var("RAVEL_S3_TEST_ENDPOINT").unwrap();
+    let bucket = std::env::var("RAVEL_S3_TEST_BUCKET").unwrap();
+    let base = format!("wide-blob/{}", uuid::Uuid::new_v4());
+    let ordinary = format!("{base}/ordinary");
+    let wide = format!("{base}/wide");
+    let config = |prefix| S3Config {
+        endpoint: &endpoint,
+        bucket: &bucket,
+        region: "us-east-1",
+        prefix,
+    };
+    let legacy = S3Remote::initialize(&config(&ordinary)).unwrap();
+    let remote = S3Remote::initialize_wide(&config(&wide)).unwrap();
+    assert_eq!(legacy.segment_profile(), SegmentProfile::Standard);
+    assert_eq!(
+        S3Remote::open(&config(&wide)).unwrap().segment_profile(),
+        SegmentProfile::Wide
+    );
+    let tmp = tempfile::tempdir().unwrap();
+    let origin = tmp.path().join("producer");
+    fs::create_dir(&origin).unwrap();
+    let sender = Repository::initialize(&origin).unwrap();
+    let size = (513u64 << 20) + 137;
+    let blob = sender
+        .pool()
+        .put_blob(io::repeat(0x51).take(size), size)
+        .unwrap();
+    let tree = sender
+        .pool()
+        .put_metadata(&MetadataObject::Tree(vec![TreeEntry {
+            name: b"wide.bin".to_vec(),
+            mode: Mode::File,
+            child: blob,
+        }]))
+        .unwrap();
+    let identity = Identity {
+        name: b"Fixture".to_vec(),
+        email: b"fixture@example.test".to_vec(),
+        seconds: 1,
+        offset_minutes: 0,
+    };
+    let tip = sender
+        .pool()
+        .put_metadata(&MetadataObject::Commit(Commit {
+            root: tree,
+            parents: Vec::new(),
+            author: identity.clone(),
+            committer: identity,
+            message: b"real wide profile Blob".to_vec(),
+            git_witness: None,
+        }))
+        .unwrap();
+    let branch = "main".parse().unwrap();
+    sender.compare_and_set_branch(&branch, None, tip).unwrap();
+    assert!(
+        legacy
+            .push(&sender, &Revision::Commit(tip), &branch, None)
+            .is_err()
+    );
+    assert!(legacy.head(&branch).unwrap().is_none());
+    let first = remote
+        .push(&sender, &Revision::Commit(tip), &branch, None)
+        .unwrap();
+    assert_eq!(first.commit, tip.to_string());
+    assert!(first.payload_bytes > (8 << 20) && first.payload_bytes < (10 << 20));
+    drop(sender);
+    fs::rename(&origin, tmp.path().join("producer-offline")).unwrap();
+    let received = tmp.path().join("receiver");
+    fs::create_dir(&received).unwrap();
+    let receiver = Repository::initialize(&received).unwrap();
+    let tracking = "tracking".parse().unwrap();
+    remote
+        .fetch_at(&branch, &receiver, &tracking, None, Some(tip))
+        .unwrap();
+    assert_eq!(receiver.read_branch(&tracking).unwrap(), Some(tip));
+    receiver.pool().verify_blob(blob).unwrap();
+    receiver.verify(true).unwrap();
+}

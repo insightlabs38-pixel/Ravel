@@ -147,6 +147,7 @@ mod tests {
     #[test]
     fn remote_path_export_skips_siblings_and_refuses_damaged_selected_payload() {
         let remote = S3Remote {
+            profile: SegmentProfile::Standard,
             transport: Transport {
                 store: Box::new(object_store::memory::InMemory::new()),
                 runtime: tokio::runtime::Builder::new_current_thread()

@@ -580,7 +580,11 @@ pub(super) struct S3Args {
 #[derive(Subcommand)]
 enum S3Command {
     /// Exercise both conditional write guards, then initialize a new prefix.
-    Init,
+    Init {
+        /// Allow any single Blob within the existing total transfer budget; requires current Ravel readers.
+        #[arg(long)]
+        wide_blobs: bool,
+    },
     /// Publish an immutable verified static release archive.
     ReleasePush {
         archive: PathBuf,
@@ -793,8 +797,13 @@ fn s3(cli: &crate::Cli, args: &S3Args) -> io::Result<serde_json::Value> {
         bucket: &args.bucket,
         prefix: &args.prefix,
     };
-    if matches!(args.command, S3Command::Init) {
-        return Ok(json!({"schema":1, "s3_remote": S3Remote::initialize(&config)?.id()}));
+    if let S3Command::Init { wide_blobs } = args.command {
+        return if wide_blobs {
+            let remote = S3Remote::initialize_wide(&config)?;
+            Ok(json!({"schema":1, "s3_remote":remote.id(), "segment_profile":"wide"}))
+        } else {
+            Ok(json!({"schema":1, "s3_remote": S3Remote::initialize(&config)?.id()}))
+        };
     }
     if let S3Command::Project(S3ProjectCommand::ExportWorkspace {
         components,
@@ -807,7 +816,7 @@ fn s3(cli: &crate::Cli, args: &S3Args) -> io::Result<serde_json::Value> {
     }
     let remote = S3Remote::open(&config)?;
     Ok(match &args.command {
-        S3Command::Init => unreachable!(),
+        S3Command::Init { .. } => unreachable!(),
         S3Command::ReleasePush { archive, expect } => {
             json!({"schema":1,"release_transfer":remote.push_static_release(archive,*expect)?})
         }

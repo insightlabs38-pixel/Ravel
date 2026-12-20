@@ -195,7 +195,7 @@ impl Descriptor {
                 if self.schema != 2
                     || kind != Kind::Blob
                     || row.bytes <= MAX_OBJECT as u64
-                    || row.bytes > MAX_SEGMENTED_BLOB
+                    || row.bytes > MAX_TOTAL
                     || row.etag.is_some()
                     || row.version.is_some()
                     || row.parts.len() as u64 != row.bytes.div_ceil(PART as u64)
@@ -347,7 +347,7 @@ impl S3Remote {
                     0
                 };
                 if blob_length > MAX_OBJECT as u64 {
-                    if blob_length > MAX_SEGMENTED_BLOB {
+                    if blob_length > self.segmented_blob_budget() {
                         return Err(invalid("S3 Project Blob exceeds segmented transfer limit"));
                     }
                     if previous.as_ref().is_some_and(|old| {
@@ -752,6 +752,13 @@ impl S3Remote {
             return Err(invalid("S3 Project bank descriptor digest changed"));
         }
         let descriptor: Descriptor = decode(&raw.bytes)?;
+        if descriptor
+            .records
+            .iter()
+            .any(|row| !row.parts.is_empty() && row.bytes > self.segmented_blob_budget())
+        {
+            return Err(invalid("Project bank exceeds the remote Blob profile"));
+        }
         Ok((descriptor, raw.bytes.len()))
     }
 
@@ -1485,6 +1492,7 @@ mod tests {
     fn selected_segment_stream_keeps_a_failed_late_part_private() {
         use std::io::Write;
         let remote = S3Remote {
+            profile: SegmentProfile::Standard,
             transport: Transport {
                 store: Box::new(InMemory::new()),
                 runtime: tokio::runtime::Builder::new_current_thread()
@@ -1603,6 +1611,7 @@ mod tests {
     #[test]
     fn project_upload_shares_owned_body_and_still_requires_exact_remote_bytes() {
         let remote = S3Remote {
+            profile: SegmentProfile::Standard,
             transport: Transport {
                 store: Box::new(InMemory::new()),
                 runtime: tokio::runtime::Builder::new_current_thread()
@@ -1820,6 +1829,7 @@ mod tests {
     #[test]
     fn large_raw_bank_record_requires_declared_length_presence_and_full_identity() {
         let remote = S3Remote {
+            profile: SegmentProfile::Standard,
             transport: Transport {
                 store: Box::new(InMemory::new()),
                 runtime: tokio::runtime::Builder::new_current_thread()

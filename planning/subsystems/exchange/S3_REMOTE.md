@@ -482,3 +482,15 @@ source and output archive before publishing the new directory. The transfer
 has the ordinary 2 GiB aggregate S3 budget and does not move refs, publish a
 Run record, grant release authority, or start a route. No credentials or
 backend environment settings are added to a static release archive.
+
+### Explicit wide-Blob prefixes
+
+`remote s3 ... init --wide-blobs` reserves a new prefix with a newer reader
+boundary. A single Blob can use the existing total transfer budget instead
+of the legacy 512 MiB per-Blob fence. The total logical bytes of the full
+operation remain bounded, and every 8 MiB part and reconstructed native
+Blob is verified. Existing prefixes and clients retain their original
+contract; older clients refuse the new prefix marker rather than seeing a
+partial inventory. Initialization never converts an existing prefix.
+Consecutive identical parts can replay the same verified in-process buffer
+while retaining their full logical byte charges.
