@@ -23,6 +23,14 @@ commit() {
   r "$name" commit -m "$message" --author-name Fixture --author-email fixture@example.test >/dev/null
 }
 git -C "$git_repo" archive "$revision" Cargo.toml Cargo.lock src tests | tar xf - -C "$work/engine"
+cat >"$work/engine/rustc-remap.sh" <<'MAP'
+#!/bin/sh
+set -eu
+compiler="$1"
+shift
+exec "$compiler" "$@" "--remap-path-prefix=$RAVEL_FROZEN_ENGINE=/ravel/self-host/source" "--remap-path-prefix=$CARGO_TARGET_DIR=/ravel/self-host/build" "--remap-path-prefix=$CARGO_HOME/registry=/ravel/self-host/registry"
+MAP
+chmod 0755 "$work/engine/rustc-remap.sh"
 python3 - "$work/engine/pipeline.toml" "$toolchain" "$cargo_home" "$target" "$revision" <<'PY'
 import json,sys,pathlib
 p,tools,home,target,rev=sys.argv[1:]
@@ -34,8 +42,8 @@ isolated_jobs=2
 [[tasks]]
 name='build'
 directory='engine'
-argv=['/bin/sh','-ec','"$PINNED_CARGO" build --locked --offline --no-default-features --bin ravel && "$PINNED_CARGO" test --locked --offline --no-default-features --test build_info --test change && cp "$CARGO_TARGET_DIR/debug/ravel" ravel-engine']
-inputs=['Cargo.toml','Cargo.lock','src','tests']
+argv=['/bin/sh','-ec','export RAVEL_FROZEN_ENGINE="$PWD" RUSTC_WRAPPER="$PWD/rustc-remap.sh"; "$PINNED_CARGO" clean -p ravel && "$PINNED_CARGO" build --locked --offline --no-default-features --bin ravel && "$PINNED_CARGO" test --locked --offline --no-default-features --test build_info --test change && cp "$CARGO_TARGET_DIR/debug/ravel" ravel-engine']
+inputs=['Cargo.toml','Cargo.lock','rustc-remap.sh','src','tests']
 outputs=['ravel-engine']
 timeout_seconds=600
 deterministic_host_cache=true
@@ -44,7 +52,7 @@ deterministic_host_cache=true
 settings={"PINNED_CARGO":f"{tools}/bin/cargo","RUSTC":f"{tools}/bin/rustc","RUSTDOC":f"{tools}/bin/rustdoc",
           "CARGO_HOME":home,"CARGO_TARGET_DIR":target,"CARGO_NET_OFFLINE":"true","CARGO_BUILD_JOBS":"2",
           "CARGO_INCREMENTAL":"0","CARGO_PROFILE_DEV_DEBUG":"0","CARGO_PROFILE_TEST_DEBUG":"0",
-          "RAVEL_PACKAGE_REVISION":rev}
+          "RAVEL_PACKAGE_REVISION":rev,"SOURCE_DATE_EPOCH":"0"}
 text+=''.join(env(k,v) for k,v in settings.items())
 text+="""
 [[tasks]]
@@ -67,7 +75,7 @@ grep -F "\"revision\":\"$revision\"" confirmation.txt >/dev/null
 cat expect.txt >>confirmation.txt
 SH
 for name in engine checker; do r "$name" init >/dev/null; done
-mapfile -d '' files < <(cd "$work/engine" && find Cargo.toml Cargo.lock pipeline.toml src tests -type f -print0)
+mapfile -d '' files < <(cd "$work/engine" && find Cargo.toml Cargo.lock pipeline.toml rustc-remap.sh src tests -type f -print0)
 commit engine 'Freeze exact Ravel source plus private build configuration' "${files[@]}"
 commit checker 'Separate package verification companion' expect.txt audit.sh
 r project project init self-host >/dev/null
@@ -95,6 +103,12 @@ artifact() { r project pipeline artifacts "$1" --project | python3 -c 'import js
 print(next(x["artifact"]["id"] for x in json.load(sys.stdin)["artifacts"] if x["task"]=="build"))'; }
 id="$(artifact "$base_id")"
 test "$(artifact "$update_id")" = "$id"
+fresh_control="$(r project pipeline run pipeline.toml --snapshot "$second" --component engine --trusted-host)"
+control_id="$(j run.id <<<"$fresh_control")"
+test "$(j run.full_coverage <<<"$fresh_control")" = True
+control_artifact="$(artifact "$control_id")"
+printf '{"first_fresh_artifact":"%s","second_fresh_artifact":"%s","exact_rebuild":%s,"control_run":"%s"}\n' "$id" "$control_artifact" "$([[ "$id" = "$control_artifact" ]] && printf true || printf false)" "$control_id"
+test "$control_artifact" = "$id"
 r project pipeline export-artifact "$id" --project --into "$work/exported" >/dev/null
 r project project bundle "$second" --compact --into "$work/source.rvp" >/dev/null
 for name in engine checker project; do mv "$work/$name" "$work/$name-offline"; done

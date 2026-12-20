@@ -15,6 +15,20 @@ Ravel restored and deeply verified the compact Project source archive, and
 the independently exported binary still reported the original Git revision.
 See [the exact receipt](SELF_HOSTING_RECEIPT.json).
 
+## Independent fresh rebuild
+
+The stronger replay control used Ravel revision
+`0bb36c87e12d72172ff437cd5ff4b7a1fb9d675a6875903d6c68fdf31c09daac`.
+Two fresh native Runs compiled independently from distinct checked-out
+directories, with no action-cache reuse in the second fresh Run.
+Both produced artifact
+`1032445c5f14b9f86400ef5bfad2011447249f50468a5bea5d1f22499567e1b4`,
+a 44,363,344-byte executable. The companion-only cached control still
+reused the engine and freshly verified it. Each fresh build cleaned
+the Ravel crate outputs, preserving only locked dependency cache;
+a compiler wrapper normalized source, target and registry paths.
+[Independent rebuild receipts](SELF_HOST_REPRODUCTION.jsonl).
+
 Reproduce on Linux with a built Ravel driver, the immutable Git input, a
 local Rust toolchain and its already populated offline Cargo cache:
 
