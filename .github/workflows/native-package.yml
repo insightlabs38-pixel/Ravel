@@ -5,6 +5,7 @@ on:
     paths:
       - '.github/workflows/native-package.yml'
       - 'scripts/package-portable.py'
+      - 'scripts/compare-native-zips.py'
   workflow_dispatch:
 permissions:
   contents: read
@@ -37,3 +38,8 @@ jobs:
           python-version: '3.12'
       - run: rustup toolchain install 1.85.1 --profile minimal
       - run: python scripts/package-portable.py HEAD "${{ runner.temp }}/ravel-native-${{ matrix.profile }}.zip" ${{ matrix.profile }}
+      - name: Compare an independently built core ZIP
+        if: matrix.profile == 'core'
+        run: |
+          python scripts/package-portable.py HEAD "${{ runner.temp }}/ravel-native-core-repeat.zip" core
+          python scripts/compare-native-zips.py "${{ runner.temp }}/ravel-native-core.zip" "${{ runner.temp }}/ravel-native-core-repeat.zip"

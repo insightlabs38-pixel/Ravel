@@ -23,3 +23,25 @@ and [macOS core](https://github.com/insightlabs38-pixel/Ravel/actions/runs/50564
 This establishes native execution and exact recovered payloads for those
 profiles. It does not publish a release or establish ZIP byte equality
 between independently built copies.
+
+## Independent ZIP builds
+
+Two clean Linux core build targets for the same commit, compiler
+(Rust 1.85.1), and architecture originally produced differing ZIP
+bytes. The executable included four references to its temporary source
+tree. The packaging compiler launcher now applies [Rust's path remapping](https://doc.rust-lang.org/rustc/remap-source-paths.html)
+to the temporary source, target, and Cargo registry paths after Cargo
+chooses its compiler arguments. This does not change application source
+or ZIP format. Native packaging requires its own compiler wrapper.
+
+Two independently built normalized ZIPs matched byte for byte:
+6,620,187 bytes, SHA-256
+`9761336dd921baa9296edc3fce06c6df4c9500118df530cf684f31a1c100cc78`.
+Both unpacked binaries passed the exact two-owner offline restore
+workflow. The separate ZIP comparator checks recorded files and byte
+equality; even two identical packages with an incorrect recorded
+payload fail it. [Exact before-and-after receipts](NATIVE_ZIP_REPEATABILITY.json).
+
+The native-package lane now repeats independent core builds on Windows
+and macOS. The Linux measurement does not imply equality between
+platforms, across different toolchains, or for a profile not tested.

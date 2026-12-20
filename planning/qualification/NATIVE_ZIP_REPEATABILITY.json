@@ -1,0 +1,77 @@
+{
+  "original_unmapped": {
+    "revision": "1c64c105d9305f4fb2012f86ac37ea9883164c8fdda95e7af7a20aa7430609d8",
+    "compile_targets": "independent empty build targets",
+    "profile": "core",
+    "scope": "Linux x86_64 same-toolchain archive byte reproducibility",
+    "builds": {
+      "first": {
+        "bytes": 6625880,
+        "sha256": "be002db4ad8e4f8b1706260d35facdee20dda30b36c873561be088bafec986a4",
+        "members": {
+          "ravel/QUICKSTART.txt": "2c0a2a09b43b756bab20574e4732226bc7fe127aa007f9a082727649b1baac73",
+          "ravel/manifest.json": "ce122d194f70be26fca404ebaee8fae82aabf1413798d760b8cbfe4ef3d43a07",
+          "ravel/ravel": "1476faace5637ee09553b62fa2a19ffc7b4176e9da52fa22cab3ed0fba189e17"
+        },
+        "temporary_source_prefix_mentions": 4
+      },
+      "second": {
+        "bytes": 6625904,
+        "sha256": "86906f9f014a5012d219e9a053433e75dcdcf66023ce9d6938bfb6c39a62e9bf",
+        "members": {
+          "ravel/QUICKSTART.txt": "2c0a2a09b43b756bab20574e4732226bc7fe127aa007f9a082727649b1baac73",
+          "ravel/manifest.json": "1f563132c5891d7f1ec73d843631ad7fa5a26539484b55617e3bfcae52bd772a",
+          "ravel/ravel": "9a5f8080af7b56b82682fe83a799014ef73c85956ed28a1799405cad972cc36f"
+        },
+        "temporary_source_prefix_mentions": 4
+      }
+    },
+    "identical": false
+  },
+  "normalized": {
+    "revision": "1c64c105d9305f4fb2012f86ac37ea9883164c8fdda95e7af7a20aa7430609d8",
+    "compile_targets": "independent empty build targets",
+    "profile": "core",
+    "scope": "Linux x86_64 same-toolchain archive byte reproducibility",
+    "builds": {
+      "alpha": {
+        "bytes": 6620187,
+        "sha256": "9761336dd921baa9296edc3fce06c6df4c9500118df530cf684f31a1c100cc78",
+        "members": {
+          "ravel/QUICKSTART.txt": "2c0a2a09b43b756bab20574e4732226bc7fe127aa007f9a082727649b1baac73",
+          "ravel/manifest.json": "cb3b6cbacccc2c361105aa2b5d0a03bad437a9b711ce552b3c3561564de0bb08",
+          "ravel/ravel": "cdf58638810a29d1292d84d605a6c4ca29a06a83729afed4806b178aaa6e61f8"
+        }
+      },
+      "beta": {
+        "bytes": 6620187,
+        "sha256": "9761336dd921baa9296edc3fce06c6df4c9500118df530cf684f31a1c100cc78",
+        "members": {
+          "ravel/QUICKSTART.txt": "2c0a2a09b43b756bab20574e4732226bc7fe127aa007f9a082727649b1baac73",
+          "ravel/manifest.json": "cb3b6cbacccc2c361105aa2b5d0a03bad437a9b711ce552b3c3561564de0bb08",
+          "ravel/ravel": "cdf58638810a29d1292d84d605a6c4ca29a06a83729afed4806b178aaa6e61f8"
+        }
+      }
+    },
+    "identical": true
+  },
+  "exact_byte_comparison": {
+    "archive_bytes": [
+      6620187,
+      6620187
+    ],
+    "archive_sha256": [
+      "9761336dd921baa9296edc3fce06c6df4c9500118df530cf684f31a1c100cc78",
+      "9761336dd921baa9296edc3fce06c6df4c9500118df530cf684f31a1c100cc78"
+    ],
+    "compiler": "rustc 1.85.1 (4eb161250 2025-03-15)",
+    "different_payload_members": [],
+    "features": [],
+    "identical": true,
+    "profile": "release-core",
+    "revision": "1c64c105d9305f4fb2012f86ac37ea9883164c8fdda95e7af7a20aa7430609d8",
+    "target": "x86_64-unknown-linux-gnu"
+  },
+  "unpacked_project_workflow_passed_on_all_builds": true,
+  "two_identical_but_altered_archives_with_invalid_manifest_refused": true
+}

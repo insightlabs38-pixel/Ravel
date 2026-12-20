@@ -41,12 +41,64 @@ def unpack_source(archive, target):
         z.extractall(target)
 
 
+# Inject source remaps through a native wrapper, after Cargo chooses its crate
+# metadata. Varying absolute build roots need not enter Cargo's own crate hash.
+RUSTC_PATH_WRAPPER = r"""
+use std::{env, ffi::OsString, process::{self, Command}};
+fn main() {
+    let mut arguments = env::args_os().skip(1);
+    let compiler = arguments.next().expect("Cargo did not provide a compiler");
+    let args: Vec<_> = arguments.collect();
+    let mut command = Command::new(compiler);
+    command.args(&args);
+    if args.iter().any(|arg| arg == "--crate-name") {
+        for (variable, normalized) in [
+            ("RAVEL_ZIP_SOURCE", "/ravel/build/source"),
+            ("RAVEL_ZIP_TARGET", "/ravel/build/target"),
+            ("RAVEL_ZIP_REGISTRY", "/ravel/build/registry"),
+        ] {
+            let root = env::var_os(variable).expect("missing native package path");
+            let mut flag = OsString::from("--remap-path-prefix=");
+            flag.push(&root);
+            flag.push("=");
+            flag.push(normalized);
+            command.arg(flag);
+            if cfg!(windows) {
+                let alternate = root.to_string_lossy().replace('\\', "/");
+                if alternate.as_str() != root.to_string_lossy().as_ref() {
+                    command.arg(format!("--remap-path-prefix={alternate}={normalized}"));
+                }
+            }
+        }
+    }
+    let status = command.status().expect("native package compiler launch failed");
+    process::exit(status.code().unwrap_or(1));
+}
+"""
+
+
+def install_remaps(source, target, env):
+    if env.get("RUSTC_WRAPPER") or env.get("RUSTC_WORKSPACE_WRAPPER"):
+        raise ValueError("native ZIP qualification needs the package's own compiler wrapper")
+    text = source.parent / "portable-remap.rs"
+    text.write_text(RUSTC_PATH_WRAPPER, encoding="utf-8")
+    executable = source.parent / ("portable-remap.exe" if os.name == "nt" else "portable-remap")
+    subprocess.run([env.get("RUSTC", "rustc"), str(text), "--edition=2021", "-O", "-o", str(executable)],
+                   env=env, check=True)
+    registry = Path(env.get("CARGO_HOME") or Path.home() / ".cargo") / "registry"
+    env.update(RUSTC_WRAPPER=str(executable), RUSTC_WORKSPACE_WRAPPER="",
+               RAVEL_ZIP_SOURCE=str(source.resolve()), RAVEL_ZIP_TARGET=str(target.resolve()),
+               RAVEL_ZIP_REGISTRY=str(registry.resolve()))
+
+
 def build(source, revision, epoch, full):
     env = os.environ.copy()
     if env.get("CARGO_BUILD_TARGET"):
         raise ValueError("native packaging requires CARGO_BUILD_TARGET to be unset")
     cache = Path(env.get("CARGO_TARGET_DIR") or source.parent / "target").absolute()
-    env["CARGO_TARGET_DIR"] = str(cache / "ravel-native-zip-v1" / revision)
+    target = cache / "ravel-native-zip-v2" / revision
+    env["CARGO_TARGET_DIR"] = str(target)
+    install_remaps(source, target, env)
     env.update(RAVEL_PACKAGE_REVISION=revision, SOURCE_DATE_EPOCH=str(epoch))
     cmd = ["cargo", "build", "--locked", "--release", "--bin", "ravel", "--message-format=json"]
     if full:
