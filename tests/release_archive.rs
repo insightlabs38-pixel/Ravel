@@ -350,12 +350,21 @@ fn archive_fixture(use_s3: bool, wide: bool, body_bank: bool) {
                 .next
                 .expect("4100+ retained generations must be pageable"),
         );
-        let suffix = project.rollout_pin_evidence(&pin_query).unwrap();
-        assert_eq!(suffix.scanned, 106);
-        assert_eq!(suffix.matches.len(), 1);
-        assert_eq!(suffix.matches[0].generation.id, latest.id);
-        assert!(suffix.matches[0].generation.desired);
-        assert!(suffix.next.is_none());
+        let mut scanned = prefix.scanned;
+        let mut matching = Vec::new();
+        while let Some(after) = pin_query.after {
+            let suffix = project.rollout_pin_evidence(&pin_query).unwrap();
+            assert!(suffix.scanned > 0);
+            assert!(suffix.next.is_none_or(|next| next > after));
+            scanned += suffix.scanned;
+            assert!(scanned <= 4202);
+            matching.extend(suffix.matches);
+            pin_query.after = suffix.next;
+        }
+        assert_eq!(scanned, 4202);
+        assert_eq!(matching.len(), 1);
+        assert_eq!(matching[0].generation.id, latest.id);
+        assert!(matching[0].generation.desired);
     }
 
     let mut export = call(&root);
