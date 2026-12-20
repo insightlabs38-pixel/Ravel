@@ -17,9 +17,9 @@ README, install/command guides and demo belong to the release phase.
 - **Release anchors:** inspect one native tag or page by exact name; create
   a branch from `tag:NAME` or `commit:FULL_ID` without switching. The
   [263-Commit workflow](subsystems/vcs/TAG_INVENTORY.md) passed deep verification.
-- **Known-good package: `1d7b2e5`.** Full Linux: 526 passed, zero failed,
-  66 dedicated ignores. Installed proof includes exact thin draft transport
-  and 335 files materialized from three offline repositories.
+- **Known-good package: `3c812b6`.** Full Linux: 530 passed, zero failed,
+  66 dedicated ignores. The unpacked build verified exact pinned workspace
+  comparison, physical Project pools and offline draft materialization.
   [Exact digest and checked builds](qualification/LOCAL_PACKAGE.md).
 - **Remote workspace:** verified local/S3 plain Project workspace export
   materializes selected exact pins with optional dependencies; the

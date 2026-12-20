@@ -18,6 +18,20 @@ script from that revision rather than expect an unstamped binary to qualify.
 
 ## Current private full build
 
+Exact Linux x86-64 source `3c812b67316455098f02a8fd0a7a95a6e5489a523f4fe3f7b387951ad9537600`:
+10,209,439 bytes, SHA-256 `90852bcf5449712bc63bd8c7a32ed7d875d69c5543b476acaa7d2173a94184cd`. Full Linux qualification passed
+**530 tests, zero failures**, with 66 dedicated ignores.
+The unpacked binary reproduced two independently writable workspaces,
+a two-physical-pool inventory with partial bindings, and all 335 draft
+files with the original sources offline. Strict lint, no-default checks,
+the protected Project workflow and 1 MiB CLI smoke passed.
+[Installed receipts](WORKSPACE_AND_STORAGE_INSTALLED_PROOF.json).
+[Hosted fast CI](https://github.com/insightlabs38-pixel/Ravel/actions/runs/50563683490)
+and [OCI qualification](https://github.com/insightlabs38-pixel/Ravel/actions/runs/50563683444)
+passed on this source. This is a private package, not a public release.
+
+## Previous offline draft transport and materialization build
+
 Exact Linux x86-64 source `1d7b2e5006c9a4e0a71105707f1dbedbf596156ff811220ee5fc7294c6f510f4`:
 10,160,366 bytes, SHA-256 `008a2345649e268a5556438892160f81b3587988af6b198d4c6032812fd34544`.
 Full qualification passed **526 tests, zero failures**, with 66 dedicated

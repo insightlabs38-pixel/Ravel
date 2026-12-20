@@ -430,3 +430,8 @@ Wrong-head refusal did not create the stage. The real RustFS lane also
 exercises reusing an already populated exact stage through the CLI. The
 local real-provider attempt exhausted fixture space before the new
 fetch case; use the independent hosted provider result for that case.
+
+The [exact hosted RustFS job](https://github.com/insightlabs38-pixel/Ravel/actions/runs/50563155875/job/156018062052)
+passed the CLI fetch case: 67,633,152 bytes of previously verified
+segments were reused with zero part body bytes fetched. The active
+branch and local file remained unchanged. Metadata requests still run.

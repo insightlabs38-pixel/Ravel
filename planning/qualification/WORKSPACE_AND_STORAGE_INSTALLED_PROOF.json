@@ -1,0 +1,256 @@
+{
+  "build": {
+    "arch": "x86_64",
+    "features": [
+      "backend",
+      "s3",
+      "signing"
+    ],
+    "os": "linux",
+    "revision": "3c812b67316455098f02a8fd0a7a95a6e5489a523f4fe3f7b387951ad9537600",
+    "schema": 1,
+    "version": "0.1.0"
+  },
+  "archive": {
+    "bytes": 10209439,
+    "sha256": "90852bcf5449712bc63bd8c7a32ed7d875d69c5543b476acaa7d2173a94184cd"
+  },
+  "linux_gate": {
+    "passed": 530,
+    "failed": 0,
+    "dedicated_ignores": 66,
+    "reported_test_groups": 76,
+    "strict_lint": true,
+    "one_mib_stack": true,
+    "protected_project_workflow": true
+  },
+  "installed_workspace": {
+    "git_pin": "b2e5797f6ebdac9998c35459681d4671c3276e8465bbc37a7386a55e833a7428",
+    "source_commits": 242,
+    "from": "ddbb07dea48012284a60280b64858a6affe8d36d5e355bb5b0298c81048405a3",
+    "to": "057c42ecb9ab6a3a7ada6b456592295c46904caf81148583adf9e3deccd69cae",
+    "distinct_writable_checkouts": true,
+    "dirty_preserved": true,
+    "mounted_diff_equals_exact_snapshot_diff": true,
+    "offline_layout": {
+      "project": "9d88f47e-d9fb-4860-94ab-4eb862f33665",
+      "from": {
+        "id": "5bc225a9-c94f-47e4-8fab-009efd8989ea",
+        "name": "Early",
+        "snapshot": "ddbb07dea48012284a60280b64858a6affe8d36d5e355bb5b0298c81048405a3",
+        "manifest": "a975ca97572b17f120408f7bc186bd9c62be2d8e9c1077e371b2b3eeeefeb4a3",
+        "content": "8c73ae185324d5e4a204b520f0fe43ee0f545637f1c1d8fca90073708ebc8f2c"
+      },
+      "to": {
+        "id": "40a82e3f-8943-41cb-8367-50254c697a56",
+        "name": "Later",
+        "snapshot": "057c42ecb9ab6a3a7ada6b456592295c46904caf81148583adf9e3deccd69cae",
+        "manifest": "ac2ad14a9bf486f3b0dbeec6733f92a8ea08b5f9c4092ffca33f251d4e01e2ed",
+        "content": "7522469c1a7522d6f9b3f182961402a111fff0b3cc9b22379af92147e3cb720b"
+      },
+      "manifest_change": {
+        "before": "a975ca97572b17f120408f7bc186bd9c62be2d8e9c1077e371b2b3eeeefeb4a3",
+        "after": "ac2ad14a9bf486f3b0dbeec6733f92a8ea08b5f9c4092ffca33f251d4e01e2ed",
+        "project_fields": [],
+        "components": [
+          {
+            "component": "1ba2ab42-9fef-4c01-b033-0541b8a497e2",
+            "kind": "modified",
+            "fields": [
+              "mount"
+            ],
+            "before_mount": "product/config",
+            "after_mount": "settings"
+          }
+        ]
+      },
+      "pins": [
+        {
+          "component": "e3093c19-b5e6-49c3-a21b-de438aa6058e",
+          "before": {
+            "repository": "ffdea8f2-a001-44fd-8aa7-5d7a0201a780",
+            "commit": "b121b9abfff8579a7f95ad11d78c6353f98e87e3719987279bea22228c9f941b",
+            "tree": "c350c33d8929f6fb694de06dd4259ae1199e43a0a1618c8ad5d584f878842b59"
+          },
+          "after": {
+            "repository": "ffdea8f2-a001-44fd-8aa7-5d7a0201a780",
+            "commit": "afa318aaec35873a50b97a431d5bdbf19e1cf3fcc2e6ae55db0e9076a4607762",
+            "tree": "fa2583372d25b607141ff28360be0aa9cb040c9c3b54ee7937240b675405f228"
+          }
+        }
+      ],
+      "files": null
+    }
+  },
+  "installed_pool_observation": {
+    "after_one_offline": {
+      "advisory": true,
+      "complete": false,
+      "pools": [
+        {
+          "components": [
+            {
+              "component": "545727b7-710d-4bf2-a5e4-840a4a8b394f",
+              "name": "first",
+              "repository": "2be88138-e980-4146-9d5d-d93a41342258"
+            }
+          ],
+          "pool": "f6c3736c-83a7-468a-b23f-48d2c652f9bc",
+          "storage": {
+            "advisory": true,
+            "loose": {
+              "allocated_bytes": 16384,
+              "file_bytes": 483,
+              "ordinary_files": 4,
+              "other_entries": 0
+            },
+            "scope": "bound_object_pool"
+          }
+        },
+        {
+          "components": [
+            {
+              "component": "736ec40d-e56f-4a6e-9cbf-a8b2b25d80b9",
+              "name": "main",
+              "repository": "490df65f-062e-4c72-baab-5b43a85d2cd4"
+            }
+          ],
+          "pool": "8699177e-9dad-4a91-8ef7-2f510ffdd508",
+          "storage": {
+            "advisory": true,
+            "blob_packs": {
+              "allocated_committed_and_catalog_bytes": 13324288,
+              "catalog_file_bytes": 118784,
+              "committed_files": 1,
+              "committed_pack_file_bytes": 13198257,
+              "distinct_blobs": 2407,
+              "record_copies": 2407,
+              "unregistered_entries": 0
+            },
+            "grouped_metadata": {
+              "allocated_bytes": 2764800,
+              "file_bytes": 2764311,
+              "records": 2400
+            },
+            "loose": {
+              "allocated_bytes": 0,
+              "file_bytes": 0,
+              "ordinary_files": 0,
+              "other_entries": 0
+            },
+            "scope": "bound_object_pool"
+          }
+        }
+      ],
+      "project": "73aca8bb-974a-4ffa-880b-42cc773df6b3",
+      "scope": "published_snapshot_bound_pools",
+      "snapshot": "02e55675850565175f2eb658f97a10fdfed241392983ce6ba94abd5d5c03c102",
+      "unavailable": [
+        {
+          "component": {
+            "component": "63e46745-b189-4e63-ad46-e34e879fc57e",
+            "name": "second",
+            "repository": "d752b63f-49db-4a66-9c81-d889a52bc590"
+          },
+          "reason": "No such file or directory (os error 2)"
+        }
+      ]
+    },
+    "complete": {
+      "advisory": true,
+      "complete": true,
+      "pools": [
+        {
+          "components": [
+            {
+              "component": "545727b7-710d-4bf2-a5e4-840a4a8b394f",
+              "name": "first",
+              "repository": "2be88138-e980-4146-9d5d-d93a41342258"
+            },
+            {
+              "component": "63e46745-b189-4e63-ad46-e34e879fc57e",
+              "name": "second",
+              "repository": "d752b63f-49db-4a66-9c81-d889a52bc590"
+            }
+          ],
+          "pool": "f6c3736c-83a7-468a-b23f-48d2c652f9bc",
+          "storage": {
+            "advisory": true,
+            "loose": {
+              "allocated_bytes": 16384,
+              "file_bytes": 483,
+              "ordinary_files": 4,
+              "other_entries": 0
+            },
+            "scope": "bound_object_pool"
+          }
+        },
+        {
+          "components": [
+            {
+              "component": "736ec40d-e56f-4a6e-9cbf-a8b2b25d80b9",
+              "name": "main",
+              "repository": "490df65f-062e-4c72-baab-5b43a85d2cd4"
+            }
+          ],
+          "pool": "8699177e-9dad-4a91-8ef7-2f510ffdd508",
+          "storage": {
+            "advisory": true,
+            "blob_packs": {
+              "allocated_committed_and_catalog_bytes": 13324288,
+              "catalog_file_bytes": 118784,
+              "committed_files": 1,
+              "committed_pack_file_bytes": 13198257,
+              "distinct_blobs": 2407,
+              "record_copies": 2407,
+              "unregistered_entries": 0
+            },
+            "grouped_metadata": {
+              "allocated_bytes": 2764800,
+              "file_bytes": 2764311,
+              "records": 2400
+            },
+            "loose": {
+              "allocated_bytes": 0,
+              "file_bytes": 0,
+              "ordinary_files": 0,
+              "other_entries": 0
+            },
+            "scope": "bound_object_pool"
+          }
+        }
+      ],
+      "project": "73aca8bb-974a-4ffa-880b-42cc773df6b3",
+      "scope": "published_snapshot_bound_pools",
+      "snapshot": "02e55675850565175f2eb658f97a10fdfed241392983ce6ba94abd5d5c03c102",
+      "unavailable": []
+    },
+    "git_pin": "71018a3e02d402313719e7084872696acadbfc46275ba58c91722aa4f68102f9"
+  },
+  "installed_offline_review_tree": {
+    "git_pin": "b2e5797f6ebdac9998c35459681d4671c3276e8465bbc37a7386a55e833a7428",
+    "occupied_view_unchanged": true,
+    "owners_offline": true,
+    "published": false,
+    "real_commits": 242,
+    "receipt": {
+      "components": 3,
+      "content": "86daad2c16702c7d5e8d0bb6f57548045b2710fdc750d6703573654799eb33fd",
+      "files": 335,
+      "project": "0884787d-3547-49fd-a2a7-378fb3f553de",
+      "selection": "5229eaf282c73f0f36c046ab2b6e078e55e40b5c242cb611ee15f17626a87691",
+      "snapshot_base": "51e63c985f74b6f11823a7fbe9ab8c63f5afe39a196ae704d518ce54c178026c"
+    },
+    "same_bytes_and_executable_modes": true
+  },
+  "separate_exact_source_hosted_fetch": {
+    "revision": "6c0c417316bd54e3ef0c76c2d448eaa875ca9295558666ab3f355c62616c0d8b",
+    "run_id": 50563155875,
+    "job_id": 156018062052,
+    "conclusion": "success",
+    "test": "segmented_standalone_blob_transfers_only_one_edited_part_on_real_provider",
+    "reused_bytes": 67633152,
+    "downloaded_part_bytes": 0,
+    "scope": "exact verified prior stage; fresh tracking ref, no checkout mutation"
+  }
+}
