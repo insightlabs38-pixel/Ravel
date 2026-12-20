@@ -143,6 +143,9 @@ pub(super) enum PipelineCommand {
         id: Uuid,
         #[arg(long)]
         project: bool,
+        /// Inspect an independent Run ledger without opening a Project.
+        #[arg(long, conflicts_with = "project")]
+        ledger: Option<std::path::PathBuf>,
     },
     /// List recent Run receipts.
     List {
@@ -150,6 +153,15 @@ pub(super) enum PipelineCommand {
         limit: usize,
         #[arg(long)]
         project: bool,
+        /// List an independent Run ledger without opening a Project.
+        #[arg(long, conflicts_with = "project")]
+        ledger: Option<std::path::PathBuf>,
+        /// Emit the next cursor for paging through older Runs.
+        #[arg(long)]
+        page: bool,
+        /// Continue from this exact Run ID, excluding it from the result.
+        #[arg(long)]
+        before: Option<Uuid>,
     },
     /// Request cooperative cancellation from an active runner.
     Cancel {
@@ -976,16 +988,42 @@ pub(super) fn run(cli: &crate::Cli, c: &PipelineCommand) -> io::Result<()> {
                 }
             }
         }
-        PipelineCommand::Status { id, project } => {
-            let context = Source::context(cli, *project)?;
-            print(
-                cli,
-                &RunStore::open(&context.metadata(), false)?.receipt(*id)?,
-            )
+        PipelineCommand::Status {
+            id,
+            project,
+            ledger,
+        } => {
+            let store = open_run_listing(cli, *project, ledger.as_deref())?;
+            print(cli, &store.receipt(*id)?)
         }
-        PipelineCommand::List { limit, project } => {
-            let context = Source::context(cli, *project)?;
-            let rows = RunStore::open(&context.metadata(), false)?.recent(*limit)?;
+        PipelineCommand::List {
+            limit,
+            project,
+            ledger,
+            page,
+            before,
+        } => {
+            let store = open_run_listing(cli, *project, ledger.as_deref())?;
+            if *page || before.is_some() {
+                let page = store.page(*limit, *before)?;
+                if cli.json {
+                    return writeln!(
+                        io::stdout().lock(),
+                        "{}",
+                        json!({
+                            "schema":1, "runs":page.runs, "next_before":page.next_before,
+                        })
+                    );
+                }
+                for row in page.runs {
+                    print(cli, &row)?;
+                }
+                if let Some(cursor) = page.next_before {
+                    writeln!(io::stdout().lock(), "Next page: --before {cursor}")?;
+                }
+                return Ok(());
+            }
+            let rows = store.recent(*limit)?;
             if cli.json {
                 writeln!(io::stdout().lock(), "{}", json!({"schema":1,"runs":rows}))
             } else {
@@ -1265,6 +1303,19 @@ pub(super) fn run(cli: &crate::Cli, c: &PipelineCommand) -> io::Result<()> {
         }
     }
 }
+fn open_run_listing(
+    cli: &crate::Cli,
+    project: bool,
+    ledger: Option<&std::path::Path>,
+) -> io::Result<RunStore> {
+    if let Some(ledger) = ledger {
+        RunStore::open_read_only(ledger)
+    } else {
+        let context = Source::context(cli, project)?;
+        RunStore::open(&context.metadata(), false)
+    }
+}
+
 fn print(cli: &crate::Cli, receipt: &RunReceipt) -> io::Result<()> {
     let mut out = io::stdout().lock();
     if cli.json {

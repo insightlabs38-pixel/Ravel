@@ -83,6 +83,12 @@ pub struct RunReceipt {
     pub attempts: Vec<AttemptReceipt>,
 }
 #[derive(Debug, Serialize)]
+pub struct RunPage {
+    pub runs: Vec<RunReceipt>,
+    pub next_before: Option<Uuid>,
+}
+
+#[derive(Debug, Serialize)]
 pub struct TaskReplay {
     pub task: String,
     pub producer: Uuid,
@@ -690,43 +696,155 @@ impl RunStore {
             .collect()
     }
 
+    /// Page using stable Run identity rather than an offset. Each page reads
+    /// its IDs and current receipts from one database snapshot.
+    pub fn page(&self, limit: usize, before: Option<Uuid>) -> io::Result<RunPage> {
+        if !(1..=100).contains(&limit) {
+            return Err(invalid("Run page needs 1–100 receipts"));
+        }
+        let mut db = self.connection()?;
+        let tx = db.transaction().map_err(sql_error)?;
+        let schema = version(&tx)?;
+        let mut keys = Self::paged_ids(&tx, schema, limit + 1, before)?;
+        let has_more = keys.len() > limit;
+        keys.truncate(limit);
+        let next_before = keys.last().copied().filter(|_| has_more);
+        let runs = keys
+            .into_iter()
+            .map(|id| Self::receipt_in(&tx, schema, id))
+            .collect::<io::Result<Vec<_>>>()?;
+        Ok(RunPage { runs, next_before })
+    }
+
     fn recent_ids(c: &Connection, schema: u32, limit: usize) -> io::Result<Vec<Uuid>> {
-        let read_ids = |sql: &str, limit: usize| -> io::Result<Vec<Uuid>> {
+        Self::paged_ids(c, schema, limit, None)
+    }
+
+    fn paged_ids(
+        c: &Connection,
+        schema: u32,
+        limit: usize,
+        before: Option<Uuid>,
+    ) -> io::Result<Vec<Uuid>> {
+        use rusqlite::OptionalExtension as _;
+
+        fn read_ids(
+            c: &Connection,
+            sql: &str,
+            params: impl rusqlite::Params,
+        ) -> io::Result<Vec<Uuid>> {
             let mut q = c.prepare(sql).map_err(sql_error)?;
             let rows = q
-                .query_map([limit], |row| row.get::<_, String>(0))
+                .query_map(params, |row| row.get::<_, String>(0))
                 .map_err(sql_error)?;
             rows.map(|row| row.map_err(sql_error)?.parse().map_err(io::Error::other))
                 .collect()
-        };
-        if schema >= 2 {
-            let ordered: bool = c.query_row(
-                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='ordered_runs')",
-                [],
-                |row| row.get(0),
-            ).map_err(sql_error)?;
-            if ordered {
-                let mut keys = read_ids(
-                    "SELECT run FROM ordered_runs ORDER BY sequence DESC LIMIT ?1",
-                    limit,
-                )?;
-                if keys.len() < limit {
-                    // Legacy entries never displace known new insertions.
-                    keys.extend(read_ids(
-                        "SELECT id FROM runs WHERE NOT EXISTS
-                            (SELECT 1 FROM ordered_runs WHERE run=runs.id)
-                         ORDER BY created_seconds DESC,id LIMIT ?1",
-                        limit - keys.len(),
-                    )?);
-                }
-                return Ok(keys);
-            }
-            return read_ids(
-                "SELECT id FROM runs ORDER BY created_seconds DESC,id LIMIT ?1",
-                limit,
-            );
         }
-        read_ids("SELECT id FROM runs ORDER BY id LIMIT ?1", limit)
+
+        let before = before.map(|id| id.to_string());
+        let missing = || {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                "Run cursor does not exist in this ledger",
+            )
+        };
+        if schema < 2 {
+            return match before {
+                Some(before) => {
+                    let present = c
+                        .query_row(
+                            "SELECT EXISTS(SELECT 1 FROM runs WHERE id=?1)",
+                            [&before],
+                            |row| row.get::<_, bool>(0),
+                        )
+                        .map_err(sql_error)?;
+                    if !present {
+                        return Err(missing());
+                    }
+                    read_ids(
+                        c,
+                        "SELECT id FROM runs WHERE id>?1 ORDER BY id LIMIT ?2",
+                        params![before, limit],
+                    )
+                }
+                None => read_ids(c, "SELECT id FROM runs ORDER BY id LIMIT ?1", [limit]),
+            };
+        }
+        let ordered = c.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='ordered_runs')",
+            [], |row| row.get::<_, bool>(0),
+        ).map_err(sql_error)?;
+        let mut keys = Vec::new();
+        let mut legacy_boundary = before.as_deref();
+        if ordered {
+            let sequence = before
+                .as_ref()
+                .map(|before| {
+                    c.query_row(
+                        "SELECT sequence FROM ordered_runs JOIN runs ON runs.id=ordered_runs.run WHERE run=?1",
+                        [before],
+                        |row| row.get::<_, i64>(0),
+                    )
+                    .optional()
+                    .map_err(sql_error)
+                })
+                .transpose()?
+                .flatten();
+            keys = match (before.as_ref(), sequence) {
+                (Some(_), Some(upper)) => {
+                    legacy_boundary = None;
+                    read_ids(
+                        c,
+                        "SELECT run FROM ordered_runs WHERE sequence<?1 ORDER BY sequence DESC LIMIT ?2",
+                        params![upper, limit],
+                    )?
+                }
+                (None, _) => read_ids(
+                    c,
+                    "SELECT run FROM ordered_runs ORDER BY sequence DESC LIMIT ?1",
+                    [limit],
+                )?,
+                (Some(_), None) => Vec::new(),
+            };
+        }
+        if keys.len() == limit {
+            return Ok(keys);
+        }
+        // Legacy rows sort after all sequenced Runs. A cursor in legacy
+        // space does not move back into the ordered sequence.
+        let remaining = limit - keys.len();
+        let legacy = if ordered {
+            "NOT EXISTS (SELECT 1 FROM ordered_runs WHERE run=runs.id)"
+        } else {
+            "1"
+        };
+        let sql_base = format!("SELECT id FROM runs WHERE {legacy}");
+        if let Some(before) = legacy_boundary {
+            let seconds = c
+                .query_row(
+                    "SELECT created_seconds FROM runs WHERE id=?1",
+                    [before],
+                    |row| row.get::<_, i64>(0),
+                )
+                .optional()
+                .map_err(sql_error)?
+                .ok_or_else(missing)?;
+            keys.extend(read_ids(
+                c,
+                &format!(
+                    "{sql_base} AND (created_seconds<?1 OR (created_seconds=?1 AND id>?2))
+                 ORDER BY created_seconds DESC,id LIMIT ?3"
+                ),
+                params![seconds, before, remaining],
+            )?);
+        } else {
+            keys.extend(read_ids(
+                c,
+                &format!("{sql_base} ORDER BY created_seconds DESC,id LIMIT ?1"),
+                [remaining],
+            )?);
+        }
+        Ok(keys)
     }
 
     /// Newest recorded full success for the exact source and intended pipeline.
@@ -951,6 +1069,68 @@ mod recent_snapshot_tests {
         assert_eq!(original.impact, retried.impact);
         assert!(!retried.full_coverage);
         assert_eq!(retried.attempts[0].state, "queued");
+    }
+
+    #[test]
+    fn keyset_pages_walk_modern_and_legacy_runs_without_readmitting_newer_inserts() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = RunStore::open(temp.path(), true).unwrap();
+        let definition = Pipeline::parse(
+            "schema=1\nname='pagination'\n[[tasks]]\nname='build'\nargv=['build']\n",
+        )
+        .unwrap();
+        let plan = PipelinePlan {
+            pipeline: definition.identity().unwrap(),
+            order: definition.order().unwrap(),
+            definition,
+            history: ObjectId([1; 32]),
+            content: ObjectId([2; 32]),
+            config: ObjectId([3; 32]),
+        };
+        let expected_ids = (1..=218).map(Uuid::from_u128).collect::<Vec<_>>();
+        let legacy = [expected_ids[1], expected_ids[19], expected_ids[87]];
+        let mut db = store.connection().unwrap();
+        let write = db.transaction().unwrap();
+        for &id in &expected_ids {
+            RunStore::insert_execution(&write, id, &plan, RunScope::Full, None).unwrap();
+        }
+        for id in legacy {
+            write
+                .execute("DELETE FROM ordered_runs WHERE run=?1", [id.to_string()])
+                .unwrap();
+        }
+        write
+            .execute("UPDATE runs SET created_seconds=42", [])
+            .unwrap();
+        write.commit().unwrap();
+
+        let mut expected = expected_ids
+            .into_iter()
+            .rev()
+            .filter(|id| !legacy.contains(id))
+            .collect::<Vec<_>>();
+        expected.extend(legacy);
+        let mut cursor = None;
+        let mut found = Vec::new();
+        for size in [71, 100, 45, 12] {
+            let page = store.page(size, cursor).unwrap();
+            found.extend(page.runs.into_iter().map(|run| run.id));
+            cursor = page.next_before;
+            if found.len() == 71 {
+                let newest = store.record(&plan).unwrap();
+                assert!(!expected.contains(&newest));
+            }
+        }
+        assert_eq!(found, expected);
+        assert!(cursor.is_none());
+        let only_legacy = store.page(1, Some(legacy[0])).unwrap();
+        assert_eq!(only_legacy.runs[0].id, legacy[1]);
+        assert_eq!(only_legacy.next_before, Some(legacy[1]));
+        assert_eq!(store.page(1, Some(legacy[2])).unwrap().runs.len(), 0);
+        assert_eq!(
+            store.page(20, Some(Uuid::nil())).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
     }
 
     #[test]

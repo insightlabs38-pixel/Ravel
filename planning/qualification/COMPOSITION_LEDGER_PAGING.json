@@ -1,0 +1,1 @@
+{"all_exact_run_ids_read_without_duplicates":true,"all_experimental_checkouts_discarded":true,"complete_coverage_of_combinations":true,"fresh_exact_runs":510,"independent_components":9,"minimal_observed_failures":[["tool","noise"],["dep","app"]],"observations_including_anchors":512,"observed_non_monotonicity":true,"project_publish_ref_unchanged":true,"read_only_page_count":7}

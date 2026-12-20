@@ -1133,3 +1133,63 @@ fn output_budget_is_required_before_any_blob_write() {
 fn artifact_capture_and_export_can_exceed_the_default_512_mib() {
     capture_with_explicit_budget(true);
 }
+
+#[test]
+fn pipeline_lists_and_reads_independent_ledgers_without_repository_context() {
+    use ravel::{
+        object::blob_id,
+        pipeline::{Pipeline, PipelinePlan},
+        run_store::RunStore,
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let ledger = temp.path().join("isolated-ledger");
+    std::fs::create_dir(&ledger).unwrap();
+    let store = RunStore::open(&ledger, true).unwrap();
+    let definition =
+        Pipeline::parse("schema=1\nname='records'\n[[tasks]]\nname='test'\nargv=['test']\n")
+            .unwrap();
+    let plan = PipelinePlan {
+        pipeline: definition.identity().unwrap(),
+        order: definition.order().unwrap(),
+        definition,
+        history: blob_id(b"pagination history"),
+        content: blob_id(b"pagination content"),
+        config: blob_id(b"pagination configuration"),
+    };
+    let oldest = store.record(&plan).unwrap();
+    let previous = store.record(&plan).unwrap();
+    let newest = store.record(&plan).unwrap();
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_ravel"))
+            .arg("--at")
+            .arg(temp.path())
+            .args(["--json", "pipeline"])
+            .args(args)
+            .arg("--ledger")
+            .arg(&ledger)
+            .output()
+            .unwrap()
+    };
+    let parsed = |r: std::process::Output| {
+        assert!(r.status.success(), "{r:?}");
+        serde_json::from_slice::<serde_json::Value>(&r.stdout).unwrap()
+    };
+    let first = parsed(run(&["list", "--page", "--limit", "2"]));
+    assert_eq!(first["runs"][0]["id"], newest.to_string());
+    assert_eq!(first["runs"][1]["id"], previous.to_string());
+    let cursor = first["next_before"].as_str().unwrap();
+    assert_eq!(cursor, previous.to_string());
+    let second = parsed(run(&["list", "--before", cursor]));
+    assert_eq!(second["runs"].as_array().unwrap().len(), 1);
+    assert_eq!(second["runs"][0]["id"], oldest.to_string());
+    assert!(second["next_before"].is_null());
+    let shown = parsed(run(&["status", &oldest.to_string()]));
+    assert_eq!(shown["run"]["id"], oldest.to_string());
+    let legacy = parsed(run(&["list"]));
+    assert!(legacy.get("next_before").is_none());
+    assert!(
+        !run(&["list", "--before", &uuid::Uuid::nil().to_string()])
+            .status
+            .success()
+    );
+}

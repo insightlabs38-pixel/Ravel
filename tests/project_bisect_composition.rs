@@ -377,6 +377,7 @@ needs=['check']
     if large {
         assert_eq!(observations, 512);
         let mut identities = std::collections::BTreeSet::new();
+        let mut run_ids = std::collections::BTreeSet::new();
         for row in report["observations"].as_array().unwrap() {
             let count = ["passes", "failures", "inconclusive"]
                 .iter()
@@ -395,6 +396,7 @@ needs=['check']
                 if id == pass.id || id == fail.id {
                     continue;
                 }
+                assert!(run_ids.insert(id.to_string()));
                 let run = probe.receipt(id).unwrap();
                 assert!(!run.full_coverage);
                 assert_eq!(run.history, row["identity"].as_str().unwrap());
@@ -422,12 +424,40 @@ needs=['check']
             })
             .count();
         assert_eq!(experiments, 510);
+        let mut paged_ids = std::collections::BTreeSet::new();
+        let mut cursor = None::<String>;
+        let mut pages = 0;
+        loop {
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_ravel"));
+            cmd.args(["--json", "pipeline", "list", "--ledger"])
+                .arg(&ledger)
+                .args(["--page", "--limit", "73"]);
+            if let Some(before) = &cursor {
+                cmd.args(["--before", before]);
+            }
+            let listed = cmd.output().unwrap();
+            assert!(listed.status.success(), "{listed:?}");
+            let page: serde_json::Value = serde_json::from_slice(&listed.stdout).unwrap();
+            for run in page["runs"].as_array().unwrap() {
+                assert!(paged_ids.insert(run["id"].as_str().unwrap().to_owned()));
+                assert_eq!(run["full_coverage"], false);
+            }
+            pages += 1;
+            assert!(pages <= 7);
+            cursor = page["next_before"].as_str().map(str::to_owned);
+            if cursor.is_none() {
+                break;
+            }
+        }
+        assert_eq!(pages, 7);
+        assert_eq!(paged_ids, run_ids);
         println!(
             "{}",
             serde_json::json!({
                 "independent_components":9,"fresh_exact_runs":experiments,"observations_including_anchors":observations,
                 "minimal_observed_failures":report["minimal_observed_failures"],"observed_non_monotonicity":report["non_monotone"],
                 "complete_coverage_of_combinations":report["fully_observed"],"all_experimental_checkouts_discarded":true,
+            "read_only_page_count":pages,"all_exact_run_ids_read_without_duplicates":true,
                 "project_publish_ref_unchanged":project.snapshot_ref(&main).unwrap()==Some(bad),
             })
         );
