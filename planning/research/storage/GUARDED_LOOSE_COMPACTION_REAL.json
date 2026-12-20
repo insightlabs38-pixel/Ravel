@@ -1,0 +1,33 @@
+{
+  "git_sources": {
+    "engine_old": "85a3066977ec224b52875b67d8b657814a92214fb35cd9ba56fb38e2a2f0ffe3",
+    "engine_new": "9783725750e4cd01ec65b090b9398d1b580dcafb152cf6fec1b7183ba699beb3",
+    "qoi": "ffb2d2cb74a1de60819b21b939f7209aa53e91c1"
+  },
+  "native_pins": [
+    "997fb5d0437a5157cc70d4082823fb1a01a024dc7dd9dd0145f6ca5d88472d76",
+    "c58b317a751fb3b0f7da26e2f796141ab5235a27cb644a55bca05ce3cc42377c",
+    "62f35b236cbf23e6a0f8ad800f2234b0c25d12121851773039346d2b4b302064"
+  ],
+  "loose_namespace_allocated_bytes": {
+    "before": 6811648,
+    "after": 884736
+  },
+  "compaction": {
+    "already_packed": 0,
+    "applied": true,
+    "pack": "1d833fd038d3290a4bc202b1ccbd7388110a0595106310b6067e9f6926661f5f",
+    "pool": "b22d7662-8e88-4399-bbcc-512d814f5531",
+    "redundant_loose_bytes": 5404865,
+    "redundant_loose_files": 226,
+    "removed_loose_files": 226,
+    "root_set": "27010c230cd25684fd48f9c770d676555467e13862f058a77a1021245d6e067d",
+    "selected": 226
+  },
+  "same_roots": true,
+  "two_readers_verified": true,
+  "old_and_new_trees_exact": true,
+  "retained_unique_staged_data": true,
+  "verified_offline_snapshot": "67734dca2839f3b79de807bbffde96fb3679424c39e26b74e937c814e4e681fe",
+  "previous_reader_revision": "4c44c0d14107771485de4085a644722817d5b1401b375617d7ce0b8c09e7cbe5"
+}

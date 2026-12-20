@@ -615,6 +615,47 @@ fn directory(root: &Path, create: bool) -> io::Result<Option<PathBuf>> {
     Ok(Some(path))
 }
 
+/// Require both the original and effective reader to resolve these Blobs
+/// to the same already-verified pack. Only used under guarded maintenance.
+#[cfg(unix)]
+pub(crate) fn require_shared_compaction_routes(
+    pool: &Path,
+    expected: ObjectId,
+    blobs: &[ObjectId],
+) -> io::Result<()> {
+    let root = directory(pool, false)?
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "Blob catalog is absent"))?;
+    if !fs::symlink_metadata(root.join("state.sqlite"))?.is_file() {
+        return invalid("live Blob catalog index is not ordinary");
+    }
+    let db = database(&root, false)?;
+    if version(&db)? != 1 {
+        return invalid("unknown packed Blob catalog version");
+    }
+    let locator = if relayout::has_routes(&db)? {
+        "SELECT p.identity, a.identity FROM packed_blobs b
+         LEFT JOIN packed_routes r USING(blob)
+         JOIN packs p ON p.seq=b.pack
+         JOIN packs a ON a.seq=COALESCE(r.pack,b.pack) WHERE b.blob=?1"
+    } else {
+        "SELECT p.identity,p.identity FROM packed_blobs b
+         JOIN packs p ON p.seq=b.pack WHERE b.blob=?1"
+    };
+    let mut statement = db.prepare(locator).map_err(sql_error)?;
+    for blob in blobs {
+        let found = statement
+            .query_row([&blob.0[..]], |row| {
+                Ok((ObjectId(row.get(0)?), ObjectId(row.get(1)?)))
+            })
+            .optional()
+            .map_err(sql_error)?;
+        if found != Some((expected, expected)) {
+            return invalid("selected Blob does not have the expected legacy and active pack");
+        }
+    }
+    Ok(())
+}
+
 fn version(c: &Connection) -> io::Result<u32> {
     c.query_row("PRAGMA user_version", [], |row| row.get(0))
         .map_err(sql_error)

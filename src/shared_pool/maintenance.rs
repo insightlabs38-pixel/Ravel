@@ -24,6 +24,10 @@ impl SharedLease {
     pub(crate) fn covers(&self, root: &Path) -> io::Result<bool> {
         Ok(self.root == same_file::Handle::from_path(root)?)
     }
+    #[cfg(unix)]
+    pub(super) fn covers_directory(&self, root: &Dir) -> io::Result<bool> {
+        Ok(self.root == same_file::Handle::from_file(root.try_clone()?.into_std_file())?)
+    }
 }
 impl Drop for SharedLease {
     fn drop(&mut self) {

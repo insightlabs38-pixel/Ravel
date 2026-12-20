@@ -362,3 +362,29 @@ before the response returns, and the report is not an apply token.
 In the three-owner test, a staged Blob and published Project Snapshot
 remained retained, the one unrelated Blob was reported, and its bytes
 were left intact.
+
+### Compact exact duplicate loose Blobs
+
+On Unix, `ravel pool compact-loose PATH --expect-pool UUID
+--expect-root-set ROOT --expect-pack PACK --blob ID` previews an explicit
+set of redundant loose files; repeat `--blob` to select more. Obtain
+`ROOT` from a deep frozen audit and `PACK` from a verified pack attachment.
+By default nothing is removed. With `--apply`, the exclusive format-4
+lease covers a new deep audit and removal. The named pack must serve
+every selected Blob through both the original and active locators, and
+every remaining loose copy is verified before the first removal.
+
+Only duplicate loose names are removed. The pack, logical Blobs, refs,
+and pinned roots remain. An interrupted command may remove a subset:
+rerun with the same expected pins to check the rest. The command refuses
+loose-only Blobs, conflicting handles, stale roots and ordinary pools.
+It is not reachability GC or authority to retire a pack. A route census
+with zero active uses does not prove a pack is unneeded by older locators.
+
+A disposable Ravel + QOI Project retired 226 duplicate loose files,
+reducing its loose namespace from 6,811,648 to 884,736 allocated bytes.
+Two unchanged readers verified the existing source history, both Ravel
+trees and QOI materialized exactly, and the portable Project Snapshot
+verified after both owners and their shared pool were moved offline.
+The process-cut fixture also verified continuation between two removals.
+[Real receipt](../../research/storage/GUARDED_LOOSE_COMPACTION_REAL.json).

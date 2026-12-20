@@ -938,7 +938,7 @@ fn bounded_envelope(
     Ok((codec, decoded, stored))
 }
 
-fn verify_blob_bytes(
+pub(crate) fn verify_blob_bytes(
     file: &mut File,
     expected: ObjectId,
     length: Option<u64>,

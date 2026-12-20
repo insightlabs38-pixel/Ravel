@@ -32,6 +32,10 @@ use uuid::Uuid;
 
 pub use crate::pack_catalog::PackedInventory;
 mod checkpoint;
+#[cfg(unix)]
+mod loose_compaction;
+#[cfg(unix)]
+pub use loose_compaction::LooseCompaction;
 pub(crate) mod maintenance;
 pub use checkpoint::{
     PoolCheckpoint, PoolCheckpointOptions, PoolRecoveryCheck, PoolRecoveryOptions,

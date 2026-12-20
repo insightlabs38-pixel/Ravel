@@ -8,6 +8,11 @@ The owner controls the video merge, public releases and submission.
 H12 and H33 supplement v2.2. Work from evidence, not prompt labels.
 
 ## Qualified checkpoints
+- **Guarded duplicate compaction:** a Ravel + QOI Project retired 226
+  exact duplicate loose files without changing any roots, locators or
+  packs. Both native readers verified, and the Project Snapshot recovered
+  offline. This is not unreachable-object or pack GC.
+  [Real receipt](research/storage/GUARDED_LOOSE_COMPACTION_REAL.json).
 - **SQLite replacement on Linux** `4c44c0d`: 753 passed, no failures,
   94 dedicated ignores; 1 MiB CLI, protected Project, exact thin restore,
   last-healthy recovery, and offline historical preview. The executable
@@ -113,7 +118,7 @@ H12 and H33 supplement v2.2. Work from evidence, not prompt labels.
   concise judging docs, checksummed builds and the one-command gate ready.
   Preserve time for owner review, and stop judged work at 18:00 UTC.
 - No public release, submission, main promotion or filming without owner
-  authorization. Do not enable implicit remote reads, live reclamation,
+  authorization. Do not enable implicit remote reads, unreachable-object reclamation,
   unqualified isolation, or in-place Windows topology.
 
 Run `bash scripts/qualify-local.sh --full` or the

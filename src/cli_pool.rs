@@ -32,6 +32,22 @@ pub(super) enum PoolCommand {
         #[arg(long, default_value_t = 0)]
         top_unseen: usize,
     },
+    /// Preview or retire exact redundant loose Blobs from a guarded pool (Unix).
+    #[cfg(unix)]
+    CompactLoose {
+        path: PathBuf,
+        #[arg(long)]
+        expect_pool: uuid::Uuid,
+        #[arg(long)]
+        expect_root_set: ravel::object::ObjectId,
+        #[arg(long)]
+        expect_pack: ravel::object::ObjectId,
+        #[arg(long, required = true)]
+        blob: Vec<ravel::object::ObjectId>,
+        /// Remove only the duplicate loose names; the checked pack is retained.
+        #[arg(long)]
+        apply: bool,
+    },
     /// List repository enrollments without changing any objects or refs.
     Status { path: PathBuf },
     /// Rebind the selected repository to its same relocated shared pool; never removes storage.
@@ -120,6 +136,40 @@ pub(super) enum PoolCommand {
     },
 }
 pub(super) fn run(cli: &crate::Cli, command: &PoolCommand) -> io::Result<()> {
+    #[cfg(unix)]
+    if let PoolCommand::CompactLoose {
+        path,
+        expect_pool,
+        expect_root_set,
+        expect_pack,
+        blob,
+        apply,
+    } = command
+    {
+        let receipt = SharedPool::compact_guarded_loose_blobs(
+            path,
+            *expect_pool,
+            *expect_root_set,
+            *expect_pack,
+            blob.clone(),
+            *apply,
+        )?;
+        let mut out = io::stdout().lock();
+        return if cli.json {
+            writeln!(out, "{}", json!({"schema":1,"loose_compaction":receipt}))
+        } else {
+            writeln!(
+                out,
+                "{} {} exact duplicate loose files ({} bytes); {} already pack-only. Pack {} retained.",
+                if *apply { "Removed" } else { "Found" },
+                receipt.redundant_loose_files,
+                receipt.redundant_loose_bytes,
+                receipt.already_packed,
+                receipt.pack,
+            )
+        };
+    }
+
     if let PoolCommand::MaintenancePlan {
         path,
         expect_pool,
@@ -466,6 +516,8 @@ pub(super) fn run(cli: &crate::Cli, command: &PoolCommand) -> io::Result<()> {
             }
         }
         PoolCommand::Status { path } => SharedPool::open(path)?,
+        #[cfg(unix)]
+        PoolCommand::CompactLoose { .. } => unreachable!(),
         PoolCommand::Audit { .. }
         | PoolCommand::Rebind { .. }
         | PoolCommand::Checkpoint { .. }
