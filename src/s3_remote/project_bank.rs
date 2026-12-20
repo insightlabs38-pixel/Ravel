@@ -205,13 +205,13 @@ impl Descriptor {
         budget_limit: Option<u64>,
         mut visit: impl FnMut(ObjectId, Kind, &'a BankRecord),
     ) -> io::Result<u64> {
-        if !matches!(self.schema, 1..=3)
+        if !matches!(self.schema, 1..=4)
             || self.project != project
             || self.snapshot != snapshot.to_string()
             || self.header.is_empty()
             || self.header.len() > crate::project_exchange::MAX_HEADER
             || self.records.len()
-                > if self.schema == 3 {
+                > if self.schema >= 3 {
                     paged::MAX_RECORDS
                 } else {
                     MAX_BANK_OBJECTS
@@ -335,7 +335,17 @@ impl S3Remote {
         branch: &BranchName,
         expected: Option<ObjectId>,
     ) -> io::Result<ProjectExchangeReceipt> {
-        self.push_project_bank_with_policy(project, source, branch, expected, true, || {})
+        self.push_project_bank_with_policy(project, source, branch, expected, 3, || {})
+    }
+
+    pub fn push_project_with_compact_catalog(
+        &self,
+        project: &Project,
+        source: &SnapshotSelector,
+        branch: &BranchName,
+        expected: Option<ObjectId>,
+    ) -> io::Result<ProjectExchangeReceipt> {
+        self.push_project_bank_with_policy(project, source, branch, expected, 4, || {})
     }
 
     pub(super) fn push_project_bank_with(
@@ -346,7 +356,7 @@ impl S3Remote {
         expected: Option<ObjectId>,
         before_publish: impl FnOnce(),
     ) -> io::Result<ProjectExchangeReceipt> {
-        self.push_project_bank_with_policy(project, source, branch, expected, false, before_publish)
+        self.push_project_bank_with_policy(project, source, branch, expected, 1, before_publish)
     }
 
     fn push_project_bank_with_policy(
@@ -355,7 +365,7 @@ impl S3Remote {
         source: &SnapshotSelector,
         branch: &BranchName,
         expected: Option<ObjectId>,
-        mut paged_bank: bool,
+        mut catalog_schema: u8,
         before_publish: impl FnOnce(),
     ) -> io::Result<ProjectExchangeReceipt> {
         let project_id = project.info().id;
@@ -373,6 +383,7 @@ impl S3Remote {
         let mut receipt = plan.receipt;
         let mut earlier = BTreeMap::new();
         let mut previous_header = None;
+        let mut previous_schema = 0;
         if let Some((row, _)) = &old {
             if let Some(bank) = &row.bank {
                 let base = previous
@@ -382,7 +393,8 @@ impl S3Remote {
                     project_id,
                     base,
                 )?;
-                paged_bank |= descriptor.schema == 3;
+                previous_schema = descriptor.schema;
+                catalog_schema = catalog_schema.max(previous_schema);
                 previous_header = Some(descriptor.header);
                 for record in descriptor.records {
                     earlier.insert(
@@ -420,7 +432,11 @@ impl S3Remote {
             .flat_map(|row| row.parts.iter())
             .map(|part| (part.id.as_str(), part))
             .collect::<BTreeMap<_, _>>();
-        let reconcile = previous == Some(target) && previous_header.is_some();
+        let same_snapshot = previous == Some(target) && previous_header.is_some();
+        let upgrading_catalog =
+            same_snapshot && catalog_schema >= 3 && catalog_schema > previous_schema;
+        let reconcile = same_snapshot && !upgrading_catalog;
+        let paged_bank = catalog_schema >= 3;
         let mode = match old {
             Some((_, version)) if version.e_tag.is_some() => PutMode::Update(version),
             Some(_) => return Err(invalid("S3 Project ref has no ETag for compare-and-swap")),
@@ -430,7 +446,7 @@ impl S3Remote {
             self.transport.require_conditional_puts()?;
         }
         let header = String::from_utf8(plan.header).map_err(io::Error::other)?;
-        if reconcile && previous_header.as_deref() != Some(header.as_str()) {
+        if same_snapshot && previous_header.as_deref() != Some(header.as_str()) {
             return Err(invalid(
                 "S3 Project bank does not name the exact local Snapshot header",
             ));
@@ -557,7 +573,7 @@ impl S3Remote {
             }
         }
         self.confirm_project_records(pending, &mut admitted, &mut transferred)?;
-        if reconcile && admitted.len() != earlier.len() {
+        if same_snapshot && admitted.len() != earlier.len() {
             return Err(invalid(
                 "S3 Project bank lists objects outside the local exact closure",
             ));
@@ -566,7 +582,7 @@ impl S3Remote {
         if !reconcile {
             let descriptor = Descriptor {
                 schema: if paged_bank {
-                    3
+                    catalog_schema
                 } else if admitted.values().any(|row| !row.parts.is_empty()) {
                     2
                 } else {
@@ -579,7 +595,7 @@ impl S3Remote {
             };
             descriptor.validate(project_id, target, self.project_byte_budget, |_, _, _| {})?;
             let bank = if paged_bank {
-                self.publish_paged_descriptor(descriptor)?
+                self.publish_paged_descriptor(descriptor, catalog_schema == 4)?
             } else {
                 self.publish_bank_root(encode(&descriptor)?)?
             };
@@ -940,7 +956,7 @@ impl S3Remote {
         snapshot: ObjectId,
     ) -> io::Result<(Descriptor, usize)> {
         let raw = self.fetch_bank_root(bank)?;
-        if raw.bytes.starts_with(paged::MAGIC) {
+        if paged::is_paged(&raw.bytes) {
             let (descriptor, size) = self.read_paged_descriptor(&raw.bytes, project, snapshot)?;
             self.check_bank_profile(&descriptor)?;
             Ok((descriptor, size))
@@ -956,7 +972,7 @@ impl S3Remote {
         snapshot: ObjectId,
     ) -> io::Result<ExportCatalog<'_>> {
         let raw = self.fetch_bank_root(bank)?;
-        if raw.bytes.starts_with(paged::MAGIC) {
+        if paged::is_paged(&raw.bytes) {
             Ok(ExportCatalog::Paged(paged::SelectedCatalog::open(
                 self, &raw.bytes, project, snapshot,
             )?))

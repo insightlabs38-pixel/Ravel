@@ -771,3 +771,20 @@ writes. Ravel still restored the whole two-component Project (including
 an exact 72 MiB segmented file) and a separate packed QOI component.
 A wrong Snapshot or missing page left no destination. This is
 read-only recovery, not mutable replication or privileged mirror setup.
+
+### Compact authenticated catalog pages
+
+`project-push --compact-catalog` opts into bounded compression while
+retaining the existing page ranges and independent per-page identity.
+An exact already-published Snapshot may be upgraded through a guarded
+ref write; ordinary repeats preserve the new layout. Readers verify
+encoded length, frame, decoded length, canonical rows and exact
+component closure. Older readers reject the new root marker. Ordinary
+and uncompressed paged layouts remain supported.
+
+On the [RustFS Project](../../research/exchange/S3_COMPACT_CATALOG_RUSTFS.json)
+with a long component and the real QOI history, 256 pages used 565,526
+encoded catalog bytes instead of 1,351,678. The exact Snapshot upgrade
+uploaded no object bodies, and packed QOI recovery used 548,872 catalog
+bytes instead of 1,308,381. Whole restore verified all 9,123 objects
+with source offline. These are control-byte results, not latency claims.

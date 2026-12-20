@@ -23,6 +23,11 @@ ns="paged-$(basename "$root")"
 r() { local at=$1; shift; "$bin" --json --at "$root/$at" "$@"; }
 remote() { local at=$1; shift; r "$at" remote s3 --endpoint "$RAVEL_S3_TEST_ENDPOINT" \
     --bucket "$RAVEL_S3_TEST_BUCKET" --region us-east-1 --prefix "$ns" "$@"; }
+get() {
+    curl -fsS --max-time 20 --aws-sigv4 'aws:amz:us-east-1:s3' \
+        --user "$AWS_ACCESS_KEY_ID:$AWS_SECRET_ACCESS_KEY" \
+        "$RAVEL_S3_TEST_ENDPOINT/$RAVEL_S3_TEST_BUCKET/$ns/$1"
+}
 git init -q --bare --initial-branch=main "$root/native-input.git"
 python3 - "$count" <<'PY' | git -C "$root/native-input.git" fast-import --quiet
 import sys
@@ -70,6 +75,41 @@ if (( count >= 131072 )); then
 fi
 remote project project-push --from "$snapshot" --paged-bank >"$root/push.json"
 remote project project-push --from "$snapshot" --expect "$snapshot" >"$root/reconcile.json"
+compact_control=null
+if [[ "${RAVEL_S3_PAGED_COMPACT_CONTROL:-0}" == 1 ]]; then
+    plain_bank=$(get "projects/$project/refs/main"|jq -er .bank)
+    get "project-object-banks/$plain_bank" >"$root/plain-catalog-root"
+    plain_catalog_bytes=$(( $(wc -c <"$root/plain-catalog-root") +
+        $(tail -n +2 "$root/plain-catalog-root"|jq -er '[.pages[].bytes]|add') ))
+    remote . project-clone-component --project "$project" --component lib --expect-snapshot "$snapshot" \
+        --sparse-catalog --packed --into "$root/plain-verified" >"$root/plain-verified.json"
+    remote project project-push --from "$snapshot" --expect "$snapshot" --compact-catalog >"$root/compact-upgrade.json"
+    upgraded=$(get "projects/$project/refs/main"|jq -er .bank)
+    test "$plain_bank" != "$upgraded"
+    remote project project-push --from "$snapshot" --expect "$snapshot" >"$root/compact-reconcile.json"
+    test "$(get "projects/$project/refs/main"|jq -er .bank)" = "$upgraded"
+    jq -e '.project_transfer.object_transfer.copied_records == 0' "$root/compact-upgrade.json" >/dev/null
+    remote . project-clone-component --project "$project" --component lib --expect-snapshot "$snapshot" \
+        --sparse-catalog --packed --into "$root/compact-verified" >"$root/compact-verified.json"
+    jq -S '.projection | del(.catalog_bytes)' "$root/plain-verified.json" >"$root/plain-exact"
+    jq -S '.projection | del(.catalog_bytes)' "$root/compact-verified.json"|cmp - "$root/plain-exact"
+    get "project-object-banks/$upgraded" >"$root/compact-catalog-root"
+    compressed_pages=$(tail -n +2 "$root/compact-catalog-root"|jq -er '[.pages[]|select(.decoded_bytes != null)]|length')
+    test "$compressed_pages" -gt 0
+    compact_catalog_bytes=$(( $(wc -c <"$root/compact-catalog-root") +
+        $(tail -n +2 "$root/compact-catalog-root"|jq -er '[.pages[].bytes]|add') ))
+    test "$compact_catalog_bytes" -lt "$plain_catalog_bytes"
+    compact_control=$(jq -cn --arg before "$plain_bank" --arg after "$upgraded" \
+        --argjson ordinary "$plain_catalog_bytes" --argjson compact "$compact_catalog_bytes" \
+        --argjson pages "$compressed_pages" --slurpfile old "$root/plain-verified.json" \
+        --slurpfile new "$root/compact-verified.json" \
+        '{plain_bank:$before,compact_bank:$after,compressed_pages:$pages,
+          plain_catalog_bytes:$ordinary,compact_catalog_bytes:$compact,
+          plain_selected_bytes:$old[0].projection.catalog_bytes,
+          compact_selected_bytes:$new[0].projection.catalog_bytes,
+          exact_same_snapshot:true,exact_packed_receipts:true,uploaded_no_object_bodies:true,
+          default_repeat_retained_compact_bank:true}')
+fi
 for part in project "${components[@]}"; do mv "$root/$part" "$root/$part-offline"; done
 if "$old" --json remote s3 --endpoint "$RAVEL_S3_TEST_ENDPOINT" \
     --bucket "$RAVEL_S3_TEST_BUCKET" --region us-east-1 --prefix "$ns" \
@@ -115,11 +155,6 @@ if [[ "${RAVEL_S3_PAGED_SPARSE_COMPONENT:-0}" == 1 ]]; then
         <<<"$sparse_component" >/dev/null
 fi
 # Independent provider read of the immutable root, not an inferred row estimate.
-get() {
-    curl -fsS --max-time 20 --aws-sigv4 'aws:amz:us-east-1:s3' \
-        --user "$AWS_ACCESS_KEY_ID:$AWS_SECRET_ACCESS_KEY" \
-        "$RAVEL_S3_TEST_ENDPOINT/$RAVEL_S3_TEST_BUCKET/$ns/$1"
-}
 ref_id=$(get "projects/$project/refs/main" | jq -er .bank)
 get "project-object-banks/$ref_id" >"$root/catalog-root"
 catalog_bytes=$(( $(wc -c <"$root/catalog-root") + $(tail -n +2 "$root/catalog-root" | jq -er '[.pages[].bytes]|add') ))
@@ -138,10 +173,11 @@ jq -cn --arg git_tip "$git_tip" --arg qoi_pin "$qoi_pin" --arg app "$app_tip" --
     --arg snapshot "$snapshot" --argjson commits "$count" \
     --argjson catalog_bytes "$catalog_bytes" --argjson catalog_path_bytes "$catalog_path_bytes" --argjson composed_bytes "$composed_bytes" --slurpfile push "$root/push.json" \
     --argjson sparse_component "$sparse_component" \
+    --argjson compact_control "$compact_control" \
     --slurpfile clone "$root/cloned.json" --slurpfile selected "$root/selected.json" \
     '{synthetic_git_commits:$commits,git_tip:$git_tip,qoi_pin:$qoi_pin,
       exact_native_tips:[$app,$lib],snapshot:$snapshot,objects:$push[0].project_transfer.objects,
       object_bytes:$push[0].project_transfer.object_bytes,cloned_objects:$clone[0].project_transfer.objects,
       selected_lib_bytes:$selected[0].projection.object_bytes,catalog_bytes:$catalog_bytes,
       selected_path_catalog_bytes:$catalog_path_bytes,composed_path_catalog_bytes:$composed_bytes,deep_qualified:true,
-      old_reader_refused:true,source_paths_offline:true,exact_qoi_header:true,sparse_component:$sparse_component}'
+      old_reader_refused:true,source_paths_offline:true,exact_qoi_header:true,sparse_component:$sparse_component,compact_control:$compact_control}'

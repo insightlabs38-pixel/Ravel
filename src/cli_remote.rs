@@ -906,6 +906,9 @@ struct S3ProjectPushArgs {
     /// Publish a paged object catalog for wider Projects; older readers refuse.
     #[arg(long)]
     paged_bank: bool,
+    /// Write bounded compressed catalog pages. Implies a paged bank.
+    #[arg(long)]
+    compact_catalog: bool,
 }
 
 #[cfg(feature = "s3")]
@@ -1195,6 +1198,7 @@ fn s3(cli: &crate::Cli, args: &S3Args) -> io::Result<serde_json::Value> {
             branch,
             expect,
             paged_bank,
+            compact_catalog,
             ..
         })) => {
             let at = cli
@@ -1203,7 +1207,9 @@ fn s3(cli: &crate::Cli, args: &S3Args) -> io::Result<serde_json::Value> {
                 .map(Ok)
                 .unwrap_or_else(std::env::current_dir)?;
             let project = crate::cli_project::project_at(&at)?;
-            let receipt = if *paged_bank {
+            let receipt = if *compact_catalog {
+                remote.push_project_with_compact_catalog(&project, from, branch, *expect)?
+            } else if *paged_bank {
                 remote.push_project_with_paged_bank(&project, from, branch, *expect)?
             } else {
                 remote.push_project(&project, from, branch, *expect)?

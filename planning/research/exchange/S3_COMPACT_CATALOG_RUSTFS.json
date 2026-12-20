@@ -1,0 +1,35 @@
+{
+  "synthetic_git_commits": 8193,
+  "git_tip": "c77cc2a5132379df05fe9e6d42d66b645d869a85",
+  "qoi_pin": "97bacc86a9c4abf5a2d452102dc26546c4c670b9",
+  "exact_native_tips": [
+    "ca0df04adfea9a5c2d2cfcc5a8952be46d64c9cf5483ed6ac777a30e9f8eef3e",
+    "f16c49a6710558852c9cbc35d7d32cdc5d6fef8f49b802e6ac033b6ba90c2d51"
+  ],
+  "snapshot": "265a3deba6c20726ff23b8987ac0a35fcfabc712376725c94def4432f2a72fed",
+  "objects": 9123,
+  "object_bytes": 4619461,
+  "cloned_objects": 9123,
+  "selected_lib_bytes": 2965540,
+  "catalog_bytes": 565526,
+  "selected_path_catalog_bytes": 76490,
+  "composed_path_catalog_bytes": 0,
+  "deep_qualified": true,
+  "old_reader_refused": true,
+  "source_paths_offline": true,
+  "exact_qoi_header": true,
+  "sparse_component": null,
+  "compact_control": {
+    "plain_bank": "c7af0a525778ebeadd7af1053e3e56ea2e077aa26356549c84c82e046e32a5e6",
+    "compact_bank": "08c76ec959957e6f51b1fdf4a7128f3979a4393fc38ac661467cfd2a78ec533b",
+    "compressed_pages": 256,
+    "plain_catalog_bytes": 1351678,
+    "compact_catalog_bytes": 565526,
+    "plain_selected_bytes": 1308381,
+    "compact_selected_bytes": 548872,
+    "exact_same_snapshot": true,
+    "exact_packed_receipts": true,
+    "uploaded_no_object_bodies": true,
+    "default_repeat_retained_compact_bank": true
+  }
+}

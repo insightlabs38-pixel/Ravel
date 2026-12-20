@@ -4,6 +4,12 @@
 use super::*;
 
 pub(super) const MAGIC: &[u8] = b"RAVEL-PROJECT-PAGES\x01\n";
+const COMPACT_MAGIC: &[u8] = b"RAVEL-PROJECT-PAGES\x02\n";
+
+pub(super) fn is_paged(bytes: &[u8]) -> bool {
+    bytes.starts_with(MAGIC) || bytes.starts_with(COMPACT_MAGIC)
+}
+
 pub(super) const MAX_RECORDS: usize = crate::project_exchange::MAX_OBJECTS;
 const MAX_ROWS: usize = 2048;
 const MAX_PAGE: usize = 2 << 20;
@@ -11,7 +17,7 @@ const MAX_PAGES: usize = 2048;
 const MAX_CONTROL: usize = 192 << 20;
 const MAX_BATCH: usize = 4;
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct PageRef {
     id: String,
@@ -19,6 +25,8 @@ struct PageRef {
     last: String,
     rows: usize,
     bytes: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    decoded_bytes: Option<usize>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -32,7 +40,7 @@ struct PagedRoot {
 }
 
 impl PagedRoot {
-    fn checked_pages(&self, root_bytes: usize) -> io::Result<usize> {
+    fn checked_pages(&self, root_bytes: usize, compact: bool) -> io::Result<usize> {
         if self.pages.is_empty()
             || self.pages.len() > MAX_PAGES
             || self.records == 0
@@ -44,6 +52,7 @@ impl PagedRoot {
         }
         let mut total_bytes = root_bytes;
         let mut total_rows = 0;
+        let mut total_decoded = root_bytes;
         let mut previous = None;
         for page in &self.pages {
             let first: ObjectId = page.first.parse().map_err(io::Error::other)?;
@@ -55,6 +64,9 @@ impl PagedRoot {
                 || (page.rows == 1) != (first == last)
                 || !(1..=MAX_ROWS).contains(&page.rows)
                 || !(2..=MAX_PAGE).contains(&page.bytes)
+                || page
+                    .decoded_bytes
+                    .is_some_and(|decoded| !compact || decoded <= page.bytes || decoded > MAX_PAGE)
             {
                 return Err(invalid(
                     "paged Project catalog ranges or page bounds differ",
@@ -63,7 +75,9 @@ impl PagedRoot {
             previous = Some(last);
             total_rows += page.rows;
             total_bytes += page.bytes;
-            if total_rows > self.records || total_bytes > MAX_CONTROL {
+            total_decoded += page.decoded_bytes.unwrap_or(page.bytes);
+            if total_rows > self.records || total_bytes > MAX_CONTROL || total_decoded > MAX_CONTROL
+            {
                 return Err(invalid(
                     "paged Project exceeds declared rows or control budget",
                 ));
@@ -82,10 +96,22 @@ fn prefix(row: &BankRecord) -> &str {
     row.id.get(..2).unwrap_or_default()
 }
 
+#[cfg(test)]
 fn pack_pages(
     rows: &[BankRecord],
+    write: impl FnMut(&PageRef, Vec<u8>) -> io::Result<()>,
+) -> io::Result<Vec<PageRef>> {
+    pack_pages_with_encoding(rows, false, write)
+}
+
+fn pack_pages_with_encoding(
+    rows: &[BankRecord],
+    compact: bool,
     mut write: impl FnMut(&PageRef, Vec<u8>) -> io::Result<()>,
 ) -> io::Result<Vec<PageRef>> {
+    let mut compressor = compact
+        .then(|| zstd::bulk::Compressor::new(1))
+        .transpose()?;
     let mut result = Vec::new();
     let mut start = 0;
     let mut bytes = 0;
@@ -104,7 +130,14 @@ fn pack_pages(
                 || prefix(&rows[start]) != prefix(row)
                 || page.len() + one.len() + 2 > MAX_PAGE)
         {
-            finish(&rows[start..at], page, &mut result, &mut bytes, &mut write)?;
+            finish(
+                &rows[start..at],
+                page,
+                &mut result,
+                &mut bytes,
+                &mut compressor,
+                &mut write,
+            )?;
             page = vec![b'['];
             start = at;
         }
@@ -114,7 +147,14 @@ fn pack_pages(
         page.extend_from_slice(&one);
     }
     if start < rows.len() {
-        finish(&rows[start..], page, &mut result, &mut bytes, &mut write)?;
+        finish(
+            &rows[start..],
+            page,
+            &mut result,
+            &mut bytes,
+            &mut compressor,
+            &mut write,
+        )?;
     }
     Ok(result)
 }
@@ -124,6 +164,7 @@ fn finish(
     mut page: Vec<u8>,
     result: &mut Vec<PageRef>,
     total_bytes: &mut usize,
+    compressor: &mut Option<zstd::bulk::Compressor<'_>>,
     mut write: impl FnMut(&PageRef, Vec<u8>) -> io::Result<()>,
 ) -> io::Result<()> {
     page.push(b']');
@@ -131,12 +172,25 @@ fn finish(
     if result.len() == MAX_PAGES || *total_bytes > MAX_CONTROL {
         return Err(invalid("paged Project exceeds its control budget"));
     }
+    let decoded = page.len();
+    let decoded_bytes = if let Some(compressor) = compressor {
+        let encoded = compressor.compress(&page)?;
+        if encoded.len() < decoded {
+            page = encoded;
+            Some(decoded)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     let reference = PageRef {
         id: blob_id(&page).to_string(),
         first: rows[0].id.clone(),
         last: rows[rows.len() - 1].id.clone(),
         rows: rows.len(),
         bytes: page.len(),
+        decoded_bytes,
     };
     write(&reference, page)?;
     result.push(reference);
@@ -149,7 +203,28 @@ fn checked_page(reference: &PageRef, bytes: &[u8]) -> io::Result<Vec<BankRecord>
             "paged Project control object differs from its exact ID or size",
         ));
     }
-    let page: Vec<BankRecord> = decode(bytes)?;
+    let decoded;
+    let body = if let Some(length) = reference.decoded_bytes {
+        if !(bytes.len() + 1..=MAX_PAGE).contains(&length)
+            || zstd::zstd_safe::find_frame_compressed_size(bytes).ok() != Some(bytes.len())
+        {
+            return Err(invalid(
+                "compact Project catalog page is not one complete frame",
+            ));
+        }
+        let mut decoder = zstd::bulk::Decompressor::new()?;
+        decoder.window_log_max(21)?;
+        decoded = decoder.decompress(bytes, length)?;
+        if decoded.len() != length {
+            return Err(invalid(
+                "compact Project catalog page decoded length differs",
+            ));
+        }
+        decoded.as_slice()
+    } else {
+        bytes
+    };
+    let page: Vec<BankRecord> = decode(body)?;
     if page.len() != reference.rows
         || page.first().is_none_or(|row| row.id != reference.first)
         || page.last().is_none_or(|row| row.id != reference.last)
@@ -161,9 +236,14 @@ fn checked_page(reference: &PageRef, bytes: &[u8]) -> io::Result<Vec<BankRecord>
     Ok(page)
 }
 
-fn open_root(bytes: &[u8], project: Uuid, snapshot: ObjectId) -> io::Result<(PagedRoot, usize)> {
+fn open_root(
+    bytes: &[u8],
+    project: Uuid,
+    snapshot: ObjectId,
+) -> io::Result<(PagedRoot, usize, bool)> {
+    let compact = bytes.starts_with(COMPACT_MAGIC);
     let json = bytes
-        .strip_prefix(MAGIC)
+        .strip_prefix(if compact { COMPACT_MAGIC } else { MAGIC })
         .ok_or_else(|| invalid("paged Project root marker differs"))?;
     let root: PagedRoot = decode(json)?;
     if root.project != project || root.snapshot != snapshot.to_string() {
@@ -171,9 +251,9 @@ fn open_root(bytes: &[u8], project: Uuid, snapshot: ObjectId) -> io::Result<(Pag
             "paged Project catalog belongs to another exact Snapshot",
         ));
     }
-    let size = root.checked_pages(bytes.len())?;
+    let size = root.checked_pages(bytes.len(), compact)?;
     verify_project_bank_header(root.header.as_bytes(), project, snapshot)?;
-    Ok((root, size))
+    Ok((root, size, compact))
 }
 
 pub(super) struct SelectedCatalog<'a> {
@@ -191,7 +271,7 @@ impl<'a> SelectedCatalog<'a> {
         project: Uuid,
         snapshot: ObjectId,
     ) -> io::Result<Self> {
-        let (root_data, _) = open_root(root, project, snapshot)?;
+        let (root_data, _, _) = open_root(root, project, snapshot)?;
         Ok(Self {
             remote,
             root: root_data,
@@ -256,9 +336,13 @@ impl<'a> SelectedCatalog<'a> {
 }
 
 impl S3Remote {
-    pub(super) fn publish_paged_descriptor(&self, descriptor: Descriptor) -> io::Result<ObjectId> {
+    pub(super) fn publish_paged_descriptor(
+        &self,
+        descriptor: Descriptor,
+        compact: bool,
+    ) -> io::Result<ObjectId> {
         let mut pending = Vec::new();
-        let pages = pack_pages(&descriptor.records, |page, payload| {
+        let pages = pack_pages_with_encoding(&descriptor.records, compact, |page, payload| {
             let key = self
                 .transport
                 .key(&format!("project-object-pages/{}", page.id))?;
@@ -279,9 +363,9 @@ impl S3Remote {
             records: descriptor.records.len(),
             pages,
         };
-        let mut payload = MAGIC.to_vec();
+        let mut payload = if compact { COMPACT_MAGIC } else { MAGIC }.to_vec();
         serde_json::to_writer(&mut payload, &root).map_err(io::Error::other)?;
-        root.checked_pages(payload.len())?;
+        root.checked_pages(payload.len(), compact)?;
         self.publish_bank_root(payload)
     }
 
@@ -291,7 +375,7 @@ impl S3Remote {
         project: Uuid,
         snapshot: ObjectId,
     ) -> io::Result<(Descriptor, usize)> {
-        let (root, size) = open_root(bytes, project, snapshot)?;
+        let (root, size, compact) = open_root(bytes, project, snapshot)?;
         let mut rows = Vec::with_capacity(root.records);
         for chunk in root.pages.chunks(MAX_BATCH) {
             let requests = chunk.iter().map(|page| async move {
@@ -315,7 +399,7 @@ impl S3Remote {
         }
         Ok((
             Descriptor {
-                schema: 3,
+                schema: if compact { 4 } else { 3 },
                 project: root.project,
                 snapshot: root.snapshot,
                 header: root.header,
@@ -345,6 +429,42 @@ mod tests {
     }
 
     #[test]
+    fn compact_catalog_binds_one_bounded_exact_page_frame() {
+        let rows: Vec<_> = (0..512).map(|i| row(3, i)).collect();
+        let mut wire = Vec::new();
+        let pages = pack_pages_with_encoding(&rows, true, |reference, encoded| {
+            assert!(reference.decoded_bytes.unwrap() > encoded.len() * 2);
+            wire = encoded;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(pages.len(), 1);
+        assert_eq!(checked_page(&pages[0], &wire).unwrap().len(), rows.len());
+        let mut appended = wire.clone();
+        appended.extend_from_slice(&wire);
+        let reference = PageRef {
+            id: blob_id(&appended).to_string(),
+            bytes: appended.len(),
+            ..pages[0].clone()
+        };
+        assert!(checked_page(&reference, &appended).is_err());
+        let reference = PageRef {
+            decoded_bytes: Some(MAX_PAGE + 1),
+            ..pages[0].clone()
+        };
+        assert!(checked_page(&reference, &wire).is_err());
+        let root = PagedRoot {
+            project: Uuid::new_v4(),
+            snapshot: ObjectId([3; 32]).to_string(),
+            header: String::new(),
+            records: rows.len(),
+            pages,
+        };
+        assert!(root.checked_pages(100, true).is_ok());
+        assert!(root.checked_pages(100, false).is_err());
+    }
+
+    #[test]
     fn wide_paged_shape_exceeds_ordinary_catalog_with_stable_prefixes() {
         let project = Uuid::new_v4();
         let snapshot_id = ObjectId([7; 32]);
@@ -369,7 +489,7 @@ mod tests {
             records: rows.len(),
             pages,
         };
-        assert!(root.checked_pages(4096).is_ok());
+        assert!(root.checked_pages(4096, false).is_ok());
         let mut descriptor = Descriptor {
             schema: 2,
             project,
@@ -413,19 +533,19 @@ mod tests {
             records: rows.len(),
             pages,
         };
-        assert!(root.checked_pages(4096).is_ok());
+        assert!(root.checked_pages(4096, false).is_ok());
         let mut malformed = bodies[0].clone();
         malformed.push(b'\n');
         assert!(checked_page(&root.pages[0], &malformed).is_err());
         root.pages[0].last = rows[3].id.clone();
         assert!(checked_page(&root.pages[0], &bodies[0]).is_err());
         root.pages[0].last = root.pages[1].first.clone();
-        assert!(root.checked_pages(4096).is_err());
+        assert!(root.checked_pages(4096, false).is_err());
         root.pages[0].last = rows[MAX_ROWS - 1].id.clone();
         root.pages[1].rows = 2;
-        assert!(root.checked_pages(4096).is_err());
+        assert!(root.checked_pages(4096, false).is_err());
         root.pages[1].rows = 1;
-        assert!(root.checked_pages(MAX_CONTROL).is_err());
+        assert!(root.checked_pages(MAX_CONTROL, false).is_err());
     }
 }
 
@@ -561,6 +681,7 @@ mod native_layout_study {
                         last: last.to_string(),
                         rows,
                         bytes,
+                        decoded_bytes: None,
                     })
                     .unwrap()
                     .len()
