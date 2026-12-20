@@ -24,6 +24,10 @@ pub struct ProjectFetchProvider {
     pub descriptor_bytes: u64,
     pub metadata_objects: usize,
     pub metadata_bytes: u64,
+    #[serde(skip_serializing_if = "zero_usize")]
+    pub reused_metadata_objects: usize,
+    #[serde(skip_serializing_if = "zero_u64")]
+    pub reused_metadata_bytes: u64,
     pub blob_objects: usize,
     pub blob_bytes: u64,
     #[serde(skip_serializing_if = "zero_u64")]
@@ -123,6 +127,22 @@ impl<'p, 'r> ProjectReceivePlan<'p, 'r> {
         })
     }
 
+    /// Bounded set of unique local immutable metadata sources. Wider
+    /// Projects use the normal provider stream rather than N×M probes.
+    #[cfg(feature = "s3")]
+    pub(crate) fn metadata_donors(&self) -> Vec<&LoosePool> {
+        const MAX_DONORS: usize = 4;
+        let mut unique = BTreeMap::new();
+        for repo in self.repositories.values() {
+            let pool = repo.pool();
+            unique.entry(pool.root()).or_insert(pool);
+            if unique.len() > MAX_DONORS {
+                return Vec::new();
+            }
+        }
+        unique.into_values().collect()
+    }
+
     #[cfg(feature = "s3")]
     pub(crate) fn check_scratch(
         &self,
@@ -155,8 +175,19 @@ impl<'p, 'r> ProjectReceivePlan<'p, 'r> {
         Ok(output)
     }
 
+    #[cfg(feature = "s3")]
+    pub(crate) fn inventory_from_sources(
+        &self,
+        expected: &BTreeMap<ObjectId, Kind>,
+        mut read: impl FnMut(ObjectId, Kind) -> io::Result<crate::format::MetadataObject>,
+    ) -> io::Result<ProjectBankPlan> {
+        plan_project_bank_groups_with(&self.groups, expected, |roots| {
+            bundle::inventory_from_metadata_for_emission(roots, &mut read)
+        })
+    }
+
     pub(crate) fn receive(
-        self,
+        &self,
         mut records: ProjectBankPlan,
         mut copy_missing: impl FnMut(&LoosePool, &[(ObjectId, Kind)]) -> io::Result<u64>,
         before_publish: impl FnOnce(),
@@ -175,7 +206,7 @@ impl<'p, 'r> ProjectReceivePlan<'p, 'r> {
         let mut reused = 0;
         for (repository, group) in groups {
             let repo = repositories
-                .get(&repository)
+                .get(repository)
                 .ok_or_else(|| invalid("missing local repository for tracked Project history"))?;
             let roots = group
                 .trees
@@ -183,7 +214,7 @@ impl<'p, 'r> ProjectReceivePlan<'p, 'r> {
                 .map(|&id| (Kind::Commit, id))
                 .collect::<Vec<_>>();
             let objects = records
-                .remove(&repository)
+                .remove(repository)
                 .ok_or_else(|| invalid("missing verified inventory for tracked repository"))?;
             let mut missing = Vec::new();
             for (id, kind) in &objects {
@@ -237,8 +268,8 @@ impl<'p, 'r> ProjectReceivePlan<'p, 'r> {
             request,
             &selection.snapshots,
             &selection.manifests,
-            &repositories,
-            &locations,
+            repositories,
+            locations,
             before_publish,
         )?;
         Ok(ProjectFetchReceipt {

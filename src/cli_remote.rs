@@ -606,6 +606,9 @@ enum S3Command {
         /// Reuse verified parts in an independent, exact-pinned private directory.
         #[arg(long)]
         resume_dir: Option<PathBuf>,
+        /// Prefer using checked local metadata to downloading it from the provider.
+        #[arg(long)]
+        reuse_local_metadata: bool,
     },
     /// Describe exact Project component pins without downloading any object bodies.
     ProjectDescribe {
@@ -794,27 +797,24 @@ fn s3(cli: &crate::Cli, args: &S3Args) -> io::Result<serde_json::Value> {
             expect_snapshot,
             expect_tracking,
             resume_dir,
+            reuse_local_metadata,
         } => {
             let at = cli.at.clone().map_or_else(std::env::current_dir, Ok)?;
             let project = crate::cli_project::project_at(&at)?;
-            if let Some(dir) = resume_dir {
-                let (receipt, stats) = remote.fetch_project_resuming(
-                    &project,
-                    branch,
-                    tracking,
-                    *expect_snapshot,
-                    *expect_tracking,
-                    dir,
-                )?;
+            let (receipt, stats) = remote.fetch_project_with_options(
+                &project,
+                branch,
+                tracking,
+                *expect_snapshot,
+                *expect_tracking,
+                ravel::s3_remote::ProjectFetchOptions {
+                    resume_dir: resume_dir.as_deref(),
+                    reuse_local_metadata: *reuse_local_metadata,
+                },
+            )?;
+            if let Some(stats) = stats {
                 json!({"schema":1,"project_fetch":receipt,"resume_parts":stats})
             } else {
-                let receipt = remote.fetch_project(
-                    &project,
-                    branch,
-                    tracking,
-                    *expect_snapshot,
-                    *expect_tracking,
-                )?;
                 json!({"schema":1,"project_fetch":receipt})
             }
         }

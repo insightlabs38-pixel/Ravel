@@ -22,6 +22,7 @@ use std::{collections::BTreeMap, fs, io, path::Path, time::Duration};
 use uuid::Uuid;
 
 mod project_bank;
+pub use project_bank::ProjectFetchOptions;
 mod repository_segments;
 mod resume;
 pub use resume::ResumePartStats;

@@ -1420,6 +1420,16 @@ fn plan_project_bank_groups(
     groups: &BTreeMap<Uuid, NativeGroup>,
     expected: &BTreeMap<ObjectId, Kind>,
 ) -> io::Result<ProjectBankPlan> {
+    plan_project_bank_groups_with(groups, expected, |roots| {
+        bundle::inventory_from_pool_for_emission(bank, roots)
+    })
+}
+
+fn plan_project_bank_groups_with(
+    groups: &BTreeMap<Uuid, NativeGroup>,
+    expected: &BTreeMap<ObjectId, Kind>,
+    mut inventory: impl FnMut(&[ObjectId]) -> io::Result<BTreeMap<ObjectId, Kind>>,
+) -> io::Result<ProjectBankPlan> {
     let mut planned = BTreeMap::new();
     let mut observed = BTreeSet::new();
     let mut count = 0;
@@ -1427,7 +1437,7 @@ fn plan_project_bank_groups(
     // ownership proofs apply only to the checked selected graphs.
     for (&repository, group) in groups {
         let roots = group.trees.keys().copied().collect::<Vec<_>>();
-        let records = bundle::inventory_from_pool_for_emission(bank, &roots)?;
+        let records = inventory(&roots)?;
         count = budget(count, records.len())?;
         for (&id, &kind) in &records {
             if expected.get(&id) != Some(&kind) {

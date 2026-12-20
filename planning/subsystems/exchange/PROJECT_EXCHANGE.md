@@ -37,6 +37,20 @@ retained a 65 MiB file while fetching both repositories’ 24 newly needed Blob
 bytes; an exact retry fetched no Blob bytes. Provider metadata validation and
 all native deep checks still run.
 
+For a bandwidth- or request-sensitive provider, add
+`--reuse-local-metadata` to use exact verified Commit and Tree records
+from up to four distinct bound pools. Reused records are read directly;
+only missing provider metadata is written to a private staging pool.
+The descriptor and full native verification remain mandatory. Wider
+Projects use the ordinary provider path.
+
+On a same-binary Ravel/ripgrep holdout, the opt-in needed 58 provider
+metadata objects (70,708 bytes) instead of 3,258 (3,692,973 bytes). Blob
+transfer and installed native bytes were identical. An exact retry
+transferred no metadata or Blob bodies, but still read the descriptor.
+These are transport counts, not a general timing claim.
+[Exact evidence](../../research/exchange/PROJECT_METADATA_REUSE.json).
+
 On Unix, add `--resume-dir /independent/private/path` to retain verified
 segmented parts for the same remote, Project, Snapshot and descriptor.
 An already checked part can serve a later tracked receive without a provider

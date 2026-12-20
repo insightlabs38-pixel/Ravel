@@ -1,0 +1,69 @@
+{
+  "baseline": {
+    "fetch_ms_single_run": 2113,
+    "receipt": {
+      "copied_bytes": 821632,
+      "copied_objects": 99,
+      "history": 2,
+      "project": "eb18c67f-0195-4bf3-8ef2-3c933bdc0478",
+      "provider": {
+        "blob_bytes": 750924,
+        "blob_objects": 41,
+        "descriptor_bytes": 886300,
+        "metadata_bytes": 3692973,
+        "metadata_objects": 3258
+      },
+      "remote": "8d5d2e26-c4f9-43d7-bbb0-21bdb57d00cc",
+      "repositories": 2,
+      "reused_objects": 6136,
+      "snapshot": "6e40db83c32f91be391273b31744ea80dd1830626f64a9799de15e8115def96b",
+      "tracking": "peer",
+      "upstream_branch": "main"
+    }
+  },
+  "donors": {
+    "fetch_ms_single_run": 797,
+    "receipt": {
+      "copied_bytes": 821632,
+      "copied_objects": 99,
+      "history": 2,
+      "project": "eb18c67f-0195-4bf3-8ef2-3c933bdc0478",
+      "provider": {
+        "blob_bytes": 750924,
+        "blob_objects": 41,
+        "descriptor_bytes": 886300,
+        "metadata_bytes": 70708,
+        "metadata_objects": 58,
+        "reused_metadata_bytes": 3622265,
+        "reused_metadata_objects": 3200
+      },
+      "remote": "8d5d2e26-c4f9-43d7-bbb0-21bdb57d00cc",
+      "repositories": 2,
+      "reused_objects": 6136,
+      "snapshot": "6e40db83c32f91be391273b31744ea80dd1830626f64a9799de15e8115def96b",
+      "tracking": "peer",
+      "upstream_branch": "main"
+    }
+  },
+  "exact_retry": {
+    "copied_bytes": 0,
+    "copied_objects": 0,
+    "history": 2,
+    "project": "eb18c67f-0195-4bf3-8ef2-3c933bdc0478",
+    "provider": {
+      "blob_bytes": 0,
+      "blob_objects": 0,
+      "descriptor_bytes": 886300,
+      "metadata_bytes": 0,
+      "metadata_objects": 0,
+      "reused_metadata_bytes": 3692973,
+      "reused_metadata_objects": 3258
+    },
+    "remote": "8d5d2e26-c4f9-43d7-bbb0-21bdb57d00cc",
+    "repositories": 2,
+    "reused_objects": 6235,
+    "snapshot": "6e40db83c32f91be391273b31744ea80dd1830626f64a9799de15e8115def96b",
+    "tracking": "peer",
+    "upstream_branch": "main"
+  }
+}

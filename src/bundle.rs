@@ -912,6 +912,42 @@ pub(crate) fn inventory_from_pool_for_emission(
     closure_inventory(pool, roots, |_| Ok(()))
 }
 
+#[cfg(feature = "s3")]
+pub(crate) fn inventory_from_metadata_for_emission(
+    roots: &[ObjectId],
+    metadata: impl FnMut(ObjectId, Kind) -> io::Result<crate::format::MetadataObject>,
+) -> io::Result<BTreeMap<ObjectId, Kind>> {
+    if roots.is_empty() || roots.len() > MAX_COUNT {
+        return Err(invalid("bundle root count exceeds work limit"));
+    }
+    let mut values = BTreeMap::new();
+    crate::verify::walk_from_metadata(
+        roots.iter().map(|&id| (Kind::Commit, id)).collect(),
+        |kind, id| register_inventory(&mut values, kind, id),
+        |_| Ok(()),
+        |_, _| Ok(()),
+        metadata,
+    )?;
+    Ok(values)
+}
+
+fn register_inventory(
+    values: &mut BTreeMap<ObjectId, Kind>,
+    kind: Kind,
+    id: ObjectId,
+) -> io::Result<()> {
+    match values.entry(id) {
+        std::collections::btree_map::Entry::Vacant(entry) => {
+            entry.insert(kind);
+            Ok(())
+        }
+        std::collections::btree_map::Entry::Occupied(entry) if kind == *entry.get() => Ok(()),
+        std::collections::btree_map::Entry::Occupied(_) => {
+            Err(invalid("bundle contains inconsistent object kinds"))
+        }
+    }
+}
+
 fn closure_inventory(
     pool: &crate::pool::LoosePool,
     roots: &[ObjectId],
@@ -925,16 +961,7 @@ fn closure_inventory(
     crate::verify::walk_in_pool(
         pool,
         roots.iter().map(|&id| (Kind::Commit, id)).collect(),
-        |kind, id| match values.entry(id) {
-            std::collections::btree_map::Entry::Vacant(entry) => {
-                entry.insert(kind);
-                Ok(())
-            }
-            std::collections::btree_map::Entry::Occupied(entry) if kind == *entry.get() => Ok(()),
-            std::collections::btree_map::Entry::Occupied(_) => {
-                Err(invalid("bundle contains inconsistent object kinds"))
-            }
-        },
+        |kind, id| register_inventory(&mut values, kind, id),
         check_blob,
     )?;
     Ok(values)

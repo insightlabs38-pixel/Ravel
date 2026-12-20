@@ -12,6 +12,18 @@ over isolated optimizations. Keep `main` stable for the owner’s video merge.
 
 ## Current checkpoint
 
+- **Guarded local Git bridge:** planned and completed a seven-Commit
+  ripgrep fast-forward in both directions. Outbound wrote only 68 absent
+  objects from an exact 14,262-object closure; native cut tested the
+  unchanged old ref before retry. [Proof](research/vcs/GIT_BRIDGE_ROUNDTRIP.json).
+- **Retained shared-pool recovery:** independently recover 6,236 exact
+  objects with a separate packed or ordinary checkpoint. Refuse stale
+  member rebinds and leave the prior generation intact.
+  [Workflow and limits](subsystems/storage/SHARED_POOL.md#retained-pool-checkpoint-and-offline-recovery).
+- **Metered S3 mode:** exact local metadata witnesses reduced provider GETs
+  from 3,258 to 58 on two actual histories; verified local contents did not
+  change. [Transport receipt](research/exchange/PROJECT_METADATA_REUSE.json).
+
 - **Project filesystem and S3 receive:** exact pinned fetch into private tracking,
   offline review and local protected reconciliation. Two independent
   repositories, a missing required body, an actual process exit, stale
@@ -58,9 +70,9 @@ over isolated optimizations. Keep `main` stable for the owner’s video merge.
 
 ## Next
 
-- Qualify same-format signed Git migration across native targets. Reuse exact
-  checked S3 parts across a resumed Project fetch. Deepen retained shared-pool
-  recovery without deleting live data.
+- Qualify the combined exact implementation after recent Git, Project
+  transfer, and retained pool milestones. Improve local CI and rollout
+  lifecycle without weakening exact inputs, policy, or portability.
 - Keep the default Git translation strict. The migration census reports
   bounded metadata observations and does not strip unsupported metadata.
 - Continue original exchange, storage lifecycle, and platform gaps before

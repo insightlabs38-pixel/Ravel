@@ -1878,19 +1878,49 @@ fn incremental_project_fetch_reuses_large_local_bodies_and_reconciles_two_reposi
         std::io::ErrorKind::WouldBlock
     );
     assert!(receiver.snapshot_tracking_refs().unwrap().is_empty());
-    let received = remote
-        .fetch_project(&receiver, &branch, &tracking, next.id, None)
+    let options = ravel::s3_remote::ProjectFetchOptions {
+        reuse_local_metadata: true,
+        ..Default::default()
+    };
+    let (received, _) = remote
+        .fetch_project_with_options(&receiver, &branch, &tracking, next.id, None, options)
         .unwrap();
     let provider = received.provider.unwrap();
     assert_eq!(provider.blob_objects, 2);
     assert_eq!(provider.blob_bytes, 24);
     assert!(provider.metadata_bytes < 8192 && provider.descriptor_bytes < 32768);
+    assert_eq!(provider.metadata_objects, 4);
+    assert!(provider.reused_metadata_objects >= 4);
     assert!(received.reused_objects >= 6 && received.copied_bytes < 8192);
-    let repeated = remote
-        .fetch_project(&receiver, &branch, &tracking, next.id, Some(next.id))
+    let (default_path, _) = remote
+        .fetch_project_with_options(
+            &receiver,
+            &branch,
+            &tracking,
+            next.id,
+            Some(next.id),
+            Default::default(),
+        )
+        .unwrap();
+    let default_provider = default_path.provider.unwrap();
+    assert_eq!(default_provider.reused_metadata_objects, 0);
+    assert!(default_provider.metadata_objects >= 8);
+    let (repeated, _) = remote
+        .fetch_project_with_options(
+            &receiver,
+            &branch,
+            &tracking,
+            next.id,
+            Some(next.id),
+            options,
+        )
         .unwrap();
     assert_eq!(repeated.copied_objects, 0);
-    assert_eq!(repeated.provider.unwrap().blob_bytes, 0);
+    let repeated = repeated.provider.unwrap();
+    assert_eq!(repeated.blob_bytes, 0);
+    assert_eq!(repeated.metadata_bytes, 0);
+    assert_eq!(repeated.metadata_objects, 0);
+    assert!(repeated.reused_metadata_objects >= 8);
     assert_eq!(receiver.snapshot_ref(&branch).unwrap(), Some(first.id));
     assert_eq!(bound_app.read_branch(&branch).unwrap(), old_head);
     assert_eq!(

@@ -67,6 +67,14 @@ impl WorkspaceDonors {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+pub struct ProjectFetchOptions<'a> {
+    /// An independent stage pinned to the exact upstream Project bank.
+    pub resume_dir: Option<&'a Path>,
+    /// Favor provider request/byte savings over local verification work.
+    pub reuse_local_metadata: bool,
+}
+
 const MAX_BANK_OBJECTS: usize = 131_072;
 const MAX_WITNESS: usize = 1024;
 const MAX_BANK_PARTS: usize = 65_536;
@@ -776,13 +784,13 @@ impl S3Remote {
         expected_snapshot: ObjectId,
         expected_tracking: Option<ObjectId>,
     ) -> io::Result<crate::project_exchange::ProjectFetchReceipt> {
-        self.fetch_project_with_stage(
+        self.fetch_project_with_options(
             project,
             branch,
             tracking,
             expected_snapshot,
             expected_tracking,
-            None,
+            ProjectFetchOptions::default(),
         )
         .map(|(receipt, _)| receipt)
     }
@@ -800,26 +808,30 @@ impl S3Remote {
         crate::project_exchange::ProjectFetchReceipt,
         ResumePartStats,
     )> {
-        let (receipt, stats) = self.fetch_project_with_stage(
+        let (receipt, stats) = self.fetch_project_with_options(
             project,
             branch,
             tracking,
             expected_snapshot,
             expected_tracking,
-            Some(resume_dir),
+            ProjectFetchOptions {
+                resume_dir: Some(resume_dir),
+                ..Default::default()
+            },
         )?;
         let stats = stats.ok_or_else(|| invalid("missing S3 Project fetch resume evidence"))?;
         Ok((receipt, stats))
     }
 
-    fn fetch_project_with_stage(
+    /// Apply optional checked part and local metadata reuse to an exact receive.
+    pub fn fetch_project_with_options(
         &self,
         project: &Project,
         branch: &BranchName,
         tracking: &BranchName,
         expected_snapshot: ObjectId,
         expected_tracking: Option<ObjectId>,
-        resume: Option<&Path>,
+        options: ProjectFetchOptions<'_>,
     ) -> io::Result<(
         crate::project_exchange::ProjectFetchReceipt,
         Option<ResumePartStats>,
@@ -844,7 +856,8 @@ impl S3Remote {
         let plan =
             ProjectReceivePlan::new(project, &request, descriptor.header.as_bytes(), snapshot)?;
 
-        let cache = resume
+        let cache = options
+            .resume_dir
             .map(|path| {
                 plan.check_scratch(|owned| super::resume::require_independent_paths(owned, path))?;
                 PartStage::open(path, &ResumePin::new(self.id, id, snapshot, bank))
@@ -859,21 +872,67 @@ impl S3Remote {
             descriptor_bytes: descriptor_bytes as u64,
             ..Default::default()
         };
+        let donors = if options.reuse_local_metadata {
+            plan.metadata_donors()
+        } else {
+            Vec::new()
+        };
+        let mut routes = BTreeMap::new();
         metadata.populate_provisional(|population| {
-            self.install_bank_rows(
-                population,
-                descriptor.records.iter().filter(|row| {
-                    if row.kind == Kind::Blob as u8 {
-                        return false;
+            let mut missing = Vec::new();
+            for row in descriptor
+                .records
+                .iter()
+                .filter(|row| row.kind != Kind::Blob as u8)
+            {
+                let id = row.id.parse().map_err(io::Error::other)?;
+                let kind = Kind::try_from(row.kind).map_err(io::Error::other)?;
+                if row.bytes > crate::bundle::MAX_METADATA {
+                    return Err(invalid(
+                        "provider metadata descriptor exceeds its decoded limit",
+                    ));
+                }
+                // Any donor miss or damage returns to the ordinary GET
+                // path. The particular bound destination still receives the
+                // full independent typed-closure and pin checks.
+                let local = donors.iter().enumerate().find_map(|(index, pool)| {
+                    pool.get_metadata(id, kind)
+                        .ok()
+                        .map(|object| (index, object))
+                });
+                if let Some((index, local)) = local {
+                    let encoded = local.canonical().map_err(io::Error::other)?;
+                    if encoded.len() as u64 != row.bytes {
+                        return Err(invalid(
+                            "provider metadata descriptor differs from verified local record",
+                        ));
                     }
+                    routes.insert(id, (index, kind));
+                    provider.reused_metadata_objects += 1;
+                    provider.reused_metadata_bytes += row.bytes;
+                } else {
                     provider.metadata_objects += 1;
                     provider.metadata_bytes += row.bytes;
-                    true
-                }),
-                None,
-            )
+                    missing.push(row);
+                }
+            }
+            self.install_bank_rows(population, missing.into_iter(), None)
         })?;
-        let inventory = plan.inventory(&metadata, Some(&expected))?;
+        let read_metadata = |id, kind| {
+            if let Some(&(index, declared)) = routes.get(&id) {
+                if declared != kind {
+                    return Err(invalid("local metadata route uses the wrong object kind"));
+                }
+                donors[index].get_metadata(id, kind)
+            } else {
+                metadata.get_metadata(id, kind)
+            }
+        };
+        let inventory = if routes.is_empty() {
+            plan.inventory(&metadata, Some(&expected))?
+        } else {
+            plan.inventory_from_sources(&expected, read_metadata)?
+        };
         let mut receipt = plan.receive(
             inventory,
             |target, missing| {
@@ -890,7 +949,7 @@ impl S3Remote {
                         }
                         blobs.push(row);
                     } else {
-                        population.put_metadata(&metadata.get_metadata(id, kind)?, id)?;
+                        population.put_metadata(&read_metadata(id, kind)?, id)?;
                     }
                 }
                 self.install_bank_rows(&mut population, blobs.into_iter(), cache.as_ref())?;

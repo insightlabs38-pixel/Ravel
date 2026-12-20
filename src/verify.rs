@@ -462,9 +462,24 @@ pub(crate) fn walk_project_pins(
 fn walk_in_pool_checked(
     pool: &crate::pool::LoosePool,
     roots: Vec<(Kind, ObjectId)>,
+    visit: impl FnMut(Kind, ObjectId) -> io::Result<()>,
+    check_blob: impl FnMut(ObjectId) -> io::Result<()>,
+    check_commit_tree: impl FnMut(ObjectId, ObjectId) -> io::Result<()>,
+) -> io::Result<VerifiedObjects> {
+    let mut decoder = crate::pool::MetadataWalkDecoder::default();
+    walk_from_metadata(roots, visit, check_blob, check_commit_tree, |id, kind| {
+        pool.get_walk_metadata(id, kind, &mut decoder)
+    })
+}
+
+/// Reuse the exact graph checks for an operation that owns a verified
+/// metadata source. Every returned metadata item must match its typed ID.
+pub(crate) fn walk_from_metadata(
+    roots: Vec<(Kind, ObjectId)>,
     mut visit: impl FnMut(Kind, ObjectId) -> io::Result<()>,
     mut check_blob: impl FnMut(ObjectId) -> io::Result<()>,
     mut check_commit_tree: impl FnMut(ObjectId, ObjectId) -> io::Result<()>,
+    mut metadata: impl FnMut(ObjectId, Kind) -> io::Result<MetadataObject>,
 ) -> io::Result<VerifiedObjects> {
     struct TreeFinish {
         after: usize,
@@ -485,7 +500,6 @@ fn walk_in_pool_checked(
     let mut seen = HashSet::new();
     let mut work = 0;
     let mut count = VerifiedObjects::default();
-    let mut decoder = crate::pool::MetadataWalkDecoder::default();
     loop {
         while finishing
             .last()
@@ -529,10 +543,7 @@ fn walk_in_pool_checked(
             count.blobs += 1;
             continue;
         }
-        match pool
-            .get_walk_metadata(id, kind, &mut decoder)
-            .map_err(|err| with_object(err, kind, id))?
-        {
+        match metadata(id, kind).map_err(|err| with_object(err, kind, id))? {
             MetadataObject::Commit(commit) => {
                 check_commit_tree(id, commit.root)?;
                 count.commits += 1;
