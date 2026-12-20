@@ -12,12 +12,17 @@ use std::{collections::BTreeMap, fs, process::Command};
 
 #[test]
 fn exact_composition_probes_isolate_an_interaction_without_publishing_anything() {
-    composition_fixture(None, false);
+    composition_fixture(None, false, false);
 }
 
 #[test]
 fn adaptive_bisect_proves_an_interaction_across_eight_native_repositories() {
-    composition_fixture(None, true);
+    composition_fixture(None, true, false);
+}
+
+#[test]
+fn exhaustive_experiment_handles_five_components_and_three_observations() {
+    composition_fixture(None, false, true);
 }
 
 #[cfg(target_os = "linux")]
@@ -27,10 +32,11 @@ fn docker_composition_probes_retain_failure_evidence_without_publishing() {
     composition_fixture(
         Some(std::env::var("RAVEL_OCI_TEST_IMAGE").expect("preload pinned image")),
         false,
+        false,
     );
 }
 
-fn composition_fixture(image: Option<String>, adaptive: bool) {
+fn composition_fixture(image: Option<String>, adaptive: bool, wide: bool) {
     let provider = if image.is_some() {
         "docker"
     } else {
@@ -45,20 +51,26 @@ fn composition_fixture(image: Option<String>, adaptive: bool) {
     let names = [
         "app", "dep", "noise", "docs", "tool", "render", "style", "tests",
     ];
-    for &name in &names[..if adaptive { 8 } else { 3 }] {
+    for &name in &names[..if adaptive {
+        8
+    } else if wide {
+        5
+    } else {
+        3
+    }] {
         let path = d.path().join(name);
         fs::create_dir(&path).unwrap();
         let repo = Repository::initialize(&path).unwrap();
         fs::write(path.join("pin"), b"0").unwrap();
         let mut stage = vec!["pin".parse().unwrap()];
         if name == "app" {
-            let mut pipeline = String::from(
-                r#"schema=1
-name='interaction'
-[[tasks]]
-name='check'
-argv=['/bin/sh','-c','test "$(cat app/pin)$(cat dep/pin)" != 11']
-"#,
+            let condition = if wide {
+                r#"test "$(cat noise/pin)$(cat tool/pin)" != 11 && { test "$(cat app/pin)$(cat dep/pin)" != 11 || test "$(cat docs/pin)" = 1; }"#
+            } else {
+                r#"test "$(cat app/pin)$(cat dep/pin)" != 11"#
+            };
+            let mut pipeline = format!(
+                "schema=1\nname='interaction'\n[[tasks]]\nname='check'\nargv=['/bin/sh','-c','{condition}']\n"
             );
             if let Some(image) = &image {
                 pipeline.push_str(&format!("image='{image}'\n"));
@@ -119,7 +131,7 @@ argv=['/bin/sh','-c','test "$(cat app/pin)$(cat dep/pin)" != 11']
     );
     assert!(pass.full_coverage && fail.full_coverage);
     fs::write(components[0].1.join("pin"), b"dirty, uncommitted").unwrap();
-    let request = |into: &std::path::Path, budget: &str, resume: bool| {
+    let request = |into: &std::path::Path, budget: &str, repeats: &str, resume: bool| {
         Command::new(env!("CARGO_BIN_EXE_ravel"))
             .arg("--at")
             .arg(&root)
@@ -145,6 +157,8 @@ argv=['/bin/sh','-c','test "$(cat app/pin)$(cat dep/pin)" != 11']
                 provider,
                 "--budget",
                 budget,
+                "--repeats",
+                repeats,
                 "--into",
             ])
             .arg(into)
@@ -157,11 +171,22 @@ argv=['/bin/sh','-c','test "$(cat app/pin)$(cat dep/pin)" != 11']
             .output()
             .unwrap()
     };
-    let call = |into: &std::path::Path, budget: &str| request(into, budget, false);
+    let call = |into: &std::path::Path, budget: &str| {
+        request(into, budget, if wide { "3" } else { "2" }, false)
+    };
     assert!(!call(&root.join("existing-project"), "12").status.success());
     assert!(!root.join("existing-project").exists());
     let ledger = d.path().join("experiment");
-    let result = call(&ledger, if adaptive { "48" } else { "12" });
+    let result = call(
+        &ledger,
+        if adaptive {
+            "48"
+        } else if wide {
+            "90"
+        } else {
+            "12"
+        },
+    );
     assert!(
         result.status.success(),
         "{}",
@@ -174,23 +199,26 @@ argv=['/bin/sh','-c','test "$(cat app/pin)$(cat dep/pin)" != 11']
         report["search"],
         if adaptive { "adaptive" } else { "exhaustive" }
     );
-    assert_eq!(report["non_monotone"], false);
+    assert_eq!(report["non_monotone"], wide);
     assert_eq!(report["unstable"], false);
-    let minimal = &report["minimal_observed_failures"][0];
-    let members: std::collections::BTreeSet<_> = minimal
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|m| m.as_str().unwrap())
-        .collect();
-    assert_eq!(members, ["app", "dep"].into_iter().collect());
-    assert_eq!(
+    let minima: std::collections::BTreeSet<std::collections::BTreeSet<_>> =
         report["minimal_observed_failures"]
             .as_array()
             .unwrap()
-            .len(),
-        1
-    );
+            .iter()
+            .map(|row| {
+                row.as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|name| name.as_str().unwrap())
+                    .collect()
+            })
+            .collect();
+    let mut expected = std::collections::BTreeSet::from([["app", "dep"].into_iter().collect()]);
+    if wide {
+        expected.insert(["noise", "tool"].into_iter().collect());
+    }
+    assert_eq!(minima, expected);
     let observations = report["observations"].as_array().unwrap().len();
     let probe = RunStore::open_read_only(&ledger).unwrap();
     let records = probe.recent(100).unwrap();
@@ -217,6 +245,43 @@ argv=['/bin/sh','-c','test "$(cat app/pin)$(cat dep/pin)" != 11']
             "eight native repositories: {} exact probe Runs; {} candidate compositions plus two anchors",
             records.len(),
             observations - 2
+        );
+    } else if wide {
+        assert_eq!(observations, 32);
+        assert_eq!(records.len(), 90);
+        for row in report["observations"].as_array().unwrap() {
+            let count = ["passes", "failures", "inconclusive"]
+                .iter()
+                .map(|key| row[key].as_array().unwrap().len())
+                .sum::<usize>();
+            assert_eq!(
+                count,
+                if row["selected"].as_array().unwrap().len() % 5 == 0 {
+                    1
+                } else {
+                    3
+                }
+            );
+        }
+        let partial = d.path().join("exhaustive-prefix");
+        let first = call(&partial, "4");
+        assert!(first.status.success(), "{first:?}");
+        let first: serde_json::Value = serde_json::from_slice(&first.stdout).unwrap();
+        assert_eq!(first["composition"]["fully_observed"], false);
+        assert_eq!(
+            first["composition"]["observations"]
+                .as_array()
+                .unwrap()
+                .len(),
+            4
+        );
+        assert_eq!(
+            RunStore::open_read_only(&partial)
+                .unwrap()
+                .recent(10)
+                .unwrap()
+                .len(),
+            4
         );
     } else {
         assert_eq!(observations, 8);
@@ -251,7 +316,7 @@ argv=['/bin/sh','-c','test "$(cat app/pin)$(cat dep/pin)" != 11']
         let first_store = RunStore::open_read_only(&partial).unwrap();
         let initial = first_store.recent(100).unwrap();
         assert_eq!(initial.len(), 3);
-        assert!(!request(&partial, "2", true).status.success());
+        assert!(!request(&partial, "2", "2", true).status.success());
         assert_eq!(first_store.recent(100).unwrap().len(), 3);
         let lease = fs::OpenOptions::new()
             .read(true)
@@ -259,14 +324,14 @@ argv=['/bin/sh','-c','test "$(cat app/pin)$(cat dep/pin)" != 11']
             .open(partial.join("experiment.lock"))
             .unwrap();
         fs2::FileExt::try_lock_exclusive(&lease).unwrap();
-        let concurrent = request(&partial, "48", true);
+        let concurrent = request(&partial, "48", "2", true);
         assert!(!concurrent.status.success());
         assert!(
             String::from_utf8_lossy(&concurrent.stderr).contains("ledger already has a writer")
         );
         assert_eq!(first_store.recent(100).unwrap().len(), 3);
         drop(lease);
-        let resumed = request(&partial, "48", true);
+        let resumed = request(&partial, "48", "2", true);
         assert!(
             resumed.status.success(),
             "{}",
@@ -290,7 +355,7 @@ argv=['/bin/sh','-c','test "$(cat app/pin)$(cat dep/pin)" != 11']
         );
         assert!(partial.join("REPORT.json").is_file());
         assert!(partial.join("REPORT-48.json").is_file());
-        let unchanged = request(&partial, "48", true);
+        let unchanged = request(&partial, "48", "2", true);
         assert!(
             unchanged.status.success(),
             "{}",
@@ -299,6 +364,21 @@ argv=['/bin/sh','-c','test "$(cat app/pin)$(cat dep/pin)" != 11']
         let unchanged: serde_json::Value = serde_json::from_slice(&unchanged.stdout).unwrap();
         assert_eq!(resumed, unchanged);
         assert_eq!(first_store.recent(100).unwrap().len(), now.len());
+
+        let longer = d.path().join("resumable-third-observation");
+        let first = request(&longer, "1", "3", false);
+        assert!(first.status.success(), "{first:?}");
+        let read = RunStore::open_read_only(&longer).unwrap();
+        let before = read.recent(10).unwrap();
+        assert_eq!(before.len(), 1);
+        assert!(!request(&longer, "3", "4", true).status.success());
+        assert_eq!(read.recent(10).unwrap().len(), 1);
+        let resumed = request(&longer, "3", "3", true);
+        assert!(resumed.status.success(), "{resumed:?}");
+        let after = read.recent(10).unwrap();
+        assert_eq!(after.len(), 3);
+        assert!(after.iter().all(|row| row.history == before[0].history));
+        assert!(after.iter().any(|row| row.id == before[0].id));
     }
     let bounded = call(&d.path().join("limited"), "1");
     assert!(

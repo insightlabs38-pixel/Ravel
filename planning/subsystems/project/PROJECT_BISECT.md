@@ -148,16 +148,19 @@ for the same provider as the anchors. Linux/macOS native execution or
 digest-pinned Docker follows the ordinary provider's support boundary.
 
 Selectively substitute the changed component trees while holding everything
-else fixed. For 2–4 changed components, Ravel tries the proper subsets in
-increasing size within the fresh-Run budget. Every synthetic combination
+else fixed. For 2–64 changed components, the ordered search tries proper
+subsets by increasing size up to the explicit fresh-Run budget. It plans only
+the prefix that can run, not the full exponential lattice. Every combination
 has a domain-separated identity and explicit coverage scope, and its Runs
 and artifacts stay in a separate ledger. No result can validate protected
 publication. The Project, component refs, staging, and worktrees do not move.
 The plan is saved before probing; an interruption can leave the plan and
 recorded Runs without a complete report.
 
-The default repeats each tested combination twice. A reported minimal
-observed failure has repeatable failure and every proper subset was observed
+The default repeats each tested combination twice; use `--repeats N` to
+require more observations. Each replicate consumes one Run from `--budget`.
+A budget-limited partial replicate does not qualify a consistent result.
+A reported minimal observed failure has repeatable failure and every proper subset was observed
 passing; missing, insufficient, and inconsistent results remain distinct.
 A failing subset and passing superset is reported as non-monotone, not
 simplified into a single culprit. Results apply to the exact pinned inputs
@@ -165,8 +168,8 @@ and prescribed task, not every environment or causal explanation.
 
 [Delta debugging](https://www.st.cs.uni-saarland.de/publications/details/zeller-tse-2002/)
 motivates controlled tests between passing and failing bounds. Here the test
-space is the small lattice of native Project component pins, not an
-assumption that failures increase monotonically.
+space is the lattice of native Project component pins, not an assumption
+that failures increase monotonically.
 
 Run `bash scripts/project-composition-holdout.sh PATH_TO_RAVEL` with a local C
 compiler. Two independent edits, a lower admission limit and higher demand,
@@ -175,13 +178,18 @@ All six proper combinations ran twice, the sole observed minimal failure
 was the two interacting pins, and the Project retained its published head
 and its two original validation records.
 
+The five-repository qualification runs all 30 proper combinations with
+three observations each. It distinguishes two independent minimal
+failures and catches a passing superset of one witness. A four-Run control
+plans only two combinations and makes no full-coverage claim. An adaptive
+control resumes the third observation without rerunning its first.
+
 ### Wider adaptive composition search
 
-Add `--adaptive` for up to 64 changed component trees. Instead of planning
-every subset, Ravel tries smaller parts of the current failing composition
-and their complements, checking each selected intervention against the frozen
-pipeline. Use `--budget` to admit the actual Runs; small exhaustive mode is
-unchanged. Adaptive ledgers record each exact probe before execution.
+Add `--adaptive` to prioritize smaller parts of the current failing
+composition and their complements, checking each intervention against the
+frozen pipeline. Use `--budget` to admit the actual Runs. Adaptive ledgers
+record each exact probe before execution.
 
 A **single-removal witness** passes after dropping any one member. An
 **observed minimal failure** requires passing evidence for every proper

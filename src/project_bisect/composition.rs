@@ -119,10 +119,8 @@ impl Project {
         #[cfg(windows)]
         spec.provider.require_windows_host()?;
         check_project_evidence(spec.task, spec.anchors)?;
-        if spec.budget == 0 || (!adaptive && spec.budget > 32) || !(1..=2).contains(&spec.repeats) {
-            return invalid(
-                "composition needs a positive Run budget (at most 32 for exhaustive search) and one or two repeats",
-            );
+        if spec.budget == 0 || spec.repeats == 0 {
+            return invalid("composition requires a positive Run budget and repetition count");
         }
         let search = if disjoint {
             "adaptive_disjoint"
@@ -201,10 +199,8 @@ impl Project {
                 });
             }
         }
-        if !(2..=if adaptive { 64 } else { 4 }).contains(&changed.len()) {
-            return invalid(
-                "composition needs 2–4 changed trees in exhaustive mode, or 2–64 in adaptive mode",
-            );
+        if !(2..=64).contains(&changed.len()) {
+            return invalid("composition requires 2–64 changed trees");
         }
         let names = |mask: u64| {
             changed
@@ -251,9 +247,8 @@ impl Project {
             plan_one(all)?;
             Vec::new()
         } else {
-            let mut masks: Vec<u64> = (1..all).collect();
-            masks.sort_unstable_by_key(|mask| (mask.count_ones(), *mask));
-            masks
+            let admitted = usize::from(spec.budget).div_ceil(usize::from(spec.repeats));
+            exhaustive_prefix(changed.len(), all, admitted)
                 .into_iter()
                 .map(plan_one)
                 .collect::<io::Result<Vec<_>>>()?
@@ -505,6 +500,28 @@ impl Project {
     }
 }
 
+/// Ordered proper subsets up to the admitted Run frontier. Do not allocate
+/// or iterate the full lattice when many component trees changed.
+fn exhaustive_prefix(width: usize, all: u64, admitted: usize) -> Vec<u64> {
+    let mut masks = Vec::new();
+    for size in 1..width {
+        let mut mask = (1u64 << size) - 1;
+        while mask < all && masks.len() < admitted {
+            masks.push(mask);
+            let low = mask & mask.wrapping_neg();
+            let Some(higher) = mask.checked_add(low) else {
+                break;
+            };
+            // Advance to the numerically next mask of this cardinality.
+            mask = higher | (((higher ^ mask) >> 2) / low);
+        }
+        if masks.len() == admitted {
+            break;
+        }
+    }
+    masks
+}
+
 fn hypothesis_id(good: ObjectId, bad: ObjectId, synthetic: ObjectId) -> ObjectId {
     let mut h = blake3::Hasher::new();
     h.update(b"RAVEL\0COMPOSITION-EXPERIMENT\0v1\0");
@@ -665,6 +682,24 @@ fn classify_sparse(seen: &BTreeMap<u64, &str>, width: usize) -> (bool, bool, boo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bounded_exhaustive_frontier_matches_full_lattices_without_the_wide_allocation() {
+        for width in 2..=10 {
+            let all = (1u64 << width) - 1;
+            let mut truth: Vec<_> = (1..all).collect();
+            truth.sort_unstable_by_key(|mask| (mask.count_ones(), *mask));
+            for budget in [0, 1, 7, 32, 255, 1024] {
+                assert_eq!(
+                    exhaustive_prefix(width, all, budget),
+                    truth.iter().copied().take(budget).collect::<Vec<_>>()
+                );
+            }
+        }
+        let wide = exhaustive_prefix(64, u64::MAX, 67);
+        assert_eq!(&wide[..64], &(0..64).map(|i| 1u64 << i).collect::<Vec<_>>());
+        assert_eq!(&wide[64..], &[3, 5, 6]);
+    }
 
     #[test]
     fn disjoint_search_finds_a_second_witness_contained_in_a_passing_complement() {

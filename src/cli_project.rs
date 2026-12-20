@@ -73,7 +73,7 @@ pub(super) struct ProjectBisectCompositionArgs {
     /// Explicitly run the pinned pipeline using the same provider as the accepted anchors.
     #[arg(long, value_enum)]
     provider: ProbeProvider,
-    /// Explore a bounded frontier instead of exhaustively trying every subset.
+    /// Prefer adaptive candidates instead of ordered subsets up to the Run budget.
     #[arg(long)]
     adaptive: bool,
     /// Seek additional disjoint witnesses after narrowing the first failure.
@@ -82,9 +82,11 @@ pub(super) struct ProjectBisectCompositionArgs {
     /// Reuse checked observations in this exact independent ledger.
     #[arg(long, requires = "adaptive")]
     resume: bool,
+    /// Maximum total fresh Runs, counting every replicate (default: 12).
     #[arg(long, default_value_t = 12, value_parser = clap::value_parser!(u8).range(1..))]
     budget: u8,
-    #[arg(long, default_value_t = 2, value_parser = clap::value_parser!(u8).range(1..=2))]
+    /// Fresh observations per candidate before classifying consistent results.
+    #[arg(long, default_value_t = 2, value_parser = clap::value_parser!(u8).range(1..))]
     repeats: u8,
     /// New independent directory for the plan, report, and all experimental Runs.
     #[arg(long)]
