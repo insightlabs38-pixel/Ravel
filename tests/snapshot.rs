@@ -2861,11 +2861,41 @@ fn exact_history_pages_walk_beyond_4096_without_revisiting_a_moving_ref() {
     )
     .unwrap();
     tx.commit().unwrap();
+    // The same retained chain is portable, not just pageable. Restore
+    // neither the original checkout nor its mutable ref.
+    let archive = temp.path().join("wide-project.rvl");
+    let (primary, reference) = ("main".parse().unwrap(), parent.to_string().parse().unwrap());
+    let receipt = project
+        .write_ref_bundle_compact(&primary, &archive)
+        .unwrap();
+    assert_eq!(receipt.snapshots, 4203);
+    let offline_source = temp.path().join("source-unavailable");
+    std::fs::rename(&source.info().root, &offline_source).unwrap();
+    let restored_root = temp.path().join("wide-project-restored");
+    let restored = ravel::project_exchange::restore_ref_bundle(&archive, &restored_root).unwrap();
+    assert_eq!(restored.snapshots, 4203);
+    assert_eq!(restored.snapshot, parent.to_string());
+    assert_eq!(restored.refs.get("main"), Some(&parent.to_string()));
+    let restored_project = Project::open(&restored_root).unwrap();
+    assert_eq!(
+        restored_project.resolve_snapshot(&reference).unwrap().id,
+        parent
+    );
+    assert_eq!(
+        restored_project
+            .resolve_snapshot(&initial.id.to_string().parse().unwrap())
+            .unwrap(),
+        initial
+    );
+    restored_project.verify_snapshot(&reference, true).unwrap();
+    std::fs::rename(&offline_source, &source.info().root).unwrap();
     let main = "main".parse().unwrap();
-    let legacy = project
+    let bounded_summary = project
         .query_snapshot_history(&main, None, ProjectHistoryFilter::All, 50)
-        .unwrap_err();
-    assert!(legacy.to_string().contains("4096"));
+        .unwrap();
+    assert_eq!(bounded_summary.total, 4203);
+    assert_eq!(bounded_summary.rows.len(), 50);
+    assert_eq!(bounded_summary.rows[0].snapshot, parent.to_string());
     let first = project
         .query_snapshot_history_page(&main, ProjectHistoryFilter::All, 97, 111)
         .unwrap();

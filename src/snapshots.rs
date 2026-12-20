@@ -1209,9 +1209,11 @@ fn collect_exchange_through<const REUSE_MANIFEST: bool>(
                     "Project exchange Snapshot ancestry contains a cycle",
                 ));
             }
-            if seen.len() + path.len() > 4096 {
-                return Err(invalid("Project exchange exceeds 4096 Snapshots"));
-            }
+            crate::project_exchange::admit_snapshot_rows(
+                seen.len() + path.len(),
+                pins,
+                manifest_bytes,
+            )?;
             let missing_row = || {
                 if history.len() == start {
                     missing("Project Snapshot does not exist")
@@ -1233,6 +1235,11 @@ fn collect_exchange_through<const REUSE_MANIFEST: bool>(
             if pins > 65_536 {
                 return Err(invalid("Project exchange exceeds 65536 pins"));
             }
+            crate::project_exchange::admit_snapshot_rows(
+                seen.len() + path.len(),
+                pins,
+                manifest_bytes,
+            )?;
             next = current.parents.first().copied();
             history.push(current);
             if stop == Some(id) {

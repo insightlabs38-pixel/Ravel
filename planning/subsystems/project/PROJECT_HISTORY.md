@@ -149,3 +149,12 @@ This command does not read artifact bodies or contact an endpoint.
 A recorded serving pointer is not a liveness check or a new attestation.
 The history option includes inactive retained generations and expressly
 reports an incomplete bounded search.
+
+A deep Project history can also be moved, not just queried in pages.
+Archive and ordinary history traversal no longer reject a chain solely
+at 4,096 Snapshots. The canonical header still has its 16 MiB bound,
+with early admission based on the minimum bytes represented by its
+records and the existing pin budget. A 4,203-Snapshot compact named-ref
+archive restored both end identities and verified the retained history
+with its original source unavailable. Older builds can still refuse
+archives past their original count limit.

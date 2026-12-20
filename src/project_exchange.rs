@@ -32,6 +32,29 @@ pub use fetch::{ProjectFetchProvider, ProjectFetchReceipt};
 const MAGIC: &[u8] = b"RAVEL-PROJECT-BUNDLE\x01";
 const REF_MAGIC: &[u8] = b"RAVEL-PROJECT-BUNDLE\x02";
 pub(crate) const MAX_HEADER: usize = 16 << 20;
+// Every canonical row contains three fixed-width IDs. A pin contains two
+// UUIDs and two IDs. Accounting excludes parent and escaping overhead, which
+// the final canonical header check handles exactly. Leave one delimiter-free
+// slot of slack per array so the lower bound never rejects a fitting header.
+const SNAPSHOT_ROW_BYTES: usize = 238;
+const PIN_ROW_BYTES: usize = 254;
+pub(crate) fn admit_snapshot_rows(
+    snapshots: usize,
+    pins: usize,
+    manifest_bytes: usize,
+) -> io::Result<()> {
+    let floor = snapshots
+        .checked_mul(SNAPSHOT_ROW_BYTES)
+        .and_then(|n| n.checked_add(pins.checked_mul(PIN_ROW_BYTES)?))
+        .and_then(|n| n.checked_add(manifest_bytes))
+        .filter(|&n| n <= MAX_HEADER);
+    if floor.is_none() {
+        return Err(invalid(
+            "Project exchange history exceeds its header byte budget",
+        ));
+    }
+    Ok(())
+}
 pub(crate) const MAX_OBJECTS: usize = 1_000_000;
 const MAX_REPOSITORIES: usize = 1024;
 pub(super) const MAX_WIRE: u64 =
@@ -2157,7 +2180,6 @@ impl Selection {
     fn parse(header: Header, named: bool) -> io::Result<Self> {
         if header.project.is_nil()
             || header.snapshots.is_empty()
-            || header.snapshots.len() > 4096
             || header.manifests.len() > header.snapshots.len()
             || named != header.refs.is_some()
         {
@@ -2364,6 +2386,31 @@ fn invalid(message: &'static str) -> io::Error {
 mod tests {
     use super::*;
     use std::process::Command;
+
+    #[test]
+    fn exchange_history_minimum_wire_charge_matches_canonical_rows() {
+        let pin = PinRow {
+            component: Uuid::nil(),
+            repository: Uuid::nil(),
+            commit: "0".repeat(64),
+            tree: "0".repeat(64),
+        };
+        assert_eq!(serde_json::to_vec(&pin).unwrap().len(), PIN_ROW_BYTES);
+        let empty = SnapshotRow {
+            id: "0".repeat(64),
+            content: "0".repeat(64),
+            manifest: "0".repeat(64),
+            parent: None,
+            pins: Vec::new(),
+        };
+        assert_eq!(
+            serde_json::to_vec(&empty).unwrap().len(),
+            SNAPSHOT_ROW_BYTES
+        );
+        assert!(admit_snapshot_rows(4203, 4203, 1024).is_ok());
+        assert!(admit_snapshot_rows(MAX_HEADER / SNAPSHOT_ROW_BYTES + 1, 0, 0).is_err());
+        assert!(admit_snapshot_rows(1, usize::MAX, 0).is_err());
+    }
 
     #[test]
     fn project_restore_cut_child() {
