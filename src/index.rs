@@ -109,7 +109,7 @@ impl Discovery {
             .parse()
             .map_err(io::Error::other)?;
             let kind = child.file_type()?;
-            let ignored = rules.matches(path.as_str(), kind.is_dir());
+            let ignored = rules.matches_worktree(path.as_str(), kind.is_dir())?;
             if kind.is_dir() {
                 if !ignored || has_child(tracked, &path) {
                     let next = dir.open_dir_nofollow(Path::new(name))?;
@@ -293,7 +293,7 @@ impl Repository {
                     }
                     Err(error) => return Err(error),
                 };
-                if !rules.matches(path.as_str(), true) || has_child(&tracked, &path) {
+                if !rules.matches_worktree(path.as_str(), true)? || has_child(&tracked, &path) {
                     found.collect(
                         &dir,
                         path.as_str(),

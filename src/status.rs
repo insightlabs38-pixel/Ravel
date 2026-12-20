@@ -155,7 +155,7 @@ impl Repository {
                     Ok(meta) => {
                         let working = if !untracked {
                             None
-                        } else if rules.matches(path.as_str(), meta.is_dir()) {
+                        } else if rules.matches_worktree(path.as_str(), meta.is_dir())? {
                             show_ignored.then_some(Change::Ignored)
                         } else {
                             Some(Change::Untracked)
@@ -485,7 +485,7 @@ fn scan_untracked<const SCOPED: bool>(
                 *work = Some(Change::TypeChanged);
             }
         }
-        if scan.rules.matches(path.as_str(), directory) {
+        if scan.rules.matches_worktree(path.as_str(), directory)? {
             if selected && scan.show_ignored {
                 entries.entry(path).or_insert((None, Some(Change::Ignored)));
             }

@@ -71,3 +71,18 @@ Matches affect untracked discovery and recursive add. A tracked edit
 remains visible, and an explicit add can still select an ignored file.
 Native tests cover both nested and rooted names, directory-only
 inheritance, tracked edits, recursive add, and explicit add.
+
+## Explicit Git ignore interoperability
+
+Add the single line `:gitignore` to the root `.ravelignore` to use
+worktree-local Git patterns in addition to native rules. Root and nested
+`.gitignore` files use case-sensitive Git matching, including anchored and
+directory patterns, wildcards, and negation. Deeper/last matching Git
+rules win, but a file cannot re-include an already excluded parent.
+Existing native rules still exclude paths. Tracked paths remain visible
+and explicitly adding a path retains its existing behavior.
+
+Only ordinary files under the worktree participate; symbolic
+`.gitignore` files and user/ancestor Git configuration are not used.
+Without the directive, status and recursive staging are unchanged.
+See the [Git pattern specification](https://git-scm.com/docs/gitignore).

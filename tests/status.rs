@@ -501,3 +501,130 @@ fn basename_ignore_keeps_tracked_files_and_recursive_stage_exact() {
         .unwrap();
     assert!(staged().iter().any(|p| p == "packages/core/target/cache"));
 }
+
+#[test]
+fn opted_in_gitignore_matches_git_for_nested_rules_and_recursive_staging() {
+    use ravel::{format::Identity, index::RecursiveAdd};
+    use std::{collections::BTreeSet, process::Command};
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    if !Command::new("git")
+        .arg("--version")
+        .output()
+        .is_ok_and(|r| r.status.success())
+    {
+        eprintln!("Git unavailable: ignore interoperability was not exercised.");
+        return;
+    }
+    let git = |args: &[&str]| {
+        Command::new("git")
+            .current_dir(root)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", root.join("unused-git-config"))
+            .args(["-c", "core.ignoreCase=false"])
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    assert!(git(&["init", "--quiet"]).status.success());
+    let repo = Repository::initialize(root).unwrap();
+    let main = "main".parse().unwrap();
+    let files = [
+        "drop.tmp",
+        "keep.tmp",
+        "sub/drop.tmp",
+        "sub/keep.tmp",
+        "sub/recover.tmp",
+        "sub/deep/scratch3.txt",
+        "root-only.log",
+        "sub/root-only.log",
+        "trimmed.log",
+        "#tag",
+        "generated/rescue.txt",
+        "native-only.log",
+        "tracked.tmp",
+    ];
+    for file in files {
+        let path = root.join(file);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, b"fixture").unwrap();
+    }
+    fs::write(root.join(".gitignore"), b".ravel/\n*.tmp\n!keep.tmp\n/sub/**/scratch?.txt\n/root-only.log\ntrimmed.log   \n\\#tag\ngenerated/\n!generated/rescue.txt\n").unwrap();
+    fs::write(root.join("sub/.gitignore"), b"keep.tmp\r\n!recover.tmp\r\n").unwrap();
+    assert!(
+        repo.status(&main, true)
+            .unwrap()
+            .iter()
+            .any(|row| row.path == "sub/drop.tmp" && row.working == Some(Change::Untracked))
+    );
+    fs::write(root.join(".ravelignore"), b":gitignore\n/native-only.log\n").unwrap();
+
+    repo.stage_files(vec!["tracked.tmp".parse().unwrap()])
+        .unwrap();
+    repo.commit_staged(
+        &main,
+        Identity {
+            name: b"Fixture".to_vec(),
+            email: b"fixture@example.test".to_vec(),
+            seconds: 1,
+            offset_minutes: 0,
+        },
+        b"explicit tracked path".to_vec(),
+    )
+    .unwrap();
+    fs::write(root.join("tracked.tmp"), b"tracked modification").unwrap();
+    let status = repo.status(&main, true).unwrap();
+    assert!(
+        status
+            .iter()
+            .any(|row| row.path == "tracked.tmp" && row.working == Some(Change::Modified))
+    );
+    let mut expected = BTreeSet::new();
+    for file in files {
+        if matches!(file, "native-only.log" | "tracked.tmp") {
+            continue;
+        }
+        let result = git(&["check-ignore", "--no-index", "--quiet", "--", file]);
+        match result.status.code() {
+            Some(0) => (),
+            Some(1) => {
+                expected.insert(file.to_owned());
+            }
+            _ => panic!("git check-ignore failed: {result:?}"),
+        }
+    }
+    assert_eq!(
+        expected,
+        ["keep.tmp", "sub/recover.tmp", "sub/root-only.log"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect()
+    );
+    assert_eq!(
+        status
+            .iter()
+            .filter(
+                |row| row.working == Some(Change::Untracked) && files.contains(&row.path.as_str())
+            )
+            .map(|row| row.path.clone())
+            .collect::<BTreeSet<_>>(),
+        expected
+    );
+
+    let scoped = repo.stage_recursive(RecursiveAdd::Directories(vec![
+        "generated".parse().unwrap(),
+    ]));
+    assert!(scoped.unwrap().is_empty());
+    repo.stage_recursive(RecursiveAdd::Root).unwrap();
+    expected.insert("tracked.tmp".into());
+    assert_eq!(
+        repo.staged_entries()
+            .unwrap()
+            .into_iter()
+            .filter(|row| files.contains(&row.path.as_str()))
+            .map(|row| row.path.as_str().to_owned())
+            .collect::<BTreeSet<_>>(),
+        expected
+    );
+}

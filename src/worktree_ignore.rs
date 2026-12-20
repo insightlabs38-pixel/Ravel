@@ -8,6 +8,8 @@ use std::{
     path::Path,
 };
 
+mod git;
+
 const FILE: &str = ".ravelignore";
 const MAX_BYTES: u64 = 64 << 10;
 const MAX_RULES: usize = 1024;
@@ -20,6 +22,8 @@ pub(crate) struct IgnoreRules {
     directory_name: BTreeSet<String>,
     suffix_name: SuffixRules,
     suffix_rooted: BTreeMap<String, SuffixRules>,
+    use_gitignore: bool,
+    git: Option<git::GitRules>,
 }
 
 #[derive(Default)]
@@ -77,7 +81,11 @@ impl IgnoreRules {
         }
         let bytes = crate::io::read_bounded(file, MAX_BYTES)?;
         let text = std::str::from_utf8(&bytes).map_err(io::Error::other)?;
-        Self::parse(text)
+        let mut rules = Self::parse(text)?;
+        if rules.use_gitignore {
+            rules.git = Some(git::GitRules::new(root.try_clone()?));
+        }
+        Ok(rules)
     }
 
     fn parse(text: &str) -> io::Result<Self> {
@@ -86,6 +94,10 @@ impl IgnoreRules {
         for (index, line) in text.lines().enumerate() {
             let x = line.trim();
             if x.is_empty() || x.starts_with('#') {
+                continue;
+            }
+            if x == ":gitignore" {
+                result.use_gitignore = true;
                 continue;
             }
             count += 1;
@@ -149,6 +161,15 @@ impl IgnoreRules {
             set.insert(parsed.as_str().to_owned());
         }
         Ok(result)
+    }
+
+    pub(crate) fn matches_worktree(&self, path: &str, directory: bool) -> io::Result<bool> {
+        if self.matches(path, directory) {
+            return Ok(true);
+        }
+        self.git
+            .as_ref()
+            .map_or(Ok(false), |git| git.matches(path, directory))
     }
 
     pub(crate) fn matches(&self, path: &str, is_directory: bool) -> bool {
