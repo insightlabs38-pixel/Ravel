@@ -12,6 +12,19 @@ over isolated optimizations. Keep `main` stable for the owner’s video merge.
 
 ## Current checkpoint
 
+- **Followed rollout and exact provenance:** one foreground process runs
+  Project CI and serves the configured static or explicitly trusted OCI
+  rollout. The local static rehearsal kept the prior deployment after a
+  failed Run. Trace records exact source pins, Run, attempt and artifact;
+  hosted Docker is a separate qualification.
+- **Artifact exchange:** explicit, content-only S3 backup and fresh
+  restoration. A real compatible endpoint restored the same 9 MiB body
+  under two paths, plus an empty output, with the sender and Run store
+  offline. Artifact recovery does not import provenance or change refs.
+- **CI replay storage:** fully cached Runs retain no disposable captured
+  source. Actual Ravel tree and ELF captures saved 3.5 MB and 14.8 MB per
+  replay respectively; task/artifact receipts and protected Run rules
+  remain unchanged. [Paired evidence](research/ci/ISOLATED_REPLAY.md).
 - **Guarded local Git bridge:** planned and completed a seven-Commit
   ripgrep fast-forward in both directions. Outbound wrote only 68 absent
   objects from an exact 14,262-object closure; native cut tested the
@@ -70,9 +83,10 @@ over isolated optimizations. Keep `main` stable for the owner’s video merge.
 
 ## Next
 
-- Qualify the combined exact implementation after recent Git, Project
-  transfer, and retained pool milestones. Improve local CI and rollout
-  lifecycle without weakening exact inputs, policy, or portability.
+- Qualify the combined exact implementation after rollout, artifact
+  recovery, and CI replay milestones. Rehearse the two-repository protected
+  reconciliation through one verified local route; record exact provider
+  coverage rather than inferring it from local mocks.
 - Keep the default Git translation strict. The migration census reports
   bounded metadata observations and does not strip unsupported metadata.
 - Continue original exchange, storage lifecycle, and platform gaps before

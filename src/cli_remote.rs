@@ -567,6 +567,18 @@ pub(super) struct S3Args {
 enum S3Command {
     /// Exercise both conditional write guards, then initialize a new prefix.
     Init,
+    /// Upload one verified artifact by its complete content ID, not its Run.
+    ArtifactPush {
+        id: ObjectId,
+        #[arg(long)]
+        project: bool,
+    },
+    /// Restore one exact artifact to a fresh directory without importing provenance.
+    ArtifactFetch {
+        id: ObjectId,
+        #[arg(long)]
+        into: PathBuf,
+    },
     /// Publish an exact Project Snapshot history by conditional ref update.
     ProjectPush {
         #[arg(long, default_value = "main")]
@@ -756,6 +768,14 @@ fn s3(cli: &crate::Cli, args: &S3Args) -> io::Result<serde_json::Value> {
     let remote = S3Remote::open(&config)?;
     Ok(match &args.command {
         S3Command::Init => unreachable!(),
+        S3Command::ArtifactPush { id, project } => {
+            let context = crate::cli_pipeline::Source::context(cli, *project)?;
+            let store = ravel::run_store::RunStore::open_read_only(&context.metadata())?;
+            json!({"schema":1,"artifact_transfer":remote.push_artifact(&store,*id)?})
+        }
+        S3Command::ArtifactFetch { id, into } => {
+            json!({"schema":1,"artifact":remote.fetch_artifact(*id,into)?})
+        }
         S3Command::ProjectPush {
             from,
             branch,

@@ -443,3 +443,26 @@ The [exact hosted RustFS job](https://github.com/insightlabs38-pixel/Ravel/actio
 passed the CLI fetch case: 67,633,152 bytes of previously verified
 segments were reused with zero part body bytes fetched. The active
 branch and local file remained unchanged. Metadata requests still run.
+
+### Independent artifact exchange
+
+On an explicitly initialized remote prefix, use `remote s3 … artifact-push
+ARTIFACT_ID [--project]` and `remote s3 … artifact-fetch ARTIFACT_ID --into
+NEW_DIR`. Upload publishes an immutable content manifest only after all
+native artifact bodies are verified and their bounded S3 parts confirmed.
+Shared bodies and matching parts are reused; a repeat uploads no matching
+payload bodies, but may read them to reconfirm. Fetch needs no local repository or Run. It verifies the
+manifest, each requested part, and reconstructed native Blob identities
+before publishing the new directory. Bodies and paths are bounded by the
+ordinary artifact limits, including a 512 MiB aggregate logical byte limit.
+An existing target is not replaced.
+
+Only output content is exchanged. This does not import source history,
+a Run, a signature, cache authority, protected qualification, or a
+deployment/ref change. No command discovers arbitrary remote artifacts or
+fetches artifact bytes implicitly.
+
+The [OCI Distribution Specification](https://specs.opencontainers.org/distribution-spec/)
+and [Git LFS basic transfer](https://github.com/git-lfs/git-lfs/blob/main/docs/api/basic-transfers.md)
+are useful precedents for separating content addressing from the metadata that
+publishes it. This is Ravel's native S3 layout, not OCI registry or Git LFS interoperability.

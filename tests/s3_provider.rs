@@ -2114,3 +2114,115 @@ fn pinned_project_fetch_restores_segmented_blob_from_verified_resume_parts() {
     assert_eq!(tail, [0x41; 27]);
     assert_eq!(actual.read(&mut [0]).unwrap(), 0);
 }
+
+#[test]
+#[cfg(unix)]
+#[ignore = "requires the actual isolated S3 provider"]
+fn actual_s3_artifact_restores_exact_bytes_without_local_run_or_source() {
+    let endpoint = std::env::var("RAVEL_S3_TEST_ENDPOINT").unwrap();
+    let bucket = std::env::var("RAVEL_S3_TEST_BUCKET").unwrap();
+    let prefix = format!("ravel-artifacts/{}", uuid::Uuid::new_v4());
+    let config = S3Config {
+        endpoint: &endpoint,
+        region: "us-east-1",
+        bucket: &bucket,
+        prefix: &prefix,
+    };
+    let remote = S3Remote::initialize(&config).unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("sender");
+    fs::create_dir(&source).unwrap();
+    let repo = Repository::initialize(&source).unwrap();
+    let task = "schema=1\nname='fixture'\n[[tasks]]\nname='artifact'\nargv=['/bin/sh','-c','cp data output.bin; cp data duplicate.bin; touch empty']\noutputs=['output.bin','duplicate.bin','empty']\n";
+    let mut x = 10991u32;
+    let bytes: Vec<u8> = (0..(9 * 1024 * 1024 + 13))
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            (x >> 16) as u8
+        })
+        .collect();
+    fs::write(source.join("pipeline.toml"), task).unwrap();
+    fs::write(source.join("data"), &bytes).unwrap();
+    repo.stage_files(vec![
+        "pipeline.toml".parse().unwrap(),
+        "data".parse().unwrap(),
+    ])
+    .unwrap();
+    let who = Identity {
+        name: b"Fixture".to_vec(),
+        email: b"fixture@example.test".to_vec(),
+        seconds: 1,
+        offset_minutes: 0,
+    };
+    let head = repo
+        .commit_staged(&"main".parse().unwrap(), who, b"artifact source".to_vec())
+        .unwrap();
+    let plan = repo
+        .pipeline_plan(&Revision::Commit(head), &"pipeline.toml".parse().unwrap())
+        .unwrap();
+    let store = ravel::run_store::RunStore::open(&source.join(".ravel"), true).unwrap();
+    let run = store
+        .run_trusted_host(&plan, |into| {
+            repo.materialize(&Revision::Commit(head), into).map(|_| ())
+        })
+        .unwrap();
+    let artifact = store.run_artifacts(run.id).unwrap().remove(0).1;
+    let command = || {
+        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_ravel"));
+        cmd.arg("--at").arg(&source).args([
+            "--json",
+            "remote",
+            "s3",
+            "--endpoint",
+            &endpoint,
+            "--bucket",
+            &bucket,
+            "--prefix",
+            &prefix,
+        ]);
+        cmd
+    };
+    let publish = command()
+        .args(["artifact-push", &artifact.id])
+        .output()
+        .unwrap();
+    assert!(
+        publish.status.success(),
+        "{}",
+        String::from_utf8_lossy(&publish.stderr)
+    );
+    let receipt: serde_json::Value = serde_json::from_slice(&publish.stdout).unwrap();
+    assert_eq!(
+        receipt["artifact_transfer"]["uploaded_body_bytes"],
+        bytes.len()
+    );
+    assert_eq!(
+        receipt["artifact_transfer"]["logical_bytes"],
+        bytes.len() * 2
+    );
+    assert_eq!(receipt["artifact_transfer"]["distinct_blobs"], 2);
+    let repeat = remote
+        .push_artifact(&store, artifact.id.parse().unwrap())
+        .unwrap();
+    assert!(!repeat.descriptor_new);
+    assert_eq!(repeat.uploaded_body_bytes, 0);
+    assert!(remote.branches().unwrap().is_empty());
+    fs::rename(&source, temp.path().join("offline")).unwrap();
+    let dest = temp.path().join("download");
+    let fetched = command()
+        .args(["artifact-fetch", &artifact.id, "--into"])
+        .arg(&dest)
+        .output()
+        .unwrap();
+    assert!(
+        fetched.status.success(),
+        "{}",
+        String::from_utf8_lossy(&fetched.stderr)
+    );
+    assert_eq!(fs::read(dest.join("output.bin")).unwrap(), bytes);
+    assert_eq!(fs::read(dest.join("duplicate.bin")).unwrap(), bytes);
+    assert_eq!(fs::read(dest.join("empty")).unwrap(), b"");
+    assert!(remote.branches().unwrap().is_empty());
+}

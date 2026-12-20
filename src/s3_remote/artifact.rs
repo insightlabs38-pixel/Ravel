@@ -1,0 +1,296 @@
+//! Explicit content-only artifact exchange over the native S3 part store.
+use super::{
+    project_bank::PartWriter,
+    repository_segments::{SegmentOwner, SegmentReader, decode_part_ids},
+    *,
+};
+use crate::{
+    artifacts::{Artifact, materialize_from_pool, require_output_modes},
+    run_store::RunStore,
+};
+
+const DESCRIPTOR_LIMIT: usize = 1 << 20;
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Descriptor {
+    schema: u8,
+    artifact: Artifact,
+    blobs: Vec<Body>,
+}
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Body {
+    id: String,
+    bytes: u64,
+    parts: Vec<String>,
+}
+
+/// Durable descriptor publication and logical versus newly uploaded body bytes.
+#[derive(Debug, Serialize)]
+pub struct ArtifactTransfer {
+    pub id: String,
+    pub files: usize,
+    pub distinct_blobs: usize,
+    pub logical_bytes: u64,
+    pub unique_body_bytes: u64,
+    pub uploaded_body_bytes: u64,
+    pub descriptor_new: bool,
+}
+
+fn inventory(artifact: &Artifact, expected: ObjectId) -> io::Result<BTreeMap<ObjectId, u64>> {
+    artifact.validate_manifest()?;
+    if artifact.id != expected.to_string() {
+        return Err(invalid(
+            "artifact manifest does not match the requested identity",
+        ));
+    }
+    let mut blobs = BTreeMap::new();
+    for entry in &artifact.entries {
+        let id: ObjectId = entry.blob.parse().map_err(io::Error::other)?;
+        if id.to_string() != entry.blob
+            || blobs
+                .insert(id, entry.bytes)
+                .is_some_and(|len| len != entry.bytes)
+        {
+            return Err(invalid("artifact uses inconsistent Blob witnesses"));
+        }
+    }
+    Ok(blobs)
+}
+
+impl S3Remote {
+    fn artifact_key(&self, id: ObjectId) -> io::Result<Key> {
+        self.transport.key(&format!("artifacts/v1/{id}"))
+    }
+
+    pub fn push_artifact(&self, store: &RunStore, id: ObjectId) -> io::Result<ArtifactTransfer> {
+        self.push_artifact_with(store, id, || {})
+    }
+
+    fn push_artifact_with(
+        &self,
+        store: &RunStore,
+        id: ObjectId,
+        before_publish: impl FnOnce(),
+    ) -> io::Result<ArtifactTransfer> {
+        let artifact = store.artifact(id)?;
+        let blobs = inventory(&artifact, id)?;
+        let pool = crate::pool::LoosePool::open_existing(&store.root().join("artifact-pool"))?;
+        let key = self.artifact_key(id)?;
+        let reconcile = self.transport.get(&key, DESCRIPTOR_LIMIT)?.is_some();
+        if !reconcile {
+            self.transport.require_conditional_puts()?;
+        }
+        let mut uploaded = 0;
+        let mut bodies = Vec::with_capacity(blobs.len());
+        for (blob, bytes) in &blobs {
+            let mut parts = Vec::new();
+            let mut writer = PartWriter::new(|data: Vec<u8>| {
+                let part = blob_id(&data);
+                let (_, written) = self
+                    .transport
+                    .confirm_batch(vec![(self.part_key(part)?, data)], reconcile)?;
+                uploaded += written;
+                parts.push(part.to_string());
+                Ok(())
+            });
+            pool.copy_blob_sized(*blob, *bytes, &mut writer)?;
+            writer.finish()?;
+            bodies.push(Body {
+                id: blob.to_string(),
+                bytes: *bytes,
+                parts,
+            });
+        }
+        let descriptor = Descriptor {
+            schema: 1,
+            artifact,
+            blobs: bodies,
+        };
+        let raw = encode(&descriptor)?;
+        if raw.len() > DESCRIPTOR_LIMIT {
+            return Err(invalid("remote artifact descriptor exceeds its bound"));
+        }
+        before_publish();
+        let (published, _) = self.transport.confirm_batch(vec![(key, raw)], reconcile)?;
+        Ok(ArtifactTransfer {
+            id: id.to_string(),
+            files: descriptor.artifact.entries.len(),
+            distinct_blobs: blobs.len(),
+            logical_bytes: descriptor.artifact.entries.iter().map(|e| e.bytes).sum(),
+            unique_body_bytes: blobs.values().sum(),
+            uploaded_body_bytes: uploaded,
+            descriptor_new: published == 1,
+        })
+    }
+
+    /// Restore into a new ordinary directory, without importing Run receipts,
+    /// attestation, a cache entry, a release, or any reference.
+    pub fn fetch_artifact(&self, id: ObjectId, into: &Path) -> io::Result<Artifact> {
+        if !cfg!(any(target_os = "linux", target_os = "macos", windows)) {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "S3 artifact restore requires native no-replace directory publication",
+            ));
+        }
+        match fs::symlink_metadata(into) {
+            Ok(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "artifact destination is occupied",
+                ));
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        let raw = self
+            .transport
+            .get(&self.artifact_key(id)?, DESCRIPTOR_LIMIT)?
+            .ok_or_else(|| missing("remote artifact is unavailable"))?;
+        let descriptor: Descriptor = decode(&raw.bytes)?;
+        let exact = inventory(&descriptor.artifact, id)?;
+        require_output_modes(&descriptor.artifact)?;
+        if descriptor.schema != 1 || exact.len() != descriptor.blobs.len() {
+            return Err(invalid(
+                "remote artifact inventory does not match its manifest",
+            ));
+        }
+        let parts = exact
+            .iter()
+            .zip(&descriptor.blobs)
+            .map(|((&id, &bytes), row)| {
+                if row.id != id.to_string()
+                    || row.bytes != bytes
+                    || row.parts.len() as u64 != bytes.div_ceil(PART as u64)
+                {
+                    return Err(invalid("invalid remote artifact Blob inventory"));
+                }
+                Ok((
+                    id,
+                    bytes,
+                    decode_part_ids(row.parts.iter().map(String::as_str))?,
+                ))
+            })
+            .collect::<io::Result<Vec<_>>>()?;
+        let parent = into
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let scratch = tempfile::Builder::new()
+            .prefix(".ravel-s3-artifact-")
+            .tempdir_in(parent)?;
+        let pool = crate::pool::LoosePool::open(scratch.path())?;
+        for (id, bytes, parts) in parts {
+            if bytes == 0 {
+                pool.put_blob_expected(io::empty(), bytes, id)?;
+            } else {
+                let reader = SegmentReader::new(self, parts, bytes, SegmentOwner::Artifact)?;
+                pool.put_blob_expected(reader, bytes, id)?;
+            }
+        }
+        materialize_from_pool(descriptor.artifact, &pool, into, || {})
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use crate::{
+        artifacts::{ArtifactEntry, identity},
+        pool::LoosePool,
+    };
+    use object_store::memory::InMemory;
+
+    #[test]
+    fn publication_refuses_bad_parts_and_never_exposes_a_partial_artifact() {
+        let remote = S3Remote::create(Transport {
+            store: Box::new(InMemory::new()),
+            runtime: tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap(),
+            prefix: Key::parse("artifact-proof").unwrap(),
+        })
+        .unwrap();
+        let local = tempfile::tempdir().unwrap();
+        let body = vec![47u8; PART + 7];
+        let full = blob_id(&body);
+        let empty = blob_id(&[]);
+        let pool = LoosePool::open(local.path()).unwrap();
+        pool.put_blob_expected(body.as_slice(), body.len() as u64, full)
+            .unwrap();
+        pool.put_blob_expected(io::empty(), 0, empty).unwrap();
+        let entries = [
+            ("a.bin", full, body.len() as u64),
+            ("more/copy.bin", full, body.len() as u64),
+            ("zero", empty, 0),
+        ]
+        .into_iter()
+        .map(|(path, id, bytes)| ArtifactEntry {
+            path: path.into(),
+            mode: 1,
+            bytes,
+            blob: id.to_string(),
+        })
+        .collect::<Vec<_>>();
+        let id = identity(&entries).unwrap();
+        let artifact = Artifact {
+            id: id.to_string(),
+            entries,
+        };
+        let runtime = local.path().join("source");
+        fs::create_dir(&runtime).unwrap();
+        let store = RunStore::open(&runtime, true).unwrap();
+        store
+            .import_cache_artifact_from_pool(&pool, &artifact)
+            .unwrap();
+        let key = remote.artifact_key(id).unwrap();
+        let first = remote
+            .push_artifact_with(&store, id, || {
+                assert!(
+                    remote
+                        .transport
+                        .get(&key, DESCRIPTOR_LIMIT)
+                        .unwrap()
+                        .is_none()
+                );
+                assert!(
+                    remote
+                        .transport
+                        .get(&remote.part_key(blob_id(&body[..PART])).unwrap(), PART)
+                        .unwrap()
+                        .is_some()
+                );
+            })
+            .unwrap();
+        assert!(first.descriptor_new);
+        assert_eq!(first.uploaded_body_bytes, body.len() as u64);
+        assert_eq!(first.logical_bytes, 2 * body.len() as u64);
+        let retry = remote.push_artifact(&store, id).unwrap();
+        assert!(!retry.descriptor_new);
+        assert_eq!(retry.uploaded_body_bytes, 0);
+
+        fs::rename(&runtime, local.path().join("sender-offline")).unwrap();
+        let dest = local.path().join("output");
+        assert_eq!(remote.fetch_artifact(id, &dest).unwrap(), artifact);
+        assert_eq!(fs::read(dest.join("a.bin")).unwrap(), body);
+        assert_eq!(fs::read(dest.join("more/copy.bin")).unwrap(), body);
+        assert_eq!(fs::read(dest.join("zero")).unwrap(), b"");
+        assert!(remote.fetch_artifact(id, &dest).is_err());
+
+        let late = remote.part_key(blob_id(&body[PART..])).unwrap();
+        remote
+            .transport
+            .put(&late, vec![99; 7], PutMode::Overwrite)
+            .unwrap();
+        let absent = local.path().join("absent");
+        assert!(remote.fetch_artifact(id, &absent).is_err());
+        assert!(!absent.exists());
+        assert!(!fs::read_dir(local.path()).unwrap().flatten().any(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".ravel-s3-artifact-")
+        }));
+    }
+}

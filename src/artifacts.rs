@@ -430,48 +430,8 @@ impl RunStore {
         before_publish: impl FnOnce(),
     ) -> io::Result<Artifact> {
         let value = self.artifact(id)?;
-        require_output_modes(&value)?;
         let pool = LoosePool::open_existing(&self.root().join("artifact-pool"))?;
-        crate::bundle::restore_new(
-            into,
-            |stage| {
-                let cap = Dir::open_ambient_dir(stage, ambient_authority())?;
-                #[cfg(unix)]
-                let mut dirs = std::collections::BTreeSet::new();
-                for item in &value.entries {
-                    let (parent, leaf) = item.path.rsplit_once('/').unwrap_or(("", &item.path));
-                    let out = artifact_parent(&cap, parent)?;
-                    // The unused output tree is private; verify each body
-                    // once, while writing an ordinary independent file.
-                    let mut file = out
-                        .open_with(leaf, OpenOptions::new().write(true).create_new(true))?
-                        .into_std();
-                    write_artifact_output(&pool, item, &mut file)?;
-                    #[cfg(unix)]
-                    if !parent.is_empty() {
-                        dirs.extend(
-                            parent
-                                .match_indices('/')
-                                .map(|(i, _)| &parent[..i])
-                                .chain(std::iter::once(parent)),
-                        );
-                    }
-                }
-                #[cfg(unix)]
-                {
-                    // Reverse lexical order visits descendants before their parents.
-                    for relative in dirs.into_iter().rev() {
-                        crate::restore::open_parent(cap.try_clone()?, relative)?
-                            .open(".")?
-                            .into_std()
-                            .sync_all()?;
-                    }
-                    cap.open(".")?.into_std().sync_all()?;
-                }
-                Ok(value)
-            },
-            before_publish,
-        )
+        materialize_from_pool(value, &pool, into, before_publish)
     }
 
     /// Backend startup owns its output path and does not mount it until copy verification succeeds.
@@ -533,6 +493,57 @@ impl RunStore {
     }
 }
 
+/// Write an independently verified artifact tree and publish it once.
+#[cfg(any(feature = "s3", target_os = "linux", target_os = "macos", windows))]
+pub(crate) fn materialize_from_pool(
+    value: Artifact,
+    pool: &LoosePool,
+    into: &Path,
+    before_publish: impl FnOnce(),
+) -> io::Result<Artifact> {
+    require_output_modes(&value)?;
+    crate::bundle::restore_new(
+        into,
+        |stage| {
+            let cap = Dir::open_ambient_dir(stage, ambient_authority())?;
+            #[cfg(unix)]
+            let mut dirs = std::collections::BTreeSet::new();
+            for item in &value.entries {
+                let (parent, leaf) = item.path.rsplit_once('/').unwrap_or(("", &item.path));
+                let out = artifact_parent(&cap, parent)?;
+                // The unused output tree is private; verify each body
+                // once, while writing an ordinary independent file.
+                let mut file = out
+                    .open_with(leaf, OpenOptions::new().write(true).create_new(true))?
+                    .into_std();
+                write_artifact_output(pool, item, &mut file)?;
+                #[cfg(unix)]
+                if !parent.is_empty() {
+                    dirs.extend(
+                        parent
+                            .match_indices('/')
+                            .map(|(i, _)| &parent[..i])
+                            .chain(std::iter::once(parent)),
+                    );
+                }
+            }
+            #[cfg(unix)]
+            {
+                // Reverse lexical order visits descendants before their parents.
+                for relative in dirs.into_iter().rev() {
+                    crate::restore::open_parent(cap.try_clone()?, relative)?
+                        .open(".")?
+                        .into_std()
+                        .sync_all()?;
+                }
+                cap.open(".")?.into_std().sync_all()?;
+            }
+            Ok(value)
+        },
+        before_publish,
+    )
+}
+
 fn add_footprint(total: &mut u64, amount: u64) -> io::Result<()> {
     *total = total
         .checked_add(amount)
@@ -540,7 +551,7 @@ fn add_footprint(total: &mut u64, amount: u64) -> io::Result<()> {
     Ok(())
 }
 
-fn require_output_modes(value: &Artifact) -> io::Result<()> {
+pub(crate) fn require_output_modes(value: &Artifact) -> io::Result<()> {
     if !cfg!(unix)
         && value
             .entries

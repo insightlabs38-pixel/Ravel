@@ -141,6 +141,7 @@ impl S3Remote {
                 missing(match owner {
                     SegmentOwner::Repository => "S3 repository Blob part is missing",
                     SegmentOwner::Project => "S3 Project Blob part is missing",
+                    SegmentOwner::Artifact => "S3 artifact Blob part is missing",
                 })
             })
     }
@@ -159,6 +160,9 @@ impl S3Remote {
                 }
                 SegmentOwner::Project => {
                     "S3 Project Blob part does not match its declared identity"
+                }
+                SegmentOwner::Artifact => {
+                    "S3 artifact Blob part does not match its declared identity"
                 }
             }));
         }
@@ -185,6 +189,7 @@ pub(super) fn decode_part_ids<'a>(
 pub(super) enum SegmentOwner {
     Repository,
     Project,
+    Artifact,
 }
 
 pub(super) struct SegmentReader<'a> {

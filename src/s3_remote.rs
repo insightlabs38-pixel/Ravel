@@ -21,6 +21,8 @@ use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, fs, io, path::Path, time::Duration};
 use uuid::Uuid;
 
+mod artifact;
+pub use artifact::ArtifactTransfer;
 mod project_bank;
 pub use project_bank::ProjectFetchOptions;
 mod repository_segments;
