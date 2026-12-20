@@ -22,7 +22,8 @@ PORTABILITY = (
 )
 PIPELINE = (
     (*CARGO, "test", "--locked", "--features", "windows-host", "--test",
-     "windows_pipeline", "--test", "project_proposal_preview", "--test", "build_info"),
+     "windows_pipeline", "--test", "project_proposal_preview", "--test", "build_info",
+     "--test", "weighted_dag"),
 )
 LANES = {
     "all": PORTABILITY + PIPELINE,

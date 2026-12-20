@@ -27,7 +27,9 @@ fn main() -> io::Result<()> {
             Ok(())
         }
         Some("isolated-fanout") => {
-            let own = env::args().nth(2).ok_or_else(|| io::Error::other("missing fanout name"))?;
+            let own = env::args()
+                .nth(2)
+                .ok_or_else(|| io::Error::other("missing fanout name"))?;
             let arrived = env::var_os("RAVEL_FANOUT_READY")
                 .ok_or_else(|| io::Error::other("missing fanout marker"))?;
             let sibling = env::var_os("RAVEL_FANOUT_PEER")
@@ -46,19 +48,24 @@ fn main() -> io::Result<()> {
             if fs::read("private.tmp")? != own.as_bytes()
                 || fs::read(temp.join("task.txt"))? != own.as_bytes()
             {
-                return Err(io::Error::other("independent task workspace or temp was shared"));
+                return Err(io::Error::other(
+                    "independent task workspace or temp was shared",
+                ));
             }
             fs::write(format!("{own}.part"), own.as_bytes())
         }
         Some("isolated-join") => {
             if std::path::Path::new("private.tmp").exists() {
-                return Err(io::Error::other("undeclared private input crossed task boundary"));
+                return Err(io::Error::other(
+                    "undeclared private input crossed task boundary",
+                ));
             }
             let mut once = fs::read("left.part")?;
             once.extend_from_slice(b"+");
             once.extend(fs::read("right.part")?);
             fs::write("result.txt", once)
         }
+        Some("weighted") => weighted(),
         Some("historical-gate") => {
             if fs::read("indicator.txt")?.starts_with(b"allow") {
                 Ok(())
@@ -82,5 +89,57 @@ fn main() -> io::Result<()> {
             fs::write(marker("RAVEL_FIXTURE_ENDED")?, b"ended")
         }
         _ => Err(io::Error::other("unknown native test command")),
+    }
+}
+
+fn weighted() -> io::Result<()> {
+    use std::path::PathBuf;
+    let root = env::var_os("RAVEL_WEIGHTED_STATE")
+        .map(PathBuf::from)
+        .ok_or_else(|| io::Error::other("missing weighted state"))?;
+    let wait = |name: &str| {
+        let limit = Instant::now() + Duration::from_secs(8);
+        while !root.join(name).is_file() {
+            if Instant::now() > limit {
+                return Err(io::Error::other(format!(
+                    "weighted fixture did not observe {name}"
+                )));
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        Ok(())
+    };
+    match env::args().nth(2).as_deref() {
+        Some("a") => {
+            fs::write(root.join("a-ready"), b"active")?;
+            wait("light-done")?;
+            // Keep this heavy reservation occupied through a genuine overlap.
+            thread::sleep(Duration::from_millis(100));
+            fs::write(root.join("a-done"), b"exiting")?;
+            fs::write("a.part", b"a")
+        }
+        Some("b") => {
+            if !root.join("a-done").is_file() {
+                return Err(io::Error::other("two heavy workers were admitted"));
+            }
+            fs::write("b.part", b"b")
+        }
+        Some("light") => {
+            wait("a-ready")?;
+            if root.join("a-done").is_file() {
+                return Err(io::Error::other(
+                    "light worker did not overlap heavy worker",
+                ));
+            }
+            fs::write(root.join("light-done"), b"overlapped")?;
+            fs::write("c.part", b"c")
+        }
+        Some("join") => {
+            let mut output = fs::read("a.part")?;
+            output.extend(fs::read("b.part")?);
+            output.extend(fs::read("c.part")?);
+            fs::write("result.txt", output)
+        }
+        _ => Err(io::Error::other("unknown weighted role")),
     }
 }

@@ -120,6 +120,15 @@ fn combine(base: &Pipeline, ours: &Pipeline, theirs: &Pipeline) -> Combination {
             conflicts.push(conflict("pipeline.isolated_jobs", "overlapping_value"));
             base.isolated_jobs
         });
+    let resource_capacity = choose(
+        base.resource_capacity,
+        ours.resource_capacity,
+        theirs.resource_capacity,
+    )
+    .unwrap_or_else(|()| {
+        conflicts.push(conflict("pipeline.resource_capacity", "overlapping_value"));
+        base.resource_capacity
+    });
     let mut selected = Vec::new();
     let all: BTreeSet<_> = a.keys().chain(b.keys()).chain(c.keys()).copied().collect();
     for key in all {
@@ -159,6 +168,7 @@ fn combine(base: &Pipeline, ours: &Pipeline, theirs: &Pipeline) -> Combination {
         schema: base.schema,
         name: name.to_owned(),
         isolated_jobs,
+        resource_capacity,
         tasks: selected,
     };
     // Combining independently valid tasks can still produce an invalid DAG:
@@ -190,6 +200,7 @@ fn same_execution(base: &Task, side: &Task) -> bool {
         needs,
         directory,
         timeout_seconds,
+        resource_weight,
         environment: _,
         outputs,
         inputs,
@@ -202,6 +213,7 @@ fn same_execution(base: &Task, side: &Task) -> bool {
         && needs == &side.needs
         && directory == &side.directory
         && *timeout_seconds == side.timeout_seconds
+        && *resource_weight == side.resource_weight
         && outputs == &side.outputs
         && inputs == &side.inputs
         && image == &side.image

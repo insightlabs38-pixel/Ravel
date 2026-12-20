@@ -200,3 +200,30 @@ Project Run remained non-authoritative. Linux controls also passed.
 The process-tree contract uses
 [Windows Job Objects](https://learn.microsoft.com/en-us/windows/win32/procthread/job-objects),
 not input or network isolation. No Windows speedup is claimed.
+
+### Optional resource reservations
+
+For one isolated Pipeline, set `resource_capacity = 3` alongside
+`isolated_jobs = 3`. Give heavier tasks `resource_weight = 2`; an
+unspecified task reserves one unit. Two heavy workers cannot then run
+together, but a ready light task can use the remaining unit. A worker
+must fit both the worker count and the capacity; a task heavier than
+the whole budget is rejected during validation. This only controls
+actual scheduling in the named Run. It does not enforce RAM/CPU use,
+limit a task's children, or coordinate other concurrent Runs.
+
+The normalized Pipeline binds the opt-in policy. Older definitions
+retain their existing identity and unweighted scheduling. The Unix and
+Windows isolated schedulers share the admission rule, without changing
+dependency artifacts or protected validation. Similar to [Ninja job
+pools](https://ninja-build.org/manual.html#_pools), this controls which
+costly build actions can overlap; one weighted shared pool also lets
+cheap tasks fit alongside heavy ones.
+
+[Real compiler holdout](../../../scripts/weighted-build-holdout.py):
+in four rotated pairs, two larger C compilation lanes overlapped in all
+ordinary Runs and none of the weighted Runs. A smaller compiler lane
+overlapped heavier work in every weighted Run. All four content IDs
+matched, including the GNU ar join. Median wall time rose from roughly
+3.30 s to 5.80 s on this unconstrained machine. This is explicit
+admission control, not an unconditional speedup or OS resource limit.

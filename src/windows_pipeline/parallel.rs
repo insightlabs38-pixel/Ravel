@@ -4,7 +4,7 @@ use super::*;
 use crate::{
     artifacts::Artifact,
     isolated_tasks::{self, DependencyOutput},
-    pipeline::Pipeline,
+    pipeline::{Pipeline, capacity::DispatchCapacity},
 };
 use std::{
     collections::BTreeMap,
@@ -91,9 +91,9 @@ pub(super) fn schedule(
     thread::scope(|scope| {
         let _guard = AbortOnDrop(&abort);
         let (tx, rx) = mpsc::channel();
-        let mut active = 0;
+        let mut capacity = DispatchCapacity::new(jobs, frozen.resource_capacity);
         let mut cancelled = false;
-        while active != 0 || state.iter().any(|state| matches!(state, State::Queued)) {
+        while !capacity.idle() || state.iter().any(|state| matches!(state, State::Queued)) {
             cancelled |= store.cancellation_requested(id)?;
             let mut advanced = false;
             for (i, task) in tasks.iter().copied().enumerate() {
@@ -115,7 +115,7 @@ pub(super) fn schedule(
                     advanced = true;
                     continue;
                 }
-                if active >= usize::from(jobs)
+                if !capacity.fits(task)
                     || !dependencies[i]
                         .iter()
                         .all(|&dep| matches!(state[dep], State::Succeeded(_)))
@@ -183,7 +183,7 @@ pub(super) fn schedule(
                 match worker {
                     Ok(_) => {
                         state[i] = State::Running;
-                        active += 1;
+                        capacity.started(task);
                     }
                     Err(error) => {
                         attempt(
@@ -200,7 +200,7 @@ pub(super) fn schedule(
                 }
                 advanced = true;
             }
-            if active == 0 {
+            if capacity.idle() {
                 if advanced {
                     continue;
                 }
@@ -210,8 +210,8 @@ pub(super) fn schedule(
             if !matches!(state.get(i), Some(State::Running)) {
                 return Err(bad("unexpected Windows isolated worker receipt"));
             }
-            active -= 1;
             let task = tasks[i];
+            capacity.finished(task);
             let recorded = match worker {
                 Ok(worker) => {
                     record_attempt(store, &db, id, task, worker.stage.path(), worker.outcome)?

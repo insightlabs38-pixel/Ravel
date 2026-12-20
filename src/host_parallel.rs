@@ -7,7 +7,7 @@ use crate::{
     isolated_tasks::{self, DependencyOutput},
     object::ObjectId,
     oci::{self, Docker},
-    pipeline::{Pipeline, PipelinePlan, Task},
+    pipeline::{Pipeline, PipelinePlan, Task, capacity::DispatchCapacity},
     run_store::{IMPACT_SKIP_REASON, IsolatedCacheMiss as Miss, RunStore},
     task_cache::{self, CacheHit, Lookup},
 };
@@ -169,7 +169,7 @@ pub(crate) fn schedule(
     thread::scope(|scope| {
         let _stop = StopWorkers(&abort);
         let (tx, rx) = mpsc::channel();
-        let mut running = 0usize;
+        let mut capacity = DispatchCapacity::new(options.jobs, definition.resource_capacity);
         let mut failed = false;
         let mut cancelled = false;
         let mut misses = Vec::new();
@@ -215,7 +215,7 @@ pub(crate) fn schedule(
                     progress = true;
                     continue;
                 }
-                if running >= usize::from(options.jobs)
+                if !capacity.fits(task)
                     || !dependencies[i]
                         .iter()
                         .all(|&dep| matches!(states[dep], TaskState::Done(_)))
@@ -261,7 +261,7 @@ pub(crate) fn schedule(
                 match worker {
                     Ok(_) => {
                         states[i] = TaskState::Running;
-                        running += 1;
+                        capacity.started(task);
                     }
                     Err(error) => {
                         attempt(
@@ -279,7 +279,7 @@ pub(crate) fn schedule(
                 }
                 progress = true;
             }
-            if running == 0 {
+            if capacity.idle() {
                 if states.iter().any(|s| matches!(s, TaskState::Queued)) {
                     if progress {
                         continue;
@@ -308,8 +308,8 @@ pub(crate) fn schedule(
             if !matches!(states.get(i), Some(TaskState::Running)) {
                 return Err(io::Error::other("unexpected isolated worker receipt"));
             }
-            running -= 1;
             let task = tasks[i];
+            capacity.finished(task);
             let result = match result {
                 Ok(WorkerReceipt::Reusable {
                     key,

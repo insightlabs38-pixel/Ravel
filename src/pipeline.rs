@@ -1,4 +1,6 @@
 //! Strict declarative pipeline definitions, separate from execution authority.
+#[cfg(any(unix, all(windows, feature = "windows-host")))]
+pub(crate) mod capacity;
 pub mod merge;
 
 use crate::{object::ObjectId, path::RepoPath, project_manifest::valid_name};
@@ -18,6 +20,9 @@ pub struct Pipeline {
     /// Explicit trusted-host parallel DAG with an independent checkout per task.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub isolated_jobs: Option<u8>,
+    /// Optional shared weighted capacity, in operator-chosen reservation units.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource_capacity: Option<u16>,
     pub tasks: Vec<Task>,
 }
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -30,6 +35,9 @@ pub struct Task {
     pub directory: Option<String>,
     #[serde(default = "timeout")]
     pub timeout_seconds: u32,
+    /// Scheduler reservation units, not an OS-enforced resource limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource_weight: Option<u16>,
     #[serde(default)]
     pub environment: BTreeMap<String, String>,
     #[serde(default)]
@@ -124,6 +132,15 @@ impl Pipeline {
             h.update(b"RAVEL\0ISOLATED-HOST-DAG\0v1\0");
             h.update(&[jobs]);
         }
+        if let Some(capacity) = model.resource_capacity {
+            h.update(b"RAVEL\0DAG-RESOURCE-CAPACITY\0v1\0");
+            h.update(&capacity.to_le_bytes());
+            for task in &model.tasks {
+                field(&mut h, &task.name);
+                h.update(&[u8::from(task.resource_weight.is_some())]);
+                h.update(&task.resource_weight.unwrap_or(1).to_le_bytes());
+            }
+        }
         Ok(ObjectId(*h.finalize().as_bytes()))
     }
     pub fn order(&self) -> io::Result<Vec<String>> {
@@ -147,6 +164,23 @@ impl Pipeline {
                     "isolated_jobs requires 2–8 workers and cannot use the single-task OCI cache",
                 ));
             }
+        }
+        if let Some(capacity) = self.resource_capacity {
+            if self.isolated_jobs.is_none()
+                || capacity == 0
+                || self.tasks.iter().any(|task| {
+                    let weight = task.resource_weight.unwrap_or(1);
+                    weight == 0 || weight > capacity
+                })
+            {
+                return Err(invalid(
+                    "resource capacity requires isolated_jobs and positive task weights within capacity",
+                ));
+            }
+        } else if self.tasks.iter().any(|task| task.resource_weight.is_some()) {
+            return Err(invalid(
+                "task resource_weight requires pipeline resource_capacity",
+            ));
         }
         // An OCI DAG can never dispatch a task on the host, even if the
         // author omitted an image on only one task.
