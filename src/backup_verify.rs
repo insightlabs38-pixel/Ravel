@@ -3,7 +3,8 @@ use crate::{
     bundle::{BundleReceipt, restore},
     project::Project,
     project_exchange::{
-        ProjectExchangeReceipt, restore_ref_bundle, restore_ref_delta, restore_snapshot_bundle,
+        ProjectExchangeReceipt, restore_ref_bundle_with_budget, restore_ref_delta,
+        restore_snapshot_bundle_with_budget,
     },
     repository::Repository,
 };
@@ -87,10 +88,19 @@ pub fn verify_project_archive(
     input: &Path,
     parent: Option<&Path>,
 ) -> io::Result<ProjectExchangeReceipt> {
+    verify_project_archive_with_budget(input, parent, None)
+}
+
+pub fn verify_project_archive_with_budget(
+    input: &Path,
+    parent: Option<&Path>,
+    byte_budget: Option<u64>,
+) -> io::Result<ProjectExchangeReceipt> {
     let temp = scratch(parent)?;
     let destination = temp.path().join("project");
     let reference = "recovered".parse().map_err(io::Error::other)?;
-    let receipt = restore_snapshot_bundle(input, &destination, &reference)?;
+    let receipt =
+        restore_snapshot_bundle_with_budget(input, &destination, &reference, byte_budget)?;
     let project = Project::open(&destination)?;
     let checked = project.verify_snapshot(&receipt.snapshot.parse()?, true)?;
     if checked.snapshot != receipt.snapshot
@@ -110,7 +120,17 @@ pub fn verify_project_ref_archive(
     input: &Path,
     parent: Option<&Path>,
 ) -> io::Result<ProjectExchangeReceipt> {
-    verify_project_refs(parent, |destination| restore_ref_bundle(input, destination))
+    verify_project_ref_archive_with_budget(input, parent, None)
+}
+
+pub fn verify_project_ref_archive_with_budget(
+    input: &Path,
+    parent: Option<&Path>,
+    byte_budget: Option<u64>,
+) -> io::Result<ProjectExchangeReceipt> {
+    verify_project_refs(parent, |destination| {
+        restore_ref_bundle_with_budget(input, destination, byte_budget)
+    })
 }
 
 pub fn verify_project_ref_delta(

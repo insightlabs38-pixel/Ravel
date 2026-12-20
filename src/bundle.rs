@@ -1085,7 +1085,7 @@ fn add_archive_budget(total: &mut u64, bytes: u64, budget: Option<u64>) -> io::R
         .checked_add(bytes)
         .ok_or_else(|| invalid("bundle byte count overflow"))?;
     if next > limit {
-        return Err(invalid("named-ref archive exceeds the decoded byte budget"));
+        return Err(invalid("native archive exceeds the decoded byte budget"));
     }
     *total = next;
     Ok(())

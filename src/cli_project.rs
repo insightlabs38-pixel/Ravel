@@ -314,6 +314,9 @@ pub(super) enum ArchiveCommand {
         /// Wrap the exact portable Snapshot archive in a bounded Zstd frame.
         #[arg(long)]
         compact: bool,
+        /// Independently admit this many decoded native object bytes.
+        #[arg(long)]
+        byte_budget: Option<u64>,
     },
     /// Export every published ref and its deduplicated ancestor closure.
     BundleRefs {
@@ -324,6 +327,9 @@ pub(super) enum ArchiveCommand {
         /// Wrap the exact named-ref archive in a bounded Zstd frame.
         #[arg(long)]
         compact: bool,
+        /// Independently admit this many decoded native object bytes.
+        #[arg(long)]
+        byte_budget: Option<u64>,
     },
     /// Deep-check a multi-ref Project archive or thin increment in disposable scratch.
     VerifyBundleRefs {
@@ -333,6 +339,9 @@ pub(super) enum ArchiveCommand {
         base: Option<PathBuf>,
         #[arg(long)]
         scratch: Option<PathBuf>,
+        /// Independently admit this many decoded native object bytes.
+        #[arg(long, conflicts_with = "base")]
+        byte_budget: Option<u64>,
     },
     /// Restore every published ref from a multi-ref backup into a new directory.
     RestoreRefs {
@@ -342,6 +351,9 @@ pub(super) enum ArchiveCommand {
         base: Option<PathBuf>,
         #[arg(long)]
         into: PathBuf,
+        /// Independently admit this many decoded native object bytes.
+        #[arg(long, conflicts_with = "base")]
+        byte_budget: Option<u64>,
     },
     /// Write a compact increment from two exact multi-ref Project backup files.
     BundleDelta {
@@ -370,6 +382,9 @@ pub(super) enum ArchiveCommand {
         input: PathBuf,
         #[arg(long)]
         scratch: Option<PathBuf>,
+        /// Independently admit this many decoded native object bytes.
+        #[arg(long)]
+        byte_budget: Option<u64>,
     },
     /// Verify a Project bundle and restore it into a new directory.
     Restore {
@@ -378,6 +393,9 @@ pub(super) enum ArchiveCommand {
         into: PathBuf,
         #[arg(long, default_value = "main")]
         reference: ravel::refs::BranchName,
+        /// Independently admit this many decoded native object bytes.
+        #[arg(long)]
+        byte_budget: Option<u64>,
     },
 }
 
@@ -427,19 +445,42 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
         input,
         into,
         reference,
+        byte_budget,
     }) = command
     {
-        let receipt = ravel::project_exchange::restore_snapshot_bundle(input, into, reference)?;
+        let receipt = ravel::project_exchange::restore_snapshot_bundle_with_budget(
+            input,
+            into,
+            reference,
+            *byte_budget,
+        )?;
         return print_exchange(cli, &mut out, &receipt);
     }
-    if let ProjectCommand::Archive(ArchiveCommand::VerifyBundle { input, scratch }) = command {
-        let receipt = ravel::backup_verify::verify_project_archive(input, scratch.as_deref())?;
+    if let ProjectCommand::Archive(ArchiveCommand::VerifyBundle {
+        input,
+        scratch,
+        byte_budget,
+    }) = command
+    {
+        let receipt = ravel::backup_verify::verify_project_archive_with_budget(
+            input,
+            scratch.as_deref(),
+            *byte_budget,
+        )?;
         return print_exchange(cli, &mut out, &receipt);
     }
-    if let ProjectCommand::Archive(ArchiveCommand::RestoreRefs { input, base, into }) = command {
+    if let ProjectCommand::Archive(ArchiveCommand::RestoreRefs {
+        input,
+        base,
+        into,
+        byte_budget,
+    }) = command
+    {
         let receipt = match base {
             Some(base) => ravel::project_exchange::restore_ref_delta(base, input, into)?,
-            None => ravel::project_exchange::restore_ref_bundle(input, into)?,
+            None => {
+                ravel::project_exchange::restore_ref_bundle_with_budget(input, into, *byte_budget)?
+            }
         };
         return print_exchange(cli, &mut out, &receipt);
     }
@@ -447,13 +488,18 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
         input,
         base,
         scratch,
+        byte_budget,
     }) = command
     {
         let receipt = match base {
             Some(base) => {
                 ravel::backup_verify::verify_project_ref_delta(base, input, scratch.as_deref())?
             }
-            None => ravel::backup_verify::verify_project_ref_archive(input, scratch.as_deref())?,
+            None => ravel::backup_verify::verify_project_ref_archive_with_budget(
+                input,
+                scratch.as_deref(),
+                *byte_budget,
+            )?,
         };
         return print_exchange(cli, &mut out, &receipt);
     }
@@ -1086,12 +1132,14 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
             snapshot,
             into,
             compact,
+            byte_budget,
         }) => {
-            let receipt = if *compact {
-                project.write_snapshot_bundle_compact(snapshot, into)?
-            } else {
-                project.write_snapshot_bundle(snapshot, into)?
-            };
+            let receipt = project.write_snapshot_bundle_with_budget(
+                snapshot,
+                into,
+                *compact,
+                *byte_budget,
+            )?;
             print_exchange(cli, &mut out, &receipt)
         }
         ProjectCommand::Archive(ArchiveCommand::BundleDeltaLive {
@@ -1106,12 +1154,10 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
             primary,
             into,
             compact,
+            byte_budget,
         }) => {
-            let receipt = if *compact {
-                project.write_ref_bundle_compact(primary, into)?
-            } else {
-                project.write_ref_bundle(primary, into)?
-            };
+            let receipt =
+                project.write_ref_bundle_with_budget(primary, into, *compact, *byte_budget)?;
             print_exchange(cli, &mut out, &receipt)
         }
         ProjectCommand::Show => {

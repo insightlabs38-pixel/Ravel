@@ -142,3 +142,18 @@ branches and a tag, then restored the packed working tree with the source
 offline. The 2 GiB file matched exactly. Default and undersized admissions
 refused without publishing an output. The wide fixture intentionally
 repeats bytes; its encoded size is not a compression claim.
+
+### Wide portable Project archives
+
+Supply `--byte-budget BYTES` independently to a full Project archive writer,
+verifier or restore. It admits decoded bytes across all component repositories,
+not compressed bytes or a per-repository allowance. The default stays 2 GiB,
+and the raw and compact wire encodings are unchanged. Thin increments and
+source capsules retain their own admission policies; an explicit full-archive
+budget does not silently apply to a thin increment.
+
+The [two-repository Ravel/QOI holdout](../../research/exchange/WIDE_PROJECT_ARCHIVE_RAVEL_QOI.json)
+verified 2,248,778,480 decoded bytes for both a portable Snapshot and an exact
+two-ref backup. The restore preserved baseline and main and materialized
+both distinct 1,082,130,432-byte files byte-for-byte after the source copies
+were offline. Default and smaller admissions produced no output.

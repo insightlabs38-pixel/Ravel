@@ -21,6 +21,10 @@ impl Limits {
         let native = budget
             .checked_add(MAX_COUNT as u64 * 41 + header as u64 + 128)
             .ok_or_else(|| invalid("compact bundle decoded byte budget overflow"))?;
+        Self::with_wire_budget(native)
+    }
+
+    pub(crate) fn with_wire_budget(native: u64) -> io::Result<Self> {
         // Preserve bounded Zstd expansion headroom as the operator's plan grows.
         let encoded = native
             .checked_add(native / 256 + (16 << 20))

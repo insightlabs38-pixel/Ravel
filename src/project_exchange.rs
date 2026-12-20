@@ -38,6 +38,16 @@ pub(super) const MAX_WIRE: u64 =
     bundle::MAX_BYTES + (MAX_HEADER + MAX_OBJECTS * 41 + MAX_REPOSITORIES * 20 + 64) as u64;
 const COMPACT_LIMITS: bundle::compact::Limits = bundle::compact::Limits::with_native(MAX_WIRE);
 
+fn archive_compact_limits(budget: Option<u64>) -> io::Result<bundle::compact::Limits> {
+    let Some(budget) = budget else {
+        return Ok(COMPACT_LIMITS);
+    };
+    let wire = budget
+        .checked_add(MAX_WIRE - bundle::MAX_BYTES)
+        .ok_or_else(|| invalid("Project decoded archive budget overflows its wire limit"))?;
+    bundle::compact::Limits::with_wire_budget(wire)
+}
+
 #[derive(Debug, Serialize)]
 pub struct ProjectExchangeReceipt {
     pub project: Uuid,
@@ -156,7 +166,7 @@ impl Project {
         snapshot: &SnapshotSelector,
         into: &Path,
     ) -> io::Result<ProjectExchangeReceipt> {
-        self.write_snapshot_bundle_with(snapshot, into, false)
+        self.write_snapshot_bundle_with_budget(snapshot, into, false, None)
     }
 
     pub fn write_snapshot_bundle_compact(
@@ -164,14 +174,15 @@ impl Project {
         snapshot: &SnapshotSelector,
         into: &Path,
     ) -> io::Result<ProjectExchangeReceipt> {
-        self.write_snapshot_bundle_with(snapshot, into, true)
+        self.write_snapshot_bundle_with_budget(snapshot, into, true, None)
     }
 
-    fn write_snapshot_bundle_with(
+    pub fn write_snapshot_bundle_with_budget(
         &self,
         snapshot: &SnapshotSelector,
         into: &Path,
         compact: bool,
+        byte_budget: Option<u64>,
     ) -> io::Result<ProjectExchangeReceipt> {
         let (snapshots, manifests, bindings) = self.exchange_selection(snapshot)?;
         let input = Selection {
@@ -180,7 +191,7 @@ impl Project {
             snapshots,
             refs: None,
         };
-        write_bundle(&input, &bindings, into, compact)
+        write_bundle(&input, &bindings, into, compact, byte_budget)
     }
 
     #[cfg(feature = "s3")]
@@ -320,9 +331,7 @@ impl Project {
         primary: &BranchName,
         into: &Path,
     ) -> io::Result<ProjectExchangeReceipt> {
-        self.with_archive_refs(primary, |input, bindings| {
-            write_bundle(input, bindings, into, false)
-        })
+        self.write_ref_bundle_with_budget(primary, into, false, None)
     }
 
     pub fn write_ref_bundle_compact(
@@ -330,8 +339,18 @@ impl Project {
         primary: &BranchName,
         into: &Path,
     ) -> io::Result<ProjectExchangeReceipt> {
+        self.write_ref_bundle_with_budget(primary, into, true, None)
+    }
+
+    pub fn write_ref_bundle_with_budget(
+        &self,
+        primary: &BranchName,
+        into: &Path,
+        compact: bool,
+        byte_budget: Option<u64>,
+    ) -> io::Result<ProjectExchangeReceipt> {
         self.with_archive_refs(primary, |input, bindings| {
-            write_bundle(input, bindings, into, true)
+            write_bundle(input, bindings, into, compact, byte_budget)
         })
     }
 
@@ -381,10 +400,15 @@ trait ArchiveOutput {
     ) -> io::Result<()>;
 }
 
-impl<W: Write> ArchiveOutput for HashWriter<W> {
+struct FullArchiveWriter<W> {
+    writer: HashWriter<W>,
+    byte_budget: Option<u64>,
+}
+
+impl<W: Write> ArchiveOutput for FullArchiveWriter<W> {
     fn literal(&mut self, pieces: &[&[u8]]) -> io::Result<()> {
         for bytes in pieces {
-            self.write_all(bytes)?;
+            self.writer.write_all(bytes)?;
         }
         Ok(())
     }
@@ -396,7 +420,7 @@ impl<W: Write> ArchiveOutput for HashWriter<W> {
         members: &BTreeMap<ObjectId, Kind>,
         bytes: &mut u64,
     ) -> io::Result<()> {
-        bundle::write_records(repo, members, self, bytes)
+        bundle::write_records_with_budget(repo, members, &mut self.writer, bytes, self.byte_budget)
     }
 }
 
@@ -440,20 +464,24 @@ fn write_bundle(
     bindings: &ArchiveBindings,
     into: &Path,
     compact: bool,
+    byte_budget: Option<u64>,
 ) -> io::Result<ProjectExchangeReceipt> {
+    let limits = compact
+        .then(|| archive_compact_limits(byte_budget))
+        .transpose()?;
     let parent = into
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     let mut staging = tempfile::NamedTempFile::new_in(parent)?;
-    let receipt = if compact {
+    let receipt = if let Some(limits) = limits {
         let mut encoded = bundle::compact::start(staging.as_file_mut())?;
-        let receipt = write_archive_body(input, bindings, &mut encoded)?;
+        let receipt = write_archive_body(input, bindings, &mut encoded, byte_budget)?;
         encoded.finish()?;
-        bundle::compact::check_stored(staging.as_file(), COMPACT_LIMITS)?;
+        bundle::compact::check_stored(staging.as_file(), limits)?;
         receipt
     } else {
-        write_archive_body(input, bindings, staging.as_file_mut())?
+        write_archive_body(input, bindings, staging.as_file_mut(), byte_budget)?
     };
     staging.as_file().sync_all()?;
     staging.persist_noclobber(into).map_err(|e| e.error)?;
@@ -466,11 +494,15 @@ fn write_archive_body(
     selection: &Selection,
     bindings: &ArchiveBindings,
     sink: &mut impl Write,
+    byte_budget: Option<u64>,
 ) -> io::Result<ProjectExchangeReceipt> {
     let (receipt, hash) = {
-        let mut out = HashWriter::new(&mut *sink);
+        let mut out = FullArchiveWriter {
+            writer: HashWriter::new(&mut *sink),
+            byte_budget,
+        };
         let receipt = write_selection(selection, bindings, &mut out)?;
-        (receipt, out.hash.finalize())
+        (receipt, out.writer.hash.finalize())
     };
     sink.write_all(hash.as_bytes())?;
     Ok(receipt)
@@ -481,11 +513,28 @@ pub fn restore_snapshot_bundle(
     into: &Path,
     reference: &BranchName,
 ) -> io::Result<ProjectExchangeReceipt> {
-    restore_with(input, into, Some(reference), None, || {})
+    restore_snapshot_bundle_with_budget(input, into, reference, None)
+}
+
+pub fn restore_snapshot_bundle_with_budget(
+    input: &Path,
+    into: &Path,
+    reference: &BranchName,
+    byte_budget: Option<u64>,
+) -> io::Result<ProjectExchangeReceipt> {
+    restore_with(input, into, Some(reference), None, byte_budget, || {})
 }
 
 pub fn restore_ref_bundle(input: &Path, into: &Path) -> io::Result<ProjectExchangeReceipt> {
-    restore_with(input, into, None, None, || {})
+    restore_ref_bundle_with_budget(input, into, None)
+}
+
+pub fn restore_ref_bundle_with_budget(
+    input: &Path,
+    into: &Path,
+    byte_budget: Option<u64>,
+) -> io::Result<ProjectExchangeReceipt> {
+    restore_with(input, into, None, None, byte_budget, || {})
 }
 
 /// Restore published refs from an exact base and increment without writing
@@ -514,6 +563,7 @@ fn restore_delta_with(
         BufReader::new(source),
         into,
         None,
+        None,
         |actual, _| {
             if actual != project {
                 return Err(invalid("Project increment does not match its base Project"));
@@ -538,6 +588,7 @@ pub(crate) fn restore_bound_snapshot(
         into,
         Some(reference),
         Some((project, snapshot)),
+        None,
         || {},
     )
 }
@@ -1668,6 +1719,7 @@ pub(crate) fn restore_bound_snapshot_file(
         BufReader::new(input),
         into,
         Some(reference),
+        None,
         |actual, head| {
             if (actual, head) != (project, snapshot) {
                 return Err(invalid(
@@ -1695,6 +1747,7 @@ pub(crate) fn restore_verified_snapshot_input(
         bundle::compact::Input::from_stream(input, COMPACT_LIMITS)?,
         into,
         Some(reference),
+        None,
         |actual, head| {
             if (actual, head) != (project, snapshot) {
                 return Err(invalid(
@@ -1713,13 +1766,15 @@ fn restore_with(
     into: &Path,
     reference: Option<&BranchName>,
     expected_identity: Option<(Uuid, ObjectId)>,
+    byte_budget: Option<u64>,
     before_ready: impl FnOnce(),
 ) -> io::Result<ProjectExchangeReceipt> {
     let file = crate::io::open_regular_nofollow(input)?;
     restore_from(
-        bundle::compact::Input::open(file, COMPACT_LIMITS)?,
+        bundle::compact::Input::open(file, archive_compact_limits(byte_budget)?)?,
         into,
         reference,
+        byte_budget,
         |project, snapshot| {
             if expected_identity.is_some_and(|expected| expected != (project, snapshot)) {
                 return Err(invalid(
@@ -1737,6 +1792,7 @@ fn restore_from(
     source: impl Read,
     into: &Path,
     reference: Option<&BranchName>,
+    byte_budget: Option<u64>,
     check_identity: impl FnOnce(Uuid, ObjectId) -> io::Result<()>,
     check_members: impl FnOnce(&Snapshot, &BTreeMap<Uuid, Repository>) -> io::Result<()>,
     before_ready: impl FnOnce(),
@@ -1783,11 +1839,12 @@ fn restore_from(
             let location = target.area.join(repository.to_string());
             fs::create_dir(&location)?;
             let repo = Repository::initialize_restored(&location, repository, |repo| {
-                let actual = bundle::read_private_records(
+                let actual = bundle::read_private_records_with_budget(
                     repo.pool(),
                     count,
                     &mut reader,
                     &mut target.bytes,
+                    byte_budget,
                 )?;
                 if actual != group.closure(repo)? {
                     return Err(invalid(
@@ -2191,6 +2248,7 @@ mod tests {
                 Some(&reference)
             },
             None,
+            None,
             || {
                 if std::env::var_os("RAVEL_PROJECT_RESTORE_DIRECTORY_CUT").is_none() {
                     std::process::exit(71);
@@ -2369,6 +2427,88 @@ mod project_publication_directory_tests {
     use std::process::Command;
 
     #[test]
+    fn project_archive_admission_is_aggregate_exact_and_keeps_the_wire() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let project_path = root.join("project");
+        fs::create_dir(&project_path).unwrap();
+        let project = Project::initialize(&project_path, "wide-archive-fixture").unwrap();
+        let main = "main".parse().unwrap();
+        for name in ["app", "library"] {
+            let member = root.join(name);
+            fs::create_dir(&member).unwrap();
+            let repo = Repository::initialize(&member).unwrap();
+            fs::write(member.join("same"), vec![42; 32 << 10]).unwrap();
+            repo.stage_files(vec!["same".parse().unwrap()]).unwrap();
+            repo.commit_staged(
+                &main,
+                Identity {
+                    name: b"Fixture".to_vec(),
+                    email: b"fixture@example.test".to_vec(),
+                    seconds: 1,
+                    offset_minutes: 0,
+                },
+                name.as_bytes().to_vec(),
+            )
+            .unwrap();
+            project
+                .add_component(
+                    &repo,
+                    ComponentSpec {
+                        name: name.into(),
+                        mount: name.into(),
+                        role: "source".into(),
+                        requires: vec![],
+                    },
+                )
+                .unwrap();
+        }
+        let prepared = project
+            .prepare_snapshot(&main, None, &BTreeMap::new())
+            .unwrap();
+        let snapshot = project.resume_snapshot(prepared.operation).unwrap();
+        let selection = SnapshotSelector::Id(snapshot.id);
+        let secondary = "review".parse().unwrap();
+        project.fork_snapshot(&secondary, &selection).unwrap();
+        for compact in [false, true] {
+            for refs in [false, true] {
+                let at = |label: &str| root.join(format!("{label}-{compact}-{refs}"));
+                let write = |path: &Path, budget| {
+                    if refs {
+                        project.write_ref_bundle_with_budget(&main, path, compact, budget)
+                    } else {
+                        project.write_snapshot_bundle_with_budget(&selection, path, compact, budget)
+                    }
+                };
+                let read = |path: &Path, budget| {
+                    if refs {
+                        restore_ref_bundle_with_budget(&at("exact"), path, budget)
+                    } else {
+                        restore_snapshot_bundle_with_budget(&at("exact"), path, &main, budget)
+                    }
+                };
+                let stock = write(&at("stock"), None).unwrap();
+                assert!(stock.object_bytes >= 64 << 10);
+                let exact = write(&at("exact"), Some(stock.object_bytes)).unwrap();
+                assert_eq!(
+                    fs::read(at("exact")).unwrap(),
+                    fs::read(at("stock")).unwrap()
+                );
+                let tight = Some(stock.object_bytes - 1);
+                assert!(write(&at("short-write"), tight).is_err());
+                assert!(!at("short-write").exists());
+                assert!(read(&at("short-read"), tight).is_err());
+                assert!(!at("short-read").exists());
+                let restored = read(&at("restored"), Some(stock.object_bytes)).unwrap();
+                assert_eq!(restored.snapshot, exact.snapshot);
+                assert_eq!(restored.refs, exact.refs);
+                assert_eq!(restored.object_bytes, exact.object_bytes);
+            }
+        }
+        assert!(archive_compact_limits(Some(u64::MAX)).is_err());
+    }
+
+    #[test]
     fn complete_project_publication_uses_final_component_bindings_and_never_replaces_an_occupant() {
         let t = tempfile::tempdir().unwrap();
         let project_dir = t.path().join("source-project");
@@ -2430,7 +2570,7 @@ mod project_publication_directory_tests {
         assert_eq!(child.code(), Some(73));
         assert!(!output.exists());
         for occupied in [false, true] {
-            let error = restore_with(&archive, &output, None, None, || {
+            let error = restore_with(&archive, &output, None, None, None, || {
                 fs::create_dir(&output).unwrap();
                 if occupied {
                     fs::write(output.join("owner"), b"competing owner").unwrap();
@@ -2576,7 +2716,7 @@ mod wide_project_wire_holdout {
             let bytes = serde_json::to_vec(&header.header().unwrap()).unwrap();
             assert_eq!(bytes.len() >= 4 << 20, target.0 == "wide");
             let before = root.join(format!("{}.ravel", target.0));
-            let report = write_bundle(&header, &bindings, &before, false).unwrap();
+            let report = write_bundle(&header, &bindings, &before, false, None).unwrap();
             assert_eq!(report.snapshots, target.1);
             println!("retained {} header bytes {}", target.0, bytes.len());
         }
