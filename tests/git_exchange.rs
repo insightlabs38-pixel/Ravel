@@ -2520,3 +2520,144 @@ fn reftable_import_uses_exact_local_refs_without_rewriting_the_git_store() {
         );
     }
 }
+
+#[test]
+fn annotated_object_tags_roundtrip_and_extract_after_offline_archive_restore() {
+    if !external_git() {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    for algorithm in ["sha1", "sha256"] {
+        let home = temp.path().join(algorithm);
+        fs::create_dir(&home).unwrap();
+        let donor = source_with_algorithm(&home, "donor", algorithm);
+        git(&donor, &["update-index", "--chmod=-x", "nested/core"]);
+        git(&donor, &["commit", "-m", "portable tagged output"]);
+        let payload = b"orphaned binary\0\xF8\r\n";
+        fs::write(donor.join("untracked-payload"), payload).unwrap();
+        let blob = git(&donor, &["hash-object", "-w", "untracked-payload"]);
+        git(&donor, &["tag", "-a", "-m", "Exact bytes", "binary", &blob]);
+        git(
+            &donor,
+            &["tag", "-a", "-m", "Directory", "tree", "HEAD^{tree}"],
+        );
+        git(&donor, &["tag", "-a", "-m", "Nested", "outer", "binary"]);
+        git(&donor, &["tag", "-a", "-m", "Ordinary", "standard", "HEAD"]);
+        git(&donor, &["pack-refs", "--all", "--prune"]);
+        let refs = git(&donor, &["show-ref", "--heads", "--tags"]);
+        let denied = home.join("default-refusal");
+        let native = home.join("native");
+        let import = |target: &Path| {
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_ravel"));
+            cmd.args(["git", "import"])
+                .arg(&donor)
+                .arg("--into")
+                .arg(target);
+            cmd
+        };
+        let error = import(&denied).output().unwrap();
+        assert!(!error.status.success());
+        assert!(String::from_utf8_lossy(&error.stderr).contains("non-commit target"));
+        assert!(Repository::open(&denied).is_err());
+        let result = import(&native)
+            .arg("--preserve-object-tags")
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let archive = home.join("archive");
+        cli(
+            &native,
+            &["bundle", "write-refs", "--into", archive.to_str().unwrap()],
+        );
+        fs::rename(&donor, home.join("offline-git")).unwrap();
+        fs::rename(&native, home.join("offline-native")).unwrap();
+        let restored = home.join("restored");
+        cli(
+            &home,
+            &[
+                "bundle",
+                "restore-refs",
+                archive.to_str().unwrap(),
+                "--into",
+                restored.to_str().unwrap(),
+            ],
+        );
+        cli(&restored, &["verify", "--deep"]);
+        for (name, kind) in [("binary", "blob"), ("tree", "tree"), ("outer", "tag")] {
+            let tag = cli(&restored, &["tag", "--show", name]);
+            assert_eq!(tag["tags"][0]["target_kind"], kind);
+            let revision: ravel::selector::Revision = format!("tag:{name}").parse().unwrap();
+            let repo = Repository::open(&restored).unwrap();
+            assert!(
+                repo.inspect_revision(&revision)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("not a Commit")
+            );
+        }
+        let ordinary = cli(&restored, &["tag", "--show", "standard"]);
+        assert!(ordinary["tags"][0].get("target_kind").is_none());
+        let binary_path = home.join("restored-bytes");
+        let extracted = cli(
+            &restored,
+            &[
+                "tag",
+                "--extract",
+                "outer",
+                "--into",
+                binary_path.to_str().unwrap(),
+            ],
+        );
+        assert_eq!(extracted["extracted_tag"]["kind"], "blob");
+        assert_eq!(fs::read(&binary_path).unwrap(), payload);
+        let refused = Command::new(env!("CARGO_BIN_EXE_ravel"))
+            .arg("--at")
+            .arg(&restored)
+            .args(["tag", "--extract", "binary", "--into"])
+            .arg(&binary_path)
+            .output()
+            .unwrap();
+        assert!(!refused.status.success());
+        assert_eq!(fs::read(&binary_path).unwrap(), payload);
+        let tree_path = home.join("restored-tree");
+        let extracted = cli(
+            &restored,
+            &[
+                "tag",
+                "--extract",
+                "tree",
+                "--into",
+                tree_path.to_str().unwrap(),
+            ],
+        );
+        assert_eq!(extracted["extracted_tag"]["kind"], "tree");
+        assert_eq!(fs::read(tree_path.join("blob")).unwrap(), b"\0binary\r\n");
+        assert!(tree_path.join("nested/core").is_file());
+        assert!(!tree_path.join(".ravel").exists());
+        let returned = home.join("returned");
+        cli(
+            &restored,
+            &[
+                "git",
+                "export",
+                "--algorithm",
+                algorithm,
+                "--into",
+                returned.to_str().unwrap(),
+            ],
+        );
+        assert_eq!(git(&returned, &["show-ref", "--heads", "--tags"]), refs);
+        let actual = Command::new("git")
+            .current_dir(&returned)
+            .args(["cat-file", "blob", &blob])
+            .output()
+            .unwrap();
+        assert!(actual.status.success());
+        assert_eq!(actual.stdout, payload);
+        git(&returned, &["fsck", "--strict"]);
+    }
+}

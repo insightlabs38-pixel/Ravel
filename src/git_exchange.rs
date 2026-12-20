@@ -53,6 +53,7 @@ struct ImportLimits {
     large_blob_budget: Option<u64>,
     preserve_signed: bool,
     preserve_gitlinks: bool,
+    preserve_object_tags: bool,
 }
 const NORMAL_IMPORT: ImportLimits = ImportLimits {
     objects: MAX_OBJECTS,
@@ -60,6 +61,7 @@ const NORMAL_IMPORT: ImportLimits = ImportLimits {
     large_blob_budget: None,
     preserve_signed: false,
     preserve_gitlinks: false,
+    preserve_object_tags: false,
 };
 const DISPOSABLE_CHECK: ImportLimits = ImportLimits {
     objects: 65_536,
@@ -67,6 +69,7 @@ const DISPOSABLE_CHECK: ImportLimits = ImportLimits {
     large_blob_budget: None,
     preserve_signed: false,
     preserve_gitlinks: false,
+    preserve_object_tags: false,
 };
 
 /// Supported local Git repository object-name formats. Native IDs are independent.
@@ -245,6 +248,37 @@ pub fn import_preserving_signatures(
     } else {
         Ok(import_selection(source, into, branch, limits)?.0)
     }
+}
+
+/// Admit exact annotated Git tags of objects other than Commits.
+pub fn import_preserving_object_tags(
+    source: &Path,
+    into: &Path,
+    branch: Option<&BranchName>,
+    options: GitImportOptions,
+) -> io::Result<GitImport> {
+    large_stream::supported_platform()?;
+    let limits = options.limits()?;
+    let git = open_local(source)?;
+    crate::bundle::restore_new(
+        into,
+        |target| {
+            Ok(import_preopened(
+                git,
+                target,
+                branch,
+                ImportSettings {
+                    limits,
+                    checkout: options.checkout,
+                    precreated: true,
+                },
+                || Ok(()),
+                || {},
+            )?
+            .0)
+        },
+        || {},
+    )
 }
 
 /// Stream oversized Git Blobs using the trusted local Git executable.
@@ -881,6 +915,7 @@ impl ImportReader<'_, '_> {
                     None,
                     self.limits.preserve_signed,
                     self.limits.preserve_gitlinks,
+                    self.limits.preserve_object_tags,
                 )?;
                 if pending.len() + children.len() > self.limits.objects {
                     return Err(invalid("Git dependency queue exceeds budget"));
@@ -1015,6 +1050,7 @@ impl ImportReader<'_, '_> {
                     tag.target_kind,
                     parts.is_some() || tag.pgp_signature.is_some(),
                     self.limits.preserve_signed,
+                    self.limits.preserve_object_tags,
                 )?;
                 let (message, git_signature) = if let Some((message, sig)) = parts {
                     self.preserved_signed_tags += 1;
@@ -1029,9 +1065,10 @@ impl ImportReader<'_, '_> {
                     (tag.message.to_vec(), None)
                 };
                 let git_target = GitId::from_hex(tag.target).map_err(git_err)?;
+                let target_kind = native_kind(tag.target_kind);
                 let native = Tag {
-                    target_kind: Kind::Commit,
-                    target: self.mapped(git_target, Kind::Commit)?,
+                    target_kind,
+                    target: self.mapped(git_target, target_kind)?,
                     name: tag.name.to_vec(),
                     tagger: from_signature(
                         tag.tagger()
@@ -1095,8 +1132,12 @@ fn check_git_tag_target(
     target: GitKind,
     has_signature: bool,
     preserve_signed: bool,
+    preserve_object_tags: bool,
 ) -> io::Result<()> {
-    let reason = match (target != GitKind::Commit, has_signature && !preserve_signed) {
+    let reason = match (
+        target != GitKind::Commit && !preserve_object_tags,
+        has_signature && !preserve_signed,
+    ) {
         (true, true) => "signature metadata and a non-commit target",
         (true, false) => "a non-commit target",
         (false, true) => "signature metadata",
@@ -1115,7 +1156,7 @@ fn git_children_with_census(
     census: Option<&mut GitBlockerCensus>,
     preserve_signed: bool,
 ) -> io::Result<Vec<(GitId, GitKind)>> {
-    git_children_profile(raw, census, preserve_signed, false)
+    git_children_profile(raw, census, preserve_signed, false, false)
 }
 
 fn git_children_profile(
@@ -1123,6 +1164,7 @@ fn git_children_profile(
     census: Option<&mut GitBlockerCensus>,
     preserve_signed: bool,
     preserve_gitlinks: bool,
+    preserve_object_tags: bool,
 ) -> io::Result<Vec<(GitId, GitKind)>> {
     match raw.kind {
         GitKind::Commit => {
@@ -1180,7 +1222,13 @@ fn git_children_profile(
                     census.observe("tag non-commit targets", value.id);
                 }
             } else {
-                check_git_tag_target(value.id, tag.target_kind, has_signature, preserve_signed)?;
+                check_git_tag_target(
+                    value.id,
+                    tag.target_kind,
+                    has_signature,
+                    preserve_signed,
+                    preserve_object_tags,
+                )?;
             }
             Ok(vec![(
                 GitId::from_hex(tag.target).map_err(git_err)?,
@@ -1416,7 +1464,12 @@ fn git_tag(value: &Tag, target: GitId) -> objs::Tag {
     }
     objs::Tag {
         target,
-        target_kind: GitKind::Commit,
+        target_kind: match value.target_kind {
+            Kind::Blob => GitKind::Blob,
+            Kind::Tree => GitKind::Tree,
+            Kind::Commit => GitKind::Commit,
+            Kind::Tag => GitKind::Tag,
+        },
         name: value.name.clone().into(),
         tagger: Some(git_signature(&value.tagger)),
         message: message.into(),
@@ -2105,10 +2158,7 @@ impl ExportWriter<'_> {
                     .detach())
             }
             MetadataObject::Tag(tag) => {
-                if tag.target_kind != Kind::Commit {
-                    return Err(invalid("Git export supports only tags of commits"));
-                }
-                let target = self.mapped(tag.target, Kind::Commit)?;
+                let target = self.mapped(tag.target, tag.target_kind)?;
                 if tag
                     .git_signature
                     .as_ref()
@@ -2160,10 +2210,7 @@ fn native_children(item: MetadataObject) -> io::Result<Vec<(ObjectId, Kind)>> {
                 )
             })
             .collect()),
-        MetadataObject::Tag(tag) if tag.target_kind == Kind::Commit => {
-            Ok(vec![(tag.target, Kind::Commit)])
-        }
-        _ => Err(invalid("Git export supports only tags of commits")),
+        MetadataObject::Tag(tag) => Ok(vec![(tag.target, tag.target_kind)]),
     }
 }
 

@@ -1,5 +1,5 @@
-//! Immutable named tags: a lightweight ref points to a verified commit; an
-//! annotation adds a typed immutable Tag object whose target is that commit.
+//! Immutable named tags. Lightweight tags point to commits; annotated tags
+//! retain a typed target, which need not be a revision.
 use crate::{
     format::{Identity, Kind, MetadataObject, Tag},
     history::load_commit,
@@ -32,7 +32,21 @@ pub struct TagRef {
     pub name: TagName,
     pub id: ObjectId,
     pub target: ObjectId,
+    pub target_kind: Kind,
     pub annotation: Option<Tag>,
+}
+
+impl TagRef {
+    pub(crate) fn commit_target(&self) -> io::Result<ObjectId> {
+        if self.target_kind == Kind::Commit {
+            Ok(self.target)
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "tag targets an object, not a Commit revision",
+            ))
+        }
+    }
 }
 
 pub struct TagPage {
@@ -40,7 +54,88 @@ pub struct TagPage {
     pub next_after: Option<TagName>,
 }
 
+#[derive(serde::Serialize)]
+pub struct ExtractedTag {
+    pub name: String,
+    pub tag_object: String,
+    pub object: String,
+    pub kind: &'static str,
+    pub files: usize,
+    pub directories: usize,
+}
+
 impl Repository {
+    /// Read a typed tag without changing any ref or repository state.
+    pub fn extract_tag(&self, name: &TagName, into: &std::path::Path) -> io::Result<ExtractedTag> {
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+        {
+            let _ = (name, into);
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "tag extraction requires atomic destination publication",
+            ))
+        }
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        {
+            let reference = self.tag(name)?;
+            let (mut kind, mut object) = (reference.target_kind, reference.target);
+            // Match Git metadata's bounded ancestry principle, independent of branch ancestry.
+            let mut depth = 0;
+            while kind == Kind::Tag {
+                if depth == 1024 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "nested tag exceeds extraction depth",
+                    ));
+                }
+                depth += 1;
+                let MetadataObject::Tag(annotation) =
+                    self.pool().get_metadata(object, Kind::Tag)?
+                else {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "expected a Tag object",
+                    ));
+                };
+                (kind, object) = (annotation.target_kind, annotation.target);
+            }
+            let (kind, files, directories) = match kind {
+                Kind::Blob => {
+                    use std::path::Path;
+                    let parent = into
+                        .parent()
+                        .filter(|p| !p.as_os_str().is_empty())
+                        .unwrap_or(Path::new("."));
+                    let mut staged = tempfile::NamedTempFile::new_in(parent)?;
+                    self.pool().copy_blob(object, staged.as_file_mut())?;
+                    staged.as_file().sync_all()?;
+                    staged.persist_noclobber(into).map_err(|e| e.error)?;
+                    crate::io::sync_directory(parent)?;
+                    ("blob", 1, 0)
+                }
+                Kind::Tree => {
+                    let (files, directories) =
+                        crate::materialize::extract_tag_tree(self, object, into)?;
+                    ("tree", files, directories)
+                }
+                Kind::Commit | Kind::Tag => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "tag extraction requires a Blob or Tree; use a revision command for a Commit",
+                    ));
+                }
+            };
+            Ok(ExtractedTag {
+                name: name.as_str().into(),
+                tag_object: reference.id.to_string(),
+                object: object.to_string(),
+                kind,
+                files,
+                directories,
+            })
+        }
+    }
+
     pub fn create_tag(
         &self,
         name: &TagName,
@@ -102,6 +197,7 @@ impl Repository {
             name: name.clone(),
             id,
             target,
+            target_kind: Kind::Commit,
             annotation,
         })
     }
@@ -207,18 +303,26 @@ pub(crate) fn read_tag(repo: &Repository, db: &Connection, name: &TagName) -> io
 }
 
 fn decode_ref(repo: &Repository, name: &TagName, id: ObjectId) -> io::Result<TagRef> {
-    let (target, annotation) = match repo.pool().get_tag_or_commit(id)? {
-        MetadataObject::Tag(tag)
-            if tag.name == name.as_str().as_bytes() && tag.target_kind == Kind::Commit =>
-        {
-            load_commit(repo, tag.target)?;
-            (tag.target, Some(tag))
+    let (target, target_kind, annotation) = match repo.pool().get_tag_or_commit(id)? {
+        MetadataObject::Tag(tag) if tag.name == name.as_str().as_bytes() => {
+            match tag.target_kind {
+                Kind::Commit => {
+                    load_commit(repo, tag.target)?;
+                }
+                Kind::Blob => {
+                    repo.pool().blob_length(tag.target)?;
+                }
+                kind => {
+                    repo.pool().get_metadata(tag.target, kind)?;
+                }
+            }
+            (tag.target, tag.target_kind, Some(tag))
         }
-        MetadataObject::Commit(_) => (id, None),
+        MetadataObject::Commit(_) => (id, Kind::Commit, None),
         _ => {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "tag object does not match its ref or commit target",
+                "tag object does not match its ref",
             ));
         }
     };
@@ -226,6 +330,7 @@ fn decode_ref(repo: &Repository, name: &TagName, id: ObjectId) -> io::Result<Tag
         name: name.clone(),
         id,
         target,
+        target_kind,
         annotation,
     })
 }

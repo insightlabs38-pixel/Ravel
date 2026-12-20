@@ -6,6 +6,7 @@ pub struct GitImportOptions {
     pub checkout: bool,
     pub preserve_signed: bool,
     pub preserve_gitlinks: bool,
+    pub preserve_object_tags: bool,
     pub large_blob_budget: Option<u64>,
 }
 
@@ -19,6 +20,7 @@ impl GitImportOptions {
         }
         Ok(ImportLimits {
             preserve_gitlinks: self.preserve_gitlinks,
+            preserve_object_tags: self.preserve_object_tags,
             preserve_signed: self.preserve_signed,
             large_blob_budget: self.large_blob_budget,
             ..NORMAL_IMPORT

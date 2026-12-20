@@ -113,7 +113,7 @@ impl Repository {
         let (id, tag) = match revision {
             Revision::Tag(name) => {
                 let tag = read_tag(self, &snapshot, name)?;
-                (tag.target, Some(tag))
+                (tag.commit_target()?, Some(tag))
             }
             _ => (resolve(self, &snapshot, revision)?, None),
         };
@@ -130,7 +130,7 @@ pub(crate) fn resolve(
 ) -> io::Result<ObjectId> {
     match revision {
         Revision::Commit(id) => Ok(*id),
-        Revision::Tag(name) => Ok(read_tag(repo, db, name)?.target),
+        Revision::Tag(name) => read_tag(repo, db, name)?.commit_target(),
         Revision::Branch(name) => branch_tip(db, name),
         Revision::Current => branch_tip(db, &active_branch(db)?),
     }

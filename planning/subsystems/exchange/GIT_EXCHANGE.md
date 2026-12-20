@@ -454,3 +454,25 @@ bare SHA-1 reftable in `refs/heads/main`; set `holdout-older` at
 `main~50` and the tag `holdout-pin` at `main`.
 [Reproducer](../../../scripts/reftable-git-holdout.py) and
 [Git reftable format](https://git-scm.com/docs/reftable).
+
+## Annotated tags of files and trees
+
+Use `git import --preserve-object-tags` to retain annotated Git tags of
+Blobs, Trees and nested Tags. This is independent of `--preserve-signed`
+and `--reftable`. Ordinary imports retain their previous rules. Lightweight
+non-Commit refs are not admitted. These tags do not become Commit revisions
+or qualify for native Commit-tag signing.
+
+Use `tag --show NAME` to inspect the immediate target kind and
+`tag --extract NAME --into NEW` to write the exact Blob or portable Tree
+after peeling nested annotations. Extraction neither moves a ref nor
+confers trust in an imported signature. Repository archives retain the
+whole tagged closure; same-format export preserves the original Git IDs.
+
+The packed SHA-1 and SHA-256 fixtures include an orphaned tagged Blob.
+A separate QOI reftable holdout recovered 379 Commits and four tags from
+an offline native archive, then reproduced all six Git refs and passed
+independent strict `git fsck`.
+Reproduce with `bash scripts/git-object-tags-holdout.sh RAVEL QOI_BARE SCRATCH`
+using main at `97bacc86a9c4abf5a2d452102dc26546c4c670b9`, the known
+older holdout head and the original lightweight pin.

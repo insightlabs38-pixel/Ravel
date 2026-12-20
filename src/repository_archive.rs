@@ -319,14 +319,8 @@ fn selected_role(
 fn tag_kind(repo: &Repository, name: &str, id: ObjectId) -> io::Result<Kind> {
     match repo.pool().get_tag_or_commit(id)? {
         MetadataObject::Commit(_) => Ok(Kind::Commit),
-        MetadataObject::Tag(tag)
-            if tag.name == name.as_bytes() && tag.target_kind == Kind::Commit =>
-        {
-            Ok(Kind::Tag)
-        }
-        _ => Err(invalid(
-            "archive tag name or target kind disagrees with its ref",
-        )),
+        MetadataObject::Tag(tag) if tag.name == name.as_bytes() => Ok(Kind::Tag),
+        _ => Err(invalid("archive tag name disagrees with its ref")),
     }
 }
 

@@ -87,7 +87,7 @@ impl crate::repository::Repository {
     ) -> io::Result<(Statement, TagEvidence)> {
         let db = crate::repository::database(&self.info().root.join(".ravel"), false)?;
         let tag = crate::tags::read_tag(self, &db, name)?;
-        self.verify_commit_closure(tag.target)?;
+        self.verify_commit_closure(tag.commit_target()?)?;
         let evidence = TagEvidence {
             name: tag.name.as_str().to_owned(),
             id: tag.id.to_string(),

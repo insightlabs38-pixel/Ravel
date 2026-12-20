@@ -356,6 +356,28 @@ enum MaterializeRoot {
     PrivateTree { readable: bool },
     PendingRepository,
 }
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+pub(crate) fn extract_tag_tree(
+    repo: &Repository,
+    tree: ObjectId,
+    into: &Path,
+) -> io::Result<(usize, usize)> {
+    let manifest =
+        Manifest::collect_from(tree, None, |id| repo.pool().get_metadata(id, Kind::Tree))?;
+    crate::bundle::restore_new(
+        into,
+        |private| {
+            write_manifest(
+                manifest,
+                private,
+                true,
+                MaterializeRoot::PrivateTree { readable: false },
+                |id, file| repo.pool().copy_blob(id, file),
+            )
+        },
+        || {},
+    )
+}
 
 fn write_materialized(
     commit: ObjectId,
@@ -363,8 +385,23 @@ fn write_materialized(
     into: &Path,
     grouped: bool,
     destination: MaterializeRoot,
-    mut blob_writer: impl FnMut(ObjectId, &mut fs::File) -> io::Result<()>,
+    blob_writer: impl FnMut(ObjectId, &mut fs::File) -> io::Result<()>,
 ) -> io::Result<Materialized> {
+    let (files, directories) = write_manifest(manifest, into, grouped, destination, blob_writer)?;
+    Ok(Materialized {
+        commit: commit.to_string(),
+        files,
+        directories,
+    })
+}
+
+fn write_manifest(
+    manifest: Manifest,
+    into: &Path,
+    grouped: bool,
+    destination: MaterializeRoot,
+    mut blob_writer: impl FnMut(ObjectId, &mut fs::File) -> io::Result<()>,
+) -> io::Result<(usize, usize)> {
     if matches!(destination, MaterializeRoot::Create) {
         fs::create_dir(into)?;
     }
@@ -415,11 +452,7 @@ fn write_materialized(
             .unwrap_or_else(|| Path::new(".")),
     )?
     .sync_all()?;
-    Ok(Materialized {
-        commit: commit.to_string(),
-        files: manifest.files,
-        directories: manifest.directories,
-    })
+    Ok((manifest.files, manifest.directories))
 }
 
 fn install_materialized(

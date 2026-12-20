@@ -403,6 +403,9 @@ enum GitCommand {
         /// Preserve exact independent Git submodule pins without fetching or checking them out.
         #[arg(long, conflicts_with = "checkout")]
         preserve_gitlinks: bool,
+        /// Preserve annotated Git tags of Blobs, Trees and other Tags.
+        #[arg(long)]
+        preserve_object_tags: bool,
     },
     /// Show the exact independent Git submodule pins in a native revision.
     Gitlinks {
@@ -551,6 +554,11 @@ struct TagArgs {
     /// Inspect one verified tag without creating or moving it.
     #[arg(long, conflicts_with_all = ["name", "limit", "after"])]
     show: Option<ravel::tags::TagName>,
+    /// Restore a tagged Blob or Tree into a new path; never change a ref.
+    #[arg(long, requires = "into", conflicts_with_all = ["name", "show", "limit", "after"])]
+    extract: Option<ravel::tags::TagName>,
+    #[arg(long, requires = "extract")]
+    into: Option<PathBuf>,
     /// Return a page of up to 1000 tags in exact name order.
     #[arg(long, conflicts_with = "name", value_parser = clap::value_parser!(u16).range(1..=1000))]
     limit: Option<u16>,
@@ -1329,6 +1337,18 @@ fn commit(cli: &Cli, message: &str, name: Option<&str>, email: Option<&str>) -> 
 fn tag(cli: &Cli, args: &TagArgs) -> io::Result<()> {
     let repo = repository_at(cli)?;
     let mut out = io::stdout().lock();
+    if let (Some(name), Some(into)) = (&args.extract, &args.into) {
+        let receipt = repo.extract_tag(name, into)?;
+        return if cli.json {
+            writeln!(out, "{}", json!({"schema": 1, "extracted_tag": receipt}))
+        } else {
+            writeln!(
+                out,
+                "extracted {} {} from {}",
+                receipt.kind, receipt.object, receipt.name
+            )
+        };
+    }
     let (tags, next_after) = if let Some(name) = &args.show {
         (vec![repo.tag(name)?], None)
     } else if let Some(name) = &args.name {
@@ -1427,7 +1447,17 @@ fn tag_json(value: &ravel::tags::TagRef) -> serde_json::Value {
         }
         value
     });
-    json!({"name":value.name.as_str(),"object":value.id.to_string(),"target":value.target.to_string(),"annotation":annotation})
+    let mut output = json!({"name":value.name.as_str(),"object":value.id.to_string(),"target":value.target.to_string(),"annotation":annotation});
+    let target_kind = match value.target_kind {
+        ravel::format::Kind::Blob => Some("blob"),
+        ravel::format::Kind::Tree => Some("tree"),
+        ravel::format::Kind::Tag => Some("tag"),
+        ravel::format::Kind::Commit => None,
+    };
+    if let Some(kind) = target_kind {
+        output["target_kind"] = json!(kind);
+    }
+    output
 }
 
 fn blame(
@@ -1652,12 +1682,14 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
             reftable,
             large_blob_budget,
             preserve_gitlinks,
+            preserve_object_tags,
             from_commit,
         } => {
             let options = git_exchange::GitImportOptions {
                 checkout: *checkout,
                 preserve_signed: *preserve_signed,
                 preserve_gitlinks: *preserve_gitlinks,
+                preserve_object_tags: *preserve_object_tags,
                 large_blob_budget: *large_blob_budget,
             };
             let report = if let Some(pin) = from_commit {
@@ -1680,6 +1712,8 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
                     branch.as_ref(),
                     options,
                 )?
+            } else if *preserve_object_tags {
+                git_exchange::import_preserving_object_tags(source, into, branch.as_ref(), options)?
             } else if *preserve_gitlinks {
                 git_exchange::import_preserving_gitlinks(
                     source,
