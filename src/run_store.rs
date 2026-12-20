@@ -1,4 +1,7 @@
 //! Local Run and Attempt records. A receipt identifies inputs; it grants no authority.
+mod compare;
+pub use compare::{AttemptChange, RecordedAttempt, RunComparison};
+
 use crate::{
     impact::{CompilerObservation, Impact},
     object::ObjectId,

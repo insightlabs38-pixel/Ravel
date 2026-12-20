@@ -147,6 +147,16 @@ pub(super) enum PipelineCommand {
         #[arg(long, conflicts_with = "project")]
         ledger: Option<std::path::PathBuf>,
     },
+    /// Compare exact recorded Run inputs and attempts without running or validating anything.
+    Compare {
+        before: Uuid,
+        after: Uuid,
+        #[arg(long)]
+        project: bool,
+        /// Use an independent composition or preview evidence ledger.
+        #[arg(long, conflicts_with = "project")]
+        ledger: Option<PathBuf>,
+    },
     /// List recent Run receipts.
     List {
         #[arg(long, default_value_t = 20)]
@@ -995,6 +1005,64 @@ pub(super) fn run(cli: &crate::Cli, c: &PipelineCommand) -> io::Result<()> {
         } => {
             let store = open_run_listing(cli, *project, ledger.as_deref())?;
             print(cli, &store.receipt(*id)?)
+        }
+        PipelineCommand::Compare {
+            before,
+            after,
+            project,
+            ledger,
+        } => {
+            let store = open_run_listing(cli, *project, ledger.as_deref())?;
+            let report = store.compare_runs(*before, *after)?;
+            let mut out = io::stdout().lock();
+            if cli.json {
+                writeln!(out, "{}", json!({"schema":1,"comparison":report}))
+            } else {
+                writeln!(
+                    out,
+                    "Run {} ({}) → {} ({})",
+                    report.before, report.before_state, report.after, report.after_state
+                )?;
+                writeln!(
+                    out,
+                    "Same recorded history: {}; content: {}; pipeline: {}; configuration: {}.",
+                    report.same_history,
+                    report.same_content,
+                    report.same_pipeline,
+                    report.same_configuration
+                )?;
+                for change in report.changed_attempts {
+                    let a = change.before.as_ref();
+                    let b = change.after.as_ref();
+                    writeln!(
+                        out,
+                        "{} #{}: {} → {}; artifact {} → {}; replay producer {} → {}",
+                        ravel::io::terminal_text(&change.task),
+                        change.attempt,
+                        a.map(|x| ravel::io::terminal_text(&x.state))
+                            .unwrap_or("absent".into()),
+                        b.map(|x| ravel::io::terminal_text(&x.state))
+                            .unwrap_or("absent".into()),
+                        a.and_then(|x| x.recorded_artifact.as_deref())
+                            .unwrap_or("none"),
+                        b.and_then(|x| x.recorded_artifact.as_deref())
+                            .unwrap_or("none"),
+                        a.and_then(|x| x.replay_producer)
+                            .map(|id| id.to_string())
+                            .as_deref()
+                            .unwrap_or("none"),
+                        b.and_then(|x| x.replay_producer)
+                            .map(|id| id.to_string())
+                            .as_deref()
+                            .unwrap_or("none"),
+                    )?;
+                }
+                writeln!(
+                    out,
+                    "{} unchanged attempts. Recorded identities only; payloads were not verified.",
+                    report.unchanged_attempts
+                )
+            }
         }
         PipelineCommand::List {
             limit,
