@@ -9,10 +9,10 @@ H12 and H33 supplement v2.2. Work from evidence, not prompt labels.
 
 ## Qualified checkpoints
 
-- **Video build:** exact private full Linux x86-64 `e3c0bd5`: 659 passed,
-  no failures, 88 dedicated ignores, and the 1 MiB CLI gate. Independently
-  unpacked build passed detached/relocated QOI import, strict reverse Git
-  fsck and the last-healthy/offline demonstration.
+- **Video build:** exact private full Linux x86-64 `8e84d38`: 676 passed,
+  no failures, 88 dedicated ignores and the 1 MiB CLI gate. The unpacked
+  binary independently passed pinned offline Git rehearsal and QOI
+  archival rebuild with the original sources gone.
   [Digest and scope](qualification/LOCAL_PACKAGE.md).
 - **Native Windows:** [`a654a9f` on Windows 2022](https://github.com/insightlabs38-pixel/Ravel/actions/runs/50642073181/job/156264275882)
   passed overlapping isolated Jobs, exact Project development, failure
@@ -25,13 +25,15 @@ H12 and H33 supplement v2.2. Work from evidence, not prompt labels.
   versus 46.74 MB for the earlier same-history plain layout. Ref-free
   whole/selected recovery also passed against independent Garage.
 - **Portable history:** exact archive recovery reached 32,769 native refs
-  and 4,203 published Project Snapshots. Selected Project ref archives and
-  live deltas work without opening unselected refs.
-  [Exchange and verification](subsystems/exchange/BACKUP_VERIFY.md).
+  and 4,203 retained Project Snapshots. A charged 1,002,915-object native
+  archive restored in two verified packs with the sender offline.
+  [Exchange evidence](subsystems/exchange/BACKUP_VERIFY.md).
 - **Git interop:** exact SHA-1/SHA-256, historical Gitlinks, detached
-  relative worktrees, reftable, local shallow/partial donors and verified
-  offline LFS projection. No activation of filters or automatic network
-  fetch. [Scope and exact receipts](subsystems/exchange/GIT_EXCHANGE.md).
+  relative worktrees, reftable, pinned offline donors and LFS projection.
+  A mixed QOI graph over one million objects round-tripped to packed
+  Git with strict fsck; real shallow/partial rehearsal checked exact
+  reviewed refs after the live branch moved with no network.
+  [Scope and receipts](subsystems/exchange/GIT_EXCHANGE.md).
 - **Model C and CI:** native self-hosting rebuilt Ravel exactly twice with
   an independent QOI companion. The companion-only Change reused the
   engine output and freshly compiled QOI. Protected publication still

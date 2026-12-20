@@ -18,6 +18,20 @@ script from that revision rather than expect an unstamped binary to qualify.
 
 ## Current private full build
 
+Linux x86-64, exact source `8e84d382c52f5c51e728d262a9cc000898a55c63a0665519c6527c57ebd43718`.
+The archive has 11,899,361 bytes and SHA-256
+`420bd2c18abc1e717b08a33d069df46288023da3a0ea18df71c69c59ae6d8ecc`.
+The exact full Linux suite passed 676 tests, zero failures, 88 dedicated
+ignores, the 1 MiB CLI gate and protected reconciliation/rollout dogfoods.
+The independently extracted binary reported the exact embedded revision,
+then rehearsed a reviewed QOI SHA-1 ref set with the original remote offline.
+It also rebuilt QOI from an archived two-repository release: the stable
+outputs matched, process-dependent differences were identified, and
+selective rebuild succeeded with an unneeded executable offline.
+No public package, native Windows package, or public release is implied.
+
+## Previous video fallback
+
 Linux x86-64, exact source `e3c0bd593fb26a21b9c0bb448822bde0777eb90e54678164ce86ed15a8a18cb4`.
 The archive has 11,646,958 bytes and SHA-256
 `951c5f7d665529c2db7ed1922fa0f54d9f5dd5bc927fae8042d7b95f83af15ae`.
