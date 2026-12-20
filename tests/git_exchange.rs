@@ -6289,3 +6289,119 @@ fn borrowed_git_ref_manifest_restores_exact_branches_and_tag_after_names_move() 
     );
     git(&back, &["fsck", "--strict"]);
 }
+
+#[test]
+fn bridge_fast_forwards_exact_gitlink_pins_with_donors_offline() {
+    if !external_git() {
+        return;
+    }
+    for algorithm in ["sha1", "sha256"] {
+        let temp = tempfile::tempdir().unwrap();
+        let source = source_with_algorithm(temp.path(), "parent", algorithm);
+        let donor = source_with_algorithm(temp.path(), "donor", algorithm);
+        let pin = git(&donor, &["rev-parse", "HEAD"]);
+        let first = git(&source, &["rev-parse", "HEAD"]);
+        let target = temp.path().join("receiver");
+        fs::create_dir(&target).unwrap();
+        let repo = Repository::initialize(&target).unwrap();
+        let branch = "incoming".parse().unwrap();
+        let fetch = |tip: &str, options: &[&str]| {
+            Command::new(env!("CARGO_BIN_EXE_ravel"))
+                .arg("--json")
+                .arg("--at")
+                .arg(&target)
+                .args(["git", "bridge-fetch"])
+                .arg(&source)
+                .args([
+                    "--branch",
+                    "main",
+                    "--into",
+                    "incoming",
+                    "--expect-git",
+                    tip,
+                ])
+                .args(options)
+                .output()
+                .unwrap()
+        };
+        let initial = fetch(&first, &[]);
+        assert!(initial.status.success(), "{initial:?}");
+        let prior = repo.read_branch(&branch).unwrap().unwrap().to_string();
+
+        fs::write(
+            source.join(".gitmodules"),
+            "[submodule \"vendor\"]\n\tpath = vendor/library\n\turl = ../donor\n",
+        )
+        .unwrap();
+        git(&source, &["add", ".gitmodules"]);
+        git(
+            &source,
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("160000,{pin},vendor/library"),
+            ],
+        );
+        git(&source, &["commit", "-m", "Bind the independent history"]);
+        let changed = git(&source, &["rev-parse", "HEAD"]);
+        fs::rename(&donor, temp.path().join("donor-offline")).unwrap();
+        let denied = fetch(&changed, &["--expect-local", &prior, "--reuse-boundary"]);
+        assert!(!denied.status.success(), "{denied:?}");
+        assert_eq!(
+            repo.read_branch(&branch).unwrap(),
+            Some(prior.parse().unwrap())
+        );
+
+        let accepted = fetch(
+            &changed,
+            &[
+                "--expect-local",
+                &prior,
+                "--reuse-boundary",
+                "--preserve-gitlinks",
+            ],
+        );
+        assert!(accepted.status.success(), "{accepted:?}");
+        let tip = repo.read_branch(&branch).unwrap().unwrap();
+        let (_, pins) =
+            ravel::git_exchange::gitlink_pins(&repo, &ravel::selector::Revision::Commit(tip))
+                .unwrap();
+        assert_eq!(pins.len(), 1);
+        assert_eq!(pins[0].path, "vendor/library");
+        assert_eq!(pins[0].algorithm, algorithm);
+        assert_eq!(pins[0].commit, pin);
+        assert!(!target.join("vendor").exists());
+
+        let bare = temp.path().join("handoff");
+        fs::create_dir(&bare).unwrap();
+        git(
+            &bare,
+            &["init", "--bare", &format!("--object-format={algorithm}")],
+        );
+        let push = Command::new(env!("CARGO_BIN_EXE_ravel"))
+            .arg("--at")
+            .arg(&target)
+            .args(["git", "bridge-push"])
+            .arg(&bare)
+            .args([
+                "--branch",
+                "handoff",
+                "--from",
+                "incoming",
+                "--expect-native",
+                &tip.to_string(),
+                "--expect-absent",
+            ])
+            .output()
+            .unwrap();
+        assert!(push.status.success(), "{push:?}");
+        assert_eq!(git(&bare, &["rev-parse", "refs/heads/handoff"]), changed);
+        assert_eq!(
+            git(&bare, &["ls-tree", "refs/heads/handoff:vendor", "library"]),
+            format!("160000 commit {pin}\tlibrary")
+        );
+        git(&bare, &["fsck", "--strict", "--no-dangling"]);
+        assert!(!donor.exists());
+    }
+}

@@ -22,6 +22,8 @@ pub struct GitBridgeFetchOptions {
     pub large_blob_budget: Option<u64>,
     /// Exact decoded Git bytes admitted for the translated (non-reused) portion.
     pub decoded_byte_budget: Option<u64>,
+    /// Admit new typed Gitlink pins, without consulting submodules.
+    pub preserve_gitlinks: bool,
     /// Require the selected read-only Git reftable profile.
     pub reftable: bool,
 }
@@ -92,6 +94,7 @@ pub fn fetch_bridge_with_options(
         reuse_boundary,
         large_blob_budget,
         decoded_byte_budget,
+        preserve_gitlinks,
         reftable: approved_table,
     } = options;
     if decoded_byte_budget == Some(0) {
@@ -253,6 +256,7 @@ pub fn fetch_bridge_with_options(
             .collect(),
         limits: ImportLimits {
             preserve_signed: request.preserve_signed,
+            preserve_gitlinks,
             large_blob_budget,
             total_bytes: decoded_byte_budget.or(defaults.total_bytes),
             ..defaults

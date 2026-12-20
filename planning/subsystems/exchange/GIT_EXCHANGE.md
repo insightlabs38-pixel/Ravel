@@ -1229,3 +1229,19 @@ preserved two branches and one annotated tag after both live names moved.
 The packed rehearsal left no scratch checkout, and packed reverse export
 matched all three pins with no extra refs. An annotated tag still needs
 its original annotation name; this does not relabel a signed object.
+
+### Exact Gitlink pins in an existing bridge
+
+Pass `--preserve-gitlinks` to `git bridge-fetch` when newly translated
+history contains submodule pins. Ravel records each typed pin without
+opening the donor, following a URL, or materializing the submodule.
+Existing exact tracking-ref and fast-forward checks still apply.
+Outbound bridge push restores the exact pin in a same-format bare Git
+repository. A busy or unsupported checkout is not changed.
+
+Native tests use SHA-1 and SHA-256 and take the donors offline. The real
+[Ripgrep and QOI holdout](../../research/exchange/GIT_BRIDGE_GITLINK_RIPGREP_QOI.json)
+first translated 14,262 objects, then reused its confirmed tracking
+boundary and advanced a QOI pin. The outgoing bare Git tip matched
+exactly and passed `git fsck --strict`. Reproduce with
+`scripts/git-bridge-gitlinks-holdout.sh`.

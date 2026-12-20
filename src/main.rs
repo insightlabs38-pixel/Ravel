@@ -715,6 +715,9 @@ enum GitCommand {
         expect_local: Option<ravel::object::ObjectId>,
         #[arg(long)]
         preserve_signed: bool,
+        /// Retain typed submodule pins without opening their repositories.
+        #[arg(long)]
+        preserve_gitlinks: bool,
         /// Verify the proposed transfer in scratch without changing the receiver.
         #[arg(long)]
         plan: bool,
@@ -2602,6 +2605,7 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
             into,
             expect_local,
             preserve_signed,
+            preserve_gitlinks,
             plan,
             reuse_boundary,
             large_blob_budget,
@@ -2625,6 +2629,7 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
                     reuse_boundary: *reuse_boundary,
                     large_blob_budget: *large_blob_budget,
                     decoded_byte_budget: *decoded_byte_budget,
+                    preserve_gitlinks: *preserve_gitlinks,
                     reftable: *reftable,
                 },
             )?;
