@@ -39,10 +39,27 @@ inventory | cmp - "$root/ref-advanced"
 grep -qx 'uncommitted native work remains independent' "$root/native/local.txt"
 mv "$root/sender.git" "$root/sender-offline.git"
 r verify --deep >/dev/null
+git init -q --bare --ref-format=reftable --object-format="$algorithm" --initial-branch=target "$root/dest.git"
+git -C "$root/dest.git" fetch -q --no-tags "$original" "$base:refs/heads/target"
+git -C "$root/dest.git" update-ref refs/heads/untouched "$base"
+native_tip=$(jq -er .bridge.native_tip "$root/advanced.json")
+push() {
+    r git bridge-push "$root/dest.git" --branch target --from branch:tracked --expect-native "$native_tip" \
+        --expect-git "$base" "$@"
+}
+if push --plan >"$root/no-write-opt-in" 2>&1; then exit 1; fi
+push --reftable --plan >"$root/outbound-plan.json"
+test "$(git -C "$root/dest.git" rev-parse HEAD)" = "$base"
+push --reftable >"$root/outbound.json"
+test "$(git -C "$root/dest.git" rev-parse HEAD)" = "$tip"
+test "$(git -C "$root/dest.git" rev-parse refs/heads/untouched)" = "$base"
+git -C "$root/dest.git" fsck --strict >"$root/dest-fsck" 2>&1
+git -C "$root/dest.git" refs verify --strict >/dev/null
+if push --reftable >"$root/outbound-stale" 2>&1; then exit 1; fi
 r git export --from branch:tracked --algorithm "$algorithm" --packed --reftable --into "$root/result.git" >/dev/null
 test "$(git -C "$root/result.git" rev-parse HEAD)" = "$tip"
 git -C "$root/result.git" fsck --strict >"$root/fsck" 2>&1
 git -C "$root/result.git" refs verify --strict >/dev/null
-jq -cn --arg algo "$algorithm" --arg tip "$tip" --arg base "$base"     --slurpfile start "$root/initial.json" --slurpfile end "$root/advanced.json"     '{algorithm:$algo,expected_git_tip:$tip,previous_exact_git_tip:$base,
+jq -cn --arg algo "$algorithm" --arg tip "$tip" --arg base "$base"     --slurpfile start "$root/initial.json" --slurpfile end "$root/advanced.json" --slurpfile outbound "$root/outbound.json"     '{algorithm:$algo,expected_git_tip:$tip,previous_exact_git_tip:$base,
       initial:$start[0].bridge, advance:$end[0].bridge,ref_files_unchanged:true,
-      stale_and_missing_opt_in_refused:true,offline_exact_reftable_and_fsck:true}'
+      stale_and_missing_opt_in_refused:true,offline_exact_reftable_and_fsck:true,outbound:$outbound[0].bridge,other_ref_unchanged:true}'

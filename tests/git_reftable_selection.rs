@@ -204,6 +204,91 @@ fn roundtrip(algorithm: &str) {
         fs::read(bridge.join("local-note")).unwrap(),
         b"leave this untouched"
     );
+    let receive = home.join("outbound.git");
+    fs::create_dir(&receive).unwrap();
+    git(
+        &receive,
+        &[
+            "init",
+            "--bare",
+            "--ref-format=reftable",
+            &format!("--object-format={algorithm}"),
+            "-b",
+            "target",
+        ],
+    );
+    git(
+        &receive,
+        &[
+            "fetch",
+            "--no-tags",
+            "../source.git",
+            &format!("{old_git}:refs/heads/target"),
+        ],
+    );
+    git(
+        &receive,
+        &["symbolic-ref", "refs/heads/alias", "refs/heads/target"],
+    );
+    let next_native = next["bridge"]["native_tip"].as_str().unwrap();
+    let outbound = |branch: &str, extra: &[&str]| {
+        let mut args = vec![
+            "--json",
+            "git",
+            "bridge-push",
+            receive.to_str().unwrap(),
+            "--branch",
+            branch,
+            "--from",
+            "branch:tracking",
+            "--expect-native",
+            next_native,
+            "--expect-git",
+            old_git,
+        ];
+        args.extend_from_slice(extra);
+        ravel(&bridge, &args)
+    };
+    assert!(!outbound("target", &["--plan"]).status.success());
+    assert!(
+        !outbound("alias", &["--reftable", "--plan"])
+            .status
+            .success()
+    );
+    let before_objects = git(&receive, &["count-objects", "-v"]);
+    let planned: Value =
+        serde_json::from_slice(&ok(outbound("target", &["--reftable", "--plan"]))).unwrap();
+    assert_eq!(planned["bridge"]["git_tip"], current_git);
+    assert_eq!(planned["bridge"]["published"], false);
+    assert_eq!(git(&receive, &["count-objects", "-v"]), before_objects);
+    assert_eq!(git(&receive, &["rev-parse", "HEAD"]), old);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let hook = receive.join("hooks/reference-transaction");
+        fs::write(&hook, b"#!/bin/sh\nprintf invoked > bridge-hook-ran\n").unwrap();
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+        let hook_refusal = outbound("target", &["--reftable"]);
+        assert!(!hook_refusal.status.success());
+        assert!(String::from_utf8_lossy(&hook_refusal.stderr).contains("transaction hook"));
+        assert_eq!(git(&receive, &["count-objects", "-v"]), before_objects);
+        assert_eq!(git(&receive, &["rev-parse", "HEAD"]), old);
+        assert!(!receive.join("bridge-hook-ran").exists());
+        fs::remove_file(&hook).unwrap();
+        let applied: Value =
+            serde_json::from_slice(&ok(outbound("target", &["--reftable"]))).unwrap();
+        assert!(!receive.join("bridge-hook-ran").exists());
+        assert_eq!(applied["bridge"]["published"], true);
+        assert_eq!(git(&receive, &["rev-parse", "HEAD"]), current);
+        assert_eq!(
+            git(&receive, &["symbolic-ref", "refs/heads/alias"]),
+            b"refs/heads/target\n"
+        );
+        assert!(!outbound("target", &["--reftable"]).status.success());
+        git(&receive, &["fsck", "--strict"]);
+        git(&receive, &["refs", "verify", "--strict"]);
+    }
+
     git(&source, &["update-ref", "refs/heads/trunk", old_git]);
 
     ok(ravel(

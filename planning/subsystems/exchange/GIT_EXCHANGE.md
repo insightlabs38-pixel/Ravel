@@ -394,6 +394,15 @@ refused before a destination object is installed. A matching fast-forward
 uses Git's checked ref transaction after validating the entire translated
 closure and syncing newly installed loose objects. Native refs do not move.
 
+Use `git bridge-push --reftable` for an explicitly approved bare
+reftable. Writable publication remains Unix-only. The branch type and
+old ID are checked under [Git's prepared ref transaction](https://git-scm.com/docs/git-update-ref),
+so a symbolic alias cannot be substituted for the intended direct branch.
+The command refuses a configured hooks path or reference transaction hook
+rather than bypassing it. Other refs stay unchanged.
+The [real bidirectional reftable holdout](../../research/vcs/GIT_BRIDGE_REFTABLE_OUTBOUND_RAVEL_QOI.json)
+validated SHA-1 QOI and SHA-256 Ravel with both exact tips and strict Git fsck.
+
 Bridge push and its read-only plan accept an independent
 `--object-budget` for native verification and translation. A narrow
 budget refuses before installing a destination object or changing its

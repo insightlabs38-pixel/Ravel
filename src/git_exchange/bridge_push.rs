@@ -22,6 +22,8 @@ pub struct GitBridgePushOptions {
     pub large_blob_budget: Option<u64>,
     pub object_budget: Option<usize>,
     pub preserve_device_names: bool,
+    /// Require the explicitly approved bare reftable profile.
+    pub reftable: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -68,6 +70,7 @@ pub fn push_bridge_with_options(
         large_blob_budget,
         object_budget,
         preserve_device_names,
+        reftable: approved_table,
     } = options;
     let object_budget = crate::verify::graph_budget(object_budget)?;
     if !cfg!(unix) && !request.preview {
@@ -106,7 +109,22 @@ pub fn push_bridge_with_options(
             Ok(id)
         })
         .transpose()?;
-    let observed = bare_ref(&target, &name)?;
+    let algorithm = GitAlgorithm::from_hash(target.object_hash())?;
+    let table = if approved_table {
+        Some(reftable::SelectedRefs::open(request.target, &target)?)
+    } else {
+        if reftable::uses_reftable(&target) {
+            return Err(invalid(
+                "outbound Git reftable bridge requires explicit --reftable",
+            ));
+        }
+        None
+    };
+    let read_tip = || match &table {
+        Some(observer) => observer.branch_tip(algorithm, request.branch),
+        None => bare_ref(&target, &name),
+    };
+    let observed = read_tip()?;
     if observed != expected || source.inspect_revision(request.from)?.id != request.expected_native
     {
         return Err(stale(
@@ -199,6 +217,9 @@ pub fn push_bridge_with_options(
     let mut installed = 0;
     let publish = !preview && action != "unchanged";
     if publish {
+        if let Some(observer) = &table {
+            observer.require_no_ref_hooks()?;
+        }
         let objects = directory.open_dir_nofollow("objects")?;
         let mut shards = BTreeSet::new();
         for (&id, &kind) in &records {
@@ -245,13 +266,26 @@ pub fn push_bridge_with_options(
     }
     if same_file::Handle::from_path(&location)? != identity
         || source.inspect_revision(request.from)?.id != request.expected_native
-        || bare_ref(&target, &name)? != expected
+        || read_tip()? != expected
     {
         return Err(stale(
             "Git destination or native revision changed during bridge verification",
         ));
     }
-    if publish {
+    if let (true, Some(observer)) = (publish, &table) {
+        crate::bundle::restore_cut("git-bridge-before-ref");
+        observer.update_checked_branch(algorithm, request.branch, expected, tip)?;
+        let durable = || {
+            let admin = directory.open_dir_nofollow("reftable")?;
+            admin.open(".")?.into_std().sync_all()?;
+            directory.open(".")?.into_std().sync_all()
+        };
+        durable().map_err(|error: io::Error| {
+            io::Error::other(format!(
+                "Git branch was updated to {tip}, but its durability check failed: {error}"
+            ))
+        })?;
+    } else if publish {
         let guard = expected.map_or(gix::refs::transaction::PreviousValue::MustNotExist, |id| {
             gix::refs::transaction::PreviousValue::MustExistAndMatch(gix::refs::Target::Object(id))
         });
@@ -270,7 +304,6 @@ pub fn push_bridge_with_options(
             ))
         })?;
     }
-    let algorithm = GitAlgorithm::from_hash(target.object_hash())?;
     Ok(GitBridgePush {
         algorithm: algorithm.name(),
         branch: request.branch.as_str().into(),

@@ -680,6 +680,9 @@ enum GitCommand {
         /// Maximum total decoded bytes of oversized Blobs in the published closure.
         #[arg(long)]
         large_blob_budget: Option<u64>,
+        /// Require a local bare Git reftable and use its checked ref transaction.
+        #[arg(long)]
+        reftable: bool,
     },
     /// Look up a full SHA-1 or SHA-256 Git object ID from import.
     Map { id: String },
@@ -2435,6 +2438,7 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
             object_budget,
             preserve_device_names,
             large_blob_budget,
+            reftable,
         } => {
             let result = git_exchange::push_bridge_with_options(
                 &repository_at(cli)?,
@@ -2450,6 +2454,7 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
                     large_blob_budget: *large_blob_budget,
                     object_budget: *object_budget,
                     preserve_device_names: *preserve_device_names,
+                    reftable: *reftable,
                 },
             )?;
             if cli.json {

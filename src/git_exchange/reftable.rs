@@ -352,6 +352,139 @@ impl SelectedRefs {
         Ok(result)
     }
 
+    pub(super) fn branch_tip(
+        &self,
+        algorithm: GitAlgorithm,
+        branch: &BranchName,
+    ) -> io::Result<Option<GitId>> {
+        let result = self.observe(
+            algorithm,
+            branch,
+            &BTreeSet::from([branch.as_str()]),
+            &BTreeSet::new(),
+        )?;
+        Ok(result.branch.get(branch.as_str()).copied())
+    }
+
+    pub(super) fn require_no_ref_hooks(&self) -> io::Result<()> {
+        self.check_context()?;
+        let config = gix::config::File::from_bytes_no_includes(
+            &self.config,
+            gix::config::file::Metadata::default(),
+            Default::default(),
+        )
+        .map_err(git_err)?;
+        if config.raw_value("core.hooksPath").is_ok() {
+            return Err(invalid(
+                "outbound reftable bridge does not bypass a configured hooks path",
+            ));
+        }
+        let hooks = self.admin.join("hooks");
+        match fs::symlink_metadata(&hooks) {
+            Ok(meta) if meta.is_dir() => (),
+            Ok(_) => return Err(invalid("Git hook directory is not ordinary")),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+        }
+        match fs::symlink_metadata(hooks.join("reference-transaction")) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
+            Ok(_) => Err(invalid(
+                "outbound reftable bridge does not bypass a reference transaction hook",
+            )),
+        }
+    }
+
+    /// Prepare the Git-native reftable transaction before checking branch
+    /// type again under its writer lock. An object-only CAS can replace a
+    /// symbolic ref with the same resolved ID; it is not sufficient here.
+    pub(super) fn update_checked_branch(
+        &self,
+        algorithm: GitAlgorithm,
+        branch: &BranchName,
+        previous: Option<GitId>,
+        next: GitId,
+    ) -> io::Result<()> {
+        self.require_no_ref_hooks()?;
+        let label = format!("refs/heads/{}", branch.as_str());
+        let edit = match previous {
+            Some(prior) => format!("update {label} {next} {prior}"),
+            None => format!("create {label} {next}"),
+        };
+        let mut child = large_stream::local_git(&self.exe, &self.admin)
+            .args([
+                "-c",
+                "core.hooksPath=/dev/null",
+                "-c",
+                "core.fsync=reference",
+                "-c",
+                "core.fsyncMethod=fsync",
+                "update-ref",
+                "--stdin",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let mut input = child
+            .stdin
+            .take()
+            .expect("Git update transaction stdin piped");
+        let mut output = BufReader::new(
+            child
+                .stdout
+                .take()
+                .expect("Git update transaction stdout piped"),
+        );
+        let expect_ack = |out: &mut BufReader<ChildStdout>, expected: &str| -> io::Result<()> {
+            let mut line = String::new();
+            out.take(64).read_line(&mut line)?;
+            if line.trim_end() != expected {
+                return Err(changed(
+                    "Git did not acknowledge its exact reftable transaction",
+                ));
+            }
+            Ok(())
+        };
+        let prepared = (|| {
+            input.write_all(b"start\n")?;
+            expect_ack(&mut output, "start: ok")?;
+            writeln!(input, "option no-deref\n{edit}\nprepare")?;
+            expect_ack(&mut output, "prepare: ok")?;
+            self.require_no_ref_hooks()?;
+            if self.branch_tip(algorithm, branch)? != previous {
+                return Err(changed(
+                    "Git reftable branch changed before exact publication",
+                ));
+            }
+            Ok::<(), io::Error>(())
+        })();
+        if let Err(error) = prepared {
+            let _ = input.write_all(b"abort\n");
+            drop(input);
+            drop(output);
+            let _ = child.wait();
+            return Err(error);
+        }
+        let committed = input
+            .write_all(b"commit\n")
+            .and_then(|()| expect_ack(&mut output, "commit: ok"));
+        drop(input);
+        drop(output);
+        let status = child.wait()?;
+        if committed.is_err() || !status.success() {
+            return Err(changed(
+                "Git reftable commit outcome is unconfirmed; check the exact branch",
+            ));
+        }
+        if self.branch_tip(algorithm, branch)? != Some(next) {
+            return Err(changed(
+                "Git reftable commit completed but its branch no longer matches",
+            ));
+        }
+        Ok(())
+    }
+
     fn check_context(&self) -> io::Result<()> {
         if same_file::Handle::from_path(&self.admin)? != self.directory_identity
             || check_admin(&self.admin)? != self.config
@@ -431,4 +564,64 @@ fn stream_refs(
     }
     capture.finish()?;
     Ok(result)
+}
+
+#[cfg(all(test, unix))]
+mod transaction_tests {
+    use super::*;
+    use std::process::Command;
+
+    #[test]
+    #[ignore = "requires local Git with reftable support"]
+    fn prepared_reftable_transaction_aborts_if_the_branch_is_symbolic() {
+        let root = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let command = Command::new("git")
+                .current_dir(root.path())
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .args([
+                    "-c",
+                    "user.name=Fixture",
+                    "-c",
+                    "user.email=fixture@example.test",
+                ])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(command.status.success(), "{args:?}: {command:?}");
+            String::from_utf8(command.stdout).unwrap().trim().to_owned()
+        };
+        git(&[
+            "init",
+            "--ref-format=reftable",
+            "--object-format=sha256",
+            "--initial-branch=main",
+        ]);
+        git(&["commit", "--allow-empty", "-m", "first"]);
+        let prior = git(&["rev-parse", "HEAD"]);
+        git(&["commit", "--allow-empty", "-m", "second"]);
+        let next = git(&["rev-parse", "HEAD"]);
+        git(&["update-ref", "refs/heads/direct", &prior]);
+        git(&["symbolic-ref", "refs/heads/alias", "refs/heads/direct"]);
+        let repository = open_local(root.path()).unwrap();
+        let observer = SelectedRefs::open(root.path(), &repository).unwrap();
+        let algorithm = GitAlgorithm::from_hash(repository.object_hash()).unwrap();
+        let before = GitId::from_hex(prior.as_bytes()).unwrap();
+        let after = GitId::from_hex(next.as_bytes()).unwrap();
+        assert!(
+            observer
+                .update_checked_branch(algorithm, &"alias".parse().unwrap(), Some(before), after)
+                .is_err()
+        );
+        assert_eq!(
+            git(&["symbolic-ref", "refs/heads/alias"]),
+            "refs/heads/direct"
+        );
+        assert_eq!(git(&["rev-parse", "refs/heads/direct"]), prior);
+        observer
+            .update_checked_branch(algorithm, &"direct".parse().unwrap(), Some(before), after)
+            .unwrap();
+        assert_eq!(git(&["rev-parse", "refs/heads/direct"]), next);
+    }
 }
