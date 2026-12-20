@@ -1,0 +1,69 @@
+--- a/src/graph.rs
++++ b/src/graph.rs
+@@ -66,12 +66,16 @@
+         let mut prefetched = None;
+         let mut edges = 0;
+         let mut output = 0;
++        // A single unfiltered result cannot reuse a codec context.
++        let reuse_decoder = limit > 1 || path.is_some();
++        let mut decoder = crate::pool::MetadataWalkDecoder::default();
+         while history.len() < limit {
+             let Some(id) = pending.pop() else {
+                 break;
+             };
+             let commit = match prefetched.take() {
+                 Some((cached, commit)) if cached == id => commit,
++                _ if reuse_decoder => load_walk_commit(self, id, &mut decoder)?,
+                 _ => load_commit(self, id)?,
+             };
+             let parents = if all_parents {
+@@ -104,7 +108,7 @@
+                             if roots.len() >= WALK_NODES {
+                                 return Err(limit_exceeded("path history exceeds tree budget"));
+                             }
+-                            let previous = load_commit(self, *parent)?;
++                            let previous = load_walk_commit(self, *parent, &mut decoder)?;
+                             let root = previous.root;
+                             if Some(parent) == next {
+                                 prefetched = Some((*parent, previous));
+@@ -240,6 +244,20 @@
+     Ok(found)
+ }
+ 
++fn load_walk_commit(
++    repo: &Repository,
++    id: ObjectId,
++    decoder: &mut crate::pool::MetadataWalkDecoder,
++) -> io::Result<Commit> {
++    match repo.pool().get_walk_metadata(id, Kind::Commit, decoder)? {
++        MetadataObject::Commit(commit) => Ok(commit),
++        _ => Err(io::Error::new(
++            io::ErrorKind::InvalidData,
++            "expected a Commit object",
++        )),
++    }
++}
++
+ fn reachable(
+     repo: &Repository,
+     start: ObjectId,
+@@ -257,18 +275,7 @@
+             if !capacity {
+                 return Err(limit_exceeded("ancestry exceeds commit budget"));
+             }
+-            let parents = match repo
+-                .pool()
+-                .get_walk_metadata(id, Kind::Commit, &mut decoder)?
+-            {
+-                MetadataObject::Commit(commit) => commit.parents,
+-                _ => {
+-                    return Err(io::Error::new(
+-                        io::ErrorKind::InvalidData,
+-                        "expected a Commit object",
+-                    ));
+-                }
+-            };
++            let parents = load_walk_commit(repo, id, &mut decoder)?.parents;
+             *edges += parents.len();
+             if *edges > WALK_EDGES {
+                 return Err(limit_exceeded("ancestry exceeds edge budget"));
