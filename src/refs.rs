@@ -105,7 +105,7 @@ impl Repository {
         expected: Option<ObjectId>,
         proposed: ObjectId,
     ) -> io::Result<RefUpdate> {
-        self.compare_and_set_branch_checked(branch, expected, proposed, None)
+        self.compare_and_set_branch_checked(branch, expected, proposed, None, false)
     }
 
     /// Compare same-operation source inventory while independently deep
@@ -117,7 +117,17 @@ impl Repository {
         proposed: ObjectId,
         inventory: &std::collections::BTreeMap<ObjectId, Kind>,
     ) -> io::Result<RefUpdate> {
-        self.compare_and_set_branch_checked(branch, None, proposed, Some(inventory))
+        self.compare_and_set_branch_checked(branch, None, proposed, Some(inventory), false)
+    }
+
+    /// Publish a freshly fetched ref, without switching a worktree or admitting
+    /// a name that became active before the write transaction.
+    pub(crate) fn publish_tracking_branch(
+        &self,
+        branch: &BranchName,
+        proposed: ObjectId,
+    ) -> io::Result<RefUpdate> {
+        self.compare_and_set_branch_checked(branch, None, proposed, None, true)
     }
 
     fn compare_and_set_branch_checked(
@@ -126,6 +136,7 @@ impl Repository {
         expected: Option<ObjectId>,
         proposed: ObjectId,
         inventory: Option<&std::collections::BTreeMap<ObjectId, Kind>>,
+        require_inactive: bool,
     ) -> io::Result<RefUpdate> {
         let mut connection = database(&self.info().root.join(".ravel"), false)?;
         let observed = read_branch(&connection, branch)?;
@@ -156,6 +167,12 @@ impl Repository {
         let txn = connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql_error)?;
+        if require_inactive && crate::workspace::active_branch(&txn)? == *branch {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "destination became the active branch before fetch publication",
+            ));
+        }
         let current = read_branch(&txn, branch)?;
         if current != expected {
             return Ok(RefUpdate::Stale { current });
@@ -372,6 +389,18 @@ mod exact_initial_inventory_tests {
             }))
             .unwrap();
         let main = "main".parse().unwrap();
+        assert_eq!(
+            repo.publish_tracking_branch(&main, tip).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert_eq!(repo.read_branch(&main).unwrap(), None);
+        let tracking = "tracking".parse().unwrap();
+        assert_eq!(
+            repo.publish_tracking_branch(&tracking, tip).unwrap(),
+            RefUpdate::Applied
+        );
+        assert_eq!(repo.current_branch().unwrap(), main);
+        assert_eq!(repo.read_branch(&tracking).unwrap(), Some(tip));
         let exact = BTreeMap::from([(tip, Kind::Commit), (tree, Kind::Tree), (blob, Kind::Blob)]);
         let extra = BTreeMap::from([
             (tip, Kind::Commit),

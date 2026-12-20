@@ -551,6 +551,20 @@ pub(crate) fn publish(
     Ok(())
 }
 
+pub(crate) fn publish_tracking(
+    repo: &Repository,
+    branch: &crate::refs::BranchName,
+    root: ObjectId,
+) -> io::Result<()> {
+    if repo.publish_tracking_branch(branch, root)? != crate::refs::RefUpdate::Applied {
+        return Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "destination tracking ref changed before verified publication",
+        ));
+    }
+    Ok(())
+}
+
 fn ingest(
     repo: &Repository,
     mut reader: HashReader<compact::Input>,

@@ -56,7 +56,29 @@ fn filesystem_remote_push_clone_fetch_and_safe_pull() {
         .push(&repo, &Revision::Current, &main, Some(first))
         .unwrap();
     let track = "track".parse().unwrap();
-    let receipt = remote.fetch(&main, &fetched, &track, Some(first)).unwrap();
+    let stale = Command::new(env!("CARGO_BIN_EXE_ravel"))
+        .arg("--at")
+        .arg(&client)
+        .args(["remote", "fetch"])
+        .arg(&path)
+        .args([
+            "--into",
+            "track",
+            "--base",
+            &first.to_string(),
+            "--expect-head",
+            &first.to_string(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!stale.status.success());
+    assert!(String::from_utf8_lossy(&stale.stderr).contains("expected"));
+    assert_eq!(fetched.read_branch(&track).unwrap(), None);
+    assert_eq!(fs::read(client.join("file")).unwrap(), b"first");
+    let receipt = remote
+        .fetch_at(&main, &fetched, &track, Some(first), Some(second))
+        .unwrap();
+
     assert_eq!(receipt.base, Some(first.to_string()));
     assert_eq!(fetched.read_branch(&track).unwrap(), Some(second));
     assert_eq!(fetched.read_branch(&main).unwrap(), Some(first));

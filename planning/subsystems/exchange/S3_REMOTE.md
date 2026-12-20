@@ -401,3 +401,32 @@ For a separately installed stock ZeroS3 provider on loopback,
 [Ravel's optional ZeroS3 command adapter](ZEROS3_COMMAND_ADAPTER.md)
 runs its documented probe and then uses the same native conditional
 S3 exchange. The standard provider requires no ZeroS3 dependency.
+
+### Exact and resumable fetch to an inactive branch
+
+On both filesystem and S3 remotes, `fetch --expect-head COMMIT`
+requires the named remote ref to yield that exact Commit before
+transferring content. A later move does not change the Commit already
+selected. The new destination ref is installed only after native closure
+verification, with its absence and inactive status rechecked in the
+publication transaction. The active branch, index and working files
+are not switched or rewritten.
+
+On Unix, S3 fetch also accepts a separate owner-private
+`--resume-dir DIRECTORY` when `--expect-head` is present. Its checked
+part cache is tied to the exact remote, source repository, branch, head
+and remote generation. It can reuse previously retained parts for the
+same observed ref, even if that stage came from clone. Saved parts are
+verified by size and exact identity; they never authorize a local ref.
+On interruption, the validated immutable objects or pieces already
+received may remain, but no tracking ref exposes a partial closure.
+An occupied or already-active destination refuses rather than updating
+that branch. There is no implicit networking in any ordinary command.
+
+Focused native qualification cut an actual receiver process after its
+second durable part. Retry published the exact verified tracking ref,
+leaving the active branch unset and a local untracked file unchanged.
+Wrong-head refusal did not create the stage. The real RustFS lane also
+exercises reusing an already populated exact stage through the CLI. The
+local real-provider attempt exhausted fixture space before the new
+fetch case; use the independent hosted provider result for that case.

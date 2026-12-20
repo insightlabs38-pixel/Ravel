@@ -1187,6 +1187,64 @@ fn segmented_standalone_blob_transfers_only_one_edited_part_on_real_provider() {
     #[cfg(not(unix))]
     remote.clone_to(&branch, &old).unwrap();
     assert_same(&old.join("payload"), &payload);
+    #[cfg(unix)]
+    {
+        let receiver_path = t.path().join("tracking-cache-destination");
+        fs::create_dir(&receiver_path).unwrap();
+        let receiver = Repository::initialize(&receiver_path).unwrap();
+        fs::write(receiver_path.join("local"), b"not part of remote content").unwrap();
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_ravel"))
+            .arg("--at")
+            .arg(&receiver_path)
+            .args([
+                "--json",
+                "remote",
+                "s3",
+                "--endpoint",
+                &endpoint,
+                "--bucket",
+                &bucket,
+                "--prefix",
+                &prefix,
+                "fetch",
+                "--into",
+                "cached-track",
+                "--expect-head",
+                &base.to_string(),
+                "--resume-dir",
+            ])
+            .arg(&cache)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["transfer"]["commit"], base.to_string());
+        assert_eq!(report["resume_parts"]["fetched_bytes"], 0);
+        assert_eq!(
+            report["resume_parts"]["reused_bytes"],
+            (64 << 20) + (512 << 10)
+        );
+        assert_eq!(
+            receiver
+                .read_branch(&"cached-track".parse().unwrap())
+                .unwrap(),
+            Some(base)
+        );
+        assert_eq!(receiver.read_branch(&branch).unwrap(), None);
+        assert_eq!(receiver.current_branch().unwrap(), branch);
+        receiver.verify_commit_closure(base).unwrap();
+        assert_eq!(
+            fs::read(receiver_path.join("local")).unwrap(),
+            b"not part of remote content"
+        );
+        assert!(!receiver_path.join("payload").exists());
+        println!(
+            "verified exact S3 fetch reused {} part bytes; active branch and local file unchanged",
+            report["resume_parts"]["reused_bytes"]
+        );
+        drop(receiver);
+        fs::remove_dir_all(receiver_path).unwrap();
+    }
     let mut file = fs::OpenOptions::new().write(true).open(&payload).unwrap();
     file.seek(SeekFrom::Start(64 << 20)).unwrap();
     file.write_all(&[42]).unwrap();

@@ -650,13 +650,25 @@ mod tests {
             return;
         };
         let root = Path::new(&root);
-        read_provider_fixture(&root.join("provider"))
-            .clone_to_resuming(
-                &"main".parse().unwrap(),
-                &root.join("retry"),
-                &root.join("cache"),
-            )
-            .unwrap();
+        let remote = read_provider_fixture(&root.join("provider"));
+        let main = "main".parse().unwrap();
+        if let Ok(head) = std::env::var("RAVEL_TEST_REPOSITORY_FETCH_HEAD") {
+            let repo = Repository::open(&root.join("fetch-target")).unwrap();
+            remote
+                .fetch_resuming_at(
+                    &main,
+                    &repo,
+                    &"tracking".parse().unwrap(),
+                    None,
+                    head.parse().unwrap(),
+                    &root.join("fetch-cache"),
+                )
+                .unwrap();
+        } else {
+            remote
+                .clone_to_resuming(&main, &root.join("retry"), &root.join("cache"))
+                .unwrap();
+        }
         panic!("expected interruption after the second durable part");
     }
 
@@ -726,6 +738,44 @@ mod tests {
             .output()
             .unwrap();
         assert_eq!(proc.status.code(), Some(96), "{proc:?}");
+        let receiver = root.join("fetch-target");
+        fs::create_dir(&receiver).unwrap();
+        let client = Repository::initialize(&receiver).unwrap();
+        fs::write(receiver.join("untracked"), b"do not touch").unwrap();
+        let tracking = "tracking".parse().unwrap();
+        let proc = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "s3_remote::resume::tests::repository_resume_cut_child",
+            ])
+            .env("RAVEL_TEST_REPOSITORY_RESUME_ROOT", root)
+            .env("RAVEL_TEST_PROJECT_RESUME_CUT", "1")
+            .env("RAVEL_TEST_REPOSITORY_FETCH_HEAD", head.to_string())
+            .output()
+            .unwrap();
+        assert_eq!(proc.status.code(), Some(96), "{proc:?}");
+        assert_eq!(client.read_branch(&tracking).unwrap(), None);
+        assert_eq!(client.read_branch(&branch).unwrap(), None);
+        let fetch_cache = root.join("fetch-cache");
+        assert!(fetch_cache.join(REPOSITORY_OWNER).is_file());
+        assert_eq!(
+            fs::read(receiver.join("untracked")).unwrap(),
+            b"do not touch"
+        );
+        let untouched = root.join("stale-fetch");
+        let stale = remote
+            .fetch_resuming_at(
+                &branch,
+                &client,
+                &tracking,
+                None,
+                blob_id(b"different head"),
+                &untouched,
+            )
+            .unwrap_err();
+        assert_eq!(stale.kind(), io::ErrorKind::WouldBlock);
+        assert!(!untouched.exists());
+
         let cache = root.join("cache");
         assert!(cache.join(REPOSITORY_OWNER).is_file());
         assert!(!root.join("retry").exists());
@@ -752,6 +802,25 @@ mod tests {
                 .block_on(remote.transport.store.delete(&key))
                 .unwrap();
         }
+        let (received, ran) = remote
+            .fetch_resuming_at(&branch, &client, &tracking, None, head, &fetch_cache)
+            .unwrap();
+        assert_eq!(received.commit, head.to_string());
+        assert_eq!(ran.reused_bytes, (7 * PART) as u64);
+        assert_eq!(ran.fetched_bytes, (PART + 19) as u64);
+        assert_eq!(client.read_branch(&tracking).unwrap(), Some(head));
+        assert_eq!(client.read_branch(&branch).unwrap(), None);
+        assert_eq!(client.current_branch().unwrap(), branch);
+        assert!(!receiver.join("body").exists());
+        assert_eq!(
+            fs::read(receiver.join("untracked")).unwrap(),
+            b"do not touch"
+        );
+        client.verify_commit_closure(head).unwrap();
+        drop(client);
+        fs::remove_dir_all(receiver).unwrap(); // Only the disposable fetch test target.
+        fs::remove_dir_all(fetch_cache).unwrap();
+
         let fresh = root.join("fresh");
         assert!(remote.clone_to(&branch, &fresh).is_err());
         assert!(!fresh.exists());

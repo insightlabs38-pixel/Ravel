@@ -110,15 +110,27 @@ impl LocalRemote {
         into: &BranchName,
         base: Option<ObjectId>,
     ) -> io::Result<BundleReceipt> {
+        self.fetch_at(branch, destination, into, base, None)
+    }
+
+    pub fn fetch_at(
+        &self,
+        branch: &BranchName,
+        destination: &Repository,
+        into: &BranchName,
+        base: Option<ObjectId>,
+        expected: Option<ObjectId>,
+    ) -> io::Result<BundleReceipt> {
         if destination.info().root == self.store.info().root {
             return Err(invalid("remote store cannot fetch to itself"));
         }
         let remote = self.tip(branch)?;
+        require_remote_commit(remote, expected)?;
         if destination.current_branch()? == *into || destination.read_branch(into)?.is_some() {
             return Err(invalid("fetch requires a new inactive branch"));
         }
         let receipt = bundle::copy_local_objects(&self.store, destination, remote, base)?;
-        bundle::publish(destination, into, None, remote)?;
+        bundle::publish_tracking(destination, into, remote)?;
         Ok(receipt)
     }
     /// Export only exact selected paths; never creates a partial native repository.

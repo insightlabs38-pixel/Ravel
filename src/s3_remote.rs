@@ -1078,14 +1078,67 @@ impl S3Remote {
         into: &BranchName,
         base: Option<ObjectId>,
     ) -> io::Result<BundleReceipt> {
+        self.fetch_at(branch, repo, into, base, None)
+    }
+
+    pub fn fetch_at(
+        &self,
+        branch: &BranchName,
+        repo: &Repository,
+        into: &BranchName,
+        base: Option<ObjectId>,
+        expected: Option<ObjectId>,
+    ) -> io::Result<BundleReceipt> {
+        Ok(self
+            .fetch_with_stage(branch, repo, into, base, expected, None)?
+            .0)
+    }
+
+    pub fn fetch_resuming_at(
+        &self,
+        branch: &BranchName,
+        repo: &Repository,
+        into: &BranchName,
+        base: Option<ObjectId>,
+        expected: ObjectId,
+        resume: &Path,
+    ) -> io::Result<(BundleReceipt, ResumePartStats)> {
+        let (transfer, stats) =
+            self.fetch_with_stage(branch, repo, into, base, Some(expected), Some(resume))?;
+        Ok((
+            transfer,
+            stats.ok_or_else(|| invalid("S3 fetch lost the exact part stage"))?,
+        ))
+    }
+
+    fn fetch_with_stage(
+        &self,
+        branch: &BranchName,
+        repo: &Repository,
+        into: &BranchName,
+        base: Option<ObjectId>,
+        expected: Option<ObjectId>,
+        resume: Option<&Path>,
+    ) -> io::Result<(BundleReceipt, Option<ResumePartStats>)> {
+        use resume::{PartStage, RepositoryResumePin, require_independent_paths};
         if repo.current_branch()? == *into || repo.read_branch(into)?.is_some() {
             return Err(invalid("S3 fetch requires a new inactive branch"));
         }
         let tip = self.tip(branch)?;
-        let downloaded = self.materialize_objects(&tip, repo, base, None)?;
-        bundle::publish(repo, into, None, tip.head)?;
-        Ok(downloaded)
+        crate::local_remote::require_remote_commit(tip.head, expected)?;
+        if let Some(stage) = resume {
+            require_independent_paths(&repo.info().root, stage)?;
+        }
+        let stage = resume
+            .map(|path| {
+                PartStage::open_repository(path, &RepositoryResumePin::new(self.id, branch, &tip))
+            })
+            .transpose()?;
+        let downloaded = self.materialize_objects(&tip, repo, base, stage.as_ref())?;
+        bundle::publish_tracking(repo, into, tip.head)?;
+        Ok((downloaded, stage.as_ref().map(PartStage::stats)))
     }
+
     pub fn clone_to(&self, branch: &BranchName, into: &Path) -> io::Result<BundleReceipt> {
         self.clone_to_at(branch, None, into)
     }

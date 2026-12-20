@@ -134,6 +134,9 @@ pub(super) enum RemoteCommand {
         into: BranchName,
         #[arg(long)]
         base: Option<ObjectId>,
+        /// Refuse if the named ref no longer points to this exact Commit.
+        #[arg(long)]
+        expect_head: Option<ObjectId>,
     },
     /// Restore and verify a working clone into a fresh location.
     Clone {
@@ -309,8 +312,9 @@ pub(super) fn run(cli: &crate::Cli, c: &RemoteCommand) -> io::Result<()> {
             branch,
             into,
             base,
+            expect_head,
         } => {
-            json!({"schema":1,"transfer":LocalRemote::open(path)?.fetch(branch,&crate::repository_at(cli)?,into,*base)?})
+            json!({"schema":1,"transfer":LocalRemote::open(path)?.fetch_at(branch,&crate::repository_at(cli)?,into,*base,*expect_head)?})
         }
         RemoteCommand::Clone {
             path,
@@ -560,6 +564,12 @@ enum S3Command {
         into: BranchName,
         #[arg(long)]
         base: Option<ObjectId>,
+        /// Refuse if the named ref no longer points to this exact Commit.
+        #[arg(long)]
+        expect_head: Option<ObjectId>,
+        /// Store verified large-Blob parts in a separate, exact-head Unix directory.
+        #[arg(long, requires = "expect_head")]
+        resume_dir: Option<PathBuf>,
     },
     Clone {
         #[arg(long, default_value = "main")]
@@ -734,8 +744,27 @@ fn s3(cli: &crate::Cli, args: &S3Args) -> io::Result<serde_json::Value> {
         } => {
             json!({"schema":1, "transfer":remote.push(&crate::repository_at(cli)?,from,branch,*expect)?})
         }
-        S3Command::Fetch { branch, into, base } => {
-            json!({"schema":1, "transfer":remote.fetch(branch,&crate::repository_at(cli)?,into,*base)?})
+        S3Command::Fetch {
+            branch,
+            into,
+            base,
+            expect_head,
+            resume_dir,
+        } => {
+            let repo = crate::repository_at(cli)?;
+            if let Some(stage) = resume_dir {
+                let expected = expect_head.ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "resume requires an exact remote head",
+                    )
+                })?;
+                let (transfer, stats) =
+                    remote.fetch_resuming_at(branch, &repo, into, *base, expected, stage)?;
+                json!({"schema":1,"transfer":transfer,"resume_parts":stats})
+            } else {
+                json!({"schema":1,"transfer":remote.fetch_at(branch,&repo,into,*base,*expect_head)?})
+            }
         }
         S3Command::Clone {
             branch,
