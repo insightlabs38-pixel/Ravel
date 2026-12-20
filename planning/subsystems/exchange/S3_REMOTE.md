@@ -539,6 +539,23 @@ layout, an out-of-range request, and a one-byte-short budget. A damaged
 final part blocked whole verification and reads of that part, but did
 not block reads of two intact pinned parts or a separate local proof.
 
+### Narrow reads with a pinned range witness
+
+For repeated narrow reads, an operator with an exact local Blob can run
+`remote s3 … blob-range-witness BLOB --into WITNESS`. Creation verifies
+the complete local Blob and compares its existing remote part layout
+without reading remote part bodies. Keep the reported witness and layout
+IDs independently of the provider.
+
+Pass `--witness WITNESS --expect-witness ID` to `blob-range` to use 64 KiB
+verification windows. Ravel checks the exact witness, admits the body-byte
+budget, then makes one contiguous range request per touched S3 part. Each
+window is checked before output publication. Providers must return the
+exact bounded range rather than falling back to a complete GET.
+The [S3 GetObject contract](https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetObject.html)
+allows one byte range per request. Existing whole-part reads and wire
+formats are unchanged.
+
 ### Branch pages on large prefixes
 
 `remote s3 ... list --limit 128` returns checked branch heads and a

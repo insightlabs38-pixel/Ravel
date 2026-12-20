@@ -678,6 +678,12 @@ enum S3Command {
         #[arg(long, conflicts_with = "download_budget")]
         local_proof: bool,
     },
+    /// Write a narrow-read witness from an exact local Blob and its verified remote layout.
+    BlobRangeWitness {
+        id: ObjectId,
+        #[arg(long)]
+        into: PathBuf,
+    },
     /// Read exact range bytes under an independently known, verified layout ID.
     BlobRange {
         id: ObjectId,
@@ -689,9 +695,14 @@ enum S3Command {
         length: u64,
         #[arg(long)]
         into: PathBuf,
-        /// Maximum complete part bytes to read. Defaults to 64 MiB.
+        /// Maximum checked body bytes to read. Defaults to 64 MiB.
         #[arg(long)]
         download_budget: Option<u64>,
+        /// Read smaller checked windows from an exact independently pinned witness.
+        #[arg(long, requires = "expect_witness")]
+        witness: Option<PathBuf>,
+        #[arg(long, requires = "witness")]
+        expect_witness: Option<ObjectId>,
     },
     /// Upload the exact verified closure before advancing the expected remote head.
     Push {
@@ -1098,6 +1109,11 @@ fn s3(cli: &crate::Cli, args: &S3Args) -> io::Result<serde_json::Value> {
             };
             json!({"schema":1,"blob_layout":proof})
         }
+        S3Command::BlobRangeWitness { id, into } => {
+            let proof =
+                remote.write_repository_range_witness(&crate::repository_at(cli)?, *id, into)?;
+            json!({"schema":1,"blob_range_witness":proof})
+        }
         S3Command::BlobRange {
             id,
             expect_layout,
@@ -1105,10 +1121,31 @@ fn s3(cli: &crate::Cli, args: &S3Args) -> io::Result<serde_json::Value> {
             length,
             into,
             download_budget,
+            witness,
+            expect_witness,
         } => {
-            json!({"schema":1,"blob_range":remote.export_repository_blob_range(
-                *id,*expect_layout,*offset,*length,into,*download_budget
-            )?})
+            let proof = if let (Some(witness), Some(expect_witness)) = (witness, expect_witness) {
+                remote.export_repository_witness_range(ravel::s3_remote::RepositoryWitnessRead {
+                    blob: *id,
+                    expect_layout: *expect_layout,
+                    witness,
+                    expect_witness: *expect_witness,
+                    offset: *offset,
+                    length: *length,
+                    into,
+                    download_budget: *download_budget,
+                })?
+            } else {
+                remote.export_repository_blob_range(
+                    *id,
+                    *expect_layout,
+                    *offset,
+                    *length,
+                    into,
+                    *download_budget,
+                )?
+            };
+            json!({"schema":1,"blob_range":proof})
         }
         S3Command::List {
             project,

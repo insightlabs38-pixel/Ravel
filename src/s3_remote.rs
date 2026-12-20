@@ -35,6 +35,8 @@ mod repository_segments;
 mod resume;
 pub use resume::ResumePartStats;
 mod sparse;
+mod subranges;
+pub use subranges::{RepositoryRangeWitness, RepositoryWitnessRead};
 
 const MAX_OBJECT: usize = 64 << 20;
 const PART: usize = 8 << 20;

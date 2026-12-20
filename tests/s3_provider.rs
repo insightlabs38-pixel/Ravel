@@ -2734,6 +2734,41 @@ fn exact_layout_allows_range_reads_without_fetching_an_unrelated_segment() {
     let proof: serde_json::Value = serde_json::from_slice(&proof.stdout).unwrap();
     assert_eq!(proof["blob_layout"]["layout"], layout.layout);
     assert_eq!(proof["blob_layout"]["verification"], "complete_local_blob");
+    let witness = temp.path().join("range.witness");
+    let range_cli = || {
+        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_ravel"));
+        command.args([
+            "--json",
+            "remote",
+            "s3",
+            "--endpoint",
+            &endpoint,
+            "--bucket",
+            &bucket,
+            "--prefix",
+            &prefix,
+        ]);
+        command
+    };
+    let witness_proof = range_cli()
+        .args(["blob-range-witness", &blob.to_string(), "--into"])
+        .arg(&witness)
+        .arg("--at")
+        .arg(&root)
+        .output()
+        .unwrap();
+    assert!(
+        witness_proof.status.success(),
+        "{}",
+        String::from_utf8_lossy(&witness_proof.stderr)
+    );
+    let witness_proof: serde_json::Value = serde_json::from_slice(&witness_proof.stdout).unwrap();
+    let witness_proof = &witness_proof["blob_range_witness"];
+    assert_eq!(witness_proof["layout"], layout.layout);
+    assert_eq!(
+        witness_proof["witness_bytes"],
+        80 + length.div_ceil(64 << 10) as usize * 32
+    );
     assert!(
         remote
             .export_repository_blob_range(blob, digest, length - 17, 17, &impossible, None)
@@ -2788,6 +2823,67 @@ fn exact_layout_allows_range_reads_without_fetching_an_unrelated_segment() {
     );
     let proof: serde_json::Value = serde_json::from_slice(&cmd.stdout).unwrap();
     assert_eq!(proof["blob_range"]["fetched_body_bytes"], 2 * PART);
+    let small = temp.path().join("narrow-range");
+    let read = |budget, destination, witness_id| ravel::s3_remote::RepositoryWitnessRead {
+        blob,
+        expect_layout: digest,
+        witness: &witness,
+        expect_witness: witness_id,
+        offset,
+        length: 17,
+        into: destination,
+        download_budget: Some(budget),
+    };
+    let witness_id = witness_proof["witness"].as_str().unwrap();
+    let pin = witness_id.parse().unwrap();
+    let rejected = remote
+        .export_repository_witness_range(read((128 << 10) - 1, &small, pin))
+        .unwrap_err();
+    assert!(rejected.to_string().contains("byte budget"));
+    assert!(!small.exists());
+    assert!(
+        remote
+            .export_repository_witness_range(read(128 << 10, &small, digest))
+            .is_err()
+    );
+    assert!(!small.exists());
+    let narrow = range_cli()
+        .args([
+            "blob-range",
+            &blob.to_string(),
+            "--expect-layout",
+            &layout.layout,
+            "--offset",
+            &offset.to_string(),
+            "--length",
+            "17",
+            "--download-budget",
+            "131072",
+            "--expect-witness",
+            witness_id,
+            "--witness",
+        ])
+        .arg(&witness)
+        .arg("--into")
+        .arg(&small)
+        .output()
+        .unwrap();
+    assert!(
+        narrow.status.success(),
+        "{}",
+        String::from_utf8_lossy(&narrow.stderr)
+    );
+    let narrow: serde_json::Value = serde_json::from_slice(&narrow.stdout).unwrap();
+    let narrow = &narrow["blob_range"];
+    assert_eq!(narrow["fetched_body_bytes"], 128 << 10);
+    assert_eq!(narrow["fetched_parts"], 2);
+    assert_eq!(fs::read(&small).unwrap(), fs::read(&result).unwrap());
+    println!(
+        "17 cross-part bytes: {} whole-part vs {} pinned range bytes; {}-byte witness",
+        2 * PART,
+        narrow["fetched_body_bytes"],
+        witness_proof["witness_bytes"],
+    );
     assert_eq!(proof["blob_range"]["fetched_parts"], 2);
     assert_eq!(
         fs::read(&result).unwrap(),
