@@ -1,6 +1,15 @@
 #!/usr/bin/env bash
 # Real local RustFS fixture, no cloud bucket or external service credentials.
 set -euo pipefail
+fixture_command=()
+if (( $# )); then
+    if [[ "$1" != --fixture-command ]] || (( $# < 2 )); then
+        echo 'Usage: bash scripts/qualify-s3.sh [--fixture-command COMMAND [ARG ...]]' >&2
+        exit 2
+    fi
+    shift
+    fixture_command=("$@")
+fi
 d="$(mktemp -d)"
 pid=""
 cleanup() {
@@ -48,6 +57,10 @@ if [[ $ready != 1 ]]; then tail -50 "$d/server.log"; exit 1; fi
 curl -fsS --max-time 10 --aws-sigv4 'aws:amz:us-east-1:s3' \
     --user "$AWS_ACCESS_KEY_ID:$AWS_SECRET_ACCESS_KEY" -X PUT "$endpoint/ravel-fixture" >/dev/null
 export RAVEL_S3_TEST_ENDPOINT="$endpoint" RAVEL_S3_TEST_BUCKET=ravel-fixture
+if (( ${#fixture_command[@]} )); then
+    "${fixture_command[@]}"
+    exit
+fi
 cargo test --locked --features s3 --test s3_provider -- --ignored
 cargo test --locked --features s3 --test release_archive -- --ignored
 if [[ "${RAVEL_S3_MEASURE:-0}" == 1 ]]; then

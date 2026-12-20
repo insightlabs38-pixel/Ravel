@@ -599,3 +599,14 @@ independent files and keep their own modes. The logical-byte budget still
 counts every output path; passing it does not reserve destination disk
 space. An explicitly requested resume directory may retain separate verified
 parts within its own cache limit.
+
+A separate dense holdout transferred a single 544,122,880-byte native
+Rust toolchain tar, all of it unique upload bytes, through real RustFS.
+The receiver had no original sender path and matched the independently
+recorded file SHA-256. One-byte-short push and fetch budgets refused.
+The [receipt](../../research/exchange/S3_DENSE_TOOLCHAIN_ARTIFACT.json)
+records per-client timing and memory for this loopback fixture.
+
+Reproduce manually with sufficient disposable disk space:
+`bash scripts/qualify-s3.sh --fixture-command bash scripts/s3-wide-artifact-holdout.sh
+RAVEL TOOLCHAIN_DIRECTORY SCRATCH_DIRECTORY`. The normal CI fixture is unchanged.

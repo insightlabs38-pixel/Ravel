@@ -1,0 +1,42 @@
+{
+  "schema": 1,
+  "provider": "RustFS 1.1.0, isolated loopback",
+  "source": "Rust 1.85.1 native x86-64 bin, lib and share in a deterministic uncompressed tar",
+  "qualification_commit": "24a6e92a4a763033a0d9bd84b16977157b18cfd17531f10e21fe619a41295e18",
+  "phases": [
+    {
+      "stage": "stage",
+      "wall_ms": 1525,
+      "max_rss_kib": 26388
+    },
+    {
+      "stage": "run",
+      "wall_ms": 1877,
+      "max_rss_kib": 32108
+    },
+    {
+      "stage": "push",
+      "wall_ms": 4743,
+      "max_rss_kib": 51564
+    },
+    {
+      "stage": "fetch",
+      "wall_ms": 1689,
+      "max_rss_kib": 40856
+    }
+  ],
+  "verification": {
+    "fixture": "real native Rust distribution",
+    "artifact": "66fa4f8237d7e6e53fb94962489794b38711727d4fb4057ce1f62f5d4931664f",
+    "restored_sha256": "8cdf0b0536f1ce0c8dd06e30eb005158fbaba48334f130ac51e317748e4a661b",
+    "sender_present_at_original_path": false,
+    "exact_budget_rejection": true,
+    "descriptor_new": true,
+    "distinct_blobs": 1,
+    "files": 1,
+    "id": "66fa4f8237d7e6e53fb94962489794b38711727d4fb4057ce1f62f5d4931664f",
+    "logical_bytes": 544122880,
+    "unique_body_bytes": 544122880,
+    "uploaded_body_bytes": 544122880
+  }
+}
