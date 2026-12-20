@@ -32,7 +32,7 @@ use uuid::Uuid;
 
 pub use crate::pack_catalog::PackedInventory;
 #[cfg(unix)]
-pub use crate::pack_catalog::quarantine::PackQuarantine;
+pub use crate::pack_catalog::quarantine::{PackQuarantine, PackQuarantineRelease};
 mod checkpoint;
 #[cfg(unix)]
 mod loose_compaction;
@@ -384,6 +384,37 @@ impl SharedPool {
             pack,
             expect_plan,
             verify_roots,
+        )
+    }
+
+    /// Release only the archive of a previously completed guarded quarantine
+    /// and only when its contents are still safely represented in live packs.
+    #[cfg(unix)]
+    pub fn release_guarded_quarantine(
+        path: &Path,
+        expected_pool: Uuid,
+        expected_roots: ObjectId,
+        pack: ObjectId,
+        expect_plan: Option<ObjectId>,
+    ) -> io::Result<PackQuarantineRelease> {
+        let lease = maintenance::exclusive(path, expected_pool)?;
+        let pool = Self::open_with_lease(path, Some(lease.clone()))?;
+        if pool.id != expected_pool || !pool.is_maintenance_owner() {
+            return Err(invalid(
+                "guarded pool changed during quarantine release opening",
+            ));
+        }
+        pool.audit_frozen_roots_at(true, expected_roots)?;
+        let root = Dir::open_ambient_dir(&pool.root, ambient_authority())?;
+        if !lease.covers_directory(&root)? {
+            return Err(invalid("guarded pool moved after its release proof"));
+        }
+        crate::pack_catalog::quarantine::release(
+            &root,
+            &pool.root,
+            expected_pool,
+            pack,
+            expect_plan,
         )
     }
 

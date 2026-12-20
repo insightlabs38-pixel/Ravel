@@ -311,6 +311,173 @@ pub(crate) fn retire(
     })
 }
 
+/// Preserve durable intent separately from the old quarantine receipt,
+/// which remains readable by binaries that do not release archives.
+const RELEASE_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS pack_quarantine_releases (
+    identity BLOB NOT NULL CHECK(length(identity)=32),
+    quarantine_plan BLOB NOT NULL CHECK(length(quarantine_plan)=32),
+    release_plan BLOB NOT NULL CHECK(length(release_plan)=32),
+    finalized INTEGER NOT NULL CHECK(finalized IN(0,1)),
+    PRIMARY KEY(identity,quarantine_plan)
+) WITHOUT ROWID, STRICT;";
+
+#[derive(Debug, Serialize)]
+pub struct PackQuarantineRelease {
+    pub plan: String,
+    pub pack: String,
+    pub quarantine_plan: String,
+    pub archived_bytes: u64,
+    pub preserved_blobs: usize,
+    pub archive_present: bool,
+    pub released: bool,
+}
+
+fn persisted_release(
+    db: &Connection,
+    id: ObjectId,
+    quarantine_plan: ObjectId,
+    expected_plan: ObjectId,
+) -> io::Result<Option<bool>> {
+    let table: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='pack_quarantine_releases')",
+        [], |r| r.get(0),
+    ).map_err(sql_error)?;
+    if !table {
+        return Ok(None);
+    }
+    db.query_row(
+        "SELECT release_plan,finalized FROM pack_quarantine_releases
+         WHERE identity=?1 AND quarantine_plan=?2",
+        params![&id.0[..], &quarantine_plan.0[..]],
+        |r| Ok((ObjectId(r.get(0)?), r.get(1)?)),
+    )
+    .optional()
+    .map_err(sql_error)?
+    .map(|(plan, finalized)| {
+        if plan != expected_plan {
+            return invalid("durable quarantine release does not match this exact pack");
+        }
+        Ok(finalized)
+    })
+    .transpose()
+}
+
+/// The caller holds the same exclusive maintenance lease as quarantine and
+/// has already deeply verified every current enrolled root. This additionally
+/// proves both live catalog routes for *every* archived Blob, not just roots.
+pub(crate) fn release(
+    root: &Dir,
+    path: &Path,
+    pool: Uuid,
+    id: ObjectId,
+    expect_plan: Option<ObjectId>,
+) -> io::Result<PackQuarantineRelease> {
+    let packs = root.open_dir_nofollow("packs")?;
+    let catalog = path.join("packs");
+    let snapshot = catalog_snapshot(&packs, &catalog)?;
+    if snapshot.packs.iter().any(|pack| pack.id == id) {
+        return invalid("selected pack is still registered in the live catalog");
+    }
+    let name = format!("{id}.pack");
+    match packs.symlink_metadata(&name) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+        Err(error) => return Err(error),
+        Ok(_) => return invalid("complete the prior pack quarantine before releasing its archive"),
+    }
+    let reader = database_read_only(&catalog)?;
+    let prior = existing_plan(&reader, id)?;
+    let mut hash = blake3::Hasher::new();
+    hash.update(b"RAVEL\0PACK-QUARANTINE-RELEASE\0v1\0");
+    hash.update(pool.as_bytes());
+    hash.update(&id.0);
+    hash.update(&prior.plan.0);
+    hash.update(&prior.pack.bytes.to_le_bytes());
+    hash.update(&(prior.pack.count as u64).to_le_bytes());
+    let plan = ObjectId(*hash.finalize().as_bytes());
+    if expect_plan.is_some_and(|expected| plan != expected) {
+        return invalid("pack archive release does not match the expected plan");
+    }
+    let state = persisted_release(&reader, id, prior.plan, plan)?;
+    drop(reader);
+    let archive = shelf(root, false)?;
+    let archived = match checked_open(&archive, prior.pack) {
+        Ok(mut file) => {
+            if state == Some(true) {
+                return invalid("archive reappeared after release; the old plan cannot delete it");
+            }
+            file.verify_catalog_identity(id)?;
+            let mut verify = BTreeMap::<i64, Vec<ObjectId>>::new();
+            for (blob, _) in file.indexed_spans() {
+                let Some(&(active, _)) = snapshot.routes.get(&blob) else {
+                    return invalid("a quarantined Blob has no surviving active pack route");
+                };
+                let Some(&(legacy, _)) = snapshot.locators.get(&blob) else {
+                    return invalid("a quarantined Blob has no surviving legacy pack route");
+                };
+                verify.entry(active).or_default().push(blob);
+                if legacy != active {
+                    verify.entry(legacy).or_default().push(blob);
+                }
+            }
+            for (seq, blobs) in verify {
+                let Some(pack) = snapshot.packs.iter().find(|other| other.seq == seq) else {
+                    return invalid("an archive replacement route points outside the live catalog");
+                };
+                let mut source = checked_open(&packs, *pack)?;
+                for blob in blobs {
+                    source.copy_blob(blob, io::sink())?;
+                }
+            }
+            true
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound && state.is_some() => false,
+        Err(error) => return Err(error),
+    };
+    let applying = expect_plan.is_some();
+    if applying && state != Some(true) {
+        let writer = database(&catalog, false)?;
+        writer.execute_batch(RELEASE_SCHEMA).map_err(sql_error)?;
+        writer
+            .execute(
+                "INSERT INTO pack_quarantine_releases VALUES(?1,?2,?3,0)
+             ON CONFLICT(identity,quarantine_plan) DO NOTHING",
+                params![&id.0[..], &prior.plan.0[..], &plan.0[..]],
+            )
+            .map_err(sql_error)?;
+        #[cfg(test)]
+        cut("release-intent");
+        if archived {
+            // The selected immutable name and its bytes were checked while
+            // holding the exclusive lease; never unlink a live pack name.
+            archive.remove_file(&name)?;
+            #[cfg(test)]
+            cut("release-unlinked");
+        }
+        sync_dir(&archive)?;
+        #[cfg(test)]
+        cut("release-durable");
+        let updated = writer
+            .execute(
+                "UPDATE pack_quarantine_releases SET finalized=1
+             WHERE identity=?1 AND quarantine_plan=?2 AND release_plan=?3 AND finalized=0",
+                params![&id.0[..], &prior.plan.0[..], &plan.0[..]],
+            )
+            .map_err(sql_error)?;
+        if updated != 1 {
+            return invalid("quarantine release intent changed under the maintenance lease");
+        }
+    }
+    Ok(PackQuarantineRelease {
+        plan: plan.to_string(),
+        pack: id.to_string(),
+        quarantine_plan: prior.plan.to_string(),
+        archived_bytes: prior.pack.bytes,
+        preserved_blobs: prior.pack.count,
+        archive_present: archived && !applying,
+        released: applying || state == Some(true),
+    })
+}
+
 #[cfg(test)]
 fn cut(phase: &str) {
     if std::env::var("RAVEL_TEST_PACK_QUARANTINE_CUT").as_deref() == Ok(phase) {
@@ -472,6 +639,187 @@ mod tests {
     }
 
     #[test]
+    fn release_archive_preserves_unreferenced_payloads_and_resumes_every_cut() {
+        for (phase, still_present) in [
+            ("release-intent", true),
+            ("release-unlinked", false),
+            ("release-durable", false),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let bank = temp.path().join("bank");
+            let work = temp.path().join("member");
+            fs::create_dir(&work).unwrap();
+            let pool = SharedPool::initialize_guarded(&bank).unwrap();
+            let pool_id = pool.id();
+            let repo = Repository::initialize_shared(&work, &pool).unwrap();
+            let kept = vec![b'a'; 16 << 10];
+            let orphan = vec![b'b'; 16 << 10];
+            fs::write(work.join("file"), &kept).unwrap();
+            repo.stage_files(vec!["file".parse().unwrap()]).unwrap();
+            let branch = "main".parse().unwrap();
+            let commit = repo
+                .commit_staged(
+                    &branch,
+                    Identity {
+                        name: b"Fixture".to_vec(),
+                        email: b"fixture@example.test".to_vec(),
+                        seconds: 1,
+                        offset_minutes: 0,
+                    },
+                    b"retained root".to_vec(),
+                )
+                .unwrap();
+            let unretained = repo
+                .pool()
+                .put_blob(orphan.as_slice(), orphan.len() as u64)
+                .unwrap();
+            let rooted = blob_id(&kept);
+            let old_file = temp.path().join("old.pack");
+            BlobPack::write_encoded(
+                repo.pool(),
+                vec![rooted, unretained],
+                &old_file,
+                PackEncoding::Raw,
+            )
+            .unwrap();
+            let old: ObjectId = repo
+                .pool()
+                .attach_blob_pack(&old_file)
+                .unwrap()
+                .pack
+                .parse()
+                .unwrap();
+            let other = vec![b'c'; 16 << 10];
+            let other_id = repo
+                .pool()
+                .put_blob(other.as_slice(), other.len() as u64)
+                .unwrap();
+            let other_file = temp.path().join("independent.pack");
+            BlobPack::write_encoded(
+                repo.pool(),
+                vec![rooted, other_id],
+                &other_file,
+                PackEncoding::Compact,
+            )
+            .unwrap();
+            let other: ObjectId = repo
+                .pool()
+                .attach_blob_pack(&other_file)
+                .unwrap()
+                .pack
+                .parse()
+                .unwrap();
+            let live: ObjectId = repo
+                .pool()
+                .repack_blobs(&[old, other], PackEncoding::Compact)
+                .unwrap()
+                .target
+                .unwrap()
+                .parse()
+                .unwrap();
+            assert_ne!(old, live);
+            let roots: ObjectId = pool
+                .audit_frozen_roots(true)
+                .unwrap()
+                .frozen_root_capture
+                .unwrap()
+                .root_set
+                .parse()
+                .unwrap();
+            drop(repo);
+            drop(pool);
+            assert!(
+                SharedPool::release_guarded_quarantine(&bank, pool_id, roots, old, None).is_err()
+            );
+            let quarantined =
+                SharedPool::quarantine_guarded_pack(&bank, pool_id, roots, old, None).unwrap();
+            SharedPool::quarantine_guarded_pack(
+                &bank,
+                pool_id,
+                roots,
+                old,
+                Some(quarantined.plan.parse().unwrap()),
+            )
+            .unwrap();
+            let archive = bank.join(quarantined.archived_name);
+            assert!(archive.is_file());
+            let live_name = bank.join("packs").join(format!("{live}.pack"));
+            let omitted = temp.path().join("absent.pack");
+            fs::rename(&live_name, &omitted).unwrap();
+            assert!(
+                SharedPool::release_guarded_quarantine(&bank, pool_id, roots, old, None).is_err()
+            );
+            assert!(archive.is_file());
+            fs::rename(&omitted, &live_name).unwrap();
+            let plan =
+                SharedPool::release_guarded_quarantine(&bank, pool_id, roots, old, None).unwrap();
+            assert!(plan.archive_present && !plan.released);
+            assert_eq!(plan.preserved_blobs, 2);
+            assert!(
+                SharedPool::release_guarded_quarantine(&bank, pool_id, roots, old, Some(live))
+                    .is_err()
+            );
+
+            let pinned = format!("{pool_id},{roots},{old},{}", plan.plan);
+            let child = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "pack_catalog::quarantine::tests::quarantine_cut_child",
+                ])
+                .env("RAVEL_TEST_PACK_QUARANTINE_CUT", phase)
+                .env("RAVEL_TEST_PACK_QUARANTINE_POOL", &bank)
+                .env("RAVEL_TEST_PACK_QUARANTINE_PINS", pinned)
+                .output()
+                .unwrap();
+            assert_eq!(child.status.code(), Some(99), "{phase}: {child:?}");
+            assert_eq!(archive.exists(), still_present);
+            let repo = Repository::open(&work).unwrap();
+            assert_eq!(repo.read_branch(&branch).unwrap(), Some(commit));
+            repo.verify_commit_closure(commit).unwrap();
+            drop(repo);
+            let receipt = SharedPool::release_guarded_quarantine(
+                &bank,
+                pool_id,
+                roots,
+                old,
+                Some(plan.plan.parse().unwrap()),
+            )
+            .unwrap();
+            assert!(receipt.released && !receipt.archive_present && !archive.exists());
+            assert!(
+                SharedPool::release_guarded_quarantine(&bank, pool_id, roots, old, None)
+                    .unwrap()
+                    .released
+            );
+            let repo = Repository::open(&work).unwrap();
+            repo.verify_commit_closure(commit).unwrap();
+            let packed = BlobPack::open(&live_name).unwrap();
+            assert_eq!(packed.len(), 3);
+            let mut output = Vec::new();
+            BlobPack::open(&live_name)
+                .unwrap()
+                .copy_blob(unretained, &mut output)
+                .unwrap();
+            assert_eq!(output, orphan);
+            drop(repo);
+            // A later file occupying the managed shelf name is not covered
+            // by the already-finalized intent.
+            fs::copy(&old_file, &archive).unwrap();
+            assert!(
+                SharedPool::release_guarded_quarantine(
+                    &bank,
+                    pool_id,
+                    roots,
+                    old,
+                    Some(plan.plan.parse().unwrap()),
+                )
+                .is_err()
+            );
+            assert!(archive.is_file());
+        }
+    }
+
+    #[test]
     fn quarantine_cut_child() {
         let Some(bank) = std::env::var_os("RAVEL_TEST_PACK_QUARANTINE_POOL") else {
             return;
@@ -482,8 +830,20 @@ mod tests {
         let roots = fields.next().unwrap().parse().unwrap();
         let pack = fields.next().unwrap().parse().unwrap();
         let plan = fields.next().unwrap().parse().unwrap();
-        SharedPool::quarantine_guarded_pack(Path::new(&bank), pool_id, roots, pack, Some(plan))
+        let phase = std::env::var("RAVEL_TEST_PACK_QUARANTINE_CUT").unwrap();
+        if phase.starts_with("release-") {
+            SharedPool::release_guarded_quarantine(
+                Path::new(&bank),
+                pool_id,
+                roots,
+                pack,
+                Some(plan),
+            )
             .unwrap();
+        } else {
+            SharedPool::quarantine_guarded_pack(Path::new(&bank), pool_id, roots, pack, Some(plan))
+                .unwrap();
+        }
         panic!("test process did not reach the expected quarantine boundary");
     }
 }

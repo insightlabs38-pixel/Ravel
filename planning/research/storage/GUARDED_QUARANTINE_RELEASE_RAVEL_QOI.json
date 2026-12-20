@@ -1,0 +1,58 @@
+{
+  "git_sources": {
+    "engine_old": "85a3066977ec224b52875b67d8b657814a92214fb35cd9ba56fb38e2a2f0ffe3",
+    "engine_new": "9783725750e4cd01ec65b090b9398d1b580dcafb152cf6fec1b7183ba699beb3",
+    "qoi": "ffb2d2cb74a1de60819b21b939f7209aa53e91c1"
+  },
+  "native_pins": [
+    "e7ccf0178476ce862f3662d7a3495732ccf21adf6ef4120a1fb14851f0961a23",
+    "719753bf365f3136a6c5444477aef62beab257da28f701139fa5c4370fd1634e",
+    "cbca2908ead9f16836e008a25e1093ccce490d10b3f0342d9d0ae23b1a5f62e3"
+  ],
+  "loose_namespace_allocated_bytes": {
+    "before": 6811648,
+    "after": 884736
+  },
+  "compaction": {
+    "already_packed": 0,
+    "applied": true,
+    "pack": "7b896c699b6f238201aca459f0982d8ff1981e400d96f7aa1c917391eb53d4bf",
+    "pool": "26435c82-4b7b-4a9d-beee-85516f204b8c",
+    "redundant_loose_bytes": 3099898,
+    "redundant_loose_files": 113,
+    "removed_loose_files": 113,
+    "root_set": "3b7128defd47f3aa064d4db59618ad0232a14d49f924dfe3b59c4f31c9a68246",
+    "selected": 113
+  },
+  "quarantine": {
+    "applied": true,
+    "archived_name": "pack-quarantine/7b896c699b6f238201aca459f0982d8ff1981e400d96f7aa1c917391eb53d4bf.pack",
+    "moved_legacy_locators": 113,
+    "pack": "7b896c699b6f238201aca459f0982d8ff1981e400d96f7aa1c917391eb53d4bf",
+    "pack_file_bytes": 836745,
+    "plan": "10c7fc290bf1c400cd0784867b5e62b5bc9e98d034be3ee53df5d93fcfea1e26",
+    "registered_before": true
+  },
+  "archived_pack_compatibly_reattached": false,
+  "same_roots": true,
+  "two_readers_verified": true,
+  "old_and_new_trees_exact": true,
+  "retained_unique_staged_data": true,
+  "verified_offline_snapshot": "543866c707db00f865a212f6333062033e4dfc6458176b6a308d20e459ee020b",
+  "quarantine_release": {
+    "archive_present": false,
+    "archived_bytes": 836745,
+    "pack": "7b896c699b6f238201aca459f0982d8ff1981e400d96f7aa1c917391eb53d4bf",
+    "plan": "6c5ce8ff667cf0f8ff536c8d704f574c880709908ab62313e63a46f1ebd4275e",
+    "preserved_blobs": 113,
+    "quarantine_plan": "10c7fc290bf1c400cd0784867b5e62b5bc9e98d034be3ee53df5d93fcfea1e26",
+    "released": true
+  },
+  "removed_last_archive_name_allocated_bytes": 839680,
+  "old_reader": "c117053",
+  "native_process_cuts": [
+    "release-intent",
+    "release-unlinked",
+    "release-durable"
+  ]
+}

@@ -492,3 +492,28 @@ pack; the grouped target deep-verified 15,199 objects and the exact
 refused the new marker. This compares two installed pools, not backup
 size or a general performance claim.
 [Exact paired receipt](../../research/storage/GUARDED_GROUPED_RIPGREP_QOI.json).
+
+### Release the archived copy of a completed quarantine
+
+`pool release-quarantine BANK --expect-pool ID --expect-root-set ROOTS
+--pack PACK` previews one archive outside the live pack namespace. Repeat
+with the returned `--expect-plan` to release that exact archive. The same
+exclusive guarded lease is required. Ravel deeply verifies the enrolled
+roots and both live catalog routes for each archived Blob, including
+Blobs no enrolled root references. It refuses if any alternative is
+missing or if the old live name still exists.
+
+A durable intent precedes the archive unlink. A retry finishes an
+interrupted unlink or directory barrier without dropping any additional
+file. An archive restored later under the same name is not authorized
+by an already completed release. This retires a redundant physical
+copy, not a logical Blob, live route, or arbitrary file. Tests exercise
+process interruption, not lost power or concurrent raw filesystem edits.
+
+On a paired Ravel/QOI Project, the last archive name used 839,680
+allocated bytes and contained 113 Blobs. Both the current and prior
+readers still verified both members and exact source trees, and the
+Project Snapshot recovered with its original members and pool offline.
+[Exact holdout](../../research/storage/GUARDED_QUARANTINE_RELEASE_RAVEL_QOI.json).
+Reproduce with `RAVEL_TEST_QUARANTINE=1 RAVEL_TEST_RELEASE_QUARANTINE=1`
+and `scripts/guarded-loose-compaction-holdout.sh`.

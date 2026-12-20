@@ -63,6 +63,20 @@ pub(super) enum PoolCommand {
         #[arg(long)]
         expect_plan: Option<ravel::object::ObjectId>,
     },
+    /// Preview or release a guarded quarantine only after proving all archived data survives (Unix).
+    #[cfg(unix)]
+    ReleaseQuarantine {
+        path: PathBuf,
+        #[arg(long)]
+        expect_pool: uuid::Uuid,
+        #[arg(long)]
+        expect_root_set: ravel::object::ObjectId,
+        #[arg(long)]
+        pack: ravel::object::ObjectId,
+        /// Release only this exact archived copy; omit to preview.
+        #[arg(long)]
+        expect_plan: Option<ravel::object::ObjectId>,
+    },
     /// List repository enrollments without changing any objects or refs.
     Status { path: PathBuf },
     /// Rebind the selected repository to its same relocated shared pool; never removes storage.
@@ -194,6 +208,46 @@ pub(super) fn run(cli: &crate::Cli, command: &PoolCommand) -> io::Result<()> {
                     receipt.pack, receipt.moved_legacy_locators
                 )
             }
+        };
+    }
+
+    #[cfg(unix)]
+    if let PoolCommand::ReleaseQuarantine {
+        path,
+        expect_pool,
+        expect_root_set,
+        pack,
+        expect_plan,
+    } = command
+    {
+        let receipt = SharedPool::release_guarded_quarantine(
+            path,
+            *expect_pool,
+            *expect_root_set,
+            *pack,
+            *expect_plan,
+        )?;
+        let mut out = io::stdout().lock();
+        return if cli.json {
+            writeln!(
+                out,
+                "{}",
+                json!({"schema":1,"pack_quarantine_release":receipt})
+            )
+        } else {
+            writeln!(out, "Exact release plan: {}", receipt.plan)?;
+            writeln!(
+                out,
+                "Archive {}: {} stored bytes, {} Blobs preserved. Release {}.",
+                receipt.pack,
+                receipt.archived_bytes,
+                receipt.preserved_blobs,
+                if receipt.released {
+                    "complete"
+                } else {
+                    "not applied"
+                }
+            )
         };
     }
 
@@ -618,7 +672,9 @@ pub(super) fn run(cli: &crate::Cli, command: &PoolCommand) -> io::Result<()> {
         }
         PoolCommand::Status { path } => SharedPool::open(path)?,
         #[cfg(unix)]
-        PoolCommand::CompactLoose { .. } | PoolCommand::QuarantinePack { .. } => unreachable!(),
+        PoolCommand::CompactLoose { .. }
+        | PoolCommand::QuarantinePack { .. }
+        | PoolCommand::ReleaseQuarantine { .. } => unreachable!(),
         PoolCommand::Audit { .. }
         | PoolCommand::Rebind { .. }
         | PoolCommand::Checkpoint { .. }

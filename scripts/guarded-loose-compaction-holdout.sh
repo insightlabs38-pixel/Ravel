@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Disposable guarded pool with real Ravel and QOI source histories.
 # RAVEL_TEST_QUARANTINE=1 also checks safe quarantine of a superseded pack.
+# RAVEL_TEST_RELEASE_QUARANTINE=1 additionally tests reclaiming the archive name.
 set -euo pipefail
 if [[ "$#" != 8 ]]; then
     echo 'Usage: guarded-loose-compaction-holdout.sh NEW_RAVEL OLD_RAVEL SCRATCH RAVEL_GIT OLD_PIN NEW_PIN QOI_GIT QOI_PIN' >&2
@@ -60,6 +61,12 @@ compact() {
     test "$(jq -er .loose_compaction.removed_loose_files "$out")" -eq "$#"
 }
 printf '%s\n' null >"$root/quarantine.json"
+printf '%s\n' null >"$root/release.json"
+if [[ "${RAVEL_TEST_RELEASE_QUARANTINE:-0}" == 1 && "${RAVEL_TEST_QUARANTINE:-0}" != 1 ]]; then
+    printf '%s\n' 'Release proof also requires RAVEL_TEST_QUARANTINE=1.' >&2
+    exit 2
+fi
+archive_blocks=0
 if [[ "${RAVEL_TEST_QUARANTINE:-0}" == 1 ]]; then
     split=$(("${#ids[@]}" / 2))
     pack=$(attach "$root/donor.pack" "${ids[@]:0:split}")
@@ -76,6 +83,18 @@ if [[ "${RAVEL_TEST_QUARANTINE:-0}" == 1 ]]; then
     cmp "$root/donor.pack" "$root/bank/pack-quarantine/$pack.pack"
     run . pool quarantine-pack "$root/bank" --expect-pool "$pool" --expect-root-set "$roots" --pack "$pack" --expect-plan "$plan" >"$root/retry.json"
     test "$(jq -er '.pack_quarantine.registered_before | not' "$root/retry.json")" = true
+    if [[ "${RAVEL_TEST_RELEASE_QUARANTINE:-0}" == 1 ]]; then
+        archive="$root/bank/pack-quarantine/$pack.pack"
+        # Measure the last physical name, not a duplicate hard link.
+        test "$(stat -c %h "$archive")" -eq 1
+        archive_blocks=$(($(stat -c %b "$archive") * 512))
+        release=$(run . pool release-quarantine "$root/bank" --expect-pool "$pool" --expect-root-set "$roots" --pack "$pack" | jq -er .pack_quarantine_release.plan)
+        test -f "$archive"
+        run . pool release-quarantine "$root/bank" --expect-pool "$pool" --expect-root-set "$roots" --pack "$pack" --expect-plan "$release" >"$root/release.json"
+        test "$(jq -er .pack_quarantine_release.released "$root/release.json")" = true
+        test ! -e "$archive"
+        test -f "$root/bank/packs/$replaced.pack"
+    fi
 else
     pack=$(attach "$root/donor.pack" "${ids[@]}")
     compact "$pack" "$root/apply" "${ids[@]}"
@@ -100,7 +119,7 @@ test "$(run . pool audit "$root/bank" --deep --freeze-roots | jq -er .audit.froz
 run project project doctor --deep "$snapshot" >/dev/null
 run project project bundle "$snapshot" --into "$root/recovery.rav" >/dev/null
 reattached=false
-if [[ "${RAVEL_TEST_QUARANTINE:-0}" == 1 ]]; then
+if [[ "${RAVEL_TEST_QUARANTINE:-0}" == 1 && "${RAVEL_TEST_RELEASE_QUARANTINE:-0}" != 1 ]]; then
     restored=$("$previous" --json --at "$root/engine" pack attach "$root/bank/pack-quarantine/$pack.pack")
     test "$(jq -er .attachment.pack <<<"$restored")" = "$pack"
     test "$(jq -er .attachment.new_pack <<<"$restored")" = true
@@ -115,10 +134,14 @@ mv "$root/bank" "$root/bank-offline"
 run offline project verify-bundle "$root/recovery.rav" --scratch "$root/offline" >/dev/null
 jq -ecn --arg older "$older" --arg newer "$newer" --arg qoi "$qoi_pin" \
   --arg early "$early" --arg late "$late" --arg companion "$video" --arg snapshot "$snapshot" \
-  --argjson before "$alloc_before" --argjson after "$alloc_after" --argjson reattached "$reattached" --slurpfile apply "$root/apply" --slurpfile quarantine "$root/quarantine.json" '
+  --argjson before "$alloc_before" --argjson after "$alloc_after" --argjson reattached "$reattached" --slurpfile apply "$root/apply" --slurpfile quarantine "$root/quarantine.json" --slurpfile release "$root/release.json" \
+  --argjson archive_blocks "$archive_blocks" '
   {git_sources:{engine_old:$older,engine_new:$newer,qoi:$qoi}, native_pins:[$early,$late,$companion],
    loose_namespace_allocated_bytes:{before:$before,after:$after},
    compaction:$apply[0].loose_compaction,
    quarantine:$quarantine[0].pack_quarantine, archived_pack_compatibly_reattached:$reattached, same_roots:true, two_readers_verified:true,
    old_and_new_trees_exact:true, retained_unique_staged_data:true,
-   verified_offline_snapshot:$snapshot}'
+   verified_offline_snapshot:$snapshot}
+   + (if $release[0] == null then {} else
+      {quarantine_release:$release[0].pack_quarantine_release,
+       removed_last_archive_name_allocated_bytes:$archive_blocks} end)'
