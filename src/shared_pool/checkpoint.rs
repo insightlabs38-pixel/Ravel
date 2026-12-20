@@ -435,7 +435,9 @@ impl SharedPool {
                         &objects,
                         &mut written,
                         Some(payload_bytes),
-                        group_metadata,
+                        ImageMetadataLayout::Automatic {
+                            multiple: group_metadata,
+                        },
                         false,
                     )?
                     .0
@@ -742,9 +744,18 @@ impl SharedPool {
                         &objects,
                         &mut written,
                         Some(manifest.payload_bytes),
-                        group_metadata,
+                        if guarded {
+                            ImageMetadataLayout::Loose
+                        } else {
+                            ImageMetadataLayout::Automatic {
+                                multiple: group_metadata,
+                            }
+                        },
                         reuse_image_blob_pack,
                     )?;
+                    if guarded && grouped.is_some() {
+                        return Err(invalid("guarded recovery cannot publish grouped metadata"));
+                    }
                     let layout = match grouped {
                         Some(MetadataGroupLayout::Multiple(groups)) => {
                             SharedStorage::CompactGroups(groups)
@@ -812,18 +823,28 @@ fn copy_checkpoint_records(
     bundle::copy_private_pool_records_with_budget(source, target, records, bytes, Some(expected))
 }
 
+enum ImageMetadataLayout {
+    Loose,
+    Automatic { multiple: bool },
+}
+
 fn pack_image(
     source: &LoosePool,
     target: &LoosePool,
     records: &Inventory,
     bytes: &mut u64,
     budget: Option<u64>,
-    group_metadata: bool,
+    metadata: ImageMetadataLayout,
     reuse_image_blob_pack: bool,
 ) -> io::Result<(Option<MetadataGroupLayout>, bool)> {
-    let grouped = target.group_fresh_clone_metadata(source, records, group_metadata, |n| {
-        charge_checkpoint(bytes, n, budget)
-    })?;
+    let grouped = match metadata {
+        ImageMetadataLayout::Loose => None,
+        ImageMetadataLayout::Automatic { multiple } => {
+            target.group_fresh_clone_metadata(source, records, multiple, |n| {
+                charge_checkpoint(bytes, n, budget)
+            })?
+        }
+    };
     if grouped.is_none() {
         target.populate_provisional(|population| {
             bundle::copy_local_records(

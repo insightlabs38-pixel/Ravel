@@ -24,7 +24,18 @@ deny_budget() {
     fi
     grep -q 'decoded byte budget' "$root/refused.stderr"
 }
-pool_id=$(r . pool init "$root/pool" |j .pool.id)
+init_flags=()
+checkpoint_flags=()
+recover_flags=(--packed-live)
+if [[ "${RAVEL_WIDE_POOL_GUARDED:-0}" == 1 ]]; then
+    init_flags=(--guarded)
+    recover_flags=(--guarded-live --pack-blobs)
+    test "${RAVEL_WIDE_POOL_COMPARE_PACK_REUSE:-0}" = 0
+fi
+pool_id=$(r . pool init "$root/pool" "${init_flags[@]}" |j .pool.id)
+if (( ${#init_flags[@]} )); then
+    checkpoint_flags=(--expect-pool "$pool_id")
+fi
 for label in app lib; do
     if [[ "$label" == app ]]; then source="$a"; pin="$pin_a"; else source="$b"; pin="$pin_b"; fi
     r . git import "$source" --from-commit "$pin" --preserve-signed --preserve-encoding         --preserve-gitlinks --compact-blobs --group-metadata --into "$root/import-$label" >/dev/null
@@ -56,23 +67,28 @@ r app add retained-wide.bin >/dev/null
 r app commit -m 'Large retained component input' --author-name Fixture     --author-email fixture@example.test >/dev/null
 app_head=$(r app show @ |j .id)
 rm -- "$wide"
-r . pool audit "$root/pool" --deep --freeze-roots >"$root/audit.json"
-roots=$(j .audit.frozen_root_capture.root_set <"$root/audit.json")
+if (( ${#init_flags[@]} )); then
+    r . pool maintenance-plan "$root/pool" --expect-pool "$pool_id" >"$root/audit.json"
+    roots=$(j .maintenance_inventory.frozen_root_capture.root_set <"$root/audit.json")
+else
+    r . pool audit "$root/pool" --deep --freeze-roots >"$root/audit.json"
+    roots=$(j .audit.frozen_root_capture.root_set <"$root/audit.json")
+fi
 if (( size > 2 << 30 )); then
-    deny_budget r . pool checkpoint "$root/pool" --expect-root-set "$roots"         --into "$root/default-refused" --packed
+    deny_budget r . pool checkpoint "$root/pool" "${checkpoint_flags[@]}" --expect-root-set "$roots"         --into "$root/default-refused" --packed
     test ! -e "$root/default-refused"
 fi
-deny_budget r . pool checkpoint "$root/pool" --expect-root-set "$roots"     --into "$root/refused" --packed --byte-budget 1
+deny_budget r . pool checkpoint "$root/pool" "${checkpoint_flags[@]}" --expect-root-set "$roots"     --into "$root/refused" --packed --byte-budget 1
 test ! -e "$root/refused"
-r . pool checkpoint "$root/pool" --expect-root-set "$roots" --packed     --into "$root/checkpoint" --byte-budget "$budget" >"$root/create.json"
+r . pool checkpoint "$root/pool" "${checkpoint_flags[@]}" --expect-root-set "$roots" --packed     --into "$root/checkpoint" --byte-budget "$budget" >"$root/create.json"
 receipt=$(j .checkpoint.checkpoint <"$root/create.json")
 deny_budget r . pool verify-checkpoint "$root/checkpoint" --byte-budget 1
 r . pool verify-checkpoint "$root/checkpoint" --byte-budget "$budget" >"$root/verify.json"
 cmp "$root/create.json" "$root/verify.json"
-r . pool check-recovery "$root/pool" "$root/checkpoint" --expect-checkpoint "$receipt"     --byte-budget "$budget" >"$root/compatible.json"
+r . pool check-recovery "$root/pool" "$root/checkpoint" "${checkpoint_flags[@]}" --expect-checkpoint "$receipt"     --byte-budget "$budget" >"$root/compatible.json"
 test "$(j .recovery_check.exact_root_set <"$root/compatible.json")" = true
 mv -- "$root/pool" "$root/original-offline"
-deny_budget r . pool recover-checkpoint "$root/checkpoint" --into "$root/refused-recovery"     --expect-checkpoint "$receipt" --packed-live --byte-budget 1
+deny_budget r . pool recover-checkpoint "$root/checkpoint" --into "$root/refused-recovery"     --expect-checkpoint "$receipt" "${recover_flags[@]}" --byte-budget 1
 test ! -e "$root/refused-recovery"
 if [[ "${RAVEL_WIDE_POOL_COMPARE_PACK_REUSE:-0}" == 1 ]]; then
     row=0
@@ -108,7 +124,19 @@ PY_TIME
         --expect-checkpoint "$receipt" --packed-live --reuse-image-blob-pack --byte-budget "$budget" >"$root/recovered.json"
     cat "$root/replays.txt" >&2
 else
-r . pool recover-checkpoint "$root/checkpoint" --into "$root/recovered"     --expect-checkpoint "$receipt" --packed-live --byte-budget "$budget" >"$root/recovered.json"
+    r . pool recover-checkpoint "$root/checkpoint" --into "$root/recovered" \
+        --expect-checkpoint "$receipt" "${recover_flags[@]}" --byte-budget "$budget" >"$root/recovered.json"
+fi
+if (( ${#init_flags[@]} )); then
+    jq -e '.checkpoint.installed_pool_format == 4 and
+           .checkpoint.reused_image_blob_pack == true' "$root/recovered.json" >/dev/null
+    # Check actual recovered storage: the receipt's grouped count describes
+    # the source image, not the newly installed loose metadata.
+    if compgen -G "$root/recovered/objects/metadata-*.pack" >/dev/null; then
+        printf '%s\n' 'Guarded recovery unexpectedly installed grouped metadata' >&2
+        exit 1
+    fi
+    r . pool maintenance-check "$root/recovered" --expect "$pool_id" >/dev/null
 fi
 for label in app lib; do
     r "$label" pool rebind "$root/recovered" --expect "$pool_id" >"$root/$label.rebind"

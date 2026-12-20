@@ -1,0 +1,39 @@
+{
+  "source_git_pins": [
+    "3e85c6c148fdce38a99ceeb9d2780dc7b03b4a4f",
+    "ffb2d2cb74a1de60819b21b939f7209aa53e91c1"
+  ],
+  "root_set": "d2aff29a99a5900d6532740659e46fe35e91d37c5277a6b735df4f7028974658",
+  "selected_bytes": 100663296,
+  "image": {
+    "checkpoint": "b3d186914a1219f09c6a6588d262b845d202ad5dc365a27a1c9eafa9b9005bf1",
+    "grouped_metadata_records": 9713,
+    "objects": 15199,
+    "packed": true,
+    "payload_bytes": 233609864,
+    "pool": "ae79a45a-bf7d-4917-a2cf-244558f90f8d",
+    "repositories": 2,
+    "root_set": "d2aff29a99a5900d6532740659e46fe35e91d37c5277a6b735df4f7028974658",
+    "roots": 3
+  },
+  "installed": {
+    "checkpoint": "b3d186914a1219f09c6a6588d262b845d202ad5dc365a27a1c9eafa9b9005bf1",
+    "grouped_metadata_records": 9713,
+    "installed_pool_format": 4,
+    "objects": 15199,
+    "packed": true,
+    "payload_bytes": 233609864,
+    "pool": "ae79a45a-bf7d-4917-a2cf-244558f90f8d",
+    "repositories": 2,
+    "reused_image_blob_pack": true,
+    "root_set": "d2aff29a99a5900d6532740659e46fe35e91d37c5277a6b735df4f7028974658",
+    "roots": 3
+  },
+  "independent_deep_checks": true,
+  "exact_materialized_payload": true,
+  "dependents_explicitly_rebound": true,
+  "under_budget_left_no_publication": true,
+  "original_pool_offline": true,
+  "installed_metadata_layout": "loose",
+  "verified_guarded_lease": true
+}

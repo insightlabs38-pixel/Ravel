@@ -463,3 +463,14 @@ kept exact tips and the staged Blob, including reads by the older
 compatible executable. A second move of the packed pool also kept the
 selected owner's exact root and staged bytes.
 [Paired recovery receipt](../../research/storage/GUARDED_PACKED_RECOVERY_REAL.json).
+
+Forcing the guarded Blob-pack profile also works above the automatic
+metadata-grouping threshold. A Ripgrep + QOI checkpoint preserved
+15,199 objects (233,609,864 decoded bytes), including a 96 MiB Blob.
+The archive used grouped metadata; the guarded recovery retained the
+exact Blob pack but installed loose metadata and a valid format-4
+maintenance lease. An earlier large test detected that automatically
+grouping the restored metadata could select the unguarded compact
+format. A dedicated threshold regression now checks the requested
+reader fence as well as exact content.
+[Real-histories receipt](../../research/storage/GUARDED_PACKED_RIPGREP_QOI.json).

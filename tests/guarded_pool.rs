@@ -558,3 +558,82 @@ fn guarded_maintenance_captures_many_independent_member_roots_without_writer_res
     );
     assert_eq!(repo.verify(true).unwrap().staged, 1);
 }
+
+#[test]
+fn guarded_packed_recovery_keeps_its_fence_above_the_automatic_metadata_group_threshold() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let bank = root.join("bank");
+    let work = root.join("member");
+    fs::create_dir(&work).unwrap();
+    let pool = SharedPool::initialize_guarded(&bank).unwrap();
+    let id = pool.id();
+    let repo = Repository::initialize_shared(&work, &pool).unwrap();
+    let mut paths = Vec::new();
+    for n in 0..520 {
+        let dirname = format!("directory-{n:03}");
+        let filename = format!("leaf-{n:03}");
+        fs::create_dir(work.join(&dirname)).unwrap();
+        fs::write(work.join(&dirname).join(&filename), b"exact shared Blob").unwrap();
+        paths.push(format!("{dirname}/{filename}").parse().unwrap());
+    }
+    repo.stage_files(paths).unwrap();
+    let branch = "main".parse().unwrap();
+    let tip = repo
+        .commit_staged(
+            &branch,
+            Identity {
+                name: b"Fixture".to_vec(),
+                email: b"fixture@example.test".to_vec(),
+                seconds: 1,
+                offset_minutes: 0,
+            },
+            b"large unique metadata forest".to_vec(),
+        )
+        .unwrap();
+    drop(repo);
+    drop(pool);
+    let roots = SharedPool::inspect_guarded(&bank, id, None, 0)
+        .unwrap()
+        .frozen_root_capture
+        .unwrap()
+        .root_set
+        .parse()
+        .unwrap();
+    let image = root.join("image");
+    let checked = SharedPool::checkpoint_guarded_source(
+        &bank,
+        id,
+        &image,
+        roots,
+        ravel::shared_pool::PoolCheckpointOptions {
+            packed: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(checked.grouped_metadata_records >= 512);
+    let expected = checked.checkpoint.parse().unwrap();
+    fs::rename(&bank, root.join("source-offline")).unwrap();
+    let recovered = root.join("recovered");
+    let installed =
+        SharedPool::recover_retained_checkpoint_guarded_packed(&image, &recovered, expected, None)
+            .unwrap();
+    assert_eq!(installed.installed_pool_format, Some(4));
+    assert!(installed.reused_image_blob_pack);
+    assert!(!recovered.join("objects/metadata-v1.pack").exists());
+    SharedPool::check_maintenance_idle(&recovered, id).unwrap();
+    Repository::rebind_shared_pool(&work, &recovered, id).unwrap();
+    let repo = Repository::open(&work).unwrap();
+    assert_eq!(repo.read_branch(&branch).unwrap(), Some(tip));
+    repo.verify(true).unwrap();
+    drop(repo);
+    assert_eq!(
+        SharedPool::audit_guarded(&recovered, id, roots, 0)
+            .unwrap()
+            .packed
+            .unwrap()
+            .distinct_retained_objects_observed,
+        checked.objects
+    );
+}

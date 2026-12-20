@@ -8,6 +8,15 @@ The owner controls the video merge, public releases and submission.
 H12 and H33 supplement v2.2. Work from evidence, not prompt labels.
 
 ## Qualified checkpoints
+- **Integrated Linux** `ed7f01f`: 766 passed, no failures, 94 dedicated
+  ignores. Protected Project, coherent rollout, exact thin restore,
+  offline historical preview and 1 MiB CLI passed. GNU Windows exact
+  all-target cross-check passed; not native runtime qualification.
+- **Guarded offline recovery** rebinds all 128 owners without losing
+  staged data. Retaining Blob packs used 25% less allocated space on
+  the paired fixture. A separate 15,199-object Ripgrep + QOI test
+  preserved a 96 MiB file and proved the guard across the metadata
+  grouping threshold. [Real-histories receipt](research/storage/GUARDED_PACKED_RIPGREP_QOI.json).
 - **Integrated Linux** `88c5a06`: 759 passed, no failures, 94 dedicated
   ignores; 1 MiB CLI, protected Project, coherent rollout, thin restore
   and offline historical preview. GNU Windows all-feature/all-target
