@@ -1,10 +1,10 @@
-//! Restore a reviewed set of Git roots without discovering current source refs.
+//! Capture named Git refs and restore pinned roots without following mutable names.
 use super::*;
 use serde::Deserialize;
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
-struct RefSet {
+pub struct RefSet {
     schema: u8,
     algorithm: String,
     head: String,
@@ -13,7 +13,7 @@ struct RefSet {
     tags: Vec<NamedPin>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct NamedPin {
     name: String,
@@ -23,6 +23,76 @@ struct NamedPin {
 // A complete set of normal-sized names plus SHA-256 IDs fits this envelope.
 // The object walk keeps its independent ordinary import budgets.
 const MAX_REF_SET_BYTES: u64 = 16 << 20;
+
+/// Read explicit branch/tag targets without loading their object bodies.
+pub fn capture_ref_set(
+    source: &Path,
+    head: &BranchName,
+    branches: &[BranchName],
+    tags: &[TagName],
+) -> io::Result<RefSet> {
+    let git = open_local_layout(source, shallow::Layout::Optional, true)?;
+    if reftable::uses_reftable(&git) {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "capture requires a Git files ref store; use an explicit manifest for reftable",
+        ));
+    }
+    let branch_names: BTreeSet<_> = branches.iter().map(BranchName::as_str).collect();
+    let tag_names: BTreeSet<_> = tags.iter().map(TagName::as_str).collect();
+    if branch_names.len() != branches.len() || tag_names.len() != tags.len() {
+        return Err(invalid("duplicate requested Git branch or tag"));
+    }
+    let mut branch_names = branch_names;
+    branch_names.insert(head.as_str());
+    if branch_names.len() + tag_names.len() > MAX_REFS {
+        return Err(invalid("Git ref-set exceeds the selected ref budget"));
+    }
+    let algorithm = GitAlgorithm::from_hash(git.object_hash())?;
+    let observe = || {
+        let lookup = |namespace: &str, names: &BTreeSet<&str>| {
+            let mut selected = BTreeMap::new();
+            for name in names {
+                let exact = format!("refs/{namespace}/{name}");
+                let reference = git
+                    .try_find_reference(exact.as_str())
+                    .map_err(git_err)?
+                    .ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::NotFound,
+                            format!("selected local Git ref {exact} is absent"),
+                        )
+                    })?;
+                insert_ref(&mut selected, name, &reference)?;
+            }
+            check_portable_names(&selected)?;
+            Ok::<_, io::Error>(
+                selected
+                    .into_iter()
+                    .map(|(name, id)| NamedPin {
+                        name,
+                        oid: id.to_string(),
+                    })
+                    .collect(),
+            )
+        };
+        Ok::<_, io::Error>(RefSet {
+            schema: 1,
+            algorithm: algorithm.name().to_owned(),
+            head: head.as_str().to_owned(),
+            branches: lookup("heads", &branch_names)?,
+            tags: lookup("tags", &tag_names)?,
+        })
+    };
+    let snapshot = observe()?;
+    if snapshot != observe()? {
+        return Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "selected Git refs changed during manifest capture",
+        ));
+    }
+    Ok(snapshot)
+}
 
 /// Import exactly the branches and tags named in an explicit local manifest.
 /// Neither HEAD nor any currently advertised source ref is consulted.

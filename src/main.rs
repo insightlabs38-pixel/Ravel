@@ -431,6 +431,16 @@ enum GitCommand {
         #[arg(long, requires = "local_partial")]
         missing_from: Vec<PathBuf>,
     },
+    /// Write a JSON manifest of explicitly selected local Git branch and tag object IDs.
+    CaptureRefSet {
+        source: PathBuf,
+        #[arg(long)]
+        head: ravel::refs::BranchName,
+        #[arg(long = "branch")]
+        branches: Vec<ravel::refs::BranchName>,
+        #[arg(long = "tag")]
+        tags: Vec<ravel::tags::TagName>,
+    },
     /// Show the exact independent Git submodule pins in a native revision.
     Gitlinks {
         #[arg(default_value = "@")]
@@ -1872,6 +1882,19 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
                     result.bindings.len()
                 )
             }
+        }
+        GitCommand::CaptureRefSet {
+            source,
+            head,
+            branches,
+            tags,
+        } => {
+            let manifest = git_exchange::capture_ref_set(source, head, branches, tags)?;
+            writeln!(
+                out,
+                "{}",
+                serde_json::to_string_pretty(&manifest).map_err(io::Error::other)?
+            )
         }
         GitCommand::Gitlinks { revision } => {
             let (commit, pins) = git_exchange::gitlink_pins(&repository_at(cli)?, revision)?;

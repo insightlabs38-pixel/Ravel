@@ -14,6 +14,7 @@ parser.add_argument("scratch", type=Path)
 parser.add_argument("--head", required=True)
 parser.add_argument("--branch", action="append", required=True)
 parser.add_argument("--tag", action="append", default=[])
+parser.add_argument("--ravel-capture", action="store_true")
 args = parser.parse_args()
 
 env = {**os.environ, "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull}
@@ -43,6 +44,17 @@ with tempfile.TemporaryDirectory(prefix="ravel-pinned-real-", dir=args.scratch) 
             refs[ref] = oid
             manifest[key].append({"name": name, "oid": oid})
     before = git(private, "rev-list", "--parents", *refs).splitlines()
+    if args.ravel_capture:
+        capture_args = [ravel, "git", "capture-ref-set", private, "--head", args.head]
+        for name in args.branch:
+            capture_args += ["--branch", name]
+        for name in args.tag:
+            capture_args += ["--tag", name]
+        captured = json.loads(run(*capture_args))
+        for namespace in ("branches", "tags"):
+            manifest[namespace].sort(key=lambda pin: pin["name"])
+        assert captured == manifest
+        manifest = captured
     path = root / "refs.json"
     path.write_text(json.dumps(manifest) + "\n")
     # Keep the disposable object database, but remove all advertised branch
@@ -68,5 +80,6 @@ with tempfile.TemporaryDirectory(prefix="ravel-pinned-real-", dir=args.scratch) 
     git(returned, "fsck", "--strict")
     print(json.dumps({"manifest": manifest, "commit_count": len(before),
                       "refs_exact": True, "ordered_parents_exact": True, "fsck_strict": True,
+                      "manifest_captured_by_ravel": args.ravel_capture,
                       "mapped_objects": result["mapped_objects"],
                       "verification": verification["verification"]}, sort_keys=True))

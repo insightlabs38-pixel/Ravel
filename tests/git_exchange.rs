@@ -3762,17 +3762,46 @@ fn pinned_ref_set_preserves_selected_divergent_branches_and_release_tag_after_re
         git(&from, &["switch", "topic"]);
         git(&from, &["commit", "--allow-empty", "-m", "topic"]);
         let topic = git(&from, &["rev-parse", "HEAD"]);
+        git(&from, &["pack-refs", "--all"]);
+        let capture = cli(
+            temp.path(),
+            &[
+                "git",
+                "capture-ref-set",
+                from.to_str().unwrap(),
+                "--head",
+                "main",
+                "--branch",
+                "topic",
+                "--tag",
+                "release",
+            ],
+        );
+        assert_eq!(
+            capture,
+            serde_json::json!({
+                "schema": 1, "algorithm": algorithm, "head": "main",
+                "branches": [{"name": "main", "oid": stable}, {"name": "topic", "oid": topic}],
+                "tags": [{"name": "release", "oid": tag}],
+            })
+        );
+        let missing = Command::new(env!("CARGO_BIN_EXE_ravel"))
+            .args(["git", "capture-ref-set"])
+            .arg(&from)
+            .args(["--head", "main", "--tag", "no-local-tag"])
+            .output()
+            .unwrap();
+        assert!(!missing.status.success());
+        assert!(missing.stdout.is_empty());
         git(&from, &["switch", "--detach", &ancestor]);
         git(&from, &["branch", "-f", "main", &ancestor]);
         git(&from, &["branch", "-D", "topic"]);
         git(&from, &["tag", "-d", "release"]);
         git(&from, &["repack", "-a", "-d"]);
-        let mut pins = serde_json::json!({
-            "schema": 1, "algorithm": algorithm, "head": "release/general",
-            "branches": [{"name": "release/general", "oid": stable},
-                         {"name": "review/topic", "oid": topic}],
-            "tags": [{"name": "release", "oid": tag}]
-        });
+        let mut pins = capture;
+        pins["head"] = "release/general".into();
+        pins["branches"][0]["name"] = "release/general".into();
+        pins["branches"][1]["name"] = "review/topic".into();
         let manifest = temp.path().join("refs.json");
         fs::write(&manifest, pins.to_string()).unwrap();
         let native = temp.path().join("native");

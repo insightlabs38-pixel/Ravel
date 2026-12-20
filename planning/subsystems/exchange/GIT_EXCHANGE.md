@@ -287,6 +287,14 @@ object store after its refs were removed. The source was offline for
 reverse export. Exact refs, ordered parents, deep native validation
 and strict Git fsck matched. Reproduce with `scripts/git-ref-set-holdout.py`.
 
+Capture approved current names with
+`ravel git capture-ref-set SOURCE --head main --branch review --tag v1 >pins.json`.
+It reads those names twice and writes the import manifest to stdout,
+without verifying or fetching object bodies. The selected local ref store
+can be loose or packed files. It does not lock a shared source or prove
+that all selected names were atomically moved together. Review the
+recorded IDs before trusting them; import verifies the full closure.
+
 Combine the manifest with `--local-partial` and repeated
 `--missing-from LOCAL_GIT` to restore approved roots from complementary
 offline stores. The source can have no local branches. Only the manifest
@@ -722,3 +730,9 @@ not equivalent size or timing baselines.
 [Exact receipt](../../research/exchange/GIT_QEMU_V210_EXACT.json).
 Reproduce with `bash scripts/git-scale-exact-roundtrip.sh RAVEL QEMU_GIT
 EXACT_TIP NEW_SCRATCH --compact-blobs --group-metadata`.
+
+In the [QOI capture check](../../research/exchange/GIT_CAPTURED_REF_SET_QOI.json),
+the Ravel manifest matched independent Git for all three selected
+branches. After removing the source refs, import and offline reverse
+export preserved all 383 Commits. Reproduce with the ref-set holdout's
+`--ravel-capture` option.
