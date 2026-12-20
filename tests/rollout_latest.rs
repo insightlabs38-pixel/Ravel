@@ -256,6 +256,57 @@ fn latest_rollout_selects_exact_full_run_not_newer_cache_and_reuses_unchanged_pl
             .unwrap()
             .paused
     );
+    let trace = reply(call(&["project", "rollout", "trace", "site", "--deep"]))["trace"].clone();
+    assert_eq!(trace["rollout"]["desired"], manual.id.to_string());
+    assert_eq!(trace["rollout"]["serving"], automatic.to_string());
+    assert_eq!(trace["follow"]["paused"], true);
+    assert_eq!(trace["observed_follow_tip"], third);
+    let rows = trace["generations"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["previous"], automatic.to_string());
+    assert_eq!(rows[0]["snapshot"], exact);
+    assert_eq!(rows[0]["run"], full["id"]);
+    assert_eq!(rows[1]["snapshot"], third);
+    assert_eq!(rows[1]["run"], third_run["id"]);
+    assert_eq!(rows[0]["pins"][0]["name"], "app");
+    assert_eq!(rows[0]["pins"][0]["commit"], rows[1]["pins"][0]["commit"]);
+    assert_eq!(
+        rows[0]["services"][0]["artifact"],
+        rows[1]["services"][0]["artifact"]
+    );
+    assert!(
+        rows.iter()
+            .all(|row| row["services"][0]["payload"] == "verified")
+    );
+    let historical = || {
+        reply(call(&[
+            "project",
+            "rollout",
+            "trace",
+            "site",
+            "--generation",
+            first_generation,
+        ]))["trace"]
+            .clone()
+    };
+    assert_eq!(historical()["generations"][0]["id"], first_generation);
+    assert_eq!(
+        historical()["generations"][0]["services"][0]["payload"],
+        "manifest_only"
+    );
+    assert!(
+        !call(&[
+            "project",
+            "rollout",
+            "trace",
+            "site",
+            "--generation",
+            "00000000-0000-0000-0000-000000000000"
+        ])
+        .status
+        .success()
+    );
+
     let fourth = reply(call(&["project", "snapshot", "create"]));
     run(fourth["snapshot"]["id"].as_str().unwrap(), false);
     project.refresh_rollout_follow("site").unwrap();
@@ -303,5 +354,62 @@ fn latest_rollout_selects_exact_full_run_not_newer_cache_and_reuses_unchanged_pl
     assert_eq!(
         project.rollout_status("site").unwrap().desired,
         Some(fourth_id)
+    );
+    let state = reply(call(&["project", "rollout", "status", "site"]));
+    let runtime = root.join(".ravel-project/runtime");
+    let db_path = runtime.join("state.sqlite");
+    let before = fs::read(&db_path).unwrap();
+    let store = ravel::run_store::RunStore::open_read_only(&root.join(".ravel-project")).unwrap();
+    let artifacts = store
+        .run_artifacts(full["id"].as_str().unwrap().parse().unwrap())
+        .unwrap();
+    let blob = &artifacts[0].1.entries[0].blob;
+    let object = runtime
+        .join("artifact-pool/objects")
+        .join(&blob[..2])
+        .join(&blob[2..]);
+    let saved = fs::read(&object).unwrap();
+    fs::remove_file(&object).unwrap();
+    assert_eq!(
+        reply(call(&["project", "rollout", "trace", "site", "--deep"]))["trace"]["generations"][0]
+            ["services"][0]["payload"],
+        "missing"
+    );
+    fs::write(&object, vec![0; saved.len()]).unwrap();
+    assert_eq!(
+        reply(call(&["project", "rollout", "trace", "site", "--deep"]))["trace"]["generations"][0]
+            ["services"][0]["payload"],
+        "unreadable_or_invalid"
+    );
+    assert_eq!(
+        historical()["generations"][0]["services"][0]["payload"],
+        "manifest_only"
+    );
+    assert_eq!(fs::read(&db_path).unwrap(), before);
+    assert_eq!(
+        reply(call(&["project", "rollout", "status", "site"])),
+        state
+    );
+    fs::write(&object, saved).unwrap();
+
+    // Synthetic metadata mismatch: an unrelated release within the same
+    // runtime cannot be matched to a named generation by its artifact alone.
+    let db = rusqlite::Connection::open(db_path).unwrap();
+    db.execute(
+        "UPDATE project_generations SET evidence='{}' WHERE id=?1",
+        [first_generation],
+    )
+    .unwrap();
+    assert!(
+        !call(&[
+            "project",
+            "rollout",
+            "trace",
+            "site",
+            "--generation",
+            first_generation
+        ])
+        .status
+        .success()
     );
 }

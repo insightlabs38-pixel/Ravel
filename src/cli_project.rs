@@ -233,6 +233,15 @@ pub(super) enum RolloutCommand {
     Status {
         name: String,
     },
+    /// Explain the exact source pins and task outputs of recorded generations.
+    Trace {
+        name: String,
+        #[arg(long)]
+        generation: Option<uuid::Uuid>,
+        /// Read and verify retained artifact payload bytes.
+        #[arg(long)]
+        deep: bool,
+    },
     /// Recheck the exact failed desired generation without creating another generation.
     Retry {
         name: String,
@@ -440,6 +449,44 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
     };
     if let Some(receipt) = delta_receipt {
         return print_delta(cli, &mut out, &receipt);
+    }
+    if let ProjectCommand::Rollout {
+        command:
+            RolloutCommand::Trace {
+                name,
+                generation,
+                deep,
+            },
+    } = command
+    {
+        let root = Roots::discover_project(&at)?
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no enclosing Ravel Project"))?;
+        let trace = Project::open_read_only(&root)?.rollout_trace(name, *generation, *deep)?;
+        if cli.json {
+            return writeln!(out, "{}", json!({"schema":1,"trace":trace}));
+        }
+        print_rollout(cli, &mut out, &trace.rollout)?;
+        if let Some(tip) = &trace.observed_follow_tip {
+            writeln!(out, "Observed followed Snapshot: {tip}")?;
+        }
+        for row in trace.generations {
+            writeln!(
+                out,
+                "{}: Snapshot {} / Run {}",
+                row.id, row.snapshot, row.run
+            )?;
+            for pin in row.pins {
+                writeln!(out, "  {} at {}: {}", pin.name, pin.mount, pin.commit)?;
+            }
+            for service in row.services {
+                writeln!(
+                    out,
+                    "  {}: {} attempt {} → {} ({:?})",
+                    service.name, service.task, service.attempt, service.artifact, service.payload
+                )?;
+            }
+        }
+        return Ok(());
     }
     let project = project_at(&at)?;
     match command {
@@ -734,6 +781,7 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
                 let status = project.rollout_status(name)?;
                 print_rollout(cli, &mut out, &status)
             }
+            RolloutCommand::Trace { .. } => unreachable!("read-only trace handled above"),
             RolloutCommand::Retry { name, expect } => {
                 let status = project.rollout_retry(name, *expect)?;
                 print_rollout(cli, &mut out, &status)

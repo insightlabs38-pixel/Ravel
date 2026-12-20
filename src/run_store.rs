@@ -380,7 +380,7 @@ impl RunStore {
         Self::receipt_in(&tx, version(&tx)?, id)
     }
 
-    fn receipt_in(c: &Connection, schema: u32, id: Uuid) -> io::Result<RunReceipt> {
+    pub(crate) fn receipt_in(c: &Connection, schema: u32, id: Uuid) -> io::Result<RunReceipt> {
         let mut encoded_id = Uuid::encode_buffer();
         let key: &str = id.hyphenated().encode_lower(&mut encoded_id);
         let query = match schema {

@@ -209,6 +209,11 @@ impl Project {
         Self::load_info(root, |metadata| database(metadata, false)).map(|info| Self { info })
     }
 
+    /// Open Project metadata without requesting a writable database handle.
+    pub fn open_read_only(root: &Path) -> io::Result<Self> {
+        Self::load_info(root, crate::repository::database_read_only).map(|info| Self { info })
+    }
+
     /// Identify a local Project source without opening its database for writes.
     #[cfg(unix)]
     pub fn read_only_identity(root: &Path) -> io::Result<ReadOnlyProjectIdentity> {

@@ -81,3 +81,19 @@ stops after the requested count and drains the current CI step without
 starting another. For other interruption use the existing durable
 watch recovery behavior. Backend rollout and dev environment control
 retain their separate commands and policy.
+
+## Why these bytes are recorded as serving
+
+`ravel project rollout trace local [--generation UUID] [--deep]` follows
+the recorded generation through its release, exact Project Snapshot and
+component Commit pins, successful full Run, and each service's task attempt
+and artifact manifest. With no UUID it lists desired and last-recorded
+serving generations, deduplicating when the IDs are equal. The independently
+read followed Snapshot is an observation, not a guarantee that the process
+has activated it. An explicitly selected historical generation is not
+promoted. The same command can inspect recorded backend generations.
+
+The default reads no artifact payload bodies. `--deep` can report verified,
+missing, or unreadable/invalid bodies while retaining the provenance lines;
+a mismatched Run, release or artifact manifest instead fails. The result
+does not launch a provider, check live routes, or grant deployment authority.

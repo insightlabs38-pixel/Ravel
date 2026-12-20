@@ -86,6 +86,7 @@ pub mod replay;
 pub mod repository;
 pub mod repository_archive;
 pub mod restore;
+pub mod rollout_trace;
 pub mod run_store;
 pub mod runtime_doctor;
 #[cfg(feature = "s3")]

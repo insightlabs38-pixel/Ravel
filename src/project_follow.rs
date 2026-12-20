@@ -116,7 +116,7 @@ impl Project {
         let mut c = store.connection()?;
         let tx = c.transaction().map_err(sql_error)?;
         let active = status(&tx, name)?;
-        Ok(rule(&tx, &active.name)?.map(|rule| rule.status(active.desired)))
+        observed_follow(&tx, &active)
     }
 
     pub fn unfollow_rollout(&self, name: &str) -> io::Result<bool> {
@@ -289,6 +289,13 @@ pub(crate) fn ensure_follow_table(db: &Connection) -> io::Result<()> {
         specification TEXT NOT NULL CHECK(length(CAST(specification AS BLOB))<=65536),
         expected TEXT REFERENCES project_generations(id), last_run TEXT REFERENCES runs(id), problem TEXT
     ) WITHOUT ROWID, STRICT;").map_err(sql_error)
+}
+
+pub(crate) fn observed_follow(
+    c: &Connection,
+    rollout: &crate::project_rollout::ProjectRolloutStatus,
+) -> io::Result<Option<ProjectRolloutFollow>> {
+    Ok(rule(c, &rollout.name)?.map(|rule| rule.status(rollout.desired)))
 }
 
 fn rule(c: &Connection, name: &str) -> io::Result<Option<Rule>> {

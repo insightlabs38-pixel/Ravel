@@ -1324,7 +1324,7 @@ fn verify_snapshot_row(
     Ok(value)
 }
 
-fn read_snapshot(c: &Connection, id: ObjectId) -> io::Result<Option<Snapshot>> {
+pub(crate) fn read_snapshot(c: &Connection, id: ObjectId) -> io::Result<Option<Snapshot>> {
     let Some(row) = read_snapshot_row(c, id)? else {
         return Ok(None);
     };
@@ -1502,7 +1502,7 @@ fn publish(c: &Connection, intent: &SnapshotIntent) -> io::Result<()> {
     Ok(())
 }
 
-fn load_manifest(c: &Connection, id: ObjectId) -> io::Result<ManifestVersion> {
+pub(crate) fn load_manifest(c: &Connection, id: ObjectId) -> io::Result<ManifestVersion> {
     let text: String = c
         .query_row(
             "SELECT contents FROM manifests WHERE id=?1",

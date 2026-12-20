@@ -679,7 +679,11 @@ fn load(
     )
 }
 
-fn generation(c: &Connection, name: &str, id: Uuid) -> io::Result<(String, ReleaseEvidence)> {
+pub(crate) fn generation(
+    c: &Connection,
+    name: &str,
+    id: Uuid,
+) -> io::Result<(String, ReleaseEvidence)> {
     let (release, evidence): (String, String) = c.query_row(
         "SELECT release,evidence FROM project_generations WHERE rollout=?1 COLLATE NOCASE AND id=?2",
         params![name,id.to_string()],

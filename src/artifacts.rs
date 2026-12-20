@@ -655,7 +655,7 @@ fn artifact_key(bytes: Vec<u8>) -> io::Result<ObjectId> {
     ))
 }
 
-fn decode_record(key: ObjectId, text: &str) -> io::Result<Artifact> {
+pub(crate) fn decode_record(key: ObjectId, text: &str) -> io::Result<Artifact> {
     if text.len() > 1 << 20 {
         return Err(invalid("artifact manifest exceeds byte budget"));
     }

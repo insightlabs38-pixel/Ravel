@@ -108,6 +108,12 @@ test "$(get)" = second
 wait "$pid"
 pid=''
 test "$(r project project rollout status local | j rollout.serving)" = "$healthy"
+trace="$(r project project rollout trace local --deep)"
+test "$(j trace.rollout.serving <<<"$trace")" = "$healthy"
+test "$(j trace.observed_follow_tip <<<"$trace")" = "$third"
+test "$(j trace.generations.0.snapshot <<<"$trace")" = "$second"
+test "$(j trace.generations.0.run <<<"$trace")" = "$second_run"
+test "$(j trace.generations.0.services.0.payload <<<"$trace")" = verified
 r project project rollout supervise local pipeline.toml --component app --trusted-host --requests 1 >"$d/session.log" 2>&1 &
 pid=$!
 test "$(await_run "$third" failed)" = "$bad_run"
