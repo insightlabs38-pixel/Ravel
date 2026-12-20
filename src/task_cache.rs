@@ -266,6 +266,8 @@ fn local_evidence(store: &RunStore, key: ObjectId, task: &str) -> io::Result<Evi
     if !present {
         return Ok(Evidence::Missing);
     }
+    // A terminal sibling failure does not erase this task's fresh success.
+    // Exact action identity, artifact provenance, and conflict checks remain.
     // If an allegedly deterministic action produced conflicting outputs,
     // neither output becomes authority for a later task.
     let mut query=db.prepare(
@@ -273,7 +275,7 @@ fn local_evidence(store: &RunStore, key: ObjectId, task: &str) -> io::Result<Evi
          JOIN runs r ON a.producer=r.id
          JOIN attempts t ON t.run=a.producer AND t.task=a.task AND t.attempt=1
          JOIN artifact_provenance p ON p.run=a.producer AND p.task=a.task AND p.attempt=1 AND p.artifact=a.artifact
-         WHERE a.action=?1 AND a.task=?2 AND r.state='succeeded'
+         WHERE a.action=?1 AND a.task=?2 AND r.state IN ('succeeded','failed')
            AND t.state='succeeded' AND t.exit_code=0
          GROUP BY a.artifact LIMIT 2",
     ).map_err(sql_error)?;
@@ -437,7 +439,7 @@ pub(crate) fn replay(
          JOIN attempts t ON t.run=a.producer AND t.task=a.task AND t.attempt=1
          JOIN artifact_provenance p ON p.run=a.producer AND p.task=a.task AND p.attempt=1 AND p.artifact=a.artifact
          WHERE a.action=?1 AND a.task=?2 AND a.producer=?3 AND a.artifact=?4
-           AND r.state='succeeded' AND t.state='succeeded' AND t.exit_code=0",
+           AND r.state IN ('succeeded','failed') AND t.state='succeeded' AND t.exit_code=0",
         params![&key.0[..],task,hit.producer.to_string(),&hit.artifact.0[..]],
         |row|row.get(0),
     ).optional().map_err(sql_error)?;
@@ -446,7 +448,7 @@ pub(crate) fn replay(
             "SELECT EXISTS(SELECT 1 FROM isolated_actions a
          JOIN runs r ON a.producer=r.id
          JOIN attempts t ON t.run=a.producer AND t.task=a.task AND t.attempt=1
-         WHERE a.action=?1 AND a.task=?2 AND a.artifact!=?3 AND r.state='succeeded'
+         WHERE a.action=?1 AND a.task=?2 AND a.artifact!=?3 AND r.state IN ('succeeded','failed')
            AND t.state='succeeded' AND t.exit_code=0)",
             params![&key.0[..], task, &hit.artifact.0[..]],
             |row| row.get(0),

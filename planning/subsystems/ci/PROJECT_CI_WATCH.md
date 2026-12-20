@@ -20,3 +20,9 @@ leader's identity until it has stopped and checked the group. A group that
 cannot be checked or stopped does not produce a successful capture. This
 covers the group Ravel created, not deliberately detached processes or
 recovery of groups after a killed Ravel process.
+
+A terminal sibling failure no longer discards a different isolated task's
+fresh, successful output. Reuse still checks the exact action, attempt and
+artifact provenance and refuses conflicting outputs. Replay does not
+qualify a protected Run, and signed cache export still requires a
+successful producer Run.

@@ -644,3 +644,74 @@ environment={{MINE={excluded}}}
     assert!(result.is_err());
     assert_eq!(f.store.recent(10).unwrap().len(), count);
 }
+
+#[test]
+fn isolated_cache_can_reuse_fresh_success_from_a_terminal_failed_sibling_run() {
+    let f = Fixture::new(
+        r#"schema=1
+name="recover-sibling"
+isolated_jobs=2
+[[tasks]]
+name="alpha"
+argv=["/bin/sh","-ec","cat data > alpha.out"]
+inputs=["data"]
+outputs=["alpha.out"]
+deterministic_host_cache=true
+[[tasks]]
+name="gate"
+argv=["/bin/sh","-ec","grep -qx pass gate.txt"]
+inputs=["gate.txt"]
+"#,
+    );
+    let source = &f.repo.info().root;
+    let commit_source = |stage: &[&str]| {
+        f.repo
+            .stage_files(stage.iter().map(|path| path.parse().unwrap()).collect())
+            .unwrap();
+        let revision = f
+            .repo
+            .commit_staged(
+                &"main".parse().unwrap(),
+                Identity {
+                    name: b"Fixture".to_vec(),
+                    email: b"fixture@example.test".to_vec(),
+                    seconds: 2468,
+                    offset_minutes: 0,
+                },
+                b"fix independent local gate".to_vec(),
+            )
+            .unwrap();
+        f.repo
+            .pipeline_plan(
+                &Revision::Commit(revision),
+                &"pipeline.toml".parse().unwrap(),
+            )
+            .unwrap()
+    };
+    let execute = |plan: &PipelinePlan| {
+        f.store
+            .run_cached_host(plan, "sibling-control", |into| {
+                f.repo
+                    .materialize(&Revision::Commit(plan.history), into)
+                    .map(|_| ())
+            })
+            .unwrap()
+    };
+    fs::write(source.join("data"), b"unchanged verified output\n").unwrap();
+    fs::write(source.join("gate.txt"), b"fail\n").unwrap();
+    let first = execute(&commit_source(&["data", "gate.txt"]));
+    assert_eq!(first.state, "failed");
+    assert!(first.task_replays.is_empty());
+    let first_output = f.store.run_artifacts(first.id).unwrap();
+    assert_eq!(first_output.len(), 1);
+    assert_eq!(first_output[0].0, "alpha");
+
+    fs::write(source.join("gate.txt"), b"pass\n").unwrap();
+    let second = execute(&commit_source(&["gate.txt"]));
+    assert_eq!(second.state, "succeeded");
+    assert!(!second.full_coverage);
+    assert_eq!(second.task_replays.len(), 1);
+    assert_eq!(second.task_replays[0].task, "alpha");
+    assert_eq!(second.task_replays[0].producer, first.id);
+    assert_eq!(f.store.run_artifacts(second.id).unwrap(), first_output);
+}
