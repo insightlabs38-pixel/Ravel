@@ -1,0 +1,156 @@
+{
+  "provider": "RustFS",
+  "ravel_git_pin": "8e84d382c52f5c51e728d262a9cc000898a55c63a0665519c6527c57ebd43718",
+  "qoi_git_pin": "ffb2d2cb74a1de60819b21b939f7209aa53e91c1",
+  "receipt": {
+    "object_bytes": 185059967,
+    "objects": 10522,
+    "packed_repositories": [
+      {
+        "minimum_repository_schema": 18,
+        "packs": [
+          {
+            "bytes": 1047877,
+            "entries": 278,
+            "new_pack": true,
+            "newly_registered": 278,
+            "pack": "ac9aa86907ef41bbc8c6f28c716cdd68c684a18ef2dc8e6a816b5e5ea753ff37"
+          }
+        ],
+        "repository": "48028654-9aa3-4ced-96a0-4ed85b1efeb7"
+      },
+      {
+        "minimum_repository_schema": 18,
+        "packs": [
+          {
+            "bytes": 2026814,
+            "entries": 321,
+            "new_pack": true,
+            "newly_registered": 321,
+            "pack": "e5c79cc2f74b7dbaacc1df2c92ea13a3811b2b050f4ad9319288682be48f7b2f"
+          },
+          {
+            "bytes": 2001151,
+            "entries": 315,
+            "new_pack": true,
+            "newly_registered": 315,
+            "pack": "56c64c1c2bc746a8958dea6ea74aeee53842a77c3ce2145860f5f7685a5d7884"
+          },
+          {
+            "bytes": 2026111,
+            "entries": 311,
+            "new_pack": true,
+            "newly_registered": 311,
+            "pack": "996291b194d0fe9f32c29ffa07748e8823f9ee4f8730f012e46c90045ed925d8"
+          },
+          {
+            "bytes": 2082108,
+            "entries": 328,
+            "new_pack": true,
+            "newly_registered": 328,
+            "pack": "96dbb669f10d22db460a3a4b72740c5147c019c37faf43ac9d9cf70bb18a1d45"
+          },
+          {
+            "bytes": 2064914,
+            "entries": 323,
+            "new_pack": true,
+            "newly_registered": 323,
+            "pack": "6143f7d9b2996c25c8b0930b45263ec90a967ab2eb9b33b67d9f45a47ed40f79"
+          },
+          {
+            "bytes": 2091336,
+            "entries": 332,
+            "new_pack": true,
+            "newly_registered": 332,
+            "pack": "a008fae621ea0120f0d0dedb4badb56c1b1e35824546973d3844f76b30b608c6"
+          },
+          {
+            "bytes": 2074324,
+            "entries": 336,
+            "new_pack": true,
+            "newly_registered": 336,
+            "pack": "56be7d960d4d5764e922a7a24ecb7c584967b0b05115e943cffc6e628cf1136e"
+          },
+          {
+            "bytes": 2065204,
+            "entries": 362,
+            "new_pack": true,
+            "newly_registered": 362,
+            "pack": "c702c683db37d67acb63100eb24be0a8e297ad425fe5797211a684af0bd97b88"
+          },
+          {
+            "bytes": 2068178,
+            "entries": 304,
+            "new_pack": true,
+            "newly_registered": 304,
+            "pack": "27060a23b3024eff3f12ecead7eed13539a1222c37d4d316cad6f7deaea041d6"
+          },
+          {
+            "bytes": 1980050,
+            "entries": 273,
+            "new_pack": true,
+            "newly_registered": 273,
+            "pack": "7c86c1a2d3aa2154cad50506eb5cdd809eaf02ea655801d31dc87122188eef14"
+          },
+          {
+            "bytes": 2010075,
+            "entries": 310,
+            "new_pack": true,
+            "newly_registered": 310,
+            "pack": "0d93a951475eadbe9ace655d74aa86f6121e3c5ef6dc698818b3396606e97b89"
+          },
+          {
+            "bytes": 2081410,
+            "entries": 302,
+            "new_pack": true,
+            "newly_registered": 302,
+            "pack": "75ae1c458d58778995377ba849b012b951232d20570d7ca6cbe6bdefe5a9c1c6"
+          },
+          {
+            "bytes": 175865,
+            "entries": 37,
+            "new_pack": true,
+            "newly_registered": 37,
+            "pack": "f432854308c695bd8b70821991e4cfbc0a5fd8c70c30864dc8baecbf68c7ffa7"
+          },
+          {
+            "bytes": 75497613,
+            "entries": 1,
+            "new_pack": true,
+            "newly_registered": 1,
+            "pack": "f3a12613623f155604341b898fb6dcc51eaf575538302012248a579c717af5dd"
+          },
+          {
+            "bytes": 2047804,
+            "entries": 329,
+            "new_pack": true,
+            "newly_registered": 329,
+            "pack": "0c8e29d24cac44d71394da803e6294825f87652bdeacc636283ac3608d9f0348"
+          },
+          {
+            "bytes": 1618995,
+            "entries": 258,
+            "new_pack": true,
+            "newly_registered": 258,
+            "pack": "f19a2b827c64d5b9abd4c130eb1eba15b39b55a85f54b51717324b2f56fa9e07"
+          }
+        ],
+        "repository": "6b3a08e1-f271-4417-a61f-8fcb12ee07b1"
+      }
+    ],
+    "project": "2d3c6d3e-a2f3-4978-8bdb-bdd5b7989e4f",
+    "repositories": 2,
+    "snapshot": "5cc19c702123e541d5e08f70395af28a7cde3bbbe362e79ce28c732eb9b79a2f",
+    "snapshots": 2
+  },
+  "ordinary_allocated_repository_bytes": 214540288,
+  "packed_allocated_repository_bytes": 113463296,
+  "ordinary_wall_s_peak_rss_kib": "15.645 53488",
+  "packed_wall_s_peak_rss_kib": "10.573 54028",
+  "exact_offline_historical_and_current_workspaces": true,
+  "wrong_snapshot_refused": true,
+  "under_budget_refused": true,
+  "segmented_body_bytes": 75497472,
+  "pack_target_bytes": 2097152,
+  "soft_target_accepts_wide_single_blob": true
+}

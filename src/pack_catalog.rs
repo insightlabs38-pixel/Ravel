@@ -273,6 +273,73 @@ impl RestorePack {
     }
 }
 
+/// A private restore may span pack-format limits without segmenting a Blob.
+#[cfg(feature = "s3")]
+pub(crate) struct RestorePackSeries<'a> {
+    root: &'a Path,
+    data_target: u64,
+    prior: Option<ObjectId>,
+    current: Option<RestorePack>,
+    sealed: Vec<Attachment>,
+}
+
+#[cfg(feature = "s3")]
+impl<'a> RestorePackSeries<'a> {
+    pub(crate) fn new(root: &'a Path, data_target: Option<u64>) -> io::Result<Self> {
+        let data_target = data_target.unwrap_or(crate::blob_pack::MAX_BYTES);
+        if !(1..=crate::blob_pack::MAX_BYTES).contains(&data_target) {
+            return invalid("packed Project data target must be positive and at most 16 GiB");
+        }
+        Ok(Self {
+            root,
+            data_target,
+            prior: None,
+            current: None,
+            sealed: Vec::new(),
+        })
+    }
+
+    pub(crate) fn push(&mut self, input: &mut impl Read, id: ObjectId, len: u64) -> io::Result<()> {
+        if self.prior.is_some_and(|prior| prior >= id) {
+            return invalid("packed Project Blob records are not strictly sorted");
+        }
+        if self
+            .current
+            .as_ref()
+            .is_some_and(|current| !current.admits_uncompressed(len, self.data_target))
+        {
+            self.seal_current()?;
+        }
+        if self.current.is_none() {
+            let writer = RestorePack::begin(self.root)?;
+            // The target is advisory. A single wide Blob may get its own
+            // pack as long as it still fits the physical format.
+            if !writer.admits_uncompressed(len, crate::blob_pack::MAX_BYTES) {
+                return invalid("Project Blob cannot fit one physical pack; use ordinary clone");
+            }
+            self.current = Some(writer);
+        }
+        self.current
+            .as_mut()
+            .ok_or_else(|| io::Error::other("packed Project lost its active pack"))?
+            .push(input, id, len)?;
+        self.prior = Some(id);
+        Ok(())
+    }
+
+    fn seal_current(&mut self) -> io::Result<()> {
+        if let Some(current) = self.current.take() {
+            self.sealed.push(current.publish()?);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn finish(mut self) -> io::Result<Vec<Attachment>> {
+        self.seal_current()?;
+        Ok(self.sealed)
+    }
+}
+
 fn hash_physical(
     input: &mut impl Read,
     expected: u64,
@@ -1524,6 +1591,62 @@ mod survey_tests {
         assert_eq!(
             deep.committed_pack_file_bytes,
             45 + 136 + 136 + 46 + 4 * 52 + 8 * 40
+        );
+    }
+}
+
+#[cfg(all(test, feature = "s3"))]
+mod restore_pack_series_tests {
+    use super::*;
+    use crate::{object::blob_id, pool::LoosePool};
+
+    #[test]
+    fn soft_target_rotates_packs_without_rejecting_a_wider_exact_blob() {
+        let temp = tempfile::tempdir().unwrap();
+        let pool = LoosePool::open(temp.path()).unwrap();
+        let mut records = (0u8..5).map(|n| vec![n; 31]).collect::<Vec<_>>();
+        let mut seed = 17u64;
+        records.push(
+            (0..1024)
+                .map(|_| {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    seed as u8
+                })
+                .collect(),
+        );
+        records.sort_by_key(|body| blob_id(body));
+        let mut writer = RestorePackSeries::new(pool.root(), Some(172)).unwrap();
+        for body in &records {
+            let id = blob_id(body);
+            writer
+                .push(&mut body.as_slice(), id, body.len() as u64)
+                .unwrap();
+        }
+        let packs = writer.finish().unwrap();
+        assert_eq!(
+            packs.iter().map(|pack| pack.entries).sum::<usize>(),
+            records.len()
+        );
+        assert!(packs.len() >= 3);
+        assert!(
+            packs
+                .iter()
+                .any(|pack| pack.entries == 1 && pack.bytes > 1024)
+        );
+        for data in &records {
+            pool.verify_blob(blob_id(data)).unwrap();
+        }
+        let mut invalid_order = RestorePackSeries::new(pool.root(), Some(172)).unwrap();
+        let first = &records[0];
+        invalid_order
+            .push(&mut first.as_slice(), blob_id(first), first.len() as u64)
+            .unwrap();
+        assert!(
+            invalid_order
+                .push(&mut first.as_slice(), blob_id(first), first.len() as u64)
+                .is_err()
         );
     }
 }

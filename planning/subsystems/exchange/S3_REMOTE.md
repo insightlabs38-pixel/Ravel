@@ -837,6 +837,14 @@ decoded objects. For the same native histories, the compact bank catalog
 used 18.01 MB versus 46.74 MB in the earlier plain-catalog run. These
 are exact byte results, not end-to-end timing comparisons.
 
+Use `--pack-target-bytes BYTES` to set a soft pack placement target without
+reducing the admitted object size. The receiver also rotates on native row
+and physical limits. A Blob larger than the soft target gets its own pack
+if the native format can represent it. The optional `packed_repositories`
+receipt reports the resulting placement. The [RustFS placement holdout](../../research/exchange/S3_PACKED_PROJECT_PLACEMENT_RUSTFS.json)
+recovered both exact owners with a 2 MiB target, including a 72 MiB Blob
+in its own pack.
+
 Add `--progress` to the packed whole-Project receiver to write JSON
 phases to stderr while stdout remains the normal receipt. Intermediate
 object counts and sealed repositories are still private; only

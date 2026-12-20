@@ -5,11 +5,12 @@ use super::{
     *,
 };
 use crate::project_exchange::{
-    BankWorkspaceScope, ComponentPathExport, ComponentProjection, PackedComponentRecords,
-    ProjectObjectTransfer, RemoteWorkspaceExport, RemoteWorkspaceSelection, SelectedComponent,
-    export_banked_component, export_banked_workspace, restore_component_projection,
-    restore_packed_project_bank, restore_remote_project_bank, restore_streamed_packed_component,
-    select_banked_component, select_banked_workspace, verify_project_bank_header,
+    BankWorkspaceScope, ComponentPathExport, ComponentProjection, PackedArchiveRepository,
+    PackedComponentRecords, ProjectObjectTransfer, RemoteWorkspaceExport, RemoteWorkspaceSelection,
+    SelectedComponent, export_banked_component, export_banked_workspace,
+    restore_component_projection, restore_packed_project_bank, restore_remote_project_bank,
+    restore_streamed_packed_component, select_banked_component, select_banked_workspace,
+    verify_project_bank_header,
 };
 use std::{cell::Cell, collections::VecDeque, io::Read};
 
@@ -28,6 +29,13 @@ fn serialize_bank_object_id<S: serde::Serializer>(
     serializer: S,
 ) -> Result<S::Ok, S::Error> {
     serializer.collect_str(value)
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct S3PackedProjectOptions<'a> {
+    pub resume_dir: Option<&'a Path>,
+    /// A soft data-region target, not a new limit on a single Blob.
+    pub pack_target_bytes: Option<u64>,
 }
 
 /// Verified progress from a whole packed receive. Intermediate repositories
@@ -1294,6 +1302,37 @@ impl S3Remote {
         resume_dir: Option<&Path>,
         progress: impl FnMut(PackedProjectProgress),
     ) -> io::Result<(ProjectExchangeReceipt, Option<ResumePartStats>)> {
+        self.clone_packed_project_with_options(
+            (project, snapshot),
+            branch,
+            bank,
+            (into, reference),
+            S3PackedProjectOptions {
+                resume_dir,
+                pack_target_bytes: None,
+            },
+            progress,
+        )
+    }
+
+    pub fn clone_packed_project_with_options(
+        &self,
+        (project, snapshot): (Uuid, ObjectId),
+        branch: &BranchName,
+        bank: Option<ObjectId>,
+        (into, reference): (&Path, &BranchName),
+        options: S3PackedProjectOptions<'_>,
+        progress: impl FnMut(PackedProjectProgress),
+    ) -> io::Result<(ProjectExchangeReceipt, Option<ResumePartStats>)> {
+        let S3PackedProjectOptions {
+            resume_dir,
+            pack_target_bytes,
+        } = options;
+        if pack_target_bytes.is_some_and(|n| !(1..=crate::blob_pack::MAX_BYTES).contains(&n)) {
+            return Err(invalid(
+                "packed Project data target must be positive and at most 16 GiB",
+            ));
+        }
         match fs::symlink_metadata(into) {
             Ok(_) => {
                 return Err(io::Error::new(
@@ -1331,7 +1370,8 @@ impl S3Remote {
                 )
             })
             .transpose()?;
-        let result = restore_packed_project_bank(
+        let mut packed_repositories = Vec::new();
+        let mut result = restore_packed_project_bank(
             descriptor.header.as_bytes(),
             (project, snapshot),
             (into, reference),
@@ -1377,8 +1417,7 @@ impl S3Remote {
                     .filter(|(_, kind)| **kind == Kind::Blob)
                     .map(|(&id, &kind)| descriptor.row(id, kind))
                     .collect::<io::Result<Vec<_>>>()?;
-                let has_blobs = !blobs.is_empty();
-                if has_blobs {
+                let packs = if !blobs.is_empty() {
                     let mut checked = 0;
                     let total = blobs.len();
                     progress(PackedProjectProgress::Blobs {
@@ -1386,9 +1425,12 @@ impl S3Remote {
                         checked,
                         total,
                     });
-                    let mut builder = repo.pool().begin_private_restore_pack()?;
+                    let mut writer = crate::pack_catalog::RestorePackSeries::new(
+                        repo.pool().root(),
+                        pack_target_bytes,
+                    )?;
                     self.install_bank_rows_with_progress(
-                        BankInstall::Packed(&mut builder),
+                        BankInstall::PackedSeries(&mut writer),
                         blobs.into_iter(),
                         cache.as_ref(),
                         || {
@@ -1402,15 +1444,26 @@ impl S3Remote {
                             }
                         },
                     )?;
-                    builder.publish()?;
-                }
-                if metadata.is_some() || has_blobs {
-                    bundle::fence_reader_with_layout(repo, metadata.as_ref())?;
+                    writer.finish()?
+                } else {
+                    Vec::new()
+                };
+                if metadata.is_some() || !packs.is_empty() {
+                    let minimum_repository_schema =
+                        bundle::fence_reader_with_layout(repo, metadata.as_ref())?;
+                    if !packs.is_empty() && (packs.len() > 1 || pack_target_bytes.is_some()) {
+                        packed_repositories.push(PackedArchiveRepository {
+                            repository,
+                            packs,
+                            minimum_repository_schema,
+                        });
+                    }
                 }
                 progress(PackedProjectProgress::Sealed { repository });
                 Ok((records, bytes))
             },
         )?;
+        result.packed_repositories = packed_repositories;
         progress(PackedProjectProgress::Published {
             repositories: result.repositories,
             objects: result.objects,
@@ -2063,28 +2116,27 @@ impl S3Remote {
 enum BankInstall<'a, 'pool> {
     Loose(&'a mut crate::pool::RecordPopulation<'pool>),
     Packed(&'a mut crate::pack_catalog::RestorePack),
+    PackedSeries(&'a mut crate::pack_catalog::RestorePackSeries<'pool>),
 }
 
 impl BankInstall<'_, '_> {
     fn put_blob(&mut self, mut input: impl Read, length: u64, id: ObjectId) -> io::Result<()> {
         match self {
-            Self::Packed(writer) => {
-                writer.push(&mut input, id, length)?;
-                if input.read(&mut [0])? != 0 {
-                    return Err(invalid("packed Project Blob has trailing response bytes"));
-                }
-                Ok(())
-            }
-
+            Self::Packed(writer) => writer.push(&mut input, id, length)?,
+            Self::PackedSeries(writer) => writer.push(&mut input, id, length)?,
             Self::Loose(pool) => {
                 if pool.put_blob(input, length, id)? != id {
                     return Err(invalid(
                         "restored Project Blob has incorrect logical identity",
                     ));
                 }
-                Ok(())
+                return Ok(());
             }
         }
+        if input.read(&mut [0])? != 0 {
+            return Err(invalid("packed Project Blob has trailing response bytes"));
+        }
+        Ok(())
     }
 
     fn put_metadata(&mut self, object: &MetadataObject, id: ObjectId) -> io::Result<()> {
@@ -2191,6 +2243,25 @@ mod tests {
             .put_blob(b"exact".as_slice(), 5, blob_id(b"exact"))
             .unwrap();
         assert_eq!(writer.publish().unwrap().entries, 1);
+
+        let id = blob_id(b"series");
+        {
+            let mut writer =
+                crate::pack_catalog::RestorePackSeries::new(pool.root(), Some(80)).unwrap();
+            assert!(
+                BankInstall::PackedSeries(&mut writer)
+                    .put_blob(b"series suffix".as_slice(), 6, id)
+                    .is_err()
+            );
+        }
+        assert!(pool.verify_blob(id).is_err());
+        let mut writer =
+            crate::pack_catalog::RestorePackSeries::new(pool.root(), Some(80)).unwrap();
+        BankInstall::PackedSeries(&mut writer)
+            .put_blob(b"series".as_slice(), 6, id)
+            .unwrap();
+        assert_eq!(writer.finish().unwrap()[0].entries, 1);
+        pool.verify_blob(id).unwrap();
     }
 
     use object_store::memory::InMemory;

@@ -10,6 +10,8 @@ qoi=$(realpath "$4")
 qoi_pin=$(git -C "$qoi" rev-parse --verify "$5^{commit}")
 root=$(mktemp -d "$(realpath "$6")/ravel-packed-project.XXXXXX")
 trap 'rm -rf -- "$root"' EXIT
+pack_target=${RAVEL_PROJECT_PACK_TARGET_BYTES:-0}
+[[ "$pack_target" =~ ^[0-9]+$ ]]
 mkdir "$root/project" "$root/gold"
 prefix="ravel-packed-project/$(basename "$root")"
 r() { local at=$1; shift; "$bin" --json --at "$root/$at" "$@"; }
@@ -47,7 +49,10 @@ if s3 . project-clone --packed --project "$project" --bank "$bank" --expect-snap
 test ! -e "$root/refused-budget"
 for mode in ordinary packed; do
     options=()
-    [[ "$mode" != packed ]] || options+=(--packed --progress)
+    if [[ "$mode" == packed ]]; then
+        options+=(--packed --progress)
+        if (( pack_target > 0 )); then options+=(--pack-target-bytes "$pack_target"); fi
+    fi
     python3 - "$root/$mode.time" "$bin" --json remote s3 --endpoint "$RAVEL_S3_TEST_ENDPOINT" \
         --region us-east-1 --bucket "$RAVEL_S3_TEST_BUCKET" --prefix "$prefix" project-clone \
         "${options[@]}" --project "$project" --expect-snapshot "$snapshot" --bank "$bank" --into "$root/$mode" \
@@ -78,7 +83,14 @@ PYTHON
     test "$(sha256sum "$root/$mode-new/engine/asset" | cut -d' ' -f1)" = "$payload"
     du -sB1 "$root/$mode/.ravel-project/repositories" | awk '{print $1}' >"$root/$mode.bytes"
 done
-jq -S '.project_transfer' "$root/packed.json" | cmp - <(jq -S '.project_transfer' "$root/ordinary.json")
+jq -S '.project_transfer | del(.packed_repositories)' "$root/packed.json" | cmp - <(jq -S '.project_transfer' "$root/ordinary.json")
+if (( pack_target > 0 )); then
+    jq -e --argjson target "$pack_target" '
+      .project_transfer.packed_repositories as $p
+      | ($p | length) == 2 and any($p[]; (.packs | length) > 1)
+        and any($p[].packs[]; .entries == 1 and .bytes > $target)
+    ' "$root/packed.json" >/dev/null
+fi
 for generation in first tip; do
     for tip in "$engine_id" "$qoi_id"; do
         if [[ "$generation" = first || "$tip" = "$qoi_id" ]]; then
@@ -89,7 +101,7 @@ done
 jq -e '.storage == "packed_independent_repositories"' "$root/packed.json" >/dev/null
 jq -se '.[0].phase=="catalog" and .[-1].phase=="published"
   and ([.[] | select(.phase=="sealed")]|length)==2' "$root/packed.progress" >/dev/null
-jq -cn --arg engine "$engine_pin" --arg qoi "$qoi_pin" --arg provider RustFS \
+jq -cn --arg engine "$engine_pin" --arg qoi "$qoi_pin" --arg provider RustFS --argjson pack_target "$pack_target" \
     --argjson ordinary_bytes "$(cat "$root/ordinary.bytes")" --argjson packed_bytes "$(cat "$root/packed.bytes")" \
     --arg ordinary_time "$(cat "$root/ordinary.time")" --arg packed_time "$(cat "$root/packed.time")" \
     --slurpfile packed "$root/packed.json" \
@@ -97,4 +109,6 @@ jq -cn --arg engine "$engine_pin" --arg qoi "$qoi_pin" --arg provider RustFS \
      ordinary_allocated_repository_bytes:$ordinary_bytes,packed_allocated_repository_bytes:$packed_bytes,
      ordinary_wall_s_peak_rss_kib:$ordinary_time,packed_wall_s_peak_rss_kib:$packed_time,
      exact_offline_historical_and_current_workspaces:true,wrong_snapshot_refused:true,under_budget_refused:true,
-     segmented_body_bytes:75497472}'
+     segmented_body_bytes:75497472,
+     pack_target_bytes:(if $pack_target == 0 then null else $pack_target end),
+     soft_target_accepts_wide_single_blob:($pack_target > 0)}'

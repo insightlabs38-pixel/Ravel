@@ -955,6 +955,9 @@ struct S3ProjectCloneArgs {
     /// Stream verified history into independent packed repository pools.
     #[arg(long, requires = "expect_snapshot")]
     packed: bool,
+    /// Soft per-pack stored-data target. One wider Blob may occupy a pack by itself.
+    #[arg(long, requires = "packed")]
+    pack_target_bytes: Option<u64>,
     /// Write structured transfer phases to stderr, leaving stdout for the receipt.
     #[arg(long, requires = "packed")]
     progress: bool,
@@ -1289,6 +1292,7 @@ fn s3(cli: &crate::Cli, args: &S3Args) -> io::Result<serde_json::Value> {
             resume_dir,
             bank,
             packed,
+            pack_target_bytes,
             progress,
             ..
         })) => {
@@ -1299,12 +1303,15 @@ fn s3(cli: &crate::Cli, args: &S3Args) -> io::Result<serde_json::Value> {
                         "a packed Project clone needs --expect-snapshot",
                     )
                 })?;
-                let (receipt, stats) = remote.clone_packed_project_with_progress(
+                let (receipt, stats) = remote.clone_packed_project_with_options(
                     (*project, snapshot),
                     branch,
                     *bank,
                     (into, reference),
-                    resume_dir.as_deref(),
+                    ravel::s3_remote::S3PackedProjectOptions {
+                        resume_dir: resume_dir.as_deref(),
+                        pack_target_bytes: *pack_target_bytes,
+                    },
                     |phase| {
                         if *progress {
                             let mut stderr = std::io::stderr().lock();
