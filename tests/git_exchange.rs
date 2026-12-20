@@ -4003,3 +4003,125 @@ fn outbound_git_bridge_streams_exact_large_blobs_under_a_separate_budget() {
     assert_eq!(same["bridge"]["installed_objects"], 0);
     git(&receiver, &["fsck", "--strict"]);
 }
+
+#[test]
+fn materializes_nested_gitlink_pins_with_only_explicit_offline_donors() {
+    if !external_git() {
+        eprintln!("Git unavailable: nested submodule integration was not exercised.");
+        return;
+    }
+    for algorithm in ["sha1", "sha256"] {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        let leaf = source_with_algorithm(home, "leaf", algorithm);
+        let leaf_pin = git(&leaf, &["rev-parse", "HEAD"]);
+        let inner = source_with_algorithm(home, "inner", algorithm);
+        git(
+            &inner,
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("160000,{leaf_pin},tools/leaf"),
+            ],
+        );
+        git(&inner, &["commit", "-m", "pin independent leaf"]);
+        let inner_pin = git(&inner, &["rev-parse", "HEAD"]);
+        let root = source_with_algorithm(home, "root", algorithm);
+        git(
+            &root,
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("160000,{inner_pin},vendored/inner"),
+            ],
+        );
+        git(&root, &["commit", "-m", "pin independent middle component"]);
+        let native = home.join("native");
+        cli(
+            home,
+            &[
+                "git",
+                "import",
+                root.to_str().unwrap(),
+                "--preserve-gitlinks",
+                "--into",
+                native.to_str().unwrap(),
+            ],
+        );
+        fs::rename(&root, home.join("offline-parent")).unwrap();
+        // A dirty leaf and a later inner ref must not affect the pinned result.
+        let original = fs::read(leaf.join("nested/core")).unwrap();
+        fs::write(leaf.join("nested/core"), b"working bytes not in the pin").unwrap();
+        git(
+            &inner,
+            &["commit", "--allow-empty", "-m", "later unrelated HEAD"],
+        );
+        let first = format!("vendored/inner={}", inner.display());
+        let second = format!("vendored/inner/tools/leaf={}", leaf.display());
+        let extra = format!("vendored/inner/tools/other={}", leaf.display());
+        let rejected = home.join("not-published");
+        for fields in [
+            vec!["--bind", first.as_str()],
+            vec![
+                "--bind",
+                first.as_str(),
+                "--bind",
+                second.as_str(),
+                "--bind",
+                extra.as_str(),
+            ],
+            vec![
+                "--bind",
+                first.as_str(),
+                "--bind",
+                second.as_str(),
+                "--bind",
+                second.as_str(),
+            ],
+            vec![
+                "--bind",
+                second.as_str(),
+                "--bind",
+                first.as_str(),
+                "--donor-budget",
+                "1",
+            ],
+        ] {
+            let refusal = Command::new(env!("CARGO_BIN_EXE_ravel"))
+                .arg("--at")
+                .arg(&native)
+                .args(["git", "materialize", "--into"])
+                .arg(&rejected)
+                .args(fields)
+                .output()
+                .unwrap();
+            assert!(!refusal.status.success());
+            assert!(!rejected.exists());
+        }
+        let target = home.join("verified");
+        let report = cli(
+            &native,
+            &[
+                "git",
+                "materialize",
+                "--bind",
+                &second,
+                "--bind",
+                &first,
+                "--into",
+                target.to_str().unwrap(),
+            ],
+        );
+        let result = &report["materialized"];
+        assert_eq!(result["bindings"][0]["git_commit"], inner_pin);
+        assert_eq!(result["bindings"][1]["git_commit"], leaf_pin);
+        assert_eq!(result["bindings"][1]["path"], "vendored/inner/tools/leaf");
+        assert_eq!(
+            fs::read(target.join("vendored/inner/tools/leaf/nested/core")).unwrap(),
+            original
+        );
+        assert!(!target.join(".git").exists() && !target.join(".ravel").exists());
+    }
+}

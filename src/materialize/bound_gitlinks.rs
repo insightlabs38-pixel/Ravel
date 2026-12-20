@@ -1,7 +1,7 @@
 //! Materialize a historical project with explicitly approved local Git donors.
 use super::*;
 use crate::{
-    git_exchange::{read_gitlink, translate_bound_tree},
+    git_exchange::{read_gitlink, read_pool_gitlink, translate_bound_tree},
     pool::LoosePool,
 };
 
@@ -92,26 +92,15 @@ impl Repository {
             ));
         }
         for binding in bindings {
-            if !pending.contains_key(&binding.path) {
-                return Err(invalid(
-                    "bound path is not a Gitlink in the exact native revision",
-                ));
-            }
-            if !fs::symlink_metadata(&binding.donor)?.is_dir() {
-                return Err(invalid("approved Git donor must be an ordinary directory"));
-            }
-            let source = fs::canonicalize(&binding.donor)?;
-            if target.starts_with(&source) {
-                return Err(invalid("Gitlink export must be independent of each donor"));
-            }
-            if donors.insert(binding.path.clone(), source).is_some() {
+            if donors
+                .insert(binding.path.clone(), &binding.donor)
+                .is_some()
+            {
                 return Err(invalid("Gitlink path was bound more than once"));
             }
         }
-        if pending.is_empty() || donors.len() != pending.len() {
-            return Err(invalid(
-                "provide one explicit local donor for every Gitlink",
-            ));
+        if pending.is_empty() {
+            return Err(invalid("selected native revision contains no Gitlinks"));
         }
         let originals: HashSet<_> = manifest
             .entries
@@ -128,8 +117,20 @@ impl Repository {
         let mut remaining = donor_budget;
         let mut receipts = Vec::with_capacity(pending.len());
         let mut verified_trees = BTreeMap::new();
-        for (path, pin) in pending {
-            let source = donors.remove(&path).expect("donor enumeration was checked");
+        while let Some((path, pin)) = pending.pop_first() {
+            let donor = donors.remove(&path).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("no explicit local donor for Gitlink {}", path.as_str()),
+                )
+            })?;
+            if !fs::symlink_metadata(donor)?.is_dir() {
+                return Err(invalid("approved Git donor must be an ordinary directory"));
+            }
+            let source = fs::canonicalize(donor)?;
+            if target.starts_with(&source) {
+                return Err(invalid("Gitlink export must be independent of each donor"));
+            }
             let tree = match verified_trees.entry((source, pin)) {
                 std::collections::btree_map::Entry::Occupied(found) => *found.get(),
                 std::collections::btree_map::Entry::Vacant(slot) => {
@@ -137,9 +138,15 @@ impl Repository {
                     *slot.insert(tree)
                 }
             };
-            // The stock manifest keeps portable names and ordinary files.
-            // Nested Gitlinks and symlinks require their own defined binding policy.
-            let child = Manifest::collect_from(tree, None, |id| pool.get_metadata(id, Kind::Tree))?;
+            // A nested pin needs its own explicit full output-path binding.
+            // Donor .gitmodules, symlinks and worktree bytes are never followed.
+            let child = Manifest::collect_policy(
+                tree,
+                None,
+                |id| pool.get_metadata(id, Kind::Tree),
+                false,
+                true,
+            )?;
             if manifest.entries.len() + child.entries.len() > MAX_ENTRIES {
                 return Err(invalid("combined Gitlink export exceeds entry budget"));
             }
@@ -154,14 +161,14 @@ impl Repository {
                 if path_weight > PATH_BUDGET || joined.split('/').count() > 256 {
                     return Err(invalid("combined Gitlink export exceeds path budget"));
                 }
-                if manifest
-                    .entries
-                    .insert(joined.parse().map_err(io::Error::other)?, entry)
-                    .is_some()
-                {
+                let joined: RepoPath = joined.parse().map_err(io::Error::other)?;
+                if manifest.entries.insert(joined.clone(), entry).is_some() {
                     return Err(invalid(
                         "combined Gitlink export path overlaps a native file",
                     ));
+                }
+                if entry.0 == Mode::Gitlink {
+                    pending.insert(joined, read_pool_gitlink(&pool, entry.1)?);
                 }
             }
             receipts.push(MaterializedGitlink {
@@ -169,6 +176,15 @@ impl Repository {
                 git_commit: pin.to_string(),
                 native_tree: tree.to_string(),
             });
+        }
+        if let Some((extra, _)) = donors.first_key_value() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "bound path is not a Gitlink in the exact native snapshot: {}",
+                    extra.as_str()
+                ),
+            ));
         }
         let tree = crate::bundle::restore_new(
             &target,

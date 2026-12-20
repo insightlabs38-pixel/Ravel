@@ -512,9 +512,13 @@ Git donor for each recorded pin. The donor's current branch is irrelevant:
 Ravel verifies only the exact pinned Commit and its snapshot contents,
 not the donor's history. A combined new plain directory is published only
 after verifying both original and bound content; no working copy or ref
-is changed. Repeat the binding for every Gitlink in the selected revision.
-Set `--donor-budget BYTES` to change the total decoded donor budget;
-ordinary Git object bounds still apply in this command. Nested Gitlinks and donor symlinks still require separate support.
+is changed. Bind every nested Gitlink using its full output path, for
+example `--bind deps/tool/vendor/codec=/local/codec`. The order of flags
+does not matter. Missing, duplicate, and unused bindings refuse the
+entire output. Unlike [Git's recursive submodule workflow](https://git-scm.com/docs/gitsubmodules),
+the command never follows URLs or creates nested Git worktrees.
+Set `--donor-budget BYTES` to bound total decoded donor bytes.
+Ordinary Git object bounds still apply; donor symlinks remain unsupported.
 
 The QOI holdout exported ten exact files from the plain parent plus bound
 donor, with the parent's Git source offline. It decoded 53,843 donor
@@ -744,3 +748,8 @@ groups covering all 195,823 Trees and Commits. The file inventory fell
 from 130,423 to 138, and pool allocation from 2.50 to 2.14 GB.
 [Paired exact receipts](../../research/storage/MULTIGROUP_QEMU.json). An older
 schema 18 executable explicitly refused the new destination.
+
+The [nested recovery fixture](../../research/exchange/GIT_BOUND_NESTED_HOLDOUT.json)
+composed pinned QOI and zlib snapshots offline. Independent Git checks
+matched all 270 donor files and executable bits. The incomplete donor
+map left no destination. Reproduce with `scripts/git-nested-bound-holdout.sh`.

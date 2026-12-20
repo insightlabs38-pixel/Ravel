@@ -47,14 +47,14 @@ pub fn import_preserving_gitlinks(
 }
 
 pub(crate) fn read_gitlink(repo: &Repository, id: ObjectId) -> io::Result<GitId> {
-    read_pin(repo.pool(), id)
+    read_pool_gitlink(repo.pool(), id)
 }
 
 pub(crate) fn verify_gitlink_blob(pool: &crate::pool::LoosePool, id: ObjectId) -> io::Result<()> {
-    read_pin(pool, id).map(|_| ())
+    read_pool_gitlink(pool, id).map(|_| ())
 }
 
-fn read_pin(pool: &crate::pool::LoosePool, id: ObjectId) -> io::Result<GitId> {
+pub(crate) fn read_pool_gitlink(pool: &crate::pool::LoosePool, id: ObjectId) -> io::Result<GitId> {
     let mut bytes = Vec::new();
     pool.copy_framed_blob(id, &mut bytes, |length, _| {
         if !matches!(length, 20 | 32) {
@@ -122,6 +122,7 @@ pub(crate) fn translate_bound_tree(
             map: HashMap::new(),
             limits: ImportLimits {
                 total_bytes: Some(tree_budget),
+                preserve_gitlinks: true,
                 ..NORMAL_IMPORT
             },
             bytes: 0,
