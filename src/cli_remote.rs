@@ -21,6 +21,15 @@ pub(super) enum RemoteCommand {
     },
     Init {
         path: PathBuf,
+        /// Initialize from a local native repository without sharing its pool.
+        #[arg(long, requires = "seed_commit")]
+        seed: Option<PathBuf>,
+        /// Exact native Commit to retain as the new remote's main branch.
+        #[arg(long, requires = "seed")]
+        seed_commit: Option<ObjectId>,
+        /// Override the decoded transfer-byte budget for this build.
+        #[arg(long, requires = "seed")]
+        byte_budget: Option<u64>,
     },
     List {
         path: PathBuf,
@@ -256,9 +265,20 @@ pub(super) fn run(cli: &crate::Cli, c: &RemoteCommand) -> io::Result<()> {
             crate::cli_zeros3::probe(program, &remote.endpoint, &remote.region)?;
             s3(cli, remote)?
         }
-        RemoteCommand::Init { path } => {
-            let remote = LocalRemote::initialize(path)?;
-            json!({"schema":1,"root":remote.root()})
+        RemoteCommand::Init {
+            path,
+            seed,
+            seed_commit,
+            byte_budget,
+        } => {
+            if let (Some(source), Some(tip)) = (seed, seed_commit) {
+                let repo = ravel::repository::Repository::open(source)?;
+                let seeded = LocalRemote::initialize_seeded(path, &repo, *tip, *byte_budget)?;
+                json!({"schema":1,"root":std::fs::canonicalize(path)?,"seed":seeded})
+            } else {
+                let remote = LocalRemote::initialize(path)?;
+                json!({"schema":1,"root":remote.root()})
+            }
         }
         RemoteCommand::List { path } => {
             let rows: Vec<_> = LocalRemote::open(path)?

@@ -359,3 +359,16 @@ with all 327,462 native objects verified. An explicit 2 GiB budget left
 no destination. The exact clone contained repository history only. The
 Windows GNU test binary cross-linked; native Windows execution of this
 wide case is not claimed.
+
+Create a populated remote directly with
+`ravel remote init NEW_REMOTE --seed NATIVE --seed-commit FULL_NATIVE_ID
+--byte-budget BYTES`. It copies only the selected Commit closure to the
+new remote's main branch, without sharing the source pool or transferring
+dirty files. The remote becomes visible only after independent verification.
+Use the ordinary guarded push for later incremental updates.
+
+In the [real Ravel and QOI checks](../../research/exchange/PACKED_REMOTE_SEED_REAL.jsonl),
+the source went offline after seeding. A packed clone of each remote
+preserved its full selected history and passed independent Git fsck.
+An insufficient budget left no remote behind.
+Reproduce with `scripts/packed-remote-seed-holdout.sh RAVEL LOCAL_GIT EXACT_REVISION SCRATCH`.

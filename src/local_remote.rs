@@ -76,6 +76,51 @@ impl LocalRemote {
         fs::File::open(&root)?.sync_all()?;
         Ok(Self { root, store })
     }
+    /// Initialize a new packed remote from an exact local Commit, without
+    /// publishing a worktree, copying live SQLite state, or sharing the pool.
+    pub fn initialize_seeded(
+        path: &Path,
+        source: &Repository,
+        tip: ObjectId,
+        byte_budget: Option<u64>,
+    ) -> io::Result<bundle::PackedRestoreReceipt> {
+        if !cfg!(any(target_os = "linux", target_os = "macos", windows)) {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "seeded packed remotes require atomic new-directory publication",
+            ));
+        }
+        let parent = fs::canonicalize(clone_parent(path))?;
+        if parent.starts_with(source.pool().root())
+            || parent.starts_with(source.info().root.join(".ravel"))
+        {
+            return Err(invalid(
+                "a seeded remote must be separate from source metadata",
+            ));
+        }
+        bundle::restore_new(
+            path,
+            |stage| {
+                let data = stage.join("data");
+                fs::create_dir(&data)?;
+                let mut seeded = None;
+                let repo = Repository::initialize_bundle_restore(&data, None, |target| {
+                    seeded = Some(bundle::copy_and_publish_private_packed_clone_with_budget(
+                        source,
+                        target,
+                        tip,
+                        byte_budget,
+                    )?);
+                    Ok(())
+                })?;
+                drop(repo);
+                crate::io::publish_new(&stage.join("REMOTE"), READY)?;
+                seeded.ok_or_else(|| invalid("a seeded remote lost its exact transfer receipt"))
+            },
+            || bundle::restore_cut("packed-remote-before-visible"),
+        )
+    }
+
     pub fn open(path: &Path) -> io::Result<Self> {
         let root = fs::canonicalize(path)?;
         let marker = root.join("REMOTE");
@@ -660,6 +705,71 @@ mod transfer_interruption_tests {
     use super::*;
     use crate::format::Identity;
     use std::process::Command;
+
+    #[test]
+    fn seeded_remote_cut_child() {
+        let Some(source) = std::env::var_os("RAVEL_SEED_TEST_SOURCE") else {
+            return;
+        };
+        let target = std::env::var_os("RAVEL_SEED_TEST_REMOTE").unwrap();
+        let tip = std::env::var("RAVEL_SEED_TEST_PIN")
+            .unwrap()
+            .parse()
+            .unwrap();
+        let repo = Repository::open(Path::new(&source)).unwrap();
+        LocalRemote::initialize_seeded(Path::new(&target), &repo, tip, Some(1 << 20)).unwrap();
+        panic!("seed did not hit the selected pre-publication cut");
+    }
+
+    #[test]
+    fn packed_remote_seed_moves_only_an_exact_history_and_never_a_partial_destination() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("source");
+        let seeded = temp.path().join("seeded");
+        fs::create_dir(&source).unwrap();
+        let repo = Repository::initialize(&source).unwrap();
+        let pin = commit(&repo, "file", b"retained original");
+        let later = commit(&repo, "file", b"different later state");
+        fs::write(source.join("file"), b"dirty bytes").unwrap();
+        let main = "main".parse().unwrap();
+        let error = LocalRemote::initialize_seeded(&seeded, &repo, pin, Some(1)).unwrap_err();
+        assert!(error.to_string().contains("decoded byte budget"));
+        assert!(!seeded.exists());
+        for boundary in ["packed-clone-before-verify", "packed-remote-before-visible"] {
+            let child = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "local_remote::transfer_interruption_tests::seeded_remote_cut_child",
+                ])
+                .env("RAVEL_SEED_TEST_SOURCE", &source)
+                .env("RAVEL_SEED_TEST_REMOTE", &seeded)
+                .env("RAVEL_SEED_TEST_PIN", pin.to_string())
+                .env("RAVEL_TEST_BUNDLE_CUT", boundary)
+                .output()
+                .unwrap();
+            assert_eq!(child.status.code(), Some(81), "{boundary}: {child:?}");
+            assert!(!seeded.exists());
+            assert_eq!(repo.read_branch(&main).unwrap(), Some(later));
+        }
+        let receipt = LocalRemote::initialize_seeded(&seeded, &repo, pin, Some(1 << 20)).unwrap();
+        assert_eq!(receipt.bundle.commit, pin.to_string());
+        assert_eq!(repo.read_branch(&main).unwrap(), Some(later));
+        assert_eq!(fs::read(source.join("file")).unwrap(), b"dirty bytes");
+        assert_eq!(fs::read_dir(seeded.join("data")).unwrap().count(), 1);
+        drop(repo);
+        fs::rename(&source, temp.path().join("source-absent")).unwrap();
+        let remote = LocalRemote::open(&seeded).unwrap();
+        assert_eq!(remote.branches().unwrap(), vec![(main.clone(), pin)]);
+        let clone = temp.path().join("fresh");
+        remote.clone_to_at(&main, Some(pin), &clone).unwrap();
+        assert_eq!(fs::read(clone.join("file")).unwrap(), b"retained original");
+        Repository::open(&clone).unwrap().verify(true).unwrap();
+        let advancing = Repository::open(&temp.path().join("source-absent")).unwrap();
+        remote
+            .push(&advancing, &Revision::Commit(later), &main, Some(pin))
+            .unwrap();
+        assert_eq!(remote.branches().unwrap(), vec![(main, later)]);
+    }
 
     fn commit(repo: &Repository, file: &str, data: &[u8]) -> ObjectId {
         fs::write(repo.info().root.join(file), data).unwrap();
