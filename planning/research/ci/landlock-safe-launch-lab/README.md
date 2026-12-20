@@ -70,3 +70,20 @@ from ABI 10; the previously verified hosted kernel reported ABI 8.
 This experiment does not establish general network isolation, any
 claim about inherited or transferred descriptors, or an untrusted-task
 provider. No production dependency or default changes.
+
+### Narrow inherited-descriptor preflight
+
+Before installing policy, the trusted single-thread fixture supervisor
+checks that only its three standard descriptor numbers remain present.
+It inspects [Linux descriptor table entries](https://docs.kernel.org/filesystems/proc.html),
+not descriptor payloads. The enumeration is closed before rechecking
+the entries, so its own transient handle is not mistaken for one
+inherited by the process. An unexpected entry, absent standard stream,
+or unavailable table fails closed. The isolated
+`--descriptor-table-fixture` and pure classifier test run separately
+from the kernel-policy tests.
+
+This verifies only this fixed supervisor's launch precondition. It
+does not claim arbitrary runtime descriptor isolation, sanitize the
+contents of the standard streams, enforce a general syscall policy,
+or make the laboratory an execution provider.

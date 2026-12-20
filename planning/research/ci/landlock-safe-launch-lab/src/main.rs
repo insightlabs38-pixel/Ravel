@@ -126,7 +126,88 @@ fn require_inet_socket_filter() -> Result<()> {
     Ok(())
 }
 
+fn require_standard_descriptors(descriptors: impl IntoIterator<Item = u32>) -> io::Result<()> {
+    let mut standard = [false; 3];
+    for descriptor in descriptors {
+        let Some(open) = standard.get_mut(descriptor as usize) else {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "unexpected inherited descriptor in trusted fixture launcher",
+            ));
+        };
+        *open = true;
+    }
+    if standard.into_iter().all(|open| open) {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "missing standard descriptor",
+        ))
+    }
+}
+
+fn check_trusted_descriptor_table() -> io::Result<()> {
+    // The dedicated Rust supervisor is single-threaded at this point.
+    // Enumerate names first so the listing's own descriptor is dropped
+    // before checking which entries are still present.
+    let directory = Path::new("/proc/self/fd");
+    let mut names = Vec::new();
+    for entry in fs::read_dir(directory)? {
+        if names.len() == 1024 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "descriptor table exceeds fixture bound",
+            ));
+        }
+        let name = entry?.file_name();
+        let descriptor = name
+            .to_str()
+            .and_then(|name| name.parse::<u32>().ok())
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "unexpected descriptor table entry",
+                )
+            })?;
+        names.push(descriptor);
+    }
+    let mut present = Vec::with_capacity(names.len());
+    for descriptor in names {
+        match fs::symlink_metadata(directory.join(descriptor.to_string())) {
+            Ok(metadata) if metadata.file_type().is_symlink() => present.push(descriptor),
+            Ok(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "unrecognized descriptor table entry",
+                ));
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+            Err(error) => return Err(error),
+        }
+    }
+    require_standard_descriptors(present)
+}
+
+#[cfg(test)]
+mod descriptor_tests {
+    use super::*;
+    #[test]
+    fn the_launcher_requires_only_and_all_standard_descriptors() {
+        assert!(require_standard_descriptors([1, 2, 0]).is_ok());
+        for incompatible in [vec![0, 1, 2, 3], vec![0, 1, 2, 123], vec![0, 2], vec![]] {
+            assert_eq!(
+                require_standard_descriptors(incompatible)
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::PermissionDenied
+            );
+        }
+    }
+}
+
 fn restrict_and_launch(path: &Path, port: Option<u16>, deny_inet: bool) -> Result<()> {
+    check_trusted_descriptor_table()?;
     // This lab owns both fixture subtrees and only launches its own static executable.
     let stage = path.join("allowed");
     let helper = stage.join("worker");
@@ -176,6 +257,11 @@ fn run() -> Result<()> {
     let Some(role) = arguments.next() else {
         return run_parent(false, false);
     };
+    if role == "--descriptor-table-fixture" && arguments.next().is_none() {
+        check_trusted_descriptor_table()?;
+        println!("Trusted fixture descriptor table contained standard streams only.");
+        return Ok(());
+    }
     if role == "--socket-filter-fixture" && arguments.next().is_none() {
         positive_loopback_controls()?;
         require_inet_socket_filter()?;

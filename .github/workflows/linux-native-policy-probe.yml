@@ -35,5 +35,7 @@ jobs:
           cargo +1.85.1 build --locked --release --target x86_64-unknown-linux-gnu
           "$CARGO_TARGET_DIR/x86_64-unknown-linux-gnu/release/ravel-landlock-safe-launch-lab"
           "$CARGO_TARGET_DIR/x86_64-unknown-linux-gnu/release/ravel-landlock-safe-launch-lab" --tcp-fixture
+          cargo +1.85.1 test --locked --release --target x86_64-unknown-linux-gnu descriptor_tests
+          "$CARGO_TARGET_DIR/x86_64-unknown-linux-gnu/release/ravel-landlock-safe-launch-lab" --descriptor-table-fixture
           "$CARGO_TARGET_DIR/x86_64-unknown-linux-gnu/release/ravel-landlock-safe-launch-lab" --socket-filter-fixture
           "$CARGO_TARGET_DIR/x86_64-unknown-linux-gnu/release/ravel-landlock-safe-launch-lab" --inet-socket-fixture
