@@ -98,7 +98,7 @@ def install_remaps(source, target, env):
                RAVEL_ZIP_REGISTRY=str(registry.resolve()))
 
 
-def build(source, revision, epoch, full):
+def build(source, revision, epoch, full, target_triple):
     env = os.environ.copy()
     if env.get("CARGO_BUILD_TARGET"):
         raise ValueError("native packaging requires CARGO_BUILD_TARGET to be unset")
@@ -107,7 +107,8 @@ def build(source, revision, epoch, full):
     env["CARGO_TARGET_DIR"] = str(target)
     install_remaps(source, target, env)
     env.update(RAVEL_PACKAGE_REVISION=revision, SOURCE_DATE_EPOCH=str(epoch))
-    cmd = ["cargo", "build", "--locked", "--release", "--bin", "ravel", "--message-format=json"]
+    cmd = ["cargo", "build", "--locked", "--release", "--target", target_triple,
+           "--bin", "ravel", "--message-format=json"]
     if full:
         cmd.append("--all-features")
     paths = []
@@ -126,13 +127,20 @@ def build(source, revision, epoch, full):
     return paths[0]
 
 
-def verify_binary(binary, revision, features, scratch):
+def verify_binary(binary, revision, features, scratch, target):
     def cli(*args):
         return run(str(binary), *args, cwd=scratch)
 
     info = json.loads(cli("--json", "build-info"))
     if (info.get("schema"), info.get("revision"), info.get("features")) != (1, revision, features):
         raise ValueError("unpacked binary does not have the exact requested revision/profile")
+    arch, _, target_os, *_ = target.split("-")
+    os_name = "macos" if target_os == "darwin" else target_os
+    if (info.get("arch"), info.get("os")) != (arch, os_name):
+        raise ValueError(
+            f"unpacked binary is not the recorded target {target}: {info.get('arch')}/{info.get('os')}"
+        )
+
     if "s3" in features:
         cli("remote", "s3", "--help")
     if "backend" in features:
@@ -224,7 +232,7 @@ def verify_project(binary, scratch, program):
                      sort_keys=True))
 
 
-def pack(commit, output, profile):
+def pack(commit, output, profile, expected_target):
     root = Path(__file__).resolve().parent.parent
     revision = run("git", "rev-parse", "--verify", "--end-of-options", commit + "^{commit}",
                    cwd=root).strip()
@@ -232,6 +240,11 @@ def pack(commit, output, profile):
     features = ["backend", "s3", "signing"] if profile == "full" else []
     if output.suffix != ".zip" or os.path.lexists(output):
         raise ValueError("destination must be a new .zip file")
+    target = next(line.removeprefix("host: ") for line in run("rustc", "-vV").splitlines()
+                  if line.startswith("host: "))
+    if expected_target is not None and target != expected_target:
+        raise ValueError(f"native compiler reports {target}, expected {expected_target}")
+
     with tempfile.TemporaryDirectory(prefix=".ravel-zip-", dir=output.parent) as temporary:
         temp = Path(temporary)
         source = temp / "source"
@@ -241,7 +254,7 @@ def pack(commit, output, profile):
         subprocess.run(["git", "archive", "--format=zip", "-o", str(archive), revision],
                        cwd=root, check=True)
         unpack_source(archive, source)
-        binary = build(source, revision, epoch, profile == "full")
+        binary = build(source, revision, epoch, profile == "full", target)
         executable = "ravel.exe" if os.name == "nt" else "ravel"
         shutil.copyfile(binary, content / executable)
         (content / "QUICKSTART.txt").write_bytes(
@@ -250,8 +263,6 @@ def pack(commit, output, profile):
             b"The manifest lists compiled features, not installed runtime providers.\n"
         )
         files = {name: digest(content / name) for name in [executable, "QUICKSTART.txt"]}
-        target = next(line.removeprefix("host: ") for line in run("rustc", "-vV").splitlines()
-                      if line.startswith("host: "))
         manifest = {"schema": 1, "package": "native-zip-v1", "revision": revision,
                     "profile": "release-" + profile, "target": target, "features": features,
                     "compiler": run("rustc", "--version").strip(), "files": files}
@@ -275,9 +286,9 @@ def pack(commit, output, profile):
         if checked != manifest or any(digest(unpacked / n) != v for n, v in files.items()):
             raise ValueError("archive did not preserve the recorded manifest and payloads")
         (unpacked / executable).chmod(0o755)
-        verify_binary(unpacked / executable, revision, features, proof)
+        verify_binary(unpacked / executable, revision, features, proof, target)
         os.link(candidate, output)  # Same-volume atomic no-replace publication.
-    print(json.dumps({"archive": str(output), "revision": revision, **digest(output)}, sort_keys=True))
+    print(json.dumps({"archive": str(output), "revision": revision, "target": target, **digest(output)}, sort_keys=True))
 
 
 if __name__ == "__main__":
@@ -285,8 +296,9 @@ if __name__ == "__main__":
     parser.add_argument("commit")
     parser.add_argument("archive", type=Path)
     parser.add_argument("profile", nargs="?", choices=["core", "full"], default="core")
+    parser.add_argument("--expect-target", help="require this native Rust host target")
     args = parser.parse_args()
     try:
-        pack(args.commit, args.archive.absolute(), args.profile)
+        pack(args.commit, args.archive.absolute(), args.profile, args.expect_target)
     except (ValueError, OSError, subprocess.CalledProcessError) as exc:
         parser.exit(1, f"package failed: {exc}\n")
