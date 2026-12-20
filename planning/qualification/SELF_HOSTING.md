@@ -29,6 +29,12 @@ the Ravel crate outputs, preserving only locked dependency cache;
 a compiler wrapper normalized source, target and registry paths.
 [Independent rebuild receipts](SELF_HOST_REPRODUCTION.jsonl).
 
+A follow-up at `a2d6e99` changed the companion through a managed native
+Change Set, without moving the companion's own branch. The reused build
+artifact traced back to the exact published selection. Two independent
+fresh builds again produced the same output, and the source archive
+restored offline. [Managed Change receipts](SELF_HOST_MANAGED_CHANGE.jsonl).
+
 Reproduce on Linux with a built Ravel driver, the immutable Git input, a
 local Rust toolchain and its already populated offline Cargo cache:
 

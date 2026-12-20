@@ -306,19 +306,7 @@ impl Project {
             )
             .optional()
             .map_err(sql_error)?;
-        raw.map(|raw| {
-            if raw.len() > 64 * 1024 {
-                return Err(invalid("queue preparation proof exceeds its bound"));
-            }
-            let proof = serde_json::from_str(&raw).map_err(io::Error::other)?;
-            crate::io::require_canonical_json(
-                &proof,
-                raw.as_bytes(),
-                "queue preparation proof is not canonical",
-            )?;
-            Ok(proof)
-        })
-        .transpose()
+        raw.as_deref().map(decode_queue_preparation).transpose()
     }
 
     fn freeze_change_queue(
@@ -506,6 +494,19 @@ impl Project {
         };
         Ok(FrozenQueue { report, prefixes })
     }
+}
+
+pub(crate) fn decode_queue_preparation(raw: &str) -> io::Result<QueuePreparation> {
+    if raw.len() > 64 * 1024 {
+        return Err(invalid("queue preparation proof exceeds its bound"));
+    }
+    let proof = serde_json::from_str(raw).map_err(io::Error::other)?;
+    crate::io::require_canonical_json(
+        &proof,
+        raw.as_bytes(),
+        "queue preparation proof is not canonical",
+    )?;
+    Ok(proof)
 }
 
 /// Called inside the ordinary Snapshot preparation transaction, after exact

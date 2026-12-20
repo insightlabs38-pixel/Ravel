@@ -64,6 +64,14 @@ pub struct ArtifactSource {
     pub pins: Vec<ArtifactPin>,
     pub change_sets: Vec<ArtifactChangeSet>,
     pub more_change_sets: bool,
+    pub queue_intents: Vec<ArtifactQueueIntent>,
+    pub more_queue_intents: bool,
+}
+#[derive(Debug, Serialize)]
+pub struct ArtifactQueueIntent {
+    pub operation: Uuid,
+    pub phase: &'static str,
+    pub proof: crate::change_sets::QueuePreparation,
 }
 #[derive(Debug, Serialize)]
 pub struct ArtifactChangeSet {
@@ -228,6 +236,7 @@ impl Project {
                     Vec::new()
                 };
                 let (change_sets, more_change_sets) = related_sets(&tx, self.info().id, id)?;
+                let (queue_intents, more_queue_intents) = related_queues(&tx, id)?;
                 Ok(ArtifactSource {
                     history,
                     content,
@@ -235,6 +244,8 @@ impl Project {
                     pins,
                     change_sets,
                     more_change_sets,
+                    queue_intents,
+                    more_queue_intents,
                 })
             })
             .collect::<io::Result<_>>()?;
@@ -324,6 +335,58 @@ fn generation_links(
         params![history,ROLLOUT_SCAN+1], |row|row.get(0)).map_err(sql_error)?;
     Ok((found, scanned > ROLLOUT_SCAN))
 }
+fn related_queues(c: &Connection, id: ObjectId) -> io::Result<(Vec<ArtifactQueueIntent>, bool)> {
+    if !table(c, "snapshot_queue_proofs")? {
+        return Ok((Vec::new(), false));
+    }
+    let mut q = c
+        .prepare(
+            "SELECT q.operation,s.phase,
+           CASE WHEN length(q.proof)<=65536 THEN q.proof ELSE NULL END
+         FROM snapshot_queue_proofs q JOIN snapshot_intents s ON s.operation=q.operation
+         WHERE s.id=?1 ORDER BY s.sequence DESC LIMIT 17",
+        )
+        .map_err(sql_error)?;
+    let rows = q
+        .query_map([&id.0[..]], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, u8>(1)?,
+                row.get::<_, Option<String>>(2)?,
+            ))
+        })
+        .map_err(sql_error)?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(sql_error)?;
+    let more = rows.len() > 16;
+    let selected = rows
+        .into_iter()
+        .take(16)
+        .map(|(op, phase, raw)| {
+            let operation = op.parse().map_err(io::Error::other)?;
+            let phase = match phase {
+                1 => "prepared",
+                2 => "published",
+                3 => "aborted",
+                _ => return Err(invalid("invalid recorded queue phase")),
+            };
+            let proof = crate::change_sets::decode_queue_preparation(
+                raw.as_deref()
+                    .ok_or_else(|| invalid("oversized queue provenance in artifact lineage"))?,
+            )?;
+            if proof.snapshot != id.to_string() {
+                return Err(invalid("artifact queue witness names a different Snapshot"));
+            }
+            Ok(ArtifactQueueIntent {
+                operation,
+                phase,
+                proof,
+            })
+        })
+        .collect::<io::Result<_>>()?;
+    Ok((selected, more))
+}
+
 fn related_sets(
     c: &Connection,
     project: Uuid,

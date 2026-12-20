@@ -1,10 +1,10 @@
 //! Coordinated immutable Change revision selections over a published Snapshot.
 mod queue;
 pub mod restack;
-pub(crate) use queue::record_queue_preparation;
 pub use queue::{ChangeQueuePlan, QueuePreparation};
 #[cfg(unix)]
 pub use queue::{QueueProbe, QueueTrial};
+pub(crate) use queue::{decode_queue_preparation, record_queue_preparation};
 mod review_capsule;
 
 pub use review_capsule::delta as review_delta;

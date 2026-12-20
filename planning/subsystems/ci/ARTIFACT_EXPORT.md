@@ -131,3 +131,8 @@ several Runs and Snapshots, or to distinct deployment services.
 This checks provenance metadata, not a live route or fresh validation.
 For a named rollout, `project rollout trace NAME --deep` separately
 checks its retained artifact payloads.
+
+Where a source was produced by a protected queue, reverse lineage also
+joins the local queue operation, its prepared/published/aborted phase and
+ordered immutable selections. A Run may already exist for a prepared
+queue although the corresponding Snapshot is not published.

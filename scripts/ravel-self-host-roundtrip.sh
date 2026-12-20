@@ -87,9 +87,13 @@ base="$(r project pipeline run pipeline.toml --snapshot "$first" --component eng
 base_id="$(j run.id <<<"$base")"
 test "$(j run.full_coverage <<<"$base")" = True
 test "$(j run.state <<<"$base")" = succeeded
+checker_head="$(r checker show @ | j id)"
+change="$(r checker change create acceptance --description 'Update independent acceptance witness' | j change.current.id)"
 printf '%s\nIndependent companion acceptance changed\n' "$revision" >"$work/checker/expect.txt"
-commit checker 'Advance only the acceptance companion' expect.txt
-second="$(r project project snapshot create --expect "$first" --pin checker=@ | j snapshot.id)"
+selected="$(r checker change revise acceptance --expect "$change" --path expect.txt -m 'Freeze the revised acceptance witness' --author-name Fixture --author-email fixture@example.test | j revision.id)"
+r project project change-set create acceptance --description 'Test a companion-only native Change' --base "$first" --select "checker=acceptance@$selected" >/dev/null
+second="$(r project project change-set publish acceptance | j change_set.published)"
+test "$(r checker show @ | j id)" = "$checker_head"
 update="$(r project pipeline run pipeline.toml --snapshot "$second" --component engine --trusted-host --host-cache-scope "$scope")"
 update_id="$(j run.id <<<"$update")"
 test "$(j run.full_coverage <<<"$update")" = False
@@ -109,6 +113,12 @@ test "$(j run.full_coverage <<<"$fresh_control")" = True
 control_artifact="$(artifact "$control_id")"
 printf '{"first_fresh_artifact":"%s","second_fresh_artifact":"%s","exact_rebuild":%s,"control_run":"%s"}\n' "$id" "$control_artifact" "$([[ "$id" = "$control_artifact" ]] && printf true || printf false)" "$control_id"
 test "$control_artifact" = "$id"
+r project project artifact-lineage "$id" | python3 -c 'import json,sys
+r=json.load(sys.stdin)["artifact_lineage"]
+rows=[x for x in r["sources"] if x["history"]==sys.argv[1]]
+assert len(rows)==1 and rows[0]["recorded_snapshot"]
+assert any(x["name"]=="acceptance" and x["phase"]=="published" for x in rows[0]["change_sets"])
+' "$second"
 r project pipeline export-artifact "$id" --project --into "$work/exported" >/dev/null
 r project project bundle "$second" --compact --into "$work/source.rvp" >/dev/null
 for name in engine checker project; do mv "$work/$name" "$work/$name-offline"; done
@@ -117,5 +127,5 @@ test "$(r restored project snapshot show main | j snapshot.id)" = "$second"
 r restored project doctor main --deep >/dev/null
 identity="$("$work/exported/ravel-engine" --json build-info)"
 test "$(j revision <<<"$identity")" = "$revision"
-printf '{"git_input":"%s","source_snapshot":"%s","fresh_run":"%s","incremental_run":"%s","artifact":"%s","artifact_bytes":%s,"source_archive_bytes":%s,"replayed_tasks":["build"],"fresh_tasks":["verify"],"sender_offline":true}\n' \
+printf '{"git_input":"%s","source_snapshot":"%s","fresh_run":"%s","incremental_run":"%s","artifact":"%s","artifact_bytes":%s,"source_archive_bytes":%s,"replayed_tasks":["build"],"fresh_tasks":["verify"],"sender_offline":true,"recorded_managed_change":true,"checker_branch_unchanged":true}\n' \
    "$revision" "$second" "$base_id" "$update_id" "$id" "$(stat -c %s "$work/exported/ravel-engine")" "$(stat -c %s "$work/source.rvp")"

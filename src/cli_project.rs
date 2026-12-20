@@ -428,6 +428,13 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
             }
         }
         for source in trace.sources {
+            for queue in source.queue_intents {
+                writeln!(
+                    out,
+                    "  Snapshot {}: queue {} prefix {} ({})",
+                    source.history, queue.proof.plan, queue.proof.prefix, queue.phase
+                )?;
+            }
             for set in source.change_sets {
                 writeln!(
                     out,

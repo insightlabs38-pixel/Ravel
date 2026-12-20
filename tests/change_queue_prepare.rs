@@ -162,6 +162,21 @@ fn prepared_queue_demands_fresh_protected_validation_and_retains_exact_selection
     assert!(project.resume_snapshot(candidate.operation).is_err());
     let fresh = validate(candidate.operation);
     assert!(fresh.full_coverage);
+    let artifact = store
+        .run_artifacts(fresh.id)
+        .unwrap()
+        .remove(0)
+        .1
+        .id
+        .parse()
+        .unwrap();
+    let before = project.artifact_lineage(artifact, 20, false).unwrap();
+    assert!(!before.sources[0].recorded_snapshot);
+    assert_eq!(before.sources[0].queue_intents[0].phase, "prepared");
+    assert_eq!(
+        before.sources[0].queue_intents[0].operation,
+        candidate.operation
+    );
     project
         .attest_snapshot(candidate.operation, fresh.id)
         .unwrap();
@@ -183,6 +198,26 @@ fn prepared_queue_demands_fresh_protected_validation_and_retains_exact_selection
     );
     assert_eq!(project.change_set("app").unwrap().phase, SetPhase::Draft);
     assert_eq!(project.change_set("lib").unwrap().phase, SetPhase::Draft);
+    project.rollout_init("site", 29719).unwrap(); // record only
+    let config = ravel::project_release::ReleaseSpec::parse(
+        "schema=1\nmigration='none'\n[[services]]\nname='site'\ntask='assemble'\n",
+    )
+    .unwrap();
+    let release = project
+        .rollout_promote(
+            "site",
+            None,
+            &SnapshotSelector::Id(candidate.snapshot.id),
+            fresh.id,
+            &config,
+        )
+        .unwrap();
+    let after = project.artifact_lineage(artifact, 20, false).unwrap();
+    assert!(after.sources[0].recorded_snapshot);
+    assert_eq!(after.sources[0].queue_intents[0].phase, "published");
+    assert_eq!(after.sources[0].queue_intents[0].proof.selections.len(), 2);
+    assert_eq!(after.generations[0].generation, release.id);
+    assert_eq!(after.generations[0].run, fresh.id);
     for (_, _, repo, head) in sources {
         assert_eq!(repo.inspect_revision(&Revision::Current).unwrap().id, head);
     }
